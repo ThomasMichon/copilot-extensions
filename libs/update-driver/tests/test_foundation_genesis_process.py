@@ -86,7 +86,9 @@ def test_real_cold_callers_converge_after_submitter_job_loss_and_source_removal(
     )))
     env.pop("COPILOT_EXTENSIONS_TEST_CONTAINED", None)
     # Helper Python is provisioned; runtime acquisition still owns its isolated closure/cache.
-    env.update(UV_PYTHON_PREFERENCE="only-managed", UV_PYTHON_DOWNLOADS="automatic")
+    env.pop("UV_PYTHON_PREFERENCE", None)
+    env.pop("UV_NO_MANAGED_PYTHON", None)
+    env.update(UV_MANAGED_PYTHON="1", UV_PYTHON_DOWNLOADS="automatic")
     workers, parents, jobs = [], [], []
 
     def diagnostics():

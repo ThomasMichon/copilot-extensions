@@ -2,18 +2,23 @@
 
 ## Current qualification boundary
 
-[Run 47644948092](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47644948092)
-at `9cbcd9d5558a8b513a37fddf9b1bda471e825fcf` completed with 16 selected
-successes and eight failures. It is not native acceptance. The inspected original
-Windows case rejected a diagnostic file created with default token ownership;
-the cold caller now creates both logs through the shared private-file owner,
-without relaxing existing-path checks. A focused actual-front-door control
-reproduces the refusal before that correction and passes afterward.
-The inspected original Linux case completed its ordinary request with a failed
-exact CPython 3.11.18 prerequisite lookup. The canonical pinned UV catalog now
-includes that version; the former catalog stopped at 3.11.16. Qualification
-copies its foundation from the materialized payload, not stale developer helper
-copies. These corrections still require a fresh complete native result.
+[Run 47648270432](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47648270432)
+at `e6a412e6b195e335717b477f489f9b0b64c0958c` completed with 16 selected
+successes and eight failures. It is not native acceptance. The earlier diagnostic
+file ownership defect is fixed: the cold caller creates both logs through the
+shared private-file owner. A focused actual-front-door control now also admits
+and settles a real native reservation. The original hosted Windows case still
+reports a private-owner refusal; its diagnostic now identifies the refused path.
+Existing-path checks remain unchanged.
+
+The canonical pinned UV catalog now includes the declared CPython 3.11.18 helper;
+the former catalog stopped at 3.11.16. Qualification copies its foundation from
+the materialized payload, not stale developer helper copies, and its external-UV
+fixture uses the same seasoned release. That run exposed UV's rejection of the
+deprecated preference environment alongside explicit managed-Python selection.
+The isolated prerequisite owner and cold fixtures now select managed Python
+without that conflicting preference. These corrections still require a fresh
+complete native result.
 
 The cold Windows first-use and foundation owners retain separate instances,
 original absolute deadlines and the canonical bounded-child capture owner.

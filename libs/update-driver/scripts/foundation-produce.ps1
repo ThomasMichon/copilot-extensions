@@ -19,6 +19,7 @@ if ($nativeBootstrap) {
 } else { . (Join-Path $library 'agent-procutil\src\agent_procutil\native_owned.ps1') }
 . (Join-Path $plugin 'src\update_driver\participant.ps1')
 Remove-Item Env:UPDATE_DRIVER_WITNESS -ErrorAction SilentlyContinue
+Remove-Item Env:UV_PYTHON_PREFERENCE, Env:UV_NO_MANAGED_PYTHON -ErrorAction SilentlyContinue
 
 $script:descendantsSettled = $true
 function Complete-FoundationBootstrapHandoff {

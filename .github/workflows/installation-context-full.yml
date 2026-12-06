@@ -1227,7 +1227,7 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.8"
       - name: Qualify one bounded Dispatch recipe packet
         if: runner.os != 'Windows' || matrix.packet.name != 'cold-original'
         run: >-

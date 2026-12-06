@@ -1367,12 +1367,17 @@ def test_dispatch_cold_caller_creates_private_logs_before_native_launch(
         area / "foundation-source/libs/agent-procutil/src/agent_procutil/native_bootstrap_launch.ps1"
     )
     launcher.write_text("""
-. (Join-Path $PSScriptRoot 'private_paths.ps1')
+. (Join-Path $PSScriptRoot 'daemon_instance_bootstrap.ps1')
 function Start-CENativeBootstrapProcess {
     param($Script, $Arguments, $WorkingDirectory, $LogPath, $BudgetSeconds)
     Test-CEPrivatePath ([IO.Path]::GetDirectoryName($LogPath))
     Test-CEPrivatePath $LogPath -File
     Test-CEPrivatePath $Arguments[6] -File
+    $receipt = New-CENativeBootstrapReservation -Service fixture -RuntimeRoot $WorkingDirectory `
+        -Source $Script -BudgetSeconds $BudgetSeconds
+    if (-not (Complete-CENativeBootstrapFailedLaunch $receipt -CreationRefused)) {
+        throw 'fixture reservation did not settle'
+    }
     throw 'fixture-private-logs-admitted'
 }
 """, encoding="utf-8")

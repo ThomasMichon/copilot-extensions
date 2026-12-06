@@ -19,7 +19,7 @@ function Test-CEPrivatePath {
     $owners = @($user.Value)
     if ($TokenOwner -and $identity.Owner.Value -in $trusted) { $owners += $identity.Owner.Value }
     if (($Ancestor -and $owner -notin $trusted) -or (-not $Ancestor -and $owner -notin $owners)) {
-        throw 'Foreign private path owner.'
+        throw ('Foreign private path owner: ' + $Path)
     }
     $trusted += 'S-1-3-4'
     $mask = if ($Ancestor) { 0x500D0140L } else { 0xF00F01FFL }
