@@ -32,7 +32,11 @@ from ssh_manager import proxy
 from ssh_manager.config_sources import SSHConfig
 from ssh_manager.forward import LocalForward
 from ssh_manager.process import register_process_cleanup, run_process_cleanup
-from ssh_manager.redaction import RedactedSSHConnectionError, RedactedSSHLaunchError
+from ssh_manager.redaction import (
+    RedactedSSHConnectionError,
+    RedactedSSHLaunchError,
+    redacted_call,
+)
 from ssh_manager.relay_channel import SupervisedRelayForward, _SettleResult, _VenueStopped
 
 SECRET = "sk-SECRETexit0123456789"
@@ -511,9 +515,10 @@ async def test_redacted_relay_gate_exit_keeps_its_control_flow_type(
     _assert_value_free(_exception_text(raised.value))
 
 
+@pytest.mark.parametrize("raised", [RuntimeError, TimeoutError], ids=["error", "timeout"])
 @pytest.mark.parametrize("redact", [True, False], ids=["redacted", "default"])
 def test_runner_shutdown_reports_an_outstanding_cleanup_value_free(
-    caplog: pytest.LogCaptureFixture, redact: bool,
+    caplog: pytest.LogCaptureFixture, redact: bool, raised: type[Exception],
 ) -> None:
     # asyncio.run() reports the failure of every task still pending at
     # shutdown, even one whose outcome was already retrieved, so the task body
@@ -525,7 +530,8 @@ def test_runner_shutdown_reports_an_outstanding_cleanup_value_free(
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            raise _boom("process cleanup") from None
+            # TimeoutError is a passthrough type: it keeps its type, not its values.
+            raise raised(str(_boom("process cleanup"))) from None
 
     async def main() -> None:
         asyncio.get_running_loop().set_exception_handler(
@@ -546,3 +552,27 @@ def test_runner_shutdown_reports_an_outstanding_cleanup_value_free(
         _assert_value_free(text)
     else:
         assert SECRET in text
+
+
+@pytest.mark.parametrize("original", [
+    TimeoutError(f"timed out: {SECRET}"),
+    asyncio.IncompleteReadError(SECRET.encode(), 64),
+    _VenueStopped(f"stopped at {HOST}: {SECRET}"),
+], ids=["timeout", "incomplete-read", "venue-stopped"])
+async def test_redacted_passthrough_keeps_its_type_not_its_values(original: Exception) -> None:
+    async def fail() -> None:
+        try:
+            raise _boom("inner")
+        except RuntimeError:
+            raise original  # noqa: B904 - the context must not survive either
+
+    with pytest.raises(type(original)) as raised:
+        await redacted_call(True, "passthrough", fail(), passthrough=(type(original),))
+
+    assert type(raised.value) is type(original)
+    assert raised.value is not original
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    _assert_value_free(_exception_text(raised.value))
+    if isinstance(original, asyncio.IncompleteReadError):
+        assert isinstance(raised.value, asyncio.IncompleteReadError)
+        assert raised.value.expected == 64 and raised.value.partial == b""

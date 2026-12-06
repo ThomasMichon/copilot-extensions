@@ -109,9 +109,9 @@ async def redacted_call(
     A failure becomes ``redacted(<its type name>)`` (by default a
     :class:`RedactedSSHConnectionError` for ``stage``); an already-redacted
     error leaves as a fresh copy, or as ``redacted(<its error_type>)`` when a
-    ``redacted`` factory fixes the exit's type. ``passthrough`` types are already value-free
-    under the policy and carry control flow their callers match on, so they
-    keep their type; their chain is still cut.
+    ``redacted`` factory fixes the exit's type. ``passthrough`` types carry
+    control flow their callers match on, so they keep their type, but leave as
+    a fresh value-free instance (see :func:`_value_free_copy`) with no chain.
     """
     if not enabled:
         return await awaitable
@@ -121,13 +121,29 @@ async def redacted_call(
     except RedactedSSHConnectionError as exc:
         error = exc._clone() if redacted is None else redacted(exc.error_type)
     except passthrough as exc:
-        error = exc
+        error = _value_free_copy(exc)
     except Exception as exc:  # noqa: BLE001 - re-raised value-free below
         error = (
             redacted(type(exc).__name__) if redacted is not None
             else RedactedSSHConnectionError(stage, type(exc).__name__)
         )
     _raise_detached(error)
+
+
+def _value_free_copy(exc: Exception) -> Exception:
+    """A fresh instance of ``exc``'s type that carries none of its values.
+
+    The original's arguments (a ``TimeoutError`` message, a reconnect gate's
+    target, an incomplete read's partial bytes) and traceback stay behind; the
+    copy keeps only what control flow needs.
+    """
+    if isinstance(exc, asyncio.IncompleteReadError):
+        return asyncio.IncompleteReadError(b"", exc.expected)
+    try:
+        return type(exc)()
+    except TypeError:
+        # A type whose constructor needs arguments: an argument-free instance.
+        return type(exc).__new__(type(exc))
 
 
 def _raise_detached(error: Exception) -> NoReturn:
