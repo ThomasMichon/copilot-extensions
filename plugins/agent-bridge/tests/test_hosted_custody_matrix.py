@@ -17,11 +17,13 @@ confirmation.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import signal
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -497,6 +499,9 @@ async def test_the_owner_stop_never_reaches_a_descendant_census(
     monkeypatch.setattr(os, "killpg", lambda pgid, signum: groups.append((pgid, signum)))
     monkeypatch.setattr(host_custody, "is_group_leader", lambda: leader)
     events: list[str] = []
+    monkeypatch.setattr(
+        host_custody, "_arm_exit_deadline", lambda bound: events.append(f"deadline {bound}"),
+    )
 
     class _Child:
         returncode: int | None = None
@@ -514,13 +519,85 @@ async def test_the_owner_stop_never_reaches_a_descendant_census(
     await host_custody._owner_stop(_Host(), _Child())
 
     assert groups == ([(0, signal.SIGTERM)] if leader else [])
-    assert events == ["child.kill", "host.close"]
+    assert events == ["deadline 30.0", "child.kill", "host.close"]
 
     reaped = _Child()
     reaped.returncode = 0
     events.clear()
     await host_custody._owner_stop(_Host(), reaped)
-    assert events == ["host.close"]
+    assert events == ["deadline 30.0", "host.close"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Windows job ends the tree with the Host")
+@pytest.mark.asyncio
+async def test_the_owner_stop_deadline_ends_a_teardown_that_outlasts_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver.session_host import host_custody
+
+    exits: list[int] = []
+    exited = threading.Event()
+
+    def record_exit(status: int) -> None:
+        exits.append(status)
+        exited.set()
+
+    monkeypatch.setattr(os, "_exit", record_exit)
+    monkeypatch.setattr(host_custody, "_OWNER_STOP_BOUND_S", 0.2)
+    monkeypatch.setattr(host_custody, "is_group_leader", lambda: False)
+
+    class _Host:
+        async def close(self) -> None:
+            return None
+
+    async def stop_then_teardown() -> None:
+        await host_custody._owner_stop(_Host(), None)
+        # run_host's finalizer, waiting on pipes a descendant never releases.
+        await asyncio.Event().wait()
+
+    teardown = asyncio.ensure_future(stop_then_teardown())
+    try:
+        assert await asyncio.to_thread(exited.wait, 10)
+    finally:
+        teardown.cancel()
+        await asyncio.gather(teardown, return_exceptions=True)
+    assert exits == [128 + signal.SIGTERM]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descendant cleanup")
+@pytest.mark.asyncio
+async def test_a_killed_child_is_reaped_while_a_descendant_holds_its_stdout(
+    tmp_path: Path,
+) -> None:
+    if sys.platform == "win32":
+        raise AssertionError("POSIX only")
+    from agent_remote_driver.session_host.host_custody import reap_child
+
+    marker = tmp_path / "descendant.pid"
+    script = (
+        "import subprocess, sys, time\n"
+        "held = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(marker)!r}, 'w').write(str(held.pid))\n"
+        "time.sleep(60)\n"
+    )
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not (marker.exists() and marker.read_text()):
+            assert time.monotonic() < deadline, "descendant did not start"
+            await asyncio.sleep(0.02)
+        started = time.monotonic()
+        await reap_child(child, grace=0.3)
+        assert child.returncode is not None
+        assert time.monotonic() - started < 5
+    finally:
+        if child.returncode is None:
+            child.kill()
+        if marker.exists() and marker.read_text():
+            with contextlib.suppress(OSError):
+                os.kill(int(marker.read_text()), signal.SIGKILL)
 
 
 

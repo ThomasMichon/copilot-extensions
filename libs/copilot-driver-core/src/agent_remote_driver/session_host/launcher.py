@@ -25,7 +25,6 @@ from agent_procutil.daemon_instances import (
 
 import argparse
 import asyncio
-import contextlib
 import json
 import os
 import secrets
@@ -52,6 +51,7 @@ from . import protocol as proto
 from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
 from .host import SessionHost
 from .host_custody import boot_id, created_start_token, install_owner_stop, is_group_leader
+from .host_custody import reap_child
 from .host_custody import pinned_identity, process_start_ticks
 from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
@@ -708,9 +708,7 @@ async def run_host(
             )
             child = sdk_child
         except BaseException:
-            if native_child.returncode is None:
-                native_child.kill()
-            await native_child.wait()
+            await reap_child(native_child)
             await finish_stderr_capture(native_child)
             raise
     state_path = Path(state_file) if state_file is not None else None
@@ -842,11 +840,7 @@ async def run_host(
                             await sdk_child.close()
                     finally:
                         try:
-                            if native_child.returncode is None:
-                                with contextlib.suppress(ProcessLookupError):
-                                    native_child.kill()
-                                with contextlib.suppress(ProcessLookupError):
-                                    await native_child.wait()
+                            await reap_child(native_child)
                         finally:
                             await finish_stderr_capture(native_child)
 

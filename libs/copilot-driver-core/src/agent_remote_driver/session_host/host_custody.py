@@ -23,6 +23,7 @@ import contextlib
 import os
 import signal
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -179,6 +180,52 @@ def is_group_leader() -> bool:
 
 # A stop that cannot finish ends the Host as an unhandled SIGTERM would have.
 _OWNER_STOP_BOUND_S = 30.0
+_SIGTERM_STATUS = 128 + signal.SIGTERM
+# How long a killed child's pipes may outlive its exit before the Host closes
+# its own ends of them.
+_CHILD_PIPE_GRACE_S = 5.0
+
+
+def _arm_exit_deadline(bound: float) -> threading.Timer:
+    """End the Host with SIGTERM's status unless it exits within ``bound``.
+
+    A daemon timer thread: it fires even while the loop is blocked, covers
+    the Host's whole teardown (``run_host``'s finalizer included), and dies
+    with the process when the Host exits first.
+    """
+    timer = threading.Timer(bound, os._exit, (_SIGTERM_STATUS,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+async def reap_child(child: Any, grace: float = _CHILD_PIPE_GRACE_S) -> None:
+    """Kill ``child`` if it still runs, then wait for its exit, not its pipes.
+
+    ``Process.wait()`` also waits for the child's pipes to close, which a
+    surviving descendant that inherited its stdout can postpone indefinitely.
+    After ``grace`` the Host closes its own ends of those pipes, which ends the
+    wait once the child's exit is known. A child already reaped is left as is.
+    """
+    if child.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        child.kill()
+    waiter = asyncio.ensure_future(child.wait())
+    try:
+        _done, pending = await asyncio.wait({waiter}, timeout=grace)
+        if pending:
+            close = getattr(getattr(child, "_transport", None), "close", None)
+            if callable(close):
+                with contextlib.suppress(Exception):
+                    close()
+            await asyncio.wait({waiter}, timeout=grace)
+    finally:
+        if waiter.done():
+            if not waiter.cancelled():
+                waiter.exception()
+        else:
+            waiter.cancel()
 
 
 def _kill_retained_child(child: Any) -> None:
@@ -196,6 +243,9 @@ def _kill_retained_child(child: Any) -> None:
 
 
 async def _owner_stop(host: Any, child: Any) -> None:
+    # The bound runs until the Host exits, not only through close(): the
+    # teardown after it waits on a child that its descendants may outlive.
+    _arm_exit_deadline(_OWNER_STOP_BOUND_S)
     # Never the Host's census-based child reap (its descendant walk signals
     # numeric pids that may have been reused): the group and the retained
     # child object are the whole tree this stop may reach.
@@ -206,9 +256,9 @@ async def _owner_stop(host: Any, child: Any) -> None:
             os.killpg(0, signal.SIGTERM)
     _kill_retained_child(child)
     try:
-        await asyncio.wait_for(asyncio.shield(host.close()), _OWNER_STOP_BOUND_S)
+        await asyncio.shield(host.close())
     except Exception:
-        os._exit(128 + signal.SIGTERM)
+        os._exit(_SIGTERM_STATUS)
 
 
 def install_owner_stop(host: Any, child: Any) -> Callable[[], None]:
