@@ -12,11 +12,18 @@ from typing import Any, BinaryIO, Iterator
 
 @contextmanager
 def discard_on_failure(output: Path, *, enabled: bool) -> Iterator[None]:
-    """Leave nothing behind when preparation of a just-created output directory fails."""
+    """Leave nothing behind when preparation of a just-created output directory fails.
+
+    An unconfirmed native cleanup means a child or its output workers may still use the directory,
+    so it is retained and the original failure propagates with its custody intact.
+    """
     created = output.stat()
     try:
         yield
     except BaseException as error:
+        if enabled and _cleanup_unconfirmed(error):
+            print(f"Failed preparation output is retained at {output} until native cleanup settles", file=sys.stderr)
+            raise
         if enabled and not procutil_module("scratch").remove_scratch(
             output, expected_directory_identity=(created.st_dev, created.st_ino),
         ):
@@ -25,6 +32,18 @@ def discard_on_failure(output: Path, *, enabled: bool) -> Iterator[None]:
                 raise OSError(message) from error
             print(message, file=sys.stderr)
         raise
+
+
+def _cleanup_unconfirmed(failure: BaseException) -> bool:
+    unconfirmed = procutil_module("owned_process").OwnedCleanupError
+    seen: set[int] = set()
+    link: BaseException | None = failure
+    while link is not None and id(link) not in seen:
+        if isinstance(link, unconfirmed):
+            return True
+        seen.add(id(link))
+        link = link.__cause__ or link.__context__
+    return False
 
 
 def procutil_module(name: str) -> ModuleType:

@@ -62,12 +62,15 @@ def prepare_frozen(
     output = output.resolve()
     processes.procutil_module("_daemon_instance_owner").mkdir_private(output)
     built = output / "inputs"
-    if not components or len(set(components)) != len(components) or not all(_NAME.fullmatch(n) for n in components):
-        raise ValueError("Invalid frozen application roster")
-    from standalone_python_artifacts import COMPONENTS
-    projects = tuple("standalone:" + n if n in COMPONENTS else n for n in components)
     published: dict[str, Any] = {"published_applications": True} if published_applications else {}
     with processes.discard_on_failure(output, enabled=published_applications):
+        if (
+            not components or len(set(components)) != len(components)
+            or not all(_NAME.fullmatch(n) for n in components)
+        ):
+            raise ValueError("Invalid frozen application roster")
+        from standalone_python_artifacts import COMPONENTS
+        projects = tuple("standalone:" + n if n in COMPONENTS else n for n in components)
         record = preparation.compose(
             repository, commit, main_head, built, projects=projects, deadline=deadline,
             **published,

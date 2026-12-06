@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from worktree_manager import harness_onboarding as onboarding
-from worktree_manager import bootstrap_harness, harness_state
+from worktree_manager import application_footprints, bootstrap_harness, harness_state, runtime_identity
 
 
 class NonpersistingWriter(ModuleType):
@@ -110,10 +110,10 @@ class BindingTest(unittest.TestCase):
         argv = ["--root", "r", "--srcroot", "s", "--source-checkout", "c", "--source-commit", "0" * 40,
                 "--stage", "--frozen-seeds", "1" * 40, "2" * 40]
         refused = ValueError("invalid install footprint selector")
-        with patch.object(onboarding.application_footprints, "install_footprint", side_effect=refused), \
-                patch.object(onboarding.runtime_identity, "running_application_slot",
+        with patch.object(application_footprints, "install_footprint", side_effect=refused), \
+                patch.object(runtime_identity, "running_application_slot",
                              side_effect=AssertionError("effect")), \
-                patch.object(onboarding.subprocess, "run", side_effect=AssertionError("producer")), \
+                patch.object(subprocess, "run", side_effect=AssertionError("producer")), \
                 patch.object(onboarding, "bind_companion", side_effect=AssertionError("binding")):
             with self.assertRaisesRegex(ValueError, "install footprint selector"):
                 onboarding.main(argv)
