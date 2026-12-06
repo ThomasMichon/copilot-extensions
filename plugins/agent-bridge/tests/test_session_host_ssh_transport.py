@@ -16,14 +16,21 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from ssh_manager import ConnectionManager, SSHConfig, SSHProfileResolutionError
+from ssh_manager import (
+    ConnectionManager,
+    SSHConfig,
+    SSHProfileResolutionError,
+    build_forward_ssh_args,
+)
 
 from agent_bridge.session_host.endpoints import (
     endpoint_from_ssh_config,
     forward_from_endpoint,
     ssh_config_from_endpoint,
 )
+from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 from agent_bridge.session_host.ssh_destination import (
+    NO_FORWARDING_OPTIONS,
     SshDestinationError,
     SshEndpointError,
     SshTransportError,
@@ -75,10 +82,12 @@ class _ScriptedManager:
         self.stderr = dict(stderr or {})
         self.connect_error = connect_error
         self.connected: list[tuple[str, Any]] = []
+        self.sources: list[Any] = []
         self.commands: list[tuple[str, str, bytes | None]] = []
 
     async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
         self.connected.append((name, forwards))
+        self.sources.append(source)
         if self.connect_error is not None:
             raise self.connect_error
 
@@ -349,7 +358,10 @@ async def test_unreachable_host_is_an_inconclusive_connection_error() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("sh") is None,
+    reason="needs a POSIX shell and POSIX file modes",
+)
 async def test_push_file_installs_private_file_atomically(tmp_path: Path) -> None:
     payload = tmp_path / "bundle.pyz"
     payload.write_bytes(b"bundle-bytes")
@@ -1250,3 +1262,235 @@ def test_changed_fields_compares_values_as_resolved(
     current: dict[str, str], changed: list[str],
 ) -> None:
     assert changed_fields(DESTINATION, current) == changed
+
+
+def _ssh_options(argv: list[str]) -> dict[str, str]:
+    """The ``-o key=value`` options of an ``ssh`` argv, first value winning."""
+    options: dict[str, str] = {}
+    for flag, value in zip(argv, argv[1:]):
+        if flag == "-o":
+            key, _sep, val = value.partition("=")
+            options.setdefault(key.casefold(), val)
+    return options
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rebuilt", [False, True], ids=["launch", "rebuilt"])
+async def test_only_the_control_master_clears_profile_forwardings(rebuilt: bool) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    if rebuilt:
+        transport = _rebuilt(manager)
+    else:
+        transport = _transport(manager, user="u", reverse_forwards=["4100:127.0.0.1:4100"])
+        transport.remote_dir = ssh_remote_dir(await transport.home_dir())
+    await transport.run("true")
+
+    # The private master (and every command multiplexed over it) clears any
+    # LocalForward/RemoteForward/DynamicForward its SSH profile would add.
+    assert {id(source) for source in manager.sources} == {id(manager.sources[0])}
+    master = manager.sources[0].get_ssh_config()
+    assert _ssh_options(ConnectionManager()._base_ssh_args(master))["clearallforwardings"] == "yes"
+    # The exported config, the endpoint and the forward/relay supervisor built
+    # from it keep their -L/-R forwards: ClearAllForwardings would drop them.
+    exported = transport.ssh_config()
+    endpoint = endpoint_from_ssh_config(
+        exported, 4242, 5555, kind="ssh",
+        reverse_forwards=transport.reverse_forwards(), extra=transport.endpoint_extra(),
+    )
+    supervisor = build_forward_ssh_args(
+        ssh_config_from_endpoint(endpoint), 5555, 4242,
+        reverse_forwards=transport.reverse_forwards(),
+    )
+    assert "-L" in supervisor and "-R" in supervisor
+    for argv in (ConnectionManager()._base_ssh_args(exported), supervisor):
+        assert "clearallforwardings" not in _ssh_options(argv)
+    assert all(key not in json.dumps(endpoint) for key in NO_FORWARDING_OPTIONS)
+
+
+def _lost_connections() -> list[Any]:
+    """ssh failures ssh-manager returns as a result instead of raising."""
+    return [
+        pytest.param(255, "", id="exit-255"),
+        pytest.param(1, "Connection reset by peer", id="reset"),
+        pytest.param(1, "client_loop: send disconnect: Broken pipe", id="broken-pipe"),
+        pytest.param(1, "Connection timed out during banner exchange", id="banner-timeout"),
+        pytest.param(None, "", id="no-exit-code"),
+        pytest.param("0", "", id="string-exit-code"),
+        pytest.param(True, "", id="bool-exit-code"),
+    ]
+
+
+class _LostConnectionManager(_ScriptedManager):
+    """ssh-manager double whose every command returns an ``ssh`` failure."""
+
+    def __init__(self, exit_code: object, stderr: str) -> None:
+        super().__init__()
+        self.exit_code = exit_code
+        self.failure = f"{stderr} {_SECRET_STDERR}"
+
+    async def exec_command(
+        self, name: str, command: str, *, timeout: float = 60.0,
+        input_bytes: bytes | None = None,
+    ) -> SimpleNamespace:
+        self.commands.append((name, command, input_bytes))
+        return SimpleNamespace(
+            exit_code=self.exit_code, stdout=_SECRET_STDOUT, stderr=self.failure,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("exit_code", "stderr"), _lost_connections())
+async def test_a_returned_ssh_failure_is_a_lost_connection_never_an_answer(
+    tmp_path: Path, exit_code: object, stderr: str,
+) -> None:
+    manager = _LostConnectionManager(exit_code, stderr)
+    transport = _transport(manager)
+    operations = [
+        *(await _operations(transport, tmp_path)),
+        lambda: _rebuilt(manager).run("true", timeout=5),
+    ]
+
+    for operation in operations:
+        before = len(manager.commands)
+        # Never "no such file", "remote error" or a failed home check: the
+        # command's own answer is unknown, so the result is inconclusive.
+        with pytest.raises(SshTransportError, match="lost its SSH connection") as caught:
+            await operation()
+        assert isinstance(caught.value, ConnectionError)
+        _assert_value_free(caught.value)
+        # The command ran once and was not replayed.
+        assert len(manager.commands) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_remote_command_failure_is_still_the_commands_answer() -> None:
+    manager = _ScriptedManager({"false": (1, "")}, stderr={"false": "permission denied"})
+
+    assert await _transport(manager).run("false") == (1, "", "permission denied")
+
+
+@pytest.mark.asyncio
+async def test_an_unencodable_script_fails_inside_the_bounded_operation() -> None:
+    manager = _ScriptedManager()
+
+    with pytest.raises(SshTransportError, match="command failed") as caught:
+        await _transport(manager).run_script(f"echo {_SECRET_FAILURE} \udc80")
+    _assert_value_free(caught.value)
+    assert manager.connected == [] and manager.commands == []
+
+
+class _SlowCleanupManager(_ScriptedManager):
+    """ssh-manager double that, like ``_terminate_process_tree``, shields the
+    reaping of a cancelled ``ssh`` and re-raises only once it is done."""
+
+    CLEANUP = 0.5
+
+    def __init__(self) -> None:
+        super().__init__({"$HOME": HOME_REPLY})
+        self.reaped = 0
+
+    async def _reap(self) -> None:
+        await asyncio.sleep(self.CLEANUP)
+        self.reaped += 1
+
+    async def exec_command(
+        self, name: str, command: str, *, timeout: float = 60.0,
+        input_bytes: bytes | None = None,
+    ) -> SimpleNamespace:
+        self.commands.append((name, command, input_bytes))
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cleanup = asyncio.ensure_future(self._reap())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    pass
+            raise
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_holds_while_a_cancelled_ssh_is_reaped(tmp_path: Path) -> None:
+    manager = _SlowCleanupManager()
+    transport = _transport(manager)
+    loop = asyncio.get_running_loop()
+
+    for operation in await _operations(transport, tmp_path, timeout=0.2):
+        started = loop.time()
+        with pytest.raises(SshTransportError, match="timed out") as caught:
+            await operation()
+        # Back at the deadline, not after the 0.5 s reap.
+        assert loop.time() - started < 0.2 + 0.15
+        _assert_value_free(caught.value)
+    # At least the last reap is still running in the background.
+    assert len(manager.commands) == 5 and manager.reaped < 5
+    assert transport._cleanup.pending >= 1
+
+    # The transport owns the unfinished cleanup and finishes it on close.
+    await transport.aclose(timeout=5)
+    assert manager.reaped == 5
+    assert transport._cleanup.pending == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_propagates_while_a_cancelled_ssh_is_reaped() -> None:
+    manager = _SlowCleanupManager()
+    transport = _transport(manager)
+    task = asyncio.create_task(transport.run("true", timeout=30))
+    await asyncio.sleep(0.05)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert loop.time() - started < 0.15
+    assert transport._cleanup.pending == 1
+    await transport.aclose(timeout=5)
+    assert manager.reaped == 1
+
+
+@pytest.mark.asyncio
+async def test_cleanup_outliving_its_close_bound_is_kept_until_it_settles() -> None:
+    cleanup = DeferredCleanup()
+    finished = asyncio.Event()
+
+    async def slow() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            reap = asyncio.ensure_future(asyncio.sleep(0.3))
+            while not reap.done():
+                try:
+                    await asyncio.shield(reap)
+                except asyncio.CancelledError:
+                    pass
+            finished.set()
+            raise
+
+    with pytest.raises(TimeoutError):
+        await cleanup.within(slow(), 0.05)
+    await cleanup.aclose(timeout=0.05)
+    assert not finished.is_set()
+    # Still referenced (and still running) after the bounded close.
+    await asyncio.wait_for(finished.wait(), 2)
+    await asyncio.sleep(0)
+    assert cleanup.pending == 0
+
+
+@pytest.mark.asyncio
+async def test_within_returns_results_and_raises_errors_unchanged() -> None:
+    cleanup = DeferredCleanup()
+
+    async def answer() -> int:
+        return 42
+
+    async def fail() -> None:
+        raise LookupError("boom")
+
+    assert await cleanup.within(answer(), 1) == 42
+    with pytest.raises(LookupError):
+        await cleanup.within(fail(), 1)
+    assert cleanup.pending == 0

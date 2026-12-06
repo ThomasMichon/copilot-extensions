@@ -29,15 +29,22 @@ Paths: every far-side path is absolute and normalized
 values (home, machine id) are validated exactly as printed; only one
 documented trailing ``/`` on the home is dropped.
 
-Failures: each public operation runs under one deadline covering profile
-resolution, connection, rebuild verification, file reads and the command.
-Any connection, command, timeout or OS failure becomes a value-free
-:class:`~.ssh_destination.SshTransportError` (an inconclusive
-``ConnectionError``) with no chained exception; ``CancelledError`` always
-propagates.
+Failures: each public operation runs under one deadline covering argument
+encoding, profile resolution, connection, rebuild verification, file reads
+and the command. Any connection, command, encoding, timeout or OS failure
+becomes a value-free :class:`~.ssh_destination.SshTransportError` (an
+inconclusive ``ConnectionError``) with no chained exception; that includes an
+``ssh`` failure ssh-manager returns as a result instead of raising (exit 255,
+or a dropped connection, see ``is_transient_ssh_failure``), which is never
+read as the far-side command's answer and never replayed. ``CancelledError``
+always propagates. The deadline holds even while ssh-manager reaps a
+cancelled ``ssh`` process: that cleanup is handed to the transport's
+:class:`~.deferred_cleanup.DeferredCleanup` and finished by :meth:`aclose`.
 
 Lifetime: the transport's private ControlMaster only carries short control
-commands (bundle copy, preflight, authority reads). A Host launched under
+commands (bundle copy, preflight, authority reads), and it clears every
+forwarding its SSH profile would add (``ClearAllForwardings=yes``). A Host
+launched under
 ``setsid nohup ... &`` survives the launching channel, and its ``-L`` forward
 and credential-relay supervisors run as their own ``ssh -N`` processes with
 multiplexing forced off (``ControlMaster=no``, ``ControlPath=none``), so
@@ -56,8 +63,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from remote_login_shell import POSIX_LOGIN_SHELLS
-from ssh_manager import ConnectionManager, SSHConfig, SSHProfileSource, get_default_manager
+from ssh_manager import (
+    ConnectionManager,
+    SSHConfig,
+    SSHProfileSource,
+    get_default_manager,
+    is_transient_ssh_failure,
+)
 
+from .deferred_cleanup import CLOSE_TIMEOUT, DeferredCleanup
 from .ssh_destination import (
     MACHINE_ID_KEY,
     PinnedProfileSource,
@@ -133,6 +147,10 @@ class SshRemoteError(RuntimeError):
 _OWN_ERRORS = (SshDestinationError, SshRemoteError)
 
 
+class _ConnectionLost(Exception):
+    """ssh-manager returned an ``ssh`` failure as a command result."""
+
+
 class MeshSshTransport:
     """OpenSSH :class:`RemoteTransport` into one machine-mesh SSH alias."""
 
@@ -179,6 +197,7 @@ class MeshSshTransport:
             raise ValueError("mesh SSH Session Host reverse forwards must be relay specs")
         self._home_dir: str | None = None
         self._machine_id: str | None = None
+        self._cleanup = DeferredCleanup()
         #: Launch directory, recorded in the endpoint for restart-time spawners.
         self.remote_dir: str | None = None
 
@@ -199,9 +218,11 @@ class MeshSshTransport:
         or, for a rebuilt transport, no longer reaches the recorded machine
         (checked once, before the first command, within the same deadline),
         and :class:`SshTransportError` when the connection or command fails
-        or the deadline passes.
+        or the deadline passes. An ``ssh`` failure that ssh-manager returns as
+        a result (exit 255, or a nonzero exit with a dropped-connection
+        message) is such a connection failure, not the command's own answer.
         """
-        return await _bounded(
+        return await self._bounded(
             "command", timeout,
             lambda deadline: self._run_until(command, deadline, input_bytes=input_bytes),
         )
@@ -225,16 +246,38 @@ class MeshSshTransport:
         )
         if getattr(result, "timed_out", False):
             raise TimeoutError
-        return result.exit_code, result.stdout, result.stderr
+        exit_code = getattr(result, "exit_code", None)
+        # ssh's own failures (exit 255, a reset or dropped connection) come
+        # back as a result; they say nothing about the far-side command.
+        if type(exit_code) is not int or is_transient_ssh_failure(result):
+            raise _ConnectionLost
+        stdout = getattr(result, "stdout", "")
+        stderr = getattr(result, "stderr", "")
+        return (
+            exit_code,
+            stdout if isinstance(stdout, str) else "",
+            stderr if isinstance(stderr, str) else "",
+        )
 
     async def run_script(
         self, script: str, *, timeout: float = 60.0,
     ) -> tuple[int, str, str]:
-        """Run a POSIX shell script fed over stdin rather than argv."""
-        return await self.run("sh -s", timeout=timeout, input_bytes=script.encode())
+        """Run a POSIX shell script fed over stdin rather than argv.
+
+        The script is encoded inside the operation's deadline, so a script
+        that cannot be encoded fails like any other command (value-free).
+        """
+        async def body(deadline: float) -> tuple[int, str, str]:
+            return await self._run_until("sh -s", deadline, input_bytes=script.encode())
+
+        return await self._bounded("command", timeout, body)
 
     async def path_exists(self, remote_path: str, *, timeout: float = _PATH_TIMEOUT) -> bool:
-        """Whether ``remote_path`` (absolute, normalized) is a regular file."""
+        """Whether ``remote_path`` (absolute, normalized) is a regular file.
+
+        A connection failure raises :class:`SshTransportError`; it is never
+        reported as a missing file.
+        """
         path = checked_remote_path(remote_path)
         _rc, out, _err = await self.run(
             f"test -f {shlex.quote(path)} && echo __EXISTS__ || true",
@@ -260,7 +303,7 @@ class MeshSshTransport:
             await self._pin_destination()
             return await self._read_home(deadline)
 
-        return await _bounded("home check", timeout, body)
+        return await self._bounded("home check", timeout, body)
 
     async def _read_home(self, deadline: float) -> str:
         """Read the far-side home and machine id; verify them when rebuilt.
@@ -333,7 +376,7 @@ class MeshSshTransport:
             payload = await asyncio.to_thread(Path(local_path).read_bytes)
             return await self._run_until(command, deadline, input_bytes=payload)
 
-        rc, _out, err = await _bounded("bundle copy", timeout, body)
+        rc, _out, err = await self._bounded("bundle copy", timeout, body)
         if rc != 0:
             raise SshRemoteError(
                 f"mesh Session Host bundle copy failed ({remote_failure(rc, err)})"
@@ -367,6 +410,46 @@ class MeshSshTransport:
     def reverse_forwards(self) -> list[str]:
         return list(self._reverse_forwards)
 
+    async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> None:
+        """Finish cleanup that operations abandoned at their deadline.
+
+        Bounded by ``timeout``; cleanup still running afterwards stays
+        referenced until it settles. The transport's ControlMaster is left to
+        ssh-manager, as before.
+        """
+        await self._cleanup.aclose(timeout)
+
+    async def _bounded(
+        self, what: str, timeout: float, body: Callable[[float], Awaitable[_T]],
+    ) -> _T:
+        """Run ``body(deadline)`` under one ``timeout``; normalize every failure.
+
+        This module's own errors pass through unchanged; any other exception --
+        ssh-manager ``ConnectionError``/``RuntimeError``, ``OSError``, an
+        encoding error, a timeout, an ``ssh`` failure returned as a result --
+        becomes a value-free :class:`SshTransportError` raised outside the
+        handler, so neither ``__cause__`` nor ``__context__`` carries the
+        original (whose message can hold the login user, host or raw ``ssh``
+        output). The caller gets control back at the deadline even while
+        ssh-manager is still reaping a cancelled ``ssh`` process; that cleanup
+        is tracked for :meth:`aclose`. ``CancelledError`` is a
+        ``BaseException`` and always propagates.
+        """
+        budget = max(timeout, 0.0)
+        outcome = "failed"
+        try:
+            deadline = asyncio.get_running_loop().time() + budget
+            return await self._cleanup.within(body(deadline), budget)
+        except _OWN_ERRORS:
+            raise
+        except _ConnectionLost:
+            outcome = "lost its SSH connection"
+        except (TimeoutError, asyncio.TimeoutError):
+            outcome = "timed out"
+        except Exception:  # noqa: BLE001 -- normalized below, never chained
+            pass
+        raise SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
+
 
 def parse_home_reply(out: object) -> tuple[str, str] | None:
     """``(home, machine_id)`` lines exactly as the far side printed them.
@@ -391,32 +474,6 @@ def parse_home_reply(out: object) -> tuple[str, str] | None:
 def _remaining(deadline: float) -> float:
     """Seconds left before ``deadline`` (event-loop time), never negative."""
     return max(deadline - asyncio.get_running_loop().time(), 0.0)
-
-
-async def _bounded(
-    what: str, timeout: float, body: Callable[[float], Awaitable[_T]],
-) -> _T:
-    """Run ``body(deadline)`` under one ``timeout``; normalize every failure.
-
-    This module's own errors pass through unchanged; any other exception --
-    ssh-manager ``ConnectionError``/``RuntimeError``, ``OSError``, a timeout
-    -- becomes a value-free :class:`SshTransportError` raised outside the
-    handler, so neither ``__cause__`` nor ``__context__`` carries the original
-    (whose message can hold the login user, host or raw ``ssh`` output).
-    ``CancelledError`` is a ``BaseException`` and always propagates.
-    """
-    budget = max(timeout, 0.0)
-    deadline = asyncio.get_running_loop().time() + budget
-    outcome = "failed"
-    try:
-        return await asyncio.wait_for(body(deadline), timeout=budget)
-    except _OWN_ERRORS:
-        raise
-    except (TimeoutError, asyncio.TimeoutError):
-        outcome = "timed out"
-    except Exception:  # noqa: BLE001 -- normalized below, never chained
-        pass
-    raise SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
 
 
 def ssh_token(value: object) -> bool:

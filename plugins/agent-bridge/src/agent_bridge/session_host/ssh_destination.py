@@ -49,6 +49,10 @@ _MACHINE_ID = re.compile(r"[0-9a-f]{32}")
 _PIN_OPTIONS = (("hostname", "HostName"), ("port", "Port"), ("hostkeyalias", "HostKeyAlias"))
 _TOKEN = re.compile(r"[^\s\x00-\x1f\x7f]+")
 _CASELESS_KEYS = frozenset({"hostname", "hostkeyalias"})
+#: ``-o`` options for a connection that must carry no forwarding at all.
+#: OpenSSH applies ``ClearAllForwardings`` to command-line ``-L``/``-R`` too,
+#: so it is never set on a config that feeds a forward or relay supervisor.
+NO_FORWARDING_OPTIONS = {"ClearAllForwardings": "yes"}
 
 
 class SshDestinationError(ConnectionError):
@@ -228,6 +232,13 @@ def pin_options(destination: Mapping[str, str]) -> dict[str, str]:
 class PinnedProfileSource:
     """A config source that resolves once and enforces the pinned destination.
 
+    It feeds only the transport's own ControlMaster and multiplexed commands,
+    so its config also clears every forwarding the SSH profile would add
+    (:data:`NO_FORWARDING_OPTIONS`): a profile ``LocalForward``,
+    ``RemoteForward`` or ``DynamicForward`` must not ride the control master.
+    The transport's exported config (:func:`pinned_config`), which ``-L``
+    forwards and relay supervisors use, does not carry that option.
+
     ``expected`` is the destination recorded at launch (``None`` while
     launching). ``require_expected`` marks a transport rebuilt from an endpoint:
     there, a missing or malformed record is itself inconclusive. A resolution
@@ -301,7 +312,8 @@ class PinnedProfileSource:
                     f"Session Host machine (changed: {', '.join(changed)})"
                 )
         self.destination = destination
-        return pinned_config(config, destination)
+        pinned = pinned_config(config, destination)
+        return replace(pinned, extra_options={**pinned.extra_options, **NO_FORWARDING_OPTIONS})
 
 
 def pinned_config(config: SSHConfig, destination: Mapping[str, Any]) -> SSHConfig:
