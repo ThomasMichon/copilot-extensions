@@ -1331,7 +1331,7 @@ def dispatch_native_setup(
     payload, installation, project = materialized_dispatch
     inputs = area / "foundation-source" / "libs"
     for name in PACKAGES:
-        shutil.copytree(REPOSITORY / "libs" / name, inputs / name, ignore=lambda _path, names: {
+        shutil.copytree(payload / "libs" / name, inputs / name, ignore=lambda _path, names: {
             name for name in names if name in GENERATED
             or name.endswith((".egg-info", ".dist-info", ".pyc", ".pyo"))
         })
@@ -1354,6 +1354,38 @@ def dispatch_native_setup(
         root, payload, installation, project, source=inputs / "update-driver",
     ) + (["-Wait"] if os.name == "nt" else ["--wait"])
     return env, adapter, before, root, diagnostic, command
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows cold caller log ownership")
+def test_dispatch_cold_caller_creates_private_logs_before_native_launch(
+    materialized_dispatch: OwningPayload, area: Path,
+) -> None:
+    env, _adapter, _before, root, diagnostic, command = dispatch_native_setup(
+        materialized_dispatch, area,
+    )
+    launcher = (
+        area / "foundation-source/libs/agent-procutil/src/agent_procutil/native_bootstrap_launch.ps1"
+    )
+    launcher.write_text("""
+. (Join-Path $PSScriptRoot 'private_paths.ps1')
+function Start-CENativeBootstrapProcess {
+    param($Script, $Arguments, $WorkingDirectory, $LogPath, $BudgetSeconds)
+    Test-CEPrivatePath ([IO.Path]::GetDirectoryName($LogPath))
+    Test-CEPrivatePath $LogPath -File
+    Test-CEPrivatePath $Arguments[6] -File
+    throw 'fixture-private-logs-admitted'
+}
+""", encoding="utf-8")
+    result = subprocess.run(
+        command, env=env, cwd=materialized_dispatch[2],
+        capture_output=True, text=True, timeout=60, **no_window_kwargs(),
+    )
+    assert result.returncode != 0
+    assert "fixture-private-logs-admitted" in result.stderr, result.stdout + result.stderr + diagnostic()
+    assert len(list(root.glob("first-use-*.log"))) == 1
+    assert len(list(root.glob("process-first-use-*.log"))) == 1
+    assert not list(root.glob("bootstrap/*"))
+    assert not (root / "queue.sqlite3").exists()
 
 
 def test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive(
@@ -1380,6 +1412,11 @@ def test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive(
     assets = runpy.run_path(str(REPOSITORY / "tools/daemon_lifecycle_assets.py"))
     lifecycle_archive = cast(Callable[[Path], bytes], assets["lifecycle_archive"])
     env, adapter, *_rest = dispatch_native_setup(materialized_dispatch, area)
+    for suffix in ("ps1", "sh"):
+        name = f"installer-engine.{suffix}"
+        assert (
+            area / "foundation-source/libs/update-driver/scripts" / name
+        ).read_bytes() == (REPOSITORY / "libs/installer-engine" / name).read_bytes()
     if os.name == "nt":
         assert adapter.parent == area / "powershell-modules"
         assert env["PSModulePath"] == str(adapter.parent)

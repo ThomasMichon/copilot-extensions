@@ -387,9 +387,15 @@ if ($Mode -ceq 'launch') {
     } else { . (Join-Path $processOwner 'native_daemon.ps1') }
     New-NativeExecutionDirectory -Root $Root
     $log = Join-Path $Root ('first-use-' + [Guid]::NewGuid().ToString('N') + '.log')
-    [IO.File]::Open($log, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read).Dispose()
     $diagnosticLog = Join-Path $Root ('process-' + [IO.Path]::GetFileName($log))
-    [IO.File]::Open($diagnosticLog, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read).Dispose()
+    foreach ($path in @($log, $diagnosticLog)) {
+        if ($null -ne $cold -and $cold.supported) {
+            $stream = Open-CEPrivateFile $path
+            $stream.Dispose()
+        } else {
+            [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read).Dispose()
+        }
+    }
     $launch = @{
         Script=$PSCommandPath; Arguments=@(
         $Root, $Payload, $RuntimeRoot, $Project, 'owner', $source, $log, $ServiceMode, $InstallerAction

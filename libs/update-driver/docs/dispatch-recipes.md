@@ -2,15 +2,18 @@
 
 ## Current qualification boundary
 
-[Run 47543277465](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47543277465)
-at `3f52c2b0ffec8454613f662d1fc645c405e88992` completed with 16 selected
-successes and eight failures; 81 unrelated jobs were skipped. It is not native
-acceptance. That source reached an unprepared Windows daemon-lease boundary
-and a Linux mismatch between the acquired interpreter and the installer's
-declared helper. The Linux prerequisite owner now prepares the declared helper.
-Windows now has an explicit finite native launch path over the shared
-[bootstrap receiver](../../agent-procutil/docs/native-bootstrap.md).
-These corrections still require a fresh complete native result.
+[Run 47644948092](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47644948092)
+at `9cbcd9d5558a8b513a37fddf9b1bda471e825fcf` completed with 16 selected
+successes and eight failures. It is not native acceptance. The inspected original
+Windows case rejected a diagnostic file created with default token ownership;
+the cold caller now creates both logs through the shared private-file owner,
+without relaxing existing-path checks. A focused actual-front-door control
+reproduces the refusal before that correction and passes afterward.
+The inspected original Linux case completed its ordinary request with a failed
+exact CPython 3.11.18 prerequisite lookup. The canonical pinned UV catalog now
+includes that version; the former catalog stopped at 3.11.16. Qualification
+copies its foundation from the materialized payload, not stale developer helper
+copies. These corrections still require a fresh complete native result.
 
 The cold Windows first-use and foundation owners retain separate instances,
 original absolute deadlines and the canonical bounded-child capture owner.
