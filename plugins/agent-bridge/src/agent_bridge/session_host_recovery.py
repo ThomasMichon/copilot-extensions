@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import time
 from collections.abc import Callable
@@ -219,7 +220,7 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             if deadline - loop.time() <= 0:
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.warning(
                     "Startup Session Host reattach budget exhausted before %s",
                     rec.session_id,
@@ -241,7 +242,7 @@ class _SessionHostRecoveryMixin:
                 continue
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                self._reap_host_record(rec, plan.reason)
+                self._reap_if_current(rec, plan.reason)
                 continue
             if claim_hosts and not self._claim_host_record(rec):
                 # A live different generation still owns this record -- do not
@@ -269,12 +270,12 @@ class _SessionHostRecoveryMixin:
                 # A live host with no adoptable session -- ended out from under
                 # it (its row was deleted) or a pre-#1786 orphan. Reap it rather
                 # than leak the host + child forever.
-                self._reap_host_record(rec, "no adoptable session on reattach")
+                self._reap_if_current(rec, "no adoptable session on reattach")
                 continue
 
             remaining = deadline - loop.time()
             if remaining <= 0:
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.warning(
                     "Startup Session Host reattach budget exhausted before %s",
                     rec.session_id,
@@ -288,7 +289,7 @@ class _SessionHostRecoveryMixin:
             # is safe -- no `await` happens between them) and leave the session
             # for resume_session (or a later reconciliation pass) to finish.
             if session._lifecycle_lock.locked():
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.info(
                     "Skipping startup reattach for %s: an in-flight "
                     "resume/lifecycle operation already owns it",
@@ -324,7 +325,7 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             except asyncio.TimeoutError:
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.warning(
                     "Startup Session Host reattach timed out for %s after %.1fs",
                     rec.session_id, remaining,
@@ -401,8 +402,7 @@ class _SessionHostRecoveryMixin:
                 log.warning("Indexed mesh Session Host record for %s is malformed (%s); "
                             "holding it", session.session_id, type(exc).__name__)
                 log.debug("Malformed mesh Session Host record detail", exc_info=True)
-                self._remote_recovery_skipped.discard(session.session_id)
-                self._remote_recovery_inconclusive.add(session.session_id)
+                self._hold_inspected(existing, session.session_id)
                 continue
             cs_target = None
             container_target = (
@@ -520,8 +520,7 @@ class _SessionHostRecoveryMixin:
             )
             for task in pending:
                 for session, existing in task_entries[task]:
-                    if self._indexes_inspected_launch(session.session_id, existing):
-                        self._remote_recovery_inconclusive.add(session.session_id)
+                    self._hold_inspected(existing, session.session_id, discard_skipped=False)
 
         recovered = 0
         for task in done:
@@ -533,8 +532,10 @@ class _SessionHostRecoveryMixin:
                     exc_info=True,
                 )
                 for session, existing in task_entries[task]:
-                    if self._indexes_inspected_launch(session.session_id, existing):
-                        self._remote_recovery_skipped.add(session.session_id)
+                    self._hold_if_current(
+                        session.session_id, existing,
+                        functools.partial(self._remote_recovery_skipped.add, session.session_id),
+                    )
                 continue
             for session, existing, status, record in results:
                 try:
@@ -545,8 +546,7 @@ class _SessionHostRecoveryMixin:
                 except Exception as exc:
                     log.warning("Could not apply remote Session Host recovery for %s (%s); "
                                 "holding it", session.session_id, type(exc).__name__)
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    self._remote_recovery_inconclusive.add(session.session_id)
+                    self._hold_inspected(existing, session.session_id)
         return recovered
 
     async def _try_reattach_live_host(self, session: Session) -> bool:

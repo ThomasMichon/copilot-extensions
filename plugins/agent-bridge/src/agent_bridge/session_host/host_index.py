@@ -24,8 +24,8 @@ import os
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,7 @@ from zdd.claims import ClaimConflict, decide_acquire
 
 from .host_inventory import HostInventory, HostInventoryError
 
-__all__ = ["ClaimConflict", "HostIndex", "HostRecord", "launch_identity"]
+__all__ = ["ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "launch_identity"]
 
 _LAUNCH_FIELDS = ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
 
@@ -44,6 +44,20 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
     if record is None:
         return None
     return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
+
+
+class HostIndexFenceError(RuntimeError):
+    """A launch-fenced index mutation was not admitted; nothing was changed.
+
+    ``reason`` is one of ``lock`` (the cross-process lock timed out),
+    ``read`` (fresh durable state could not be read), ``superseded`` (the
+    expected launch is no longer indexed) or ``flush`` (the durable write
+    failed). The message is value-free.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Session Host index fence not admitted ({reason})")
+        self.reason = reason
 
 
 @dataclass
@@ -360,6 +374,86 @@ class HostIndex:
             self._flush(remaining)
             self._records = remaining
         return True
+
+    def fenced_launch(
+        self,
+        session_id: str,
+        expected: HostRecord | None,
+        *,
+        retire: bool = False,
+        replacement: HostRecord | None = None,
+        allow_absent: bool = False,
+        apply: Callable[[], object] | None = None,
+    ) -> None:
+        """Apply one launch-bound mutation against FRESH durable state.
+
+        Under the cross-process lock, re-read the durable records (never this
+        process's cache) and admit the mutation only while the session's
+        launch identity equals ``expected``'s (``None``: still no record).
+        With ``allow_absent`` an already-retired launch is admitted too. An
+        admitted ``retire`` or ``replacement`` (which keeps the current
+        record's ownership and resume flag) is flushed first; only then does
+        ``apply`` run, still under the lock, so it must not await or re-enter
+        this index. Every failure raises :class:`HostIndexFenceError` with
+        nothing changed and ``apply`` not run.
+        """
+        if replacement is not None and replacement.session_id != session_id:
+            raise ValueError("replacement record is for a different session")
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._locked_index())
+            except (AlreadyRunningError, OSError):
+                raise HostIndexFenceError("lock") from None
+            self._fenced_apply(
+                session_id, expected, retire=retire, replacement=replacement,
+                allow_absent=allow_absent, apply=apply,
+            )
+
+    def _fenced_apply(
+        self,
+        session_id: str,
+        expected: HostRecord | None,
+        *,
+        retire: bool,
+        replacement: HostRecord | None,
+        allow_absent: bool,
+        apply: Callable[[], object] | None,
+    ) -> None:
+        try:
+            self._load_or_raise()
+        except (OSError, ValueError, AttributeError, TypeError):
+            raise HostIndexFenceError("read") from None
+        current = self._records.get(session_id)
+        same = launch_identity(current) == launch_identity(expected)
+        if not same and not (allow_absent and current is None):
+            raise HostIndexFenceError("superseded")
+        remaining: dict[str, HostRecord] | None = None
+        if replacement is not None:
+            stored = replacement
+            if current is not None:
+                stored = replace(
+                    replacement,
+                    owner_generation=current.owner_generation,
+                    owner_pid=current.owner_pid,
+                    resume_on_reattach=current.resume_on_reattach,
+                )
+            remaining = {**self._records, session_id: stored}
+        elif retire and current is not None:
+            remaining = {sid: r for sid, r in self._records.items() if sid != session_id}
+        if remaining is not None:
+            try:
+                self._flush(remaining)
+            except (OSError, TypeError, ValueError):
+                raise HostIndexFenceError("flush") from None
+            if replacement is not None:
+                # Committed: the caller's record now carries the same ownership.
+                replacement.owner_generation = stored.owner_generation
+                replacement.owner_pid = stored.owner_pid
+                replacement.resume_on_reattach = stored.resume_on_reattach
+                remaining[session_id] = replacement
+            self._records = remaining
+        if apply is not None:
+            apply()
 
     @contextmanager
     def retiring_current(self, expected: HostRecord) -> Iterator[bool]:

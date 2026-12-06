@@ -80,26 +80,41 @@ def _drop_reclaimed_lock(manager: SessionManager, session: Session) -> None:
 def _apply_live(
     manager: SessionManager, session: Session, existing: Any, record: Any,
 ) -> int:
-    index = manager._host_index
-    assert index is not None
+    from .session_host_launch_fence import LaunchFencePendingError
+
     sid = session.session_id
+
+    def hold() -> None:
+        manager._remote_recovery_inconclusive.add(sid)
+
+    try:  # A late outcome must not touch the target lock either.
+        manager._fence_launch(sid, existing)
+    except LaunchFencePendingError as exc:
+        if not exc.superseded:
+            raise
+        _late(sid)
+        return 0
     try:
         pre_held = _reclaim_target_lock(manager, session)
     except Exception as exc:
-        if index.holds_launch(sid, existing):
-            manager._remote_recovery_inconclusive.add(sid)
+        if manager._hold_if_current(sid, existing, hold):
             log.warning("Live remote Session Host authority for %s could not "
                         "reclaim target ownership (%s)", sid, type(exc).__name__)
-        else:
-            _late(sid)
         return 0
-    if not index.apply_if_current(sid, existing, record):
+
+    def settle() -> None:
+        manager._remote_recovery_inconclusive.discard(sid)
+        manager._remote_recovery_skipped.discard(sid)
+
+    try:
+        manager._fence_launch(sid, existing, replacement=record, apply=settle)
+    except LaunchFencePendingError as exc:
+        if not exc.superseded:
+            raise  # Unproven either way: keep the reclaimed lock; the caller holds.
         if pre_held is False:
             _drop_reclaimed_lock(manager, session)
         _late(sid)
         return 0
-    manager._remote_recovery_inconclusive.discard(sid)
-    manager._remote_recovery_skipped.discard(sid)
     return 1 if existing is None else 0
 
 
@@ -107,27 +122,40 @@ async def _apply_absent(
     manager: SessionManager, session: Session, existing: Any, status: str,
     handles: LaunchHandles,
 ) -> None:
-    index = manager._host_index
-    assert index is not None
+    from .session_host_launch_fence import LaunchFencePendingError
+
     sid = session.session_id
-    if not index.apply_if_current(sid, existing, None):
+    unchanged = False
+
+    def settle() -> None:
+        # Admitted: the inspected launch is retired durably, and its
+        # session-keyed state is released under the same fence.
+        nonlocal unchanged
+        manager._release_container_lock(sid)
+        manager._release_unprotected_codespace_lock(sid)
+        manager._set_container_launch_pending(sid, False)
+        manager._remote_recovery_inconclusive.discard(sid)
+        manager._remote_recovery_skipped.discard(sid)
+        if existing is None:
+            return
+        manager._disconnected_reattach_failures.pop(sid, None)
+        unchanged = _same_handles(capture_launch_handles(manager, sid), handles)
+        if not unchanged:
+            # Detached under the fence: a replacement's handles stay installed.
+            manager._detach_launch_handles(sid, *handles)
+
+    try:
+        manager._fence_launch(sid, existing, retire=True, apply=settle)
+    except LaunchFencePendingError as exc:
+        if not exc.superseded:
+            raise
         _late(sid)
         return
-    # Admitted: the inspected launch is retired durably. Everything below the
-    # await belongs to that launch alone, so release the session-keyed state
-    # first, with no await in between.
-    manager._release_container_lock(sid)
-    manager._release_unprotected_codespace_lock(sid)
-    manager._set_container_launch_pending(sid, False)
-    manager._remote_recovery_inconclusive.discard(sid)
-    manager._remote_recovery_skipped.discard(sid)
     if existing is None:
         return
-    manager._disconnected_reattach_failures.pop(sid, None)
-    if _same_handles(capture_launch_handles(manager, sid), handles):
-        # Still the inspected launch's handles: the ordinary teardown detaches
-        # them before its first await, so a replacement installed meanwhile
-        # is never touched.
+    if unchanged:
+        # Nothing awaited since the fence admitted these exact handles, and
+        # the ordinary teardown detaches them before its first await.
         await manager._drop_forward(sid)
     else:
         await manager._stop_launch_handles(sid, *handles)
@@ -145,18 +173,22 @@ async def apply_remote_recovery_outcome(
     record: Any,
     handles: LaunchHandles,
 ) -> int:
-    """Apply one inspection outcome; returns how many records it newly recovered."""
+    """Apply one inspection outcome; returns how many records it newly recovered.
+
+    Every outcome is fenced to the inspected launch; a fence that cannot be
+    completed raises ``LaunchFencePendingError`` for the caller to hold.
+    """
     sid = session.session_id
-    if not manager._indexes_inspected_launch(sid, existing):
-        _late(sid)
-        return 0
     if status == "live" and record is not None:
         return _apply_live(manager, session, existing, record)
     if status in ("dead", "missing"):
         await _apply_absent(manager, session, existing, status, handles)
     elif status == "unknown":
-        manager._remote_recovery_skipped.discard(sid)
-        manager._remote_recovery_inconclusive.add(sid)
+        def hold_unknown() -> None:
+            manager._remote_recovery_skipped.discard(sid)
+            manager._remote_recovery_inconclusive.add(sid)
+
+        manager._hold_if_current(sid, existing, hold_unknown)
     elif status == "skipped":
-        manager._remote_recovery_skipped.add(sid)
+        manager._hold_if_current(sid, existing, lambda: manager._remote_recovery_skipped.add(sid))
     return 0

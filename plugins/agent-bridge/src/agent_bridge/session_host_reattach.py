@@ -71,8 +71,10 @@ class _SessionHostReattachMixin:
             client_obj = session.client
             if client_obj is not None:
                 client_obj.mark_host_child_exited(exit_code)
-            self._reap_host_record(rec, f"Session Host child exited (code={exit_code})")
+            reaped = self._reap_if_current(rec, f"Session Host child exited (code={exit_code})")
             session.client = None
+            if not reaped:  # A replaced or unfenced launch keeps its status and record.
+                return
             session.status = SessionStatus.STOPPED
             self._db.update_session_status(rec.session_id, SessionStatus.STOPPED.value, time.time())
             if session.event_log:
@@ -186,14 +188,18 @@ class _SessionHostReattachMixin:
 
         sid = rec.session_id
         fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))
+
+        def release_targets() -> None:
+            self._release_container_lock(sid)
+            self._release_unprotected_codespace_lock(sid)
+            self._detach_launch_handles(sid, fwd, relays)
+
         try:
-            retired = self._retire_index_launch(rec)
+            retired = self._retire_index_launch(rec, apply=release_targets)
         except Exception as exc:
             log.warning("Could not prune Session Host record for %s (%s)", sid, type(exc).__name__)
             return
         if not retired:
             return
-        self._release_container_lock(sid)
-        self._release_unprotected_codespace_lock(sid)
         with contextlib.suppress(Exception):
             await self._stop_launch_handles(sid, fwd, relays)

@@ -43,16 +43,8 @@ class _HostLivenessMixin:
                 await client.shutdown()
             if not still_current():
                 return
-            # A mesh Host outlives its child until stopped, so its record is
-            # retired only once that stop is confirmed (_retire_mesh_record).
-            retire = (
-                contextlib.nullcontext(True)
-                if getattr(rec, "boundary", "local") == "ssh"
-                else self._host_index.retiring_current(rec)
-            )
-            with retire as admitted:
-                if not admitted:
-                    return
+
+            def settle() -> None:
                 self._reap_host_record(
                     rec, "Session Host child exit observed by attached client", remove_index=False,
                 )
@@ -68,6 +60,17 @@ class _HostLivenessMixin:
                         "exit_code": client.host_child_exit_code,
                     })
                 self._clear_disconnected_reattach_retry_state(session.session_id)
+
+            # Fenced to this exact launch. A mesh Host outlives its child until
+            # stopped, so its record is retired only once that stop is
+            # confirmed (_retire_mesh_record).
+            from .session_host_launch_fence import LaunchFencePendingError
+
+            with contextlib.suppress(LaunchFencePendingError):
+                self._fence_launch(
+                    session.session_id, rec,
+                    retire=getattr(rec, "boundary", "local") != "ssh", apply=settle,
+                )
 
     def _rec_host_alive(self, rec: Any) -> bool:
         """Is a Session Host still alive? Boundary-aware.
@@ -127,6 +130,13 @@ class _HostLivenessMixin:
                 return False  # no longer a stale local record to settle
             if self._rec_host_alive(rec) and self._rec_child_alive(rec):
                 return False  # a concurrent resume already made it live again
+            from .session_host_launch_fence import LaunchFencePendingError
+
+            try:
+                # The turn and client are settled only for the launch indexed now.
+                self._fence_launch(session.session_id, rec)
+            except LaunchFencePendingError:
+                return False
             task = session._prompt_task
             if task is not None and not task.done():
                 task.cancel()
@@ -135,7 +145,8 @@ class _HostLivenessMixin:
             if session.client is not None:
                 session.client.mark_host_child_exited(-1)
                 session.client = None
-            self._reap_host_record(rec, "resume_worktree: local host child dead")
+            if not self._reap_if_current(rec, "resume_worktree: local host child dead"):
+                return False
             session.status = SessionStatus.STOPPED
             self._db.update_session_status(
                 session.session_id, SessionStatus.STOPPED.value, time.time()
@@ -208,4 +219,4 @@ class _HostLivenessMixin:
             if self._db.retained_recovery_held(r.session_id):
                 continue
             with contextlib.suppress(Exception):
-                self._host_index.apply_if_current(r.session_id, r, None)
+                self._fence_launch(r.session_id, r, retire=True)

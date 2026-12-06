@@ -22,6 +22,7 @@ from agent_bridge.session_host.host_index import HostIndex, HostRecord, launch_i
 from agent_bridge.session_host.spawner import RemoteHostDeadError
 from agent_bridge.session_host.ssh_destination import pinned_config
 from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX
+from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.spawn_target import SpawnTarget
 
 _SPAWNER_FACTORY = "agent_bridge.session_host.ssh_spawner.ssh_spawner_from_endpoint"
@@ -311,7 +312,9 @@ def test_reap_leaves_a_replaced_launch_and_its_bridge_lock(
     session_manager._host_index.register(old)
     _other_bridge(session_manager).register(_record("other-bridge", boundary="codespace"))
 
-    session_manager._reap_host_record(old, "test")
+    with pytest.raises(LaunchFencePendingError) as refused:
+        session_manager._reap_host_record(old, "test")
+    assert refused.value.superseded
 
     current = _fresh(session_manager)
     assert current is not None and current.nonce == "other-bridge"
@@ -335,11 +338,13 @@ def test_retire_reaped_record_is_fenced(
     newer = _record("other-bridge", boundary=boundary)
     _other_bridge(session_manager).register(newer)
 
-    assert session_manager._retire_reaped_record(old) is False
+    with pytest.raises(LaunchFencePendingError) as refused:
+        session_manager._retire_reaped_record(old)
+    assert refused.value.superseded
     assert cleared == [] and released == []
     assert _fresh(session_manager) is not None
 
-    assert session_manager._retire_reaped_record(newer) is True
+    session_manager._retire_reaped_record(newer)
     assert _fresh(session_manager) is None
     assert cleared == ["s1"]
     assert released == (["s1"] if boundary == "ssh" else [])
