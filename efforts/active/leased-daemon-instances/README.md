@@ -286,12 +286,14 @@ compiled implementation or the separate retained-work proposal.
 This is the agent-recommended implementation of the newly captured cold scope,
 not completion credit for Phase 5 or the parent's ordinary foreground migration.
 
-- [ ] NCB0: Review and merge the [bounded receiving proposal](#native-cold-foundation-receiving-proposal)
-  before implementation.
+- [x] NCB0: Review and merge the [bounded receiving proposal](#native-cold-foundation-receiving-proposal)
+  before implementation (#15496).
 - [ ] NCB1: Extend the existing shared instance owner with an explicitly selected,
   finite pre-interpreter bootstrap receiver. Preserve the canonical reservation,
   process identity, lease, mutation, expiry and uncertain-outcome owners; leave
   the ordinary prepared-Python backend unchanged.
+  The receiving implementation and focused controls are complete; this checkbox
+  awaits their reviewed merge, not consumer adoption or cold-installation qualification.
 - [ ] NCB2: Expand the paired prepared receiver before migrating the fixed
   foundation/first-use callers. Retain the same instance and process when
   transferring to the prepared Python guard before ordinary installation or

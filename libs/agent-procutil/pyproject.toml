@@ -34,6 +34,8 @@ agent_procutil = [
     "daemon_instances.ps1", "daemon_instances.sh", "daemon_instance_runtime.pyz",
     "windows_broker_task.ps1",
     "private_paths.sh", "private_paths.ps1",
+    "daemon_instance_bootstrap.ps1", "_daemon_instance_bootstrap_io.ps1",
+    "_daemon_instance_bootstrap_guard.ps1",
 ]
 
 [tool.ruff]
