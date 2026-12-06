@@ -239,10 +239,13 @@ non-JSON constants, duplicate fields and non-integer/out-of-range PIDs, and
 verifies the snapshot again after probing. An absent record creates nothing;
 an unchanged record with a proven missing process returns no live PID.
 POSIX uses signal zero, accepting only process-not-found as dead. Windows uses
-query-limited `OpenProcess` with pointer-width handle types, captured last-error
-and `CloseHandle`; only error 87 proves absence. Permission and other unknown
-errors refuse instead of becoming inactivity evidence. No Windows signal-zero
-call is used.
+`OpenProcess` with only `SYNCHRONIZE` access, pointer-width handle types, captured
+last-error, a zero-time `WaitForSingleObject` and unconditional `CloseHandle`.
+Error 87 proves the PID absent. A signaled process handle proves termination
+even while another handle retains its object, independently of its exit code;
+only a wait timeout reports it live. Failed or unknown wait results refuse.
+Permission and other unknown errors refuse instead of becoming inactivity
+evidence. No Windows signal-zero call is used.
 The observer acquires or reclaims no lock, removes no stale record and changes
 no scheduler or update owner. A recorded live PID is not proof of lock
 ownership, and PID reuse may conservatively report busy. Callers still need

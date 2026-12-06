@@ -210,8 +210,12 @@ class _NativeCall:
 
 def _windows_kernel(
     monkeypatch: pytest.MonkeyPatch, *, handle: int | None, error: int = 0, close: int = 1,
+    wait: int = 258,
 ) -> SimpleNamespace:
-    kernel = SimpleNamespace(OpenProcess=_NativeCall(handle), CloseHandle=_NativeCall(close))
+    kernel = SimpleNamespace(
+        OpenProcess=_NativeCall(handle), CloseHandle=_NativeCall(close),
+        WaitForSingleObject=_NativeCall(wait),
+    )
     monkeypatch.setattr(retirement, "sys", SimpleNamespace(platform="win32"))
 
     def load(name: str, *, use_last_error: bool) -> SimpleNamespace:
@@ -235,9 +239,12 @@ def test_windows_high_bit_handle_uses_typed_query_and_close(
     handle = 0x1234567887654321
     kernel = _windows_kernel(monkeypatch, handle=handle)
     assert retirement.live_tier_lock_owner("self", "sweep", tmp_path) == 42
-    assert kernel.OpenProcess.calls == [(0x1000, False, 42)]
+    assert kernel.OpenProcess.calls == [(0x00100000, False, 42)]
     assert kernel.OpenProcess.argtypes == [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     assert kernel.OpenProcess.restype is ctypes.c_void_p
+    assert kernel.WaitForSingleObject.calls == [(handle, 0)]
+    assert kernel.WaitForSingleObject.argtypes == [ctypes.c_void_p, ctypes.c_uint32]
+    assert kernel.WaitForSingleObject.restype is ctypes.c_uint32
     assert kernel.CloseHandle.calls == [(handle,)]
     assert kernel.CloseHandle.argtypes == [ctypes.c_void_p]
     assert kernel.CloseHandle.restype is ctypes.c_int
@@ -255,6 +262,31 @@ def test_windows_failed_open_only_classifies_nonexistent_pid_as_dead(
         with pytest.raises(retirement.RetirementRefused, match=f"Windows error {error}"):
             retirement.live_tier_lock_owner("self", "sweep", tmp_path)
     assert kernel.CloseHandle.calls == []
+    assert kernel.WaitForSingleObject.calls == []
+    assert path.read_bytes() == b'{"pid": 42}'
+
+
+def test_windows_exited_process_with_retained_handle_is_not_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _record(tmp_path)
+    handle = 0x1234567887654321
+    kernel = _windows_kernel(monkeypatch, handle=handle, wait=0)
+    assert retirement.live_tier_lock_owner("self", "sweep", tmp_path) is None
+    assert kernel.CloseHandle.calls == [(handle,)]
+    assert path.read_bytes() == b'{"pid": 42}'
+
+
+@pytest.mark.parametrize("status", [0xFFFFFFFF, 128, 1])
+def test_windows_failed_or_unknown_status_refuses_and_closes_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    path = _record(tmp_path)
+    handle = 0x1234567887654321
+    kernel = _windows_kernel(monkeypatch, handle=handle, wait=status, error=5)
+    with pytest.raises(retirement.RetirementRefused, match=f"wait result {status}"):
+        retirement.live_tier_lock_owner("self", "sweep", tmp_path)
+    assert kernel.CloseHandle.calls == [(handle,)]
     assert path.read_bytes() == b'{"pid": 42}'
 
 

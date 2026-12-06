@@ -193,19 +193,33 @@ def _windows_recorded_pid_alive(pid: int) -> bool:
     kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel.CloseHandle.restype = ctypes.c_int
     last_error = getattr(ctypes, "get_last_error")
-    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE, for a zero-time wait only.
     if not handle:
         error = last_error()
         if error == 87:  # ERROR_INVALID_PARAMETER: no process with this PID.
             return False
         raise RetirementRefused(f"legacy lock process query failed with Windows error {error}")
-    if not kernel.CloseHandle(handle):
-        error = last_error()
-        raise RetirementRefused(f"legacy lock process handle close failed with Windows error {error}")
-    return True
+    try:
+        status = kernel.WaitForSingleObject(handle, 0)
+        if status == 0:  # WAIT_OBJECT_0: the process has terminated.
+            return False
+        if status == 258:  # WAIT_TIMEOUT: the process is not signaled.
+            return True
+        error = last_error() if status == 0xFFFFFFFF else 0
+        raise RetirementRefused(
+            f"legacy lock process status failed: wait result {status}, Windows error {error}",
+        )
+    finally:
+        if not kernel.CloseHandle(handle):
+            error = last_error()
+            raise RetirementRefused(
+                f"legacy lock process handle close failed with Windows error {error}",
+            )
 
 
 def _recorded_pid_alive(pid: int) -> bool:
