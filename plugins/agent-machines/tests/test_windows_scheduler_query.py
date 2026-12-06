@@ -1,0 +1,113 @@
+"""Execute read-only query scripts against inert ScheduledTasks evidence."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from agent_procutil import no_window_kwargs
+
+from agent_machines import fleet_update_tasks, self_update_tasks
+from agent_machines.self_update_state import TIER_SPECS
+from agent_machines.windows_scheduler_query import windows_task_query_script
+
+from ._scheduler_safety_helpers import powershell_task_provider
+
+
+@pytest.fixture(scope="module")
+def powershell() -> str:
+    host = shutil.which("pwsh")
+    if host is None:
+        pytest.skip("PowerShell is required for isolated task-query contracts")
+    return host
+
+
+def run_query(host: str, provider: str, task_name: str) -> subprocess.CompletedProcess[str]:
+    script = windows_task_query_script(
+        task_name, ambiguity_error="multiple same-name tasks aren't supported",
+    )
+    return subprocess.run(
+        [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", provider + script],
+        capture_output=True, text=True, timeout=10, **no_window_kwargs(),
+    )
+
+
+@pytest.mark.parametrize("tasks", [fleet_update_tasks, self_update_tasks], ids=["fleet", "self"])
+@pytest.mark.parametrize("case", [
+    "valid", "absent", "denied", "unrelated_not_found", "ambiguous", "foreign_path",
+    "empty_actions", "empty_triggers", "multiple_actions", "multiple_triggers",
+    "null_actions", "null_triggers",
+])
+def test_query_retains_named_lookup_and_definition_evidence(
+    tmp_path: Path, powershell: str, tasks: ModuleType, case: str,
+) -> None:
+    name = tasks.TIER_SPECS["sweep"].task_name
+    result = run_query(
+        powershell, powershell_task_provider(tasks, tmp_path, case=case), name,
+    )
+    assert result.stderr.startswith(f"queried={name}\n")
+    if case in {"denied", "unrelated_not_found", "ambiguous"}:
+        assert result.returncode != 0
+        assert "multiple same-name" in result.stderr if case == "ambiguous" else (
+            "controlled task-query failure" in result.stderr
+        )
+        return
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads(result.stdout)
+    if case == "absent":
+        assert evidence == {"present": False}
+        return
+    assert evidence["present"] is True
+    assert evidence["task_path"] == ("\\Foreign\\" if case == "foreign_path" else "\\")
+    if case.startswith(("empty_", "null_", "multiple_")):
+        field = "action_count" if case.endswith("actions") else "trigger_count"
+        assert evidence[field] == (2 if case.startswith("multiple_") else 0)
+        assert "execute" not in evidence
+    else:
+        assert evidence["execute"] == "conhost.exe"
+        assert evidence["arguments"] == tasks.task_action_arguments("sweep", home=tmp_path)
+        assert evidence["working_directory"] == tasks.task_working_directory(tmp_path)
+        assert evidence["trigger_kind"] == "daily"
+        assert evidence["trigger_value"] == 1
+
+
+@pytest.mark.parametrize("kind,days,interval,expected_kind,expected_value", [
+    ("daily", 1, None, "daily", 1),
+    ("daily", 2, None, "daily", 2),
+    ("daily", 1, "PT1H", None, None),
+    ("time", 1, "PT1H", "hourly", 1),
+    ("time", 1, "PT60M", "hourly", 1),
+    ("time", 1, "PT5M", None, None),
+    ("time", 1, "PT2H", None, None),
+    ("time", 1, "invalid", None, None),
+    ("event", 1, "PT1H", None, None),
+])
+def test_query_reports_actual_trigger_kind_and_cadence(
+    tmp_path: Path, powershell: str, kind: str, days: int, interval: str | None,
+    expected_kind: str | None, expected_value: int | None,
+) -> None:
+    tasks = self_update_tasks
+    provider = powershell_task_provider(
+        tasks, tmp_path, tier="watchdog", trigger_type=kind,
+        days_interval=days, repetition_interval=interval,
+    )
+    result = run_query(powershell, provider, TIER_SPECS["watchdog"].task_name)
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads(result.stdout)
+    assert evidence["trigger_kind"] == expected_kind
+    assert evidence["trigger_value"] == expected_value
+
+
+def test_query_quotes_the_named_identity_without_enumeration(
+    tmp_path: Path, powershell: str,
+) -> None:
+    result = run_query(
+        powershell, powershell_task_provider(fleet_update_tasks, tmp_path), "Example's task",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == "queried=Example's task\n"
+    assert json.loads(result.stdout)["present"] is True

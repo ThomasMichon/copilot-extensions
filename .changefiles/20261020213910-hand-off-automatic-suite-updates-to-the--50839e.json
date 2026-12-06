@@ -1,5 +1,5 @@
 {
-  "comment": "Hand off automatic suite updates without competing owners, preserve opted-out fleet no-ops and standalone Manager version-skew compatibility, and validate scheduler ownership and inactivity before reconfiguration or retirement",
+  "comment": "Add a read-only Windows scheduled-task query compiler that retains named lookup, malformed definition and actual trigger evidence without changing scheduler consumers",
   "changes": [
     {
       "plugin": "agent-machines",

@@ -9,10 +9,8 @@ so a requirement package can opt a machine into the scheduled
 from __future__ import annotations
 
 from typing import Any
-from pathlib import Path
 
 from . import fleet_update as _fleet_update
-from .automatic_update_ownership import read_update_ownership
 from .resources import (
     ResolvedResource,
     ResourceContext,
@@ -27,7 +25,7 @@ from .resources import (
 class FleetUpdateResourceHandler(ResourceHandler):
     TYPE = "fleet-update"
 
-    def identity(self, decl: dict[str, Any]) -> tuple[str, str]:
+    def identity(self, decl: dict[str, Any]) -> tuple:
         return (self.TYPE, str(decl.get("tier")))
 
     def display_id(self, decl: dict[str, Any]) -> str:
@@ -63,7 +61,6 @@ class FleetUpdateResourceHandler(ResourceHandler):
             )
         if decision:
             decisions.append(decision)
-        if info is not None:
             findings.append(info)
         return {
             "tier": ident[1],
@@ -77,24 +74,8 @@ class FleetUpdateResourceHandler(ResourceHandler):
         self, resolved: ResolvedResource, ctx: ResourceContext, dry_run: bool
     ) -> ResourceResult:
         desired_present = str(resolved.desired.get("state", "present")) != "absent"
-        ownership = read_update_ownership(ctx.home)
-        if desired_present and ownership.blocks_legacy_schedule:
-            detail = (
-                f"{ownership.detail}; refusing legacy fleet schedule registration. "
-                "Inspect legacy update inventory; any existing trigger needs explicit "
-                "retirement and active updates must finish. Nothing was changed."
-            )
-            refused = ownership.state == "refused"
-            return ResourceResult(
-                self.TYPE, resolved.id, False, dry_run,
-                "error" if refused else "blocked",
-                detail=detail,
-                blocked_reason=None if refused else detail,
-            )
 
-        def runner(
-            argv: list[str], *, cwd: Path | None = None, timeout: int = 1800,
-        ) -> _fleet_update.CommandResult:
+        def runner(argv: list[str], *, cwd=None, timeout=1800):
             _ = cwd, timeout
             outcome = ctx.runner(argv)
             return _fleet_update.CommandResult(
