@@ -674,17 +674,24 @@ extras such as `fleet` or `ssh-client`, and the matching development group
 entries) are therefore emptied in the emitted metadata; each extra and group
 stays defined, so self-references remain valid, and the note appears on the
 application's `OK` line. A *base* dependency on such a project (the
-application's own, or that of a library copied into it) cannot be
-trimmed, so that application is omitted (`OMIT`) with the exact dependency named until
-its first-party libraries are embedded or the sibling closure is copied
-(tracked by #15456). Extras that a requirement selects on a copied library
-are followed through that library's own extras, so `lib[feature]` counts as a
-dependency on whatever `feature` requires; a base requirement reaching a
-sibling that way omits the application, while an integration extra reaching
-one is emptied of it like any other. An application with nothing to trim
-keeps its project
-metadata byte-for-byte. The declared set is whichever projects carry an
-`application-source.json`; it is not enumerated here.
+application's own, or that of a library copied into it) cannot be trimmed. One
+the application itself makes (or reaches through an extra of a copied library
+that it requires directly) is satisfied by adopting the sibling when it names
+another repository application: that application's project and the contained
+closure of its path libraries are copied flat under `libs/<name>` in the emitted
+tree, and the dependent's project metadata gains a source mapping for it. A
+sibling that embeds its own first-party libraries, a name that is not an
+application, and a base dependency that a copied library itself makes (its
+manifest is copied unchanged) are not adopted; that application is omitted
+(`OMIT`) with the exact dependency named (tracked by #15456). Extras that a
+requirement selects on a copied library are followed through that library's own
+extras, so `lib[feature]` counts as a dependency on whatever `feature`
+requires, while an integration extra reaching a sibling is emptied of it like
+any other. An application needing neither adoption nor trimming keeps its
+project metadata byte-for-byte; one that adopts a sibling or has extras trimmed
+has its project metadata rewritten. The declared set is
+whichever projects carry an `application-source.json`; it is not enumerated
+here.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,
