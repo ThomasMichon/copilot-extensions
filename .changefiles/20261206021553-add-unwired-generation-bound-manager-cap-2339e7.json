@@ -1,0 +1,9 @@
+{
+  "comment": "Add unwired, generation-bound Manager capability observation without update dispatch",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
