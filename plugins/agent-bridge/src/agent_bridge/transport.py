@@ -1218,9 +1218,9 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
             ) from exc
 
     env = os.environ.copy()
-    # Strip bridge's venv vars so child processes use their own Python
-    env.pop("VIRTUAL_ENV", None)
-    env.pop("PYTHONHOME", None)
+    # Children use their own Python, and never inherit the bridge's relay token.
+    for name in ("VIRTUAL_ENV", "PYTHONHOME", elevated.ACP_CONNECT_TOKEN_ENV):
+        env.pop(name, None)
     scrub_posix_fd_state(env)
     env.update({**target.env, **relay_env})
 

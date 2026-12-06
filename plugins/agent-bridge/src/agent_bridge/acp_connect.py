@@ -292,22 +292,36 @@ async def _relay(url: str, token: str | None) -> int:
     return 0
 
 
-def cmd_acp_connect(args: Any) -> None:
-    """CLI entry: ``agent-bridge acp-connect <ws-url> [--token T] [--stdio]``."""
+def resolve_token(args: Any) -> str | None:
+    """Pick the relay's bearer token.
+
+    Precedence: an explicit ``--token``; otherwise nothing when ``--no-token``
+    is set; otherwise the spawning bridge's ``AGENT_BRIDGE_ACP_CONNECT_TOKEN``;
+    otherwise this machine's bridge token (same-host loopback relays).
+    ``--no-token`` disables both fallbacks. The environment variable is popped
+    whichever source wins, so the token never outlives process start-up.
+    """
     import os
 
-    # Popped so the token never outlives its one use in this process's env.
     env_token = os.environ.pop(ACP_CONNECT_TOKEN_ENV, None) or None
-    token = getattr(args, "token", None) or env_token
-    if token is None and not getattr(args, "no_token", False):
-        # Default to this machine's bridge token (same-host loopback relays).
-        from .config import load_or_create_auth_token
+    explicit: str | None = getattr(args, "token", None) or None
+    if explicit is not None:
+        return explicit
+    if getattr(args, "no_token", False):
+        return None
+    if env_token is not None:
+        return env_token
+    from .config import load_or_create_auth_token
 
-        try:
-            token = load_or_create_auth_token()
-        except Exception:
-            token = None
+    try:
+        return load_or_create_auth_token()
+    except Exception:
+        return None
 
+
+def cmd_acp_connect(args: Any) -> None:
+    """CLI entry: ``agent-bridge acp-connect <ws-url> [--token T] [--stdio]``."""
+    token = resolve_token(args)
     try:
         rc = asyncio.run(_relay(args.url, token))
     except KeyboardInterrupt:

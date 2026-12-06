@@ -51,6 +51,7 @@ from typing import Any
 import yaml
 from zdd.routing import read_active_endpoint
 
+from .acp_connect import ACP_CONNECT_TOKEN_ENV as ACP_CONNECT_TOKEN_ENV
 from .config import config_dir, load_config
 from .install_paths import elevated_task_name, install_dir
 
@@ -396,8 +397,6 @@ def rekick_relay_command(agent: str, *, wait: float = 60.0) -> tuple[list[str], 
     actionable) if the sub-daemon can't be started, which callers surface as a
     clean error rather than a raw connection 500 (dotfiles#1610).
     """
-    from .acp_connect import ACP_CONNECT_TOKEN_ENV
-
     token = ensure_running(wait=wait)
     return relay_spawn_command(agent), {ACP_CONNECT_TOKEN_ENV: token}
 
