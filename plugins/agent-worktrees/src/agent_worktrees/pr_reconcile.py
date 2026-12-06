@@ -74,13 +74,29 @@ def tracked_pr_slug(
     if url_number is None or (number and int(url_number.group(1)) != int(number)):
         return None
     # Azure DevOps addresses a repository as ``<project>/_git/<repo>`` under
-    # either ``dev.azure.com/<org>`` or ``<org>.visualstudio.com``; its
-    # provider reads ``project/repo``. URL segments are percent-encoded; the
-    # provider encodes again, so decode them here.
-    ado = re.search(r"/([^/]+)/_git/([^/]+)/pullrequest/\d+$", path, re.IGNORECASE)
-    if ado:
+    # either ``dev.azure.com/<org>`` or ``<org>.visualstudio.com`` (optionally
+    # ``/DefaultCollection``); its provider reads ``project/repo``. Only that
+    # whole route names a PR: no extra or missing segments. URL segments are
+    # percent-encoded; the provider encodes again, so decode them here.
+    if re.search(r"/pullrequest/\d+$", path, re.IGNORECASE):
+        # A dot or empty segment could resolve outside the organization the
+        # authority check compares the raw prefix against.
+        if any(unquote(seg) in ("", ".", "..") for seg in path.split("/")[1:]):
+            return None
+        host = (parts.hostname or "").casefold()
+        if host == "dev.azure.com":
+            prefix = r"/[^/]+"
+        elif host.endswith(".visualstudio.com"):
+            prefix = r"(?:/DefaultCollection)?"
+        else:
+            return None
+        ado = re.fullmatch(
+            rf"{prefix}/([^/]+)/_git/([^/]+)/pullrequest/\d+", path, re.IGNORECASE,
+        )
+        if ado is None:
+            return None
         return f"{unquote(ado.group(1))}/{unquote(ado.group(2))}"
-    if kind == "azure-devops" or "/_git/" in path.lower():
+    if kind == "azure-devops":
         return None
     bare = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
     return _repo_slug_from_pr_url(bare, api_base) or slug or None

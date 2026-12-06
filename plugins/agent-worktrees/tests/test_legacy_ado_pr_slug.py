@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import config as cfg, pr_ops, tracking
+from agent_worktrees import config as cfg, obligations, pr_ops, tracking
 from agent_worktrees.finalize_open_pr_gate import assert_no_live_pr, one_read_per_pr, pull_for
 from agent_worktrees.pr_reconcile import (
     UNTRUSTED_LIVE_TARGET, live_target_repo, require_verified_target, tracked_pr_slug,
@@ -40,6 +40,29 @@ def test_ado_pr_urls_name_the_project_and_repository() -> None:
 def test_ado_pr_url_segments_are_decoded_once() -> None:
     spaced = "https://dev.azure.com/org/My%20Project/_git/my%20repo/pullrequest/7"
     assert tracked_pr_slug(_pr(url=spaced), "repo") == "My Project/my repo"
+
+
+def test_only_the_whole_ado_route_names_a_pr() -> None:
+    dev = "https://dev.azure.com"
+    collection = f"{_ORG}/DefaultCollection/Proj/_git/repo/pullrequest/7"
+    assert tracked_pr_slug(_pr(url=collection), "repo") == "Proj/repo"
+    for url in (
+        f"{dev}/Proj/_git/repo/pullrequest/7",  # organization missing
+        f"{dev}/org/extra/Proj/_git/repo/pullrequest/7",
+        f"{_ORG}/extra/Proj/_git/repo/pullrequest/7",
+        f"{_ORG}/Proj/_git/repo/extra/pullrequest/7",
+        "https://elsewhere.example/org/Proj/_git/repo/pullrequest/7",
+        f"{dev}/org/../other/Proj/_git/repo/pullrequest/7",
+        f"{dev}/org/%2e%2e/_git/repo/pullrequest/7",
+        f"{_ORG}/./Proj/_git/repo/pullrequest/7",
+        f"{dev}/org//Proj/_git/repo/pullrequest/7",
+    ):
+        assert tracked_pr_slug(_pr(url=url), "repo") is None, url
+
+
+def test_a_git_segment_in_a_gitea_instance_prefix_still_resolves() -> None:
+    gitea = "https://forge.example/services/_git/gitea/owner/repo/pulls/7"
+    assert tracked_pr_slug(_pr(url=gitea), "repo", gitea[: gitea.index("/owner")]) == "owner/repo"
 
 
 def test_an_unparseable_pr_url_is_unresolvable() -> None:
@@ -140,18 +163,21 @@ class _AdoProvider:
         )
 
     def authority_endpoint(self, api_base: str = "") -> str:
-        return "https://x"
+        return "https://dev.azure.com/x"
 
     def find_pull_by_head(self, repo: str, head: str, *, api_base: str = "", token: str | None = None) -> None:
         return None
 
 
-@pytest.mark.parametrize(("verified", "state"), [(True, "merged"), (False, "open")])
+@pytest.mark.parametrize(
+    ("verified", "state", "claim"), [(True, "merged", "released"), (False, "open", "active")],
+)
 def test_a_completed_legacy_ado_pr_heals_only_when_its_target_is_proven(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified: bool, state: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified: bool, state: str, claim: str,
 ) -> None:
     import agent_worktrees.providers as prov
 
+    url = "https://dev.azure.com/x/o/_git/r/pullrequest/7"
     monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
     monkeypatch.setattr(tracking, "_owning_tracking_dir", lambda worktree_id, repo=None: tmp_path)
     monkeypatch.setattr(prov, "get_provider", lambda name: _AdoProvider(verified))
@@ -161,8 +187,10 @@ def test_a_completed_legacy_ado_pr_heals_only_when_its_target_is_proven(
         repo="r", machine="m", platform="linux", started_at="2026-06-01T10:00:00",
         last_resumed_at="2026-06-01T10:00:00", resume_count=0, title=None, status="active",
         completed_at=None, sessions=None,
-        prs=[tracking.PRRecord(state="open", number=7, provider="", repo="r",
-                               url="https://x/o/_git/r/pullrequest/7")],
+        prs=[tracking.PRRecord(state="open", number=7, provider="", repo="r", url=url)],
+        resources=[tracking.ResourceClaim(
+            kind="pr", ref=url, created_at="2026-06-01T10:00:00", state=obligations.ACTIVE,
+        )],
     )
     tracking.save_record(rec)
     config = cfg.Config(
@@ -171,9 +199,11 @@ def test_a_completed_legacy_ado_pr_heals_only_when_its_target_is_proven(
             anchor="/a", worktree_root="/w", pr=cfg.PRConfig(enabled=True, provider="azure-devops"),
         )},
     )
-    assert_no_live_pr(rec, config, "wt-ado")
-    active = tracking.load_record(rec.yaml_path).prs[0]
-    assert active.state == state
+    # The finalize gate opens only once the response proved the target.
+    assert assert_no_live_pr(rec, config, "wt-ado") is verified
+    saved = tracking.load_record(rec.yaml_path)
+    assert saved.prs[0].state == state
+    assert [c.state for c in saved.resources if c.ref == url] == [claim]
 
 
 class _SnapshotProvider:
