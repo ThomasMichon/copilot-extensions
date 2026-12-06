@@ -53,10 +53,15 @@ def tracked_pr_slug(pr, fallback: str = "", api_base: str = "") -> str | None:
     url = (getattr(pr, "url", "") or "").strip()
     if not url:
         return None if slug else ""
-    url_number = re.search(r"/pulls?/(\d+)/?$", url)
+    # Azure DevOps: .../<project>/_git/<repo>/pullrequest/<n> names project/repo.
+    ado = re.search(r"/_git/[^/]+/pullrequest/(\d+)/?$", url, re.IGNORECASE)
+    url_number = ado or re.search(r"/pulls?/(\d+)/?$", url)
     number = getattr(pr, "number", None)
     if url_number is None or (number and int(url_number.group(1)) != int(number)):
         return None
+    if ado:
+        from .git_ops import slug_from_url
+        return slug_from_url(re.sub(r"/pullrequest/\d+/?$", "", url, flags=re.IGNORECASE)) or None
     return _repo_slug_from_pr_url(url, api_base) or slug or None
 
 
