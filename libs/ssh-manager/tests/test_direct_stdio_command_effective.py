@@ -8,11 +8,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from agent_procutil import no_window_kwargs
 
 from ssh_manager.config_sources import SSHConfig, resolve_effective_config
 from ssh_manager.manager import ConnectionInfo, ConnectionManager
@@ -235,3 +237,26 @@ async def test_windows_resolved_profile_cannot_clear_requested_forwards(tmp_path
         await manager.direct_stdio_command(
             "peer", "copilot --acp", port_forwards=["-R 20417:127.0.0.1:9857"],
         )
+
+
+@pytest.mark.asyncio
+async def test_profile_remote_command_never_replaces_the_session_command(
+    tmp_path: Path,
+) -> None:
+    """OpenSSH accepts the returned command although the profile sets RemoteCommand."""
+    manager = _manager(tmp_path, "  Port 1\n  RemoteCommand echo profile\n")
+    argv = await _command(manager)
+    # A proxy that exits at once ends the attempt without touching the network.
+    probe = [argv[0], "-o", "ProxyCommand=false", *argv[1:]]
+    result = subprocess.run(
+        probe, capture_output=True, text=True, timeout=30, check=False,
+        **no_window_kwargs(),
+    )
+    assert "Cannot execute command-line and remote command" not in result.stderr
+    index = probe.index("RemoteCommand=none")
+    unprotected = probe[: index - 1] + probe[index + 1:]
+    refused = subprocess.run(
+        unprotected, capture_output=True, text=True, timeout=30, check=False,
+        **no_window_kwargs(),
+    )
+    assert "Cannot execute command-line and remote command" in refused.stderr

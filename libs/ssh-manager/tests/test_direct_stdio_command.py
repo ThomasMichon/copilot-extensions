@@ -554,3 +554,46 @@ def test_forwarding_helpers_fold_option_names() -> None:
     assert kept.forwards == (("localforward", "7001 [127.0.0.1]:1"),)
     with pytest.raises(ValueError, match="clears all forwarding"):
         plan_forwarding("peer", (("ClearAllForwardings", "yes"),), ["-R 20417:127.0.0.1:1"])
+
+
+@pytest.mark.asyncio
+async def test_direct_command_anchors_path_valued_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolver: _Resolver,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    here = Path.cwd()
+    manager = _manager(tmp_path, extra_options={
+        "IdentityFile": "keys/id",
+        "userknownhostsfile": "kh/one ~/.ssh/known_hosts /etc/kh",
+        "CertificateFile": "%d/.ssh/cert",
+        "IdentityAgent": "SSH_AUTH_SOCK",
+        "PKCS11Provider": "none",
+        "ProxyCommand": "relay keys/id",
+    })
+    with _posix():
+        argv, _env = await manager.direct_stdio_command("peer", "copilot --acp")
+
+    assert f"IdentityFile={here / 'keys' / 'id'}" in argv
+    assert f"userknownhostsfile={here / 'kh' / 'one'} ~/.ssh/known_hosts /etc/kh" in argv
+    for kept in ("CertificateFile=%d/.ssh/cert", "IdentityAgent=SSH_AUTH_SOCK",
+                 "PKCS11Provider=none", "ProxyCommand=relay keys/id"):
+        assert kept in argv
+    assert all(f"IdentityFile={here / 'keys' / 'id'}" in call for call, _env in resolver.calls)
+
+
+@pytest.mark.asyncio
+async def test_direct_command_refuses_quoted_path_options(tmp_path: Path) -> None:
+    manager = _manager(tmp_path, extra_options={"IdentityFile": '"private key"'})
+    with _posix(), pytest.raises(ValueError, match="quoted") as caught:
+        await manager.direct_stdio_command("peer", "copilot --acp")
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_direct_command_overrides_a_profile_remote_command(tmp_path: Path) -> None:
+    manager = _manager(tmp_path, extra_options={"RemoteCommand": "profile-command"})
+    with _posix():
+        argv, _env = await manager.direct_stdio_command("peer", "copilot --acp")
+    # The first value wins in OpenSSH, so the override precedes every profile option.
+    assert argv.index("RemoteCommand=none") < argv.index("RemoteCommand=profile-command")
+    assert argv[-3:] == ["--", "peer", "copilot --acp"]

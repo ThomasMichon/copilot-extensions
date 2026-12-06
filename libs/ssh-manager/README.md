@@ -98,10 +98,15 @@ environment for a stdio SSH client that another owner (for example a Session
 Host) spawns and keeps. Nothing is spawned or tracked by the manager: the
 client disables the ControlMaster (`ControlMaster=no`, `ControlPath=none`), so
 it survives `disconnect_all`. `remote_cmd` follows the destination after `--`,
-so OpenSSH never reads it as client options. A relative `-F` config file or
-`-i` identity file is made absolute against the current directory, so the
-owner can spawn the command from any directory and it names the files that
-were verified (`none` and a `~`-prefixed identity file are kept).
+so OpenSSH never reads it as client options, and `RemoteCommand=none`
+overrides a profile `RemoteCommand` that would otherwise make OpenSSH refuse
+it. Relative file paths -- the `-F` config file, the `-i` identity file and
+path-valued `extra_options` such as `IdentityFile`, `CertificateFile` or
+`UserKnownHostsFile` -- are made absolute against the current directory, so
+the owner can spawn the command from any directory and it names the files that
+were verified. `none`, `SSH_AUTH_SOCK` and values OpenSSH expands itself (a
+leading `~`, `%` token or `$` variable; not for `-F`) are kept, and a quoted
+path-valued option raises `ValueError`.
 
 `port_forwards` is deliberately restricted to what a hosted session needs:
 loopback TCP remote forwards, `-R [bind:]port:host:port` with an optional

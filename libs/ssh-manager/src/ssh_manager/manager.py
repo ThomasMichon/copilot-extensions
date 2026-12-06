@@ -687,8 +687,9 @@ class ConnectionManager:
         the command never rides this manager's ControlMaster, so a separate
         owner such as a session host keeps it alive across
         :meth:`disconnect_all`. ``remote_cmd`` follows the destination after
-        ``--``, so OpenSSH never reads it as client options. Relative ``-F``
-        and ``-i`` paths are made absolute (see
+        ``--``, so OpenSSH never reads it as client options, and
+        ``RemoteCommand=none`` overrides a profile ``RemoteCommand``. Relative
+        file paths are made absolute (see
         :func:`~ssh_manager.self_contained_launch.cwd_independent`).
 
         ``port_forwards`` is deliberately narrow: each must be a loopback TCP
@@ -742,7 +743,8 @@ class ConnectionManager:
         owned_forward_args(host, info.port_forwards, port_forwards)
         config = cwd_independent(info.config)
         args = self._base_ssh_args(config)
-        args[1:1] = MULTIPLEX_OFF_OPTIONS
+        # A profile RemoteCommand would make OpenSSH refuse ``remote_cmd``.
+        args[1:1] = [*MULTIPLEX_OFF_OPTIONS, "-o", "RemoteCommand=none"]
         args.extend(["--", config.ssh_target, remote_cmd])
         return await self_contained_launch(
             host, args, config, info.env, port_forwards,

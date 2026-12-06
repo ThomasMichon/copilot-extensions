@@ -50,30 +50,66 @@ from .proxy_jump import _MAX_JUMPS, _parse_jump, expand_proxy_tokens
 _RESOLVE_TIMEOUT_SECONDS = 15.0
 
 
+# Options whose values OpenSSH reads as file paths relative to the working
+# directory; the known-hosts options take several, separated by blanks.
+_PATH_OPTIONS = frozenset({
+    "certificatefile", "globalknownhostsfile", "identityagent", "identityfile",
+    "pkcs11provider", "revokedhostkeys", "securitykeyprovider",
+    "userknownhostsfile", "xauthlocation",
+})
+_MULTI_PATH_OPTIONS = frozenset({"globalknownhostsfile", "userknownhostsfile"})
+
+
+def _anchor(path: str, *, tilde: bool = True) -> str:
+    """``path`` made absolute, unless OpenSSH reads it without the directory.
+
+    Kept: ``none``, absolute paths, and -- where OpenSSH expands them --
+    a leading ``~``, ``%`` token, ``$`` variable or ``SSH_AUTH_SOCK``.
+    """
+    if path.casefold() == "none" or os.path.isabs(path):
+        return path
+    if tilde and (path.startswith(("~", "%", "$")) or path == "SSH_AUTH_SOCK"):
+        return path
+    return os.path.abspath(path)
+
+
 def cwd_independent(config: SSHConfig) -> SSHConfig:
-    """``config`` with relative ``-F`` and ``-i`` paths made absolute.
+    """``config`` with relative file paths made absolute.
 
     A self-contained command line is run later by another process, possibly
     from another directory, so a relative path would name a different file
-    there than the one ``ssh -G`` verified. ``none`` is kept, as is an
-    identity file starting with ``~``, which OpenSSH expands itself; OpenSSH
-    reads a ``-F`` path literally, so a leading ``~`` there is relative.
+    there than the one ``ssh -G`` verified. This covers the ``-F`` config file,
+    the ``-i`` identity file and path-valued ``extra_options`` (identity,
+    certificate, known-hosts, agent and provider files). OpenSSH reads a
+    ``-F`` path literally, so a leading ``~`` there is relative. Raises
+    ``ValueError`` -- without echoing the value -- for a quoted path-valued
+    option, which cannot be rewritten safely.
     """
-
-    def anchor(path: str | None, *, tilde: bool) -> str | None:
-        if path is None:
-            return None
-        text = os.fspath(path)
-        if text.casefold() == "none" or os.path.isabs(text):
-            return text
-        if tilde and text.startswith("~"):
-            return text
-        return os.path.abspath(text)
-
+    options: dict[str, str] = {}
+    for key, value in config.extra_options.items():
+        name = str(key).strip().casefold()
+        text = str(value)
+        if name in _PATH_OPTIONS:
+            if '"' in text or "'" in text:
+                raise ValueError(
+                    f"A path-valued SSH option for {config.host_alias} is quoted; "
+                    "a self-contained command cannot make it independent of the "
+                    "working directory"
+                )
+            if name in _MULTI_PATH_OPTIONS:
+                text = " ".join(_anchor(word) for word in text.split())
+            else:
+                text = _anchor(text.strip())
+        options[key] = text
+    config_file = config.config_file
+    identity_file = config.identity_file
     return dataclasses.replace(
         config,
-        config_file=anchor(config.config_file, tilde=False),
-        identity_file=anchor(config.identity_file, tilde=True),
+        config_file=None if config_file is None else _anchor(
+            os.fspath(config_file), tilde=False,
+        ),
+        identity_file=None if identity_file is None else _anchor(os.fspath(identity_file)),
+        extra_options=options,
     )
 
 
