@@ -964,6 +964,14 @@ def _identity_owner() -> tuple[Any, Any]:
     return owner, fingerprints
 
 
+def _refuse_links(name: str, paths: Iterable[Path]) -> None:
+    """Fail closed on a symbolic link or Windows reparse point among ``paths``."""
+    for current in paths:
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise ValueError(f"published application {name} must not contain links: {current}")
+
+
 def _bind(root: Path, source: Path, name: str, source_commit: str, source_tree: str) -> str:
     application = root / "apps" / name
     target = application / "runtime-source.json"
@@ -971,6 +979,7 @@ def _bind(root: Path, source: Path, name: str, source_commit: str, source_tree: 
         raise ValueError(problem)
     if target.exists():
         raise ValueError("application source association already exists")
+    _refuse_links(name, (application, *application.rglob("*")))
     scope = load_scope(root)
     if scope is not None and (stray := sorted(
         path.relative_to(root).as_posix() for path in application.rglob("*")
@@ -1039,10 +1048,7 @@ def adopt_published(root: Path, project: Path, *, source_commit: str, source_tre
         raise ValueError(f"declared application {name} is not published")
     parts = project.absolute().relative_to(root).parts
     chain = (root.joinpath(*parts[:count]) for count in range(1, len(parts) + 1))
-    for current in (application, *application.rglob("*"), *chain):
-        info = current.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise ValueError(f"published application {name} must not contain links: {current}")
+    _refuse_links(name, (application, *application.rglob("*"), *chain))
     owner, fingerprints = _identity_owner()
     try:
         version = tomllib.loads(

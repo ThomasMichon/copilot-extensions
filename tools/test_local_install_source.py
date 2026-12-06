@@ -3562,6 +3562,22 @@ def test_embedded_procutil_root_is_built_from_the_shipped_copy_only_when_it_matc
     assert not root.exists()
 
 
+@pytest.mark.parametrize("metadata", [None, "not toml [", "[tool.demo]\n", "[project]\nversion = '1'\n"])
+def test_embedded_procutil_fails_closed_on_a_package_root_without_a_project_name(
+    embedded_procutil_source: SimpleNamespace, tmp_path: Path, metadata: str | None,
+) -> None:
+    native: ModuleType = importlib.import_module("local_install_profile")
+    source = embedded_procutil_source
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    if metadata is not None:
+        (bare / "pyproject.toml").write_text(metadata, encoding="utf-8", newline="\n")
+    with ExitStack() as owner, pytest.raises(native.ProfileError, match="no readable project name"):
+        native._embedded_procutil(
+            owner, source.snapshot, SimpleNamespace(payload=source.payload), {source.payload, bare},
+        )
+
+
 @pytest.fixture
 def application_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     import importlib.util

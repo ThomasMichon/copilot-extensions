@@ -214,7 +214,7 @@ def compose(
 
         assert project_paths is not None
         with _source_phase(observer, 3, started):
-            for key, relative in zip(projects or (), project_paths):
+            for key, relative in zip(projects or (), project_paths, strict=True):
                 if adopt_published(
                     source, source / relative, source_commit=commit, source_tree=source_tree,
                 ) is None:

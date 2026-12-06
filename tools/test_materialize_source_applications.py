@@ -434,6 +434,20 @@ def test_an_application_carrying_unreleased_paths_is_not_bound(candidate: Path) 
     assert not (candidate / "apps/agent-example/runtime-source.json").exists()
 
 
+def test_an_application_carrying_a_link_is_not_bound(candidate: Path) -> None:
+    _add_plugin_application(candidate)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    emitted = candidate / "apps/agent-example"
+    try:
+        (emitted / "linked.json").symlink_to(emitted / "pyproject.toml")
+    except OSError:
+        pytest.skip("symbolic links are not permitted here")
+    bound = applications.bind_source(candidate, source_commit="a" * 40, source_tree="b" * 40)
+    skipped = [line for line in bound if line.startswith("SKIP")]
+    assert len(skipped) == 1 and "must not contain links" in skipped[0], bound
+    assert not (emitted / "runtime-source.json").exists()
+
+
 def _published(candidate: Path) -> tuple[Path, Path]:
     """A plugin whose application was emitted and bound to one source, as promotion does."""
     plugin = _add_plugin_application(candidate)

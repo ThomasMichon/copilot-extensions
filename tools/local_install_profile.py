@@ -522,7 +522,11 @@ def _embedded_procutil(
     processes while installing is the code the application ships.
     """
     for root in packages:
-        if dependencies._toml(root / "pyproject.toml")["project"]["name"] == "agent-procutil":
+        try:
+            name = dependencies._toml(root / "pyproject.toml")["project"]["name"]
+        except (OSError, ValueError, KeyError, TypeError, dependencies.DependencyPolicyError) as error:
+            raise ProfileError(f"package root has no readable project name: {root}") from error
+        if name == "agent-procutil":
             return ()
     embedded = selected.payload / "src" / "agent_procutil"
     if not embedded.is_dir():

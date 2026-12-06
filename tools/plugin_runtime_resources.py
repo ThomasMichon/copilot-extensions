@@ -124,9 +124,13 @@ def build_inputs(source: Path, *, root: Path | None) -> tuple[dict[str, object],
         embedded_helper = source / "_standalone_runtime_build.py"
         if not embedded_helper.is_file() or embedded_helper.read_bytes() != trusted.read_bytes():
             raise PromotionArtifactError("included runtime build helper differs from its source")
-        for destination in (*mapping.values(), "_runtime_profile.py"):
-            if not (source / "src/agent_containers" / destination).is_file():
-                raise PromotionArtifactError(f"missing runtime resource: agent_containers/{destination}")
+        resources = {
+            "agent_containers/" + destination: source / "src/agent_containers" / destination
+            for destination in (*mapping.values(), "_runtime_profile.py")
+        }
+        for name, path in resources.items():
+            if not path.is_file():
+                raise PromotionArtifactError(f"missing runtime resource: {name}")
         return validate_static_build(
             source, trusted_setup=(TRUSTED_ROOT / CONSUMER / "setup.py").read_bytes(),
         ), {}
