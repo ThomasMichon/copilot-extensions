@@ -712,16 +712,22 @@ jobs:
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.index == 'true'
     - &id149
       name: Require every real engine and indexing child with repeated-selection reports
-      run: python -c "import json; from pathlib import Path; import xml.etree.ElementTree as ET; roots=[ET.parse(p) for p
+      run: python -c "import json, os; from pathlib import Path; import xml.etree.ElementTree as ET; roots=[ET.parse(p) for p
         in Path('qualification-evidence/index-engine-child').rglob('*.xml')]; cases=[c for root in roots for c in root.iter('testcase')];
-        assert len(cases)==34 and len({c.attrib['name'] for c in cases})==34; assert all(c.find(t) is None for c in cases
-        for t in ('skipped','error','failure')); reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+        assert len(cases)==36 and len({c.attrib['name'] for c in cases})==36;
+        skipped=[c for c in cases if c.find('skipped') is not None];
+        assert len(skipped)==(2 if os.name=='nt' else 0);
+        assert all(c.attrib['name'].startswith('test_real_service_foreground_keeps_bound_uv_and_selected_environment')
+        and 'Bash runtime contract' in c.find('skipped').attrib.get('message','') for c in skipped);
+        assert all(c.find(t) is None for c in cases for t in ('error','failure'));
+        reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
         if p.attrib['name']=='index_managed_engine_launch']; assert len(reports)==4 and {r['scenario'] for r in reports}=={'current','last-good','legacy','missing-uv'};
         assert all(r['cycles']==2 and r['uv_lookups']==(0 if r['scenario']=='missing-uv' else 2) and r['network']=='disabled'
         and r['service_started'] is False for r in reports); foreground=[json.loads(p.attrib['value']) for root in roots for
-        p in root.iter('property') if p.attrib['name']=='index_foreground_engine_launch']; assert len(foreground)==1 and foreground[0]['cycles']==2
-        and foreground[0]['child_uv_lookups']==2 and foreground[0]['bound_uv_on_path'] is False and foreground[0]['service_started']
-        is False; workers=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property') if p.attrib['name']=='index_managed_worker_launch'];
+        p in root.iter('property') if p.attrib['name']=='index_foreground_engine_launch']; assert len(foreground)==(1 if os.name=='nt' else 3);
+        assert all(report['cycles']==2 and report['child_uv_lookups']==2 and report['bound_uv_on_path'] is False
+        and report['service_started'] is False for report in foreground);
+        workers=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property') if p.attrib['name']=='index_managed_worker_launch'];
         assert len(workers)==3 and {r['scenario'] for r in workers}=={'managed','legacy','missing-bound-uv'}; assert all(r['cycles']==2
         and r['uv_lookups']==(0 if r['scenario']=='missing-bound-uv' else 2) and r['bound_uv_on_path'] is False and r['network']=='disabled'
         and r['indexing_started'] is False and len(r['samples_seconds'])==2 for r in workers); handoffs=[json.loads(p.attrib['value'])

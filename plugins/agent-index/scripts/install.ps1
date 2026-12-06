@@ -1940,9 +1940,30 @@ function Get-ActivationRole {
 }
 
 function Test-EnginePort {
+    # Match _default_engine_port() and docs/configuration.md across launchers.
     $eh = '127.0.0.1'; $ep = 8421
-    if ($env:AGENT_INDEX_ENGINE_HOST) { $eh = $env:AGENT_INDEX_ENGINE_HOST }
-    if ($env:AGENT_INDEX_ENGINE_PORT) { $ep = [int]$env:AGENT_INDEX_ENGINE_PORT }
+    if (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_ENGINE_HOST)) {
+        $eh = $env:AGENT_INDEX_ENGINE_HOST.Trim()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_HOST)) {
+        $eh = $env:AGENT_INDEX_HOST.Trim()
+    }
+    $currentPort = $env:AGENT_INDEX_ENGINE_PORT
+    $legacyPort = $env:AGENT_INDEX_PORT
+    if (-not [string]::IsNullOrWhiteSpace($currentPort)) {
+        $candidate = 0
+        if ($currentPort -match '^\s*([0-9]{1,5})\s*$' -and
+            [int]::TryParse($Matches[1], [ref]$candidate) -and
+            $candidate -ge 1 -and $candidate -le 65535) {
+            $ep = $candidate
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($legacyPort)) {
+        $candidate = 0
+        if ($legacyPort -match '^\s*([0-9]{1,5})\s*$' -and
+            [int]::TryParse($Matches[1], [ref]$candidate) -and
+            $candidate -ge 1 -and $candidate -le 65535) {
+            $ep = $candidate
+        }
+    }
     try {
         $c = New-Object System.Net.Sockets.TcpClient
         $iar = $c.BeginConnect($eh, $ep, $null, $null)
@@ -2205,7 +2226,7 @@ function Write-EngineFiles {
     # not the detached launch manager. Ensure/restart use the primary CLI whose
     # imported procutil owns its broker; the engine slot needs no adoption here.
     if (-not (Test-Path $EngineEnvFile)) {
-        [System.IO.File]::WriteAllText($EngineEnvFile, "# agent-index engine daemon environment`nAGENT_INDEX_ENGINE_HOST=127.0.0.1`nAGENT_INDEX_ENGINE_PORT=8421`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText($EngineEnvFile, "# agent-index engine daemon environment`nAGENT_INDEX_ENGINE_HOST=127.0.0.1`nAGENT_INDEX_ENGINE_PORT=8421`nAGENT_INDEX_PORT=8421`n", $utf8NoBom)
         Write-Ok "Engine env: $EngineEnvFile"
     } else { Write-Skip "Engine env already exists: $EngineEnvFile" }
     $uv = Publish-IndexServiceSupport -Root $EngineHome
@@ -2223,6 +2244,31 @@ if (Test-Path `$envFile) {
         }
     }
 }
+# Match _default_engine_port() and docs/configuration.md across launchers.
+`$currentPort = `$env:AGENT_INDEX_ENGINE_PORT
+`$legacyPort = `$env:AGENT_INDEX_PORT
+`$resolvedPort = 8421
+if (-not [string]::IsNullOrWhiteSpace(`$currentPort)) {
+    `$candidate = 0
+    if (
+        `$currentPort -match '^\s*([0-9]{1,5})\s*$' -and
+        [int]::TryParse(`$Matches[1], [ref]`$candidate) -and
+        `$candidate -ge 1 -and `$candidate -le 65535
+    ) {
+        `$resolvedPort = `$candidate
+    }
+} elseif (-not [string]::IsNullOrWhiteSpace(`$legacyPort)) {
+    `$candidate = 0
+    if (
+        `$legacyPort -match '^\s*([0-9]{1,5})\s*$' -and
+        [int]::TryParse(`$Matches[1], [ref]`$candidate) -and
+        `$candidate -ge 1 -and `$candidate -le 65535
+    ) {
+        `$resolvedPort = `$candidate
+    }
+}
+`$env:AGENT_INDEX_ENGINE_PORT = [string]`$resolvedPort
+`$env:AGENT_INDEX_PORT = `$env:AGENT_INDEX_ENGINE_PORT
 . '$((Join-Path $EngineHome 'bin\service-runtime.ps1') -replace "'","''")' ``
     -Root '$($EngineHome -replace "'","''")' -Uv '$($uv -replace "'","''")' ``
     -LegacyPython '$($EngineVenvPython -replace "'","''")'
