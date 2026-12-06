@@ -69,20 +69,52 @@ _PAYLOAD_TEST_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+# Release metadata paths that accompany normal plugin PRs and do not affect
+# native Python selection on their own.
+_IGNORED_METADATA_PREFIXES: tuple[str, ...] = (".changefiles/",)
+
+# Shared multi-plugin test files that exercise cross-lane behavior and must
+# fail closed to all lanes even when their filename starts with a plugin prefix.
+_SHARED_TEST_FILES: frozenset[str] = frozenset({
+    "libs/payload-invocation/tests/test_bridge_service_source.py",
+    "libs/payload-invocation/tests/test_bridge_windows_service_source.py",
+    "libs/payload-invocation/tests/test_budget_index_source.py",
+    "libs/payload-invocation/tests/test_codespaces_installer_bootstrap.py",
+    "libs/payload-invocation/tests/test_codespaces_owner_source.py",
+    "libs/payload-invocation/tests/test_codespaces_windows_owner_source.py",
+    "libs/payload-invocation/tests/test_logger_installer_bootstrap.py",
+    "libs/payload-invocation/tests/test_logger_installer_construction.py",
+    "libs/payload-invocation/tests/test_logger_installer_feed.py",
+    "libs/payload-invocation/tests/test_vault_service_source.py",
+    "libs/payload-invocation/tests/test_vault_windows_service_source.py",
+    "plugins/agent-codespaces/tests/test_bootstrap_check_reconcile_always_on.py",
+    "plugins/agent-ssh/tests/test_bootstrap_check_reconcile_always_on.py",
+    "plugins/agent-vault/tests/test_bootstrap_check_reconcile_always_on.py",
+})
+
+
 def classify_paths(changed_paths: Sequence[str], *, trigger_paths: Sequence[str] | None = None) -> dict[str, bool]:
     """Map changed repository paths to subsystem flags, failing closed to all=True."""
     del trigger_paths  # reserved for callers that pre-filter
     selected: dict[str, bool] = {"all": False, **{name: False for name in SUBSYSTEMS}}
-    if not changed_paths:
+    effective = [
+        raw.replace("\\", "/").strip()
+        for raw in changed_paths
+        if raw.replace("\\", "/").strip()
+        and not raw.replace("\\", "/").strip().startswith(_IGNORED_METADATA_PREFIXES)
+    ]
+    if not effective:
         selected["all"] = True
         for name in SUBSYSTEMS:
             selected[name] = True
         return selected
 
-    for raw in changed_paths:
-        path = raw.replace("\\", "/").strip()
-        if not path:
-            continue
+    for path in effective:
+        if path in _SHARED_TEST_FILES:
+            selected["all"] = True
+            for name in SUBSYSTEMS:
+                selected[name] = True
+            return selected
         matched: tuple[str, ...] | None = None
         for prefix, targets in _PLUGIN_PREFIX_MAP:
             if path.startswith(prefix):

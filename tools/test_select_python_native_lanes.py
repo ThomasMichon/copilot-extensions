@@ -52,10 +52,34 @@ def test_shared_or_unknown_path_fails_closed_to_all() -> None:
         assert all(result[name] is True for name in lanes.SUBSYSTEMS)
 
 
+def test_plugin_change_with_changefile_stays_scoped() -> None:
+    result = lanes.classify_paths([
+        "plugins/agent-ssh/scripts/install.sh",
+        ".changefiles/20261206-ssh-fix.json",
+    ])
+    assert result["all"] is False
+    assert result["ssh"] is True
+    assert all(result[name] is False for name in lanes.SUBSYSTEMS if name != "ssh")
+
+
+def test_shared_cross_lane_test_files_fail_closed_to_all() -> None:
+    for path in (
+        "libs/payload-invocation/tests/test_bridge_service_source.py",
+        "libs/payload-invocation/tests/test_budget_index_source.py",
+        "libs/payload-invocation/tests/test_codespaces_installer_bootstrap.py",
+        "libs/payload-invocation/tests/test_logger_installer_bootstrap.py",
+        "libs/payload-invocation/tests/test_vault_windows_service_source.py",
+    ):
+        result = lanes.classify_paths([path])
+        assert result["all"] is True, path
+        assert all(result[name] is True for name in lanes.SUBSYSTEMS), path
+
+
 def test_empty_diff_fails_closed_to_all() -> None:
-    result = lanes.classify_paths([])
-    assert result["all"] is True
-    assert all(result[name] is True for name in lanes.SUBSYSTEMS)
+    for paths in ([], [".changefiles/20261206-only.json"]):
+        result = lanes.classify_paths(paths)
+        assert result["all"] is True
+        assert all(result[name] is True for name in lanes.SUBSYSTEMS)
 
 
 def test_every_workflow_trigger_path_selects_at_least_one_subsystem() -> None:
@@ -67,3 +91,25 @@ def test_every_workflow_trigger_path_selects_at_least_one_subsystem() -> None:
         sample = trigger_path.replace("*.py", "sample.py").replace("**", "sample.py")
         result = lanes.classify_paths([sample])
         assert result["all"] or any(result[name] for name in lanes.SUBSYSTEMS), trigger_path
+
+
+def test_workflow_steps_have_valid_job_env_no_github_job_and_unique_junit_dirs() -> None:
+    import re
+
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "github.job" not in text
+    raw = yaml.safe_load(text)
+    for jname, jdef in raw["jobs"].items():
+        if jname == "changes":
+            continue
+        job_env = set((jdef.get("env") or {}).keys())
+        seen_junit_dirs: set[str] = set()
+        for st in jdef["steps"]:
+            senv = st.get("env") or {}
+            for val in senv.values():
+                for ref in re.findall(r"\$\{\{\s*env\.([A-Za-z0-9_]+)\s*\}\}", str(val)):
+                    assert ref in job_env, f"{jname}: step {st.get('name')!r} references env.{ref} missing from job env"
+            run = str(st.get("run", ""))
+            for jdir in re.findall(r"--junit-dir\s+([^\s\"'`]+)", run):
+                assert jdir not in seen_junit_dirs, f"{jname}: duplicate --junit-dir {jdir}"
+                seen_junit_dirs.add(jdir)

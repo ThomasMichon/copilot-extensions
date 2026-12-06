@@ -69,35 +69,52 @@ permissions:
   checks: write
   statuses: write
 
-# Serialize per signalled head at workflow level (before booting any VM) and
-# evaluate every resolved head sequentially on one runner instead of paying a
-# second VM boot and FIFO queue hop between resolve and evaluate.
-concurrency:
-  group: >-
-    maintainer-approval-${{ github.repository }}-${{
-      github.event_name == 'workflow_run' && github.event.workflow_run.head_sha ||
-      (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '' && format('pr-{0}', inputs.pull_request_number)) ||
-      'all-open'
-    }}
-  cancel-in-progress: false
-
 jobs:
-  evaluate:
-    name: evaluate-maintainer-approval
+  resolve:
+    name: resolve-maintainer-approval-heads
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
+    outputs:
+      heads: ${{ steps.resolve.outputs.heads }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: .github/actions
-      - name: Resolve and publish maintainer-approval check
+      - name: Resolve open dev pull request heads from the API
+        id: resolve
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            const mod = require("./.github/actions/maintainer-approval.cjs");
-            const heads = await mod.resolveHeads({ github, context });
-            for (const headSha of heads) {
-              await mod.publishHead({ github, context, core, headSha });
-            }
+            const heads = await require("./.github/actions/maintainer-approval.cjs").resolveHeads({ github, context });
+            core.setOutput("heads", JSON.stringify(heads));
+
+  evaluate:
+    name: evaluate-maintainer-approval
+    needs: resolve
+    if: needs.resolve.outputs.heads != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        head: ${{ fromJSON(needs.resolve.outputs.heads) }}
+    concurrency:
+      group: maintainer-approval-${{ github.repository }}-${{ matrix.head }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions
+      - name: Publish maintainer-approval check
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          HEAD_SHA: ${{ matrix.head }}
+        with:
+          script: |
+            await require("./.github/actions/maintainer-approval.cjs").publishHead({
+              github, context, core, headSha: process.env.HEAD_SHA,
+            });

@@ -8,6 +8,7 @@ pattern and rationale.
 
 from __future__ import annotations
 
+import itertools
 import re
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 
 MAX_UNSCOPED_PR_JOBS = 12
 MAX_UNSCOPED_PR_MACOS_JOBS = 4
+MIN_SCHEDULE_GAP_MINUTES = 360  # 6 hours
 
 # Workflows that intentionally use non-cancelling or deferred concurrency rules.
 # Keep this allowlist minimal; remove entries once migrated.
@@ -30,8 +32,7 @@ CONCURRENCY_ALLOWLIST: dict[str, str] = {
 # Scheduled workflows allowed to run more often than every 6 hours.
 FREQUENT_SCHEDULE_ALLOWLIST: dict[str, str] = {}
 
-_CRON_STEP_RE = re.compile(r"^\*/([1-9][0-9]*)$")
-_CRON_RANGE_STEP_RE = re.compile(r"^[0-9]+-[0-9]+/([1-9][0-9]*)$")
+_MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
 
 
 def _load_workflow(path: Path) -> tuple[dict[str, Any] | None, list[str]]:
@@ -98,13 +99,79 @@ def _has_concurrency_with_cancel(workflow: dict[str, Any]) -> bool:
     )
 
 
-def _runs_on_is_macos(job: dict[str, Any]) -> bool:
-    runs_on = job.get("runs-on")
+def _expand_static_matrix(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand static strategy.matrix (axes + include/exclude) into concrete cells."""
+    strategy = job.get("strategy")
+    if not isinstance(strategy, dict):
+        return [{}]
+    matrix = strategy.get("matrix")
+    if not isinstance(matrix, dict):
+        return [{}]
+
+    axis_keys = [
+        k for k in matrix if k not in ("include", "exclude") and isinstance(matrix[k], list)
+    ]
+    if axis_keys:
+        axis_values = [matrix[k] for k in axis_keys]
+        cells: list[dict[str, Any]] = [
+            dict(zip(axis_keys, combo)) for combo in itertools.product(*axis_values)
+        ]
+    else:
+        cells = []
+
+    excludes = matrix.get("exclude")
+    if isinstance(excludes, list):
+        filtered: list[dict[str, Any]] = []
+        for cell in cells:
+            if any(
+                isinstance(ex, dict) and all(cell.get(k) == v for k, v in ex.items())
+                for ex in excludes
+            ):
+                continue
+            filtered.append(cell)
+        cells = filtered
+
+    includes = matrix.get("include")
+    if isinstance(includes, list):
+        for inc in includes:
+            if not isinstance(inc, dict):
+                continue
+            if not axis_keys:
+                cells.append(dict(inc))
+                continue
+            matched = False
+            for cell in cells:
+                shared = [k for k in axis_keys if k in inc]
+                if shared and all(cell.get(k) == inc[k] for k in shared):
+                    cell.update(inc)
+                    matched = True
+            if not matched:
+                cells.append(dict(inc))
+
+    return cells or [{}]
+
+
+def _resolve_runs_on(runs_on: Any, cell: dict[str, Any]) -> list[str]:
+    def _sub(text: str) -> str:
+        return _MATRIX_EXPR_RE.sub(
+            lambda m: str(cell.get(m.group(1), m.group(0))),
+            text,
+        )
+
     if isinstance(runs_on, str):
-        return "macos" in runs_on.lower()
+        return [_sub(runs_on)]
     if isinstance(runs_on, list):
-        return any("macos" in str(item).lower() for item in runs_on)
-    return False
+        return [_sub(str(item)) for item in runs_on]
+    return []
+
+
+def _expanded_runners(job: dict[str, Any]) -> list[list[str]]:
+    runs_on = job.get("runs-on")
+    return [_resolve_runs_on(runs_on, cell) for cell in _expand_static_matrix(job)]
+
+
+def _is_macos_labels(labels: list[str]) -> bool:
+    return any("macos" in label.lower() for label in labels)
 
 
 def _job_is_change_gated(job: dict[str, Any]) -> bool:
@@ -114,19 +181,54 @@ def _job_is_change_gated(job: dict[str, Any]) -> bool:
     return "needs." in cond and ".outputs." in cond
 
 
+def _expand_cron_field(field: str, low: int, high: int) -> set[int] | None:
+    values: set[int] = set()
+    for part in field.split(","):
+        token = part.strip()
+        if not token:
+            return None
+        step = 1
+        if "/" in token:
+            base, step_raw = token.split("/", 1)
+            if not step_raw.isdigit() or int(step_raw) <= 0:
+                return None
+            step = int(step_raw)
+        else:
+            base = token
+        if base == "*":
+            start, end = low, high
+        elif "-" in base:
+            a, b = base.split("-", 1)
+            if not (a.isdigit() and b.isdigit()):
+                return None
+            start, end = int(a), int(b)
+        elif base.isdigit():
+            start = int(base)
+            end = high if "/" in token else start
+        else:
+            return None
+        if start < low or end > high or start > end:
+            return None
+        values.update(range(start, end + 1, step))
+    return values or None
+
+
 def _cron_runs_more_often_than_6h(expr: str) -> bool:
     parts = expr.strip().split()
     if len(parts) != 5:
         return False
-    hour_field = parts[1]
-    if hour_field == "*":
+    minutes = _expand_cron_field(parts[0], 0, 59)
+    hours = _expand_cron_field(parts[1], 0, 23)
+    if minutes is None or hours is None:
+        return False
+    times = sorted(h * 60 + m for h in hours for m in minutes)
+    if len(times) > 4:
         return True
-    match = _CRON_STEP_RE.match(hour_field) or _CRON_RANGE_STEP_RE.match(hour_field)
-    if match:
-        return int(match.group(1)) < 6
-    if "," in hour_field:
-        return len([item for item in hour_field.split(",") if item.strip()]) > 4
-    return False
+    if len(times) <= 1:
+        return False
+    gaps = [times[i + 1] - times[i] for i in range(len(times) - 1)]
+    gaps.append((1440 - times[-1]) + times[0])
+    return min(gaps) < MIN_SCHEDULE_GAP_MINUTES
 
 
 def check_workflow(path: Path) -> list[str]:
@@ -153,19 +255,26 @@ def check_workflow(path: Path) -> list[str]:
             )
 
     if is_pr:
-        unscoped_jobs = [name for name, job in jobs.items() if not _job_is_change_gated(job)]
-        if len(jobs) > MAX_UNSCOPED_PR_JOBS and len(unscoped_jobs) > MAX_UNSCOPED_PR_JOBS:
+        total_expanded = 0
+        unscoped_expanded = 0
+        unscoped_macos_expanded = 0
+        for job in jobs.values():
+            runners = _expanded_runners(job)
+            count = len(runners)
+            total_expanded += count
+            if not _job_is_change_gated(job):
+                unscoped_expanded += count
+                unscoped_macos_expanded += sum(
+                    1 for labels in runners if _is_macos_labels(labels)
+                )
+        if total_expanded > MAX_UNSCOPED_PR_JOBS and unscoped_expanded > MAX_UNSCOPED_PR_JOBS:
             errors.append(
-                f"{path.name}: {len(jobs)} PR jobs ({len(unscoped_jobs)} ungated) exceeds "
-                f"limit {MAX_UNSCOPED_PR_JOBS}; add changed-files gating or consolidate OS jobs"
+                f"{path.name}: {total_expanded} expanded PR jobs ({unscoped_expanded} ungated) "
+                f"exceeds limit {MAX_UNSCOPED_PR_JOBS}; add changed-files gating or consolidate OS jobs"
             )
-        unscoped_macos = [
-            name for name, job in jobs.items()
-            if _runs_on_is_macos(job) and not _job_is_change_gated(job)
-        ]
-        if len(unscoped_macos) > MAX_UNSCOPED_PR_MACOS_JOBS:
+        if unscoped_macos_expanded > MAX_UNSCOPED_PR_MACOS_JOBS:
             errors.append(
-                f"{path.name}: {len(unscoped_macos)} ungated macOS PR jobs exceeds "
+                f"{path.name}: {unscoped_macos_expanded} ungated macOS PR jobs exceeds "
                 f"limit {MAX_UNSCOPED_PR_MACOS_JOBS} (5-slot macOS concurrency ceiling)"
             )
 

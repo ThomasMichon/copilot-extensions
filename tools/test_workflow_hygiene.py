@@ -102,51 +102,109 @@ jobs:
     assert any("concurrency" in err for err in MODULE.check_workflow(bad))
 
 
-def test_unscoped_pr_job_and_macos_caps(tmp_path: Path) -> None:
-    macos_jobs = "\n".join(
-        f"  mac-{i}:\n    runs-on: macos-latest\n    steps:\n      - run: echo {i}"
-        for i in range(5)
-    )
-    too_many_mac = _write(
+def test_matrix_expansion_enforces_job_and_macos_caps(tmp_path: Path) -> None:
+    single_matrix_mac = _write(
         tmp_path,
-        "mac-heavy.yml",
-        f"""
-name: Mac heavy
+        "matrix-mac.yml",
+        """
+name: Matrix macOS
 on:
   pull_request:
     branches: [dev]
 concurrency:
-  group: mac-${{{{ github.ref }}}}
+  group: mac-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-{macos_jobs}
+  test:
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        shard: [a, b, c, d, e, f]
+    steps:
+      - run: echo ok
 """,
     )
-    errors = MODULE.check_workflow(too_many_mac)
+    errors = MODULE.check_workflow(single_matrix_mac)
     assert any("macOS" in err for err in errors)
 
-    gated_jobs = "\n".join(
-        f"  mac-{i}:\n    needs: changes\n    if: needs.changes.outputs.run == 'true'\n"
-        f"    runs-on: macos-latest\n    steps:\n      - run: echo {i}"
-        for i in range(5)
+    dynamic_os_matrix = _write(
+        tmp_path,
+        "matrix-os.yml",
+        """
+name: Dynamic OS matrix
+on:
+  pull_request:
+    branches: [dev]
+concurrency:
+  group: os-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - run: echo ok
+""",
     )
+    errors = MODULE.check_workflow(dynamic_os_matrix)
+    assert any("expanded PR jobs" in err for err in errors)
+    assert any("macOS" in err for err in errors)
+
+    include_exclude = _write(
+        tmp_path,
+        "matrix-inc-exc.yml",
+        """
+name: Include exclude
+on:
+  pull_request:
+    branches: [dev]
+concurrency:
+  group: ie-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest]
+        shard: [1, 2, 3, 4, 5]
+        exclude:
+          - os: macos-latest
+            shard: 5
+    steps:
+      - run: echo ok
+""",
+    )
+    assert MODULE.check_workflow(include_exclude) == []
+
     gated = _write(
         tmp_path,
         "mac-gated.yml",
-        f"""
+        """
 name: Mac gated
 on:
   pull_request:
     branches: [dev]
 concurrency:
-  group: mac-${{{{ github.ref }}}}
+  group: mac-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   changes:
     runs-on: ubuntu-latest
     steps:
       - run: echo ok
-{gated_jobs}
+  test:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        shard: [a, b, c, d, e]
+    steps:
+      - run: echo ok
 """,
     )
     assert MODULE.check_workflow(gated) == []
@@ -157,8 +215,13 @@ jobs:
     [
         ("17 * * * *", True),
         ("0 */2 * * *", True),
+        ("0 0-23 * * *", True),
+        ("*/5 0 * * *", True),
+        ("0,30 9 * * *", True),
         ("0 0,4,8,12,16,20 * * *", True),
+        ("0 0,3,12,18 * * *", True),
         ("17 */6 * * *", False),
+        ("0 0,6,12,18 * * *", False),
         ("30 9 * * 1", False),
         ("23 10 * * *", False),
     ],
