@@ -187,29 +187,35 @@ def test_definition_changes_during_rendering_refuse(
 
 
 @pytest.mark.parametrize(
-    "machine", ["_example-node", "n\u0153ud-1", "Example Node", 'Example "Node"',
-                "example\\node", "example'node"],
+    ("machine", "home_name"),
+    [
+        ("_example-node", ""), ("n\u0153ud-1", ""), ("Example Node", ""),
+        ('Example "Node"', ""), ("example\\node", ""), ("example'node", ""),
+        (None, "example --machine wrong"), ("actual-node", "example --machine wrong"),
+    ],
 )
 @pytest.mark.parametrize("environment", [True, False])
 def test_native_renderer_selector_inference(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str, environment: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str | None,
+    home_name: str, environment: bool,
 ) -> None:
     monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="linux"))
-    body = self_update_tasks.render_linux_service_unit("sweep", home=tmp_path, machine=machine)
+    home = tmp_path / home_name if home_name else tmp_path
+    body = self_update_tasks.render_linux_service_unit("sweep", home=home, machine=machine)
     if not environment:
         body = "".join(
             line for line in body.splitlines(keepends=True) if not line.startswith("Environment=")
         )
-    directory = self_update_tasks._linux_unit_dir(tmp_path)
+    directory = self_update_tasks._linux_unit_dir(home)
     directory.mkdir(parents=True)
-    self_update_tasks._linux_service_unit_path("sweep", tmp_path).write_bytes(body.encode("utf-8"))
-    self_update_tasks._linux_timer_unit_path("sweep", tmp_path).write_bytes(
+    self_update_tasks._linux_service_unit_path("sweep", home).write_bytes(body.encode("utf-8"))
+    self_update_tasks._linux_timer_unit_path("sweep", home).write_bytes(
         self_update_tasks.render_linux_timer_unit("sweep").encode("utf-8"),
     )
     assert retirement.inspect_linux_definition(
-        "self", self_update_tasks, "sweep", home=tmp_path,
+        "self", self_update_tasks, "sweep", home=home,
     ) == (True, directory, body)
     with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
         retirement.inspect_linux_definition(
-            "self", self_update_tasks, "sweep", home=tmp_path, machine="other",
+            "self", self_update_tasks, "sweep", home=home, machine="other",
         )

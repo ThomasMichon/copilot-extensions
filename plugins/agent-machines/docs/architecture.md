@@ -187,8 +187,8 @@ both unit paths through `LinuxUnitProof`, decodes the captured UTF-8 bytes and
 requires exact complete service and timer bodies. Supported forms include
 current renderers, historical direct-Manager fleet services, and self-update
 services without their optional environment lines. A self-update machine
-selector can be inferred from the renderer's unquoted or double-quoted/escaped
-final token, including Unicode; an explicit selector must match.
+selector can be inferred only from the single `ExecStart=` line's unquoted or
+double-quoted/escaped final token, including Unicode; an explicit selector must match.
 Absent or partially present definitions are reported without creating paths.
 Relative or distinct XDG unit roots refuse rather than guessing which
 registration is authoritative. Both file snapshots and directory selection are

@@ -270,8 +270,15 @@ def linux_unit_directories(tasks: Any, home: Path | None) -> tuple[Path, ...]:
 
 def definition_machine(text: str) -> str | None:
     """Invert the Linux renderer's final selector token before full-body matching."""
+    commands = [
+        line.removeprefix("ExecStart=")
+        for line in text.splitlines()
+        if line.startswith("ExecStart=")
+    ]
+    if len(commands) != 1:
+        return None
     match = re.search(
-        r""" --machine ("(?:[^"\\]|\\["\\])*"|[^\s"'\\]+)$""", text, re.MULTILINE,
+        r""" --machine ("(?:[^"\\]|\\["\\])*"|[^\s"'\\]+)$""", commands[0],
     )
     if match is None:
         return None
