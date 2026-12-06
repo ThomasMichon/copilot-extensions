@@ -1,0 +1,25 @@
+{
+  "comment": "The shared SSH manager can build a self-contained stdio SSH command for an external owner such as a Session Host: it never rides a ControlMaster of its own or one of the manager's on a jump hop, passes its remote command after `--` so OpenSSH never reads it as options, and is verified against OpenSSH's effective configuration. It accepts only loopback TCP remote forwards with explicit ports and owns exactly those, refusing other forward forms and any far-side port the connection or an earlier request already reserves. Without forwards of the profile's own it exits when a requested forward cannot be established and a profile, Include or Match block cannot clear or multiplex them; forwards the profile declares keep their usual best-effort, unowned semantics beside requested forwards on distinct far-side ports, and a profile remote forward on a requested port, or a profile that clears forwarding while forwards are requested, is refused. Configured far-side ports are read as OpenSSH reads them (leading zeros and TCP service names included), and an unreadable configured forward refuses every request. Proxy routes are kept as configured on POSIX; on Windows, where a proxy must run behind a broker owned by the launching process, a route through a ProxyCommand or ProxyJump is refused with a dedicated error, and an explicit programmatic proxy command, `none` included, takes precedence over the profile on every platform; a ProxyJump hop whose effective ControlPath lies in the manager's private socket directory, an overlong or cyclic jump chain, or a configuration that cannot be verified is refused without echoing configuration values.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

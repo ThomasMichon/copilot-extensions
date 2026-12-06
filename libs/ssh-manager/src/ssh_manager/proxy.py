@@ -49,6 +49,8 @@ def _is_windows() -> bool:
 
 
 def _split_windows_command(command: str) -> list[str]:
+    if sys.platform != "win32":
+        raise OSError("Native Windows command-line splitting is unavailable")
     from ctypes import wintypes
 
     shell = ctypes.WinDLL("shell32", use_last_error=True)
@@ -150,11 +152,11 @@ class _ProxyBroker:
         self._ssh_route = ssh_route
         self.capability = capability or secrets.token_hex(32)
         self._server: asyncio.Server | None = None
-        self._clients: set[asyncio.Task] = set()
-        self._cleanups: set[asyncio.Task] = set()
+        self._clients: set[asyncio.Task[None]] = set()
+        self._cleanups: set[asyncio.Task[None]] = set()
         self._child_jobs: set[JobHandle] = set()
         self._used = False
-        self._close_task: asyncio.Task | None = None
+        self._close_task: asyncio.Task[None] | None = None
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
@@ -171,7 +173,7 @@ class _ProxyBroker:
         task.add_done_callback(self._clients.discard)
 
     async def _spawn_child(self) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
-        options = {
+        options: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
@@ -193,7 +195,7 @@ class _ProxyBroker:
     ) -> None:
         process = None
         child_job = None
-        tasks: list[asyncio.Task] = []
+        tasks: list[asyncio.Task[Any]] = []
         stderr_tail = bytearray()
 
         async def drain_stderr(stream: asyncio.StreamReader) -> None:
@@ -260,7 +262,7 @@ class _ProxyBroker:
 
     async def _cleanup_connection(
         self, process: asyncio.subprocess.Process | None,
-        tasks: list[asyncio.Task],
+        tasks: list[asyncio.Task[Any]],
         writer: asyncio.StreamWriter,
         child_job: JobHandle | None,
     ) -> None:
@@ -314,11 +316,11 @@ async def _watch_process(process: asyncio.subprocess.Process) -> None:
         await run_process_cleanup(process, timeout=_WATCHER_CLEANUP_TIMEOUT)
 
 
-_WATCHERS: set[asyncio.Task] = set()
-_OWNER_JOB_WATCHERS: set[asyncio.Task] = set()
+_WATCHERS: set[asyncio.Task[None]] = set()
+_OWNER_JOB_WATCHERS: set[asyncio.Task[None]] = set()
 
 
-def _watcher_done(task: asyncio.Task) -> None:
+def _watcher_done(task: asyncio.Task[None]) -> None:
     _WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
         log.warning(
@@ -336,7 +338,7 @@ async def _close_owner_job_when_process_ends(
         close_process_job(process)
 
 
-def _job_watcher_done(task: asyncio.Task) -> None:
+def _job_watcher_done(task: asyncio.Task[None]) -> None:
     _OWNER_JOB_WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
         log.debug(
@@ -447,3 +449,28 @@ async def _create_prepared_ssh(
     _WATCHERS.add(watcher)
     watcher.add_done_callback(_watcher_done)
     return process
+
+
+async def unbrokered_ssh_launch(
+    args: Sequence[str], config: SSHConfig, environment: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
+    """Argv and environment for an SSH client another process owns and spawns.
+
+    The argv and env mirror :func:`create_ssh_subprocess` without its Windows
+    proxy broker, which lives in the launching process and so cannot serve a
+    client another process spawns. A route that still selects a
+    ProxyCommand/ProxyJump must therefore be refused on Windows by the caller
+    (as :func:`ssh_manager.self_contained_launch.self_contained_launch` does).
+    An explicit programmatic ``proxy_command`` -- ``none`` included, which
+    disables any ProxyCommand or ProxyJump the profile selects -- is passed to
+    OpenSSH ahead of the configuration on every platform, unless
+    ``extra_options`` already selects a ProxyCommand or ProxyJump; the caller
+    still verifies its jump hosts.
+    """
+    env = _redirected_environment(config, environment)
+    argv = list(args)
+    proxy = config.proxy_command
+    explicit = {str(key).casefold() for key in config.extra_options}
+    if proxy and not explicit & {"proxycommand", "proxyjump"}:
+        argv[1:1] = ["-o", f"ProxyCommand={proxy}"]
+    return argv, dict(env) if env is not None else None
