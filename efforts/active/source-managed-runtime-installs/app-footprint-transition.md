@@ -210,8 +210,35 @@ One promotion publishes both footprints; neither replaces the other.
   the project the build reads), not the legacy plugin project. The flag is
   opt-in, applies only to a composed source, and refuses an app that has no
   published `apps/<app>`; without it the build reads the legacy project as
-  before. Consuming a Main-published app in place, bound to that promotion's
-  commit, is a later step.
+  before.
+- **Selector wiring.** The install and update entry points turn that flag on
+  from the machine selector, through the one existing reader
+  (`application_footprints.install_footprint()`, which shares
+  `_require_opt_in`'s file handling): `new` makes Manager's `prepare_footprint`
+  command and the harness-onboarding frozen-seed producer pass
+  `--published-applications` to `tools/application_footprint.py` /
+  `tools/bootstrap_manager_release.py`. A missing file or `legacy` keeps the
+  command byte-for-byte unchanged; any other value is an explicit error naming
+  the file; harness onboarding reads it before its first effect, so a malformed
+  selector aborts before any registration, binding or producer run. A promoted
+  tree without a valid `apps/<app>` for an opted-in app
+  fails closed (the producer discards its own output, through footprint export
+  as well as preparation, and reports when that removal is incomplete; the
+  installed root is untouched). The published bytes bind to the *promotion source* commit, so a
+  finalized Main checkout adopts them with the binding rewritten to Main's own
+  commit/tree under an unchanged content digest (`adopt_published(...,
+  bound=False)`), which is what lets the default Main channel self-update an
+  opted-in machine. The rebinding is acceptable only because the digest checked
+  first covers the complete application: adoption refuses any published content
+  the digest skips (generated/cache directories, bytecode, `*.egg-info`,
+  `build`/`dist` beside a `pyproject.toml`, a root `snapshot-provenance.json`),
+  links, a missing/unparsable identity and a digest mismatch, so a Main-commit
+  rebinding with an unchanged digest is the same bytes. Anything else fails
+  closed and Main's legacy install is unchanged.
+  Cost, compatibility and measurement of this wiring are stated in
+  [install-contract](../../../docs/install-contract.md): the producer tools come
+  from the same Manager runtime that passes the flag, so version skew yields the
+  legacy install or a truthful argument error before any effect.
 - **Process ownership.** The installer loads process ownership from a package
   root named `agent-procutil`. A published app that embeds its first-party code
   in `src` (worktree-manager) declares no such package, and the composition

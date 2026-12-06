@@ -133,7 +133,7 @@ def compose(
     ):
         raise ValueError("closed-wheel source requires explicit projects from one uncomposed Git source")
     if type(published_applications) is not bool or published_applications and (
-        projects is None or finalized_main or main_head is None
+        projects is None or main_head is None
     ):
         raise ValueError("published applications require explicit projects from one composed Git source")
     if observer is not None and not callable(observer):
@@ -217,6 +217,7 @@ def compose(
             for key, relative in zip(projects or (), project_paths, strict=True):
                 if adopt_published(
                     source, source / relative, source_commit=commit, source_tree=source_tree,
+                    bound=not finalized_main,
                 ) is None:
                     raise ValueError(f"project {key} is not a declared application")
     if not finalized_main and composition is None and not closed_wheel_source:
@@ -828,35 +829,36 @@ def prepare_applications(
     permissions.check(output, private=True)
     built = output / "inputs"
     published: dict[str, Any] = {"published_applications": True} if published_applications else {}
-    record = compose(
-        repository, commit, main_head, built, finalized_main=branch == "main",
-        deadline=deadline, source_descriptor=source_descriptor, projects=projects,
-        **published,
-    )
-    if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
-        raise ValueError("application composition differs from the admitted source")
-    reused = _reused_applications(
-        built, record, output, components, extras, uv=uv, deadline=deadline,
-    )
-    if reused is not None:
-        if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
-            raise ValueError("source checkout changed during application reuse")
-        preparation._remaining(deadline)
-        return reused
-    with _built_projects(
-        built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
-    ) as (_record, toolchain):
-        snapshots = _prepare_profiles(
-            built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
+    with preparation_process.discard_on_failure(output, enabled=published_applications):
+        record = compose(
+            repository, commit, main_head, built, finalized_main=branch == "main",
+            deadline=deadline, source_descriptor=source_descriptor, projects=projects,
+            **published,
         )
-    if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
-        raise ValueError("source checkout changed during application preparation")
-    preparation._remaining(deadline)
-    completion = _application_completion(cast(dict[str, str], snapshots), deadline=deadline)
-    preparation._remaining(deadline)
-    (output / "applications.json").write_text(
-        json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
-    )
+        if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
+            raise ValueError("application composition differs from the admitted source")
+        reused = _reused_applications(
+            built, record, output, components, extras, uv=uv, deadline=deadline,
+        )
+        if reused is not None:
+            if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
+                raise ValueError("source checkout changed during application reuse")
+            preparation._remaining(deadline)
+            return reused
+        with _built_projects(
+            built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
+        ) as (_record, toolchain):
+            snapshots = _prepare_profiles(
+                built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
+            )
+        if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
+            raise ValueError("source checkout changed during application preparation")
+        preparation._remaining(deadline)
+        completion = _application_completion(cast(dict[str, str], snapshots), deadline=deadline)
+        preparation._remaining(deadline)
+        (output / "applications.json").write_text(
+            json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
+        )
     return cast(dict[str, str], snapshots)
 
 
