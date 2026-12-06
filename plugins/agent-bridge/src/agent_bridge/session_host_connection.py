@@ -19,7 +19,7 @@ from .session_host_reattach import _SessionHostReattachMixin
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
-    from .hosted_transport_launch import HostedLaunch
+    from .hosted_transport_launch import HostedLaunch, HostedRetirement
     from .local_launch_owner import LocalLaunchOwner
     from .local_launch_preparation import PreparedLocalLaunch
     from .retained_session_recovery import RetainedRecovery
@@ -716,52 +716,19 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             rec.session_id, rec.host_pid, rec.child_pid, reason,
         )
         refused: list[int] = []
-        held: list[int] = []
         boundary = getattr(rec, "boundary", "local")
         if boundary == "local":
-            from .hosted_transport_launch import is_hosted_transport, terminate_hosted_tree
+            from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
 
             if is_hosted_transport(rec):
-                extra = getattr(rec, "extra", None) or {}
-                starts = {
-                    rec.child_pid: extra.get("child_process_start"),
-                    rec.host_pid: extra.get("host_process_start"),
-                }
-                signalled, denied, refused = terminate_hosted_tree(
-                    rec.child_pid, starts[rec.child_pid], rec.host_pid, starts[rec.host_pid],
-                )
-                held = signalled + denied + refused
-                if denied:
-                    log.warning(
-                        "Session %s: hosted transport process(es) %s run as another "
-                        "user and cannot be signalled; stopping their Host closes "
-                        "their stdin so they exit on EOF", rec.session_id, denied,
-                    )
-                if refused:
-                    log.warning(
-                        "Session %s: left pid(s) %s alone; they are no longer the "
-                        "processes its hosted transport launched", rec.session_id, refused,
-                    )
+                refused = retire_hosted_record(rec).refused
             else:
                 kill_pid(rec.child_pid, force=True)
                 kill_pid(rec.host_pid, force=True)
-            # Clear the zombie a host we parented leaves behind (no-op for a
-            # reattached host that init reaps, or on Windows).
-            for pid in (rec.child_pid, rec.host_pid):
-                if pid not in refused:
+                # Clear the zombie a host we parented leaves behind (no-op for
+                # a reattached host that init reaps, or on Windows).
+                for pid in (rec.child_pid, rec.host_pid):
                     reap_zombie(pid)
-            if held:
-                # Hold what may still run against the session until it is
-                # seen to exit, so no relaunch starts a second agent beside it.
-                from . import hosted_cleanup_pending
-
-                try:
-                    hosted_cleanup_pending.record(rec.session_id, held, starts, elevated=bool(denied))
-                except Exception:  # teardown must finish; the gap is logged
-                    log.warning(
-                        "Session %s: could not record its hosted transport's pending "
-                        "exit", rec.session_id, exc_info=True,
-                    )
         else:
             # Remote (CodeSpace / mesh) boundary: host_pid/child_pid live on the
             # FAR side -- killing those pid numbers locally would hit unrelated
@@ -783,6 +750,40 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             bridge_lock.remove_sync(rec.session_id)
         self._disconnected_reattach_failures.pop(rec.session_id, None)
         return refused
+
+    async def _reap_host_record_async(self, rec: Any, reason: str) -> HostedRetirement | None:
+        """:meth:`_reap_host_record` for callers on the event loop.
+
+        A hosted transport's census, identity-bound signals and pending-exit
+        ledger run in a worker thread; the index record, bridge lock and
+        reattach bookkeeping are then settled back on the loop, and only while
+        the index still holds this Host's record (or none), so a Host launched
+        meanwhile keeps its own. Other records take the synchronous reap and
+        return ``None``.
+        """
+        self = cast("SessionManager", self)
+        from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
+
+        if not is_hosted_transport(rec):
+            self._reap_host_record(rec, reason)
+            return None
+        log.info(
+            "Reaping Session Host for session %s (host pid=%s, child pid=%s): %s",
+            rec.session_id, rec.host_pid, rec.child_pid, reason,
+        )
+        retired = await asyncio.to_thread(retire_hosted_record, rec)
+        index = self._host_index
+        current = index.get(rec.session_id) if index is not None else None
+        if current is not None:
+            if (getattr(current, "boundary", "local"), current.host_pid) != ("local", rec.host_pid):
+                return retired
+            with contextlib.suppress(Exception):
+                index.remove(rec.session_id)
+        with contextlib.suppress(Exception):
+            from . import bridge_lock
+            bridge_lock.remove_sync(rec.session_id)
+        self._disconnected_reattach_failures.pop(rec.session_id, None)
+        return retired
 
     def _kill_forward_sync(
         self,

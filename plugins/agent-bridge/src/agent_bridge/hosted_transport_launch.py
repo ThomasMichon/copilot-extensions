@@ -272,25 +272,21 @@ def is_hosted_transport(rec: Any) -> bool:
     )
 
 
-def unsignalable_pids(pid: int | None) -> list[int]:
-    """Live processes in ``pid``'s tree that this process may not signal.
+def _signal_denied(pid: int) -> bool:
+    """Whether ``pid`` runs as another user, so this process may not signal it.
 
-    Always empty on Windows, where an elevated session runs through the
+    Always ``False`` on Windows, where an elevated session runs through the
     user-level relay rather than a sudo-wrapped child.
     """
-    if not pid or sys.platform == "win32":
-        return []
-    from agent_remote_driver.session_host.osutil import _posix_descendant_pids
-
-    denied = []
-    for target in (pid, *_posix_descendant_pids(pid)):
-        try:
-            os.kill(target, 0)
-        except PermissionError:
-            denied.append(target)
-        except OSError:
-            continue
-    return denied
+    if sys.platform == "win32":
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def terminate_retained(pid: int, expected_start: str | None) -> str:
@@ -323,19 +319,23 @@ _IDENTITY_REFUSALS = frozenset({
 })
 
 
-def _retained_tree(pid: int, expected_start: str | None) -> list[tuple[int, str | None]]:
-    """``pid`` and, while it is still the retained process, its descendants.
+def _tree_census(pid: int, expected_start: str | None) -> list[tuple[int, str | None, bool]]:
+    """One snapshot of ``pid``'s tree: ``(pid, start token, signal denied)``.
 
-    Descendant tokens are read before any signal, so a descendant that exits
-    and whose pid is reused before its turn is refused rather than signalled.
+    The descendants are walked once, and only while ``pid`` is still the
+    retained process; otherwise ``pid`` alone is returned, for its signal to
+    be refused. Every token and permission is read before any signal, so a
+    descendant that exits and whose pid is reused before its turn is refused
+    rather than signalled. Blocking ``/proc`` work: run it off the event loop.
     """
     from zdd.diagnostics import process_start_time
 
     if not expected_start or process_start_time(pid) != expected_start:
-        return [(pid, expected_start)]
+        return [(pid, expected_start, False)]
     from agent_remote_driver.session_host.osutil import _posix_descendant_pids
 
-    return [(pid, expected_start), *((d, process_start_time(d)) for d in _posix_descendant_pids(pid))]
+    tree = [(pid, expected_start), *((d, process_start_time(d)) for d in _posix_descendant_pids(pid))]
+    return [(member, start, _signal_denied(member)) for member, start in tree]
 
 
 def terminate_hosted_tree(
@@ -349,24 +349,72 @@ def terminate_hosted_tree(
     those in the child's tree that run as another user (a sudo-wrapped
     elevated launch; they exit on the stdin EOF their Host's death delivers),
     and those left alone because they are no longer the processes the launch
-    started.
+    started. The child's tree is read from a single census; this blocks, so
+    callers on the event loop run it in a worker thread.
     """
-    from zdd.diagnostics import process_start_time
-
-    denied: list[int] = []
-    targets: list[tuple[int, str | None]] = []
-    if child_pid and not _process_gone(child_pid):
-        if child_start and process_start_time(child_pid) == child_start:
-            denied = unsignalable_pids(child_pid)
-        targets.extend(_retained_tree(child_pid, child_start))
+    census = _tree_census(child_pid, child_start) if child_pid and not _process_gone(child_pid) else []
+    denied = [pid for pid, _, unsignalable in census if unsignalable]
+    targets = [(pid, start) for pid, start, unsignalable in census if not unsignalable]
     if host_pid and not _process_gone(host_pid):
         targets.append((host_pid, host_start))
-    refused = [
-        pid for pid, expected in targets
-        if pid not in denied and terminate_retained(pid, expected) in _IDENTITY_REFUSALS
-    ]
-    signalled = [pid for pid, _ in targets if pid not in refused and pid not in denied]
+    refused = [pid for pid, expected in targets if terminate_retained(pid, expected) in _IDENTITY_REFUSALS]
+    signalled = [pid for pid, _ in targets if pid not in refused]
     return signalled, denied, refused
+
+
+@dataclass(frozen=True)
+class HostedRetirement:
+    """What retiring a hosted transport's Host record signalled or left alone."""
+
+    signalled: list[int]
+    denied: list[int]
+    refused: list[int]
+
+
+def retire_hosted_record(rec: Any) -> HostedRetirement:
+    """Terminate a hosted transport record's tree and Host, holding survivors.
+
+    Signals are bound to the start tokens the record retained at launch; what
+    may still run is held in :mod:`.hosted_cleanup_pending` until it is seen
+    to exit. Blocking (``/proc`` census, signals, ledger write): call it off
+    the event loop where one is running. The index record itself is left to
+    the caller.
+    """
+    from agent_remote_driver.session_host.osutil import reap_zombie
+
+    extra = getattr(rec, "extra", None) or {}
+    starts = {rec.child_pid: extra.get("child_process_start"), rec.host_pid: extra.get("host_process_start")}
+    signalled, denied, refused = terminate_hosted_tree(
+        rec.child_pid, starts[rec.child_pid], rec.host_pid, starts[rec.host_pid],
+    )
+    if denied:
+        log.warning(
+            "Session %s: hosted transport process(es) %s run as another user and "
+            "cannot be signalled; stopping their Host closes their stdin so they "
+            "exit on EOF", rec.session_id, denied,
+        )
+    if refused:
+        log.warning(
+            "Session %s: left pid(s) %s alone; they are no longer the processes "
+            "its hosted transport launched", rec.session_id, refused,
+        )
+    # Clear the zombie a Host we parented leaves behind (no-op for a
+    # reattached Host that init reaps, or on Windows).
+    for pid in (rec.child_pid, rec.host_pid):
+        if pid not in refused:
+            reap_zombie(pid)
+    held = signalled + denied + refused
+    if held:
+        # Hold what may still run against the session until it is seen to
+        # exit, so no relaunch starts a second agent beside it.
+        try:
+            hosted_cleanup_pending.record(rec.session_id, held, starts, elevated=bool(denied))
+        except Exception:  # teardown must finish; the gap is logged
+            log.warning(
+                "Session %s: could not record its hosted transport's pending exit",
+                rec.session_id, exc_info=True,
+            )
+    return HostedRetirement(signalled, denied, refused)
 
 
 def wait_gone(pids: list[int], timeout: float, starts: Mapping[int, str | None] | None = None) -> bool:
@@ -659,7 +707,8 @@ class _HostedTransportMixin:
 
         Other local records keep the plain reap. A hosted transport's child
         tree and Host are signalled only while they still carry the identity
-        recorded at launch (see :meth:`_reap_host_record`); the child -- and
+        recorded at launch, from one census taken off the event loop (see
+        :meth:`_reap_host_record_async`); the child -- and
         any part of its tree that runs as another user (a sudo-wrapped
         elevated launch), which the reap cannot signal and which exits on the
         stdin EOF its Host's death delivers -- is awaited for a bounded grace,
@@ -669,11 +718,10 @@ class _HostedTransportMixin:
         relaunch of the session.
         """
         manager = cast("SessionManager", self)
-        if not is_hosted_transport(rec):
-            manager._reap_host_record(rec, reason)
+        retired = await manager._reap_host_record_async(rec, reason)
+        if retired is None:
             return True
-        denied = unsignalable_pids(rec.child_pid)
-        refused = manager._reap_host_record(rec, reason) or []
+        denied, refused = retired.denied, retired.refused
         # The reap held what may still run against the session; wait out the
         # grace for it to be seen to exit (by launch identity, so a reused
         # pid does not count as a survivor).

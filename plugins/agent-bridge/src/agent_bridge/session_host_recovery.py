@@ -222,7 +222,7 @@ class _SessionHostRecoveryMixin:
                 continue
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                self._reap_host_record(rec, plan.reason)
+                await self._reap_host_record_async(rec, plan.reason)
                 continue
             if claim_hosts and not self._claim_host_record(rec):
                 # A live different generation still owns this record -- do not
@@ -250,7 +250,7 @@ class _SessionHostRecoveryMixin:
                 # A live host with no adoptable session -- ended out from under
                 # it (its row was deleted) or a pre-#1786 orphan. Reap it rather
                 # than leak the host + child forever.
-                self._reap_host_record(rec, "no adoptable session on reattach")
+                await self._reap_host_record_async(rec, "no adoptable session on reattach")
                 continue
 
             remaining = deadline - loop.time()
