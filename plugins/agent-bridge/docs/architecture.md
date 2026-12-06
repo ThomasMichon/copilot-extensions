@@ -1232,6 +1232,36 @@ frontend cannot speak a surviving host's protocol, version-mux leaves that host
 running until its child stops (or until an opt-in stale-host reap bound fires)
 rather than killing the child mid-turn.
 
+### Session Host launch fence
+
+A Session Host launch owns more than its `HostIndex` record: target and
+lattice locks, the launch-pending marker, the forward and relay supervisors and
+the recovery holds are all keyed by session id. Another bridge sharing the index
+file, or this bridge's own recovery, can therefore index a replacement launch
+while a caller is still awaiting something about the old one. Every
+launch-bound mutation goes through one primitive,
+`session_host_launch_fence.py`'s `_fence_launch` (backed by
+`HostIndex.fenced_launch`), and every site that decides across an await follows
+one rule:
+
+1. capture the inspected record (and the handles installed for it);
+2. await;
+3. under the index's cross-process lock, re-read **fresh** durable state
+   fail-closed (never the cached `HostIndex.get()`) and compare launch identity
+   (session id, nonce, PIDs, creation time, boundary);
+4. if admitted, detach exactly the captured handles (a pure in-memory swap) and
+   mutate index and session state -- nothing else runs under the lock;
+5. after the lock is released, stop or kill the detached handles.
+
+A lock timeout, an unreadable index, a row for the session that cannot be
+decoded, a failed flush or a different launch all raise
+`LaunchFencePendingError` (a `RemoteHostRecoveryPendingError`). The session, its
+record, its handles and its target ownership are left as they are. A refused
+fence never adopts the record indexed now. A row that cannot be decoded is
+never read as an absent launch, and a flush writes it back unchanged. Process
+and relay teardown (including relay cleanup's `/proc` scans) never runs while
+the index lock is held.
+
 ### CodeSpace launch gate
 
 Before a Session Host spawns on a CodeSpace (a fresh start, or a respawn on

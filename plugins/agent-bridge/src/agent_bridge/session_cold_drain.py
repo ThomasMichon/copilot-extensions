@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from zdd import diagnostics, process_exit
 
 from . import cold_outages
-from .models import SessionStatus
+from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
@@ -118,6 +118,9 @@ async def _terminate(
 
 
 async def _settle(manager: SessionManager, session: Session) -> None:
+    # Retire only the launch observed before the awaits below; a newer launch
+    # indexed meanwhile keeps its record.
+    launch = manager._host_index.get(session.session_id)
     task = session._prompt_task
     if task is not None and not task.done():
         task.cancel()
@@ -136,6 +139,8 @@ async def _settle(manager: SessionManager, session: Session) -> None:
     now = time.time()
     manager.db.update_session_status(session.session_id, SessionStatus.STOPPED.value, now)
     outage = cold_outages.latest(manager.db, session.session_id)
+    if outage is None:
+        raise RuntimeError("cold outage record is missing")
     for index in json.loads(outage["interrupted_turns_json"]):
         manager.db.update_turn(
             session.session_id,
@@ -143,8 +148,9 @@ async def _settle(manager: SessionManager, session: Session) -> None:
             stop_reason="interrupted",
             completed_at=now,
         )
-    manager._host_index.remove(session.session_id)
-    from .session_host.osutil import reap_zombie
+    if launch is not None:
+        manager._retire_index_launch(launch)
+    from agent_remote_driver.session_host.osutil import reap_zombie
 
     identities = json.loads(outage["execution_json"])
     await asyncio.to_thread(reap_zombie, identities["host"]["pid"])
@@ -186,7 +192,7 @@ async def retire_exited_child_host(
         )
         if result.get("exit_confirmed") is not True and not reference.wait(0):
             raise RuntimeError("partial owned host exit was not confirmed")
-    from .session_host.osutil import reap_zombie
+    from agent_remote_driver.session_host.osutil import reap_zombie
 
     await asyncio.to_thread(reap_zombie, host["pid"])
 
