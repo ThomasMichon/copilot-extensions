@@ -220,8 +220,11 @@ def _within(path: Path, root: Path) -> bool:
         return False
 
 
-def _project_roots(name: str) -> list[Path]:
-    """Anchors and effective worktree roots of project *name*, read strictly.
+_Pair = tuple[Path, Path]
+
+
+def _project_roots(name: str) -> list[_Pair]:
+    """``(anchor, effective worktree root)`` of each repo of project *name*, read strictly.
 
     Uses the same machine-local layers and registry fallback the project loader
     does, but only those YAML files: no in-repo settings and no Git. A repo with
@@ -244,7 +247,7 @@ def _project_roots(name: str) -> list[Path]:
     entries = machine_raw.get("repos") or {}
     if not isinstance(entries, dict):
         raise ValueError(f"project {name!r} has a malformed repos map")
-    roots: list[Path] = []
+    pairs: list[_Pair] = []
     for repo in sorted({name, *entries}):
         entry = entries.get(repo) or {}
         if not isinstance(entry, dict):
@@ -253,8 +256,8 @@ def _project_roots(name: str) -> list[Path]:
         if not anchor:
             continue
         root = entry.get("worktree_root") or cfg.derive_worktree_root(anchor)
-        roots += [Path(str(anchor)).expanduser(), Path(str(root)).expanduser()]
-    return roots
+        pairs.append((Path(str(anchor)).expanduser(), Path(str(root)).expanduser()))
+    return pairs
 
 
 def _stamp(paths: list[Path]) -> tuple[tuple[str, int, int], ...]:
@@ -270,15 +273,21 @@ def _stamp(paths: list[Path]) -> tuple[tuple[str, int, int], ...]:
 
 _Stamp = tuple[tuple[str, int, int], ...]
 
+
+def _registries() -> list[Path]:
+    from . import installer, repos
+
+    return [installer.projects_yaml_path(), repos._repos_yaml_path()]
+
+
 #: Registered project names, reused while both registries' stats are unchanged.
 _NAMES: list[tuple[_Stamp, frozenset[str]]] = []
 
 
 def _registered_names() -> frozenset[str]:
-    from . import installer, repos
     from .allocation_link_discovery import registered_projects
 
-    stamp = _stamp([installer.projects_yaml_path(), repos._repos_yaml_path()])
+    stamp = _stamp(_registries())
     if _NAMES and _NAMES[0][0] == stamp:
         return _NAMES[0][1]
     names = frozenset(registered_projects())
@@ -286,59 +295,53 @@ def _registered_names() -> frozenset[str]:
     return names
 
 
-def _sources(names: list[str]) -> list[Path]:
-    """The global config plus each project's ``config.yaml`` and ``config.d``
-    directory (a directory's stat changes when an entry is added or removed)."""
-    paths = [cfg.global_config_path()]
-    for name in names:
-        project = cfg.project_dir(name)
-        paths += [project / "config.yaml", project / "config.d"]
-    return paths
+def _has_dropins(name: str) -> bool:
+    try:
+        with os.scandir(cfg.project_dir(name) / "config.d") as entries:
+            return any(True for _ in entries)
+    except FileNotFoundError:
+        return False
 
 
-def _has_dropins(names: list[str]) -> bool:
-    for name in names:
-        try:
-            with os.scandir(cfg.project_dir(name) / "config.d") as entries:
-                if any(True for _ in entries):
-                    return True
-        except FileNotFoundError:
-            continue
-    return False
+#: Each other project's ``(anchor, root)`` pairs, reused while the stats of both
+#: registries (an anchor can come from ``repos.yaml`` alone), the global
+#: config, and the project's ``config.yaml`` and ``config.d`` directory are
+#: unchanged. A project with a ``config.d`` entry is never cached -- a managed
+#: pointer's target and plugin activation are not fingerprinted -- but that
+#: rereads only that project, not the whole roster.
+_PROJECTS: dict[str, tuple[_Stamp, list[_Pair]]] = {}
 
 
-#: Other projects' roots per receiving project, reused while every source's
-#: stat fingerprint is unchanged. Never filled while any project has a
-#: ``config.d`` entry: a managed pointer's target and plugin activation are
-#: not fingerprinted, so those roots are always reread.
-_ROOTS: dict[str, tuple[_Stamp, list[Path]]] = {}
+def _cached_project_roots(name: str, registries: list[Path]) -> list[_Pair]:
+    project = cfg.project_dir(name)
+    stamp = _stamp([*registries, cfg.global_config_path(), project / "config.yaml", project / "config.d"])
+    cached = _PROJECTS.get(name)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    _PROJECTS.pop(name, None)
+    pairs = _project_roots(name)
+    if not _has_dropins(name):
+        _PROJECTS[name] = stamp, pairs
+    return pairs
 
 
-def _live_roots(config: cfg.Config) -> list[Path]:
-    """Anchors and effective worktree roots of every locally registered project.
+def _live_namespaces(config: cfg.Config) -> list[_Pair]:
+    """``(anchor, effective worktree root)`` of every locally registered project.
 
     Raises when the registry or any project's configuration is unreadable, so
     an unknown live namespace never reads as "outside every namespace". Other
-    projects are read from YAML only. Once warm, a caller holding a record
-    lock pays two ``stat`` calls for the registries, one for the global
-    config and two per other project.
+    projects are read from YAML only. Once warm (see :func:`prepare`), a
+    caller holding a record lock pays two ``stat`` calls for the registries
+    plus five per other project.
     """
     own = [
-        Path(root).expanduser()
-        for repo in config.repos.values()
-        for root in (repo.anchor, repo.worktree_root) if root
+        (Path(repo.anchor).expanduser(),
+         Path(repo.worktree_root or cfg.derive_worktree_root(repo.anchor)).expanduser())
+        for repo in config.repos.values() if repo.anchor
     ]
+    registries = _registries()
     names = sorted(_registered_names() - {config.repo_name})
-    stamp = _stamp(_sources(names))
-    cached = _ROOTS.get(config.repo_name)
-    if cached is not None and cached[0] == stamp:
-        return own + cached[1]
-    _ROOTS.pop(config.repo_name, None)
-    cacheable = not _has_dropins(names)
-    others = [root for name in names for root in _project_roots(name)]
-    if cacheable:
-        _ROOTS[config.repo_name] = stamp, others
-    return own + others
+    return own + [pair for name in names for pair in _cached_project_roots(name, registries)]
 
 
 #: Per-anchor registration inventory, reused while the stat fingerprint of
@@ -400,15 +403,57 @@ def retired_matches(record: WorktreeRecord, config: cfg.Config) -> bool:
         repo = _receiving_repo(record, config, retired=True)
         if repo is None:
             return False
-        if any(_within(checkout, root) for root in _live_roots(config)):
+        namespaces = _live_namespaces(config)
+        if any(_within(checkout, path) for pair in namespaces for path in pair):
             return False
         target = os.path.normcase(str(checkout.resolve()))
-        return target not in _registered_checkouts(Path(repo.anchor))
+        receiving = Path(repo.anchor).expanduser()
+        return not any(target in inventory for inventory in _inventories(receiving, namespaces))
     except (
         AttributeError, KeyError, TypeError, OSError, ValueError, RuntimeError,
         cfg.yaml.YAMLError, git_ops.GitError,
     ):
         return False
+
+
+def _inventories(receiving: Path, namespaces: list[_Pair]) -> list[frozenset[str]]:
+    """Every registered anchor's Git worktree inventory.
+
+    The receiving anchor must be a Git root. Another project's anchor that does
+    not exist on this machine can register nothing and is skipped; one that
+    exists must be readable.
+    """
+    inventories = [_registered_checkouts(receiving)]
+    seen = {os.path.normcase(str(receiving))}
+    for anchor, _ in namespaces:
+        key = os.path.normcase(str(anchor))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            anchor.lstat()
+        except FileNotFoundError:
+            continue
+        inventories.append(_registered_checkouts(anchor))
+    return inventories
+
+
+def prepare(config: cfg.Config) -> None:
+    """Warm the namespace and inventory caches before a record lock is taken.
+
+    Best effort: :func:`retired_matches` still rechecks every fingerprint under
+    the lock and rereads anything that changed, so a failure here only moves
+    the cost back under the lock.
+    """
+    try:
+        namespaces = _live_namespaces(config)
+        for anchor, _ in namespaces:
+            try:
+                _registered_checkouts(anchor)
+            except (OSError, ValueError, RuntimeError, git_ops.GitError):
+                continue
+    except Exception:
+        return
 
 
 def resolve_owner(
