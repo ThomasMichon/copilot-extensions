@@ -257,33 +257,22 @@ async def test_profile_forward_held_by_the_master_is_best_effort(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_routed_client_survives_its_jump_hosts_master(tmp_path: Path) -> None:
-    """A ProxyJump hop never rides a ControlMaster that can close under it."""
+async def test_routed_client_survives_the_managers_jump_host_master(tmp_path: Path) -> None:
+    """A ProxyJump hop rides no ControlMaster the manager closes, or is refused."""
     sshd, keygen, ssh = _tools()
     async with contextlib.AsyncExitStack() as cleanup:
         port = await _start_server(tmp_path, sshd, keygen, cleanup)
         config = tmp_path / "ssh_config"
-        master_socket = tmp_path / "j.sock"
         config.write_text(
-            _profile(
-                tmp_path, "jump", port,
-                f"  ControlMaster auto\n  ControlPath {master_socket}\n  ControlPersist yes\n",
-            )
+            _profile(tmp_path, "jump", port)
             + _profile(tmp_path, "routed", port, "  ProxyJump jump\n"),
             encoding="ascii",
         )
-        # A foreground master, owned by the test, holding the jump host's socket.
-        master = subprocess.Popen(
-            [ssh, "-F", str(config), "-M", "-N", "-o", "ControlPersist=no", "jump"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        platform = PlatformInfo(
+            mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
         )
-        cleanup.callback(_stop_server, master)
-
-        async def master_ready() -> bool:
-            assert master.poll() is None
-            return master_socket.exists()
-
-        await _until(master_ready)
+        manager = ConnectionManager(platform=platform)
+        cleanup.push_async_callback(manager.disconnect_all)
         clients: list[asyncio.subprocess.Process] = []
         cleanup.push_async_callback(_reap_clients, clients)
 
@@ -298,25 +287,31 @@ async def test_routed_client_survives_its_jump_hosts_master(tmp_path: Path) -> N
             await _echo(client, b"ready\n")
             return client
 
-        platform = PlatformInfo(
-            mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
-        )
-        manager = ConnectionManager(platform=platform)
-        cleanup.push_async_callback(manager.disconnect_all)
-        await manager.ensure_connected(
-            "routed", _Source(SSHConfig(host_alias="routed", config_file=str(config))),
-        )
+        def source(alias: str) -> _Source:
+            return _Source(SSHConfig(host_alias=alias, config_file=str(config)))
+
+        # The manager's own master for the jump host, in its private directory.
+        jump = await manager.ensure_connected("jump", source("jump"))
+        assert jump.socket_path.parent == tmp_path / "s"
+        # A hop whose configuration points into that directory would ride it.
+        with config.open("a", encoding="ascii") as profile:
+            profile.write(
+                _profile(tmp_path, "jumpmux", port, f"  ControlPath {jump.socket_path}\n")
+                + _profile(tmp_path, "riding", port, "  ProxyJump jumpmux\n"),
+            )
+        await manager.ensure_connected("routed", source("routed"))
+        await manager.ensure_connected("riding", source("riding"))
+
+        with pytest.raises(ValueError, match="multiplex over a connection this manager owns"):
+            await manager.direct_stdio_command("riding", "cat")
         argv, env = await manager.direct_stdio_command("routed", "cat")
         independent = await started(*argv, env=env)
-        # Control: the profile's own route multiplexes over the jump master.
-        riding = await started(ssh, "-F", str(config), "-T", "-o", "BatchMode=yes", "routed", "cat")
+        # Control: the refused route really rides the manager's jump master.
+        riding = await started(ssh, "-F", str(config), "-T", "-o", "BatchMode=yes", "riding", "cat")
 
-        subprocess.run(
-            [ssh, "-F", str(config), "-O", "exit", "jump"],
-            check=False, capture_output=True, timeout=10,
-        )
-        master.wait(timeout=10)
+        await manager.disconnect_all()
         await asyncio.wait_for(riding.wait(), timeout=15)
+        assert not jump.socket_path.exists()
         assert independent.returncode is None
         await _echo(independent, b"still here\n")
 

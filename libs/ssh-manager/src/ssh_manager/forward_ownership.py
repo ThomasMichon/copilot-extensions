@@ -5,10 +5,10 @@ own every listener it relies on. Listeners named by the connection's configured
 forwards are reserved for ssh invocations the manager spawns (its ControlMaster,
 or each command in direct mode); a client sharing one would either fail to bind
 it or ride a listener that disappears with the manager's connection. Profiles,
-``Include`` and ``Match`` blocks can add forwards, multiplexing or proxy routes
-that no partial reading of the configuration reveals, so the client's final
-command line is checked against the effective configuration OpenSSH itself
-resolves for it (``ssh -G``); see :mod:`ssh_manager.self_contained_launch`.
+``Include`` and ``Match`` blocks can add forwards or multiplexing that no
+partial reading of the configuration reveals, so the client's final command
+line is checked against the effective configuration OpenSSH itself resolves
+for it (``ssh -G``); see :mod:`ssh_manager.self_contained_launch`.
 
 Forwards the configuration itself declares keep their usual best-effort
 semantics, as with a plain ``ssh <alias>``: the client neither owns nor
@@ -18,8 +18,8 @@ guarantees them (see :func:`plan_forwarding`).
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 
 _FORWARD_FLAGS = frozenset({"-L", "-R", "-D"})
 # -L and -D both bind a listener on this side; -R binds one on the far side.
@@ -32,7 +32,9 @@ _EFFECTIVE_NAMESPACES = {
 # ssh keeps the first value it obtains for each option and command-line
 # options precede every configuration file, Include and Match block, so these
 # win when they come first on the command line.
-MULTIPLEX_OFF_OPTIONS = ("-o", "ControlMaster=no", "-o", "ControlPath=none")
+MULTIPLEX_OFF_OPTIONS = (
+    "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+)
 _FAIL_LOUD = ("-o", "ExitOnForwardFailure=yes")
 _KEEP_FORWARDS = ("-o", "ClearAllForwardings=no")
 # Effective values the client must run with. Keys OpenSSH always prints must be
@@ -190,29 +192,6 @@ def _effective_listen(value: str) -> str | None:
     return _listen(fields[-1])
 
 
-def _check_route(
-    host: str, raw: Mapping[str, str], proxy: str | None, *, rewritten: bool,
-) -> None:
-    jump = raw.get("proxyjump")
-    command = raw.get("proxycommand")
-    if jump is not None and jump.casefold() != "none":
-        raise ValueError(
-            f"The effective SSH configuration for {host} keeps a ProxyJump route "
-            "that was not forced independent of the manager"
-        )
-    if proxy is None:
-        unexpected = command is not None and command.casefold() != "none"
-    else:
-        unexpected = command != proxy or (
-            rewritten and raw.get("proxyusefdpass", "no").casefold() != "no"
-        )
-    if unexpected:
-        raise ValueError(
-            f"The effective SSH configuration for {host} does not use the "
-            "independent proxy route prepared for it"
-        )
-
-
 @dataclass(frozen=True)
 class ForwardingPlan:
     """How a self-contained client treats forwards; see :func:`plan_forwarding`.
@@ -222,30 +201,39 @@ class ForwardingPlan:
     requested ones: they stay best-effort and unowned, so forward failures do
     not end the client. ``clears`` marks a configuration that clears all
     forwarding, kept as configured for a client that requests none.
+    ``forwards`` is the multiset of forward settings (key and value) the plan
+    was made from; the final configuration must resolve exactly these again.
     """
 
     options: tuple[str, ...]
     profile_forwards: bool = False
     clears: bool = False
+    forwards: tuple[tuple[str, str], ...] | None = None
 
 
 # Requested forwards only: the client owns them all and ends if one fails.
 STRICT = ForwardingPlan(_FAIL_LOUD + _KEEP_FORWARDS)
 
 
+def _forward_settings(effective: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    """Every forward setting in ``ssh -G`` output, as a sorted multiset."""
+    return tuple(sorted(
+        (key, " ".join(value.split()))
+        for key, value in effective if key in _EFFECTIVE_NAMESPACES
+    ))
+
+
 def _read(
     host: str, effective: Iterable[tuple[str, str]],
-) -> tuple[dict[str, str], dict[str, str], Counter[tuple[str, str]]]:
-    """``ssh -G`` output as folded values, raw values and bound listeners."""
+) -> tuple[dict[str, str], Counter[tuple[str, str]]]:
+    """``ssh -G`` output as folded values and bound listeners."""
     values: dict[str, str] = {}
-    raw: dict[str, str] = {}
     listeners: Counter[tuple[str, str]] = Counter()
     dynamic: Counter[str] = Counter()
     to_socket: Counter[str] = Counter()
     for key, value in effective:
         namespace = _EFFECTIVE_NAMESPACES.get(key)
         if namespace is None:
-            raw.setdefault(key, value.strip())
             values.setdefault(key, value.strip().casefold())
             continue
         listen = _effective_listen(value)
@@ -261,7 +249,7 @@ def _read(
     # forward on the same listener; discount only those echoes.
     for listen, count in to_socket.items():
         listeners[("local", listen)] -= min(count, dynamic[listen])
-    return values, raw, +listeners
+    return values, +listeners
 
 
 def _wanted(requested: Sequence[str]) -> Counter[tuple[str, str]]:
@@ -315,7 +303,9 @@ def plan_forwarding(
 
     Raises ``ValueError`` without echoing configuration values.
     """
-    values, _, listeners = _read(host, effective)
+    effective = tuple(effective)
+    values, listeners = _read(host, effective)
+    forwards = _forward_settings(effective)
     wanted = _wanted(requested)
     if values.get("clearallforwardings") == "yes":
         if wanted:
@@ -323,12 +313,12 @@ def plan_forwarding(
                 f"The SSH configuration for {host} clears all forwarding; a "
                 "self-contained client cannot keep the forwards it needs"
             )
-        return ForwardingPlan(_FAIL_LOUD, clears=True)
+        return ForwardingPlan(_FAIL_LOUD, clears=True, forwards=forwards)
     declared = listeners - wanted
     if not declared:
-        return STRICT
+        return replace(STRICT, forwards=forwards)
     _refuse_contention(host, declared, wanted)
-    return ForwardingPlan(_KEEP_FORWARDS, profile_forwards=True)
+    return ForwardingPlan(_KEEP_FORWARDS, profile_forwards=True, forwards=forwards)
 
 
 def check_effective_launch(
@@ -336,25 +326,23 @@ def check_effective_launch(
     effective: Iterable[tuple[str, str]],
     requested: Sequence[str],
     *,
-    proxy: str | None = None,
-    proxy_rewritten: bool = True,
     plan: ForwardingPlan = STRICT,
 ) -> None:
     """Refuse an effective configuration that is not a self-contained client.
 
     ``effective`` is ``ssh -G`` output for the client's final command line.
-    The client must not multiplex, must stay a foreground stdio session, must
-    bind every ``requested`` listener and must reach the far side directly or
-    through exactly ``proxy``: the independent route prepared for it, or --
-    when ``proxy_rewritten`` is false -- a non-``ssh`` ProxyCommand kept
-    verbatim. Under ``plan`` (from :func:`plan_forwarding`) it must also keep
-    its forwards and exit when one fails, and bind no other listener -- unless
-    the plan keeps the configuration's own forwards, which must then still be
-    present and must not contend for a requested listener, or keeps the
-    configuration's clearing of all forwarding. Raises ``ValueError`` without
-    echoing configuration values.
+    The client must not multiplex, must stay a foreground stdio session and
+    must bind every ``requested`` listener. Under ``plan`` (from
+    :func:`plan_forwarding`) it must also keep its forwards and exit when one
+    fails, and bind no other listener -- unless the plan keeps the
+    configuration's own forwards, which must then still be present and must
+    not contend for a requested listener, or keeps the configuration's
+    clearing of all forwarding. A plan made from a resolution must see exactly
+    the same forward settings again. Raises ``ValueError`` without echoing
+    configuration values.
     """
-    values, raw, listeners = _read(host, effective)
+    effective = tuple(effective)
+    values, listeners = _read(host, effective)
     required = dict(_REQUIRED)
     if plan.profile_forwards:
         required["exitonforwardfailure"] = _ANY
@@ -373,7 +361,6 @@ def check_effective_launch(
                 f"a self-contained client cannot use; it needs "
                 f"{' or '.join(sorted(allowed))}"
             )
-    _check_route(host, raw, proxy, rewritten=proxy_rewritten)
     wanted = _wanted(requested)
     extra, missing = listeners - wanted, wanted - listeners
     if plan.profile_forwards and not missing:
@@ -384,8 +371,7 @@ def check_effective_launch(
                 "forwards inconsistently; a self-contained client cannot rely on it"
             )
         _refuse_contention(host, extra, wanted)
-        return
-    if extra or missing:
+    elif extra or missing:
         detail = "; ".join(
             f"{label} {_LABELS[namespace]} "
             f"{'socket' if '/' in listen else listen}"
@@ -396,4 +382,9 @@ def check_effective_launch(
             f"The effective SSH configuration for {host} does not bind exactly "
             f"the requested forwards ({detail}); a self-contained client must "
             "own every listener it binds"
+        )
+    if plan.forwards is not None and _forward_settings(effective) != plan.forwards:
+        raise ValueError(
+            f"The effective SSH configuration for {host} resolved its forwards "
+            "inconsistently; a self-contained client cannot rely on it"
         )

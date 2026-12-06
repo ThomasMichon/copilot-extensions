@@ -695,14 +695,16 @@ class ConnectionManager:
         share one local listener namespace. A requested listener that overlaps
         a reserved one, or repeats an earlier request, raises ``ValueError``.
 
-        A ``ProxyJump`` or ``ssh`` ``ProxyCommand`` route is rebuilt so every
-        hop disables multiplexing too, on POSIX and Windows; an ``ssh`` route
-        that cannot be forced raises ``ValueError``. A ``ProxyCommand`` that
-        runs another program is kept verbatim. The final command line is then
-        checked against the configuration OpenSSH resolves for it
-        (``ssh -G``): missing requested forwards, multiplexing, a route other
-        than the prepared one, or a launch that cannot be prepared or resolved
-        raises ``ValueError`` without echoing configuration values.
+        Proxy routes are kept exactly as configured, on POSIX and Windows.
+        Each ``ProxyJump`` hop, nested ones included, is resolved with
+        ``ssh -G``, and a hop whose ``ControlPath`` lies in this manager's
+        private socket directory raises ``ValueError``: it would ride a
+        ControlMaster that :meth:`disconnect_all` closes. A ``ProxyCommand``
+        body is not parsed (see :mod:`ssh_manager.self_contained_launch`).
+        The final command line is checked against the configuration OpenSSH
+        resolves for it (``ssh -G``): missing requested forwards,
+        multiplexing, or a launch that cannot be prepared or resolved raises
+        ``ValueError`` without echoing configuration values.
 
         Forwards the configuration declares (profile, ``Include`` or
         ``Match``) keep their usual best-effort semantics: the client neither
@@ -729,6 +731,7 @@ class ConnectionManager:
         args.append(remote_cmd)
         return await self_contained_launch(
             host, args, info.config, info.env, port_forwards,
+            socket_dir=self._platform.socket_dir,
         )
 
     async def close_stdio_channel(

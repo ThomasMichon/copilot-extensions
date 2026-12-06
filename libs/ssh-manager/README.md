@@ -142,31 +142,26 @@ would. Callers choose listeners that are free on the far side and tell the far
 side where they are.
 
 A route to the destination must be independent too, because a hop that rides
-another connection's ControlMaster ends when that master closes. Each
-`ProxyJump` hop, including nested jumps, is rebuilt as an explicit
-`ProxyCommand` chain whose every `ssh` disables multiplexing
-(`ControlMaster=no`, `ControlPath=none`, `ControlPersist=no`) and is checked
-with `ssh -G` the same way. A `ProxyCommand` whose program is `ssh` (quoted or
-not, `ssh.exe` included, with any options before its `-W`) keeps its shape:
-the same options are inserted right after the program, where OpenSSH's
-first-obtained-value rule makes them win, and the hop's own route is rebuilt
-in turn. A `sh -c`, `cmd /c` or PowerShell wrapper around a single plain
-`ssh ... -W` command is forced the same way. An `ssh` route that cannot be
-forced -- shell syntax around it, a non-literal destination, a launcher such as
-`env`, more than eight hops, or a cycle -- is refused with `ValueError`.
+one of this manager's ControlMasters ends when
+`ConnectionManager.disconnect_all()` closes it. The manager creates its
+sockets only in its private socket directory (`~/.ssh-manager/sockets`), so a
+hop can depend on one only if its own effective `ControlPath` points there.
+Proxy routes are therefore kept exactly as configured. Each hop of the
+destination's `ProxyJump` chain, nested jumps included, is resolved with
+`ssh -G` the way OpenSSH's implicit `ssh -W` hop command runs it, and the
+launch is refused with `ValueError` when a hop's `ControlPath` lies inside
+that directory (a symlink to it included) or the chain is longer than eight
+hops or cyclic. A hop that multiplexes over a socket of the user's own keeps
+working when the manager is torn down.
 
-A `ProxyCommand` that runs another program (for example a cloud tunnel client,
-a provider's stdio bridge or `nc`), including a shell wrapper that never names
-`ssh`, is kept verbatim: it cannot select one of this manager's control
-sockets. Such a program could still run `ssh` with multiplexing of its own;
-that stays its owner's responsibility. The destination's effective
-configuration must use exactly the prepared or kept route.
+A `ProxyCommand` body is not parsed: an `ssh` that a `ProxyCommand` runs with
+a `ControlPath` inside the manager's socket directory is not detected. That
+requires a configuration that deliberately points into the manager's private
+directory.
 
-Windows clients get the same policy, rendered in the syntax their
-`ProxyCommand` runs with: Win32-OpenSSH starts it directly, while Git for
-Windows' `ssh` runs it through `sh`. A programmatic `proxy_command` is passed
-to OpenSSH, because an externally owned client cannot reach the in-process
-proxy broker. Preparation and verification failures (an unresolvable profile,
+Windows clients get the same policy. Their proxy routes are left to OpenSSH
+as configured; a programmatic `proxy_command` is passed to OpenSSH, because an
+externally owned client cannot reach the in-process proxy broker. Preparation and verification failures (an unresolvable profile,
 an `ssh` that cannot run or does not answer in time) raise `ValueError`
 without echoing configuration values on every platform.
 `ssh_manager.forward_ownership.forward_listener(spec)` returns the `(flag, port

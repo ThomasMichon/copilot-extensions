@@ -460,7 +460,7 @@ async def unbrokered_ssh_launch(
     Windows ProxyCommand/ProxyJump is left to OpenSSH itself rather than to an
     in-process broker that an externally owned client could not reach. A
     programmatic Windows ``proxy_command`` the broker would have honoured is
-    passed to OpenSSH explicitly; the caller still verifies the whole route.
+    passed to OpenSSH explicitly; the caller still verifies its jump hosts.
     """
     env = _redirected_environment(config, environment)
     argv = list(args)
