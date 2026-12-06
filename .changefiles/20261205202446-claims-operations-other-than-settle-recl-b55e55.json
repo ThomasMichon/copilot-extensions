@@ -1,5 +1,5 @@
 {
-  "comment": "claims operations other than 'settle --reclaim' now refuse --dry-run instead of applying; records whose checkout was retired under a former worktree root can be released and cleaned; legacy Azure DevOps PR records with an empty provider or bare repo derive project/repo from their PR URL path so pr-status can confirm terminal state, trusting a URL-derived read only at the configured authority and when the Azure DevOps response names that project and repository",
+  "comment": "claims operations other than 'settle --reclaim' now refuse --dry-run instead of applying; legacy Azure DevOps PR records with an empty provider or bare repo derive project/repo from their PR URL path so pr-status can confirm terminal state, trusting a URL-derived read only at the configured authority and when the Azure DevOps response names that project and repository",
   "changes": [
     {
       "plugin": "agent-worktrees",

@@ -268,7 +268,9 @@ def trusted_target(pr: Any, prcfg: Any, fallback: str = "") -> tuple[Any, str] |
     stale record can never confirm an unrelated PR."""
     from .pr_reconcile import tracked_pr_slug
     number = getattr(pr, "number", None)
-    slug = tracked_pr_slug(pr, fallback, getattr(prcfg, "api_base", "") or "")
+    slug = tracked_pr_slug(
+        pr, fallback, getattr(prcfg, "api_base", "") or "", getattr(prcfg, "provider", "") or "",
+    )
     if slug is None:
         return None
     if not number and not slug:

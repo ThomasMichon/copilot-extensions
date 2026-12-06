@@ -46,6 +46,19 @@ def test_an_unparseable_pr_url_is_unresolvable() -> None:
     assert tracked_pr_slug(_pr(url="https://[bad/Proj/_git/repo/pullrequest/7"), "repo") is None
 
 
+def test_the_effective_provider_selects_the_url_grammar() -> None:
+    gh = "https://github.com/o/r/pull/7"
+    assert tracked_pr_slug(_pr(url=_VS), "repo", provider="azure-devops") == "Proj/repo"
+    assert tracked_pr_slug(_pr(url=gh), "repo", provider="azure-devops") is None
+    for kind in ("github", "gitea"):
+        assert tracked_pr_slug(_pr(url=_VS), "repo", provider=kind) is None
+        assert tracked_pr_slug(_pr(url=gh), "repo", provider=kind) == "o/r"
+    # A record's own provider wins over the configured one.
+    assert tracked_pr_slug(_pr(url=_VS, provider="github"), "repo", provider="azure-devops") is None
+    gh_cfg = cfg.PRConfig(enabled=True, provider="github", api_base="https://org.visualstudio.com")
+    assert live_target_repo(_pr(repo="repo", url=_VS), None, gh_cfg) is None
+
+
 def test_only_the_url_path_names_the_pr() -> None:
     assert tracked_pr_slug(_pr(url=f"{_VS}?_a=files&id=9#/pullrequest/9"), "repo") == "Proj/repo"
     assert tracked_pr_slug(_pr(url=f"{_VS}/"), "repo") == "Proj/repo"

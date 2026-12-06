@@ -34,7 +34,9 @@ from .config import Config
 from .pr_ops import _reconcile_active_pr
 
 
-def tracked_pr_slug(pr: tracking.PRRecord, fallback: str = "", api_base: str = "") -> str | None:
+def tracked_pr_slug(
+    pr: tracking.PRRecord, fallback: str = "", api_base: str = "", provider: str = "",
+) -> str | None:
     """The hosting ``owner/name`` a tracked PR lives in: ``pr.repo``, else *fallback*
     (the worktree record's own ``repo``).
 
@@ -63,7 +65,11 @@ def tracked_pr_slug(pr: tracking.PRRecord, fallback: str = "", api_base: str = "
     except ValueError:
         return None
     path = parts.path.rstrip("/")
-    url_number = re.search(r"/(?:pulls?|pullrequest)/(\d+)$", path, re.IGNORECASE)
+    # The effective provider picks the one URL grammar it accepts: an Azure
+    # DevOps path never names a GitHub/Gitea PR, nor the reverse.
+    kind = (getattr(pr, "provider", "") or provider or "").strip()
+    marker = {"azure-devops": "pullrequest", "": "pulls?|pullrequest"}.get(kind, "pulls?")
+    url_number = re.search(rf"/(?:{marker})/(\d+)$", path, re.IGNORECASE)
     number = getattr(pr, "number", None)
     if url_number is None or (number and int(url_number.group(1)) != int(number)):
         return None
@@ -74,6 +80,8 @@ def tracked_pr_slug(pr: tracking.PRRecord, fallback: str = "", api_base: str = "
     ado = re.search(r"/([^/]+)/_git/([^/]+)/pullrequest/\d+$", path, re.IGNORECASE)
     if ado:
         return f"{unquote(ado.group(1))}/{unquote(ado.group(2))}"
+    if kind == "azure-devops" or "/_git/" in path.lower():
+        return None
     bare = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
     return _repo_slug_from_pr_url(bare, api_base) or slug or None
 

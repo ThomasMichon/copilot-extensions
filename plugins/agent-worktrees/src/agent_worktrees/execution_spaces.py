@@ -581,8 +581,6 @@ def require_cleanup_identity(record: Any, anchor: str | Path) -> None:
         if (
             record.worktree_id != "@anchor" and getattr(record, "checkout_managed", True) and not current_namespace
             and retained_checkout.recorded_branch_matches(record, config) is not True
-            # A verified retired checkout has no branch left to inspect.
-            and not retained_checkout.retired_matches(record, config)
         ):
             from .paired_cleanup_state import authorizes_retired_member
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 import time
 from pathlib import Path
@@ -37,38 +36,6 @@ def reap_worktree(
         return 1, [f"Cannot retire {rec.worktree_id}: {exc}"]
 
 
-def _verified_retired(rec: tracking.WorktreeRecord) -> bool:
-    """Whether *rec*'s checkout is a proven retired original outside today's root."""
-    from . import execution_spaces, retained_checkout
-
-    if not rec.worktree_path or os.path.lexists(rec.worktree_path):
-        return False
-    try:
-        config = execution_spaces.project_record_config(rec)
-        return retained_checkout.retired_matches(rec, config)
-    except Exception:
-        return False
-
-
-def _retire_record_only(
-    rec: tracking.WorktreeRecord, tracking_path: Path, event: str,
-) -> tuple[int, list[str]]:
-    """Retire the tracking record without touching its path or branch."""
-    try:
-        retired = tracking.retire_record(rec, tracking_path)
-    except ValueError as exc:
-        return 1, [str(exc)]
-    if not retired:
-        return 0, [
-            f"Tracking record for {rec.worktree_id} changed or is busy "
-            "-- retirement deferred to a later pass."
-        ]
-    disposition_history.remove(rec.worktree_id)
-    handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
-    activity.log_event(event, worktree_id=rec.worktree_id, path=rec.worktree_path)
-    return 0, []
-
-
 def _reap_locked(
     rec: tracking.WorktreeRecord,
     info: git_ops.WorktreeStateInfo,
@@ -94,11 +61,24 @@ def _reap_locked(
         return 1, [f"Cannot retire {rec.worktree_id}: {blocker.reason}"]
 
     if not rec.checkout_managed:
-        return _retire_record_only(rec, tracking_path, "external_worktree_tracking_retired")
-    if _verified_retired(rec):
-        # Its checkout was already retired under a former root: whatever now
-        # exists at that path or under that branch is not this record's to reap.
-        return _retire_record_only(rec, tracking_path, "retired_checkout_tracking_retired")
+        try:
+            retired = tracking.retire_record(rec, tracking_path)
+        except ValueError as exc:
+            return 1, [str(exc)]
+        if not retired:
+            warnings.append(
+                f"Tracking record for {rec.worktree_id} changed or is busy "
+                "-- retirement deferred to a later pass."
+            )
+            return 0, warnings
+        disposition_history.remove(rec.worktree_id)
+        handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
+        activity.log_event(
+            "external_worktree_tracking_retired",
+            worktree_id=rec.worktree_id,
+            path=rec.worktree_path,
+        )
+        return 0, warnings
 
     if rec.worktree_path and (reason := preservation_reason(rec.worktree_path)):
         return 1, [f"Cannot remove {rec.worktree_id}: {reason}"]
