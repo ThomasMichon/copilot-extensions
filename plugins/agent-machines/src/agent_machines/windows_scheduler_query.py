@@ -8,6 +8,34 @@ from __future__ import annotations
 from base64 import b64encode
 
 
+_DEFINITION_FIELDS = {
+    "present": "$true",
+    "task_name": "$queriedTaskName",
+    "task_path": "[string]$task.TaskPath",
+    "action_count": "$actions.Count",
+    "trigger_count": "$triggers.Count",
+    "run_level": "[string]$task.Principal.RunLevel",
+    "user_id": "[string]$task.Principal.UserId",
+    "enabled": "$enabled",
+    "execution_limit_seconds": "$executionSeconds",
+    "disallow_start_if_on_batteries": "$task.Settings.DisallowStartIfOnBatteries",
+    "stop_if_going_on_batteries": "$task.Settings.StopIfGoingOnBatteries",
+    "start_when_available": "$task.Settings.StartWhenAvailable",
+    "state": "[string]$task.State",
+    "logon_type": "[string]$task.Principal.LogonType",
+    "description": "[string]$task.Description",
+    "execute": "[string]$action.Execute",
+    "arguments": "[string]$action.Arguments",
+    "working_directory": "[string]$action.WorkingDirectory",
+    "trigger_kind": "$triggerKind",
+    "trigger_value": "$triggerValue",
+    "repetition_seconds": "$repetitionSeconds",
+    "start_boundary": "[string]$trigger.StartBoundary",
+    "end_boundary": "$endBoundary",
+    "random_delay_seconds": "$randomDelaySeconds",
+}
+
+
 def _ps_literal(value: str) -> str:
     # PowerShell also recognizes typographic apostrophes as string delimiters.
     encoded = b64encode(value.encode("utf-8")).decode("ascii")
@@ -173,7 +201,16 @@ if ($null -ne $endProperty) {
 """.strip()
 
 
-def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
+def _windows_task_definition_script(
+    task_name: str, *, ambiguity_error: str, require_boolean_enabled: bool = False,
+) -> str:
+    fields = "\n".join(f"  {name} = {expression}" for name, expression in _DEFINITION_FIELDS.items())
+    enabled_guard = """
+if ($null -eq $task.Settings.PSObject.Properties['Enabled'] -or
+    $task.Settings.Enabled -isnot [bool]) {
+  throw 'Scheduled Task enablement cannot be verified'
+}
+""" if require_boolean_enabled else ""
     return f"""
 {windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
 if ($matches.Count -eq 0) {{
@@ -190,11 +227,12 @@ if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
     state = [string]$task.State
     action_count = $actions.Count
     trigger_count = $triggers.Count
-  }} | ConvertTo-Json -Compress
-  exit 0
+  }}
+  return
 }}
 $action = $actions[0]
 $trigger = $triggers[0]
+{enabled_guard}
 $enabled = $null
 $executionSeconds = $null
 try {{
@@ -211,30 +249,16 @@ try {{
   $executionSeconds = $null
 }}
 {windows_trigger_definition_script()}
+$queriedTaskName = {_ps_literal(task_name)}
 [ordered]@{{
-  present = $true
-  task_name = {_ps_literal(task_name)}
-  task_path = [string]$task.TaskPath
-  action_count = $actions.Count
-  trigger_count = $triggers.Count
-  run_level = [string]$task.Principal.RunLevel
-  user_id = [string]$task.Principal.UserId
-  enabled = $enabled
-  execution_limit_seconds = $executionSeconds
-  disallow_start_if_on_batteries = $task.Settings.DisallowStartIfOnBatteries
-  stop_if_going_on_batteries = $task.Settings.StopIfGoingOnBatteries
-  start_when_available = $task.Settings.StartWhenAvailable
-  state = [string]$task.State
-  logon_type = [string]$task.Principal.LogonType
-  description = [string]$task.Description
-  execute = [string]$action.Execute
-  arguments = [string]$action.Arguments
-  working_directory = [string]$action.WorkingDirectory
-  trigger_kind = $triggerKind
-  trigger_value = $triggerValue
-  repetition_seconds = $repetitionSeconds
-  start_boundary = [string]$trigger.StartBoundary
-  end_boundary = $endBoundary
-  random_delay_seconds = $randomDelaySeconds
+{fields}
+}}
+""".strip()
+
+
+def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
+    return f"""
+& {{
+{_windows_task_definition_script(task_name, ambiguity_error=ambiguity_error)}
 }} | ConvertTo-Json -Compress
 """.strip()
