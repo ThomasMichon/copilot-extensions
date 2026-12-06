@@ -222,6 +222,12 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 **host_options,
             ))
             timing.add("host_spawn", time.monotonic() - step_started)
+            # The start tokens the durable record carries are observed now,
+            # at spawn, never re-read after the handshake below.
+            spawn_identity: dict[str, Any] = (
+                await self._spawn_identity(spawner, spawned)
+                if acquisition_launch is None and recovery_operation is None else {}
+            )
             # Retain a remote-boundary forward so reattach can refresh it and
             # teardown can cancel it.
             if getattr(spawned, "forward", None) is not None:
@@ -450,9 +456,12 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             else self._register_host_launch(
                 spawned, session_id,
                 {
-                    "hosted_transport": hosted_launch.boundary,
-                    **({"stderr_log": stderr_log} if stderr_log else {}),
-                } if hosted_launch is not None else None,
+                    **spawn_identity,
+                    **({
+                        "hosted_transport": hosted_launch.boundary,
+                        **({"stderr_log": stderr_log} if stderr_log else {}),
+                    } if hosted_launch is not None else {}),
+                } or None,
             )
         )
         if hosted_launch is not None:

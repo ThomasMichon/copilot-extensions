@@ -6,11 +6,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import os
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from zdd.diagnostics import process_start_time
 
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .runtime_custody import RuntimeAdmission, RuntimeCustodyError, RuntimeInstallation, RuntimeProducer
 from .spawn_target import REQUEST_OVERRIDES_KEY
 
@@ -74,7 +74,7 @@ class LocalLaunchOwner(ABC):
     def worktree_id(self) -> str: ...
 
     @abstractmethod
-    def read_launch(self) -> dict: ...
+    def read_launch(self) -> dict[str, Any]: ...
 
     @abstractmethod
     def require_custody(self, *, accepted: bool) -> None: ...
@@ -154,11 +154,14 @@ class LocalLaunchOwner(ABC):
     def retain_host(self, host: Any) -> None:
         self._host, self._child_pid = host, host.child_pid
         self._child_birth = process_start_time(host.child_pid)
-        self._host_record = self.frontend.manager._register_host_launch(host, self.session_id)
+        self._host_record = self.frontend.manager._register_host_launch(
+            host, self.session_id,
+            {"host_process_start": self._host_birth, "child_process_start": self._child_birth},
+        )
 
     def retain_client(self, client: AcpClient) -> None:
         self._client = client
-        self._session.client = client
+        cast("Session", self._session).client = client
         client._acquisition_launch = self
 
     def retain_failed_start(self) -> None:
@@ -168,7 +171,8 @@ class LocalLaunchOwner(ABC):
         from .session_manager import log
 
         log.warning("Original local launch %s remains held after startup failure", self.session_id)
-        self._session.event_log.append("original_launch_held", {
+        event_log: Any = cast("Session", self._session).event_log
+        event_log.append("original_launch_held", {
             "host_pid": self._host_pid, "child_pid": self._child_pid,
             "reason": "startup_outcome_unknown", "retryable": False,
         })
@@ -247,7 +251,7 @@ class LocalLaunchOwner(ABC):
             if (
                 self._native_started
                 or mode != ("load" if self.native_session_id is not None else "new")
-                or kwargs.get("cwd") != self._target.cwd
+                or kwargs.get("cwd") != cast("SpawnTarget", self._target).cwd
                 or mode == "load" and kwargs.get("session_id") != self.native_session_id
             ):
                 raise RuntimeCustodyError("Original local launch native effect changed or remains held")
@@ -255,7 +259,7 @@ class LocalLaunchOwner(ABC):
                 raise RuntimeCustodyError("Local launch host never reached final admission")
             self._native_started = True
             result = await method(**kwargs)
-            self.report_launch(self.native_session_id if mode == "load" else result.session_id)
+            self.report_launch(cast(str, self.native_session_id if mode == "load" else result.session_id))
             return result
 
         return invoke

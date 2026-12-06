@@ -377,6 +377,15 @@ class HostedLaunchCustody(LocalSpawner):
             if pid:
                 self._starts[pid] = process_start_time(pid)
 
+    def launch_identity(self, spawned: Any) -> dict[str, str | None]:
+        """The start tokens retained when ``spawned`` was launched, if ours."""
+        if spawned is None or spawned is not self.spawned:
+            return {}
+        return {
+            "host_process_start": self._starts.get(spawned.host_pid),
+            "child_process_start": self._starts.get(spawned.child_pid),
+        }
+
     async def reap(self, manager: SessionManager, session_id: str, reason: str) -> dict[str, Any] | None:
         """Terminate the transport child, then its Host, and drop their record."""
         spawned = self.spawned
