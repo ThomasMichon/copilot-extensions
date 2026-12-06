@@ -1,0 +1,321 @@
+"""Windows recognition uses complete synthetic snapshots and inert production renderers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_machines import fleet_update_tasks, self_update_tasks
+from agent_machines import scheduler_retirement as retirement
+from agent_machines.fleet_update_state import TIER_SPECS as FLEET_TIERS
+from agent_machines.legacy_fleet_definitions import historical_windows_arguments
+from agent_machines.self_update_state import TIER_SPECS as SELF_TIERS
+
+
+HOME = Path("C:/Users/Example User")
+
+
+@pytest.fixture(autouse=True)
+def windows_renderers(monkeypatch: pytest.MonkeyPatch) -> None:
+    platform = SimpleNamespace(platform="win32")
+    monkeypatch.setattr(self_update_tasks, "sys", platform)
+    monkeypatch.setattr(fleet_update_tasks, "sys", platform)
+
+
+def payload(
+    kind: str, tier: str, *, machine: str | None = None, home: Path = HOME,
+) -> dict[str, Any]:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    spec = (SELF_TIERS if kind == "self" else FLEET_TIERS)[tier]
+    arguments = (
+        self_update_tasks.task_action_arguments(tier, home=home, machine=machine)
+        if kind == "self"
+        else fleet_update_tasks.task_action_arguments(tier, home=home)
+    )
+    return {
+        "present": True, "enabled": True, "state": "Ready",
+        "task_path": "\\", "action_count": 1, "trigger_count": 1,
+        "run_level": "Limited", "logon_type": "Interactive",
+        "description": tasks.task_description(tier), "execute": "conhost.exe",
+        "arguments": arguments, "working_directory": tasks.task_working_directory(home),
+        "trigger_kind": spec.schedule_kind, "trigger_value": spec.schedule_value,
+        "user_id": r"EXAMPLE\User",
+        "repetition_seconds": 315360000 if spec.schedule_kind == "hourly" else 0,
+        "start_boundary": (
+            "2026-01-02T00:05:00" if spec.schedule_kind == "hourly"
+            else f"2026-01-02T0{3 if kind == 'self' else 4}:00:00"
+        ),
+        "execution_limit_seconds": 0,
+        "disallow_start_if_on_batteries": False,
+        "stop_if_going_on_batteries": False,
+        "start_when_available": True,
+        "end_boundary": "",
+        "random_delay_seconds": 0,
+    }
+
+
+def owned(
+    kind: str, tier: str, evidence: dict[str, Any], *,
+    machine: str | None = None, home: Path = HOME,
+) -> bool:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    spec = (SELF_TIERS if kind == "self" else FLEET_TIERS)[tier]
+    snapshot = retirement.windows_task_snapshot(SimpleNamespace, spec.task_name, evidence)
+    return retirement.windows_definition_owned(
+        kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=r"EXAMPLE\User",
+    )
+
+
+@pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("self", "watchdog"), ("fleet", "sweep")])
+def test_current_complete_definition(kind: str, tier: str) -> None:
+    evidence = payload(kind, tier)
+    assert owned(kind, tier, evidence)
+    evidence["execute"] = "CONHOST.EXE"
+    evidence["arguments"] = evidence["arguments"].replace("Users", "USERS")
+    evidence["working_directory"] = evidence["working_directory"].upper().replace("/", "\\")
+    assert owned(kind, tier, evidence)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_supported_historical_fleet_definitions(index: int) -> None:
+    evidence = payload("fleet", "sweep")
+    evidence["arguments"] = historical_windows_arguments(fleet_update_tasks, home=HOME)[index]
+    assert owned("fleet", "sweep", evidence)
+    assert not owned("self", "sweep", evidence)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("task_path", "\\Other\\"), ("action_count", 2), ("trigger_count", 0),
+        ("run_level", "Highest"), ("logon_type", "Password"),
+        ("description", "foreign"), ("execute", r"C:\foreign\conhost.exe"),
+        ("arguments", "--headless foreign-command"),
+        ("working_directory", r"C:\other"), ("trigger_kind", "weekly"), ("trigger_value", 2),
+    ],
+)
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_foreign_full_definition_does_not_match(kind: str, field: str, value: Any) -> None:
+    evidence = payload(kind, "sweep")
+    evidence[field] = value
+    assert not owned(kind, "sweep", evidence)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("action_count", True), ("trigger_count", "1"), ("trigger_value", True),
+        ("description", 1), ("execute", []), ("arguments", None), ("task_path", None),
+        ("working_directory", False),
+    ],
+)
+def test_malformed_query_fields_are_not_coerced(field: str, value: Any) -> None:
+    evidence = payload("self", "sweep")
+    evidence[field] = value
+    snapshot = retirement.windows_task_snapshot(SimpleNamespace, SELF_TIERS["sweep"].task_name, evidence)
+    assert getattr(snapshot, field) is None
+    assert not owned("self", "sweep", evidence)
+
+
+@pytest.mark.parametrize("presence", [None, 0, 1, "false"])
+def test_presence_requires_boolean_evidence(presence: Any) -> None:
+    with pytest.raises(retirement.RetirementRefused, match="presence evidence"):
+        owned("self", "sweep", {"present": presence})
+
+
+def test_absent_task_and_incomplete_present_evidence() -> None:
+    assert owned("self", "sweep", {"present": False})
+    assert not owned("self", "sweep", {"present": True})
+
+
+def test_query_identity_must_match_the_addressed_tier() -> None:
+    snapshot = retirement.windows_task_snapshot(SimpleNamespace, "foreign-task", payload("self", "sweep"))
+    assert not retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep", home=HOME, expected_user=r"EXAMPLE\User",
+    )
+
+
+@pytest.mark.parametrize("padding", ["leading", "trailing"])
+def test_working_directory_does_not_ignore_surrounding_whitespace(padding: str) -> None:
+    evidence = payload("self", "sweep")
+    directory = evidence["working_directory"]
+    evidence["working_directory"] = " " + directory if padding == "leading" else directory + " "
+    assert not owned("self", "sweep", evidence)
+
+
+@pytest.mark.parametrize(
+    "field", ["action_count", "trigger_count", "run_level", "task_path", "user_id", "repetition_seconds"],
+)
+def test_missing_definition_evidence_does_not_match(field: str) -> None:
+    evidence = payload("fleet", "sweep")
+    del evidence[field]
+    assert not owned("fleet", "sweep", evidence)
+
+
+@pytest.mark.parametrize(
+    "machine",
+    ["Example-Node", "Node With Spaces", "Node\tOne", "n\u00f8de", 'Node"One',
+     "Node\\One", "Node With Spaces\\", 'Node\\" With Spaces\\'],
+)
+def test_inferred_and_explicit_machine_preserve_renderer_quoting(machine: str) -> None:
+    evidence = payload("self", "sweep", machine=machine)
+    assert owned("self", "sweep", evidence)
+    assert owned("self", "sweep", evidence, machine=machine)
+    assert not owned("self", "sweep", evidence, machine="Other")
+
+
+def test_explicit_machine_is_case_sensitive() -> None:
+    evidence = payload("self", "sweep", machine="Example-Node")
+    assert not owned("self", "sweep", evidence, machine="example-node")
+
+
+def test_nonbreaking_space_in_home_keeps_machine_inference() -> None:
+    home = Path("C:/Users/Example\u00a0User")
+    evidence = payload("self", "sweep", home=home, machine="Example-Node")
+    assert owned("self", "sweep", evidence, home=home)
+    evidence["arguments"] = evidence["arguments"].replace("Users", "USERS")
+    assert owned("self", "sweep", evidence, home=home, machine="Example-Node")
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("user_id", [r"EXAMPLE\User", r"example\user", r"OTHER\User", None, 1])
+def test_principal_evidence_must_match_expected_identity(kind: str, user_id: Any) -> None:
+    evidence = payload(kind, "sweep")
+    evidence["user_id"] = user_id
+    assert owned(kind, "sweep", evidence) is (
+        isinstance(user_id, str) and user_id.casefold() == r"example\user"
+    )
+
+
+@pytest.mark.parametrize("seconds", [None, 300, "315360000", True, 315360000])
+def test_watchdog_repetition_evidence_must_match_renderer(seconds: Any) -> None:
+    evidence = payload("self", "watchdog")
+    evidence["repetition_seconds"] = seconds
+    assert owned("self", "watchdog", evidence) is (type(seconds) is int and seconds == 315360000)
+
+
+@pytest.mark.parametrize("expected_user", [None, "", "S-1-5-21-1-2-3-1001"])
+def test_expected_principal_is_supplied_independently(expected_user: str | None) -> None:
+    evidence = payload("self", "sweep")
+    evidence["user_id"] = "S-1-5-21-1-2-3-1001"
+    snapshot = retirement.windows_task_snapshot(SimpleNamespace, SELF_TIERS["sweep"].task_name, evidence)
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep", home=HOME, expected_user=expected_user,
+    ) is (expected_user == evidence["user_id"])
+
+
+def test_daily_definition_does_not_accept_a_repetition_duration() -> None:
+    evidence = payload("fleet", "sweep")
+    evidence["repetition_seconds"] = 300
+    assert not owned("fleet", "sweep", evidence)
+
+
+@pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("fleet", "sweep"), ("self", "watchdog")])
+@pytest.mark.parametrize(
+    "boundary", ["changed", "different-date", "missing", "malformed", "offset", "fraction", "subsecond"],
+)
+def test_start_boundary_retains_rendered_local_time(kind: str, tier: str, boundary: str) -> None:
+    evidence = payload(kind, tier)
+    if boundary == "changed":
+        evidence["start_boundary"] = "2026-01-02T12:00:00"
+    elif boundary == "different-date":
+        evidence["start_boundary"] = evidence["start_boundary"].replace("2026-01-02", "2030-07-08")
+    elif boundary == "missing":
+        evidence.pop("start_boundary")
+    elif boundary == "offset":
+        evidence["start_boundary"] += "Z"
+    elif boundary in {"fraction", "subsecond"}:
+        evidence["start_boundary"] += ".0000000" if boundary == "fraction" else ".0000001"
+    else:
+        evidence["start_boundary"] = evidence["start_boundary"].replace("01-02", "99-99")
+    assert owned(kind, tier, evidence) is (boundary in {"different-date", "fraction"})
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("execution_limit_seconds", 60), ("disallow_start_if_on_batteries", True),
+        ("stop_if_going_on_batteries", True), ("start_when_available", False),
+        ("execution_limit_seconds", None), ("disallow_start_if_on_batteries", None),
+        ("stop_if_going_on_batteries", None), ("start_when_available", None),
+    ],
+)
+def test_renderer_execution_settings_are_required(kind: str, field: str, value: Any) -> None:
+    evidence = payload(kind, "sweep")
+    if value is None:
+        evidence.pop(field)
+    else:
+        evidence[field] = value
+    assert not owned(kind, "sweep", evidence)
+
+
+@pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("fleet", "sweep"), ("self", "watchdog")])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("end_boundary", None), ("end_boundary", "2020-01-02T03:00:00"),
+        ("end_boundary", "invalid"), ("random_delay_seconds", None),
+        ("random_delay_seconds", 1), ("random_delay_seconds", 60), ("random_delay_seconds", False),
+    ],
+)
+def test_trigger_expiry_and_random_delay_must_be_observed_defaults(
+    kind: str, tier: str, field: str, value: Any,
+) -> None:
+    evidence = payload(kind, tier)
+    if value is None:
+        evidence.pop(field)
+    else:
+        evidence[field] = value
+    assert not owned(kind, tier, evidence)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["self-update", "run", "--tier", "sweep", "--machine"],
+)
+def test_command_arguments_are_case_sensitive(change: str) -> None:
+    evidence = payload("self", "sweep", machine="Example-Node")
+    evidence["arguments"] = evidence["arguments"].replace(change, change.upper())
+    assert not owned("self", "sweep", evidence)
+
+
+@pytest.mark.parametrize("change", ["update", "--automatic-trigger", "legacy-agent-machines"])
+def test_historical_marker_and_command_are_case_sensitive(change: str) -> None:
+    evidence = payload("fleet", "sweep")
+    arguments = historical_windows_arguments(fleet_update_tasks, home=HOME)[1]
+    evidence["arguments"] = arguments.replace(change, change.upper())
+    assert not owned("fleet", "sweep", evidence)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [" --extra", " && foreign-command", ' --machine "unterminated', " --machine Other"],
+)
+def test_extra_action_tokens_do_not_match(suffix: str) -> None:
+    evidence = payload("self", "sweep", machine="Example-Node")
+    evidence["arguments"] += suffix
+    assert not owned("self", "sweep", evidence)
+
+
+@pytest.mark.parametrize("state", ["Running", "Queued", "Disabled", "Unknown"])
+def test_definition_match_is_not_an_inactivity_proof(state: str) -> None:
+    evidence = payload("self", "sweep")
+    evidence.update(state=state, enabled=False)
+    assert owned("self", "sweep", evidence)
+
+
+def test_selector_like_home_is_not_a_machine_argument() -> None:
+    home = Path("C:/Users/Example --machine Home")
+    evidence = payload("self", "sweep")
+    evidence["arguments"] = self_update_tasks.task_action_arguments("sweep", home=home)
+    evidence["working_directory"] = self_update_tasks.task_working_directory(home)
+    snapshot = retirement.windows_task_snapshot(
+        SimpleNamespace, SELF_TIERS["sweep"].task_name, evidence,
+    )
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep", home=home, expected_user=r"EXAMPLE\User",
+    )
