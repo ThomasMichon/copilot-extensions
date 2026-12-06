@@ -1306,12 +1306,9 @@ thread: a thread-group leader that called `pthread_exit()` is a zombie while
 its other threads still run. An unreadable task list is unreadable evidence.
 An empty census counts only when the observer sees every process: a `/proc`
 mount with `hidepid` (other than `0`/`off`) omits other users' processes, so
-a member that changed its uid would be missed. Such a view is trusted only
-as Linux's `has_pid_permissions()` grants it: for `hidepid` `1`/`2`
-(`noaccess`/`invisible`), to an observer whose effective or supplementary
-groups include the mount's `gid` (`0` when none is listed). `4`/`ptraceable`
-ignores that group and root depends on `CAP_SYS_PTRACE`, so those views stay
-pending.
+a member that changed its uid would be missed. Any such view keeps the stop
+pending, whoever observes it: the kernel's exemptions depend on capabilities
+and on user-namespace id mappings that the far side cannot verify.
 Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
 exact record or abort the launch. Every other outcome is unconfirmed: a
 refused attach, a Host that does not exit, a survivor, a census that does not

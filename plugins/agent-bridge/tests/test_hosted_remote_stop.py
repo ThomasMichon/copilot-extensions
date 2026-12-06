@@ -631,6 +631,9 @@ _FILTERED = ("pending", "process view filtered")
 _UNREADABLE_VIEW = ("pending", "process evidence unreadable")
 
 
+_ROOT: dict[str, Any] = {"euid": 0, "egid": 0, "groups": (0,)}
+
+
 @pytest.mark.parametrize(("mountinfo", "identity", "expected"), [
     pytest.param([_SYSFS, _proc_line("rw")], {}, _GONE, id="no-hidepid"),
     pytest.param([_proc_line("rw,hidepid=0")], {}, _GONE, id="hidepid-0"),
@@ -639,26 +642,18 @@ _UNREADABLE_VIEW = ("pending", "process evidence unreadable")
     pytest.param([_proc_line("rw,hidepid=invisible")], {}, _FILTERED, id="hidepid-invisible"),
     pytest.param([_proc_line("rw,hidepid=1")], {}, _FILTERED, id="hidepid-1"),
     pytest.param([_proc_line("rw,hidepid=noaccess")], {}, _FILTERED, id="hidepid-noaccess"),
-    pytest.param([_proc_line("rw,hidepid=unknown")], {"egid": 0}, _FILTERED,
-                 id="unknown-mode"),
-    # Root's visibility depends on CAP_SYS_PTRACE, so euid 0 alone proves nothing.
-    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {"euid": 0, "egid": 0, "groups": (0,)},
-                 _FILTERED, id="capability-restricted-root"),
-    # With no gid= in the table, the kernel's exempt group is gid 0.
-    pytest.param([_proc_line("rw,hidepid=2")], {"euid": 0, "egid": 0, "groups": (0,)}, _GONE,
-                 id="default-gid-0-member"),
-    pytest.param([_proc_line("rw,hidepid=invisible,gid=27")], {"groups": (1000, 27)}, _GONE,
-                 id="exempt-gid-supplementary"),
-    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {"egid": 27, "groups": ()}, _GONE,
-                 id="exempt-gid-primary"),
-    pytest.param([_proc_line("rw,hidepid=noaccess,gid=27")], {"groups": (27,)}, _GONE,
-                 id="exempt-gid-noaccess"),
-    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {}, _FILTERED, id="exempt-gid-non-member"),
-    # ptraceable ignores the group: only a ptrace check, which cannot be proven here.
-    pytest.param([_proc_line("rw,hidepid=4,gid=27")], {"egid": 27, "groups": (27,)},
-                 _FILTERED, id="ptraceable-ignores-gid"),
-    pytest.param([_proc_line("rw,hidepid=ptraceable")], {"euid": 0, "egid": 0, "groups": (0,)},
-                 _FILTERED, id="ptraceable-root"),
+    pytest.param([_proc_line("rw,hidepid=4")], {}, _FILTERED, id="hidepid-4"),
+    pytest.param([_proc_line("rw,hidepid=unknown")], {}, _FILTERED, id="unknown-mode"),
+    # No exemption is trusted: root's view depends on CAP_SYS_PTRACE, the group
+    # check is skipped by ptraceable, and the mount's gid is printed in the
+    # initial user namespace, so a container's gid 0 may be a different group.
+    pytest.param([_proc_line("rw,hidepid=2")], _ROOT, _FILTERED, id="root"),
+    pytest.param([_proc_line("rw,hidepid=invisible")], _ROOT, _FILTERED,
+                 id="mapped-container-gid-0-vs-default-gid"),
+    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {"egid": 27, "groups": (27,)},
+                 _FILTERED, id="gid-member"),
+    pytest.param([_proc_line("rw,hidepid=ptraceable,gid=27")], {"groups": (27,)},
+                 _FILTERED, id="ptraceable-gid-member"),
     pytest.param([_proc_line("rw"), _proc_line("rw,hidepid=2")], {}, _FILTERED,
                  id="last-proc-mount-wins"),
     pytest.param([_proc_line("rw,hidepid=2"), _proc_line("rw")], {}, _GONE,
