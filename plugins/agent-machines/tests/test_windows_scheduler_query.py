@@ -65,8 +65,9 @@ def test_query_retains_named_lookup_and_definition_evidence(
         return
     assert result.returncode == 0, result.stderr
     evidence = json.loads(result.stdout)
+    assert evidence["task_name"] == name
     if case == "absent":
-        assert evidence == {"present": False, "task_path": "\\"}
+        assert evidence == {"present": False, "task_name": name, "task_path": "\\"}
         return
     assert evidence["present"] is True
     assert evidence["task_path"] == ("\\Foreign\\" if case == "foreign_path" else "\\")
@@ -80,6 +81,20 @@ def test_query_retains_named_lookup_and_definition_evidence(
         assert evidence["working_directory"] == tasks.task_working_directory(tmp_path)
         assert evidence["trigger_kind"] == "daily"
         assert evidence["trigger_value"] == 1
+
+
+def test_absent_query_cannot_be_relabelled_as_another_task(
+    tmp_path: Path, powershell: str,
+) -> None:
+    result = run_query(
+        powershell, powershell_task_provider(self_update_tasks, tmp_path, case="absent"),
+        TIER_SPECS["sweep"].task_name,
+    )
+    assert result.returncode == 0, result.stderr
+    with pytest.raises(retirement.RetirementRefused, match="task name"):
+        retirement.windows_task_snapshot(
+            SimpleNamespace, FLEET_TIERS["sweep"].task_name, json.loads(result.stdout),
+        )
 
 
 @pytest.mark.parametrize("kind,days,interval,expected_kind,expected_value", [
@@ -235,7 +250,9 @@ def test_query_quotes_the_named_identity_without_enumeration(
     )
     assert result.returncode == 0, result.stderr
     assert result.stderr == f"queried={name}\n"
-    assert json.loads(result.stdout)["present"] is True
+    evidence = json.loads(result.stdout)
+    assert evidence["present"] is True
+    assert evidence["task_name"] == name
 
 
 @pytest.mark.parametrize("compiler", [windows_task_lookup_script, windows_task_query_script])

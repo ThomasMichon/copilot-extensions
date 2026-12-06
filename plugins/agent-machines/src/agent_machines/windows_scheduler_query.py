@@ -124,7 +124,11 @@ def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
     return f"""
 {windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
 if ($matches.Count -eq 0) {{
-  [ordered]@{{ present = $false; task_path = '\\' }} | ConvertTo-Json -Compress
+  [ordered]@{{
+    present = $false
+    task_name = {_ps_literal(task_name)}
+    task_path = '\\'
+  }} | ConvertTo-Json -Compress
   exit 0
 }}
 $task = $matches[0]
@@ -133,6 +137,7 @@ $triggers = @($task.Triggers | Where-Object {{ $null -ne $_ }})
 if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
   [ordered]@{{
     present = $true
+    task_name = {_ps_literal(task_name)}
     task_path = [string]$task.TaskPath
     state = [string]$task.State
     action_count = $actions.Count
@@ -160,6 +165,7 @@ try {{
 {windows_trigger_definition_script()}
 [ordered]@{{
   present = $true
+  task_name = {_ps_literal(task_name)}
   task_path = [string]$task.TaskPath
   action_count = $actions.Count
   trigger_count = $triggers.Count

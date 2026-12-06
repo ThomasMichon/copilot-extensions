@@ -213,6 +213,9 @@ were absent.
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
 snapshot shape that includes task path, principal identity/run level,
 action/trigger counts and repetition duration in whole seconds.
+Every query result, including absence and partial definitions, carries its
+literal queried task name. The adapter requires that nonempty name to match
+the caller's expected identity; a separate argument cannot relabel evidence.
 Presence must be a boolean; missing or malformed definition fields remain
 unknown rather than being coerced into matching evidence.
 Numeric definition fields must be actual integers, both through the adapter
