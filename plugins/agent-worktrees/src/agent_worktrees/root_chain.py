@@ -36,6 +36,7 @@ from typing import cast
 
 from . import config as cfg
 from . import tracking
+from .codename_attribution import public_codename
 
 #: Defensive cap on chain depth -- protects against a corrupted/cyclic
 #: owner_ref graph (hand-edited YAML, a bug elsewhere) looping forever. A
@@ -422,6 +423,7 @@ def resolve_root_codename(
     project: str | None = None,
     this_machine: str | None = None,
     ensure: bool = True,
+    include_short_id: bool = False,
 ) -> str | None:
     """Walk *record*'s ``owner_ref`` chain to its root, returning the root
     worktree's own public-safe codename -- or ``None`` when there is no
@@ -436,6 +438,10 @@ def resolve_root_codename(
     project when omitted) -- used only to resolve a BARE (same-repo)
     ``owner_ref`` at the first hop; each subsequent bare hop resolves within
     its own immediate parent's project, never the caller's.
+
+    *include_short_id* pairs the returned name with the validated root's
+    allocation suffix from this same chain snapshot. The frozen name/schema
+    stays compatible with older readers; no second walk supplies the suffix.
 
     Never returns *record*'s own codename: a childless/root worktree has no
     chain worth annotating -- the caller's existing ``codename=`` marker
@@ -489,8 +495,11 @@ def resolve_root_codename(
     root, root_project, chain = walked
     chain_key = _chain_identity_key(chain)
 
+    def _format(name: str | None, ancestor: tracking.WorktreeRecord) -> str | None:
+        return public_codename(name, ancestor.worktree_id) if name and include_short_id else name
+
     def _compute() -> str | None:
-        return _ensure_publishable_root_codename(root, root_project, ensure=ensure)
+        return _format(_ensure_publishable_root_codename(root, root_project, ensure=ensure), root)
 
     if chain_key is None:
         # Some hop's creation_nonce backfill failed THIS call (a lock
@@ -508,7 +517,7 @@ def resolve_root_codename(
 
     frozen, frozen_codename = _load_frozen_root(project, record.worktree_id, chain_key)
     if frozen:
-        return frozen_codename
+        return _format(frozen_codename, root)
 
     if not _is_safe_path_component(record.worktree_id) or (
         project is not None and not _is_safe_path_component(project)
@@ -526,7 +535,7 @@ def resolve_root_codename(
             project, record.worktree_id, chain_key,
         )
         if frozen:
-            return frozen_codename
+            return _format(frozen_codename, root)
         # Bounded revalidate-before-freeze: a claim handoff can rewrite an
         # ANCESTOR's owner_ref under ITS OWN record lock (not this freeze
         # lock) at any moment, including between the walk above and this
@@ -536,8 +545,7 @@ def resolve_root_codename(
         # freezing; a changed chain retries against the NEW snapshot
         # rather than persisting a stale one. The tiny, fixed retry cap
         # guards against looping forever under a pathological rapid-fire
-        # handoff; exhausting it returns the last computed result UNFROZEN
-        # (safe -- the next call simply redoes this).
+        # handoff; exhausting it omits the unstable root for this publication.
         cur_root, cur_root_project, cur_chain_key = root, root_project, chain_key
         for _ in range(3):
             result = _ensure_publishable_root_codename(
@@ -555,13 +563,13 @@ def resolve_root_codename(
                     _freeze_root(
                         project, record.worktree_id, new_chain_key, result,
                     )
-                return result
+                return _format(result, cur_root)
             if new_chain_key is None:
-                return result  # can no longer freeze at all; return as-is
+                return None
             cur_root, cur_root_project, cur_chain_key = (
                 new_root, new_root_project, new_chain_key,
             )
-        return result  # exhausted retries; return last computed, unfrozen
+        return None  # no stable root snapshot within the bounded retries
 
 
 def root_codename_for_marker(record: tracking.WorktreeRecord, config: object) -> str | None:
@@ -572,7 +580,7 @@ def root_codename_for_marker(record: tracking.WorktreeRecord, config: object) ->
     """
     try:
         repo_name = getattr(config, "repo_name", None) or None
-        return resolve_root_codename(record, project=repo_name)
+        return resolve_root_codename(record, project=repo_name, include_short_id=True)
     except Exception:
         return None
 
@@ -610,7 +618,7 @@ def build_codename_marker_with_root(
     from .providers import attribution as attr
 
     return attr.build_codename_marker(
-        codename,
+        public_codename(codename, record.worktree_id),
         root=root_codename_for_marker(record, config),
         identity=_identity_field_for_marker(record, config, head=head),
     )
@@ -643,6 +651,7 @@ def compose_codename_body(
         return attr.strip_marker(body or "")
     root = root_codename_for_marker(record, config) if record is not None else None
     identity = _identity_field_for_marker(record, config, head=head)
+    name = public_codename(cast(str, codename), record.worktree_id) if record else cast(str, codename)
     return attr.append_marker(
-        body or "", attr.build_codename_marker(cast(str, codename), root=root, identity=identity),
+        body or "", attr.build_codename_marker(name, root=root, identity=identity),
     )
