@@ -31,6 +31,7 @@ from .forward import build_forward_ssh_args
 from .locks import process_identity
 from .process import run_process_cleanup, terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
+from .redaction import RedactedSSHConnectionError, redacted_exit, retrieve_outcome
 
 log = logging.getLogger("ssh-manager.relay")
 
@@ -92,9 +93,11 @@ class SupervisedRelayForward:
     that raises is inconclusive and the attempt is skipped (no connect) and
     retried after backoff. The initial ``start()`` is never gated.
 
-    ``redact_diagnostics`` (default off) keeps every log record and raised
-    error value-free: no ssh argv, destination, stderr or exception text, only
-    the stage, attempt counts, local ports and exception type names. Use it
+    ``redact_diagnostics`` (default off) keeps every log record, every error
+    leaving ``establish``/``start``/``stop`` and every background task's
+    outcome value-free: no ssh argv, destination, stderr or exception text,
+    only the stage, attempt counts, local ports and exception type names
+    (see :mod:`ssh_manager.redaction`). Use it
     when the far side or its ssh configuration is not trusted to stay out of
     logs; the default keeps full diagnostics.
     """
@@ -167,6 +170,14 @@ class SupervisedRelayForward:
             return str(value)
         return type(value).__name__ if isinstance(value, BaseException) else "<redacted>"
 
+    def _connection_error(self, message: str) -> ConnectionError:
+        """``message`` (value-free when redacting) as this relay's establish error."""
+        if not self._redact:
+            return ConnectionError(message)
+        return RedactedSSHConnectionError(
+            "credential relay establish", "ConnectionError", detail=message,
+        )
+
     def _notify_pid_change(self) -> None:
         callback = self._on_pid_change
         if callback is None:
@@ -194,6 +205,7 @@ class SupervisedRelayForward:
                 return resolved
         return self._relay_port
 
+    @redacted_exit("credential relay establish", passthrough=(_VenueStopped,))
     async def establish(self) -> None:
         """Spawn the reverse-forward process and wait for it to stay alive.
 
@@ -219,10 +231,13 @@ class SupervisedRelayForward:
             if self._gated_establish and attempt > 1:
                 allowed = await self._reconnect_allowed()
                 if allowed is not True:
-                    raise (_VenueStopped if allowed is False else ConnectionError)(
+                    message = (
                         "credential relay reconnect to "
                         f"{self._target()} declined by its reconnect gate"
                     )
+                    if allowed is False:
+                        raise _VenueStopped(message)
+                    raise self._connection_error(message)
             args = build_forward_ssh_args(
                 self._config,
                 None,
@@ -303,11 +318,12 @@ class SupervisedRelayForward:
                 continue
             break
 
-        raise ConnectionError(
+        raise self._connection_error(
             "credential relay reverse-forward to "
             f"{self._target()} did not come up: {last_err}"
         )
 
+    @redacted_exit("credential relay start")
     async def start(self) -> None:
         """Establish the relay channel and start the self-healing monitor."""
         self._stopped = False
@@ -317,7 +333,12 @@ class SupervisedRelayForward:
             self._monitor_task = asyncio.create_task(
                 self._monitor(), name="ssh-manager-relay-monitor"
             )
+            if self._redact:
+                self._monitor_task.add_done_callback(
+                    retrieve_outcome("credential relay monitor", log),
+                )
 
+    @redacted_exit("credential relay stop")
     async def stop(self) -> None:
         """Stop monitoring and tear down the relay process (idempotent)."""
         self._stopped = True
@@ -358,6 +379,8 @@ class SupervisedRelayForward:
         cleanup = loop.create_task(self._terminate(proc))
         self._cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._cleanup_tasks.discard)
+        if self._redact:
+            cleanup.add_done_callback(retrieve_outcome("credential relay cleanup", log))
 
     def _kill_owned_descendants(self) -> int:
         """SIGKILL surviving processes this supervisor spawned (Linux only).

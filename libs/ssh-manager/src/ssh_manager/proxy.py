@@ -38,6 +38,12 @@ from .process import (
 )
 from .proxy_jump import JumpRoute, prepare_windows_launch, resolve_jump_route
 from .proxy_jump import expand_proxy_tokens as _expand_tokens
+from .redaction import (
+    RedactedSSHLaunchError as RedactedSSHLaunchError,
+    await_task,
+    redacted_call,
+    retrieve_outcome,
+)
 
 log = logging.getLogger("ssh-manager.proxy")
 _DRAIN_TIMEOUT = 2.0
@@ -140,19 +146,6 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
             log.warning("SSH proxy writer did not close within the drain allowance")
 
 
-class RedactedSSHLaunchError(ConnectionError):
-    """An SSH launch failed with its diagnostics withheld.
-
-    Raised by :func:`create_ssh_subprocess` under ``redact_diagnostics``: it
-    names only the failing exception's type, never its message, the profile,
-    destination, argv or any proxy/ssh output, and chains no cause.
-    """
-
-    def __init__(self, error_type: str) -> None:
-        super().__init__(f"SSH launch failed ({error_type}); diagnostics withheld")
-        self.error_type = error_type
-
-
 class _ProxyBroker:
     def __init__(
         self, command: list[str], env: dict[str, str] | None, *, cwd: str | None = None,
@@ -186,6 +179,8 @@ class _ProxyBroker:
         task = asyncio.create_task(self._serve(reader, writer))
         self._clients.add(task)
         task.add_done_callback(self._clients.discard)
+        if self._redact:
+            task.add_done_callback(retrieve_outcome("proxy connection", log))
 
     async def _spawn_child(self) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
         options: dict[str, Any] = {
@@ -284,7 +279,7 @@ class _ProxyBroker:
             )
             self._cleanups.add(cleanup)
             cleanup.add_done_callback(self._cleanups.discard)
-            await asyncio.shield(cleanup)
+            await await_task(self._redact, "proxy connection cleanup", cleanup, log)
 
     def _log_failure(self, exc: BaseException) -> None:
         if self._redact:
@@ -328,7 +323,7 @@ class _ProxyBroker:
     async def close(self) -> None:
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close())
-        await asyncio.shield(self._close_task)
+        await await_task(self._redact, "proxy close", self._close_task, log)
 
 
 # How long the ambient background watcher (below) waits for its own
@@ -454,16 +449,11 @@ async def create_ssh_subprocess(
     included -- and its watchers log exit codes and exception type names
     only, never proxy stderr, profile, destination or traceback.
     """
-    if not redact_diagnostics:
-        return await _launch_ssh(args, config, kwargs, redact=False)
-    failure = "Exception"
-    try:
-        return await _launch_ssh(args, config, kwargs, redact=True)
-    except Exception as exc:  # noqa: BLE001 - re-raised value-free below
-        failure = type(exc).__name__
-    # Raised outside the handler, so the withheld error is neither chained
-    # nor carried as context.
-    raise RedactedSSHLaunchError(failure)
+    return await redacted_call(
+        redact_diagnostics, "launch",
+        _launch_ssh(args, config, kwargs, redact=redact_diagnostics),
+        redacted=RedactedSSHLaunchError,
+    )
 
 
 async def _launch_ssh(
@@ -528,7 +518,7 @@ async def _create_prepared_ssh(
     except BaseException:
         await broker.close()
         raise
-    register_process_cleanup(process, broker.close)
+    register_process_cleanup(process, broker.close, **({"redact": True} if redact else {}))
     watcher = asyncio.create_task(_watch_process(process))
     _WATCHERS.add(watcher)
     watcher.add_done_callback(partial(_watcher_done, redact=redact))
