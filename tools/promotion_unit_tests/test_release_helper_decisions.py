@@ -568,6 +568,15 @@ def test_packaged_manager_provider_loads_its_declared_canonical_owners(tmp_path:
         assert all(Path(cast(str, module.__file__)).is_relative_to(bundle) for module in modules.values())
         permissions = modules["source_preparation_process"].procutil_module("python_cache_permissions")
         assert Path(cast(str, permissions.__file__)).is_relative_to(bundle)
+        resources = importlib.import_module("plugin_runtime_resources")
+        assert Path(cast(str, resources.__file__)).is_relative_to(bundle)
+        # The packaged build reads each application's trusted setup from its own bundle.
+        trusted = [
+            *(f"plugins/{name}/setup.py" for name in resources.APPLICATIONS),
+            f"{resources.CONSUMER.as_posix()}/setup.py",
+        ]
+        assert resources.TRUSTED_ROOT.resolve() == bundle.resolve()
+        assert [name for name in trusted if not (resources.TRUSTED_ROOT / name).is_file()] == []
         assert modules["local_install_source"].repository_source(
             tmp_path, {"source": "github", "repo": "Example/Suite"}, deadline=1,
         ) == {"kind": "github", "canonical": "github:example/suite", "ref": ""}
