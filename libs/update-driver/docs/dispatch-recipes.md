@@ -2,14 +2,16 @@
 
 ## Current qualification boundary
 
-[Run 47648270432](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47648270432)
-at `e6a412e6b195e335717b477f489f9b0b64c0958c` completed with 16 selected
-successes and eight failures. It is not native acceptance. The earlier diagnostic
+[Run 47651943737](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47651943737)
+at `5ca346e98f15d8117539f15936d24dbad90f0f78` completed with 22 selected
+successes and two failures. It is not native acceptance. The earlier diagnostic
 file ownership defect is fixed: the cold caller creates both logs through the
 shared private-file owner. A focused actual-front-door control now also admits
-and settles a real native reservation. The original hosted Windows case still
-reports a private-owner refusal; its diagnostic now identifies the refused path.
-Existing-path checks remain unchanged.
+and settles a real native reservation. The original hosted Windows case
+identifies the temporary drive root as owned by Network Service, outside the
+private-path ancestor policy. Its packet now retains the test owner's ordinary
+OS-temp scratch selection instead of forcing the runner's shared temporary
+drive. Ownership checks and filesystem ACLs are unchanged.
 
 The canonical pinned UV catalog now includes the declared CPython 3.11.18 helper;
 the former catalog stopped at 3.11.16. Qualification copies its foundation from
@@ -20,8 +22,11 @@ The finite first-use owner and its isolated prerequisite process now normalize
 those inherited selectors before preparation and ordinary submission. Legacy
 cold fixtures retain their original environment contract. Post-install help
 checks use only the completed request's recorded, actually acquired UV/store
-context; cold callers still expose no host UV or Python. These corrections still
-require a fresh complete native result.
+context; cold callers still expose no host UV or Python. The Windows
+supervisor-failure control explicitly selects its expected failed receipt's
+context, preserving both the failed registration assertion and installed-help
+checks. All twelve Linux cells now pass. These corrections still require a
+fresh complete native result.
 
 The cold Windows first-use and foundation owners retain separate instances,
 original absolute deadlines and the canonical bounded-child capture owner.

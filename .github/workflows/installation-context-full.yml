@@ -1238,8 +1238,6 @@ jobs:
         if: runner.os == 'Windows' && matrix.packet.name == 'cold-original'
         shell: pwsh
         run: |
-          "AGENT_SCRATCH_ROOT=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          $env:AGENT_SCRATCH_ROOT = $env:RUNNER_TEMP
           python tools/run-plugin-tests.py update-driver --test-file tests/test_first_use_dispatch.py -k original_provision --collect-only
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Qualify Windows original-caller lifetime under its native owner

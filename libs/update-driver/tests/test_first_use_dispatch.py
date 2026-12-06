@@ -1562,12 +1562,13 @@ def test_dispatch_caller_breakaway_refuses_without_native_lifetime_owner(
 
 def assert_dispatch_consumers(
     payload: Path, installation: Path, project: Path, env: dict[str, str],
+    *, provision_exit_code: int = 0,
 ) -> None:
     root = installation.parent / ".copilot-extensions/update-driver"
     completed = [
         item for item in _requests(root)
         if item.spec.backend == "owning-plugin-provision"
-        and item.state == "completed" and item.exit_code == 0
+        and item.state == "completed" and item.exit_code == provision_exit_code
     ]
     assert completed
     context = dict(completed[-1].spec.context)
@@ -1788,7 +1789,9 @@ def test_actual_dispatch_supervisor_effect_failure_is_visible(
     (adapter / "mode").write_text(failure, encoding="utf-8")
     operation = native_recipe_runner.run(command, env=env, cwd=project, root=root, diagnostic=diagnostic)
     assert (operation.returncode != 0) if os.name == "nt" else (operation.returncode == 0), diagnostic()
-    result, = _requests(root)
+    requests = _requests(root)
+    assert len(requests) == 1, diagnostic()
+    result, = requests
     assert result.state == "completed"
     assert result.exit_code is not None
     assert (result.exit_code != 0) if os.name == "nt" else (result.exit_code == 0), diagnostic()
@@ -1807,5 +1810,7 @@ def test_actual_dispatch_supervisor_effect_failure_is_visible(
         assert not (adapter / "agent-dispatch-supervisor.service.active").exists() or (
             adapter / "agent-dispatch-supervisor.service.active"
         ).read_text() != "active"
-    assert_dispatch_consumers(payload, installation, project, env)
+    assert_dispatch_consumers(
+        payload, installation, project, env, provision_exit_code=result.exit_code,
+    )
     assert not (installation / "tasks.db").exists()

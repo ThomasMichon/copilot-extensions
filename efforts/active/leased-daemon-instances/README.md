@@ -463,6 +463,12 @@ coordinator, maintenance enrollment or rollout is proposed.
 This index links the current inline proposal and the dated sidecars retaining
 original entries and qualification details, newest first:
 
+- 2026-12-06 - the current native portfolio completed 22/24 cells, including all
+  twelve Linux cells. The Windows caller-loss packet now uses its native test
+  owner's ordinary OS-temp selection rather than a Network Service-owned drive;
+  the supervisor-failure consumer check retains its deliberately failed receipt.
+  The Bridge bootstrap guard follows the canonical seasoned UV pin. Qualification,
+  current-head review and merge remain open; no ownership policy or bound changed.
 - 2026-12-06 - #9026 adds the explicit cold native launch and fixed Dispatch
   first-use/foundation adoption after the merged provider expansion. Separate
   instances retain original finite bounds and hand off before ordinary work.

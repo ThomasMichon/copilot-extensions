@@ -2686,7 +2686,9 @@ def test_dispatch_recipes_keep_literal_native_runners_and_bounded_packets(
         "runner.os == 'Windows' && matrix.packet.name == 'cold-original'"
     )
     assert preparation["shell"] == "pwsh"
-    assert "$env:AGENT_SCRATCH_ROOT = $env:RUNNER_TEMP" in preparation["run"]
+    for step in (preparation, native):
+        assert "AGENT_SCRATCH_ROOT" not in step.get("env", {})
+        assert "AGENT_SCRATCH_ROOT" not in step["run"]
     assert "-k original_provision --collect-only" in preparation["run"]
     assert native["run"] == "python tools/qualify_foundation_lifetime.py dispatch-original"
     required = yaml.safe_load((HERE.parent / ".github/workflows/ci.yml").read_text())
