@@ -138,7 +138,8 @@ update, scheduler or restore entrypoint calls this reader yet. It creates no
 state and is not a Manager runtime dependency.
 
 The reader requires a regular selector, complete payload with matching declared
-versions from the payload and parsed `[project].version`, and a known
+versions from a top-level literal payload assignment (parsed, never executed)
+and TOML `[project].version`, and a known
 installer-owned binstub protocol. Selector line endings follow the recognized
 platform launcher; other surrounding whitespace is refused. Retained generations
 add their attributable completion marker, bootstrap closure and executable
@@ -148,6 +149,10 @@ used by retention admission. Source/profile/repair generation suffixes remain di
 from the declared package version. Unknown stubs/layouts, custom roots,
 linked/reparse inputs and incomplete selections refuse recognition. A POSIX
 retained interpreter may itself be a link; its parent and payload may not.
+The literal launcher root must be absolute and agree with the policy root:
+an override containing unexpanded `~` is refused. Without an override, the
+launcher uses `HOME` on POSIX and `USERPROFILE` on Windows; a conflicting
+policy/supplied home is not evidence that the launcher selects that installation.
 
 `require_same_selection()` re-reads the observation and refuses changed or
 unavailable input using its content/metadata fingerprint. This is stale-input

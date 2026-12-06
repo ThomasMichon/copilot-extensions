@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -171,14 +172,48 @@ def _regular_bytes(path: Path, *, directory: bool = False) -> tuple[bytes, os.st
     return data, info
 
 
+def _payload_version(source: str) -> str:
+    try:
+        statements = ast.parse(source).body
+    except SyntaxError as exc:
+        raise ManagerSelectionRefused(f"invalid Manager payload metadata: {exc}") from exc
+    declared: list[str | None] = []
+    for statement in statements:
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        else:
+            continue
+        if any(isinstance(target, ast.Name) and target.id == "__version__" for target in targets):
+            value = statement.value
+            declared.append(
+                value.value if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                else None
+            )
+    if len(declared) != 1 or declared[0] is None:
+        raise ManagerSelectionRefused("Manager payload requires one literal version assignment")
+    return declared[0]
+
+
 def read_manager_selection(home: Path | None = None) -> ManagerSelection:
     """Require the standard root, completion evidence, version agreement and owned stub."""
-    base = (home or Path(os.environ.get("USERPROFILE") or Path.home())).expanduser().absolute()
+    native_home = os.environ.get("USERPROFILE" if os.name == "nt" else "HOME")
+    base = (home or Path(native_home or Path.home())).expanduser().absolute()
     root = ownership_policy_path(home).parent.absolute()
     if root != base / ".worktree-manager":
         raise ManagerSelectionRefused(
             "legacy compatibility requires the standard user-local Manager root"
         )
+    override = os.environ.get("WORKTREE_MANAGER_ROOT")
+    if override:
+        launcher_root = Path(override)
+    elif native_home:
+        launcher_root = Path(native_home) / ".worktree-manager"
+    else:
+        raise ManagerSelectionRefused("Manager launcher root environment is unavailable")
+    if not launcher_root.is_absolute() or launcher_root != root:
+        raise ManagerSelectionRefused("literal Manager launcher root differs from observed policy root")
     try:
         _regular_bytes(root, directory=True)
         marker = root / "current-version"
@@ -254,11 +289,11 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
         if os.name != "nt" and not os.access(command, os.X_OK):
             raise ManagerSelectionRefused("Manager binstub is not executable")
         init = contents[payload / "src" / "worktree_manager" / "__init__.py"].decode("utf-8")
-        declared = re.findall(r"""(?m)^__version__\s*=\s*["']([^"']+)["']\s*$""", init)
+        declared = _payload_version(init)
         version = re.sub(r"[+.]repair\.[0-9a-f]{32}$", "", generation)
         version = re.sub(r"\.profile\.[0-9a-f]{16}$", "", version)
         version = re.sub(r"[+.]source\.(?:[0-9a-f]{40}|[0-9a-f]{64})\.[0-9a-f]{16}$", "", version)
-        if declared != [version] or (not retained and version != generation):
+        if declared != version or (not retained and version != generation):
             raise ManagerSelectionRefused("Manager payload version disagrees with its selector")
         try:
             metadata: object = import_module("tomllib").loads(

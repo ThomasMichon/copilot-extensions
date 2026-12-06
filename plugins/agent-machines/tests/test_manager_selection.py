@@ -320,3 +320,50 @@ def test_project_version_uses_parsed_toml(
     else:
         with pytest.raises(selection.ManagerSelectionRefused, match="project"):
             selection.read_manager_selection(manager_home)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher uses HOME, not USERPROFILE")
+@pytest.mark.parametrize("retained", [False, True])
+def test_differing_posix_home_variables_do_not_select_another_root(
+    manager_home: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
+) -> None:
+    install(manager_home, retained=retained)
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
+    monkeypatch.setenv("USERPROFILE", str(manager_home))
+    monkeypatch.setenv("HOME", str(manager_home.parent / "other-home"))
+    with pytest.raises(selection.ManagerSelectionRefused, match="root"):
+        selection.read_manager_selection()
+    with pytest.raises(selection.ManagerSelectionRefused, match="root"):
+        selection.read_manager_selection(manager_home)
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_literal_override_must_address_observed_root(
+    manager_home: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
+) -> None:
+    install(manager_home, retained=retained)
+    monkeypatch.setenv("HOME", str(manager_home))
+    monkeypatch.setenv("USERPROFILE", str(manager_home))
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", "~/.worktree-manager")
+    with pytest.raises(selection.ManagerSelectionRefused, match="root"):
+        selection.read_manager_selection(manager_home)
+
+
+@pytest.mark.parametrize(("init", "accepted"), [
+    ('"""\n__version__ = "1.2.3"\n"""\n', False),
+    ('def decoy():\n    __version__ = "1.2.3"\n', False),
+    ('__version__ = "1.2.3"\n__version__ = "9.9.9"\n', False),
+    ('__version__ = "1.2.3"\ninvalid = [\n', False),
+    ('__version__ = "1.2.3" # package version\n', True),
+    ('__version__: str = "1.2.3"\n', True),
+])
+def test_payload_version_is_a_top_level_literal(
+    manager_home: Path, init: str, accepted: bool,
+) -> None:
+    slot = install(manager_home)
+    (slot / "src/worktree_manager/__init__.py").write_text(init, encoding="utf-8")
+    if accepted:
+        assert selection.read_manager_selection(manager_home).version == "1.2.3"
+    else:
+        with pytest.raises(selection.ManagerSelectionRefused, match="payload"):
+            selection.read_manager_selection(manager_home)
