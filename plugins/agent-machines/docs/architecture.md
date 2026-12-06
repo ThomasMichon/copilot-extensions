@@ -130,6 +130,23 @@ no filesystem writes; acquisition uses ZDD's existing exclusive OS lock.
 This primitive alone neither establishes an active owner nor qualifies a
 scheduler handoff or an installed update.
 
+## Unwired historical fleet definition recognition
+
+`agent_machines.legacy_fleet_definitions` renders the historical direct-Manager
+fleet action, with and without the `legacy-agent-machines` automatic-trigger
+marker. It retains both Linux service-body forms (with and without the explicit
+PATH environment) and Windows command-line quoting. The addressed home is
+explicit; no command is resolved on PATH or executed. Windows executable paths
+and `cmd.exe` names compare case-insensitively; subcommands, options and trigger
+marker values retain their exact case.
+
+The classifier recognizes an action, not full scheduler ownership or inactivity.
+On Linux it requires exactly one `ExecStart=` line; a matching action in a
+foreign service body is still only action recognition. Complete unit/task
+definition, active-job/process and race-safe retirement proofs remain separate
+integration work. Existing schedulers do not call this module; it registers,
+updates and removes nothing.
+
 ## Inert Manager selection recognition
 
 `agent_machines.manager_selection` observes a standard user-local

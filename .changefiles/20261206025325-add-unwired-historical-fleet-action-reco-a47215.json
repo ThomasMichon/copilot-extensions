@@ -1,0 +1,9 @@
+{
+  "comment": "Add unwired historical fleet action recognition without scheduler effects",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
