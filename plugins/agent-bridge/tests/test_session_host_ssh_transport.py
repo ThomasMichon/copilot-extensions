@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -412,6 +413,8 @@ async def test_remote_paths_must_be_absolute_and_normalized(remote_path: Any) ->
         await transport.push_file(__file__, remote_path)
     with pytest.raises(ValueError):
         await transport.path_exists(remote_path)
+    with pytest.raises(ValueError):
+        await transport.verify_file(__file__, remote_path)
     assert manager.commands == []
     assert manager.connected == []
 
@@ -435,13 +438,22 @@ async def test_remote_paths_are_shell_quoted() -> None:
 
     await transport.path_exists(path)
     await transport.push_file(__file__, path)
+    with pytest.raises(SshRemoteError):
+        await transport.verify_file(__file__, path)
 
-    exists, push = manager.commands[0][1], manager.commands[1][1]
+    exists = manager.commands[0][1]
+    # The copy and check scripts run under ``sh -c`` as one quoted word.
+    shell, flag, push = shlex.split(manager.commands[1][1])
+    assert (shell, flag) == ("sh", "-c")
     assert "'/home/u/odd dir/$(touch x)/b;c.pyz'" in exists
     assert "mkdir -p '/home/u/odd dir/$(touch x)'" in push
     assert "chmod 700 '/home/u/odd dir/$(touch x)'" in push
     assert "'/home/u/odd dir/$(touch x)/b;c.pyz.tmp.'$$" in push
     assert push.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 1
+    shell, flag, verify = shlex.split(manager.commands[2][1])
+    assert (shell, flag) == ("sh", "-c")
+    # -f, -r, wc and each of the three hash tools.
+    assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 6
 
 
 @pytest.mark.parametrize(
@@ -1024,6 +1036,7 @@ async def _operations(
         lambda: transport.path_exists("/home/u/b.pyz", timeout=timeout),
         lambda: transport.home_dir(timeout=timeout),
         lambda: transport.push_file(str(payload), "/home/u/b.pyz", timeout=timeout),
+        lambda: transport.verify_file(str(payload), "/home/u/b.pyz", timeout=timeout),
     ]
 
 
@@ -1425,12 +1438,13 @@ async def test_the_deadline_holds_while_a_cancelled_ssh_is_reaped(tmp_path: Path
         assert loop.time() - started < 0.2 + 0.15
         _assert_value_free(caught.value)
     # At least the last reap is still running in the background.
-    assert len(manager.commands) == 5 and manager.reaped < 5
+    operations = len(await _operations(transport, tmp_path))
+    assert len(manager.commands) == operations and manager.reaped < operations
     assert transport._cleanup.pending >= 1
 
     # The transport owns the unfinished cleanup and finishes it on close.
     await transport.aclose(timeout=5)
-    assert manager.reaped == 5
+    assert manager.reaped == operations
     assert transport._cleanup.pending == 0
 
 
@@ -1494,3 +1508,321 @@ async def test_within_returns_results_and_raises_errors_unchanged() -> None:
     with pytest.raises(LookupError):
         await cleanup.within(fail(), 1)
     assert cleanup.pending == 0
+
+
+class _OptionsSource:
+    """A resolved mesh profile whose config carries caller ``extra_options``."""
+
+    def __init__(self, extra: dict[str, Any], **config: Any) -> None:
+        self.extra = extra
+        self.config = config
+
+    def get_ssh_config(self) -> SSHConfig:
+        return SSHConfig(
+            host_alias="mesh-a", extra_options=cast(dict[str, str], dict(self.extra)),
+            effective_config=tuple(DESTINATION.items()), **self.config,
+        )
+
+
+#: Earlier spellings of every option the transport forces or decides; OpenSSH
+#: matches keywords case-insensitively and keeps the first value it obtains.
+_SPOOFED_OPTIONS = {
+    "hostname": "machine-b.example",
+    "PORT": "2222",
+    "hostkeyalias": "machine-b.example",
+    "user": "intruder",
+    "clearallforwardings": "no",
+    "controlpath": "/home/u/shared-master",
+    "ControlMaster": "auto",
+    "CONTROLPERSIST": "yes",
+    "batchmode": "no",
+}
+_FORCED = {"hostname": "machine-a.example", "port": "22", "clearallforwardings": "yes"}
+
+
+def _option_values(argv: list[str]) -> dict[str, list[str]]:
+    """Every ``-o`` value of an ``ssh`` argv, per case-folded keyword, in order."""
+    values: dict[str, list[str]] = {}
+    for flag, value in zip(argv, argv[1:]):
+        if flag == "-o":
+            key, _sep, val = value.partition("=")
+            values.setdefault(key.casefold(), []).append(val)
+    return values
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", sorted(_SPOOFED_OPTIONS))
+async def test_a_forced_option_drops_every_earlier_spelling(spelling: str) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    source = _OptionsSource({spelling: _SPOOFED_OPTIONS[spelling]})
+    transport = _transport(manager, source=source)
+    await transport.run("true")
+
+    master = manager.sources[0].get_ssh_config()
+    keyword = spelling.casefold()
+    for config in (master, transport.ssh_config()):
+        forced = (
+            _FORCED if config is master
+            else {k: v for k, v in _FORCED.items() if k != "clearallforwardings"}
+        )
+        names = [key.casefold() for key in config.extra_options]
+        assert len(names) == len(set(names))
+        argv = ConnectionManager()._base_ssh_args(config)
+        values = _option_values(argv)
+        # Each forced option appears once, with the forced value, and nothing
+        # the caller supplied for it survives.
+        for name, value in forced.items():
+            assert values[name] == [value]
+        # Options ssh-manager or the pin decide are never taken from a profile.
+        assert _SPOOFED_OPTIONS[spelling] not in values.get(keyword, [])
+        assert all(key.casefold() != keyword for key in config.extra_options) or (
+            keyword in forced
+        )
+    assert "intruder" not in " ".join(ConnectionManager()._base_ssh_args(master))
+    assert manager.connected and all(name.startswith("session-host-ssh:u@mesh-a:")
+                                     for name, _f in manager.connected)
+
+
+@pytest.mark.asyncio
+async def test_only_the_first_spelling_of_an_unforced_option_is_kept() -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(
+        manager, source=_OptionsSource({"Compression": "yes", "compression": "no"}),
+    )
+    await transport.run("true")
+
+    master = manager.sources[0].get_ssh_config()
+    # OpenSSH would ignore the later spelling; it is not passed on at all.
+    assert {k: v for k, v in master.extra_options.items() if k.casefold() == "compression"} == {
+        "Compression": "yes",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"HostName=machine-b.example": "x"}, id="key-with-equals"),
+        pytest.param({"Host Name": "machine-b.example"}, id="key-with-space"),
+        pytest.param({"": "x"}, id="empty-key"),
+        pytest.param({"1Port": "x"}, id="leading-digit"),
+        pytest.param({"Compression": 1}, id="non-string-value"),
+        pytest.param({"Compression": True}, id="bool-value"),
+        pytest.param({"Compression": "yes\nHostName machine-b.example"}, id="newline-value"),
+        pytest.param({"Compression": "yes\rx"}, id="carriage-return-value"),
+        pytest.param({"Compression": "yes\0"}, id="nul-value"),
+    ],
+)
+async def test_a_malformed_profile_option_fails_value_free(extra: dict[str, Any]) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager, source=_OptionsSource(extra))
+
+    with pytest.raises(SshDestinationError) as caught:
+        await transport.run("true")
+    assert isinstance(caught.value, ConnectionError)
+    _assert_value_free(caught.value)
+    assert "machine-b.example" not in str(caught.value)
+    assert manager.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config",
+    [pytest.param({"user": "intruder"}, id="user"), pytest.param({"port": 2222}, id="port")],
+)
+async def test_an_explicit_user_or_port_must_match_the_destination(
+    config: dict[str, Any],
+) -> None:
+    # ``-p``/``user@`` precede every ``-o``, so a mismatch would beat the pin.
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager, source=_OptionsSource({}, **config))
+
+    with pytest.raises(SshDestinationError) as caught:
+        await transport.run("true")
+    _assert_value_free(caught.value)
+    assert manager.commands == []
+
+
+def test_pinned_config_replaces_every_spelling_of_the_pins() -> None:
+    config = SSHConfig(
+        host_alias="mesh-a", extra_options={"HOSTNAME": "machine-b.example", "port": "2222"},
+    )
+
+    pinned = pinned_config(config, DESTINATION)
+
+    assert pinned.extra_options == {"HostName": "machine-a.example", "Port": "22"}
+    assert pinned.user == "u"
+
+
+class _ShortReadManager(_LocalShellManager):
+    """Delivers a damaged copy of the payload, as a cut-short stream would."""
+
+    def __init__(self, damage: str) -> None:
+        self.damage = damage
+
+    async def exec_command(
+        self, name: str, command: str, *, timeout: float = 60.0,
+        input_bytes: bytes | None = None,
+    ) -> SimpleNamespace:
+        if input_bytes is not None:
+            if self.damage == "truncated":
+                input_bytes = input_bytes[: len(input_bytes) // 2]
+            elif self.damage == "empty":
+                input_bytes = b""
+            else:
+                input_bytes = bytes([input_bytes[0] ^ 1]) + input_bytes[1:]
+        return await super().exec_command(
+            name, command, timeout=timeout, input_bytes=input_bytes,
+        )
+
+
+_POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("sh") is None,
+    reason="needs a POSIX shell and POSIX file modes",
+)
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.parametrize("damage", ["truncated", "empty", "corrupted"])
+@pytest.mark.parametrize("existing", [False, True], ids=["fresh", "over-cached"])
+async def test_a_damaged_copy_is_never_installed(
+    tmp_path: Path, damage: str, existing: bool,
+) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
+    if existing:
+        await _transport(_LocalShellManager()).push_file(str(payload), str(dest))
+    manager = _ShortReadManager(damage)
+    transport = _transport(manager)
+
+    with pytest.raises(SshRemoteError, match="did not arrive intact") as caught:
+        await transport.push_file(str(payload), str(dest))
+
+    _assert_value_free(caught.value)
+    # No temporary file survives, and an earlier intact copy is untouched.
+    assert [p.name for p in dest.parent.iterdir()] == (["bundle.pyz"] if existing else [])
+    if existing:
+        assert dest.read_bytes() == payload.read_bytes()
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_verify_file_compares_size_and_digest(tmp_path: Path) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+
+    assert await transport.verify_file(str(payload), str(dest)) is False
+    await transport.push_file(str(payload), str(dest))
+    assert await transport.verify_file(str(payload), str(dest)) is True
+
+    original = dest.read_bytes()
+    dest.write_bytes(original[:-1])
+    assert await transport.verify_file(str(payload), str(dest)) is False
+    dest.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    assert await transport.verify_file(str(payload), str(dest)) is False
+    dest.unlink()
+    dest.mkdir()
+    assert await transport.verify_file(str(payload), str(dest)) is False
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.parametrize("tool", ["sha256sum", "shasum", "python3"])
+async def test_every_far_side_hash_tool_agrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str,
+) -> None:
+    real = shutil.which(tool)
+    if real is None:
+        pytest.skip(f"{tool} is not installed here")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Only the chosen hash tool and the core utilities the scripts use.
+    for name in (tool, "sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr"):
+        found = shutil.which(name)
+        assert found is not None
+        (bin_dir / name).symlink_to(found)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+
+    await transport.push_file(str(payload), str(dest))
+    assert dest.read_bytes() == payload.read_bytes()
+    assert await transport.verify_file(str(payload), str(dest)) is True
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_a_far_side_without_a_hash_tool_installs_and_trusts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr"):
+        found = shutil.which(name)
+        assert found is not None
+        (bin_dir / name).symlink_to(found)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes")
+    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+
+    with pytest.raises(SshRemoteError, match="could not be verified"):
+        await transport.push_file(str(payload), str(dest))
+    assert list(dest.parent.iterdir()) == []
+    dest.write_bytes(b"bundle-bytes")
+    with pytest.raises(SshRemoteError, match="no SHA-256 tool"):
+        await transport.verify_file(str(payload), str(dest))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(f"{_SECRET_STDOUT}\n", id="unexpected"),
+        pytest.param(f"__AGENT_BRIDGE_FILE_MATCH__\n{_SECRET_STDOUT}", id="extra-line"),
+        pytest.param(" __AGENT_BRIDGE_FILE_MATCH__", id="leading-space"),
+        pytest.param("__AGENT_BRIDGE_FILE_MATCH__\n\n", id="two-newlines"),
+    ],
+)
+async def test_a_malformed_bundle_check_reply_is_never_a_match(reply: str) -> None:
+    transport = _transport(_ScriptedManager({"__AGENT_BRIDGE_FILE_": (0, reply)}))
+
+    with pytest.raises(SshRemoteError, match="malformed") as caught:
+        await transport.verify_file(__file__, "/home/u/b.pyz")
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_bundle_check_is_an_error_not_a_mismatch() -> None:
+    manager = _ScriptedManager(
+        {"__AGENT_BRIDGE_FILE_": (2, _SECRET_STDOUT)},
+        stderr={"__AGENT_BRIDGE_FILE_": _SECRET_STDERR},
+    )
+
+    with pytest.raises(SshRemoteError, match="bundle check failed") as caught:
+        await _transport(manager).verify_file(__file__, "/home/u/b.pyz")
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rc", "match"),
+    [(97, "did not arrive intact"), (98, "could not be verified"), (3, "bundle copy failed")],
+)
+async def test_a_failed_copy_names_the_cause_without_values(rc: int, match: str) -> None:
+    manager = _ScriptedManager(
+        {"cat >": (rc, _SECRET_STDOUT)}, stderr={"cat >": _SECRET_STDERR},
+    )
+
+    with pytest.raises(SshRemoteError, match=match) as caught:
+        await _transport(manager).push_file(__file__, "/home/u/b.pyz")
+    _assert_value_free(caught.value)
+    assert len(manager.commands) == 1

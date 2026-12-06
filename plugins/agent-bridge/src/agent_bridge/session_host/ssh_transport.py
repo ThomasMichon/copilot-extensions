@@ -54,6 +54,7 @@ closing this master -- or restarting the bridge -- never ends a Host.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import posixpath
 import re
 import shlex
@@ -132,6 +133,89 @@ def home_command(machine_id_paths: Sequence[str] = MACHINE_ID_PATHS) -> str:
 
 
 _HOME_COMMAND = home_command()
+
+#: ``push_file`` exit status: the copy's size or SHA-256 differs from the source.
+COPY_CORRUPT_EXIT = 97
+#: ``push_file`` exit status: the far side has no tool to compute a SHA-256.
+COPY_UNVERIFIABLE_EXIT = 98
+#: ``verify_file`` replies (exactly one line).
+VERIFY_MATCH = "__AGENT_BRIDGE_FILE_MATCH__"
+VERIFY_MISMATCH = "__AGENT_BRIDGE_FILE_MISMATCH__"
+VERIFY_UNVERIFIABLE = "__AGENT_BRIDGE_FILE_UNVERIFIABLE__"
+_PY_SHA256 = "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"
+
+
+def _read_and_digest(local_path: str) -> tuple[bytes, int, str]:
+    payload = Path(local_path).read_bytes()
+    return payload, len(payload), hashlib.sha256(payload).hexdigest()
+
+
+def _sh_command(script: str) -> str:
+    """Run ``script`` under ``sh`` whatever the login shell; stdin is passed on."""
+    return f"sh -c {shlex.quote(script)}"
+
+
+def _digest_lines(source: str, unavailable: str) -> str:
+    """Set ``digest`` to the SHA-256 of ``source`` (a quoted shell word).
+
+    Uses ``sha256sum``, ``shasum -a 256`` or ``python3`` (which the Session
+    Host itself requires), first found wins; ``unavailable`` runs when none
+    exists or the tool fails.
+    """
+    return (
+        "if command -v sha256sum >/dev/null 2>&1; then\n"
+        f"  digest=$(sha256sum < {source}) || {unavailable}\n"
+        "elif command -v shasum >/dev/null 2>&1; then\n"
+        f"  digest=$(shasum -a 256 < {source}) || {unavailable}\n"
+        "elif command -v python3 >/dev/null 2>&1; then\n"
+        f"  digest=$(python3 -I -S -c {shlex.quote(_PY_SHA256)} < {source}) || {unavailable}\n"
+        f"else\n  {unavailable}\nfi\n"
+        'digest=${digest%% *}\n'
+    )
+
+
+def install_script(path: str, size: int, digest: str) -> str:
+    """POSIX script installing stdin at ``path`` only if it arrives intact.
+
+    The bytes go to a private temporary file next to ``path``; its size and
+    SHA-256 must equal ``size``/``digest`` before ``mv`` renames it into
+    place. Any failure removes the temporary file: a size or digest mismatch
+    exits :data:`COPY_CORRUPT_EXIT`, a missing hash tool
+    :data:`COPY_UNVERIFIABLE_EXIT`, anything else with its own status.
+    """
+    checked_remote_path(path)
+    parent = shlex.quote(posixpath.dirname(path))
+    return (
+        f"umask 077 && mkdir -p {parent} && chmod 700 {parent} || exit $?\n"
+        f"tmp={shlex.quote(f'{path}.tmp.')}$$\n"
+        'fail() { rm -f "$tmp"; exit "$1"; }\n'
+        'cat > "$tmp" || fail $?\n'
+        'chmod 600 "$tmp" || fail $?\n'
+        "size=$(wc -c < \"$tmp\" | tr -d '[:space:]')\n"
+        f'[ "$size" = {int(size)} ] || fail {COPY_CORRUPT_EXIT}\n'
+        + _digest_lines('"$tmp"', f"fail {COPY_UNVERIFIABLE_EXIT}")
+        + f'[ "$digest" = {shlex.quote(digest)} ] || fail {COPY_CORRUPT_EXIT}\n'
+        f'mv -f "$tmp" {shlex.quote(path)} || fail $?\n'
+    )
+
+
+def verify_script(path: str, size: int, digest: str) -> str:
+    """POSIX script printing whether ``path`` has ``size`` bytes and ``digest``.
+
+    Prints exactly one of :data:`VERIFY_MATCH`, :data:`VERIFY_MISMATCH` (also
+    for a missing, non-regular or unreadable file) or
+    :data:`VERIFY_UNVERIFIABLE`.
+    """
+    checked_remote_path(path)
+    target = shlex.quote(path)
+    return (
+        f"[ -f {target} ] && [ -r {target} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
+        f"size=$(wc -c < {target} | tr -d '[:space:]')\n"
+        f'[ "$size" = {int(size)} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n'
+        + _digest_lines(target, f"{{ echo {VERIFY_UNVERIFIABLE}; exit 0; }}")
+        + f'if [ "$digest" = {shlex.quote(digest)} ]; then echo {VERIFY_MATCH}; '
+        f"else echo {VERIFY_MISMATCH}; fi\n"
+    )
 
 
 class SshRemoteError(RuntimeError):
@@ -356,31 +440,73 @@ class MeshSshTransport:
         """Atomically install ``local_path`` as a private (0600) far-side file.
 
         ``remote_path`` must be absolute and normalized, below a directory
-        other than ``/`` (that directory is created and made ``0700``). One
-        ``timeout`` covers reading the local file and the copy.
+        other than ``/`` (that directory is created and made ``0700``). The
+        bytes land in a temporary file whose size and SHA-256 must match the
+        local file before it is renamed into place; ``cat`` succeeds on a
+        stream cut short, so without that check a truncated copy would be
+        installed (and later reused as cached). A mismatch removes the
+        temporary file and raises a value-free :class:`SshRemoteError`; the
+        copy is never replayed. One ``timeout`` covers reading and hashing the
+        local file and the copy.
         """
         path = checked_remote_path(remote_path)
         directory = posixpath.dirname(path)
         if directory == "/":
             raise ValueError("refusing to install a Session Host file directly below /")
-        parent = shlex.quote(directory)
-        temporary = shlex.quote(f"{path}.tmp.")
-        command = (
-            f"umask 077 && mkdir -p {parent} && chmod 700 {parent} && "
-            f"tmp={temporary}$$ && cat > \"$tmp\" && chmod 600 \"$tmp\" && "
-            f"mv -f \"$tmp\" {shlex.quote(path)} || "
-            "{ rc=$?; rm -f \"$tmp\"; exit $rc; }"
-        )
 
         async def body(deadline: float) -> tuple[int, str, str]:
-            payload = await asyncio.to_thread(Path(local_path).read_bytes)
+            payload, size, digest = await asyncio.to_thread(_read_and_digest, local_path)
+            command = _sh_command(install_script(path, size, digest))
             return await self._run_until(command, deadline, input_bytes=payload)
 
         rc, _out, err = await self._bounded("bundle copy", timeout, body)
+        if rc == COPY_CORRUPT_EXIT:
+            raise SshRemoteError("mesh Session Host bundle copy did not arrive intact")
+        if rc == COPY_UNVERIFIABLE_EXIT:
+            raise SshRemoteError(
+                "mesh Session Host bundle copy could not be verified: the far side "
+                "has no SHA-256 tool"
+            )
         if rc != 0:
             raise SshRemoteError(
                 f"mesh Session Host bundle copy failed ({remote_failure(rc, err)})"
             )
+
+    async def verify_file(
+        self, local_path: str, remote_path: str, *, timeout: float = _PATH_TIMEOUT,
+    ) -> bool:
+        """Whether ``remote_path`` is a regular file identical to ``local_path``.
+
+        Compares size and SHA-256 on the far side, so a cached bundle left
+        truncated or altered is replaced rather than trusted. ``False`` when
+        the file is absent or differs. A far side without a SHA-256 tool or a
+        malformed reply raises a value-free :class:`SshRemoteError`; a
+        connection failure raises :class:`SshTransportError` and is never read
+        as "absent".
+        """
+        path = checked_remote_path(remote_path)
+
+        async def body(deadline: float) -> tuple[int, str, str]:
+            _payload, size, digest = await asyncio.to_thread(_read_and_digest, local_path)
+            return await self._run_until(
+                _sh_command(verify_script(path, size, digest)), deadline,
+            )
+
+        rc, out, err = await self._bounded("bundle check", timeout, body)
+        if rc != 0:
+            raise SshRemoteError(
+                f"mesh Session Host bundle check failed ({remote_failure(rc, err)})"
+            )
+        # ssh-manager drops the reply's trailing newline; nothing else is trimmed.
+        reply = out[:-1] if isinstance(out, str) and out.endswith("\n") else out
+        if reply == VERIFY_UNVERIFIABLE:
+            raise SshRemoteError(
+                "mesh Session Host bundle check is impossible: the far side has no "
+                "SHA-256 tool"
+            )
+        if reply not in (VERIFY_MATCH, VERIFY_MISMATCH):
+            raise SshRemoteError("mesh Session Host bundle check reply is malformed")
+        return reply == VERIFY_MATCH
 
     def ssh_config(self) -> SSHConfig:
         """Alias-level config, carrying the destination pins once connected.

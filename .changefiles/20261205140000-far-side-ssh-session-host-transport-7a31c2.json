@@ -1,5 +1,5 @@
 {
-  "comment": "Add the far-side SSH Session Host transport for POSIX machine-mesh SSH targets: an SSH transport with a private control connection, per-user remote state and a destination pinned at launch (alias, resolved host, port, user and a mandatory far-side machine id) that a restart-time rebuild refuses to leave, absolute and normalized far-side paths, a capability predicate and credential-relay planning. Nothing is wired into session start, stop or recovery yet.",
+  "comment": "Add the far-side SSH Session Host transport for POSIX machine-mesh SSH targets: an SSH transport with a private control connection, per-user remote state and a destination pinned at launch (alias, resolved host, port, user and a mandatory far-side machine id) that a restart-time rebuild refuses to leave, forced SSH options that replace every spelling a profile carries, bundle copies verified by size and SHA-256 before they are installed, absolute and normalized far-side paths, a capability predicate and credential-relay planning. Nothing is wired into session start, stop or recovery yet.",
   "changes": [
     {
       "plugin": "agent-bridge",

@@ -25,6 +25,13 @@ The recorded destination always carries the far side's machine id
 (``/etc/machine-id``): a launch that cannot read one records nothing, and a
 record without a well-formed one is malformed, so "same machine" never rests
 on the SSH routing fields alone.
+
+OpenSSH matches option names case-insensitively and keeps the *first* value it
+obtains for each, so a forced option is only enforced when no earlier spelling
+of it survives. :func:`forced_options` therefore removes every prior spelling
+(``hostname``, ``HOSTNAME``, ...) before placing the forced value, and rejects
+a key that is not a bare keyword (``"HostName=x"`` or ``"HostName x"`` would
+smuggle a second value past that check).
 """
 
 from __future__ import annotations
@@ -53,6 +60,16 @@ _CASELESS_KEYS = frozenset({"hostname", "hostkeyalias"})
 #: OpenSSH applies ``ClearAllForwardings`` to command-line ``-L``/``-R`` too,
 #: so it is never set on a config that feeds a forward or relay supervisor.
 NO_FORWARDING_OPTIONS = {"ClearAllForwardings": "yes"}
+#: Options ssh-manager decides for each connection. It places its own
+#: ``ControlPath``/``ControlMaster``/``ControlPersist`` *after* caller options,
+#: so a caller's spelling would win; none may come from a profile or record.
+CONTROL_OPTIONS = ("ControlMaster", "ControlPath", "ControlPersist", "BatchMode")
+#: Keywords :func:`pinned_config` decides (or deliberately leaves unset).
+PINNED_KEYWORDS = (
+    *(option for _key, option in _PIN_OPTIONS),
+    "User", "ClearAllForwardings", *CONTROL_OPTIONS,
+)
+_KEYWORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 
 
 class SshDestinationError(ConnectionError):
@@ -220,6 +237,46 @@ def changed_fields(expected: Mapping[str, str], current: Mapping[str, str]) -> l
     ]
 
 
+def option_keyword(key: object) -> str | None:
+    """``key`` case-folded if it is a bare ASCII ``ssh_config`` keyword, else ``None``."""
+    if isinstance(key, str) and _KEYWORD.fullmatch(key):
+        return key.casefold()
+    return None
+
+
+def forced_options(
+    base: Mapping[str, object],
+    forced: Mapping[str, str],
+    *,
+    decided: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """``forced`` first, then ``base`` without any spelling of a forced/decided option.
+
+    Every option is emitted as ``-o key=value`` and OpenSSH keeps the first
+    value per case-insensitive keyword, so the result holds exactly one
+    spelling of each forced option, carrying the forced value, and none of a
+    ``decided`` one. A later duplicate within ``base`` is dropped as OpenSSH
+    would ignore it. A key that is not a bare keyword, a non-string value or a
+    value with a NUL or line break raises a value-free
+    :class:`SshDestinationError`.
+    """
+    removed = {name.casefold() for name in (*forced, *decided)}
+    result = dict(forced)
+    seen = set(removed)
+    for key, value in base.items():
+        keyword = option_keyword(key)
+        if (
+            keyword is None or not isinstance(value, str)
+            or any(char in value for char in "\0\r\n")
+        ):
+            raise SshDestinationError("the mesh SSH profile carries a malformed -o option")
+        if keyword in seen:
+            continue
+        seen.add(keyword)
+        result[str(key)] = value
+    return result
+
+
 def pin_options(destination: Mapping[str, str]) -> dict[str, str]:
     """``-o`` options that force every connection onto ``destination``."""
     return {
@@ -311,15 +368,39 @@ class PinnedProfileSource:
                     "the mesh SSH profile no longer resolves to the recorded "
                     f"Session Host machine (changed: {', '.join(changed)})"
                 )
-        self.destination = destination
         pinned = pinned_config(config, destination)
-        return replace(pinned, extra_options={**pinned.extra_options, **NO_FORWARDING_OPTIONS})
+        self.destination = destination
+        return replace(
+            pinned,
+            extra_options=forced_options(
+                pinned.extra_options, NO_FORWARDING_OPTIONS, decided=CONTROL_OPTIONS,
+            ),
+        )
 
 
 def pinned_config(config: SSHConfig, destination: Mapping[str, Any]) -> SSHConfig:
-    """``config`` (alias level) with the login user and destination pins applied."""
+    """``config`` (alias level) with the login user and destination pins applied.
+
+    The pins replace every spelling of ``HostName``, ``Port`` and
+    ``HostKeyAlias`` in ``config.extra_options`` (see :func:`forced_options`);
+    ``User``, ``ClearAllForwardings`` and the ssh-manager control options are
+    dropped, so the login user is ``config.user`` (``user@alias``) and the
+    config can feed ``-L``/``-R`` supervisors. An explicit ``port`` or ``user``
+    that disagrees with ``destination`` would precede the pin on the command
+    line, so it raises a value-free :class:`SshDestinationError` instead.
+    """
+    user = config.user or str(destination["user"])
+    if user != destination["user"] or (
+        config.port is not None and str(config.port) != destination.get("port")
+    ):
+        raise SshDestinationError(
+            "the mesh SSH profile's explicit login user or port disagrees with "
+            "its resolved destination"
+        )
     return replace(
         config,
-        user=config.user or str(destination["user"]),
-        extra_options={**config.extra_options, **pin_options(destination)},
+        user=user,
+        extra_options=forced_options(
+            config.extra_options, pin_options(destination), decided=PINNED_KEYWORDS,
+        ),
     )
