@@ -1,0 +1,298 @@
+#!/usr/bin/env node
+/*
+ * ado-auth-helper -- smart wrapper deployed by agent-codespaces.
+ *
+ * Relay-first: when the SSH credential relay is active (LC_GIT_CREDENTIAL_RELAY
+ * set and live, a published port-mapping file points at a live channel, or the
+ * default relay port is reachable) this delegates to the relay
+ * client (~/.local/bin/ado-auth-helper-relay), so ADO auth resolves over the
+ * SSH RemoteForward tunnel back to the host Git Credential Manager.
+ *
+ * Otherwise it FALLS BACK by require()-ing the REAL VS Code extension auth
+ * helper (ms-codespaces-tools.ado-codespaces-auth, out/auth-helper.js),
+ * discovered at runtime. This mirrors how the extension's own shim works
+ * (a thin require() of out/auth-helper.js) so VS Code / post-start / terminal
+ * auth keeps working even after an SSH session disconnects -- instead of
+ * relying on a static backup copy that goes stale when the extension updates.
+ *
+ * If NEITHER is ready yet -- the relay tunnel is down AND the VS Code helper
+ * hasn't initialized (the "reverse order" case: agent-codespaces provisions us
+ * first, then VS Code opens and its auth system comes up moments later) -- we do
+ * NOT hard-fail. A hard failure makes single-shot callers (setup-agency /
+ * external-git) fall through to a plain-git `Username:` prompt that HANGS,
+ * stalling postStart. Instead we BLOCK (bounded poll) until the relay or the VS
+ * Code helper becomes serviceable, so the caller's one call waits through the
+ * window and then succeeds. On timeout we fail QUIETLY (git `get` -> `quit=1`)
+ * so even the worst case can't trip an interactive prompt.
+ *
+ * Installed by agent-codespaces at ~/ado-auth-helper with the extension's node
+ * shebang. Azure CLI's ~/azure-auth-helper remains native and is never routed
+ * through this wrapper.
+ *
+ * marker: ado-auth-helper-relay  (used by the provisioner to detect our own
+ * wrapper and avoid backing it up over the real native helper)
+ */
+"use strict";
+
+const cp = require("child_process");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const HOME = os.homedir();
+const DEFAULT_RELAY_PORT = 9857;
+const RELAY_CLIENT = path.join(HOME, ".local", "bin", "ado-auth-helper-relay");
+const BRIDGE_DIR = ".agent-bridge"; // marketplace-isolation: allow registry
+const RELAY_PORTS_DIR = path.join(HOME, BRIDGE_DIR, "relay-ports");
+const EXT_PREFIX = "ms-codespaces-tools.ado-codespaces-auth";
+
+// When neither the relay nor the VS Code helper is available yet, callers like
+// `setup-agency` / `external-git` call us ONCE and, on failure, fall through to
+// a plain-git `Username:` prompt that HANGS. So instead of hard-failing we BLOCK
+// (bounded poll) until one becomes serviceable -- absorbing the wait so the
+// caller's single call succeeds. The deadline matches external-git's own 120s
+// tolerance for the helper to appear; the poll interval keeps it responsive.
+// Overridable via env for tuning/tests.
+const WAIT_DEADLINE_MS = Number(process.env.ADO_AUTH_HELPER_WAIT_MS || 120000);
+const POLL_INTERVAL_MS = Number(process.env.ADO_AUTH_HELPER_POLL_MS || 2000);
+
+function isExecutable(p) {
+  try { fs.accessSync(p, fs.constants.X_OK); return true; } catch (e) { return false; }
+}
+
+// Synchronous sleep (no event loop available in this one-shot helper).
+function sleepMs(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (e) {
+    cp.spawnSync("sleep", [String(Math.max(0, ms) / 1000)]);
+  }
+}
+
+// Probe a credential-relay channel on 127.0.0.1:<port>. "pong" means a modern
+// serving relay answered ping; "connect" means TCP accepted but ping did not
+// answer (older relays, slow relays, or dead reverse-forward far ends); "dead"
+// means TCP connect itself failed.
+// may be up without this shell inheriting the env var (postCreateCommand / cron
+// / a dispatched tool shell), and an inherited port may be a since-torn-down
+// forward -- so liveness, not mere presence, is the signal.
+function probeRelay(port) {
+  if (!port) return "dead";
+  const timeout = String(process.env.LC_GIT_CREDENTIAL_RELAY_PING_TIMEOUT || "1.5");
+  const timeoutMs = Math.ceil((Number(timeout) || 1.5) * 1000) + 500;
+  const script = [
+    'p="$1"',
+    't="$2"',
+    '[[ "$p" =~ ^[0-9]+$ ]] || exit 1',
+    '{ exec 3<>"/dev/tcp/127.0.0.1/$p"; } 2>/dev/null || exit 1',
+    "printf 'ping\\n\\n' >&3 || exit 2",
+    'IFS= read -r -t "$t" resp <&3 || exit 2',
+    '[ "$resp" = "pong" ] || exit 2',
+  ].join("\n");
+  const probe = cp.spawnSync(
+    "bash", ["-c", script, "bash", String(port), timeout],
+    { stdio: "ignore", timeout: timeoutMs }
+  );
+  if (probe.status === 0) return "pong";
+  if (probe.status === 2) return "connect";
+  return "dead";
+}
+
+function isLive(port) {
+  return probeRelay(port) === "pong";
+}
+
+function canConnect(port) {
+  return probeRelay(port) !== "dead";
+}
+
+function isCacheBackedAction() {
+  const action = process.argv[2] || "";
+  return action === "get" || action === "get-access-token";
+}
+
+// Discover a working relay from the port-mapping files the launch prelude
+// publishes under RELAY_PORTS_DIR: newest first, prefer a serving relay that
+// answers ping, otherwise adopt the first TCP-connectable candidate (older
+// relays do not answer ping), and prune only a dead channel's stale mapping.
+// Returns { port, token, adoHost, githubAccount } or null. Mirrors ado-auth-helper-relay so
+// the wrapper picks the relay path (vs the VS Code helper) whenever a live
+// channel exists even if this shell never inherited LC_GIT_CREDENTIAL_RELAY
+// (dotfiles #489/#187/#19).
+function discoverFromMappings() {
+  let entries;
+  try {
+    entries = fs.readdirSync(RELAY_PORTS_DIR)
+      .filter((n) => n.endsWith(".json"))
+      .map((n) => {
+        const p = path.join(RELAY_PORTS_DIR, n);
+        let mtime = 0;
+        try { mtime = fs.statSync(p).mtimeMs; } catch (e) { /* ignore */ }
+        return { p: p, mtime: mtime };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+  } catch (e) {
+    return null; // dir absent -- no mappings published
+  }
+  let fallback = null;
+  for (const e of entries) {
+    let m;
+    try { m = JSON.parse(fs.readFileSync(e.p, "utf8")); } catch (err) { continue; }
+    const port = m && m.port ? String(m.port) : "";
+    if (!port) continue;
+    const state = probeRelay(port);
+    if (state === "dead") {
+      try { fs.unlinkSync(e.p); } catch (err) { /* best-effort prune */ }
+      continue;
+    }
+    const found = { port: port, token: m.token || "", adoHost: m.ado_host || "" };
+    if (m.github_account) found.githubAccount = m.github_account;
+    if (state === "pong") return found;
+    if (!fallback) fallback = found;
+  }
+  return fallback;
+}
+
+// Resolve a relay to try: the inherited env port for cache-backed actions (do
+// not ping-gate the real fetch; older relays do not answer ping), else a
+// discovered port-mapping, else the legacy default port. Returns
+// { port, token, adoHost } or null when no relay channel is reachable.
+function resolveRelay() {
+  const env = process.env.LC_GIT_CREDENTIAL_RELAY;
+  if (env && (isCacheBackedAction() || canConnect(env))) {
+    const found = {
+      port: env,
+      token: process.env.LC_GIT_CREDENTIAL_RELAY_TOKEN || "",
+      adoHost: process.env.LC_GIT_CREDENTIAL_RELAY_ADO_HOST || "",
+    };
+    if (process.env.LC_GIT_CREDENTIAL_RELAY_GITHUB_ACCOUNT) {
+      found.githubAccount = process.env.LC_GIT_CREDENTIAL_RELAY_GITHUB_ACCOUNT;
+    }
+    return found;
+  }
+  const disc = discoverFromMappings();
+  if (disc) return disc;
+  if (canConnect(DEFAULT_RELAY_PORT)) {
+    return { port: String(DEFAULT_RELAY_PORT), token: "", adoHost: "" };
+  }
+  // A relay-launched headless process keeps LC_GIT_CREDENTIAL_RELAY in its
+  // environment even after the SSH -R channel drops. For cache-backed actions,
+  // still invoke the relay client with an empty live port so it can serve the
+  // short-TTL on-CodeSpace cache. Plain VS Code shells with no relay env keep
+  // falling through to the extension helper below.
+  if (env && isCacheBackedAction() && isExecutable(RELAY_CLIENT)) {
+    return { port: "", token: "", adoHost: "" };
+  }
+  return null;
+}
+
+// Delegate to the relay client, passing through argv/stdio and exit code. The
+// resolved token/host are injected only when this shell did not already carry
+// them, so a discovered mapping restores the secret the gated get-azure-token
+// path needs even when the env was not inherited.
+function useRelay(r) {
+  const env = Object.assign({}, process.env, {
+    LC_GIT_CREDENTIAL_RELAY: r.port,
+  });
+  if (r.token && !env.LC_GIT_CREDENTIAL_RELAY_TOKEN) {
+    env.LC_GIT_CREDENTIAL_RELAY_TOKEN = r.token;
+  }
+  if (r.adoHost && !env.LC_GIT_CREDENTIAL_RELAY_ADO_HOST) {
+    env.LC_GIT_CREDENTIAL_RELAY_ADO_HOST = r.adoHost;
+  }
+  if (r.githubAccount && !env.LC_GIT_CREDENTIAL_RELAY_GITHUB_ACCOUNT) {
+    env.LC_GIT_CREDENTIAL_RELAY_GITHUB_ACCOUNT = r.githubAccount;
+  }
+  const rr = cp.spawnSync(RELAY_CLIENT, process.argv.slice(2), {
+    stdio: "inherit", env,
+  });
+  process.exit(typeof rr.status === "number" ? rr.status : 1);
+}
+
+// Find the REAL extension auth-helper.js at runtime.
+function findRealHelper() {
+  // 1) Reuse the require() target recorded in a backed-up native shim, if it
+  //    still exists (fast path, exact match the extension last wrote).
+  const backups = [
+    path.join(HOME, ".ado-auth-helper-vscode"),
+    path.join(HOME, ".azure-auth-helper-vscode"),
+  ];
+  for (const b of backups) {
+    try {
+      const m = fs.readFileSync(b, "utf8").match(/require\(["'](.+?)["']\)/);
+      if (m && fs.existsSync(m[1])) return m[1];
+    } catch (e) { /* ignore */ }
+  }
+  // 2) Glob the VS Code Server extension roots for the live auth-helper.js,
+  //    preferring the highest (latest) version directory.
+  const roots = [
+    path.join(HOME, ".vscode-remote", "extensions"),
+    path.join(HOME, ".vscode-server", "extensions"),
+    path.join(HOME, ".vscode-server-insiders", "extensions"),
+  ];
+  let best = null;
+  for (const root of roots) {
+    let names;
+    try { names = fs.readdirSync(root); } catch (e) { continue; }
+    for (const name of names) {
+      if (name.indexOf(EXT_PREFIX) !== 0) continue;
+      const js = path.join(root, name, "out", "auth-helper.js");
+      if (fs.existsSync(js) && (!best || name > best.name)) {
+        best = { name: name, js: js };
+      }
+    }
+  }
+  return best ? best.js : null;
+}
+
+// Hand off to the real VS Code helper as the main module. Returns false if it
+// isn't available/loadable yet (extension still initializing), true if it ran
+// (it typically exits the process itself).
+function tryRealHelper() {
+  const real = findRealHelper();
+  if (!real) return false;
+  // process.argv[1] is this wrapper's ~/ado-auth-helper path, so the real
+  // helper sees the correct invoked name.
+  require(real);
+  return true;
+}
+
+// Fail WITHOUT tripping an interactive git prompt. For the git-credential `get`
+// action, emit `quit=1` so git stops the helper chain instead of falling back
+// to a `Username:`/`Password:` terminal prompt (which hangs headless). Other
+// actions (e.g. `get-access-token`) just exit non-zero.
+function failQuietly(msg) {
+  const action = process.argv[2] || "";
+  if (action === "get") process.stdout.write("quit=1\n");
+  process.stderr.write("ado-auth-helper: " + msg + "\n");
+  process.exit(1);
+}
+
+// Relay-first, then the VS Code helper; if NEITHER is ready yet, block and
+// re-check until one becomes serviceable or the deadline passes -- so a caller
+// that only calls us once (setup-agency / external-git) waits through the
+// relay-down / VS-Code-still-initializing window instead of hard-failing into a
+// git prompt hang.
+const deadline = Date.now() + WAIT_DEADLINE_MS;
+let waited = false;
+for (;;) {
+  const relay = resolveRelay();
+  if (relay && isExecutable(RELAY_CLIENT)) {
+    useRelay(relay); // exits
+  }
+  try {
+    if (tryRealHelper()) return; // ran the real helper (usually exits)
+  } catch (e) {
+    // Extension present but not serving yet (host still coming up) -- keep
+    // polling; a later attempt succeeds once it's ready.
+  }
+  if (Date.now() >= deadline) break;
+  waited = true;
+  sleepMs(POLL_INTERVAL_MS);
+}
+
+failQuietly(
+  waited
+    ? "timed out waiting for the credential relay or VS Code auth-helper"
+    : "relay unavailable and no VS Code auth-helper found"
+);

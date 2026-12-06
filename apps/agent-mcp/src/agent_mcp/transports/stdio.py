@@ -1,0 +1,161 @@
+"""stdio upstream transport -- wrap a child-process MCP server.
+
+Spawns the configured ``server.command`` as a child MCP server, injects auth via
+the child environment (``server.env`` plus the :class:`AuthInjector`'s
+``child_env``), and pumps JSON-RPC line-delimited messages in both directions.
+
+This is the "bridge wrapper around another MCP" case: e.g. wrap a third-party
+``npx`` MCP and feed it a host-acquired token by env var.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+
+from .._exec import no_window_creationflags, resolve_argv
+from .._reaper import TreeReaper
+from ..runner import resolve_npm_command
+from .base import Transport
+
+log = logging.getLogger("agent-mcp.stdio")
+
+# asyncio's StreamReader defaults to a 64 KiB line buffer (``_DEFAULT_LIMIT``).
+# A single JSON-RPC line from an upstream MCP can be far larger than that -- e.g.
+# a ``tools/list`` catalog with dozens of fully-schema'd tools is easily 70-100+
+# KiB on one line. At the default limit ``readline()`` raises ``LimitOverrunError``
+# and the response is silently lost. Give the child streams a generous limit so
+# realistic MCP payloads round-trip; ``storage``/``transform`` decorators exist
+# for anything genuinely huge.
+_STREAM_LIMIT = 32 * 1024 * 1024  # 32 MiB
+
+
+class StdioTransport(Transport):
+    """Wrap a child-process MCP server over its stdio."""
+
+    def __init__(self, cfg, injector) -> None:
+        super().__init__(cfg, injector)
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task | None = None
+        self._reaper: TreeReaper | None = None
+
+    async def start(self) -> None:
+        from ..execution_context import inherited_environment
+
+        env = inherited_environment(self.cfg)
+        env.update(self.cfg.server.env)
+        env.update(await self.injector.child_env())
+
+        argv = self.cfg.server.command
+        if not argv and self.cfg.server.npm:
+            # ``server.npm`` names a package; pick the fastest available runner
+            # (bunx -> npx) at spawn time. Neutral: never requires bun.
+            argv = resolve_npm_command(self.cfg.server.npm, self.cfg.server.npm_args)
+        if not argv:
+            raise ValueError("stdio transport requires server.command or server.npm")
+        # Resolve argv[0] so .cmd/.bat shims (e.g. npx.cmd) spawn on Windows --
+        # create_subprocess_exec only auto-appends .exe, not PATHEXT.
+        argv = resolve_argv(argv)
+        log.info("spawning upstream MCP: %s", " ".join(argv))
+        # ``server.reap: tree`` -- govern the whole spawned tree so a launcher's
+        # grandchildren (npx -> node ...) can't leak. On POSIX this needs the
+        # child in its own session/group at spawn time; on Windows the job is
+        # assigned right after spawn (below). Default ``child`` / ``none`` add
+        # nothing here.
+        spawn_extra: dict = {}
+        if self.cfg.server.reap == "tree":
+            self._reaper = TreeReaper()
+            spawn_extra = self._reaper.spawn_kwargs()
+        self._proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=None,  # inherit -- child diagnostics go to our stderr
+            env=env,
+            limit=_STREAM_LIMIT,  # raise the 64 KiB default so large lines survive
+            # Windows: spawn the upstream with no console window (a bridge spawns
+            # one upstream per session; without this each flashes a cmd/python
+            # window). No-op on POSIX.
+            creationflags=no_window_creationflags(),
+            **spawn_extra,
+        )
+        if self._reaper is not None:
+            # Bind the child (and its future descendants) to a kill-on-close job
+            # (Windows) / record its process group (POSIX) for teardown.
+            self._reaper.track(self._proc.pid)
+        self._reader_task = asyncio.create_task(self._pump_stdout())
+
+    async def _pump_stdout(self) -> None:
+        if self._proc is None or self._proc.stdout is None:
+            return
+        while True:
+            try:
+                line = await self._proc.stdout.readline()
+            except asyncio.LimitOverrunError as exc:
+                # A single line exceeded _STREAM_LIMIT. Don't die silently -- log
+                # loudly so the dropped response is diagnosable, and skip past the
+                # oversized frame rather than spinning on it.
+                log.error(
+                    "upstream line exceeded stream limit (%d bytes); dropping frame: %s",
+                    _STREAM_LIMIT,
+                    exc,
+                )
+                try:
+                    await self._proc.stdout.readexactly(exc.consumed)
+                except Exception:
+                    break
+                continue
+            except ValueError as exc:
+                # e.g. "Separator is not found, and chunk exceed the limit"
+                log.error("upstream stdout read failed: %s", exc)
+                break
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError:
+                log.warning("non-JSON line from upstream child: %s", text[:200])
+                continue
+            await self._emit_message(obj)
+
+    async def send(self, msg: dict) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("stdio transport not started")
+        data = (json.dumps(msg) + "\n").encode("utf-8")
+        self._proc.stdin.write(data)
+        await self._proc.stdin.drain()
+
+    async def end_input(self) -> None:
+        # Propagate client stdin EOF to the child so it can finish, then let any
+        # buffered server output drain via the reader task before we close.
+        if self._proc and self._proc.stdin and not self._proc.stdin.is_closing():
+            self._proc.stdin.close()
+        if self._reader_task:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._reader_task), timeout=5.0)
+            except (TimeoutError, asyncio.TimeoutError):
+                pass
+
+    async def aclose(self) -> None:
+        if self._reader_task and not self._reader_task.done():
+            self._reader_task.cancel()
+        # Reap mode governs how the upstream is torn down:
+        #   ``none`` -- leave it alone (a self-managed singleton daemon, e.g.
+        #               Agency's -- killing it would reap a shared process);
+        #   ``tree`` -- kill the whole spawned tree (job close / killpg) so a
+        #               launcher's grandchildren die too;
+        #   ``child`` (default) -- terminate only the direct child.
+        reap = self.cfg.server.reap
+        if reap == "none":
+            return
+        if self._reaper is not None:  # reap == "tree"
+            self._reaper.close()
+        if self._proc and self._proc.returncode is None:
+            try:
+                self._proc.terminate()
+            except ProcessLookupError:
+                pass

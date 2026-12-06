@@ -1,0 +1,101 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-ssh"
+version = "0.3.3-dev1"
+description = "SSH profile emitter, verifier, and transport-provider contract for the agent fabric"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-configuration-layers",
+    "pyyaml>=6.0.3",
+    "agent-ssh-manager",
+    "agent-venue-copilot",
+    "agent-zdd",
+    "agent-procutil",
+    "agent-dropin-registry",
+    "agent-remote-login-shell",
+    "agent-fleet-contracts",
+    "agent-machine-transport",
+    "agent-plugin-resolve",
+    "agent-update-driver",
+]
+
+[tool.uv.sources]
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-update-driver = { path = "libs/update-driver" }
+agent-plugin-resolve = { path = "libs/plugin-resolve" }
+agent-machine-transport = { path = "libs/machine-transport" }
+agent-fleet-contracts = { path = "libs/fleet-contracts" }
+# Shared Windows-headless / detached process-spawn kwargs. This is a
+# `uv`-editable canonical reference (vendor-pointer-generalization effort,
+# Phase 1 -- converted early as a prerequisite for `ssh-manager`'s own
+# conversion, which depends on it): `path` escapes this plugin's own root
+# and resolves live to `libs/agent-procutil`, so this `dev`-branch
+# checkout has nothing to keep manually in sync -- only a real
+# `main`-branch release (tools/materialize_main.py) ever gets a real
+# local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# Tri-state managed-fragment scans and bounded operational warnings.
+agent-dropin-registry = { path = "libs/dropin-registry" }
+# Shared OpenSSH process/config primitives. This is a `uv`-editable
+# canonical reference (vendor-pointer-generalization effort, Phase 1):
+# `path` escapes this plugin's own root and resolves live to
+# `libs/ssh-manager`, so this `dev`-branch checkout has nothing to keep
+# manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-ssh-manager = { path = "libs/ssh-manager" }
+# Provider-agnostic detached CLI-mode reservation/launch helpers. This is
+# a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves
+# live to `libs/venue-copilot`, so this `dev`-branch checkout has nothing
+# to keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-venue-copilot = { path = "libs/venue-copilot" }
+# Routing-table reader used by venue-copilot for host bridge discovery.
+agent-zdd = { path = "libs/zdd" }
+# Shared POSIX login-shell command wrapping for remote SSH exec (module
+# ``remote_login_shell``, copilot-extensions#5207). This is a `uv`-editable
+# canonical reference (vendor-pointer-generalization effort, Phase 1): `path`
+# escapes this plugin's own root and resolves live to
+# `libs/remote-login-shell`, so this `dev`-branch checkout has nothing to
+# keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-remote-login-shell = { path = "libs/remote-login-shell" }
+
+[project.scripts]
+agent-ssh = "agent_ssh.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_ssh = ["health-observation-v1.json"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[project.optional-dependencies]
+"fleet" = []
+"dev" = ["pytest>=9.1.1", "jsonschema>=4.26.0", "setuptools>=83.0.0", "wheel"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S108"]
+
+[tool.pytest.ini_options]
+markers = [
+    "guard: fast structural and contract checks",
+]

@@ -1,0 +1,96 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-machines"
+version = "0.4.4-dev1"
+description = "Portable machine setup and restore for Copilot CLI."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-configuration-layers",
+    "pyyaml>=6.0.3",
+    "agent-dropin-registry",
+    "agent-plugin-activation",
+    "agent-plugin-resolve",
+    "agent-procutil",
+    "agent-machine-transport",
+    "agent-remote-login-shell",
+    "agent-installer-readiness",
+    "agent-installation-context",
+    "agent-process-telemetry",
+]
+
+[tool.uv.sources]
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-process-telemetry = { path = "libs/process-telemetry" }
+agent-remote-login-shell = { path = "libs/remote-login-shell" }
+agent-installer-readiness = { path = "libs/installer-readiness" }
+# Flat-module metadata must remain retained, not an unsupported live editable.
+agent-installation-context = { path = "libs/installation-context" }
+# Copilot CLI + Claude plugin resolution -- marketplaces, plugins, repo settings
+# (module ``plugin_resolve``). Vendored byte-identical from libs/plugin-resolve;
+# shared with agent-worktrees / agent-bridge / agent-codespaces.
+agent-plugin-resolve = { path = "libs/plugin-resolve" }
+# Strict plugin inventory and activation inspection, removal, and snapshots
+# (module ``plugin_activation``). Vendored byte-identically from
+# libs/plugin-activation.
+agent-plugin-activation = { path = "libs/plugin-activation" }
+# Resilient scan authority and decision types required by plugin-activation.
+agent-dropin-registry = { path = "libs/dropin-registry" }
+# `path` escapes this plugin's own root and resolves live to
+# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
+# manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# Shared machines.yaml registry parsing, ambiguity-checked execution
+# identity, and local-vs-SSH transport resolution (module
+# ``machine_transport``). This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/machine-transport`, so this
+# `dev`-branch checkout has nothing to keep manually in sync -- only a real
+# `main`-branch release (tools/materialize_main.py) ever gets a real local
+# copy.
+agent-machine-transport = { path = "libs/machine-transport" }
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[project.scripts]
+agent-machines = "agent_machines.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_machines" = ["readiness-isolation.json"]
+
+[tool.setuptools.package-data]
+agent_machines = ["installation-repair-v1.json", "health-collection-v1.json", "preferences-repositories-v1.json"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]  # asserts are expected in tests
+"tests/test_layout.py" = ["S101", "S603", "S607"]  # fixed git fixture commands
+# Vendored byte-identical primitive (install-contract); its subprocess calls to
+# mklink are intentional and it must not diverge from the canonical source.
+"scripts/versioned_runtime.py" = ["S603", "S607"]
+
+[tool.pytest.ini_options]
+markers = ["guard: bounded source and structural contract checks"]

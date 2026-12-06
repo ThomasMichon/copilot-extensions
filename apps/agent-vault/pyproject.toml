@@ -1,0 +1,91 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-vault"
+version = "0.2.4-dev1"
+description = "Local KeePassXC-backed secret store for Copilot CLI agents."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-configuration-layers",
+    "agent-procutil[retirement-custody]",
+    "agent-zdd",
+    "agent-single-instance-lease",
+    "agent-update-driver",
+    "psutil>=7.0",
+]
+
+[tool.uv.sources]
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-update-driver = { path = "libs/update-driver" }
+agent-credential-relay = { path = "libs/credential-relay" }
+# `path` escapes this plugin's own root and resolves live to
+# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
+# manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# zero-downtime cutover primitives -- routing table + cutover orchestrator +
+# recovery breadcrumb (module ``zdd``). This is a `uv`-editable canonical
+# reference (vendor-pointer-generalization effort, Phase 1): `path`
+# escapes this plugin's own root and resolves live to `libs/zdd`, so this
+# `dev`-branch checkout has nothing to keep manually in sync -- only a
+# real `main`-branch release (tools/materialize_main.py) ever gets a real
+# local copy. It still lets a vault version bump drain-and-cut-over
+# instead of a hard restart, so the unlocked master secret survives
+# (#743).
+agent-zdd = { path = "libs/zdd" }
+# single-instance lease + supersession self-retire (module
+# ``single_instance_lease``). Guards "one active vault per host" and drives the
+# drained predecessor's self-retire during a cutover (#743). This is a
+# `uv`-editable canonical reference (vendor-pointer-generalization effort,
+# Phase 1): `path` escapes this plugin's own root and resolves live to
+# `libs/single-instance-lease`, so every consumer shares one canonical copy.
+agent-single-instance-lease = { path = "libs/single-instance-lease" }
+
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
+
+[project.optional-dependencies]
+"cache" = ["pycryptodomex>=3.23.0"]
+"kek" = ["pycryptodomex>=3.23.0"]
+"ssh" = ["pycryptodomex>=3.23.0"]
+"federated-relay" = ["agent-credential-relay"]
+"dev" = ["pytest", "agent-credential-relay[dev]", "pycryptodomex>=3.23.0", "cryptography>=50.0.0; sys_platform != 'win32' or platform_machine != 'ARM64'"]
+
+[project.scripts]
+agent-vault = "agent_vault.__main__:main"
+
+[project.entry-points."agent_vault.extensions"]
+core-delegation = "agent_vault.core_ext:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_vault" = ["readiness-isolation.json"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+norecursedirs = ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "native"]
+markers = [
+    "guard: fast structural and contract checks",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]  # asserts + fake tokens are expected in tests

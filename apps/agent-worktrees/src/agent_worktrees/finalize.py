@@ -1,0 +1,1930 @@
+"""Finalization flow -- push-changes and validate-and-finalize with locking.
+
+Two-phase worktree completion:
+
+Phase 1 -- push_changes():
+  1. Acquire lock
+  2. Fetch from remote
+  3. Pre-squash all worktree commits into one
+  4. Rebase the single commit onto upstream
+  5. Validate core files (config-driven hooks)
+  6. Anchor hygiene check (block on dirty, warn on stash)
+  7. Update local default branch and fast-forward merge
+  8. Push with retry
+  9. Update tracking status to "pushed"
+
+Phase 2 -- validate_and_finalize():
+  1. Non-mutating check: is the branch content already on origin/master?
+     The worktree's commit must be in origin/master's history (or be
+     equal to origin/master) for the worktree to be considered safe to
+     prune.
+  2. If yes: the worktree is finalized. Merge permissions and update
+     tracking to "finalized". The worktree's branch and directory are
+     removed *only* when nothing is using them -- i.e. no live Copilot
+     session and the current shell is not inside the worktree. When a
+     session is still live (the common case, since users typically run
+     "finalize" from inside their session), the git branch and the
+     folder are intentionally left in place for a later cleanup; this is
+     normal, not an error.
+  3. If no: error with guidance to run push-changes first
+
+"finalize" never deletes a worktree out from under a running session and
+never force-removes the directory. Its job is to guarantee the branch's
+work is merged to master; directory/branch pruning is a separate,
+deferred concern handled by cleanup once the worktree is idle.
+"""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+from collections.abc import Callable
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import cast
+
+from agent_procutil import no_window_flags
+
+from . import (
+    activity,
+    finalize_obligations,
+    git_ops,
+    hooks,
+    obligations,
+    output,
+    permissions,
+    pr_authority,
+    publication_deadline,
+    push_diagnostics,
+    procs,
+    sessions,
+    tracking,
+    tracking_claims,
+    tracking_session_registry,
+    venv_reclaim,
+)
+from .config import Config, RepoConfig
+from .checkout_data import preservation_reason
+from .finalize_lock import FinalizeLock as FinalizeLock
+from .finalize_support import authority_fenced_write as _authority_fenced_write
+from .finalize_support import dry_run_finalize_preview as _dry_run_finalize_preview
+from .finalize_support import rollback_finalizing_freeze as _rollback_finalizing_freeze
+from .finalize_ref import is_content_on_upstream as _is_content_on_upstream
+from .git_repository_environment import repository_identity_scope
+from .finalize_ref import resolve_finalize_ref as _resolve_finalize_ref
+from .finalize_ref import warn_if_tracked_branch_diverged as _warn_if_diverged
+from .pr_incremental_publish import push_refspec as _push_changes_pr_refspec
+
+
+def _warn_of_codespace_claims_for_worktree(worktree_id: str) -> None:
+    """Warn-only safety net: report any real ``agent-codespaces`` claim this
+    worktree still holds, with the exact command to release each one --
+    never releases anything itself.
+
+    The calling agent (not this finalize hook) is the one who knows whether
+    the claimed CodeSpace is genuinely done with -- finalize cannot safely
+    assume that on the worktree's behalf. Only two things are ever entitled
+    to self-release automatically at finalize time: the CURRENT session
+    (whose own claim it is unambiguously safe to drop, since finalize is
+    itself sanctioned by that same session) and an ACTIVE HANDOFF's claim
+    (whose successor has already been notified and can reclaim on demand).
+    Everything else is surfaced here for the operator/agent to release
+    explicitly, after confirming it's genuinely no longer needed.
+
+    ``tracking.release_all_resources`` (run alongside this) only clears THIS
+    repo's own bookkeeping ledger of what a worktree claimed -- it never
+    calls back out to the venue plugin that actually enforces exclusivity
+    (``agent-codespaces``' own ``leases.json``), so without a warning here a
+    real claim could otherwise be silently forgotten past this worktree's
+    own finalization.
+
+    Shells ``agent-codespaces leases --owner <worktree_id> --json``
+    (marketplace-isolation: agent-worktrees never imports a sibling plugin's
+    runtime) -- read-only. Absent binstub / any failure is swallowed --
+    this must never block finalize.
+    """
+    import json
+    import subprocess
+
+    binstub = shutil.which("agent-codespaces")  # marketplace-isolation: allow provider-management
+    if not binstub:
+        return
+    try:
+        result = subprocess.run(
+            [binstub, "leases", "--owner", worktree_id, "--json"],
+            capture_output=True, text=True, timeout=30,
+            creationflags=no_window_flags(),
+        )
+        claims = json.loads(result.stdout or "[]") if result.returncode == 0 else []
+    except Exception:
+        return
+    if not claims:
+        return
+    output.warn(
+        f"{len(claims)} live CodeSpace claim(s) are still held by {worktree_id} "
+        "-- finalize does NOT release these for you. Confirm each is genuinely "
+        "no longer needed, then release it explicitly:"
+    )
+    for entry in claims:
+        name = entry.get("codespace") if isinstance(entry, dict) else None
+        if not name:
+            continue
+        print(
+            f"  · {name}: agent-codespaces release-claim {name} "
+            f"--owner {worktree_id}"
+        )
+    print(
+        "    (or release every one of this worktree's claims at once: "
+        f"agent-codespaces release-claim --owner {worktree_id} --all)"
+    )
+
+
+def _warn_of_dev_slot_claims_for_worktree(worktree_id: str, worktree_path: str) -> None:
+    """Warn-only safety net: report development claims in legacy plugin homes
+    that this worktree still holds, with the exact release command --
+    never releases anything itself (mirrors
+    :func:`_warn_of_codespace_claims_for_worktree`'s posture exactly).
+
+    A dev-slot claim (see ``libs/versioned-runtime``'s development-runtime
+    pattern) is a plain ``<root>/dev-claim.json`` sidecar a plugin installer
+    writes next to its ``current-version`` marker when a worktree opts a
+    plugin's local install into explicitly claimed development generations.
+    Its schema is a small, stable, dependency-free JSON shape
+    (``copilot-extensions.dev-slot-claim``) specifically so a reader never
+    needs to import or shell out to the owning plugin's own runtime --
+    marketplace-isolation, same posture as the CodeSpace-claim warning above,
+    just satisfied by reading a plain file instead of calling a sibling
+    plugin's binstub. Legacy plugin roots live at ``~/.<plugin-name>/`` by
+    convention, so this scans those directories rather than hardcoding a
+    plugin list -- a plugin that adopts the pattern later needs no change
+    here.
+
+    Matches on the full worktree checkout path (the same value
+    ``agent-codespaces``' CodeSpace claims use as ``owner``), not the short
+    ``worktree_id`` -- a dev-slot claim's ``owner`` is written by the
+    installer from ``agent-worktrees get worktree-dir``, which returns the
+    path, not the id.
+    """
+    import json as _json
+    import shlex as _shlex
+
+    home = Path.home()
+    try:
+        candidates = list(home.glob(".*/dev-claim.json"))
+    except OSError:
+        return
+    held: list[tuple[str, Path, dict[str, object]]] = []
+    for path in candidates:
+        try:
+            data = _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("schema") != "copilot-extensions.dev-slot-claim":
+            continue
+        if data.get("owner") != worktree_path:
+            continue
+        plugin_name = path.parent.name.lstrip(".")
+        held.append((plugin_name, path.parent, data))
+    if not held:
+        return
+    output.warn(
+        f"{len(held)} live dev-slot claim(s) are still held by {worktree_id} "
+        "-- finalize does NOT release these for you. Confirm each plugin's "
+        "local dev install is genuinely no longer needed, then release it:"
+    )
+    for plugin_name, root, data in held:
+        previous = data.get("previous_version") or "(unknown -- check dev-claim.json)"
+        values = [f"./plugins/{plugin_name}/scripts/install.ps1", str(root), worktree_path]
+        ps_script, ps_root, ps_owner = ("'" + value.replace("'", "''") + "'" for value in values)
+        sh_script, sh_root, sh_owner = (
+            _shlex.quote(value) for value in
+            (f"./plugins/{plugin_name}/scripts/install.sh", str(root), worktree_path)
+        )
+        print(
+            f"  · {plugin_name}: from a copilot-extensions checkout, "
+            f"`& {ps_script} dev-release -InstallDir {ps_root} -Owner {ps_owner}` "
+            f"(or `{sh_script} dev-release --install-dir {sh_root} --owner {sh_owner}`) "
+            f"requests restoration of current-version -> {previous} "
+            f"through the owning installer. "
+            f"Keep the claim until restoration settles. If that installer has no "
+            f"supported release flow, keep ownership and use its supported upgrade "
+            f"or repair procedure; do not remove the claim or activate a target manually "
+            f"(see docs/patterns/mutable-dev-slot.md)."
+        )
+
+
+def _has_live_session(record: tracking.WorktreeRecord | None) -> bool:
+    """Keep live sessions and pending guidance workers safe from removal.
+
+    Uses exact registered sessions, mux ownership and workspace-local worker
+    receipts, never a session-state sweep. Missing records report not-live;
+    the caller's inside-worktree gate still guards its own shell.
+    """
+    if record is None:
+        return False
+    from . import local_cache_worker
+    if getattr(record, "worktree_path", None) and local_cache_worker.is_active(record.worktree_path):
+        return True
+    if (
+        getattr(record, "session_backend_opaque", False)
+        or getattr(record, "execution_leg_opaque", False)
+    ):
+        return True
+    execution_leg = tracking.derive_execution_leg(record)
+    if execution_leg is not None and execution_leg.state in {"active", "unknown"}:
+        return True
+    if sessions.worktree_has_live_session(record):
+        return True
+    wt_id = getattr(record, "worktree_id", None)
+    return bool(wt_id and sessions.has_mux_session(wt_id))
+
+
+def push_changes(
+    worktree_id: str,
+    config: Config,
+    *,
+    title: str | None = None,
+    dry_run: bool = False,
+    allow_unsquashed: bool = False,
+    rewrite_pr: bool = False,
+    break_glass_reason: str | None = None,
+    confirm_break_glass: str | None = None,
+    publication_origin: str | None = None,
+    publication_labels: tuple[str, ...] = (),
+) -> bool:
+    """Publish through the configured PR/direct flow, preserving failed work.
+
+    Explicit recovery validates source-bound operator confirmation first;
+    ordinary publication never opts into recovery or unsquashed fallback.
+    """
+    from . import pr_publication_labels
+    config = pr_publication_labels.activate(config, publication_origin, publication_labels)
+    repo = config.default_repo
+    anchor = repo.anchor
+    worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
+    upstream = f"{repo.remote}/{repo.default_branch}"
+    lock_path = Path(repo.worktree_root) / ".finalize.lock"
+
+    from . import pr_publication_checks
+    if not pr_publication_checks.allow_publication(worktree_path, repo):
+        return False
+
+    # Load tracking record
+    from . import config as cfg
+    explicit_rewrite = rewrite_pr or break_glass_reason is not None
+    yaml_path = (cfg.tracking_dir(config.repo_name) if explicit_rewrite else cfg.tracking_dir()) / f"{worktree_id}.yaml"
+    record = None
+    if yaml_path.exists():
+        try:
+            record = tracking.load_record(yaml_path)
+        except Exception as exc:
+            output.err(
+                f"Cannot finalize {worktree_id}: its existing claim ledger "
+                f"is unreadable ({exc}). Repair the tracking record first; "
+                "creator ownership is preserved."
+            )
+            return False
+    branch = _worktree_branch(record, worktree_id)
+    if explicit_rewrite:
+        pr_publication_labels.validate_scope(repo.pr, record.active_pr() if record else None)
+
+    from .pr_break_glass import publish_recovery
+    recovery = publish_recovery(
+        worktree_id, config, record, reason=break_glass_reason, confirmation=confirm_break_glass,
+        title=title, dry_run=dry_run, allow_unsquashed=allow_unsquashed,
+    )
+    if recovery is not None:
+        return recovery
+    # A normalized title survives failed publication; whitespace never clears it.
+    new_title = tracking.normalize_title(title)
+    if new_title and record:
+        # Reload under the record lock before changing only the title.
+        with tracking._RecordLock(yaml_path):
+            record = tracking.load_record(yaml_path)
+            record.title = new_title
+            tracking.save_record(record)
+
+    if rewrite_pr:
+        from . import pr_rewrite
+        return pr_rewrite.push_changes(worktree_id, config, record, dry_run=dry_run)
+
+    # PR mode: push the feature branch, not master.
+    if repo.pr.enabled and record and record.pr and record.pr.branch:
+        reconciled_source = ""
+        reconciled_branch = ""
+        if not dry_run:
+            from . import pr_routine_recovery
+            from .providers.base import ProviderError
+            # Pin the checkout reconciliation actually ran against: a pinned
+            # source is only safe to pair with the PR selected from this same
+            # branch -- never a different one checked out afterward.
+            reconciled_branch = git_ops._get_current_branch_safe(worktree_path) or ""
+            try:
+                reconciled_source = pr_routine_recovery.reconcile(config, record, cwd=worktree_path)
+            except (OSError, ValueError, git_ops.GitError, ProviderError) as exc:
+                output.err(f"Could not reconcile existing PR publication; nothing pushed: {exc}")
+                return False
+        return _push_changes_pr(
+            worktree_id, config, record, dry_run=dry_run, reconciled_source=reconciled_source,
+            reconciled_branch=reconciled_branch,
+        )
+
+    # PRs required: refuse to push directly to the default branch. The only
+    # way to land work is the PR path -- run create-pr first.
+    if repo.pr.required:
+        output.err(
+            f"PRs are required for this repo -- 'push-changes' cannot push "
+            f"directly to {upstream}.\n"
+            f"Open a pull request instead:\n"
+            f"  1. agent-worktrees create-pr --title \"...\"\n"
+            f"  2. open the PR via the '{repo.pr.provider}' provider "
+            f"(see the worktree skill 'PR Workflow')\n"
+            f"  3. agent-worktrees set-pr --url <URL> --number <N>\n"
+            f"Then re-run push-changes to update the feature branch."
+        )
+        return False
+
+    # Guard against branch drift
+    if Path(worktree_path).exists():
+        actual = git_ops._get_current_branch_safe(worktree_path)
+        if actual and actual != branch:
+            output.err(
+                f"Branch drift detected: worktree HEAD is on '{actual}', "
+                f"but push-changes expects '{branch}'. "
+                f"Switch back to '{branch}' or handle the feature branch "
+                f"manually before pushing."
+            )
+            return False
+
+    if dry_run:
+        _dry_run_push_preview(
+            worktree_id, config, worktree_path, branch, upstream, lock_path,
+        )
+        return True
+
+    # Acquire lock
+    lock = FinalizeLock(lock_path)
+    try:
+        lock.acquire()
+    except TimeoutError:
+        output.err("Timed out waiting for finalization lock.")
+        if record:
+            tracking.update_status(record, "orphaned")
+        return False
+
+    try:
+        # 1. Fetch
+        print(f"Fetching from {repo.remote}...")
+        git_ops.fetch(repo.remote, cwd=anchor)
+        # worktree-finality-and-obligations Phase 9: this fetch just made the
+        # repo's remote-tracking refs current -- share that with every OTHER
+        # worktree of this repo via the freshness ledger, instead of only
+        # this call benefiting.
+        if record and record.repo:
+            tracking_session_registry.record_repo_fetch_confirmed(record.repo)
+
+        # 2. Dirty check
+        wt_exists = Path(worktree_path).exists()
+        if wt_exists and not pr_publication_checks.require_clean_workspace(worktree_path):
+            return False
+
+        # 3. Divergence check
+        ahead_commits = git_ops.get_commits_ahead(branch, upstream, cwd=worktree_path)
+        behind_r = git_ops.git(
+            "rev-list", "--count", f"{branch}..{upstream}",
+            cwd=worktree_path, check=False,
+        )
+        behind_count = int(behind_r.stdout.strip()) if behind_r.returncode == 0 else 0
+        ahead_count = len(ahead_commits)
+
+        if ahead_count == 0:
+            output.warn(
+                f"Branch {branch} has no commits ahead of {upstream} -- "
+                f"nothing to push."
+            )
+            # Still mark as pushed if title was set -- content is on master
+            if record:
+                tracking.update_status(record, "pushed")
+            return True
+
+        if behind_count > 0:
+            output.warn(
+                f"Branch {branch} has diverged from {upstream}: "
+                f"{ahead_count} ahead, {behind_count} behind. "
+                f"Will squash and rebase."
+            )
+
+        # 4. Pre-squash
+        if wt_exists and ahead_count > 1:
+            # Normalize each candidate separately before the OR -- a
+            # whitespace-only `title` is truthy and must not shadow a
+            # genuinely usable persisted `record.title`.
+            squash_title = tracking.normalize_title(title) or tracking.normalize_title(
+                record.title if record else None
+            )
+            # Never invent a commit message here -- a synthetic placeholder
+            # (e.g. built from worktree_id) is still not a real description,
+            # and can land directly on a public default branch (direct-push
+            # repos). Require an actual title. `normalize_title` checks for
+            # whitespace-only (-> None) without truncating; unlike `cap_title`,
+            # this is the actual commit subject, not a Picker/status-bar string.
+            if not squash_title:
+                output.err(
+                    "No usable title could be determined for this squash "
+                    "commit: --title was either omitted or contained only "
+                    "whitespace, and no title is persisted on the worktree. "
+                    "Re-run with an explicit, non-blank --title describing "
+                    "the change."
+                )
+                return False
+            squash_msg = squash_title
+            print(f"Squashing {ahead_count} commits into one...")
+            squashed, squash_reason = git_ops.squash_branch(
+                upstream, squash_msg, cwd=worktree_path
+            )
+            if squashed:
+                ahead_count = 1
+            elif allow_unsquashed:
+                output.warn(
+                    "Pre-squash failed -- proceeding with individual commits "
+                    "(--allow-unsquashed)."
+                )
+                if squash_reason:
+                    output.warn(f"  Reason: {squash_reason}")
+            else:
+                # Never silently push unsquashed commits to the shared default
+                # branch -- that is irreversible there (issue #783). Abort and
+                # leave the worktree with its original commits, unpushed.
+                output.err(
+                    f"Pre-squash failed for {worktree_id} -- aborting push so "
+                    f"the unsquashed commits do not land on "
+                    f"{repo.remote}/{repo.default_branch}."
+                )
+                if squash_reason:
+                    output.err(f"  Reason: {squash_reason}")
+                output.warn(
+                    "Resolve the cause and retry, or pass --allow-unsquashed "
+                    "to push the individual commits intentionally."
+                )
+                # squash_branch already restored the original commits and
+                # deleted its backup ref on failure -- do NOT restore again
+                # here (refs/pre-squash-backup is repo-global, so a stale
+                # backup from a prior run could be wrongly applied).
+                if record:
+                    tracking.update_status(record, "active")
+                return False
+
+        # 5. Rebase
+        print(f"Rebasing {branch} onto {upstream}...")
+        if not git_ops.rebase(upstream, cwd=worktree_path):
+            output.warn("Rebase failed -- aborting and preserving worktree.")
+            if git_ops.restore_backup_ref(cwd=worktree_path):
+                output.warn("Restored original commits from pre-squash backup.")
+            if record:
+                tracking.update_status(record, "orphaned")
+            return False
+
+        # 8. Update local default branch and merge
+        print(f"Updating local {repo.default_branch}...")
+        git_ops.checkout(repo.default_branch, cwd=anchor)
+        if not git_ops.merge_ff(f"{repo.remote}/{repo.default_branch}", cwd=anchor):
+            output.err(f"Failed to fast-forward local {repo.default_branch}")
+            if record:
+                tracking.update_status(record, "orphaned")
+            return False
+
+        print(f"Merging {branch} into {repo.default_branch}...")
+        if not git_ops.merge_ff(branch, cwd=anchor):
+            head_sha = git_ops.git("rev-parse", "HEAD", cwd=anchor, check=False).stdout.strip()[:8]
+            branch_sha = git_ops.git(
+                "rev-parse", branch, cwd=anchor, check=False
+            ).stdout.strip()[:8]
+            output.err(
+                f"Fast-forward merge failed unexpectedly "
+                f"(master={head_sha}, {branch}={branch_sha}). "
+                f"Worktree preserved for manual resolution."
+            )
+            if record:
+                tracking.update_status(record, "orphaned")
+            return False
+
+        # 9. Push with retry
+        max_retries = 3
+        pushed = False
+        for attempt in range(1, max_retries + 1):
+            print(f"Pushing to {repo.remote} (attempt {attempt}/{max_retries})...")
+            res = pr_publication_checks.push_direct_candidate(worktree_path, repo, anchor)
+            if res is None:
+                return False
+            if res:
+                pushed = True
+                break
+            # Surface git's REAL detail instead of a generic "rejected" (#993):
+            # a pre-push hook decline (e.g. the version-consistency gate), an
+            # auth 403, or a protected-branch block is invisible otherwise.
+            # Both streams matter -- git's own protocol error lands on
+            # stderr, but a hook's own check output (e.g. a module-size-cap
+            # violation's `[FAIL] ...` detail) commonly lands on stdout.
+            detail = push_diagnostics.push_failure_detail(res)
+            if detail:
+                output.err(detail.lstrip("\n"))
+            # Only a non-fast-forward race is fixed by fetch+rebase+retry.
+            # Everything else recurs identically -- fail fast with the real
+            # reason above rather than burning three doomed attempts.
+            if not res.retryable:
+                output.err(
+                    "Push failed and is not a fast-forward race (see the git "
+                    "error above) -- not retrying. Resolve the reported cause "
+                    "and re-run 'agent-worktrees push-changes'."
+                )
+                if record:
+                    tracking.update_status(record, "orphaned")
+                return False
+            if attempt < max_retries:
+                output.warn("Non-fast-forward -- fetching and retrying...")
+                git_ops.fetch(repo.remote, cwd=anchor)
+                if record and record.repo:
+                    tracking_session_registry.record_repo_fetch_confirmed(record.repo)
+                if not git_ops.rebase(upstream, cwd=anchor):
+                    output.err("Rebase after push rejection failed")
+                    if record:
+                        tracking.update_status(record, "orphaned")
+                    return False
+
+        if not pushed:
+            output.err(f"Push failed after {max_retries} attempts")
+            if record:
+                tracking.update_status(record, "orphaned")
+            return False
+
+        # 10. Update tracking status
+        if record:
+            tracking.update_status(record, "pushed")
+
+        activity.log_event(
+            "changes_pushed",
+            worktree_id=worktree_id,
+            branch=branch,
+        )
+
+        # Clean up pre-squash backup ref
+        if wt_exists:
+            git_ops.delete_backup_ref(cwd=worktree_path)
+
+        output.ok(
+            f"Worktree {worktree_id} pushed to "
+            f"{repo.remote}/{repo.default_branch}. "
+            f"Run 'agent-worktrees finalize' to clean up."
+        )
+        return True
+
+    except Exception as e:
+        output.err(f"Push failed: {e}")
+        output.warn(f"Worktree preserved at {worktree_path} for manual resolution.")
+        if Path(worktree_path).exists():
+            if git_ops.restore_backup_ref(cwd=worktree_path):
+                output.warn("Restored original commits from pre-squash backup.")
+        if record:
+            tracking.update_status(record, "orphaned")
+        return False
+    finally:
+        lock.release()
+
+
+
+
+def _reconcile_merged_pointers(
+    repo: RepoConfig,
+    worktree_path: str,
+    anchor: str,
+    branch: str,
+) -> None:
+    """Align local branch pointers with origin after a finalize (#1106).
+
+    Once a worktree's content is confirmed on ``origin/<default>`` (the PR
+    merged, or direct work pushed), this leaves the local refs reconciled so
+    the picker stops rendering a merged worktree as ``↑ahead↓behind``:
+
+    1. Fast-forward the anchor's local default branch to ``origin/<default>``.
+    2. Realign the worktree base branch (``worktree/<id>``) with the origin
+       tip.  When HEAD is elsewhere (e.g. checked out on a feature branch),
+       ``worktree/<id>`` is a free pointer moved with ``branch -f`` in the
+       anchor.  When HEAD *is* ``worktree/<id>`` (the #1804 default -- create-pr
+       returns HEAD there), it is the live checkout, so fast-forward it in place
+       (clean, non-ahead, strictly-behind only); under the refspec scheme
+       (#1815) the branch sits ahead while the PR is open, so once merged it is
+       *diverged* and, when its content is confirmed on upstream, it is realigned
+       to the tip in place (the ahead commit is the now-merged squash).
+
+    Best-effort and non-destructive: fast-forward / pointer-realign only, never
+    on a dirty tree, never discarding unmerged commits (a realign only happens
+    once the branch's content is confirmed on upstream).  All failures are
+    swallowed -- reconciliation is a tidiness pass, not a correctness gate.
+    """
+    upstream = f"{repo.remote}/{repo.default_branch}"
+    if not git_ops.ref_exists(upstream, cwd=anchor):
+        return
+
+    # 1. Fast-forward the anchor's checked-out default branch to origin.
+    try:
+        if (
+            git_ops._get_current_branch_safe(anchor) == repo.default_branch
+            and git_ops.is_clean(cwd=anchor)
+        ):
+            git_ops.merge_ff(upstream, cwd=anchor)
+    except Exception:
+        pass
+
+    # 2. Realign worktree/<id> with the origin tip when safe:
+    #    - HEAD is elsewhere (the free-pointer case, e.g. a feature-branch
+    #      checkout): move the pointer with `branch -f` in the anchor.
+    #    - HEAD *is* worktree/<id> (the #1804 default -- create-pr returns HEAD
+    #      here): fast-forward it in place. A plain FF only advances a clean,
+    #      non-ahead, strictly-behind branch. Under the refspec scheme (#1815)
+    #      the worktree branch legitimately sits AHEAD of master while the PR is
+    #      open, so once the PR squash-merges it is ahead+behind (diverged) and
+    #      the FF no-ops; when its content is then confirmed on upstream (merged)
+    #      we realign to the tip -- the "ahead" commit is the now-merged squash,
+    #      so no unmerged work is discarded. Guarded on a clean tree.
+    try:
+        wt_head = (
+            git_ops._get_current_branch_safe(worktree_path)
+            if Path(worktree_path).exists()
+            else None
+        )
+        if wt_head == branch:
+            ff = git_ops.fast_forward_worktree(
+                worktree_path, remote=repo.remote,
+                default_branch=repo.default_branch, do_fetch=True,
+            )
+            if (
+                not ff.updated
+                and git_ops.is_clean(cwd=worktree_path)
+                and _is_content_on_upstream(branch, upstream, cwd=worktree_path)
+            ):
+                # Prefer a non-destructive rebase: it drops already-merged
+                # commits while PRESERVING any commit that diverges from
+                # upstream -- e.g. a post-merge revert that nets to the
+                # merge-base, the #2854 blind spot the blob check above misses.
+                # Only hard-reset when the rebase cannot proceed (the
+                # squash-merge phantom-conflict); the content is already
+                # confirmed on upstream, so that reset is lossless.
+                if not git_ops.rebase(upstream, cwd=worktree_path):
+                    up_sha = git_ops.git(
+                        "rev-parse", upstream, cwd=worktree_path, check=False
+                    ).stdout.strip()
+                    if up_sha:
+                        git_ops.git(
+                            "reset", "--hard", up_sha, "--quiet",
+                            cwd=worktree_path, check=False,
+                        )
+        elif _is_content_on_upstream(branch, upstream, cwd=anchor):
+            up_sha = git_ops.git(
+                "rev-parse", upstream, cwd=anchor, check=False
+            ).stdout.strip()
+            if up_sha:
+                git_ops.force_branch(branch, up_sha, cwd=anchor)
+    except Exception:
+        pass
+
+
+def _push_changes_pr(
+    worktree_id: str,
+    config: Config,
+    record: tracking.WorktreeRecord,
+    *,
+    dry_run: bool = False,
+    reconciled_source: str = "",
+    reconciled_branch: str = "",
+) -> bool:
+    """PR-mode push-changes: incrementally update the open PR head, not master.
+
+    Feedback commits ride on ``worktree/{id}`` (create-pr leaves HEAD there at
+    the published PR tip, #1804). Publish that tip incrementally -- never
+    rebase it onto newer upstream here -- so already-reviewed commits keep
+    their SHAs while new feedback commits fast-forward on top (#5300). The
+    snapshot path mirrors refspec: only the publish mechanism differs (a named
+    ``feature/`` branch vs a refspec to ``pr/<slug>``). A worktree still
+    checked out on a tracked feature branch (legacy flow) is accepted too and
+    pushed as-is. Never touches master or the worktree base branch on the
+    remote.
+    """
+    repo = config.default_repo
+    remote = repo.remote
+    wt_branch = f"worktree/{worktree_id}"
+    active_pr = record.pr
+    if active_pr is None:
+        output.err("PR mode: no tracked PR to update.")
+        return False
+    feature = active_pr.branch
+    worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
+    lock_path = Path(repo.worktree_root) / ".finalize.lock"
+
+    if not Path(worktree_path).exists():
+        output.err(f"Worktree path not found: {worktree_path}")
+        return False
+
+    if repo.pr.head_scheme == "refspec":
+        from .pr_publication_labels import validate_scope
+        validate_scope(repo.pr, record.active_pr() or record.pr)
+        return _push_changes_pr_refspec(
+            worktree_id, config, record, wt_branch, worktree_path, lock_path,
+            dry_run=dry_run, reconciled_source=reconciled_source,
+        )
+
+    head = git_ops._get_current_branch_safe(worktree_path)
+    if reconciled_source and head != reconciled_branch:
+        # Reconciliation pinned a source against whichever PR the earlier
+        # checkout selected; its locks are released by the time we get here.
+        # A checkout switch in that window could otherwise pair that pinned
+        # source with a *different* PR's destination below. Refuse rather
+        # than risk publishing one PR's source to another PR's branch.
+        output.err(
+            "The checked-out branch changed after routine reconciliation "
+            f"(was '{reconciled_branch}', now '{head}'); nothing was pushed. "
+            "Retry push-changes."
+        )
+        return False
+    on_wt = head == wt_branch
+    on_feature = bool(head and any(p.branch == head for p in record.prs))
+    if not (on_wt or on_feature):
+        output.err(
+            f"PR mode: push-changes expects HEAD on '{wt_branch}' (feedback "
+            f"commits ride on the worktree branch) or on a tracked feature "
+            f"branch, but it is on '{head}'. Checkout '{wt_branch}' first."
+        )
+        return False
+
+    if on_wt:
+        # New model: the active PR's feature branch is (re)snapshotted from
+        # worktree/<id>'s tip.
+        pushed_pr = record.active_pr() or record.pr
+        feature = pushed_pr.branch if (pushed_pr and pushed_pr.branch) else feature
+    else:
+        # Legacy: HEAD is on a tracked feature branch -- push that one directly.
+        feature = head or ""
+        pushed_pr = next((p for p in record.prs if p.branch == feature), record.pr)
+
+    from .pr_publication_labels import validate_scope
+    validate_scope(repo.pr, pushed_pr)
+    if not feature or pushed_pr is None:
+        output.err("PR mode: no tracked PR feature branch to update.")
+        return False
+    from . import pr_publish
+    push_target = pr_publish.push_target(repo, pushed_pr, worktree_path)  # a fork-headed PR's fork
+    if push_target is None:
+        output.err(pr_publish.UNREADABLE_REMOTE)
+        return False
+    push_to = push_target.remote
+
+    # Revalidate recorded head names too: set-pr or legacy records can predate
+    # create-pr's attribution guard and must not republish a leaking branch.
+    from .providers.attribution import BranchLeakError, validate_effective_head
+    try:
+        # Physical metadata and execution owners are independently private.
+        validate_effective_head(
+            feature, worktree_id=worktree_id,
+            machine=(config.machine, record.machine, record.execution_machine),
+            source_attribution=repo.pr.source_attribution,
+        )
+    except BranchLeakError as exc:
+        output.err(str(exc))
+        return False
+
+    if not git_ops.is_clean(cwd=worktree_path):
+        dirty = git_ops.get_dirty_files(cwd=worktree_path)
+        detail = "\n".join(f"    {ln}" for ln in dirty)
+        output.err(
+            "Working tree has uncommitted changes. Commit them before "
+            f"push-changes:\n{detail}"
+        )
+        return False
+
+    if dry_run:
+        if on_wt:
+            print(
+                f"[dry-run] Would snapshot {feature} to {wt_branch}'s current "
+                f"tip, then push {feature} to {push_to}."
+            )
+        else:
+            print(
+                f"[dry-run] Would push the current tracked PR branch "
+                f"{feature} to {push_to}."
+            )
+        return True
+
+    budget = publication_deadline.lifecycle_budget(repo.pr)
+    lock_factory = cast(Callable[..., pr_authority.PublicationLock], pr_authority.PublicationLock)
+    lock = lock_factory(FinalizeLock(lock_path, timeout=budget, stale_after=budget), record, pushed_pr, timeout=publication_deadline.lock_wait(repo.pr.push_timeout_seconds))
+    try:
+        lock.acquire()
+    except (TimeoutError, ValueError) as exc:
+        output.err(str(exc))
+        return False
+
+    try:
+        print(f"Fetching from {remote}...")
+        git_ops.fetch(remote, cwd=worktree_path)
+        if push_to != remote:  # the lease needs the fork's current head
+            try:
+                git_ops.fetch(push_to, cwd=worktree_path)
+            except git_ops.GitError as exc:  # an unreachable fork: fail cleanly, nothing rebased or pushed
+                output.err(f"Couldn't fetch the PR's fork remote '{push_to}': {exc}. Nothing was pushed.")
+                return False
+        if record.repo:
+            tracking_session_registry.record_repo_fetch_confirmed(record.repo)
+
+        if on_wt:
+            refused = git_ops.force_branch(feature, "HEAD", cwd=worktree_path, config=config)
+            if refused:
+                output.err(f"{refused} Nothing was pushed.")
+                return False
+
+        # push-changes always updates an already-published PR head -- lease
+        # the push against its LAST-OBSERVED tip, never a live re-query
+        # (#5298; see pr_ops.create_pr's matching guard for the rationale).
+        lease_expect = pushed_pr.head_sha if pushed_pr is not None else ""
+        if not lease_expect:
+            output.err(push_diagnostics.missing_expected_sha_error(
+                feature_branch=feature, retry_command="agent-worktrees push-changes"))
+            return False
+        with hooks.allow_pr_push():
+            pushed = pr_publish.push_checked(
+                record, push_to,
+                f"{reconciled_source}:refs/heads/{feature}" if reconciled_source else feature,
+                cwd=worktree_path,
+                timeout=publication_deadline.configured(repo.pr),
+                expected_head_repo=push_target.head_repo, expected_head_identity=push_target.head_identity,
+                force_with_lease_expect=None if reconciled_source else (lease_expect or None),
+                force_with_lease=not bool(reconciled_source), repo=repo,
+            )
+        if not pushed:
+            output.err(f"Failed to push {feature} to {push_to}.")
+            if pushed.retryable:
+                output.err(
+                    push_diagnostics.pr_branch_non_fast_forward_hint(
+                        retry_command="agent-worktrees push-changes"
+                    )
+                )
+            detail = push_diagnostics.push_failure_detail(pushed)
+            if detail:
+                output.err(detail.lstrip("\n"))
+            if pushed_pr is not None and pushed_pr.state in ("", "creating"):
+                tracking.save_record(record)
+            return False
+
+        head_sha = getattr(pushed, "published_head_sha", "") or reconciled_source or git_ops.git(
+            "rev-parse", feature, cwd=worktree_path, check=False
+        ).stdout.strip()
+        pr_publish.record_pushed_head(config, record, worktree_id, pushed_pr, head_sha,
+                                      remote=push_to, head_repo=getattr(pushed, "head_repo", ""),
+                                      head_identity=getattr(pushed, "head_identity", ""), rebase_base_sha=getattr(pushed, "rebase_base_sha", ""))
+
+        activity.log_event(
+            "pr_changes_pushed", worktree_id=worktree_id, branch=feature,
+        )
+        output.ok(pr_publish.push_history_message(pushed, feature, wt_branch))
+        output.ok(
+            f"Pushed {feature} to {push_to}. "
+            f"The open PR is updated."
+        )
+        return True
+    finally:
+        lock.release()
+
+
+def _resolve_content_ref(
+    feature: str,
+    worktree_id: str,
+    *,
+    cwd: str,
+) -> str | None:
+    """Resolve a local ref whose content represents the worktree's work.
+
+    Prefer the local feature branch (the legacy ``feature/`` snapshot scheme
+    creates it locally). When it is absent -- the refspec head scheme (#1815)
+    keeps the worktree on ``worktree/<id>`` and only ever pushes ``pr/<slug>``
+    to the *remote*, so no local feature branch exists -- fall back to the
+    durable worktree branch ``worktree/<id>``, then the current ``HEAD``.
+    Returns ``None`` if none resolve.
+    """
+    for ref in (feature, f"worktree/{worktree_id}", "HEAD"):
+        if ref and git_ops.ref_exists(ref, cwd=cwd):
+            return ref
+    return None
+
+
+def _pr_finalize_precondition(
+    record: tracking.WorktreeRecord,
+    repo: RepoConfig,
+    worktree_path: str,
+    anchor: str,
+) -> tuple[bool, str | None]:
+    """Check whether a PR-mode worktree's work is safely upstream.
+
+    finalize's contract is *safe to prune iff the local work is aligned with
+    ``origin/<default>``* -- it does **not** consult the feature/PR branch,
+    except in ``detach`` mode. Order:
+
+    1. **Fast path** -- content on origin/<default>, or on the PR's own base when it
+       targets another branch (``finalize_landing``), gated on a tracked merged head (#4400).
+    2. **Authoritative** -- PR merged AND content has no commits beyond its tracked head.
+    3. **``detach`` mode only** -- an open PR (feature branch on the remote)
+       is early-ok, since detached finalizes *before* merge. ``keep-alive``
+       ignores the feature branch: after merge, ``sync``/``pr-merge`` realigns
+       ``worktree/<id>`` and finalize affirms.
+    Returns ``(ok, error_message)``.
+    """
+    remote = repo.remote
+    feature = record.pr.branch if record.pr is not None else ""
+    cwd = worktree_path if Path(worktree_path).exists() else anchor
+    upstream = f"{remote}/{repo.default_branch}"
+    strategy = (getattr(repo.pr, "strategy", "") or "keep-alive").strip().lower()
+
+    # (1)-(2) Content on origin/<default> or the PR's own base, via the LIVE
+    #     checkout ref (#4400), or the PR merged with nothing beyond its head.
+    from . import finalize_landing
+    from . import finalize_open_pr_gate as fopg
+    content_ref = fopg.resolve_precondition_ref(
+        feature, record.worktree_id, worktree_path, cwd=cwd)
+    landed, why, evidence = finalize_landing.pr_content_landed(record, repo, content_ref, cwd=cwd)
+    if landed is not None:
+        return landed, why
+    evidence_note = f"\n{finalize_landing.describe(evidence)}" if evidence else ""
+
+    # (3) DETACHED mode only: "code is upstream in an OPEN PR" (feature branch on
+    #     the remote) is an early ok. keep-alive never consults the feature
+    #     branch -- it tracks only alignment with origin/<default>.
+    if strategy == "detach" and feature and git_ops.remote_branch_exists(remote, feature, cwd=cwd):
+        local = git_ops.git("rev-parse", feature, cwd=cwd, check=False)
+        remote_ref = git_ops.git("rev-parse", f"{remote}/{feature}", cwd=cwd, check=False)
+        if local.returncode == 0 and remote_ref.returncode == 0:
+            ahead = git_ops.git(
+                "rev-list", "--count", f"{remote}/{feature}..{feature}",
+                cwd=cwd, check=False,
+            )
+            if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
+                return False, (
+                    f"Feature branch '{feature}' has unpushed commits. Run "
+                    f"'agent-worktrees push-changes' to update the PR branch, "
+                    f"then finalize."
+                )
+        return True, None
+
+    # (4) Not upstream. Guide by mode -- never point at a (possibly deleted)
+    #     feature branch as the fix.
+    if strategy == "detach":
+        return False, (
+            f"Work for worktree/{record.worktree_id} is not upstream: the "
+            f"tracked PR is not merged and no feature branch is on '{remote}'. "
+            f"Run 'agent-worktrees create-pr' (or push-changes) to put the work "
+            f"in a PR; if the PR already merged, run 'agent-worktrees sync' to "
+            f"realign to {upstream}, then finalize.{evidence_note}"
+        )
+    return False, (
+        f"Work on worktree/{record.worktree_id} is not yet aligned with "
+        f"'{upstream}' and the tracked PR is not merged. In '{strategy}' mode "
+        f"finalize verifies only alignment with {upstream} (the feature branch "
+        f"is not consulted): once the PR merges, run 'agent-worktrees sync' to "
+        f"realign, then finalize.{evidence_note}"
+    )
+
+
+def _settle_parent_obligation(
+    record: tracking.WorktreeRecord,
+    config: Config,
+    worktree_id: str,
+) -> None:
+    """Settle the claim this worktree's PARENT holds on it, on finalize (Ph3).
+
+    A worktree that finalizes has proven its own work safe, so it flips the
+    outbound claim its **parent** carries (the parent's ledger entry whose
+    ``ref`` is this worktree's qualified ClaimRef) to ``at-rest`` -- the
+    incremental settlement that lets the parent's own finalize gate stop
+    treating this child as unsettled without re-deriving its state (the
+    recursion collapse).
+
+    Same registered space only: when the parent lives on **this** space its tracking
+    YAML is directly updatable (``~/.{project}/worktrees/{id}.yaml``); a
+    cross-machine parent settles later via the lease disposition mirror. Fully
+    best-effort for absent/unresolved ownership or a missing claim. Known
+    ledger I/O/format failures are reported without claiming settlement;
+    execution-space authority failures propagate and preserve the obligation.
+    """
+    from .execution_spaces import settle_parent_obligation
+    from . import retired_owner_finalization
+
+    if retired_owner_finalization.selected(record):
+        return
+    settle_parent_obligation(record, config, worktree_id, output=output)
+
+
+def _settle_current_session_claim(
+    yaml_path: Path,
+    record: tracking.WorktreeRecord | None,
+    current_session_id: str | None,
+) -> tuple[tracking.WorktreeRecord | None, str | None]:
+    """Settle the invoking session's own claim to ``at-rest``, lock-safe.
+    Dispatches through the shared ``claim_settle`` verb's own
+    ``skip_if_released`` guard (daemon write path when reachable, else the
+    identical logged in-process fallback -- ``agent-worktrees-authoritative-
+    daemon`` effort, Phase 3; reuses the same guard
+    ``handoff_cutover.py``'s ``_settle_predecessor_session_claim`` relies
+    on) rather than a bespoke locked transaction: an interleaving
+    ``register_session``/``deregister_session`` can never be overwritten by
+    this settlement, and an already-``released`` claim (a ``sessionEnd``
+    that raced ahead of a retried/late finalize for the SAME session id) is
+    never resurrected back to ``at-rest``.
+
+    Returns ``(record, current_session_ref)`` -- ``record`` is freshly
+    reloaded when the dispatch ran without raising, else the ``record``
+    passed in unchanged; ``current_session_ref`` is ``None`` when no
+    session id was resolvable (a silent, best-effort no-op)."""
+    if record is None or not current_session_id:
+        return record, None
+    current_session_ref = tracking_claims.format_claim_ref(
+        record.execution_machine, record.repo, record.worktree_id,
+        session=current_session_id,
+    )
+    from . import locks as _locks
+    from . import status_monitor_runtime as _smr
+    from . import tracking_write
+    from . import retired_owner_finalization
+    from .execution_spaces import ExecutionSpaceError
+
+    try:
+        arguments = {
+            "worktree_id": record.worktree_id,
+            "yaml_path": str(yaml_path),
+            "ref": current_session_ref,
+            "disposition": obligations.AT_REST,
+            "skip_if_released": True,
+        }
+        if retired_owner_finalization.selected(record):
+            from .tracking_claim_write import apply_claim_settle
+
+            result = apply_claim_settle(arguments)
+        else:
+            result = tracking_write.dispatch(
+                "claim_settle", arguments,
+                read_lock_data=lambda: _locks.read_lock(_smr._monitor_lock_path()),
+                ensure_monitor=(
+                    _smr._ensure_status_monitor if _smr._status_monitor_enabled() else None
+                ),
+                min_version=3,
+            )
+        if result.get("error") == "rejected":
+            raise ExecutionSpaceError(result["message"])
+        record = tracking.load_record(yaml_path)
+    except ExecutionSpaceError:
+        raise
+    except Exception:
+        pass
+    return record, current_session_ref
+
+
+def _advise_other_live_sessions(
+    record: tracking.WorktreeRecord | None,
+    current_session_ref: str | None,
+) -> None:
+    """Warn (never block) about OTHER live ``session`` claims on ``record``.
+
+    Advisory-only pass (Phase 8, worktree-finality-and-obligations): a
+    ``session`` claim never hard-blocks finalize (see the ``kind !=
+    "session"`` exclusion in :func:`_assert_obligations_settled`), but the
+    operator/agent invoking finalize should still be told when some OTHER
+    session is concurrently live in this worktree. Always returns (proceeds);
+    this is "name them and ask", not an interactive block, since most
+    finalize invocations here are non-interactive/agent-driven.
+    """
+    if record is None:
+        return
+    others = [
+        c for c in record.resources
+        if c.kind == "session" and c.is_live and c.ref != current_session_ref
+    ]
+    if not others:
+        return
+    output.warn(
+        f"Worktree {record.worktree_id} has {len(others)} other live Copilot "
+        "session claim(s) besides the one running finalize:"
+    )
+    for c in others:
+        label = f"  · {c.kind}: {c.ref}"
+        if c.note:
+            label += f" ({c.note})"
+        output.warn(label)
+
+
+def _assert_obligations_settled(
+    record: tracking.WorktreeRecord | None,
+    worktree_id: str,
+    *,
+    abandon: bool,
+    handoff_to: str | None = None,
+) -> bool:
+    return finalize_obligations.assert_obligations_settled(
+        record, worktree_id, abandon=abandon, handoff_to=handoff_to,
+        emit_error=output.err, emit_warning=output.warn,
+        format_ref=tracking_claims.format_claim_ref,
+    )
+
+
+def _rehome_abandoned_obligations(
+    record: tracking.WorktreeRecord, worktree_id: str, config: Config, *, handoff_to: str,
+) -> bool:
+    """Durably re-home an ``--abandon`` finalize's still-unsettled obligations.
+
+    Selects the record's unsettled (blocking) claims -- the ones a plain finalize
+    would refuse and ``--abandon`` is about to release -- and records each in the
+    per-project orphanage (:func:`tracking.rehome_abandoned_obligations`) so the
+    orphaned resource it named is not silently dropped. Logs what it re-homed.
+    Returns True only when every unsettled claim is durably present with the
+    requested handoff target. A write/readback failure returns False so finalize
+    preserves the creator worktree and its claims.
+    """
+    abandoned = [
+        c for c in record.resources if c.is_unsettled and c.kind != "session"
+    ]
+    if not abandoned:
+        return True
+    tracking_claims.rehome_abandoned_obligations(
+        abandoned, source_worktree=worktree_id, config=config,
+        handoff_to=handoff_to)
+    persisted: set[tuple[str, str]] = {
+        (entry["source_worktree"], entry["ref"])
+        for entry in tracking_claims.load_orphaned_obligations_strict()
+        if (entry.get("handoff_to") or "").strip() == handoff_to
+        and isinstance(entry.get("source_worktree"), str) and isinstance(entry.get("ref"), str)
+    }
+    expected = {(worktree_id, claim.ref) for claim in abandoned}
+    if not expected.issubset(persisted):
+        missing = sorted(ref for owner, ref in expected - persisted)
+        output.err(
+            "Affirmative handoff could not be durably persisted; finalize is "
+            "refused and creator ownership is preserved. Missing: "
+            + ", ".join(missing)
+        )
+        return False
+    output.warn(
+        f"Re-homed {len(abandoned)} abandoned obligation(s) of {worktree_id} "
+        f"to affirmative handoff target {handoff_to!r} via the durable "
+        f"orphanage (not dropped) -- list via "
+        f"'agent-worktrees claims orphans':")
+    for c in abandoned:
+        lbl = f"  · {c.kind}: {c.ref}"
+        if c.note:
+            lbl += f" ({c.note})"
+        print(lbl)
+    return True
+
+
+def _worktree_branch(
+    record: tracking.WorktreeRecord | None, worktree_id: str
+) -> str:
+    if record is not None and record.branch:
+        return record.branch
+    return f"worktree/{worktree_id}"
+
+
+def _hydration_hold(record: tracking.WorktreeRecord | None, worktree_path: str, worktree_id: str) -> bool:
+    from .checkout_hydration_catalog import is_dehydrated, is_dehydrated_checkout
+
+    if (record is not None and is_dehydrated(record)) or is_dehydrated_checkout(worktree_path):
+        output.err(f"Worktree {worktree_id} is dehydrated; rehydrate it before finalizing.")
+        return True
+    return False
+
+
+@repository_identity_scope()
+def validate_and_finalize(
+    worktree_id: str,
+    config: Config,
+    *,
+    dry_run: bool = False,
+    abandon: bool = False,
+    handoff_to: str | None = None,
+    force_open_pr: bool = False,
+    retain_checkout: bool = False,
+    record_guard: Callable[[tracking.WorktreeRecord | None], None] | None = None,
+) -> bool:
+    """Validate that worktree content is on upstream, then clean up.
+
+    This is a non-mutating validation step -- it never squashes, rebases,
+    or pushes.  If the branch's content is not yet on origin/master, it
+    fails with guidance to run push-changes first.
+
+    Args:
+        worktree_id: The worktree identifier.
+        config: Loaded project configuration.
+        dry_run: If True, preview without side effects.
+        abandon: If True, proceed past the obligation gate even when the worktree
+            still owns **unsettled** outbound resources, re-homing them (marking
+            the claims released + surfacing them) rather than being blocked. The
+            escape hatch for the resource-obligation-settlement finalize gate.
+        handoff_to: Required with ``abandon`` when obligations remain; the
+            affirmative recipient or flow recorded on every orphan entry.
+        force_open_pr: Sole override for the backup open-PR gate.
+        retain_checkout: Preserve the checkout and branch after normal logical completion.
+        record_guard: Additional own-worker admission, rechecked under cleanup
+            locks. It cannot waive any normal finalization gate.
+
+    Returns:
+        True on success, False if content is not yet on upstream.
+    """
+    repo = config.default_repo
+    anchor = repo.anchor
+    worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
+    upstream = f"{repo.remote}/{repo.default_branch}"
+    lock_path = Path(repo.worktree_root) / ".finalize.lock"
+
+    # Load tracking record
+    from . import config as cfg
+    yaml_path = cfg.tracking_dir() / f"{worktree_id}.yaml"
+    record = None
+    if yaml_path.exists():
+        try:
+            record = tracking.load_record(yaml_path)
+        except Exception as exc:
+            output.err(
+                f"Cannot finalize {worktree_id}: its existing claim ledger is "
+                f"unreadable ({exc}). Creator ownership is preserved.")
+            return False
+    if record is not None:
+        from .execution_spaces import ExecutionSpaceError, require_record_mutation
+
+        try:
+            require_record_mutation(record, config)
+        except ExecutionSpaceError as exc:
+            output.err(f"Cannot finalize {worktree_id}: {exc}")
+            return False
+    if record_guard is not None:
+        try:
+            record_guard(record)
+        except Exception as exc:
+            output.err(f"Cannot finalize {worktree_id}: {exc}")
+            return False
+    # A dehydrated checkout is held, not finalizable: refuse before any
+    # abandonment publication, obligation re-homing or ledger freeze.
+    if _hydration_hold(record, worktree_path, worktree_id):
+        return False
+    branch = _worktree_branch(record, worktree_id)
+    checkout_managed = record is None or record.checkout_managed
+
+    try:
+        from . import claim_handoffs
+        source_ref = tracking_claims.format_claim_ref(
+            config.machine, config.repo_name, worktree_id)
+        active_handoffs = claim_handoffs.active_bundle_ids_for_source(source_ref)
+    except Exception as exc:
+        output.err(
+            f"Cannot verify claim-handoff registry for {worktree_id}; finalize "
+            f"is refused fail-closed ({exc}).")
+        return False
+    if active_handoffs:
+        output.err(
+            f"Worktree {worktree_id} owns nonterminal claim-handoff bundles; "
+            "finalize is refused: " + ", ".join(active_handoffs))
+        return False
+
+    wt_exists = Path(worktree_path).exists()
+    from . import finalize_landing
+    pr_mode = finalize_landing.tracks_pr(record, repo)
+
+    if dry_run:
+        _dry_run_finalize_preview(
+            worktree_id, config, worktree_path, branch, upstream,
+            retain_checkout=retain_checkout,
+        )
+        return True
+
+    if record is not None and getattr(record, "pair_role", None) == "harness":
+        from . import paired_claims
+        record = _authority_fenced_write(yaml_path, config, paired_claims.ensure_claim)
+        if record is None:
+            output.err(
+                f"Cannot reconcile {worktree_id}'s paired worktree claim; "
+                "finalize is refused and paired responsibility is preserved."
+            )
+            return False
+
+    # Seal the worktree's durable identity (title + session registry) from
+    # session-state before any teardown, so a finalized/pruned worktree never
+    # reads as "(untitled)" with no session linkage -- even with a bypassed
+    # register/deregister-session hook. Gap-filling + silent.
+    if record is not None and record_guard is None:
+        fresh = _authority_fenced_write(yaml_path, config, tracking_session_registry.seal_worktree_identity)
+        record = fresh if fresh is not None else record
+    # Settle only the invoking session's claim before the obligation gate
+    # (the post-exit launcher lacks its child's session id, so missed
+    # sessionEnd claims remain active for the reclaim sweep; session claims
+    # do not block the obligation gate).
+    current_session_id = os.environ.get("COPILOT_AGENT_SESSION_ID") or None
+    from .execution_spaces import ExecutionSpaceError, require_record_mutation
+    try:
+        if record_guard is None:
+            record, current_session_ref = _settle_current_session_claim(
+                yaml_path, record, current_session_id,
+            )
+        else:
+            # Own-worker admission already requires canonical registration.
+            # Keep its session claim until the guarded finalization commits.
+            current_session_ref = tracking_claims.format_claim_ref(
+                record.execution_machine, record.repo, worktree_id, session=current_session_id,
+            ) if record is not None else None
+    except ExecutionSpaceError as exc:
+        output.err(str(exc))
+        return False
+    _advise_other_live_sessions(record, current_session_ref)
+    # pr-merge-obligation-gate defense 2: refresh the tracked PR(s) against
+    # the provider right before the obligation gate reads the local ledger
+    # (the same shared `_reconcile_active_pr` create-pr/pr-ready/pr-status/
+    # the Picker's sweep/pr-reconcile all use), so an out-of-band `set-pr`
+    # (no provider read) gets its first real confirmation here. Best-effort:
+    # degrades to local state, never blocking on the reconcile itself.
+    if record is not None and repo.pr.enabled:
+        from . import pr_ops as _pr_ops
+
+        def reconcile(fresh: tracking.WorktreeRecord) -> None:
+            if record_guard is not None:
+                record_guard(fresh)
+            _pr_ops._reconcile_active_pr(fresh, config, best_effort=True)
+
+        fresh = _authority_fenced_write(yaml_path, config, reconcile)
+        record = fresh if fresh is not None else record
+
+    # Obligation gate (resource-obligation-settlement Phase 2). A worktree
+    # answers for the outbound resources it still owns before it may finalize.
+    # Runs BEFORE any destructive step so a blocking gate refuses cleanly. Read
+    # is cheap + local (the ledger), no traversal. Enforcing (block) by default;
+    # AGENT_WORKTREES_OBLIGATION_GATE=warn/off relaxes it, and --abandon overrides.
+    if not _assert_obligations_settled(
+        record, worktree_id, abandon=abandon, handoff_to=handoff_to,
+    ):
+        return False
+
+    # Backup open-PR gate (finalize_open_pr_gate.py); force_open_pr overrides.
+    from . import finalize_open_pr_gate
+    if not finalize_open_pr_gate.assert_no_live_pr(
+        record, config, worktree_id, force=force_open_pr,
+    ):
+        return False
+
+    from . import finalize_local
+    try:
+        upstream, local_only = finalize_local.resolve_upstream(repo, pr_mode=pr_mode)
+    except ValueError as exc:
+        output.err(str(exc))
+        return False
+    if not local_only:
+        print(f"Fetching from {repo.remote}...")
+        git_ops.fetch(repo.remote, cwd=anchor)
+    if not local_only and record and record.repo:
+        tracking_session_registry.record_repo_fetch_confirmed(record.repo)
+
+    if local_only and (err := finalize_local.content_error(repo, worktree_path, branch, upstream)):
+        output.err(err)
+        return False
+    preserve_tracked_branch = False
+    renamed_branch_to_clean: str | None = None
+    dirty_err = finalize_open_pr_gate.dirty_worktree_error(
+        worktree_path, wt_exists=wt_exists,
+    )
+    if dirty_err:
+        output.err(dirty_err)
+        return False
+    if pr_mode:
+        if record is None:
+            output.err("PR finalization requires a tracking record.")
+            return False
+        # PR mode (#4400 round 12): `assert_no_live_pr` above already refused
+        # a still-open PR (short of --force-open-pr). `detach` allows an
+        # early ok once pushed; other strategies require a genuine merge
+        # AND live content not exceeding that merged head.
+        ok, err = _pr_finalize_precondition(record, repo, worktree_path, anchor)
+        if not ok:
+            output.err(err or "PR finalize precondition not met.")
+            return False
+        print(f"Verified: feature branch '{record.pr.branch}' is safely on {repo.remote}."
+              if record.pr and record.pr.branch else
+              f"Verified: tracked PR #{record.pr.number if record.pr else '?'}'s work is safely on {repo.remote}.")
+    elif wt_exists:
+        # Validate against the worktree's ACTUAL current checkout, not just
+        # the possibly-stale tracked `record.branch` name (#7723). A worktree
+        # can end up checked out to a differently-named branch (e.g. a
+        # `-journal` suffix variant) or in a detached-HEAD state after its
+        # creation-time tracking record was written -- in that case `branch`
+        # no longer names what's actually sitting in `worktree_path`, and
+        # checking it instead of the real HEAD can produce a false "Unmerged
+        # work detected" verdict (or, just as dangerous, silently validate
+        # the wrong ref and let genuinely different content be discarded).
+        effective_ref, current_ref, diverged = _resolve_finalize_ref(
+            branch, worktree_path)
+        if diverged:
+            preserve_tracked_branch = _warn_if_diverged(
+                worktree_id, branch, current_ref, upstream, worktree_path)
+            if current_ref is not None and current_ref != branch:
+                # The checkout renamed to a real (non-detached) branch other
+                # than the tracked name -- that renamed branch is the one
+                # actually validated below, so clean it up too once
+                # confirmed safe, or the rename just leaks a dangling ref
+                # forever (#7723).
+                renamed_branch_to_clean = current_ref
+
+        # Local containment was proved in the registered anchor, not this checkout's store.
+        if local_only:
+            print(f"Verified: checkout content is contained in {upstream} in the registered anchor.")
+        elif (
+            len(git_ops.get_commits_ahead(effective_ref, upstream, cwd=worktree_path)) == 0
+            and git_ops.is_clean(cwd=worktree_path)
+        ):
+            print("No commits and clean tree -- finalizing unused worktree.")
+            # Fall through to cleanup
+        elif not _is_content_on_upstream(effective_ref, upstream, cwd=worktree_path):
+            if repo.pr.required:
+                output.err(
+                    f"Unmerged work detected on {effective_ref}, and PRs are "
+                    f"required for this repo -- it cannot be finalized "
+                    f"direct-to-master.\n"
+                    f"Land it through a pull request:\n"
+                    f"  1. agent-worktrees create-pr --title \"...\"\n"
+                    f"  2. open the PR via the '{repo.pr.provider}' provider, "
+                    f"then 'agent-worktrees set-pr --url <URL> --number <N>'\n"
+                    f"Once the feature branch is pushed, finalize succeeds "
+                    f"(the PR may still be open)."
+                )
+            else:
+                output.err(
+                    f"Unmerged work detected on {effective_ref}. "
+                    f"Run 'agent-worktrees push-changes' to push your changes "
+                    f"to {repo.remote}/{repo.default_branch} first, "
+                    f"then retry 'agent-worktrees finalize'."
+                )
+            return False
+        else:
+            print(f"Verified: all content from {effective_ref} is on {upstream}.")
+    else:
+        # Worktree directory gone -- check if branch content is on upstream
+        # from the anchor repo
+        branch_exists = git_ops.git(
+            "rev-parse", "--verify", branch, cwd=anchor, check=False,
+        ).returncode == 0
+        if branch_exists and not _is_content_on_upstream(branch, upstream, cwd=anchor):
+            output.err(
+                f"Unmerged work detected on {branch}. "
+                f"Cannot finalize -- content is not on "
+                f"{repo.remote}/{repo.default_branch}."
+            )
+            return False
+
+    # After content validation, recheck fresh authority and claims under the
+    # record lock before freezing to finalizing, which blocks new claims.
+    try:
+        active_handoffs = claim_handoffs.active_bundle_ids_for_source(source_ref)
+    except Exception as exc:
+        output.err(
+            f"Cannot verify claim-handoff registry before cleanup ({exc}); "
+            "finalize is refused.")
+        return False
+    if active_handoffs:
+        output.err(
+            f"Worktree {worktree_id} acquired/retains nonterminal "
+            "claim-handoff bundles before cleanup; finalize is refused: "
+            + ", ".join(active_handoffs))
+        return False
+
+    prior_status: tracking.WorktreeStatus | None = None
+    if yaml_path.exists():
+        try:
+            with tracking._RecordLock(yaml_path, require_sidecar=True):
+                record = tracking.load_record(yaml_path)
+                require_record_mutation(record, config)
+                if record_guard is not None:
+                    record_guard(record)
+                try:
+                    from . import claim_handoffs
+                    source_ref = tracking_claims.format_claim_ref(
+                        record.execution_machine, record.repo, record.worktree_id)
+                    active_handoffs = (
+                        claim_handoffs.active_bundle_ids_for_source(source_ref))
+                except Exception as exc:
+                    output.err(
+                        f"Cannot verify claim-handoff registry before cleanup "
+                        f"({exc}); finalize is refused.")
+                    return False
+                if active_handoffs:
+                    output.err(
+                        f"Worktree {worktree_id} acquired/retains nonterminal "
+                        "claim-handoff bundles before cleanup; finalize is "
+                        "refused: " + ", ".join(active_handoffs))
+                    return False
+                unsettled = [
+                    c for c in record.resources
+                    if c.is_unsettled and c.kind != "session"
+                ]
+                if not finalize_obligations.assert_producers_settled(record, worktree_id, emit_error=output.err):
+                    return False
+                pending = [
+                    c for c in unsettled if c.ref.startswith("pending-run:")
+                ]
+                if pending:
+                    output.err(
+                        f"Worktree {worktree_id} acquired {len(pending)} "
+                        "in-flight resource creation reservation(s) before "
+                        "cleanup. Finalize is refused until each real resource "
+                        "identity is journaled."
+                    )
+                    return False
+                offered = [c for c in unsettled if c.handoff_bundle]
+                if offered:
+                    output.err(
+                        f"Worktree {worktree_id} acquired {len(offered)} "
+                        "handoff-reserved claim(s) before cleanup. Finalize is "
+                        "refused until acceptance or decline/cancel resolves them."
+                    )
+                    return False
+                if _hydration_hold(record, worktree_path, worktree_id):
+                    return False
+                if unsettled and not abandon:
+                    output.err(
+                        f"Worktree {worktree_id} acquired {len(unsettled)} "
+                        "unsettled obligation(s) before cleanup; finalize is "
+                        "refused and creator ownership is preserved."
+                    )
+                    return False
+                if abandon and unsettled and not _rehome_abandoned_obligations(
+                    record, worktree_id, config,
+                    handoff_to=(handoff_to or "").strip(),
+                ):
+                    return False
+                prior_status = record.status
+                record.status = "finalizing"
+                tracking.save_record(record, yaml_path)
+        except ExecutionSpaceError as exc:
+            output.err(f"Cannot finalize {worktree_id}: {exc}; record unchanged.")
+            return False
+        except Exception as exc:
+            output.err(
+                f"Cannot freeze {worktree_id}'s claim ledger for finalize "
+                f"({exc}); creator ownership is preserved."
+            )
+            return False
+
+    # Acquire lock for cleanup
+    lock = FinalizeLock(lock_path)
+    try:
+        lock.acquire()
+    except TimeoutError:
+        output.err("Timed out waiting for finalization lock.")
+        _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+        return False
+
+    cleanup_records = ExitStack()
+    try:
+        from . import retired_owner_finalization, worktree_lifecycle
+
+        cleanup_records.enter_context(retired_owner_finalization.removal_guard(yaml_path))
+        cleanup_records.enter_context(worktree_lifecycle.guard(yaml_path))
+        # Cleanup -- remove worktree and branch
+        if yaml_path.exists():
+            cleanup_records.enter_context(tracking._RecordLock(yaml_path, require_sidecar=True))
+            record = tracking.load_record(yaml_path)
+            require_record_mutation(record, config)
+            if record_guard is not None:
+                record_guard(record)
+            checkout_managed = record.checkout_managed
+            from . import paired_claims
+            cleanup_records.enter_context(paired_claims.lifecycle_guard(record))
+            if not finalize_obligations.assert_producers_settled(record, worktree_id, emit_error=output.err):
+                _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+                return False
+        if _hydration_hold(record, worktree_path, worktree_id):
+            _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+            return False
+        inside_worktree = git_ops.is_cwd_inside(worktree_path)
+        has_live_session = False if retain_checkout or inside_worktree else _has_live_session(record)
+        from . import prune
+        paired_pending = bool(
+            record is not None and any((record.pair_id, record.pair_role, record.pair_ref, record.pair_kind))
+            and (
+                record.pair_kind != "anchor" or record.pair_role != "harness"
+                or prune.default_paired_sibling_final(record) is not True
+            )
+        )
+
+        # PR mode (#4400 round 16): re-validate BEFORE reconciliation --
+        # its rebase can itself drop a just-landed EMPTY race commit,
+        # narrowing that window.
+        if pr_mode and record is not None:
+            from . import finalize_open_pr_gate
+            err = finalize_open_pr_gate.pr_precondition_recheck(
+                record, repo, worktree_path, anchor, precondition_fn=_pr_finalize_precondition)
+            if err:
+                output.err(err)
+                _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+                return False
+
+        # Reconcile local branch pointers with origin now that the content is
+        # verified upstream, so a merged-but-not-yet-cleaned worktree stops
+        # rendering as diverged in the picker (#1106).
+        if not local_only:
+            _reconcile_merged_pointers(repo, worktree_path, anchor, branch)
+        from .finalized_checkout import optional_snapshot
+        finalized_identity = optional_snapshot(worktree_path) if Path(worktree_path).exists() else None
+        removal_candidate = (
+            not retain_checkout and checkout_managed and not inside_worktree and not has_live_session
+            and not paired_pending and Path(worktree_path).exists()
+        )
+        data_blocker = preservation_reason(worktree_path) if removal_candidate else None
+        process_blocker = procs.checkout_retirement_blocker(worktree_path) if removal_candidate and not data_blocker else None
+        data_blocker = data_blocker or (venv_reclaim.data_blocker(worktree_path) if removal_candidate and not process_blocker else None)
+        # Recheck after inspection for both retained finalization and removal.
+        # External writers can still race this check without a filesystem fence.
+        if pr_mode and record is not None:
+            err = finalize_open_pr_gate.pr_precondition_recheck(record, repo, worktree_path, anchor, precondition_fn=_pr_finalize_precondition)
+            if err:
+                output.err(err)
+                _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+                return False
+        if local_only and (err := finalize_local.content_error(repo, worktree_path, branch, upstream)):
+            output.err(err)
+            _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+            return False
+        if retain_checkout or not checkout_managed or inside_worktree or has_live_session or paired_pending or data_blocker or process_blocker:
+            reason = (
+                "checkout retention was explicitly requested"
+                if retain_checkout else
+                "the checkout is owned by an external session host"
+                if not checkout_managed
+                else (
+                    "this shell is running inside the worktree"
+                    if inside_worktree
+                    else (
+                        "a live session or guidance worker is still using the worktree"
+                        if has_live_session
+                        else ("its paired sibling is not confirmed finalized" if paired_pending else data_blocker or process_blocker)
+                    )
+                )
+            )
+            output.ok(
+                f"Finalized: all content from {branch} is on "
+                f"{upstream}."
+            )
+            if retain_checkout:
+                output.info(
+                    "Leaving the checkout and branch in place as requested. "
+                    "Physical removal requires a separate cleanup operation with fresh safety checks."
+                )
+            elif not checkout_managed:
+                output.info(
+                    f"Leaving the worktree directory and branch in place because "
+                    f"{reason}. Later agent-worktrees cleanup may retire this "
+                    f"tracking record, but only the external host may remove the "
+                    f"checkout or branch."
+                )
+            elif paired_pending and not inside_worktree and not has_live_session:
+                output.info(
+                    "Leaving the paired checkout and branch in place. Finalize both "
+                    "members, then use cleanup --worktree-id <harness-id> --paired. "
+                    "Both members must be admitted together with no executing harness."
+                )
+            else:
+                output.info(
+                    f"Leaving the worktree directory and branch in place because "
+                    f"{reason}. Finalize never deletes the git branch or the "
+                    f"folder of an active worktree -- that's expected, not a "
+                    f"failure. They'll be removed by 'agent-worktrees cleanup' "
+                    f"once its users exit (this is the normal outcome when you "
+                    f"finalize from inside the session)."
+                )
+            activity.log_event(
+                "finalize_skipped_removal",
+                worktree_id=worktree_id,
+                branch=branch,
+                reason=(
+                    "retention_requested" if retain_checkout else
+                    "external_checkout"
+                    if not checkout_managed
+                    else (
+                        "inside_worktree" if inside_worktree
+                        else ("live_session" if has_live_session else (
+                            "paired_pending" if paired_pending else (
+                                "retained_data" if data_blocker else "process_blocker")))
+                    )
+                ),
+            )
+        else:
+            print("Removing worktree...")
+            if venv_blocker := venv_reclaim.predelete_blocker(worktree_path):
+                raise ValueError(venv_blocker)
+            if not git_ops.remove_worktree(anchor, worktree_path):
+                output.warn("Could not remove worktree via git -- forcing directory removal.")
+            if reason := preservation_reason(worktree_path):
+                raise ValueError(reason)
+
+            if local_only and branch == repo.default_branch:
+                output.info(f"Preserving declared local default branch {branch}.")
+            elif preserve_tracked_branch:
+                output.warn(
+                    f"Preserving branch {branch} instead of deleting it -- "
+                    f"it was flagged above as a stale tracked ref with "
+                    f"content not confirmed on {upstream}. Deleting it here "
+                    f"would rely on 'git branch -d''s merged-check against "
+                    f"the anchor's local branch (not upstream), which can "
+                    f"silently discard genuinely orphaned work right after "
+                    f"warning about it. Remove it manually once rescued or "
+                    f"confirmed disposable."
+                )
+            else:
+                print(f"Removing branch {branch}...")
+                if not git_ops.delete_branch(branch, cwd=anchor):
+                    output.warn(f"Could not delete branch {branch} (may already be gone).")
+
+            if renamed_branch_to_clean and not (
+                local_only and renamed_branch_to_clean == repo.default_branch
+            ):
+                print(f"Removing validated renamed branch {renamed_branch_to_clean}...")
+                if not git_ops.delete_branch(renamed_branch_to_clean, cwd=anchor):
+                    output.warn(
+                        f"Could not delete branch {renamed_branch_to_clean} "
+                        f"(may already be gone)."
+                    )
+
+            if pr_mode and record is not None and record.prs:
+                # Remove every tracked PR's local feature branch (serial +
+                # parallel); the remote branches are left intact as PR backing.
+                seen: set[str] = set()
+                for pr in record.prs:
+                    if not pr.branch or pr.branch in seen:
+                        continue
+                    seen.add(pr.branch)
+                    print(f"Removing local feature branch {pr.branch}...")
+                    git_ops.delete_branch(pr.branch, cwd=anchor, force=True)
+                    output.info(
+                        f"Remote feature branch '{pr.branch}' left intact on "
+                        f"{repo.remote} -- it backs the PR and is the recovery source."
+                    )
+
+            wt_dir = Path(worktree_path)
+            if wt_dir.exists():
+                for attempt in range(4):
+                    if reason := preservation_reason(wt_dir):
+                        raise ValueError(reason)
+                    venv_reclaim.rmtree_best_effort(wt_dir)
+                    if not wt_dir.exists():
+                        break
+                    time.sleep(0.25 * (attempt + 1))
+                if wt_dir.exists():
+                    output.warn(f"Directory still present after cleanup: {wt_dir}")
+
+            git_ops.prune_worktrees(cwd=anchor)
+
+        if checkout_managed and not Path(worktree_path).exists():
+            merged = permissions.merge_permissions(anchor, worktree_path)
+            if merged:
+                for m in merged:
+                    print(f"  Merged new permission: {m}")
+                print("Permissions merged back to anchor and worktree entry removed.")
+
+            if permissions.remove_trusted_folder(worktree_path):
+                print("Removed worktree path from trustedFolders.")
+
+        # Update tracking
+        if record:
+            if record_guard is not None:
+                record_guard(record)
+            record.finalized_checkout = finalized_identity if Path(worktree_path).exists() else None
+            # Release settled outbound resources; children keep their prune gates.
+            released = tracking_claims.release_all_resources(record, save=False)
+            tracking.update_status(record, "finalized")
+            # Warn about (never auto-release) any real CodeSpace claim(s) this worktree still holds
+            # in agent-codespaces' own lease store -- distinct from (and a necessary complement to)
+            # the bookkeeping-only ledger release just above, which only clears THIS repo's own
+            # claim records and never even queries the venue plugin that actually enforces
+            # exclusivity. Only the CURRENT session and an ACTIVE HANDOFF are entitled to
+            # self-release a claim at finalize time; any other still-live claim is surfaced here,
+            # with the exact release command, for the calling agent to confirm and run explicitly.
+            _warn_of_codespace_claims_for_worktree(worktree_id)
+            # Same posture, for the mutable-dev-slot pattern (see
+            # libs/versioned-runtime): a worktree that claimed dev mode for
+            # one or more plugins' local installs must release it explicitly
+            # too, or the next `<repo> update` on this machine leaves a
+            # different worktree's dev claim dangling indefinitely.
+            _warn_of_dev_slot_claims_for_worktree(worktree_id, worktree_path)
+            # Reset the postToolUse disposition-nudge sidecar (#nudge): a
+            # finalized worktree's disposition is sealed, so drop its drift
+            # counter. Best-effort -- the nudge hook also self-heals on a
+            # terminal state.
+            try:
+                (cfg.install_dir() / "nudge-state" / f"{worktree_id}.json").unlink(
+                    missing_ok=True)
+            except Exception:
+                pass
+            if released:
+                from . import claim_history
+                output.warn(
+                    f"Released {len(released)} downstream worktree resource(s) "
+                    f"owned by {worktree_id} (finalized) -- review/clean them:"
+                )
+                for c in released:
+                    label = f"  · {c.kind}: {c.ref}" + (f" ({c.note})" if c.note else "")
+                    print(label)
+                    claim_history.record_claim_released(
+                        c, worktree_id=worktree_id, machine=record.execution_machine, note="finalized",
+                        project=record.repo)
+
+            # Finalization is committed; a fresh parent-authority refusal cannot
+            # undo checkout removal or resurrect this child's released resources.
+            try:
+                _settle_parent_obligation(record, config, worktree_id)
+            except ExecutionSpaceError as exc:
+                output.warn(
+                    f"Worktree {worktree_id} remains finalized; parent-obligation "
+                    f"settlement is unconfirmed: {exc}. Parent obligation retained; "
+                    "inspect the owning ledger before retrying settlement."
+                )
+
+        activity.log_event(
+            "worktree_finalized",
+            worktree_id=worktree_id,
+            branch=branch,
+            removed=not (retain_checkout or inside_worktree or has_live_session or paired_pending or data_blocker or process_blocker or not checkout_managed),
+        )
+
+        output.ok(f"Worktree {worktree_id} finalized.")
+        return True
+
+    except ExecutionSpaceError as exc:
+        output.err(f"Cannot finalize {worktree_id}: {exc}; record unchanged.")
+        return False
+    except Exception as e:
+        output.err(f"Finalization cleanup failed: {e}")
+        _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
+        return False
+    finally:
+        cleanup_records.close()
+        lock.release()
+
+
+# Keep finalize() as a backward-compatible wrapper that runs both phases.
+def finalize(
+    worktree_id: str,
+    config: Config,
+    *,
+    dry_run: bool = False,
+    abandon: bool = False,
+    handoff_to: str | None = None,
+) -> bool:
+    """Legacy wrapper -- runs validate_and_finalize only.
+
+    This no longer pushes changes. Use push_changes() + validate_and_finalize()
+    for the full two-phase flow.
+    """
+    return validate_and_finalize(
+        worktree_id, config, dry_run=dry_run, abandon=abandon,
+        handoff_to=handoff_to,
+    )
+
+
+def _dry_run_push_preview(
+    worktree_id: str,
+    config: Config,
+    worktree_path: str,
+    branch: str,
+    upstream: str,
+    lock_path: Path,
+) -> None:
+    """Show what push-changes would do without side effects."""
+    repo = config.default_repo
+
+    print()
+    print(f"Push-changes plan for worktree {worktree_id}:")
+    output.dry_run(f"Would acquire lock: {lock_path}")
+
+    try:
+        commits = git_ops.get_commits_ahead(branch, upstream, cwd=worktree_path)
+        if commits:
+            output.dry_run(f"Worktree has {len(commits)} commit(s) to push:")
+            for c in commits[:5]:
+                print(f"       {c}")
+            if len(commits) > 5:
+                print(f"       ... and {len(commits) - 5} more")
+            if len(commits) > 1:
+                output.dry_run(f"Would squash {len(commits)} commits into one before rebase")
+        else:
+            output.dry_run(f"Worktree has no commits ahead of {upstream}")
+    except Exception:
+        output.dry_run("Could not inspect commits (worktree may be gone)")
+
+    output.dry_run(f"Would fetch from {repo.remote}")
+    output.dry_run(f"Would squash and rebase onto {upstream}")
+    output.dry_run("Would check anchor repo for uncommitted work (blocks if dirty)")
+    output.dry_run(f"Would fast-forward merge into local {repo.default_branch}")
+    output.dry_run(f"Would push {repo.default_branch} to {repo.remote}")
+    output.dry_run("Would update tracking status to 'pushed'")
+    output.dry_run("Would release lock")
+    print()
+    output.ok("Dry run complete -- no changes made")

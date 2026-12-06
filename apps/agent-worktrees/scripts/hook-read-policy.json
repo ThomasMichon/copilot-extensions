@@ -1,0 +1,46 @@
+{
+  "schema": "agent-worktrees.native-read-policy",
+  "version": 1,
+  "guards": {
+    "statelessness_guard.py": "b126e1ef0fc96d93476b8b25ae471b3e14034d0a31184f88ef958b0f1255f02b",
+    "cross_repo_guard.py": "6eb74a7581bed912d672e431d327c6b1b92855e4d8903dbef398f270f3cd6464",
+    "anchor_write_guard.py": "6977c7014943eef0a6724e97d79d3b7b5ff82c27eec28c32063bc1a2694ec3cb",
+    "pr_supersede_guard.py": "405514834a48658e8006ee226d838a4305a70eff0d539ab274670c21013bf140"
+  },
+  "nativeWriteDependencies": {
+    "tool_call_forms.py": "faa348d246fe91676f26e097d9cc00e2356be6af7cc852d2e3eacbebced14d21",
+    "guarded_anchor_map.py": "bf8d09b6104ec84133bb21bdeba489a1ea9f646fbcaf2f47229da4bccb44b4bf"
+  },
+  "nativeShellReadCommands": [
+    "Get-Date",
+    "Get-Item",
+    "Get-ChildItem",
+    "Get-Content",
+    "Get-Location",
+    "pwd",
+    "ls",
+    "cat"
+  ],
+  "nativeShellReadCommandKeys": [
+    "command",
+    "cmd",
+    "script",
+    "commandLine",
+    "commandline",
+    "input"
+  ],
+  "nativeShellReadArguments": {
+    "version": 1,
+    "read": "[ \\t]*(?:Get\\-Date|Get\\-Item|Get\\-ChildItem|Get\\-Content|Get\\-Location|pwd|ls|cat)(?:[ \\t]+[A-Za-z0-9_./:\\\\?*=-]+)*[ \\t]*",
+    "reject": [
+      "Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Clear-Content|Rename-Item|Tee-Object|>>?|\\btee\\b|\\bsed\\b\\s+-i|\\bcp\\b|\\bmv\\b|\\brm\\b|\\btouch\\b|\\bmkdir\\b|git\\s+(?:-C\\s+\\S+\\s+)?(?:add|commit|apply|mv|rm|checkout|restore)",
+      "Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Clear-Content|Rename-Item|Set-ItemProperty|Tee-Object|>>?|\\btee\\b|\\bsed\\b\\s+-i|\\bcp\\b|\\bmv\\b|\\brm\\b|\\btouch\\b|\\bmkdir\\b|\\bdd\\b|\\btruncate\\b|\\bpatch\\b",
+      "Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Clear-Content|Rename-Item|Set-ItemProperty|Tee-Object|>>?|\\btee\\b|\\bsed\\b\\s+-i|\\bcp\\b|\\bmv\\b|\\brm\\b|\\btouch\\b|\\bmkdir\\b|\\bdd\\b|\\btruncate\\b|\\bpatch\\b|\\bgit\\b",
+      "\\bgh\\s+pr\\s+close\\s+(?:\\d+)\\b(?:[^;|&\\n\\r]*)",
+      "\\bgh\\s+api\\s+(?:[\\w.-]+\\.com)?/?repos/(?:[\\w.-]+/[\\w.-]+)/pulls/(?:\\d+)\\b(?:[^;|&\\n\\r]*)"
+    ]
+  },
+  "nativeShellReadDependencies": {
+    "hook_pre_relevance.py": "5b6109ab45b8d81afe26b98bfd2bcfa1df45163724b93a8833c2d63b5ebebcae"
+  }
+}

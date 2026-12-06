@@ -676,9 +676,13 @@ are followed through that library's own extras, so `lib[feature]` counts as a
 dependency on whatever `feature` requires; a base requirement reaching a
 sibling that way skips the application, while an integration extra reaching
 one is emptied of it like any other. An application with nothing to trim
-keeps its project
-metadata byte-for-byte. Declared so far: Manager, `fleet-manager` and
-`agent-chat-service`.
+keeps its project metadata byte-for-byte. Declared so far: Manager,
+`fleet-manager`, `agent-chat-service` and the fourteen plugin applications
+(`agent-bridge`, `agent-codespaces`, `agent-containers`, `agent-dispatch`,
+`agent-index`, `agent-logger`, `agent-machines`, `agent-mcp`,
+`agent-pull-requests`, `agent-remote-driver`, `agent-ssh`, `agent-vault`,
+`agent-worktrees` and `budget-guidance`). The declaration file itself ships
+inside the plugin payload, where it is inert.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,
