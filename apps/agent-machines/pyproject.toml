@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-machines"
-version = "0.4.7-dev1"
+version = "0.4.8-dev1"
 description = "Portable machine setup and restore for Copilot CLI."
 readme = "README.md"
 license = "MIT"
@@ -27,9 +27,11 @@ dependencies = [
     "agent-installer-readiness",
     "agent-installation-context",
     "agent-process-telemetry",
+    "agent-zdd",
 ]
 
 [tool.uv.sources]
+agent-zdd = { path = "libs/zdd" }
 agent-configuration-layers = { path = "libs/configuration-layers" }
 agent-process-telemetry = { path = "libs/process-telemetry" }
 agent-remote-login-shell = { path = "libs/remote-login-shell" }
