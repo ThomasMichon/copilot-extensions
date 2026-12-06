@@ -1322,6 +1322,63 @@ output stops authenticated preparation explicitly; successful existing
 `{"prelude": "", "port": null}` output still represents relay opt-out. The
 provider CLI syntax, JSON fields and watchdog grace are unchanged.
 
+### Far-side Session Host stop without bridge signals
+
+The bridge never signals a CodeSpace or container process. To stop a far-side
+Session Host (a failed launch, cold recovery of a stopped or asymmetric
+record, or a reaping stop), it runs the one-shot `remote_stop.py` command over
+the existing transport. That command attaches to the launch's own Host with
+the launch nonce and asks it to `TERMINATE`; the Host force-kills its child
+and that child's descendants itself. The command carries only the nonce's
+SHA-256, never the nonce.
+
+The far side then verifies read-only. It checks the authority file's session
+and nonce, the boot id, and the Host and child start ticks. It then needs two
+consecutive complete scans of `/proc` that find no live member of the Host's
+launch session and the same exited members, within a bounded number of quick
+scans. A process that vanishes between a scan's listing and its read makes
+that scan partial, because it may have forked a member the listing missed.
+So does a pid read back as a process that started no earlier than the
+listing: its start time (clock ticks since boot) is not below the
+`CLOCK_BOOTTIME` tick taken just before the listing, so the listed process may
+have exited and its pid been reused. A missing boot clock is unreadable
+evidence.
+A zombie counts as exited only when its `/proc/<pid>/task` lists no other
+thread: a thread-group leader that called `pthread_exit()` is a zombie while
+its other threads still run. An unreadable task list is unreadable evidence.
+Every `gone` -- an empty census, a reused Host pid or a changed boot id --
+counts only when `/proc` is the observer's own, complete process view. A
+`/proc` mount with `hidepid` (other than `0`/`off`) omits other users'
+processes, so a member that changed its uid would be missed. Any such mount
+at `/proc` keeps the stop pending, whoever observes it: the kernel's
+exemptions depend on capabilities and on user-namespace id mappings that the
+far side cannot verify, and `/proc/self/mountinfo` lists mounts in creation
+order rather than stacking order. Any mount over a `/proc/<pid>` path, a
+mount at `/proc` or over the boot id's path that is not `proc` exposing that
+same path (its mountinfo root is the covered path, `/` for `/proc`), or a
+`/proc` from another pid namespace (`NSpid` is not just the observer's own
+pid) is unreadable evidence. A live Host is still asked to stop whatever the
+view.
+Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
+exact record or abort the launch. Every other outcome is unconfirmed: a
+refused attach, a Host that does not exit, a survivor, a census that does not
+settle, a `/proc` view that may hide processes, a different or unreadable
+authority, an unreadable `/proc`, or malformed output. Launch abort, cold recovery and an explicit or idle stop
+await the verdict; unless it is `gone` they keep the record and the target's
+ownership and refuse a relaunch as pending. A fire-and-forget reaping stop (a
+version-mux sweep, or startup's reap of a record with no adoptable session)
+keeps its earlier record handling: the record is removed when the stop is
+scheduled, and a Host the stop cannot confirm gone lingers until its CodeSpace
+stops. Such a stop still never signals.
+
+A failed launch also retires its authority file. The file is renamed
+atomically to a private name and removed only if it still names this session
+and nonce; a raced replacement is linked back. Records that lack a nonce or an
+absolute state path get an absence-only check, which never stops a live Host;
+recovery declares such a Host dead only when that check reports `gone`.
+A process that leaves the launch session (`setsid` or daemonizing) is outside
+this custody.
+
 ## Ordinary native startup admission receipts
 
 HTTP protocol 45 adds an opt-in keyed native prompt endpoint and a receipt-only

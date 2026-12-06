@@ -20,15 +20,20 @@ repo's `pr.source_attribution` config key. Its shape depends on the mode:
 
 - **`"codename"` (default, codename-attribution-by-default).**
   ```html
-  <!-- agent-worktrees:source codename=<name> -->
+  <!-- agent-worktrees:source codename=<name>-<4hex> -->
   ```
-  A public-safe marker carrying the worktree's assigned codename -- a
-  random label with no decodable meaning on its own. This is the marker
+  A public-safe marker pairs the assigned codename with its validated
+  four-character hexadecimal allocation suffix, for example
+  `codename=quiet-widget-a1b2`. The assigned tracking-store name stays unchanged.
+  The suffix disambiguates repeated names but is not globally unique or proof
+  of custody. Legacy bare names remain accepted. Missing/invalid suffixes,
+  older 32-character allocations and names that would exceed the existing
+  64-character limit retain their bare name without truncation. This is the marker
   you'll actually encounter on almost every repo, since it's the default.
   When the opening worktree is itself claimed as an outbound resource by
   ANOTHER worktree (e.g. a child worktree spun up on behalf of a
   different, calling repo's session), the marker may also carry an
-  optional `root=<name>` field: the ROOT ancestor's own codename,
+  optional `root=<name>-<4hex>` field: the ROOT ancestor's own codename and suffix,
   resolved by walking that ownership chain. Just as public-safe as the
   main codename -- never a raw identifier -- and present only when the
   whole chain resolves safely (see `docs/architecture.md`'s *PR
@@ -63,7 +68,8 @@ use it first when you're just investigating, not resuming. Drop it (or use
 `embody --codename <name>` for a detached agent session) once you're ready
 to actually open the worktree.
 
-Resolution order:
+Bare-name resolution retains local-first lookup, followed by the existing
+cross-machine SSH scan when no local match exists:
 
 1. **Local first.** The codename is looked up in this machine's own
    tracking store. If it's a match, you're done -- the command resolves (or
@@ -71,6 +77,27 @@ Resolution order:
 2. **Cross-machine SSH scan (Phase 3), automatic.** If no local match,
    `resolve`/`embody` automatically asks every other known, SSH-reachable
    machine whether its own tracking store recognizes that codename.
+
+Compound selectors match both an actual assigned literal name and the
+name/suffix pair, without blindly stripping a final hexadecimal word.
+Their local inventory must be complete: an unreadable tracking directory or
+record refuses the lookup rather than hiding a possible literal-name collision.
+Legacy bare-name lookups retain their existing best-effort record enumeration.
+`resolve`/`embody` check remote collisions even after a local compound match;
+multiple matches refuse rather than choosing an owner. The existing
+`codename-lookup <name> --json` endpoint advertises `compound_handles: true`
+on both matches and misses when it already evaluates both interpretations.
+Clients use that response directly. An absent or false capability denotes
+the supported literal-only legacy endpoint: clients also query the bare name
+and filter its returned suffix locally, sharing the existing per-machine
+deadline. Invalid capability values or an upgrade during that fallback refuse
+the incomplete lookup rather than interpreting a suffix twice. Old readers
+ignore the additive field; old providers and provider rollback retain this
+legacy path, with no retirement scheduled.
+Unavailable or malformed compound-lookup responses are explicit incomplete
+results, not absence or proof of uniqueness. The existing
+`AGENT_WORKTREES_NO_REMOTE_CODENAME` opt-out limits lookup to the local store.
+`list --codename` and `codename-lookup` remain explicitly local readers.
 
 **What "fails closed" means in practice:** a match found on a *different*
 machine is never auto-launched remotely. Instead the command reports which
