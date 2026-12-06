@@ -26,6 +26,8 @@ def powershell_task_provider(
     stop_if_going_on_batteries: bool | None = False,
     start_when_available: bool | None = True,
     strict_mode: bool = True,
+    returned_name: object = None,
+    omit_task_name: bool = False,
 ) -> str:
     payload = {
         "execute": "conhost.exe",
@@ -50,6 +52,9 @@ def powershell_task_provider(
     expiry = "$null" if end_boundary is None else tasks._ps_literal(end_boundary)
     delay = "$null" if random_delay is None else tasks._ps_literal(random_delay)
     strict = "Set-StrictMode -Version Latest" if strict_mode else "Set-StrictMode -Off"
+    name = "$TaskName" if returned_name is None else (
+        f"(ConvertFrom-Json {tasks._ps_literal(json.dumps(returned_name))})"
+    )
     return f"""
 {strict}
 $ErrorActionPreference = 'Stop'
@@ -100,7 +105,7 @@ function Get-ScheduledTask {{
   if ($scenario -eq 'null_actions') {{ $actions = $null }}
   if ($scenario -eq 'null_triggers') {{ $triggers = $null }}
   $task = [pscustomobject]@{{
-    TaskName = {tasks._ps_literal(tasks.TIER_SPECS[tier].task_name)}
+    TaskName = {name}
     TaskPath = $fixture.task_path
     Actions = $actions
     Triggers = $triggers
@@ -117,6 +122,7 @@ function Get-ScheduledTask {{
     State = 'Ready'
     Description = $fixture.description
   }}
+  if ({'$true' if omit_task_name else '$false'}) {{ $task.PSObject.Properties.Remove('TaskName') }}
   if ($scenario -eq 'ambiguous') {{ return @($task, $task) }}
   return $task
 }}

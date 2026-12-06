@@ -57,17 +57,18 @@ def test_query_retains_named_lookup_and_definition_evidence(
         powershell, powershell_task_provider(tasks, tmp_path, case=case), name,
     )
     assert result.stderr.startswith(f"queried={name}\n")
-    if case in {"denied", "unrelated_not_found", "ambiguous"}:
+    if case in {"absent", "denied", "unrelated_not_found", "ambiguous"}:
         assert result.returncode != 0
-        assert "multiple same-name" in result.stderr if case == "ambiguous" else (
-            "controlled task-query failure" in result.stderr
+        expected = (
+            "absence cannot be verified" if case == "absent"
+            else "multiple same-name" if case == "ambiguous"
+            else "controlled task-query failure"
         )
+        assert expected in result.stderr
         return
     assert result.returncode == 0, result.stderr
     evidence = json.loads(result.stdout)
-    if case == "absent":
-        assert evidence == {"present": False}
-        return
+    assert evidence["task_name"] == name
     assert evidence["present"] is True
     assert evidence["task_path"] == ("\\Foreign\\" if case == "foreign_path" else "\\")
     if case.startswith(("empty_", "null_", "multiple_")):
@@ -80,6 +81,51 @@ def test_query_retains_named_lookup_and_definition_evidence(
         assert evidence["working_directory"] == tasks.task_working_directory(tmp_path)
         assert evidence["trigger_kind"] == "daily"
         assert evidence["trigger_value"] == 1
+
+
+@pytest.mark.parametrize("provider_error", [False, True])
+def test_not_found_query_cannot_supply_absence_evidence(
+    tmp_path: Path, powershell: str, provider_error: bool,
+) -> None:
+    provider = (
+        powershell_task_provider(self_update_tasks, tmp_path, case="absent")
+        if provider_error else
+        "function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) }\n"
+    )
+    result = run_query(
+        powershell, provider, TIER_SPECS["sweep"].task_name,
+    )
+    assert result.returncode != 0
+    assert "absence cannot be verified" in result.stderr
+    assert not result.stdout.strip()
+
+
+@pytest.mark.parametrize("case", ["valid", "multiple_actions"])
+@pytest.mark.parametrize("returned_name", [None, "", "foreign-task", 42, False])
+def test_query_refuses_missing_or_foreign_returned_names(
+    tmp_path: Path, powershell: str, case: str, returned_name: object,
+) -> None:
+    provider = powershell_task_provider(
+        self_update_tasks, tmp_path, case=case, returned_name=returned_name,
+        omit_task_name=returned_name is None,
+    )
+    result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
+    assert result.returncode != 0
+    assert "different or unknown task name" in result.stderr
+    assert not result.stdout.strip()
+
+
+@pytest.mark.parametrize("case", ["valid", "multiple_actions"])
+def test_query_retains_requested_spelling_after_case_insensitive_identity_check(
+    tmp_path: Path, powershell: str, case: str,
+) -> None:
+    name = TIER_SPECS["sweep"].task_name
+    provider = powershell_task_provider(
+        self_update_tasks, tmp_path, case=case, returned_name=name.upper(),
+    )
+    result = run_query(powershell, provider, name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["task_name"] == name
 
 
 @pytest.mark.parametrize("kind,days,interval,expected_kind,expected_value", [
@@ -235,7 +281,9 @@ def test_query_quotes_the_named_identity_without_enumeration(
     )
     assert result.returncode == 0, result.stderr
     assert result.stderr == f"queried={name}\n"
-    assert json.loads(result.stdout)["present"] is True
+    evidence = json.loads(result.stdout)
+    assert evidence["present"] is True
+    assert evidence["task_name"] == name
 
 
 @pytest.mark.parametrize("compiler", [windows_task_lookup_script, windows_task_query_script])
