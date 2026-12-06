@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_remote_driver.session_host.child_io import (
-    CHILD_ENV_UNSET_ENV, CHILD_STDERR_LOG_ENV, stderr_tail as _read_stderr_tail,
+    CHILD_ENV_UNSET_ENV, CHILD_STDERR_LOG_ENV, env_key, stderr_tail as _read_stderr_tail,
 )
 
 from . import hosted_cleanup_pending
@@ -178,9 +178,14 @@ def launch_overlay(env: Mapping[str, str] | None) -> dict[str, str]:
 
 
 def unset_names(names: Iterable[str], supplied: Iterable[str]) -> list[str]:
-    """The ``names`` a child must not inherit because ``supplied`` lacks them."""
-    keys = set(supplied)
-    return sorted({name for name in names if name not in keys})
+    """The ``names`` a child must not inherit because ``supplied`` lacks them.
+
+    Names match by the Host's own rule (case-insensitively on Windows), so an
+    ambient ``PATH`` is not listed when the launch supplies ``Path`` -- the
+    Host would otherwise unset the supplied value too.
+    """
+    keys = {env_key(name) for name in supplied}
+    return sorted({name for name in names if env_key(name) not in keys})
 
 
 def _host_cwd() -> str:
