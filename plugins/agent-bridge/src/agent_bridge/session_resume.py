@@ -570,7 +570,7 @@ class _SessionResumeMixin:
                     # client down, so the retry marker records why it stalled.
                     stderr_tail = (
                         getattr(client, "stderr_tail", lambda: "")() if client else ""
-                    ) or spawner_stderr_tail(custody)
+                    ) or await asyncio.to_thread(spawner_stderr_tail, custody)
                     # Many stall exceptions (notably ``asyncio.TimeoutError()``)
                     # have an empty ``str()`` -- keep the type so markers/logs are
                     # interpretable.

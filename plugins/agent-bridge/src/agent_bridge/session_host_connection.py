@@ -302,7 +302,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     timing.add("acp_initialize", time.monotonic() - step_started)
                     if streams.child_exit_code is not None:
                         on_child_exit(streams.child_exit_code)
-                        tail = spawner_stderr_tail(spawner)
+                        tail = await asyncio.to_thread(spawner_stderr_tail, spawner)
                         raise ConnectionError(
                             "Session Host child exited during ACP startup "
                             f"(code={streams.child_exit_code})" + (f"\n{tail}" if tail else "")
@@ -350,13 +350,14 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     # is not a silent [starting]->[stopped] (#1468). A hosted
                     # transport child's stderr tail comes from the Host's bounded
                     # log; a local copilot child's stderr is not captured.
+                    stall_tail = await asyncio.to_thread(spawner_stderr_tail, spawner)
                     with contextlib.suppress(Exception):
                         on_acp_event("acp_launch_timeout", {
                             "stage": "LAUNCH_ACP",
                             "mode": "session-host",
                             "handshake_timeout_s": self._timeouts.session_start,
                             "session_new_timeout_s": self._timeouts.session_new,
-                            "stderr_tail": spawner_stderr_tail(spawner),
+                            "stderr_tail": stall_tail,
                             "timing_ms": timing.step_map_ms(),
                             **launch_stall_details(client, list(target.copilot_args)),
                         })
@@ -438,7 +439,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                             session_id, truncation_note,
                         )
                         raise ConnectionError(f"{exc} -- {truncation_note}") from exc
-                    tail = spawner_stderr_tail(spawner)
+                    tail = await asyncio.to_thread(spawner_stderr_tail, spawner)
                     if tail and isinstance(exc, ConnectionError):
                         raise ConnectionError(f"{exc}\n{tail}") from exc
                     raise

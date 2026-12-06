@@ -91,7 +91,6 @@ async def prepare_hosted_launch(
     their far-side Host) and for any other target shape rather than guessing a
     transport for it.
     """
-    from .config import config_dir
     from .hosting_policy import require_target_hosting
     from .transport import prepare_command_launch, prepare_ssh_launch
 
@@ -108,8 +107,7 @@ async def prepare_hosted_launch(
     # command; the Host only needs a stable local directory to start it in.
     # An ssh client's config checks run in that same directory, so relative
     # paths in its argv or configuration name the files the child will use.
-    host_cwd = os.path.abspath(config_dir())
-    os.makedirs(host_cwd, exist_ok=True)
+    host_cwd = await asyncio.to_thread(_host_cwd)
     if target.type == "command" or target.spawn_command:
         argv, env = await prepare_command_launch(target)
         boundary = "elevated" if target.elevated else "command"
@@ -161,6 +159,15 @@ async def prepare_hosted_launch(
         if unset:
             env[CHILD_ENV_UNSET_ENV] = json.dumps(unset)
     return HostedLaunch(argv=list(argv), env=env, cwd=host_cwd, boundary=boundary)
+
+
+def _host_cwd() -> str:
+    """The Host's absolute start directory, created if needed (blocking I/O)."""
+    from .config import config_dir
+
+    host_cwd = os.path.abspath(config_dir())
+    os.makedirs(host_cwd, exist_ok=True)
+    return host_cwd
 
 
 def _process_gone(pid: int) -> bool:
@@ -341,7 +348,11 @@ class HostedLaunchCustody(LocalSpawner):
             unset = [name for name in json.loads(env[CHILD_ENV_UNSET_ENV]) if name not in env]
             env[CHILD_ENV_UNSET_ENV] = json.dumps(unset)
         if self.capture_stderr:
-            self.stderr_log = _new_stderr_log(str(kwargs.get("session_id") or "session"))
+            # Creating and pruning the log directory is filesystem work; keep
+            # it off the event loop like the Host launch itself.
+            self.stderr_log = await asyncio.to_thread(
+                _new_stderr_log, str(kwargs.get("session_id") or "session"),
+            )
             env[CHILD_STDERR_LOG_ENV] = self.stderr_log
         if kwargs.get("cwd"):
             # Every path handed to the Host is absolute: it resolves them
