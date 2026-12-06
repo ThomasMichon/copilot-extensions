@@ -63,7 +63,9 @@ is bootstrapped automatically if missing; nothing here uses `uvx`/`pipx`.)
 The global `agent-worktrees` binstub also has a first-use provisioning fallback:
 if no runtime slot exists but the installed payload is discoverable, it runs the
 lean `install.{ps1,sh} provision` path and then dispatches. For normal ongoing
-updates, use `agent-worktrees update`; it refreshes payloads and reconciles
+updates, use your harness project's `<repo> update` (for example
+`my-project update`; bare `agent-worktrees update` only when no project
+binstub exists); it refreshes payloads and reconciles
 runtimes rather than requiring hand-run `copilot plugin update` plus init.
 
 For an isolated native plugin installation, carry its owning `COPILOT_HOME`

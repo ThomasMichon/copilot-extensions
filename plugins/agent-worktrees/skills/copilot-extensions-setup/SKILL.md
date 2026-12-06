@@ -226,8 +226,9 @@ export PATH="$HOME/.local/bin:$PATH"                   # Linux
 The global `agent-worktrees` binstub resolves the runtime through the
 `current-version` marker (falling back to the newest installed slot). If no slot
 exists but the payload is discoverable, it runs the lean `install.{ps1,sh}
-provision` path on first use. For normal updates, run
-`agent-worktrees update`: <!-- marketplace-isolation: allow deployment-management -->
+provision` path on first use. For normal updates, run the harness project's
+`<repo> update` (for example `my-project update`; bare `agent-worktrees update` <!-- marketplace-isolation: allow deployment-management -->
+only when no project binstub exists):
 it refreshes payloads, reconciles runtimes, and fast-forwards managed anchors.
 
 ---

@@ -2154,8 +2154,10 @@ The classification identifies an error class, not the process holding a file.
 
 On Windows, an already-installed payload's update also observes completed write
 bytes from its existing strict containment Job. Useful silent copying may renew
-the unchanged 120-second quiet allowance; reads, CPU use and unchanged counters
-cannot. The 240-second target budget remains absolute, with its existing
+the unchanged 600-second quiet allowance; reads, CPU use and unchanged counters
+cannot. The quiet allowance covers Copilot's read-only fingerprint, copy and
+hash passes over a large payload before it writes. The 1200-second target
+budget remains absolute, with its existing
 process-tree cleanup reserve. Accounting failure stops acquisition after strict
 settlement and never licenses a retry. Default installer, activation-preserving
 install and POSIX observation are unchanged. Write activity does not establish
