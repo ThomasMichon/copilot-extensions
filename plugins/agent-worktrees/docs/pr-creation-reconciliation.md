@@ -22,12 +22,41 @@ Old executables strictly reject the new arguments; do not retry an effectful
 invocation with guessed legacy syntax.
 
 Existing numbered abandonment and `--creation` cancellation are unchanged.
-This provider-first expansion does not activate a caller, update an installation
-or authorize a live recovery. No old syntax is retired. Compatible readers
+This expansion does not update an installation or authorize a live recovery.
+No old syntax is retired. Compatible readers
 preserve the additive string receipt through the existing serialization owner.
 A rollback that loses it loses reconciliation proof; retain the record and
 select a capable runtime through an independently authorized update, rather
 than fabricate provider state or force finalization.
+
+## Resident operation boundary
+
+The local-disposition CLI sends the complete confirmation through the existing
+resident `tracking_write` transport. The executing owner must advertise
+`pr_creation_disposition` version 1 and completion-wait version 1. Its request
+schema is `agent-worktrees.pr-creation-disposition`, version 1, independent of
+the package version and of the durable retirement receipt contract.
+A missing or incompatible owner refuses this command without running a
+caller-side writer. Other commands keep their own compatibility contracts.
+No old-owner request is sent merely to discover unsupported semantics.
+Implicit worktree selection reads an existing native record; it does not
+adopt an untracked checkout before contacting that owner.
+
+The receiver selects its project in context-local state, reloads the selected
+configuration and runs the existing reconciliation owner through receipt
+settlement. Caller attribution is explicit request data, not the daemon's
+session identity or a permission grant. Ownership, incarnation, revision,
+source and provider checks remain receiving-side requirements.
+Loss of the client reply does not cancel accepted work or trigger a direct
+retry. Retain the original confirmation and inspect its exact receipt; a
+matching completed confirmation remains an idempotent read.
+
+Successful settlement notifies the existing resident status cache before the
+reply. This is advisory invalidation, not proof of transactional DB/cache
+publication. The creation command still lacks a complete daemon-owned
+operation, and historical admission and accepted remote-effect settlement
+remain unsupported. This finite consumer migration does not clear those gates
+or make the draft safe to adopt.
 
 ## Prerequisites and scope
 
@@ -472,12 +501,17 @@ acquisition, physical GitHub endpoint aliases, nonblocking completion admission,
 differently named foreign forks and retained-history routing. The lane also
 owns `test_pr_fork_source.py`, the retirement and physical-admission refusal
 controls in `test_pr_creation_reconcile.py` and `test_pr_legacy_admission.py`,
+the resident transport controls in `test_pr_creation_reconcile_daemon.py`,
 the exact-head provider controls in `test_github_head_reconciliation.py`, and
 the four creation/review consumer files named in the selector.
 The native frontend's capability/forwarding controls live in
 `agent-pull-requests/tests/test_native_foreign_source.py`; they require no forge
 or installed-runtime mutation. Local focused runs retain the existing
 30-second item and 300-second suite bounds.
+The retirement CLI controls use a disposable loopback resident rather than a
+caller-side fallback. Separate wire controls prove missing/older-owner refusal,
+concurrent project isolation and late completion after reply loss. They do
+not start an installed monitor or qualify historical publisher exclusion.
 `TestMissingTerminalReceipt` similarly requires all three ordered stages for
 each selected finalized/archived variant: preparation, conclusion and retry
 with renewed missing-source qualification.

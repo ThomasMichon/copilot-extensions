@@ -235,6 +235,7 @@ _VERB_MODULES: tuple[str, ...] = (
     "agent_worktrees.launch_recovery_store",
     "agent_worktrees.launch_execution_permit",
     "agent_worktrees.launch_permit_recovery_intent",
+    "agent_worktrees.pr_creation_disposition",
 )
 
 # Finite native boundaries need only their canonical writer, not every CLI verb.

@@ -354,10 +354,13 @@ def reconcile(
     worktree_id: str, config: cfg.Config, *, creation_id: str,
     expected_revision: int | None, expected_head: str, merged_pr: int | None,
     reason: str, confirm: bool,
+    actor: str | None = None,
 ) -> dict[str, Any]:
     base: dict[str, Any] = {"success": False, "worktree_id": worktree_id, "contract": CONTRACT}
     if not reason.strip():
         return {**base, "error": "A specific --reason is required."}
+    if actor is not None and (not isinstance(actor, str) or not actor.strip() or "\0" in actor):
+        return {**base, "error": "Invalid reconciliation actor."}
     if not confirm:
         return {**base, "needs_confirm": True, "error": (
             "Retain or resume useful work first. This operation retires only an exact "
@@ -428,7 +431,7 @@ def reconcile(
                     current.creation = {
                         **current.creation, "recovery_contract": CONTRACT,
                         "recovery_reason": reason.strip(), "recovery_at": at,
-                        "recovery_actor": os.environ.get("COPILOT_AGENT_SESSION_ID") or f"user:{getpass.getuser()}",
+                        "recovery_actor": actor or os.environ.get("COPILOT_AGENT_SESSION_ID") or f"user:{getpass.getuser()}",
                         "recovery_revision": str(expected_revision), "recovery_head": head,
                         "recovery_upstream": f"{repo.remote}/{repo.default_branch}",
                         "recovery_merged_pr": str(merged_pr or ""),

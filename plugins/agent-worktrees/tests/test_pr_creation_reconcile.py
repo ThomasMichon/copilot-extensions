@@ -36,7 +36,7 @@ snapshot = cast(Callable[[Path], tuple[str, bytes, str, str]], source_snapshot)
 @pytest.fixture
 def pr_repo(
     pr_repo: tuple[cfg.Config, str, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> tuple[cfg.Config, str, Path, Path]:
+) -> Iterator[tuple[cfg.Config, str, Path, Path]]:
     config, wid, wt, remote = pr_repo
     project = tmp_path / "project"
     project.mkdir()
@@ -46,7 +46,17 @@ def pr_repo(
     monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: ledger)
     config = replace(config, platform=detect_platform())
     monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
-    return config, wid, wt, remote
+    from agent_worktrees import pr_creation_disposition, status_monitor_runtime, tracking_write
+
+    server = tracking_write.start_server(tracking_write.compute)
+    server.start()
+    try:
+        endpoint = tracking_write.rendezvous_fields(server)
+        monkeypatch.setattr(pr_creation_disposition, "_read_owner", lambda: endpoint)
+        monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: False)
+        yield config, wid, wt, remote
+    finally:
+        server.close()
 
 
 def selected(record: tracking.WorktreeRecord) -> tracking.PRRecord:
@@ -751,10 +761,12 @@ def test_unconfirmed_reconciliation_does_not_read_the_record(monkeypatch: pytest
     ["--merged-pr", "0"],
 ])
 def test_invalid_local_selector_never_falls_through_to_provider_abandon(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], options: list[str]) -> None:
-    from agent_worktrees import config, pr_ops, worktree_identity
+    from agent_worktrees import config, pr_creation_disposition, pr_ops, status_monitor_runtime, worktree_identity
     from agent_worktrees.pr_state_cli import cmd_pr_abandon
 
-    monkeypatch.setattr(config, "load_config", lambda *a: SimpleNamespace())
+    monkeypatch.setattr(config, "load_config", lambda *a: SimpleNamespace(repo_name="fixture"))
+    monkeypatch.setattr(pr_creation_disposition, "_read_owner", lambda: None)
+    monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: False)
     monkeypatch.setattr(worktree_identity, "_infer_worktree_id", lambda wid, config: wid)
     monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda wid: wid)
     monkeypatch.setattr(pr_ops, "abandon_pr", lambda *a, **k: pytest.fail("unintended provider abandonment"))

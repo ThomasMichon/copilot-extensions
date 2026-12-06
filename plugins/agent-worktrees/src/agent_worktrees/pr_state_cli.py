@@ -283,18 +283,22 @@ def cmd_pr_abandon(args: argparse.Namespace) -> int:
         if use_json:
             return output._json_error(str(e))
         raise
-    worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
+    if getattr(args, "reconcile_creation", None) is not None:
+        from .pr_creation_disposition import invocation_id
+        worktree_id = invocation_id(args.worktree_id, config)
+    else:
+        worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
         return _failure(msg, use_json)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     if getattr(args, "reconcile_creation", None) is not None:
-        from .pr_creation_reconcile import reconcile
+        from .pr_creation_disposition import request
         if getattr(args, "repo", None):
             return _failure("Legacy reconciliation does not accept a target override.", use_json)
-        result = reconcile(
-            worktree_id, config, creation_id=args.reconcile_creation,
+        result = request(
+            worktree_id, config, config_path=args.config, creation_id=args.reconcile_creation,
             expected_revision=args.expected_revision, expected_head=args.expected_head or "",
             merged_pr=args.merged_pr, reason=args.reason, confirm=args.confirm,
         )
