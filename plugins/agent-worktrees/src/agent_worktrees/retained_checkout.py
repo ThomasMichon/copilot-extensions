@@ -5,8 +5,13 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import config as cfg, git_ops
+
+if TYPE_CHECKING:
+    from .tracking import WorktreeRecord
+    from .tracking_claims import ClaimRef
 
 
 def _git(directory: Path, *args: str) -> str:
@@ -106,7 +111,9 @@ def _require_linked_checkout(checkout: Path, anchor: Path) -> str:
     return head
 
 
-def _receiving_repo(record, config, *, retired: bool = False):
+def _receiving_repo(
+    record: WorktreeRecord, config: cfg.Config, *, retired: bool = False,
+) -> cfg.RepoConfig | None:
     """The receiving repo when *record* is its actual local ledger, else ``None``.
 
     *retired* proves the same ledger membership for a checkout that no longer
@@ -154,7 +161,7 @@ def _receiving_repo(record, config, *, retired: bool = False):
     return repo
 
 
-def _local_head(record, config) -> str | None:
+def _local_head(record: WorktreeRecord, config: cfg.Config) -> str | None:
     """Prove a retained local checkout without consulting machine topology."""
     try:
         repo = _receiving_repo(record, config)
@@ -170,12 +177,12 @@ def _local_head(record, config) -> str | None:
         return None
 
 
-def is_local(record, config) -> bool:
+def is_local(record: WorktreeRecord, config: cfg.Config) -> bool:
     """Prove receiving-store membership, independent of the current branch."""
     return _local_head(record, config) is not None
 
 
-def recorded_branch_matches(record, config) -> bool | None:
+def recorded_branch_matches(record: WorktreeRecord, config: cfg.Config) -> bool | None:
     """Separate branch-sensitive custody from ordinary local entry."""
     if record.worktree_id == "@anchor":
         return None
@@ -185,7 +192,7 @@ def recorded_branch_matches(record, config) -> bool | None:
     return bool(record.branch) and head == f"ref: refs/heads/{record.branch}"
 
 
-def matches(record, config) -> bool:
+def matches(record: WorktreeRecord, config: cfg.Config) -> bool:
     """Prove an original managed checkout outside today's allocation root."""
     if Path(record.worktree_path).name != record.worktree_id or not is_local(record, config):
         return False
@@ -204,7 +211,7 @@ def _within(path: Path, root: Path) -> bool:
         return False
 
 
-def retired_matches(record, config) -> bool:
+def retired_matches(record: WorktreeRecord, config: cfg.Config) -> bool:
     """Prove an original checkout outside today's root that is already gone.
 
     After a ``worktree_root`` relocation, a record's original checkout can be
@@ -237,11 +244,13 @@ def retired_matches(record, config) -> bool:
         return False
 
 
-def resolve_owner(ref, config, *, child=None) -> Path | None:
+def resolve_owner(
+    ref: ClaimRef | None, config: cfg.Config, *, child: WorktreeRecord | None = None,
+) -> Path | None:
     """Resolve an original qualified owner through its actual local ledger."""
     from . import execution_spaces, tracking
 
-    if ref is None or not ref.is_qualified:
+    if ref is None or not ref.is_qualified or ref.project is None:
         return None
     if (
         not cfg._PROJECT_NAME_RE.fullmatch(ref.project)

@@ -32,7 +32,7 @@ from .config import Config
 from .pr_ops import _reconcile_active_pr
 
 
-def tracked_pr_slug(pr, fallback: str = "", api_base: str = "") -> str | None:
+def tracked_pr_slug(pr: tracking.PRRecord, fallback: str = "", api_base: str = "") -> str | None:
     """The hosting ``owner/name`` a tracked PR lives in: ``pr.repo``, else *fallback*
     (the worktree record's own ``repo``).
 
@@ -66,7 +66,9 @@ def tracked_pr_slug(pr, fallback: str = "", api_base: str = "") -> str | None:
     return _repo_slug_from_pr_url(url, api_base) or slug or None
 
 
-def live_target_repo(active, record, prcfg) -> str:
+def live_target_repo(
+    active: tracking.PRRecord, record: tracking.WorktreeRecord | None, prcfg: object,
+) -> str:
     """The repository slug a live read of *active* uses: the tracked-PR
     resolution when it resolves, else the recorded repo as before."""
     fallback = (getattr(record, "repo", "") if record else "") or ""

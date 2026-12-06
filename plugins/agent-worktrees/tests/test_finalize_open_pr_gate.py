@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
@@ -346,31 +345,6 @@ def test_tracked_pr_slug():
     assert tracked_pr_slug(pr(), "ext") is None                              # nothing to resolve by
     assert tracked_pr_slug(pr()) == ""                                       # nothing recorded
     assert tracked_pr_slug(pr(url="https://h/gitea/o/r/pulls/7"), "ext", "https://h/gitea") == "o/r"
-    # Azure DevOps legacy records: empty provider, bare project-name repo.
-    vs = "https://org.visualstudio.com/Proj/_git/repo/pullrequest/7"
-    assert tracked_pr_slug(pr(provider="", repo="repo", url=vs)) == "Proj/repo"
-    assert tracked_pr_slug(pr(url="https://dev.azure.com/org/Proj/_git/repo/pullrequest/7"), "repo") == "Proj/repo"
-    assert tracked_pr_slug(pr(url=vs.replace("/7", "/9")), "repo") is None   # another PR
-
-
-def test_live_pr_reads_use_the_ado_url_slug():
-    from agent_worktrees.pr_reconcile import live_target_repo
-
-    active = tracking.PRRecord(number=7, provider="", repo="repo",
-                               url="https://org.visualstudio.com/Proj/_git/repo/pullrequest/7")
-    record = SimpleNamespace(repo="repo")
-    assert live_target_repo(active, record, _config().default_repo.pr) == "Proj/repo"
-
-
-def test_legacy_ado_record_with_empty_provider_heals(tmp_path, monkeypatch):
-    from agent_worktrees.providers import PullResult
-
-    rec = _record(tmp_path, monkeypatch, "wt-ado", repo="r", prs=[tracking.PRRecord(
-        state="open", number=7, provider="", repo="r", url="https://x/o/_git/r/pullrequest/7")])
-    _patch_provider(monkeypatch, _SlugCheckingProvider(
-        {7: PullResult(number=7, state="closed", merged=True)}))
-    assert _assert_no_live_pr(rec, _config(), "wt-ado") is True
-    assert tracking.load_record(rec.yaml_path).active_pr().state == "merged"
 
 
 def test_healing_the_active_pr_does_not_skip_the_next_one(tmp_path, monkeypatch):

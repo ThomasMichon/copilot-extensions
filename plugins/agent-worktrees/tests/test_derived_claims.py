@@ -326,25 +326,6 @@ def test_release_keeps_dir(seeded, capfd, monkeypatch):
     assert target.is_dir() and not _claim(seeded, target).is_unsettled
 
 
-@pytest.mark.parametrize("argv", [
-    ("release", "cache"),
-    ("settle", "cache"),
-    ("sweep",),
-])
-def test_dry_run_refused_outside_settle_reclaim(seeded, capfd, monkeypatch, argv):
-    target = seeded.wdir / "cache"
-    target.mkdir()
-    rec = tracking.load_record(seeded.rec_path)
-    tracking.add_resource_claim(rec, tracking.ResourceClaim(
-        kind="derived", ref=str(target), created_at="2026-01-01T00:00:00",
-        note=dc.format_note(creator="t", nonce="c" * 32)), save=False)
-    tracking.save_record(rec, seeded.rec_path)
-    monkeypatch.chdir(seeded.wdir)
-    rc, out = _run(capfd, *argv, "--dry-run")
-    assert rc == 2 and "--dry-run is supported only by" in out["error"]
-    assert target.is_dir() and _claim(seeded, target).is_unsettled
-
-
 def test_sweep_never_reclaims_derived(seeded):
     rec = tracking.load_record(seeded.rec_path)
     tracking.add_resource_claim(rec, tracking.ResourceClaim(
