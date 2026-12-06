@@ -1421,9 +1421,12 @@ def _build_expected_vendored_tree(dest_lib: Path, *, canonical_root: Path) -> No
     if declared in contract.STANDALONE_PYTHON_ADOPTERS:
         names.update((*contract.PYTHON_FILES, *contract.SUPPORT_FILES))
     if declared in contract.STANDALONE_NATIVE_ADOPTERS:
-        names.update(contract.STANDALONE_NATIVE_FILES)
+        names.update(contract.native_files(canonical_root / declared, canonical_root))
     for name in names:
-        shutil.copyfile(canonical_root / "libs/installer-engine" / name, dest_lib / "scripts" / name)
+        shutil.copyfile(
+            contract.native_source(canonical_root / "libs/installer-engine", name),
+            dest_lib / "scripts" / name,
+        )
 
 
 def test_find_uv_editable_refs_only_returns_escaping_entries_regardless_of_editable(tmp_path: Path) -> None:
@@ -2874,8 +2877,8 @@ def test_materialize_refreshes_owned_driver_copies_before_they_are_consumed(
     source = tmp_path / "source"
     _promotion_installer_source(source, stale=False, consumer_names={"agent-vault"})
     contract = ier
-    names = set((*contract.PYTHON_FILES, *contract.SUPPORT_FILES, *contract.STANDALONE_NATIVE_FILES))
     driver = source / "libs/update-driver"
+    names = set((*contract.PYTHON_FILES, *contract.native_files(driver, source)))
     (driver / "scripts").mkdir(parents=True)
     (driver / "src/update_driver").mkdir(parents=True)
     (driver / "src/update_driver/__init__.py").write_bytes(b"VALUE = 1\n")
@@ -2907,7 +2910,8 @@ def test_materialize_refreshes_owned_driver_copies_before_they_are_consumed(
     if not same_root:
         shutil.copytree(source, candidate)
     log = mm.materialize(candidate, canonical_root=source)
-    assert not any(line.startswith("SKIP") for line in log), log
+    skipped = [line for line in log if line.startswith("SKIP")]
+    assert not skipped, "\n".join(skipped)
     copied = candidate / "plugins/agent-vault/libs/update-driver"
     for name in names:
         assert (copied / "scripts" / name).read_bytes() == before[Path("libs/installer-engine") / name]

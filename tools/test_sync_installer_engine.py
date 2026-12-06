@@ -1247,11 +1247,13 @@ def _promotion_installer_source(
     contract = sync_installer_engine.ier
     _copy_real_installer_engine(root)
     canonical = root / "libs" / "installer-engine"
-    native_extras = {
-        name for names in contract.STANDALONE_NATIVE_EXTRA_FILES.values() for name in names
-    }
-    for name in (*contract.PYTHON_FILES, *sorted(native_extras)):
+    for name in contract.PYTHON_FILES:
         (canonical / name).write_bytes((REPO / "libs" / "installer-engine" / name).read_bytes())
+    # Native aliases can create another registered adopter's source directory.
+    for plugin in contract.ADOPTERS:
+        scripts = root / "plugins" / plugin / "scripts"
+        if scripts.is_dir():
+            _write_canonical_refs(scripts)
     consumers = {root / "plugins" / name for name in (*contract.ADOPTERS, *contract.PYTHON_ADOPTERS)}
     consumers.update(root / name for name in (
         *contract.STANDALONE_PYTHON_ADOPTERS, *contract.STANDALONE_NATIVE_ADOPTERS,
