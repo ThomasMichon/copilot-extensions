@@ -984,6 +984,39 @@ def test_a_remote_source_chosen_by_marker_for_a_carried_project_omits_only_that_
     assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
 
 
+@pytest.mark.parametrize("owner", ["application", "sibling"])
+def test_a_marker_list_mixing_a_local_path_and_a_remote_source_omits_only_that_application(
+    candidate: Path, owner: str,
+) -> None:
+    mixed = (
+        '[{{path = "{path}", marker = "sys_platform == \'win32\'"}}, '
+        '{{git = "https://example.invalid/pkg.git", marker = "sys_platform != \'win32\'"}}]'
+    )
+    plugin = _add_plugin_application(candidate)
+    if owner == "application":
+        _plugin_sibling(candidate)
+        _require(plugin, "agent-sibling")
+        manifest = plugin / "pyproject.toml"
+        manifest.write_text(manifest.read_text().replace(
+            'alpha-lib = {path = "libs/alpha"}',
+            f'alpha-lib = {{path = "libs/alpha"}}\nagent-sibling = {mixed.format(path="libs/alpha")}',
+        ))
+        named, owning = "agent-sibling", "agent-example"
+    else:
+        sibling = _plugin_sibling(candidate, manifest=(
+            f'dependencies = ["gamma-lib"]\n[tool.uv.sources]\ngamma-lib = {mixed.format(path="libs/gamma")}\n'
+        ))
+        _write(sibling, "libs/gamma/pyproject.toml", '[project]\nname = "gamma-lib"\nversion = "1.0"\n')
+        _write(sibling, "libs/gamma/src/gamma_lib/__init__.py", "VALUE = 'gamma'\n")
+        _require(plugin, "agent-sibling")
+        named, owning = "gamma-lib", "agent-sibling"
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OMIT"], report
+    assert f"{named} has marker-specific sources, which {owning} cannot repeat" in next(
+        line for line in report if line.startswith("OMIT")
+    )
+
+
 @pytest.mark.parametrize("entry", ["libs/agent-sibling", "LIBS/agent-sibling/pyproject.toml"])
 def test_a_project_input_that_is_a_directory_or_name_collision_with_a_carried_sibling_omits_only_that_application(
     candidate: Path, entry: str,

@@ -517,7 +517,7 @@ def _carried_sources(
         key = keys.get(name, name)
         mapping = updated.get(key)
         entries = mapping if isinstance(mapping, list) else [mapping]
-        if any(isinstance(entry, dict) and "path" in entry for entry in entries):
+        if entries and all(isinstance(entry, dict) and "path" in entry for entry in entries):
             continue
         chosen = isinstance(mapping, list) or {"marker", "extra", "group"} & set(mapping or {})
         if chosen or (mapping is None and name in closure.conditional):
@@ -679,9 +679,9 @@ def _close_manifest(
         text = _table(text, "dependency-groups", groups)
     if closure.placed:
         mappings = _setting(data, "tool", "uv", "sources")
-        carried = {placed.name for placed in closure.placed}
+        copied = {placed.name for placed in closure.placed}
         kept = [*base, *(item for items in [*extras.values(), *groups.values()] for item in items)]
-        needed = [parsed[0] for item in kept if (parsed := _requirement(item)) and parsed[0] in carried]
+        needed = [parsed[0] for item in kept if (parsed := _requirement(item)) and parsed[0] in copied]
         if (updated := _carried_sources(mappings, needed, closure, root_name)) != mappings:
             text = _table(text, "tool.uv.sources", updated)
         for placed in closure.placed:
