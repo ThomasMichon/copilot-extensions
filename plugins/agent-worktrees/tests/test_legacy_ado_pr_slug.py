@@ -25,6 +25,11 @@ def test_ado_pr_urls_name_the_project_and_repository() -> None:
     assert tracked_pr_slug(_pr(url=_VS.replace("/7", "/9")), "repo") is None  # another PR
 
 
+def test_ado_pr_url_segments_are_decoded_once() -> None:
+    spaced = "https://dev.azure.com/org/My%20Project/_git/my%20repo/pullrequest/7"
+    assert tracked_pr_slug(_pr(url=spaced), "repo") == "My Project/my repo"
+
+
 def test_live_reads_use_the_url_slug() -> None:
     prcfg = cfg.PRConfig(enabled=True, provider="azure-devops")
     assert live_target_repo(_pr(repo="repo", url=_VS), None, prcfg) == "Proj/repo"

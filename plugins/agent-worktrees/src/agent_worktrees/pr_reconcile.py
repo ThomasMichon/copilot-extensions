@@ -59,10 +59,13 @@ def tracked_pr_slug(pr: tracking.PRRecord, fallback: str = "", api_base: str = "
         return None
     # Azure DevOps addresses a repository as ``<project>/_git/<repo>`` under
     # either ``dev.azure.com/<org>`` or ``<org>.visualstudio.com``; its
-    # provider reads ``project/repo``.
+    # provider reads ``project/repo``. URL segments are percent-encoded; the
+    # provider encodes again, so decode them here.
     ado = re.search(r"/([^/]+)/_git/([^/]+)/pullrequest/\d+/?$", url, re.IGNORECASE)
     if ado:
-        return f"{ado.group(1)}/{ado.group(2)}"
+        from urllib.parse import unquote
+
+        return f"{unquote(ado.group(1))}/{unquote(ado.group(2))}"
     return _repo_slug_from_pr_url(url, api_base) or slug or None
 
 
