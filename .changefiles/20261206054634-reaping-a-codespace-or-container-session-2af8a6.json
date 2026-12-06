@@ -1,0 +1,9 @@
+{
+  "comment": "Reaping a CodeSpace or container Session Host now checks the far side's boot id, process start token and session nonce before each signal, and keeps the Host record instead of signalling when that check is inconclusive or names a different process.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
