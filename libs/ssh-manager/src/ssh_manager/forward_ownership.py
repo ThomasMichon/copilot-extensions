@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from collections import Counter
 import contextlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 import re
 import socket
@@ -276,11 +276,16 @@ class ForwardingPlan:
 STRICT = ForwardingPlan(_FAIL_LOUD + _KEEP_FORWARDS)
 
 
+def _folded(effective: Iterable[tuple[str, str]]) -> Iterator[tuple[str, str]]:
+    """``ssh -G`` lines with option names folded, as OpenSSH compares them."""
+    return ((str(key).strip().casefold(), value) for key, value in effective)
+
+
 def _forward_settings(effective: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
     """Every forward setting in ``ssh -G`` output, as a sorted multiset."""
     return tuple(sorted(
         (key, " ".join(value.split()))
-        for key, value in effective if key in _FORWARD_KEYS
+        for key, value in _folded(effective) if key in _FORWARD_KEYS
     ))
 
 
@@ -311,7 +316,7 @@ def _read(host: str, effective: Iterable[tuple[str, str]]) -> _Effective:
     """``ssh -G`` output as folded values and far-side TCP ports bound."""
     values: dict[str, str] = {}
     remote_ports: Counter[int] = Counter()
-    for key, value in effective:
+    for key, value in _folded(effective):
         if key not in _FORWARD_KEYS:
             values.setdefault(key, value.strip().casefold())
             continue

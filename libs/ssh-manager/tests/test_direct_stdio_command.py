@@ -538,3 +538,19 @@ async def test_direct_command_tolerates_non_string_option_keys(tmp_path: Path) -
     with _posix():
         argv, _env = await manager.direct_stdio_command("peer", "copilot --acp")
     assert "ProxyCommand=none" in argv and "42=x" in argv
+
+
+def test_forwarding_helpers_fold_option_names() -> None:
+    """Raw ``ssh -G`` lines are read whatever the case of their option names."""
+    upper = tuple((key.upper(), value) for key, value in _SELF_CONTAINED)
+    bound = ("RemoteForward", "20417 [127.0.0.1]:1")
+    check_effective_launch("peer", (*upper, bound), ["-R 20417:127.0.0.1:9857"])
+    with pytest.raises(ValueError, match="missing -R 20417"):
+        check_effective_launch("peer", upper, ["-R 20417:127.0.0.1:9857"])
+    declared = ("REMOTEFORWARD", "20417 [127.0.0.1]:1")
+    with pytest.raises(ValueError, match="contends"):
+        plan_forwarding("peer", (*upper, declared), ["-R 20417:127.0.0.1:9857"])
+    kept = plan_forwarding("peer", (*upper, ("LocalForward", "7001 [127.0.0.1]:1")), [])
+    assert kept.forwards == (("localforward", "7001 [127.0.0.1]:1"),)
+    with pytest.raises(ValueError, match="clears all forwarding"):
+        plan_forwarding("peer", (("ClearAllForwardings", "yes"),), ["-R 20417:127.0.0.1:1"])

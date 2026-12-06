@@ -6,6 +6,7 @@ import random
 import shutil
 import socket
 import subprocess
+from pathlib import Path
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -94,10 +95,10 @@ _KNOWN_VALID = (
 )
 
 
-def _matches_openssh(spec: str) -> bool:
+def _matches_openssh(spec: str, config: Path) -> bool:
     """Compare the listener read for ``spec`` with ``ssh -G``; False if refused."""
     result = subprocess.run(
-        ["ssh", "-F", "none", "-G", "-R", spec, "peer.invalid"],
+        ["ssh", "-F", str(config), "-G", "-R", spec, "peer.invalid"],
         capture_output=True, text=True, timeout=10, check=False,
         **no_window_kwargs(),
     )
@@ -119,12 +120,14 @@ def _matches_openssh(spec: str) -> bool:
 
 
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="needs an OpenSSH client")
-def test_listener_matches_openssh() -> None:
+def test_listener_matches_openssh(tmp_path: Path) -> None:
     """Whenever OpenSSH accepts a ``-R`` spec, its listener is the one read."""
+    config = tmp_path / "ssh_config"
+    config.write_text("", encoding="utf-8")
     for spec in _KNOWN_VALID:
-        assert _matches_openssh(spec), spec
+        assert _matches_openssh(spec, config), spec
     rng = random.Random(20261206)
     for _ in range(300):
         _matches_openssh(
-            "".join(rng.choice(_PIECES) for _ in range(rng.randrange(1, 8))),
+            "".join(rng.choice(_PIECES) for _ in range(rng.randrange(1, 8))), config,
         )
