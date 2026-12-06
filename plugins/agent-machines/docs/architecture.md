@@ -206,7 +206,7 @@ The internal recognizer can consume an existing captured `LinuxUnitProof`
 without taking a second snapshot; it recognizes those exact captured bytes,
 not another directory generation that temporarily occupies the same path.
 That proof must capture exactly the addressed service and timer, including
-their explicit absence. Refusals preserve a prior mutation as
+their explicit absence. Unsupported tiers refuse explicitly. Refusals preserve a prior mutation as
 `RetirementPartialMutation` rather than claiming that earlier file effects
 were absent.
 

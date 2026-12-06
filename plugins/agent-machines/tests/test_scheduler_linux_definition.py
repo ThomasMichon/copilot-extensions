@@ -134,6 +134,26 @@ def test_existing_proof_refusal_preserves_prior_mutation(
     assert service.read_bytes() == replacement.encode()
 
 
+@pytest.mark.parametrize("mutated", [False, True])
+def test_unsupported_tier_retains_existing_proof_effect_status(tmp_path: Path, mutated: bool) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
+    service, timer = put_units(tmp_path, body)
+    proof = retirement.LinuxUnitProof.capture((service, timer))
+    if mutated:
+        proof.write(service, body)
+    error = retirement.RetirementPartialMutation if mutated else retirement.RetirementRefused
+    with pytest.raises(error, match="unsupported.*tier"):
+        retirement._inspect_linux_definition_proof(
+            "self", Tasks, "unsupported", proof, directory=service.parent, home=tmp_path,
+        )
+
+
+def test_standalone_inspection_refuses_an_unsupported_tier_without_creating_state(tmp_path: Path) -> None:
+    with pytest.raises(retirement.RetirementRefused, match="unsupported.*tier"):
+        retirement.inspect_linux_definition("self", Tasks, "unsupported", home=tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize("present", ["neither", "service", "timer", "both"])
 def test_current_and_partial_definitions(

@@ -460,6 +460,8 @@ def _inspect_linux_definition_proof(
     machine: str | None = None,
 ) -> tuple[bool, Path, str]:
     """Recognize captured service/timer definitions; grant no inactivity proof."""
+    if tier not in tasks.TIER_SPECS:
+        proof._refuse(f"unsupported scheduler tier: {tier}")
     unit = tasks.TIER_SPECS[tier].task_name
     service, timer = directory / f"{unit}.service", directory / f"{unit}.timer"
     if set(proof.files) != {service, timer}:
@@ -507,6 +509,8 @@ def inspect_linux_definition(
     machine: str | None = None,
 ) -> tuple[bool, Path, str]:
     """Recognize captured service/timer definitions; grant no inactivity proof."""
+    if tier not in tasks.TIER_SPECS:
+        raise RetirementRefused(f"unsupported scheduler tier: {tier}")
     directory = _single_linux_unit_directory(tasks, home)
     unit = tasks.TIER_SPECS[tier].task_name
     proof = LinuxUnitProof.capture(tuple(

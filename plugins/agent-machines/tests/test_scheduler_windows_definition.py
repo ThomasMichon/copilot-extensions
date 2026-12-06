@@ -278,6 +278,30 @@ def test_windows_retirement_rechecks_lock_after_definition_inspection(
         admit("self", "sweep", payload("self", "sweep", home=tmp_path), tmp_path)
 
 
+def test_absent_windows_task_still_rechecks_a_new_lock_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_machines import self_update_state
+
+    check = retirement._require_idle_tier_lock
+    lock = self_update_state.lock_path("sweep", tmp_path)
+    first = True
+    monkeypatch.setattr(retirement, "_recorded_pid_alive", lambda pid: True)
+
+    def checked(kind: str, tier: str, home: Path | None) -> None:
+        nonlocal first
+        check(kind, tier, home)
+        if first:
+            first = False
+            lock.parent.mkdir(parents=True)
+            lock.write_bytes(b'{"pid": 42}')
+
+    monkeypatch.setattr(retirement, "_require_idle_tier_lock", checked)
+    with pytest.raises(retirement.RetirementBusy, match="lock is active"):
+        admit("self", "sweep", {"present": False}, tmp_path, expected_user=None)
+    assert lock.read_bytes() == b'{"pid": 42}'
+
+
 @pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("self", "watchdog"), ("fleet", "sweep")])
 def test_current_complete_definition(kind: str, tier: str) -> None:
     evidence = payload(kind, tier)
