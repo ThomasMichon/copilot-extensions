@@ -19,6 +19,13 @@ on:
   pull_request_review:
     types: [submitted, edited, dismissed]
 
+# Coalesce rapid same-head bursts (labels, edits, duplicate review events)
+# before waking downstream workflow_run consumers, while preserving distinct
+# `github.event.before` hints so peers left on a departed head still re-evaluate.
+concurrency:
+  group: pr-signal-${{ github.event.pull_request.number || github.ref }}-${{ github.event.before || 'head' }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:

@@ -7,7 +7,10 @@ without waiting for a real promotion, and the complete list of scheduled
 and reactive automation this repo runs. `CONTRIBUTING.md` owns contributor
 *process* (how to open a PR, the review-verdict waiting loop, documentation
 requirements); this doc owns the *infrastructure* those steps run on top
-of — link here rather than restating any of it.
+of — link here rather than restating any of it. Before adding or changing any
+workflow under `.github/workflows/`, apply
+[GitHub Actions workflow efficiency](patterns/github-actions-workflows.md) and
+run `python tools/check-workflow-hygiene.py`.
 
 ## Branch-only local publication
 

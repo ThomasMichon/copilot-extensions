@@ -14,7 +14,7 @@ name: Stale branch sweep
 on:
   schedule:
     - cron: "30 9 * * 1" # weekly branch sweep; keep its job selector in sync
-    - cron: "17 * * * *" # label-only backstop for suppressed or missed events
+    - cron: "17 */6 * * *" # label-only backstop for suppressed or missed events
   label:
     types: [created, edited]
   workflow_dispatch:

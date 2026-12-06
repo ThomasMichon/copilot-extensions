@@ -52,6 +52,7 @@ agent-hosting policy.
 | **Diagnose** a broken plugin or deploy | the **`copilot-extensions-harness:diagnosing-copilot-extensions`** skill |
 | The **deploy / install contract** | `docs/install-contract.md` |
 | **Declare or install external dependencies** | Seven-day minimum age; `docs/install-contract.md` (*External dependency seasoning*) and `tools/check-dependency-age.py` |
+| **Add or edit a GitHub Actions workflow** | `docs/patterns/github-actions-workflows.md` and `tools/check-workflow-hygiene.py` |
 
 ---
 
@@ -238,8 +239,10 @@ and security.
 Required pull-request CI must remain a fast, change-scoped contract gate; do not
 grow it into the exhaustive portfolio. New subprocess-heavy matrices need a
 focused smoke lane, path gating, and an explicit scheduled/manual full lane.
-Preserve real process boundaries for concurrency tests. `TESTING.md` owns the
-detailed portfolio invariants and execution mechanics.
+Preserve real process boundaries for concurrency tests. Before adding or editing
+any `.github/workflows/*.yml`, apply `docs/patterns/github-actions-workflows.md`
+and run `tools/check-workflow-hygiene.py`. `TESTING.md` owns the detailed
+portfolio invariants and execution mechanics.
 
 ### CLI and Service Contract Evolution
 

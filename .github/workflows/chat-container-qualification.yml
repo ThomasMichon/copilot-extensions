@@ -17,6 +17,10 @@ on:
         required: true
         type: string
 
+concurrency:
+  group: chat-container-qualification-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

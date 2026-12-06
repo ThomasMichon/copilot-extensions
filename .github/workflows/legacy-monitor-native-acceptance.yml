@@ -30,6 +30,10 @@ on:
       - "plugins/agent-worktrees/tests/test_status_monitor_guarded_recovery_native.py"
       - "plugins/agent-worktrees/tests/native_guarded_recovery_provider.py"
 
+concurrency:
+  group: legacy-monitor-native-acceptance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 permissions:
   contents: read
 

@@ -27,6 +27,10 @@ on:
       - "plugins/agent-worktrees/src/agent_worktrees/native_tool_policy.py"
       - "plugins/agent-worktrees/src/agent_worktrees/status_monitor_wake.py"
 
+concurrency:
+  group: prepared-membership-native-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 permissions:
   contents: read
 
