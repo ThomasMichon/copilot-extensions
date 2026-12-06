@@ -436,6 +436,10 @@ def test_native_engine_management_retains_admitted_uv(
     for package in (index, engine):
         (package / "__init__.py").write_text("", encoding="utf-8")
     shutil.copyfile(
+        ROOT / "plugins/agent-index/src/agent_index/index_config.py",
+        index / "index_config.py",
+    )
+    shutil.copyfile(
         ROOT / "plugins/agent-index/src/agent_index/env_resolvers.py",
         index / "env_resolvers.py",
     )

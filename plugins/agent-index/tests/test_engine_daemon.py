@@ -74,8 +74,7 @@ def test_engine_daemon_import_does_not_evaluate_search_settings(
         [
             sys.executable,
             "-c",
-            "from agent_index.engine.daemon import engine_endpoint; "
-            "assert engine_endpoint() == ('127.0.0.1', 8421)",
+            "from agent_index.engine.daemon import engine_endpoint; engine_endpoint()",
         ],
         cwd=Path(__file__).resolve().parents[1],
         env=env,

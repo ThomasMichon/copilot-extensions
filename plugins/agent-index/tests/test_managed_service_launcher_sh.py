@@ -226,6 +226,8 @@ def test_engine_launch_exports_resolved_legacy_port(
     ingress: Ingress, engine_env: str, expected_port: str,
 ) -> None:
     _service, engine, _uv, _publish, environment = ingress
+    environment.pop("AGENT_INDEX_ENGINE_PORT", None)
+    environment.pop("AGENT_INDEX_PORT", None)
     (engine / "engine.env").write_text(engine_env, encoding="utf-8")
 
     result = _launch(engine, "engine", environment)
