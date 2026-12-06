@@ -24,10 +24,11 @@
 #
 # GitHub holds every run that Copilot's own review triggers for Actions
 # approval (the signal, and any workflow_run it would wake), so Copilot's
-# review never reaches this workflow as an event. A five-minute schedule
-# re-evaluates only heads with a review their latest status did not read,
-# or an incomplete status due for a backoff retry; an idle run is one
-# short job.
+# review never reaches this workflow as an event. Every signal run also
+# re-evaluates heads with a review their latest status did not read, or an
+# incomplete status due for a backoff retry. A five-minute schedule does the
+# same as a backstop (GitHub delays or drops scheduled runs under load); an
+# idle scheduled run is one short job.
 #
 # A merged change to `dev`'s CODEOWNERS changes the Maintainer roster for every
 # open PR, so that push re-evaluates every open dev head. A push run uses the
@@ -110,7 +111,7 @@ jobs:
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            const heads = await require("./.github/actions/maintainer-approval.cjs").resolveHeads({ github, context });
+            const heads = await require("./.github/actions/maintainer-approval.cjs").resolveHeads({ github, context, core });
             core.setOutput("heads", JSON.stringify(heads));
 
   evaluate:
