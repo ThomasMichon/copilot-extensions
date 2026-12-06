@@ -172,7 +172,9 @@ imports Manager, acquires a transaction lock or changes policy.
 
 Known legacy global help and the three-/four-row durable-update help are
 recognized independently of package-version ordering. Version output must
-agree with the selected installation. Guarded support additionally requires
+agree with the selected installation. All relevant command headings are counted
+before shape validation, including bare or differently indented duplicates.
+Guarded support additionally requires
 a fixed retained invocation and a complete version-1 ownership reply naming
 that standard root and its default disabled policy. Any explicit local policy
 supersedes standalone observation. Failed, malformed, oversized or ambiguous

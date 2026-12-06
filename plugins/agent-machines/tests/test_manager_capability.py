@@ -82,6 +82,34 @@ def test_unknown_or_ambiguous_help_is_not_legacy_support(text: str) -> None:
         capability._help_protocol(text)
 
 
+@pytest.mark.parametrize("heading", [
+    "  --project NAME       duplicate",
+    "  --project OTHER      conflicting",
+    "  --project",
+    "  doctor",
+    "  setup",
+    "  self-install",
+    "  projects",
+    "  repos",
+    "  worktrees",
+    "  update",
+    "  automatic-updates",
+    "  automatic-updates   ",
+    "    doctor            conflicting indentation",
+    "doctor                conflicting indentation",
+])
+def test_all_duplicate_command_headings_refuse_before_ownership_probe(
+    manager_home: Path, heading: str,
+) -> None:
+    install(manager_home, retained=True)
+    runner = ProtocolRunner(
+        manager_selection.read_manager_selection(manager_home), CURRENT_HELP + heading + "\n",
+    )
+    with pytest.raises(capability.ManagerCapabilityRefused, match="ambiguous"):
+        capability.negotiate_manager_capability(runner=runner, home=manager_home)
+    assert runner.calls == [["--version"], ["--help"]]
+
+
 @pytest.mark.parametrize("entry", [
     "",
     "Bare interactive entry opens Worktrees for one ready project, or Setup / Doctor.",

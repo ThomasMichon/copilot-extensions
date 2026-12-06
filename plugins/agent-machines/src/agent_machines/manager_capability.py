@@ -83,6 +83,11 @@ def _probe(
     return result.stdout
 
 
+def _command_rows(lines: list[str], name: str) -> list[str]:
+    heading = re.compile(rf"^[ \t]*{re.escape(name)}(?:[ \t]|$)")
+    return [line for line in lines if heading.match(line)]
+
+
 def _help_protocol(text: str) -> ManagerProtocol:
     lines = text.splitlines()
     known_entry = (
@@ -97,15 +102,24 @@ def _help_protocol(text: str) -> ManagerProtocol:
         or lines[0] != "usage: worktree-manager [--version] [--help] <command>"
         or "commands:" not in lines
         or not known_entry
-        or not re.search(r"(?m)^  --project NAME[ \t]+\S", text)
     ):
         raise ManagerCapabilityRefused("Manager global --help is not a known read-only protocol")
+    projects = _command_rows(lines, "--project")
+    if len(projects) != 1 or not re.fullmatch(r"  --project NAME[ \t]+\S.*", projects[0]):
+        raise ManagerCapabilityRefused("ambiguous Manager global --help entry: --project")
     for name in ("doctor", "setup", "self-install", "projects", "repos", "worktrees"):
-        if len(re.findall(rf"(?m)^  {re.escape(name)}[ \t]+\S", text)) != 1:
+        rows = _command_rows(lines, name)
+        if len(rows) != 1 or not re.fullmatch(rf"  {re.escape(name)}[ \t]+\S.*", rows[0]):
             raise ManagerCapabilityRefused(f"ambiguous Manager global --help entry: {name}")
-    updates = re.findall(r"(?m)^  update[ \t]+(\S.*)$", text)
-    single_update = len(updates) == 1 and bool(
-        re.search(r"(?m)^  update[ \t]{2,}[A-Za-z].*$", text)
+    update_rows = _command_rows(lines, "update")
+    updates: list[str] = []
+    for row in update_rows:
+        match = re.fullmatch(r"  update[ \t]+(\S.*)", row)
+        if match is None:
+            raise ManagerCapabilityRefused("ambiguous Manager global --help entry: update")
+        updates.append(match.group(1))
+    single_update = len(update_rows) == 1 and bool(
+        re.fullmatch(r"  update[ \t]{2,}[A-Za-z].*", update_rows[0])
     )
     durable_prefixes = (
         "[--wait|--detach|--supervised-debug]  ",
@@ -118,8 +132,8 @@ def _help_protocol(text: str) -> ManagerProtocol:
     )
     if not single_update and not known_durable:
         raise ManagerCapabilityRefused("ambiguous Manager global --help entry: update")
-    automatic = re.findall(r"(?m)^  automatic-updates[ \t]+\S", text)
-    if len(automatic) == 1:
+    automatic = _command_rows(lines, "automatic-updates")
+    if len(automatic) == 1 and re.fullmatch(r"  automatic-updates[ \t]+\S.*", automatic[0]):
         return "guarded"
     if automatic or "automatic-updates" in text:
         raise ManagerCapabilityRefused("ambiguous Manager automatic-update capability")
