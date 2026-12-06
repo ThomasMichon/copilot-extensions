@@ -302,7 +302,12 @@ scan, or mux probe. Cold and stale reads schedule one owned refresh and return
 promptly; the rendering target is under two wall seconds including
 serialization. Existing group/row and in-memory Bridge session linkage shapes
 are preserved. Unversioned cold requests still await the first unclassified
-crawl, preserving old clients' inventory semantics.
+crawl, preserving old clients' inventory semantics. Ordinary non-render
+listings, including the target inventory behind `agent-bridge list`, also
+schedule that same owned refresh when a source is stale or failed, without
+waiting for it. They share its single-flight holder, freshness window and
+retry spacing below, so repeated listings never start overlapping source
+reads. Restored (captured) caches never schedule one.
 
 The additive `discovery` envelope distinguishes freshness (`fresh`, `stale`,
 `unknown`, `unavailable`), completeness (`complete`, `incomplete`, `unknown`),
