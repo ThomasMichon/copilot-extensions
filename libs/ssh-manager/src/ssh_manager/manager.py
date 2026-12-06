@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import subprocess
 import time
@@ -32,7 +33,7 @@ from .platform import (
 )
 from .process import PROCESS_CLEANUP_TIMEOUT, TERMINATE_GRACE, terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess
-from .self_contained_launch import cwd_independent, self_contained_launch
+from .self_contained_launch import self_contained_launch
 
 log = logging.getLogger("ssh-manager")
 
@@ -680,6 +681,7 @@ class ConnectionManager:
         remote_cmd: str,
         *,
         port_forwards: Sequence[str] = (),
+        cwd: str | os.PathLike[str] | None = None,
     ) -> tuple[list[str], dict[str, str] | None]:
         """Argv and env for a self-contained stdio SSH client owned elsewhere.
 
@@ -688,9 +690,11 @@ class ConnectionManager:
         owner such as a session host keeps it alive across
         :meth:`disconnect_all`. ``remote_cmd`` follows the destination after
         ``--``, so OpenSSH never reads it as client options, and
-        ``RemoteCommand=none`` overrides a profile ``RemoteCommand``. Relative
-        file paths are made absolute (see
-        :func:`~ssh_manager.self_contained_launch.cwd_independent`).
+        ``RemoteCommand=none`` overrides a profile ``RemoteCommand``. The
+        owner must spawn the command in ``cwd`` (default: the current
+        directory at this call): every ``ssh -G`` check runs there, so
+        relative paths in the command line or configuration name the same
+        files when the client starts.
 
         ``port_forwards`` is deliberately narrow: each must be a loopback TCP
         remote forward, ``-R [bind:]port:host:port`` with an optional
@@ -741,14 +745,14 @@ class ConnectionManager:
         # Checks the requests against the connection's reserved ports; the
         # launch adds them only after resolving the profile's own forwards.
         owned_forward_args(host, info.port_forwards, port_forwards)
-        config = cwd_independent(info.config)
+        config = info.config
         args = self._base_ssh_args(config)
         # A profile RemoteCommand would make OpenSSH refuse ``remote_cmd``.
         args[1:1] = [*MULTIPLEX_OFF_OPTIONS, "-o", "RemoteCommand=none"]
         args.extend(["--", config.ssh_target, remote_cmd])
         return await self_contained_launch(
             host, args, config, info.env, port_forwards,
-            socket_dir=self._platform.socket_dir,
+            socket_dir=self._platform.socket_dir, cwd=cwd,
         )
 
     async def close_stdio_channel(

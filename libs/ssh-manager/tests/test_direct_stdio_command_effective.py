@@ -35,7 +35,7 @@ def _manager(tmp_path: Path, profile: str, **config: Any) -> ConnectionManager:
     manager = ConnectionManager(platform=platform)
     manager._connections["peer"] = ConnectionInfo(
         host="peer",
-        config=SSHConfig(host_alias="peer", config_file=str(path), **config),
+        config=SSHConfig(host_alias="peer", **{"config_file": str(path), **config}),
         socket_path=tmp_path / "master.sock",
         master_process=None,
         platform=platform,
@@ -260,3 +260,20 @@ async def test_profile_remote_command_never_replaces_the_session_command(
         **no_window_kwargs(),
     )
     assert "Cannot execute command-line and remote command" in refused.stderr
+
+
+@pytest.mark.asyncio
+async def test_relative_paths_resolve_in_the_spawn_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relative ``-F`` file, used by every jump-hop check too, is read in ``cwd``."""
+    profile = "  ProxyJump hop\nHost hop\n  HostName 127.0.0.1\n"
+    manager = _manager(tmp_path, profile, config_file="ssh_config")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    with patch("ssh_manager.proxy._is_windows", return_value=False):
+        argv, _ = await manager.direct_stdio_command("peer", "true", cwd=tmp_path)
+        assert argv[argv.index("-F") + 1] == "ssh_config"
+        with pytest.raises(ValueError, match="Cannot verify"):
+            await manager.direct_stdio_command("peer", "true")

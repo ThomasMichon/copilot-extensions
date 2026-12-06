@@ -32,7 +32,6 @@ refused with :class:`ProxiedRouteUnsupportedError`; an explicit
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -50,69 +49,6 @@ from .proxy_jump import _MAX_JUMPS, _parse_jump, expand_proxy_tokens
 _RESOLVE_TIMEOUT_SECONDS = 15.0
 
 
-# Options whose values OpenSSH reads as file paths relative to the working
-# directory; the known-hosts options take several, separated by blanks.
-_PATH_OPTIONS = frozenset({
-    "certificatefile", "globalknownhostsfile", "identityagent", "identityfile",
-    "pkcs11provider", "revokedhostkeys", "securitykeyprovider",
-    "userknownhostsfile", "xauthlocation",
-})
-_MULTI_PATH_OPTIONS = frozenset({"globalknownhostsfile", "userknownhostsfile"})
-
-
-def _anchor(path: str, *, tilde: bool = True) -> str:
-    """``path`` made absolute, unless OpenSSH reads it without the directory.
-
-    Kept: ``none``, absolute paths, and -- where OpenSSH expands them --
-    a leading ``~``, ``%`` token, ``$`` variable or ``SSH_AUTH_SOCK``.
-    """
-    if path.casefold() == "none" or os.path.isabs(path):
-        return path
-    if tilde and (path.startswith(("~", "%", "$")) or path == "SSH_AUTH_SOCK"):
-        return path
-    return os.path.abspath(path)
-
-
-def cwd_independent(config: SSHConfig) -> SSHConfig:
-    """``config`` with relative file paths made absolute.
-
-    A self-contained command line is run later by another process, possibly
-    from another directory, so a relative path would name a different file
-    there than the one ``ssh -G`` verified. This covers the ``-F`` config file,
-    the ``-i`` identity file and path-valued ``extra_options`` (identity,
-    certificate, known-hosts, agent and provider files). OpenSSH reads a
-    ``-F`` path literally, so a leading ``~`` there is relative. Raises
-    ``ValueError`` -- without echoing the value -- for a quoted path-valued
-    option, which cannot be rewritten safely.
-    """
-    options: dict[str, str] = {}
-    for key, value in config.extra_options.items():
-        name = str(key).strip().casefold()
-        text = str(value)
-        if name in _PATH_OPTIONS:
-            if '"' in text or "'" in text:
-                raise ValueError(
-                    f"A path-valued SSH option for {config.host_alias} is quoted; "
-                    "a self-contained command cannot make it independent of the "
-                    "working directory"
-                )
-            if name in _MULTI_PATH_OPTIONS:
-                text = " ".join(_anchor(word) for word in text.split())
-            else:
-                text = _anchor(text.strip())
-        options[key] = text
-    config_file = config.config_file
-    identity_file = config.identity_file
-    return dataclasses.replace(
-        config,
-        config_file=None if config_file is None else _anchor(
-            os.fspath(config_file), tilde=False,
-        ),
-        identity_file=None if identity_file is None else _anchor(os.fspath(identity_file)),
-        extra_options=options,
-    )
-
-
 class ProxiedRouteUnsupportedError(ValueError):
     """A Windows route needs a proxy broker that a self-contained client lacks."""
 
@@ -125,8 +61,14 @@ async def self_contained_launch(
     requested: Sequence[str],
     *,
     socket_dir: str | os.PathLike[str],
+    cwd: str | os.PathLike[str] | None = None,
 ) -> tuple[list[str], dict[str, str] | None]:
     """Final argv and env for a self-contained client, verified by ``ssh -G``.
+
+    Every resolution runs in ``cwd`` (default: the current directory), so
+    relative paths in the command line or the configuration (``-F``,
+    ``IdentityFile``, ``ControlPath``, ...) are read where the client will be
+    spawned; the caller must spawn it there.
 
     ``args`` is the client command line without the ``requested`` forwards
     (each ``"-R <spec>"``). A first resolution of it shows the forwards its
@@ -143,13 +85,16 @@ async def self_contained_launch(
     Windows, a route through a ``ProxyCommand`` or ``ProxyJump`` raises
     :class:`ProxiedRouteUnsupportedError`.
     """
+    where = os.fspath(cwd) if cwd is not None else os.getcwd()
     try:
         argv, env = await _proxy.unbrokered_ssh_launch(args, config, environment)
-        plan = plan_forwarding(host, await _resolve(argv, env), requested)
+        plan = plan_forwarding(host, await _resolve(argv, env, where), requested)
         argv[1:1] = [*plan.options, *(word for fwd in requested for word in fwd.split())]
-        effective = await _resolve(argv, env)
+        effective = await _resolve(argv, env, where)
         _check_windows_route(host, effective)
-        await _check_jump_hosts(host, effective, argv, env, config.host_alias, socket_dir)
+        await _check_jump_hosts(
+            host, effective, argv, env, config.host_alias, socket_dir, cwd=where,
+        )
     except SSHProfileResolutionError:
         raise ValueError(
             f"Cannot verify the effective SSH configuration for {host}"
@@ -163,10 +108,11 @@ async def self_contained_launch(
 
 
 async def _resolve(
-    argv: Sequence[str], env: Mapping[str, str] | None,
+    argv: Sequence[str], env: Mapping[str, str] | None, cwd: str,
 ) -> tuple[tuple[str, str], ...]:
     return await asyncio.to_thread(
         resolve_effective_config, argv, env=env, timeout=_RESOLVE_TIMEOUT_SECONDS,
+        cwd=cwd,
     )
 
 
@@ -220,8 +166,11 @@ def _real(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
-def _inside(control_path: str | None, socket_dir: str) -> bool:
+def _inside(control_path: str | None, socket_dir: str, cwd: str | None = None) -> bool:
     """Whether ``control_path`` names a socket in ``socket_dir``.
+
+    A relative ``control_path`` is read from ``cwd`` (default: the current
+    directory), where the client runs.
 
     ``ssh -G`` prints the path with its tokens expanded. The complete path is
     resolved first, so a literal ``%`` or a symlinked directory cannot hide
@@ -231,6 +180,8 @@ def _inside(control_path: str | None, socket_dir: str) -> bool:
     if control_path is None or control_path.casefold() == "none":
         return False
     path = os.path.expanduser(control_path)
+    if cwd is not None:
+        path = os.path.join(cwd, path)
     while True:
         try:
             if os.path.commonpath([_real(path), socket_dir]) == socket_dir:
@@ -250,6 +201,8 @@ async def _check_jump_hosts(
     env: Mapping[str, str] | None,
     alias: str,
     socket_dir: str | os.PathLike[str],
+    *,
+    cwd: str,
 ) -> None:
     """Refuse a ``ProxyJump`` hop whose ControlPath lies in ``socket_dir``.
 
@@ -284,8 +237,8 @@ async def _check_jump_hosts(
             words.extend(["-F", config_file])
         target = values.get("hostname") or alias
         words.extend(["-W", f"[{target}]:{values.get('port', '22')}", jump_host])
-        values = _first(await _resolve(words, env))
-        if _inside(values.get("controlpath"), sockets):
+        values = _first(await _resolve(words, env, cwd))
+        if _inside(values.get("controlpath"), sockets, cwd):
             raise ValueError(
                 f"An SSH jump host for {host} would multiplex over a connection "
                 "this manager owns; a self-contained client cannot use it"

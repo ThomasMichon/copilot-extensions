@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+import os
 import subprocess
 from typing import Any
 from unittest.mock import patch
@@ -48,6 +49,7 @@ class _Resolver:
         self.extra: tuple[tuple[str, str], ...] = ()
         self.values: dict[str, str] = {}
         self.calls: list[tuple[list[str], Mapping[str, str] | None]] = []
+        self.cwds: list[str | None] = []
         self.error: Exception | None = None
         self.error_from = 0
 
@@ -56,6 +58,7 @@ class _Resolver:
         timeout: float | None, cwd: str | None = None,
     ) -> tuple[tuple[str, str], ...]:
         self.calls.append((list(argv), env))
+        self.cwds.append(cwd)
         if self.error is not None and len(self.calls) > self.error_from:
             raise self.error
         return _effective(argv, *self.extra, **dict(self.values))
@@ -505,31 +508,27 @@ async def test_windows_programmatic_proxy_command_is_refused(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("config_file", "identity_file", "expected"), [
-    ("conf/ssh_config", "keys/id", ("conf/ssh_config", "keys/id")),
-    ("~/ssh_config", "~/.ssh/id", ("~/ssh_config", None)),
-    ("none", None, (None, None)),
-])
-async def test_direct_command_anchors_relative_paths_to_the_current_directory(
+async def test_direct_command_verifies_where_it_will_be_spawned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolver: _Resolver,
-    config_file: str, identity_file: str | None, expected: tuple[str | None, str | None],
 ) -> None:
-    """The verified command line names the same files wherever it later runs."""
-    monkeypatch.chdir(tmp_path)
-    here = Path.cwd()
-    manager = _manager(tmp_path, config_file=config_file, identity_file=identity_file)
+    """Every ``ssh -G`` check runs in the directory the owner spawns from."""
+    spawn = tmp_path / "spawn"
+    spawn.mkdir()
+    manager = _manager(tmp_path, config_file="ssh_config", identity_file="keys/id")
     with _posix():
-        argv, _env = await manager.direct_stdio_command("peer", "copilot --acp")
+        argv, _env = await manager.direct_stdio_command(
+            "peer", "copilot --acp", cwd=spawn,
+        )
+    # Relative paths are left as given: the owner reads them from ``spawn`` too.
+    assert argv[argv.index("-F") + 1] == "ssh_config"
+    assert argv[argv.index("-i") + 1] == "keys/id"
+    assert resolver.cwds and set(resolver.cwds) == {str(spawn)}
 
-    want_f = str(here / expected[0]) if expected[0] else config_file
-    assert argv[argv.index("-F") + 1] == want_f
-    if identity_file is None:
-        assert "-i" not in argv
-    else:
-        want_i = str(here / expected[1]) if expected[1] else identity_file
-        assert argv[argv.index("-i") + 1] == want_i
-    # Every ``ssh -G`` check resolved the same files the returned argv names.
-    assert all(call[call.index("-F") + 1] == want_f for call, _env in resolver.calls)
+    monkeypatch.chdir(tmp_path)
+    resolver.cwds.clear()
+    with _posix():
+        await manager.direct_stdio_command("peer", "copilot --acp")
+    assert resolver.cwds and set(resolver.cwds) == {os.getcwd()}
 
 
 @pytest.mark.asyncio
@@ -554,39 +553,6 @@ def test_forwarding_helpers_fold_option_names() -> None:
     assert kept.forwards == (("localforward", "7001 [127.0.0.1]:1"),)
     with pytest.raises(ValueError, match="clears all forwarding"):
         plan_forwarding("peer", (("ClearAllForwardings", "yes"),), ["-R 20417:127.0.0.1:1"])
-
-
-@pytest.mark.asyncio
-async def test_direct_command_anchors_path_valued_options(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolver: _Resolver,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    here = Path.cwd()
-    manager = _manager(tmp_path, extra_options={
-        "IdentityFile": "keys/id",
-        "userknownhostsfile": "kh/one ~/.ssh/known_hosts /etc/kh",
-        "CertificateFile": "%d/.ssh/cert",
-        "IdentityAgent": "SSH_AUTH_SOCK",
-        "PKCS11Provider": "none",
-        "ProxyCommand": "relay keys/id",
-    })
-    with _posix():
-        argv, _env = await manager.direct_stdio_command("peer", "copilot --acp")
-
-    assert f"IdentityFile={here / 'keys' / 'id'}" in argv
-    assert f"userknownhostsfile={here / 'kh' / 'one'} ~/.ssh/known_hosts /etc/kh" in argv
-    for kept in ("CertificateFile=%d/.ssh/cert", "IdentityAgent=SSH_AUTH_SOCK",
-                 "PKCS11Provider=none", "ProxyCommand=relay keys/id"):
-        assert kept in argv
-    assert all(f"IdentityFile={here / 'keys' / 'id'}" in call for call, _env in resolver.calls)
-
-
-@pytest.mark.asyncio
-async def test_direct_command_refuses_quoted_path_options(tmp_path: Path) -> None:
-    manager = _manager(tmp_path, extra_options={"IdentityFile": '"private key"'})
-    with _posix(), pytest.raises(ValueError, match="quoted") as caught:
-        await manager.direct_stdio_command("peer", "copilot --acp")
-    assert "private" not in str(caught.value)
 
 
 @pytest.mark.asyncio

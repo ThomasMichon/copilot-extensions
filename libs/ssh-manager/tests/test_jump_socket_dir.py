@@ -204,6 +204,9 @@ def test_control_path_inside_the_socket_directory(
     assert not _inside("~/.ssh-manager/m", real)
     assert not _inside("none", real)
     assert not _inside(None, real)
+    # A relative ControlPath is read from the directory the client runs in.
+    assert _inside("sockets/m", real, str(sockets.parent))
+    assert not _inside("sockets/m", real, str(tmp_path))
 
 
 def _symlink(link: Path, target: Path) -> None:

@@ -93,20 +93,18 @@ running, before its final `CommandResult`. Captured output and stdin behavior
 are preserved. The existing command owner retains timeout/cancellation cleanup;
 the callback does not create another transport, retry policy or process owner.
 
-`direct_stdio_command(host, remote_cmd, port_forwards=())` returns the argv and
+`direct_stdio_command(host, remote_cmd, port_forwards=(), cwd=None)` returns the argv and
 environment for a stdio SSH client that another owner (for example a Session
 Host) spawns and keeps. Nothing is spawned or tracked by the manager: the
 client disables the ControlMaster (`ControlMaster=no`, `ControlPath=none`), so
 it survives `disconnect_all`. `remote_cmd` follows the destination after `--`,
 so OpenSSH never reads it as client options, and `RemoteCommand=none`
 overrides a profile `RemoteCommand` that would otherwise make OpenSSH refuse
-it. Relative file paths -- the `-F` config file, the `-i` identity file and
-path-valued `extra_options` such as `IdentityFile`, `CertificateFile` or
-`UserKnownHostsFile` -- are made absolute against the current directory, so
-the owner can spawn the command from any directory and it names the files that
-were verified. `none`, `SSH_AUTH_SOCK` and values OpenSSH expands itself (a
-leading `~`, `%` token or `$` variable; not for `-F`) are kept, and a quoted
-path-valued option raises `ValueError`.
+it. The owner must spawn the command in the directory passed as `cwd`
+(default: the current directory at the call): every `ssh -G` check, including
+each `ProxyJump` hop and the `ControlPath` check, runs there, so relative paths
+in the command line or the configuration (`-F`, `IdentityFile`, known-hosts
+files, ...) name the same files when the client starts.
 
 `port_forwards` is deliberately restricted to what a hosted session needs:
 loopback TCP remote forwards, `-R [bind:]port:host:port` with an optional
