@@ -1,4 +1,4 @@
-"""Explicit unit-file proofs; no scheduler entrypoint calls these helpers yet."""
+"""Explicit file/activity proofs; no scheduler entrypoint calls these helpers yet."""
 
 from __future__ import annotations
 
@@ -8,7 +8,21 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, Protocol
+
+
+class CommandOutcome(Protocol):
+    argv: list[str]
+    returncode: int
+    stdout: str
+    stderr: str
+
+    @property
+    def output(self) -> str: ...
+
+
+class SchedulerRunner(Protocol):
+    def __call__(self, argv: list[str], *, timeout: int = 300) -> CommandOutcome: ...
 
 
 class RetirementRefused(RuntimeError):
@@ -146,3 +160,93 @@ class LinuxUnitProof:
             self.mutated = True
             self.files[path] = UnitFileSnapshot(None, None)
         self.verify()
+
+
+@dataclass(frozen=True)
+class UnitActivity:
+    """Validated systemd observations, not ownership or mutation permission."""
+
+    load_state: str
+    active_state: str
+    sub_state: str
+    job: int
+    main_pid: int
+    fragment_path: str
+    drop_ins: str
+    control_pid: int
+    control_group: str
+
+    @property
+    def in_flight(self) -> bool:
+        """Report possible activity; a retained cgroup cannot prove inactivity."""
+        return (
+            self.job != 0
+            or self.main_pid != 0
+            or self.control_pid != 0
+            or bool(self.control_group)
+            or self.active_state in {"active", "activating", "reloading", "deactivating"}
+        )
+
+
+def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
+    """Read one service/timer through the supplied runner; refuse ambiguous output."""
+    if not unit.endswith((".service", ".timer")):
+        raise RetirementRefused(f"unsupported unit type: {unit}")
+    properties = ["LoadState", "ActiveState", "SubState", "Job", "FragmentPath", "DropInPaths"]
+    service = unit.endswith(".service")
+    if service:
+        properties.extend(["MainPID", "ControlPID", "ControlGroup"])
+    result = runner(
+        [
+            "systemctl", "--user", "show", unit,
+            *[f"--property={name}" for name in properties],
+        ],
+        timeout=30,
+    )
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key not in properties or key in values:
+            raise RetirementRefused(f"invalid unit activity output for {unit}")
+        values[key] = value
+    if set(values) != set(properties):
+        raise RetirementRefused(f"incomplete unit activity output for {unit}")
+    if values["Job"] == "":
+        values["Job"] = "0"
+    load, active, sub = values["LoadState"], values["ActiveState"], values["SubState"]
+    if load not in {"loaded", "not-found"} or active not in {
+        "active", "inactive", "failed", "activating", "reloading", "deactivating",
+    }:
+        raise RetirementRefused(f"unknown unit activity for {unit}: {load}/{active}/{sub}")
+    if result.returncode != 0 and load != "not-found":
+        raise RetirementRefused(result.output or f"unit activity query failed for {unit}")
+    for name in ("Job", "MainPID", "ControlPID") if service else ("Job",):
+        value = values[name]
+        if (
+            not value.isascii() or not value.isdecimal()
+            or len(value) > 10 or int(value) > 0xFFFFFFFF
+        ):
+            raise RetirementRefused(f"unverifiable unit job/process state for {unit}")
+    activity = UnitActivity(
+        load, active, sub, int(values["Job"]),
+        int(values["MainPID"]) if service else 0,
+        values["FragmentPath"], values["DropInPaths"],
+        int(values["ControlPID"]) if service else 0,
+        values["ControlGroup"] if service else "",
+    )
+    if load == "not-found" and (
+        active != "inactive"
+        or sub != "dead"
+        or activity.job
+        or activity.main_pid
+        or activity.control_pid
+        or activity.control_group
+        or activity.fragment_path
+        or activity.drop_ins
+    ):
+        raise RetirementRefused(f"inconsistent not-found unit state for {unit}")
+    if active == "inactive" and sub != "dead":
+        raise RetirementRefused(f"unknown inactive unit substate for {unit}: {sub}")
+    if active == "failed" and sub != "failed":
+        raise RetirementRefused(f"unknown failed unit substate for {unit}: {sub}")
+    return activity

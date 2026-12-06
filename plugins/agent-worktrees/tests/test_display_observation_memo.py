@@ -589,6 +589,167 @@ def test_cherry_timeout_backoff_skips_repeat_timeouts_in_display_sweeps_and_bypa
     assert cherry_calls == 2
 
 
+def _counted_packed_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    reads: list[Path] = []
+    original = git_classification_memo._packed_refs
+
+    def counting(common: Path) -> dict[str, str] | None:
+        reads.append(common)
+        return original(common)
+
+    monkeypatch.setattr(git_classification_memo, "_packed_refs", counting)
+    return reads
+
+
+def _pack_upstream(common: Path, oid: str) -> None:
+    (common / "refs" / "remotes" / "origin" / "main").unlink(missing_ok=True)
+    (common / "packed-refs").write_text(f"{oid} refs/remotes/origin/main\n", encoding="utf-8")
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_reuse_validation_reads_packed_refs_once_per_scope_across_linked_worktrees(
+    layout: tuple[Path, Path, Path], clock: _Clock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    common, _git_dir, first = layout
+    _pack_upstream(common, _BASE)
+    other_dir = common / "worktrees" / "y"
+    other_dir.mkdir()
+    (other_dir / "HEAD").write_text("ref: refs/heads/worktree/x\n", encoding="utf-8")
+    (other_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (other_dir / "index").write_bytes(b"DIRC")
+    second = first.parent / "wt-y"
+    second.mkdir()
+    (second / ".git").write_text(f"gitdir: {other_dir}\n", encoding="utf-8")
+    tiers = {"x": memo.DORMANT, "y": memo.DORMANT}
+    computed: list[str] = []
+
+    def observe(path: str) -> dict[str, str]:
+        computed.append(path)
+        return {"head": _TIP}
+
+    def sweep() -> None:
+        memo.snapshot(str(first), "x", observe)
+        memo.snapshot(str(second), "y", observe)
+
+    with memo.display_scope(tiers):
+        sweep()
+    assert len(computed) == 2
+    reads = _counted_packed_reads(monkeypatch)
+    for _ in range(2):
+        reads.clear()
+        with memo.display_scope(tiers):
+            for _ in range(3):
+                sweep()
+        # Both checkouts name the shared directory through their own ``../..``.
+        assert len(reads) == 1
+    assert len(computed) == 2
+    reads.clear()
+    sweep()
+    assert len(computed) == 4 and reads == []
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+@pytest.mark.parametrize("change", ["replaced", "rewritten_same_size", "rewritten_longer"])
+def test_packed_refs_change_within_one_scope_is_observed(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock, change: str,
+) -> None:
+    common, _git_dir, worktree = layout
+    _pack_upstream(common, _BASE)
+    packed = common / "packed-refs"
+
+    def classify() -> typing.Any:
+        return memo.classifier(_ID, fetch=False)(
+            str(worktree), "worktree/x", fetch=False, remote="origin",
+            default_branch="main", active_paths=set(),
+        )
+
+    with memo.display_scope({_ID: memo.HOT}):
+        classify()
+        assert _calls(fake, classify) == [] and _calls(fake, classify) == []
+        content = f"{_MOVED} refs/remotes/origin/main\n"
+        if change == "replaced":
+            staged = common / "packed-refs.lock"
+            staged.write_text(content, encoding="utf-8")
+            os.replace(staged, packed)
+        else:
+            if change == "rewritten_longer":
+                content += f"{_BLOB} refs/tags/v1\n"
+            with packed.open("r+", encoding="utf-8") as handle:
+                handle.write(content)
+            _touch(packed, 5)
+        assert "rev-parse" in _calls(fake, classify)
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_point_refresh_reads_packed_refs_directly(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    common, _git_dir, worktree = layout
+    _pack_upstream(common, _BASE)
+    _classify(worktree)
+    reads = _counted_packed_reads(monkeypatch)
+    with memo.display_scope({_ID: memo.WARM}, fresh=(_ID,)):
+        def classify() -> None:
+            memo.classifier(_ID, fetch=False)(
+                str(worktree), "worktree/x", fetch=False, remote="origin",
+                default_branch="main", active_paths=set(),
+            )
+
+        classify()
+        once = len(reads)
+        classify()
+    assert once >= 2 and len(reads) == 2 * once
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_shared_packed_reads_admit_only_stable_successful_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packed = tmp_path / "packed-refs"
+    reads = _counted_packed_reads(monkeypatch)
+    shared = memo._PackedReads()
+
+    # Missing stays an empty, modelable map and unreadable stays unmodelable.
+    assert shared.get(tmp_path) == {} and shared.get(tmp_path) == {}
+    packed.write_bytes(b"\xff\xfe")
+    assert shared.get(tmp_path) is None and shared.get(tmp_path) is None
+    assert len(reads) == 4
+
+    expected = {"refs/tags/v1": _BASE}
+    packed.write_text(f"{_BASE} refs/tags/v1\n", encoding="utf-8")
+    real_identity, counted = memo._file_identity, git_classification_memo._packed_refs
+    identity = [(1,)]
+
+    def changed_during_read(common: Path) -> dict[str, str] | None:
+        identity[0] = (2,)
+        return counted(common)
+
+    monkeypatch.setattr(memo, "_file_identity", lambda _target: identity[0])
+    monkeypatch.setattr(git_classification_memo, "_packed_refs", changed_during_read)
+    assert shared.get(tmp_path) == expected
+    # Even when the file reports its earlier identity again, that read is not reused.
+    identity[0] = (1,)
+    monkeypatch.setattr(git_classification_memo, "_packed_refs", counted)
+    reads.clear()
+    assert shared.get(tmp_path) == expected and len(reads) == 1
+    monkeypatch.setattr(memo, "_file_identity", real_identity)
+    reads.clear()
+    shared = memo._PackedReads()
+
+    owned = shared.get(tmp_path)
+    assert owned == expected and len(reads) == 1
+    owned["refs/tags/v1"] = _MOVED
+    assert shared.get(tmp_path) == expected and len(reads) == 1
+    shared.close()
+    assert shared.get(tmp_path) == expected and shared.get(tmp_path) == expected
+    assert len(reads) == 3
+
+
 def _git(cwd: Path, *args: str) -> None:
     result = _REAL_GIT(*args, cwd=str(cwd), check=False)
     assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"

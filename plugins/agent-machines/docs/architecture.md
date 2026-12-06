@@ -165,8 +165,22 @@ These are stale-input checks for a caller-serialized lifecycle operation, not
 an atomic filesystem transaction or a scheduler ownership/inactivity proof.
 Callers still own exclusive lifecycle serialization, admission, recovery and
 ordinary I/O failures. No existing scheduler calls this module; importing it
-does not query systemd, remove units or change update ownership. Full-definition,
-activity and Windows retirement guards remain separate integration work.
+does not query systemd, remove units or change update ownership. Full-definition
+and Windows retirement guards remain separate integration work.
+
+`query_unit_activity()` is an unwired, explicit read-only helper for service and
+timer activity. Its caller supplies the runner; it issues one bounded
+`systemctl --user show` query and rejects incomplete, duplicate, malformed or
+unknown state evidence. A present-but-empty native `Job=` means no queued job;
+missing `Job` and empty process identifiers still refuse. Service observations
+include `MainPID`, `ControlPID` and `ControlGroup`; jobs, processes, retained
+cgroups and active lifecycle states are never classified as inactive.
+This helper does not inspect cgroup population, so even an empty retained
+cgroup conservatively prevents inactivity proof. A nonzero not-found result
+is accepted only with complete, consistent absence evidence.
+Fragment and drop-in paths are preserved for later definition checks, not
+treated as proof of ownership. No scheduler entrypoint calls this helper yet,
+and querying activity does not authorize retirement or change update ownership.
 
 ## Inert Manager selection recognition
 

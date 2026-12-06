@@ -29,6 +29,14 @@ inherited repository selectors) is simply not memoized. Neither is an answer
 the classification memo refuses: a failed probe or a patch-ID-only
 ``COMPLETED``.
 
+Validating a stored answer re-reads each common directory's ``packed-refs``.
+Inside one scope that read is shared across worktrees while the file's
+identity (inode, device, size and modification and change times) is
+unchanged; every validation re-stats it, and Git replaces the file by
+renaming a lock file, which changes that identity. Recomputation and the
+stamps taken around it still read the file directly, and nothing is shared
+after the scope exits.
+
 This is a display memo for the advisory roster only. Lifecycle gates --
 finalize, cleanup, closeout and readiness -- call the classifier and
 :func:`finalized_checkout.snapshot` outside any scope and always observe Git
@@ -101,10 +109,41 @@ class _Record(Protocol):
     def last_resumed_at(self) -> str: ...
 
 
+class _PackedReads:
+    """``packed-refs`` reads shared by one scope's stamp validations."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reads: dict[str, tuple[tuple[int, ...], dict[str, str]]] = {}
+        self._closed = False
+
+    def get(self, common: Path) -> dict[str, str] | None:
+        """``_refs._packed_refs(common)``, reusing a read while the file is unchanged."""
+        target = common / "packed-refs"
+        key = os.path.normcase(os.path.normpath(target))
+        before = _file_identity(target)
+        with self._lock:
+            reusable = None if self._closed or before is None else self._reads.get(key)
+        if reusable is not None and reusable[0] == before:
+            return dict(reusable[1])
+        packed = _refs._packed_refs(common)
+        if packed is not None and before is not None and _file_identity(target) == before:
+            with self._lock:
+                if not self._closed:
+                    self._reads[key] = (before, dict(packed))
+        return packed
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._reads.clear()
+
+
 @dataclasses.dataclass(frozen=True)
 class _Scope:
     tiers: Mapping[str, Tier]
     fresh: frozenset[str]
+    packed: _PackedReads = dataclasses.field(default_factory=_PackedReads)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -234,11 +273,13 @@ def display_scope(
     record_tiers: Mapping[str, Tier], *, fresh: Iterable[str] = (),
 ) -> Iterator[None]:
     """Enable reuse for the enclosed roster publication only."""
-    token = _SCOPE.set(_Scope(dict(record_tiers), frozenset(fresh)))
+    scope = _Scope(dict(record_tiers), frozenset(fresh))
+    token = _SCOPE.set(scope)
     try:
         yield
     finally:
         _SCOPE.reset(token)
+        scope.packed.close()
 
 
 def active() -> bool:
@@ -254,6 +295,7 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
         return git_ops.classify_worktree
     fresh = worktree_id in scope.fresh
     selected = tier
+    packed_reads = scope.packed
 
     def classify(
         worktree_path: str,
@@ -281,7 +323,7 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
             _refs.clear_cherry_backoff(worktree_path)
         else:
             hit = _lookup(
-                memo_key, selected, lambda: _classify_stamp(path, active, upstream),
+                memo_key, selected, lambda: _classify_stamp(path, active, upstream, packed_reads),
                 dirty_count=None if active else (
                     lambda: _dirty_count(path, options.get("observation_deadline"))
                 ),
@@ -323,7 +365,7 @@ def snapshot(path: str, worktree_id: str, compute: Callable[[str], dict[str, str
     if worktree_id not in scope.fresh:
         # Without a cheap recheck, the dirty backstop bounds snapshot reuse.
         hit = _lookup(
-            memo_key, tier, lambda: _snapshot_stamp(checkout),
+            memo_key, tier, lambda: _snapshot_stamp(checkout, scope.packed),
             max_age=min(tier.max_age, tier.dirty_ttl),
         )
         if isinstance(hit, ValueError):
@@ -418,7 +460,17 @@ def _is_active(worktree_path: str, active_paths: set[str] | None) -> bool:
     return norm in active_paths
 
 
-def _layout(path: Path) -> tuple[Path, Path, dict[str, str], str] | None:
+def _file_identity(target: Path) -> tuple[int, ...] | None:
+    try:
+        stat = os.stat(target)
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_dev, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _layout(
+    path: Path, packed_reads: _PackedReads | None = None,
+) -> tuple[Path, Path, dict[str, str], str] | None:
     """Git dirs, packed refs and raw ``HEAD`` when the layout is modelable."""
     dirs = _refs._git_dirs(path)
     if dirs is None:
@@ -426,7 +478,7 @@ def _layout(path: Path) -> tuple[Path, Path, dict[str, str], str] | None:
     git_dir, common = dirs
     if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
         return None
-    packed = _refs._packed_refs(common)
+    packed = _refs._packed_refs(common) if packed_reads is None else packed_reads.get(common)
     if packed is None or any(name.startswith("refs/replace/") for name in packed):
         return None
     try:
@@ -470,9 +522,11 @@ def _content(path: Path, git_dir: Path, common: Path) -> tuple[Any, ...] | None:
     )
 
 
-def _classify_stamp(path: Path, active: bool, upstream: str) -> _Stamp | None:
+def _classify_stamp(
+    path: Path, active: bool, upstream: str, packed_reads: _PackedReads | None = None,
+) -> _Stamp | None:
     inherited = _refs._inherited_config()
-    layout = _layout(path) if inherited is not None else None
+    layout = _layout(path, packed_reads) if inherited is not None else None
     if layout is None:
         return None
     git_dir, common, packed, head = layout
@@ -498,9 +552,9 @@ def _classify_stamp(path: Path, active: bool, upstream: str) -> _Stamp | None:
     return _Stamp(local, resolved_upstream, short)
 
 
-def _snapshot_stamp(path: Path) -> _Stamp | None:
+def _snapshot_stamp(path: Path, packed_reads: _PackedReads | None = None) -> _Stamp | None:
     inherited = _refs._inherited_config()
-    layout = _layout(path) if inherited is not None else None
+    layout = _layout(path, packed_reads) if inherited is not None else None
     if layout is None:
         return None
     git_dir, common, packed, head = layout
