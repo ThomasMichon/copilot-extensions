@@ -920,6 +920,70 @@ def test_a_sibling_cannot_repeat_the_marker_specific_copies_of_a_library_it_give
     assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
 
 
+@pytest.mark.parametrize("source", [
+    '{git = "https://example.invalid/sibling.git"}',
+    '{url = "https://example.invalid/sibling.zip"}',
+    '{index = "private"}',
+])
+def test_a_remote_source_the_application_declares_for_a_carried_sibling_repoints_to_the_copy(
+    candidate: Path, source: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate)
+    _require(plugin, "agent-sibling")
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace(
+        'alpha-lib = {path = "libs/alpha"}', f'alpha-lib = {{path = "libs/alpha"}}\nagent_sibling = {source}',
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    assert _emitted(candidate)["tool"]["uv"]["sources"] == {
+        "alpha-lib": {"path": "libs/alpha"}, "agent_sibling": {"path": "libs/agent-sibling"},
+    }
+
+
+def test_a_remote_source_a_carried_sibling_declares_for_a_library_repoints_to_the_copy(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate, manifest=(
+        'dependencies = ["alpha-lib"]\n'
+        '[tool.uv.sources]\nalpha-lib = {git = "https://example.invalid/alpha.git"}\n'
+    ))
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    carried = tomllib.loads((candidate / "apps/agent-example/libs/agent-sibling/pyproject.toml").read_text())
+    assert carried["tool"]["uv"]["sources"] == {"alpha-lib": {"path": "../alpha"}}
+
+
+@pytest.mark.parametrize("owner", ["application", "sibling"])
+@pytest.mark.parametrize("source", [
+    '{git = "https://example.invalid/pkg.git", marker = "sys_platform == \'win32\'"}',
+    '[{git = "https://example.invalid/pkg.git"}, {url = "https://example.invalid/pkg.zip"}]',
+])
+def test_a_remote_source_chosen_by_marker_for_a_carried_project_omits_only_that_application(
+    candidate: Path, owner: str, source: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    if owner == "application":
+        _plugin_sibling(candidate)
+        _require(plugin, "agent-sibling")
+        manifest = plugin / "pyproject.toml"
+        manifest.write_text(manifest.read_text().replace(
+            'alpha-lib = {path = "libs/alpha"}', f'alpha-lib = {{path = "libs/alpha"}}\nagent-sibling = {source}',
+        ))
+        named, owning = "agent-sibling", "agent-example"
+    else:
+        _plugin_sibling(candidate, manifest=f'dependencies = ["alpha-lib"]\n[tool.uv.sources]\nalpha-lib = {source}\n')
+        _require(plugin, "agent-sibling")
+        named, owning = "alpha-lib", "agent-sibling"
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OMIT"], report
+    assert f"{named} has marker-specific sources, which {owning} cannot repeat" in next(
+        line for line in report if line.startswith("OMIT")
+    )
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
 @pytest.mark.parametrize("entry", ["libs/agent-sibling", "LIBS/agent-sibling/pyproject.toml"])
 def test_a_project_input_that_is_a_directory_or_name_collision_with_a_carried_sibling_omits_only_that_application(
     candidate: Path, entry: str,

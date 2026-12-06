@@ -680,9 +680,13 @@ that it requires directly) is satisfied by adopting the sibling when it names
 another repository application: that application's project and the contained
 closure of its path libraries are copied flat under `libs/<name>` in the emitted
 tree, and the dependent's project metadata gains a source mapping for it. A
-sibling that embeds its own first-party libraries, a name that is not an
-application, and a base dependency that a copied library itself makes (its
-manifest is copied unchanged) are not adopted; that application is omitted
+Git, URL, index or workspace source that the application, or a copied sibling,
+already declares for a carried project is repointed to that contained copy, so
+staging never resolves remote code instead of the copy; a source chosen by
+marker, extra or group cannot be repeated for one copy, and that application is
+omitted (`OMIT`). A sibling that embeds its own first-party libraries, a name
+that is not an application, and a base dependency that a copied library itself
+makes (its manifest is copied unchanged) are not adopted; that application is omitted
 (`OMIT`) with the exact dependency named (tracked by #15456). Extras that a
 requirement selects on a copied library are followed through that library's own
 extras, so `lib[feature]` counts as a dependency on whatever `feature`

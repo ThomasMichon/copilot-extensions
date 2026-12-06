@@ -60,10 +60,7 @@ def _declared_name(declaration: Path) -> str | None:
 
 def _declared(root: Path) -> list[tuple[Path, str]]:
     """Opted-in sources as (source directory, application name), in stable order."""
-    return [
-        (source, name) for source in _sources(root)
-        if (name := _declared_name(source / _DECLARATION))
-    ]
+    return [(source, name) for source in _sources(root) if (name := _declared_name(source / _DECLARATION))]
 
 
 def _identity(metadata: dict[str, Any]) -> str:
@@ -507,6 +504,28 @@ def _adopt(root: Path, directory: Path, closure: _Closure, name: str) -> None:
     closure.texts[f"{location}/MANIFEST.in"] = _manifest_in(members)
 
 
+def _carried_sources(
+    mappings: dict[str, Any], names: Iterable[str], closure: _Closure, owner: str, start: str = "",
+) -> dict[str, Any]:
+    """The source mappings with each named carried project pointing at its copy, as a path source already does.
+
+    A Git, URL or index source repoints to the copy; sources chosen by marker, extra or group refuse.
+    """
+    keys = {_normalized(key): key for key in mappings}
+    updated = dict(mappings)
+    for name in dict.fromkeys(names):
+        key = keys.get(name, name)
+        mapping = updated.get(key)
+        entries = mapping if isinstance(mapping, list) else [mapping]
+        if any(isinstance(entry, dict) and "path" in entry for entry in entries):
+            continue
+        chosen = isinstance(mapping, list) or {"marker", "extra", "group"} & set(mapping or {})
+        if chosen or (mapping is None and name in closure.conditional):
+            raise ApplicationOmitted(f"{name} has marker-specific sources, which {owner} cannot repeat")
+        updated[key] = {"path": _relative(closure.where[name], start)}
+    return updated
+
+
 def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
     """A carried project's manifest, its local sources pointing at the emitted layout.
 
@@ -535,15 +554,11 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
         requirements = _requirements(project.get("dependencies", []))
         tables = [_setting(project, "optional-dependencies"), _setting(data, "dependency-groups")]
         requirements += [item for table in tables for items in table.values() for item in _requirements(items)]
-        declared = {_normalized(key) for key in mappings}
-        for requirement in requirements:
-            parsed = _requirement(requirement)
-            if parsed and parsed[0] in closure.where and parsed[0] != placed.name and parsed[0] not in declared:
-                if parsed[0] in closure.conditional:
-                    raise ApplicationOmitted(
-                        f"{parsed[0]} has marker-specific sources, which {placed.name} cannot repeat",
-                    )
-                updated[parsed[0]] = {"path": _relative(closure.where[parsed[0]], placed.location)}
+        names = [
+            parsed[0] for requirement in requirements
+            if (parsed := _requirement(requirement)) and parsed[0] in closure.where and parsed[0] != placed.name
+        ]
+        updated = _carried_sources(updated, names, closure, placed.name, placed.location)
     return _table(text, "tool.uv.sources", updated) if updated != mappings else text
 
 
@@ -653,9 +668,7 @@ def _close_manifest(
         for key, items in table.items():
             items = _requirements(items)
             kept[key] = [item for item in items if not outside(item, mandatory=False)]
-            omitted.extend(
-                f"{label}:{key}:{name}" for item in items for name in outside(item, mandatory=False)
-            )
+            omitted.extend(f"{label}:{key}:{name}" for item in items for name in outside(item, mandatory=False))
         return kept
 
     extras = keep(_setting(project, "optional-dependencies"), "extra")
@@ -666,15 +679,11 @@ def _close_manifest(
         text = _table(text, "dependency-groups", groups)
     if closure.placed:
         mappings = _setting(data, "tool", "uv", "sources")
-        declared = {_normalized(key) for key in mappings}
-        carried_names = {placed.name for placed in closure.placed}
-        added = {
-            parsed[0]: {"path": closure.where[parsed[0]]}
-            for item in [*base, *(item for items in [*extras.values(), *groups.values()] for item in items)]
-            if (parsed := _requirement(item)) and parsed[0] in carried_names and parsed[0] not in declared
-        }
-        if added:
-            text = _table(text, "tool.uv.sources", {**mappings, **added})
+        carried = {placed.name for placed in closure.placed}
+        kept = [*base, *(item for items in [*extras.values(), *groups.values()] for item in items)]
+        needed = [parsed[0] for item in kept if (parsed := _requirement(item)) and parsed[0] in carried]
+        if (updated := _carried_sources(mappings, needed, closure, root_name)) != mappings:
+            text = _table(text, "tool.uv.sources", updated)
         for placed in closure.placed:
             path = placed.directory / "pyproject.toml"
             if not path.is_file():
@@ -777,21 +786,13 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
 
     ``first_party`` yields the repository's own projects, scanned at most once per run.
     """
-    problem = assets.derived_path_problem(declaration, root, required=True)
-    if problem:
+    if problem := assets.derived_path_problem(declaration, root, required=True):
         raise ValueError(problem)
-    document = json.loads(declaration.read_text(encoding="utf-8"))
-    if (
-        not isinstance(document, dict)
-        or {key: document.get(key) for key in ("schema", "version")} != {
-            "schema": "copilot-extensions.application-source", "version": 1,
-        }
-        or set(document) != {"schema", "version", "name"}
-        or not isinstance(document["name"], str)
-        or not _APPLICATION_NAME.fullmatch(document["name"])
-    ):
+    name = _declared_name(declaration)
+    if name is None or json.loads(declaration.read_text(encoding="utf-8")) != {
+        "schema": "copilot-extensions.application-source", "version": 1, "name": name,
+    }:
         raise ValueError("unsupported application source declaration")
-    name = document["name"]
     destination = root / "apps" / name
     if destination.exists() or destination.is_symlink():
         raise ValueError("application source output already exists")
