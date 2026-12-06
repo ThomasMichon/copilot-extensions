@@ -60,6 +60,13 @@ def admission_provider(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], Any]:
     return original
 
 
+@pytest.fixture(autouse=True)
+def manager_account(monkeypatch: pytest.MonkeyPatch) -> Callable[[Path], None]:
+    original = retirement._require_linux_account
+    monkeypatch.setattr(retirement, "_require_linux_account", lambda home: None)
+    return original
+
+
 def put_units(home: Path, body: str) -> tuple[Path, Path]:
     directory = Tasks._linux_unit_dir(home)
     directory.mkdir(parents=True)
@@ -88,15 +95,24 @@ class AdmissionRunner:
         service: dict[str, str] | None = None,
         timer: dict[str, str] | None = None,
         after_query: Callable[[str], None] | None = None,
+        manager_output: str | None = None,
     ) -> None:
         self.home = home
         self.service = service or {}
         self.timer = timer or {}
         self.after_query = after_query
+        self.manager_output = manager_output
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: list[str], *, timeout: int = 300) -> AdmissionOutcome:
         assert argv[:3] == ["systemctl", "--user", "show"] and timeout == 30
+        if argv[3:] == ["--property=UnitPath", "--value"]:
+            self.calls.append(argv)
+            output = (
+                str(Tasks._linux_unit_dir(self.home))
+                if self.manager_output is None else self.manager_output
+            )
+            return AdmissionOutcome(argv, 0, output)
         unit = argv[3]
         timer = unit.endswith(".timer")
         path = Tasks._linux_unit_dir(self.home) / unit
@@ -133,7 +149,7 @@ def test_retirement_admits_idle_exact_or_absent_definitions(
     proof = retirement.require_linux_retirement(kind, "sweep", home=tmp_path, runner=runner)
     proof.verify()
     assert not proof.mutated
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 3
     assert proof.files[service].contents == (body.encode() if service.exists() else None)
     assert proof.files[timer].contents == (
         Tasks.render_linux_timer_unit("sweep").encode() if timer.exists() else None
@@ -242,6 +258,41 @@ def test_retirement_requires_explicit_current_loaded_definitions(
     )
     with pytest.raises(retirement.RetirementRefused):
         retirement.require_linux_retirement("self", "sweep", home=tmp_path, runner=runner)
+
+
+@pytest.mark.parametrize("paths", ["", "/foreign/units", "relative/units"])
+def test_retirement_requires_the_manager_to_search_the_selected_directory(
+    tmp_path: Path, paths: str,
+) -> None:
+    put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+    with pytest.raises(retirement.RetirementRefused, match="manager.*scope"):
+        retirement.require_linux_retirement(
+            "self", "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path, manager_output=paths),
+        )
+
+
+@pytest.mark.parametrize("case", ["ok", "effective", "owner", "runtime", "bus", "unit_path", "platform"])
+def test_native_manager_account_scope_refuses_foreign_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+    manager_account: Callable[[Path], None],
+) -> None:
+    uid = tmp_path.stat().st_uid
+    environment = {
+        "runtime": {"XDG_RUNTIME_DIR": "/foreign/runtime"},
+        "bus": {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/foreign/bus"},
+        "unit_path": {"SYSTEMD_UNIT_PATH": "/foreign/units"},
+    }.get(case, {})
+    monkeypatch.setattr(retirement, "sys", SimpleNamespace(platform="darwin" if case == "platform" else "linux"))
+    monkeypatch.setattr(retirement, "os", SimpleNamespace(
+        getuid=lambda: uid + (case == "owner"),
+        geteuid=lambda: uid + (case in {"owner", "effective"}),
+        environ=environment,
+    ))
+    if case == "ok":
+        manager_account(tmp_path)
+    else:
+        with pytest.raises(retirement.RetirementRefused, match="manager.*(scope|account)"):
+            manager_account(tmp_path)
 
 
 @pytest.mark.parametrize("queried", ["service", "timer"])

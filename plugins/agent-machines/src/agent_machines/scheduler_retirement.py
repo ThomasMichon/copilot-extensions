@@ -512,6 +512,44 @@ def inspect_linux_definition(
     )
 
 
+def _require_linux_account(home: Path) -> None:
+    if sys.platform != "linux" or not home.is_absolute():
+        raise RetirementRefused("Linux user manager account scope cannot be verified")
+    try:
+        uid = getattr(os, "getuid")()
+        euid = getattr(os, "geteuid")()
+        owner = home.stat().st_uid
+    except (AttributeError, OSError) as exc:
+        raise RetirementRefused("Linux user manager account scope cannot be verified") from exc
+    if uid != euid or owner != uid:
+        raise RetirementRefused("Linux user manager target account does not match the caller")
+    runtime = f"/run/user/{uid}"
+    if (
+        os.environ.get("XDG_RUNTIME_DIR", runtime) != runtime
+        or os.environ.get("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
+        != f"unix:path={runtime}/bus"
+        or os.environ.get("SYSTEMD_UNIT_PATH")
+    ):
+        raise RetirementRefused("Linux user manager transport scope does not match the caller")
+
+
+def _require_linux_manager_scope(
+    directory: Path, *, home: Path | None, runner: SchedulerRunner,
+) -> None:
+    _require_linux_account(home if home is not None else Path.home())
+    result = runner(
+        ["systemctl", "--user", "show", "--property=UnitPath", "--value"], timeout=30,
+    )
+    if result.returncode != 0 or len(result.stdout) > 65536:
+        raise RetirementRefused("Linux user manager search scope cannot be verified")
+    directories = [Path(value) for value in result.stdout.split()]
+    if (
+        not directories or len(directories) > 128
+        or any(not path.is_absolute() for path in directories) or directory not in directories
+    ):
+        raise RetirementRefused("Linux user manager does not search the selected unit scope")
+
+
 def require_linux_retirement(
     kind: str,
     tier: str,
@@ -531,6 +569,8 @@ def require_linux_retirement(
     _inspect_linux_definition_proof(
         kind, tasks, tier, proof, directory=directory, home=home, machine=machine,
     )
+    _require_linux_manager_scope(directory, home=home, runner=runner)
+    proof.verify()
     for suffix in ("service", "timer"):
         activity = query_unit_activity(f"{unit}.{suffix}", runner=runner)
         proof.verify()

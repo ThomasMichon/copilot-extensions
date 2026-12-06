@@ -277,15 +277,21 @@ by an entrypoint. Its caller still owns fresh observation, lifecycle
 serialization and mutation-time admission.
 
 `require_linux_retirement()` separately combines the canonical recorded lock,
-guarded service/timer definition capture and two bounded caller-supplied activity
-queries. Exact-body recognition uses the same captured bytes as the returned
+guarded service/timer definition capture and bounded caller-supplied manager
+scope/activity queries. Before unit queries, the target home must belong to the
+caller's real/effective Linux account, runtime/bus selection must retain that
+account's ordinary user-manager transport without a `SYSTEMD_UNIT_PATH`
+override, and an observed manager `UnitPath` must include the selected unit
+directory. Unavailable or ambiguous scope refuses rather than becoming
+`not-found` evidence from another manager.
+Exact-body recognition uses the same captured bytes as the returned
 proof, not an independent second snapshot. Loaded units must use the exact
 captured fragment, have no drop-ins and explicitly need no daemon reload;
 the helper never reloads systemd.
 Service jobs, main/control processes, retained cgroups and active lifecycle
 states refuse as busy. An active waiting timer is allowed, but queued or
-transitioning dispatch is not. File identity/bytes remain checked around both
-queries, and directory selection is rechecked before returning the original
+transitioning dispatch is not. File identity/bytes remain checked around the
+scope/activity queries, and directory selection is rechecked before returning the original
 `LinuxUnitProof`. That proof detects stale files, not scheduler ownership or an
 atomic inactivity guarantee. This helper remains unwired and performs no
 mutation; its caller retains serialization and fresh mutation-time admission.
