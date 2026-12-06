@@ -42,6 +42,51 @@ if ($matches.Count -eq 1) {{
 """.strip()
 
 
+def windows_root_task_presence_script(task_name: str) -> str:
+    """Compile an unwired, local COM presence query for one literal root task."""
+    if (
+        not task_name or task_name != task_name.strip() or task_name.endswith(".")
+        or any(ord(character) < 32 or character in '<>:"/\\|*?[]`' for character in task_name)
+    ):
+        raise ValueError("Scheduled Task name must be a nonempty literal root-task leaf")
+    task_path = "\\" + task_name
+    return f"""
+$ErrorActionPreference = 'Stop'
+$scheduler = New-Object -ErrorAction Stop -ComObject 'Schedule.Service'
+$scheduler.Connect()
+$root = $scheduler.GetFolder('\\')
+if ($null -eq $root -or $root.Path -isnot [string] -or $root.Path -cne '\\') {{
+  throw 'Task Scheduler did not return the root folder'
+}}
+$absent = $false
+try {{
+  $task = $root.GetTask({_ps_literal(task_name)})
+}} catch {{
+  $exception = $_.Exception
+  if ($exception -is [System.Management.Automation.MethodInvocationException]) {{
+    $exception = $exception.InnerException
+  }}
+  if ($exception -isnot [System.Runtime.InteropServices.COMException] -or
+      $exception.HResult -ne -2147024894) {{
+    throw
+  }}
+  $absent = $true
+}}
+if (-not $absent) {{
+  if ($null -eq $task -or $task.Path -isnot [string] -or
+      -not [string]::Equals($task.Path, {_ps_literal(task_path)},
+                           [StringComparison]::OrdinalIgnoreCase)) {{
+    throw 'Task Scheduler returned a different or unknown task path'
+  }}
+}}
+[ordered]@{{
+  present = -not $absent
+  task_name = {_ps_literal(task_name)}
+  task_path = '\\'
+}} | ConvertTo-Json -Compress
+""".strip()
+
+
 def windows_trigger_definition_script() -> str:
     return """
 $triggerKind = $null
