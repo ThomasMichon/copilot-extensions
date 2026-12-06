@@ -241,7 +241,7 @@ def test_real_install_restoration_never_replays_the_command(
     assert json.loads(settings.read_text())["enabledPlugins"][identity] is (not recover)
 
 
-@pytest.mark.parametrize("elapsed,expected", [(235.5, [120, .5]), (239.5, [120])])
+@pytest.mark.parametrize("elapsed,expected", [(1195.5, [600, .5]), (1199.5, [600])])
 def test_retry_timeout_uses_remaining_total_budget(acquisition, monkeypatch, elapsed, expected):
     calls, responses = acquisition
     clock = iter([0.0, 0.0, elapsed])
