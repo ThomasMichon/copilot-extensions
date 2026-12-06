@@ -180,6 +180,65 @@ jobs:
     )
     assert MODULE.check_workflow(include_exclude) == []
 
+    include_macos_over_linux = _write(
+        tmp_path,
+        "matrix-inc-mac.yml",
+        """
+name: Include macOS entries
+on:
+  pull_request:
+    branches: [dev]
+concurrency:
+  group: im-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+        include:
+          - os: macos-latest
+            slot: 1
+          - os: macos-latest
+            slot: 2
+          - os: macos-latest
+            slot: 3
+          - os: macos-latest
+            slot: 4
+          - os: macos-latest
+            slot: 5
+    steps:
+      - run: echo ok
+""",
+    )
+    assert any("macOS" in err for err in MODULE.check_workflow(include_macos_over_linux))
+
+    metadata_only_include = _write(
+        tmp_path,
+        "matrix-meta-inc.yml",
+        """
+name: Metadata only include
+on:
+  pull_request:
+    branches: [dev]
+concurrency:
+  group: mi-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - extra_flag: enabled
+    steps:
+      - run: echo ok
+""",
+    )
+    assert MODULE.check_workflow(metadata_only_include) == []
+
     gated = _write(
         tmp_path,
         "mac-gated.yml",
@@ -220,6 +279,9 @@ jobs:
         ("0,30 9 * * *", True),
         ("0 0,4,8,12,16,20 * * *", True),
         ("0 0,3,12,18 * * *", True),
+        ("0 0,23 * * *", True),
+        ("*/5 0 * * 1", True),
+        ("0 0,23 * * 1", False),
         ("17 */6 * * *", False),
         ("0 0,6,12,18 * * *", False),
         ("30 9 * * 1", False),

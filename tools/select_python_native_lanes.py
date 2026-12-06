@@ -46,10 +46,16 @@ _PLUGIN_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("plugins/agent-mcp/", ("mcp",)),
     ("plugins/agent-pull-requests/", ("pull_requests",)),
     ("plugins/agent-ssh/", ("ssh",)),
-    ("plugins/agent-vault/", ("vault",)),
+    ("plugins/agent-vault/", ("vault", "command_bootstrap")),
     ("plugins/agent-worktrees/", ("worktrees",)),
     ("plugins/budget-guidance/", ("budget",)),
 )
+
+# Exact payload-invocation test files that exercise more than one subsystem
+# (checked before generic filename prefixes).
+_EXACT_PAYLOAD_TEST_MAP: dict[str, tuple[str, ...]] = {
+    "libs/payload-invocation/tests/test_ssh_installer_registry.py": ("ssh", "bridge"),
+}
 
 # Payload-invocation test filename prefixes -> affected subsystem(s).
 _PAYLOAD_TEST_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -64,7 +70,7 @@ _PAYLOAD_TEST_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("libs/payload-invocation/tests/test_mcp_", ("mcp",)),
     ("libs/payload-invocation/tests/test_pull_requests_", ("pull_requests",)),
     ("libs/payload-invocation/tests/test_ssh_", ("ssh",)),
-    ("libs/payload-invocation/tests/test_vault_", ("vault",)),
+    ("libs/payload-invocation/tests/test_vault_", ("vault", "command_bootstrap")),
     ("libs/payload-invocation/tests/test_worktrees_", ("worktrees",)),
 )
 
@@ -115,11 +121,12 @@ def classify_paths(changed_paths: Sequence[str], *, trigger_paths: Sequence[str]
             for name in SUBSYSTEMS:
                 selected[name] = True
             return selected
-        matched: tuple[str, ...] | None = None
-        for prefix, targets in _PLUGIN_PREFIX_MAP:
-            if path.startswith(prefix):
-                matched = targets
-                break
+        matched: tuple[str, ...] | None = _EXACT_PAYLOAD_TEST_MAP.get(path)
+        if matched is None:
+            for prefix, targets in _PLUGIN_PREFIX_MAP:
+                if path.startswith(prefix):
+                    matched = targets
+                    break
         if matched is None:
             for prefix, targets in _PAYLOAD_TEST_PREFIX_MAP:
                 if path.startswith(prefix):

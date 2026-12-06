@@ -38,6 +38,26 @@ def test_dispatch_change_also_selects_command_bootstrap() -> None:
     assert result["ssh"] is False
 
 
+def test_vault_change_also_selects_command_bootstrap() -> None:
+    for path in (
+        "plugins/agent-vault/scripts/install.sh",
+        "libs/payload-invocation/tests/test_vault_ready_source.py",
+    ):
+        result = lanes.classify_paths([path])
+        assert result["all"] is False
+        assert result["vault"] is True
+        assert result["command_bootstrap"] is True
+        assert result["ssh"] is False
+
+
+def test_ssh_installer_registry_test_selects_both_ssh_and_bridge() -> None:
+    result = lanes.classify_paths(["libs/payload-invocation/tests/test_ssh_installer_registry.py"])
+    assert result["all"] is False
+    assert result["ssh"] is True
+    assert result["bridge"] is True
+    assert result["vault"] is False
+
+
 def test_shared_or_unknown_path_fails_closed_to_all() -> None:
     for path in (
         "libs/installer-engine/bootstrap-uv.ps1",

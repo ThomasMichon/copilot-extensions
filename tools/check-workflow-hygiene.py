@@ -113,42 +113,47 @@ def _expand_static_matrix(job: dict[str, Any]) -> list[dict[str, Any]]:
     ]
     if axis_keys:
         axis_values = [matrix[k] for k in axis_keys]
-        cells: list[dict[str, Any]] = [
+        base_cells: list[dict[str, Any]] = [
             dict(zip(axis_keys, combo)) for combo in itertools.product(*axis_values)
         ]
     else:
-        cells = []
+        base_cells = []
 
     excludes = matrix.get("exclude")
     if isinstance(excludes, list):
         filtered: list[dict[str, Any]] = []
-        for cell in cells:
+        for cell in base_cells:
             if any(
                 isinstance(ex, dict) and all(cell.get(k) == v for k, v in ex.items())
                 for ex in excludes
             ):
                 continue
             filtered.append(cell)
-        cells = filtered
+        base_cells = filtered
 
+    added_cells: list[dict[str, Any]] = []
     includes = matrix.get("include")
     if isinstance(includes, list):
         for inc in includes:
             if not isinstance(inc, dict):
                 continue
             if not axis_keys:
-                cells.append(dict(inc))
+                added_cells.append(dict(inc))
+                continue
+            shared = [k for k in axis_keys if k in inc]
+            if not shared:
+                for cell in base_cells:
+                    cell.update(inc)
                 continue
             matched = False
-            for cell in cells:
-                shared = [k for k in axis_keys if k in inc]
-                if shared and all(cell.get(k) == inc[k] for k in shared):
+            for cell in base_cells:
+                if all(cell.get(k) == inc[k] for k in shared):
                     cell.update(inc)
                     matched = True
             if not matched:
-                cells.append(dict(inc))
+                added_cells.append(dict(inc))
 
-    return cells or [{}]
+    return (base_cells + added_cells) or [{}]
 
 
 def _resolve_runs_on(runs_on: Any, cell: dict[str, Any]) -> list[str]:
@@ -214,21 +219,53 @@ def _expand_cron_field(field: str, low: int, high: int) -> set[int] | None:
 
 
 def _cron_runs_more_often_than_6h(expr: str) -> bool:
+    import datetime
+
     parts = expr.strip().split()
     if len(parts) != 5:
         return False
     minutes = _expand_cron_field(parts[0], 0, 59)
     hours = _expand_cron_field(parts[1], 0, 23)
-    if minutes is None or hours is None:
+    dom = _expand_cron_field(parts[2], 1, 31)
+    months = _expand_cron_field(parts[3], 1, 12)
+    raw_dow = _expand_cron_field(parts[4], 0, 7)
+    if None in (minutes, hours, dom, months, raw_dow):
         return False
-    times = sorted(h * 60 + m for h in hours for m in minutes)
-    if len(times) > 4:
+    assert minutes is not None and hours is not None and dom is not None and months is not None and raw_dow is not None
+    dow = {0 if d == 7 else d for d in raw_dow}  # 0=Sun .. 6=Sat
+    dom_restricted = parts[2].strip() != "*"
+    dow_restricted = parts[4].strip() != "*"
+
+    times_in_day = sorted(h * 60 + m for h in hours for m in minutes)
+    if len(times_in_day) > 4:
         return True
-    if len(times) <= 1:
-        return False
-    gaps = [times[i + 1] - times[i] for i in range(len(times) - 1)]
-    gaps.append((1440 - times[-1]) + times[0])
-    return min(gaps) < MIN_SCHEDULE_GAP_MINUTES
+    # Check intra-day gaps first (applies on any eligible firing date).
+    for i in range(len(times_in_day) - 1):
+        if times_in_day[i + 1] - times_in_day[i] < MIN_SCHEDULE_GAP_MINUTES:
+            return True
+
+    # Simulate a full 366-day leap year + first 7 days of the following year to
+    # measure exact inter-day gaps across restricted weekdays / dates / months.
+    start = datetime.date(2024, 1, 1)
+    prev_firing: int | None = None
+    for offset in range(373):
+        day = start + datetime.timedelta(days=offset)
+        if day.month not in months:
+            continue
+        cron_dow = (day.weekday() + 1) % 7  # Python Mon=0..Sun=6 -> cron Sun=0..Sat=6
+        dom_match = day.day in dom
+        dow_match = cron_dow in dow
+        if dom_restricted and dow_restricted:
+            if not (dom_match or dow_match):
+                continue
+        elif not (dom_match and dow_match):
+            continue
+        day_base = offset * 1440
+        first_today = day_base + times_in_day[0]
+        if prev_firing is not None and (first_today - prev_firing) < MIN_SCHEDULE_GAP_MINUTES:
+            return True
+        prev_firing = day_base + times_in_day[-1]
+    return False
 
 
 def check_workflow(path: Path) -> list[str]:
