@@ -93,7 +93,9 @@ async def run_process_cleanup(
     if entry is None:
         return
     if entry.task is None:
-        entry.task = asyncio.ensure_future(entry.close())
+        entry.task = asyncio.ensure_future(
+            _invoke_cleanup(entry.close) if entry.redact else entry.close()
+        )
     stage = "process cleanup"
     try:
         if not entry.redact:
@@ -110,6 +112,11 @@ async def run_process_cleanup(
     finally:
         if entry.task.done() and _CLEANUPS.get(id(process)) is entry:
             del _CLEANUPS[id(process)]
+
+
+async def _invoke_cleanup(close: Callable[[], Awaitable[None]]) -> None:
+    """Run ``close`` inside the cleanup task, so a synchronous raise is redacted too."""
+    await close()
 
 
 async def _await_redacted_bounded(stage: str, task: asyncio.Task[None], timeout: float) -> None:

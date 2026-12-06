@@ -21,7 +21,7 @@ import asyncio
 import functools
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 _T = TypeVar("_T")
 
@@ -99,12 +99,24 @@ async def redacted_call(
             redacted(type(exc).__name__) if redacted is not None
             else RedactedSSHConnectionError(stage, type(exc).__name__)
         )
-    # Raised outside the handler, so the withheld error is neither chained
-    # nor carried as context.
-    error.__cause__ = None
-    error.__context__ = None
-    error.__suppress_context__ = True
-    raise error
+    _raise_detached(error)
+
+
+def _raise_detached(error: Exception) -> NoReturn:
+    """Raise ``error`` with no cause or context, even inside a caller's handler.
+
+    A plain ``raise`` attaches whatever exception the calling frames are
+    handling as ``__context__``; clearing it after the raise and re-raising
+    bare (which never re-chains) keeps a caller's secret-bearing exception out
+    of the withheld error's chain.
+    """
+    try:
+        raise error
+    except Exception:
+        error.__cause__ = None
+        error.__context__ = None
+        error.__suppress_context__ = True
+        raise
 
 
 def redacted_exit(

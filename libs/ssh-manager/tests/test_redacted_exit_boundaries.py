@@ -98,6 +98,13 @@ async def _forward_readiness(monkeypatch: pytest.MonkeyPatch, redact: bool) -> N
     await _forward(monkeypatch, redact, ready=_raiser("readiness")).establish()
 
 
+async def _forward_readiness_in_handler(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
+    try:
+        raise _boom("caller")
+    except RuntimeError:
+        await _forward(monkeypatch, redact, ready=_raiser("readiness")).establish()
+
+
 async def _forward_stderr(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
     await _forward(monkeypatch, redact, drain=_raiser("stderr drain")).establish()
 
@@ -211,7 +218,10 @@ async def _drained(broker: Any) -> None:
 
 
 async def _proxy_connection_cleanup(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
+    cleaning = asyncio.Event()
+
     async def failing(_self: Any, _process: Any, _tasks: Any, writer: Any, _job: Any) -> None:
+        cleaning.set()
         writer.close()
         raise _boom("proxy connection cleanup")
 
@@ -222,6 +232,10 @@ async def _proxy_connection_cleanup(monkeypatch: pytest.MonkeyPatch, redact: boo
     try:
         writer.write(b"0" * 64)  # a wrong capability: the connection fails, then cleans up
         await writer.drain()
+        # The client is registered only once the server's accept callback runs,
+        # which can trail the client's connect; wait for its cleanup to start so
+        # broker.close() cannot cancel the connection before it fails.
+        await asyncio.wait_for(cleaning.wait(), timeout=10)
         await asyncio.wait_for(_drained(broker), timeout=10)
     finally:
         writer.close()
@@ -255,6 +269,28 @@ async def _process_cleanup(monkeypatch: pytest.MonkeyPatch, redact: bool) -> Non
     proc = _Proc()
     register_process_cleanup(proc, _raiser("process cleanup"), redact=redact)  # type: ignore[arg-type]
     await run_process_cleanup(proc)  # type: ignore[arg-type]
+
+
+async def _process_cleanup_in_handler(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
+    proc = _Proc()
+    register_process_cleanup(proc, _raiser("process cleanup"), redact=redact)  # type: ignore[arg-type]
+    try:
+        raise _boom("caller")
+    except RuntimeError:
+        await run_process_cleanup(proc)  # type: ignore[arg-type]
+
+
+def _sync_failing_close() -> Awaitable[None]:
+    raise _boom("process cleanup")
+
+
+async def _process_cleanup_sync(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
+    proc = _Proc()
+    register_process_cleanup(proc, _sync_failing_close, redact=redact)  # type: ignore[arg-type]
+    try:
+        await run_process_cleanup(proc)  # type: ignore[arg-type]
+    finally:
+        process_mod._CLEANUPS.pop(id(proc), None)
 
 
 async def _process_cleanup_bounded(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
@@ -301,6 +337,7 @@ class Exit:
 
 EXITS = [
     Exit("forward-readiness", _forward_readiness, "local forward establish"),
+    Exit("forward-readiness-in-handler", _forward_readiness_in_handler, "local forward establish"),
     Exit("forward-stderr", _forward_stderr, "local forward establish"),
     Exit("forward-teardown", _forward_teardown, "local forward teardown"),
     Exit("forward-refresh", _forward_refresh, "local forward refresh"),
@@ -327,6 +364,8 @@ EXITS = [
     Exit("proxy-close", _proxy_close, "proxy close"),
     Exit("launch", _launch, "launch", redacted_type=RedactedSSHLaunchError),
     Exit("process-cleanup", _process_cleanup, "process cleanup"),
+    Exit("process-cleanup-in-handler", _process_cleanup_in_handler, "process cleanup"),
+    Exit("process-cleanup-sync", _process_cleanup_sync, "process cleanup"),
     Exit("process-cleanup-bounded", _process_cleanup_bounded, "process cleanup"),
     Exit(
         "process-cleanup-abandoned", _process_cleanup_abandoned, "process cleanup",
