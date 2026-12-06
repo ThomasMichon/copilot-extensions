@@ -22,6 +22,7 @@ fine over ``external`` mode -- that decoupling is the whole point.
 from __future__ import annotations
 
 from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_instance
+from agent_index.index_config import _default_engine_host, _default_engine_port
 
 import os
 import importlib.util
@@ -169,9 +170,7 @@ def _pid_file(home: Path | None = None) -> Path:
 
 def engine_endpoint() -> tuple[str, int]:
     """(host, port) the engine daemon binds/serves on."""
-    host = os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
-    port = int(os.environ.get("AGENT_INDEX_ENGINE_PORT", "8421"))
-    return host, port
+    return _default_engine_host(), _default_engine_port()
 
 
 def is_healthy(host: str, port: int, *, timeout: float = 3.0) -> bool:
@@ -355,8 +354,12 @@ def _spawn(
     """
     root = Path(os.path.abspath(home))
     root.mkdir(parents=True, exist_ok=True)
+    host, port = engine_endpoint()
     env = os.environ.copy()
     env["AGENT_INDEX_ENGINE_HOME"] = str(root)
+    env["AGENT_INDEX_ENGINE_HOST"] = host
+    env["AGENT_INDEX_ENGINE_PORT"] = str(port)
+    env["AGENT_INDEX_PORT"] = str(port)
     env.update(windowless_python_env(python))
     env.setdefault(ENGINE_LOG_LEVEL_ENV, "warning")
     return spawn_daemon(
@@ -532,12 +535,19 @@ def run_foreground() -> int:
     except (FileNotFoundError, RuntimeError) as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 1
+    host, port = engine_endpoint()
+    env = os.environ.copy()
+    env["AGENT_INDEX_ENGINE_HOME"] = str(engine_home())
+    env["AGENT_INDEX_ENGINE_HOST"] = host
+    env["AGENT_INDEX_ENGINE_PORT"] = str(port)
+    env["AGENT_INDEX_PORT"] = str(port)
+    env.update(windowless_python_env(str(selected)))
     if os.name != "nt":
-        os.execv(str(py), cmd)  # replace this process; never returns  # noqa: S606
+        os.execve(str(py), cmd, env)  # replace this process; never returns  # noqa: S606
     proc = spawn_instance(
         cmd, instance=DaemonInstanceSpec(
             "agent-index-engine", engine_home(), Path(__file__).resolve(),
         ),
-        env={**os.environ, **windowless_python_env(str(selected))},
+        env=env,
     )
     return int(proc.wait())

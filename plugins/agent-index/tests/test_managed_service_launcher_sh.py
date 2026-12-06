@@ -207,6 +207,36 @@ def test_native_launch_qualifies_selected_runtime_and_preserves_exec(
         assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
 
+@pytest.mark.parametrize(
+    ("engine_env", "expected_port"),
+    [
+        ("AGENT_INDEX_PORT=19422\n", "19422"),
+        ("AGENT_INDEX_ENGINE_PORT=19421\nAGENT_INDEX_PORT=19422\n", "19421"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=19422\n", "19422"),
+        ("AGENT_INDEX_ENGINE_PORT=not-an-integer\nAGENT_INDEX_PORT=19422\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=0\nAGENT_INDEX_PORT=19422\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=65536\nAGENT_INDEX_PORT=19422\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=00080\n", "80"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=not-an-integer\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=-1\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=0\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=65536\n", "8421"),
+    ],
+)
+def test_engine_launch_exports_resolved_legacy_port(
+    ingress: Ingress, engine_env: str, expected_port: str,
+) -> None:
+    _service, engine, _uv, _publish, environment = ingress
+    (engine / "engine.env").write_text(engine_env, encoding="utf-8")
+
+    result = _launch(engine, "engine", environment)
+
+    assert result.returncode == 23, result.stdout + result.stderr
+    observed = json.loads(result.stdout.splitlines()[1])
+    assert observed["engine_port"] == expected_port
+    assert observed["port"] == expected_port
+
+
 @pytest.mark.parametrize("mode", ["service", "engine"])
 @pytest.mark.parametrize("failure", ["absent-runtime", "denied", "wrong", "missing-uv", "warning"])
 def test_selector_failures_never_fall_back_to_ambient_tools(

@@ -1930,6 +1930,7 @@ _write_engine_files() {
 # agent-index engine daemon environment
 AGENT_INDEX_ENGINE_HOST=127.0.0.1
 AGENT_INDEX_ENGINE_PORT=8421
+AGENT_INDEX_PORT=8421
 ENVEOF
         _ok "Engine env: $ENGINE_ENV_FILE"
     else
@@ -1966,6 +1967,27 @@ if [[ -f "$env_file" ]]; then
     . "$env_file"
     set +a
 fi
+# Match _default_engine_port() and docs/configuration.md across launchers.
+engine_port="${AGENT_INDEX_ENGINE_PORT:-}"
+legacy_port="${AGENT_INDEX_PORT:-}"
+if [[ -n "${engine_port//[[:space:]]/}" ]]; then
+    if [[ "$engine_port" =~ ^[[:space:]]*([0-9]{1,5})[[:space:]]*$ ]] &&
+       (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+        AGENT_INDEX_ENGINE_PORT="$((10#${BASH_REMATCH[1]}))"
+    else
+        AGENT_INDEX_ENGINE_PORT=8421
+    fi
+elif [[ -n "${legacy_port//[[:space:]]/}" ]]; then
+    if [[ "$legacy_port" =~ ^[[:space:]]*([0-9]{1,5})[[:space:]]*$ ]] &&
+       (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+        AGENT_INDEX_ENGINE_PORT="$((10#${BASH_REMATCH[1]}))"
+    else
+        AGENT_INDEX_ENGINE_PORT=8421
+    fi
+else
+    AGENT_INDEX_ENGINE_PORT=8421
+fi
+export AGENT_INDEX_ENGINE_PORT AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
 for support in resolve-runtime.sh bootstrap-uv.sh native_capture.sh; do
     [[ -f "$root/bin/$support" ]] || {
         printf '%s\n' 'Engine admission support unavailable; use explicit installation management.' >&2

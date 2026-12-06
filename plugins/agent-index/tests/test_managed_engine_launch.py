@@ -267,11 +267,27 @@ def test_real_prepared_indexing_worker(
     }))
 
 
+@pytest.mark.parametrize(
+    ("engine_env", "expected_engine_port"),
+    [
+        (None, "8421"),
+        pytest.param(
+            "AGENT_INDEX_PORT=19422\n", "19422",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Bash runtime contract"),
+        ),
+        pytest.param(
+            "AGENT_INDEX_PORT=not-an-integer\n", "8421",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Bash runtime contract"),
+        ),
+    ],
+)
 def test_real_service_foreground_keeps_bound_uv_and_selected_environment(
     prepared_engine: tuple[Path, Path, Path, Path], tmp_path: Path,
-    record_property: Any,
+    record_property: Any, engine_env: str | None, expected_engine_port: str,
 ) -> None:
     home, slot, python, tools = prepared_engine
+    if engine_env is not None:
+        (home / "engine.env").write_text(engine_env, encoding="utf-8")
     site = slot / ("Lib/site-packages" if os.name == "nt" else "lib/python3.10/site-packages")
     shutil.copytree(
         ROOT / "libs/agent-procutil/src/agent_procutil", site / "agent_procutil",
@@ -282,6 +298,10 @@ def test_real_service_foreground_keeps_bound_uv_and_selected_environment(
     engine.mkdir(parents=True)
     for package in (index, engine):
         (package / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copyfile(
+        ROOT / "plugins/agent-index/src/agent_index/index_config.py",
+        index / "index_config.py",
+    )
     for name in ("daemon.py", "generation.py"):
         shutil.copyfile(ROOT / "plugins/agent-index/src/agent_index/engine" / name, engine / name)
     calls = tmp_path / "foreground-uv-calls"
@@ -336,13 +356,18 @@ def test_real_service_foreground_keeps_bound_uv_and_selected_environment(
         ]
     environment = {
         **os.environ, "PATH": os.defpath, "INDEX_TEST_UV_CALLS": str(calls),
-        "AGENT_INDEX_ENGINE_HOST": "127.0.0.1", "AGENT_INDEX_ENGINE_PORT": "8421",
+        "AGENT_INDEX_ENGINE_HOST": "127.0.0.1",
         "AGENT_INDEX_UV": "unrelated-inherited-binding",
         "UV_PYTHON": "unrelated", "UV_CONFIG_FILE": "missing-relative.toml",
         "UV_NO_CONFIG": "false", "UV_OFFLINE": "1",
         "UV_PYTHON_INSTALL_DIR": str(tmp_path / "nondefault managed store"),
         "VIRTUAL_ENV": "unrelated", "PYTHONHOME": "unrelated", "PYTHONPATH": "unrelated",
     }
+    environment.pop("AGENT_INDEX_ENGINE_PORT", None)
+    environment.pop("AGENT_INDEX_PORT", None)
+    if os.name == "nt":
+        environment["AGENT_INDEX_ENGINE_PORT"] = expected_engine_port
+        environment["AGENT_INDEX_PORT"] = expected_engine_port
     before = {str(p.relative_to(slot)): p.read_bytes() for p in slot.rglob("*") if p.is_file()}
     samples = []
     with daemon_test_lifecycle(
@@ -359,7 +384,9 @@ def test_real_service_foreground_keeps_bound_uv_and_selected_environment(
             payload = json.loads(result.stdout)
             assert Path(payload["prefix"]) == slot and payload["version"] == [3, 10]
             assert payload["isolated"] == 1 and payload["bytecode"] is True
-            assert payload["args"] == ["--host", "127.0.0.1", "--port", "8421"]
+            assert payload["args"] == [
+                "--host", "127.0.0.1", "--port", expected_engine_port,
+            ]
             samples.append(time.monotonic() - started)
     assert calls.read_text().splitlines() == ["lookup", "lookup"]
     assert before == {str(p.relative_to(slot)): p.read_bytes() for p in slot.rglob("*") if p.is_file()}

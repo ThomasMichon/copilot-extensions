@@ -15,6 +15,7 @@ for support in resolve-runtime.sh bootstrap-uv.sh native_owned.sh daemon_instanc
     }
 done
 export PYTHONUTF8=1
+# Match _default_engine_port() and docs/configuration.md across launchers.
 if [[ "$mode" == engine ]]; then
     export AGENT_INDEX_ENGINE_HOME="$root"
     env_file="$root/engine.env"
@@ -25,6 +26,28 @@ if [[ -f "$env_file" ]]; then
     set -a
     . "$env_file"
     set +a
+fi
+if [[ "$mode" == engine ]]; then
+    engine_port="${AGENT_INDEX_ENGINE_PORT:-}"
+    legacy_port="${AGENT_INDEX_PORT:-}"
+    if [[ -n "${engine_port//[[:space:]]/}" ]]; then
+        if [[ "$engine_port" =~ ^[[:space:]]*([0-9]{1,5})[[:space:]]*$ ]] &&
+           (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+            AGENT_INDEX_ENGINE_PORT="$((10#${BASH_REMATCH[1]}))"
+        else
+            AGENT_INDEX_ENGINE_PORT=8421
+        fi
+    elif [[ -n "${legacy_port//[[:space:]]/}" ]]; then
+        if [[ "$legacy_port" =~ ^[[:space:]]*([0-9]{1,5})[[:space:]]*$ ]] &&
+           (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+            AGENT_INDEX_ENGINE_PORT="$((10#${BASH_REMATCH[1]}))"
+        else
+            AGENT_INDEX_ENGINE_PORT=8421
+        fi
+    else
+        AGENT_INDEX_ENGINE_PORT=8421
+    fi
+    export AGENT_INDEX_ENGINE_PORT AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
 fi
 AGENT_RT_PY=""
 if [[ "$mode" == engine && ! -e "$root/current-version" &&

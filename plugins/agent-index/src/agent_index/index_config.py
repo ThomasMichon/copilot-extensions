@@ -9,6 +9,10 @@ from pathlib import Path
 
 # -- Model profiles ----------------------------------------------------------
 
+def _int_env(name: str, default: int) -> int:
+    """Read an integer environment value, using the default when it is empty."""
+    value = os.environ.get(name)
+    return int(value) if value is not None and value.strip() else default
 
 # Content types considered "code" (indexed by the code embedding model).
 CODE_CONTENT_TYPES: frozenset[str] = frozenset({
@@ -48,12 +52,14 @@ class ModelProfile:
     # AGENT_INDEX_ENGINE_HOST=host.docker.internal when the service runs in a
     # container and the embedding engine stays on the host.
     engine_host: str = field(
-        default_factory=lambda: os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
+        default_factory=lambda: _default_engine_host()
     )
     table_name: str = "vectors_code"
     query_prefix: str = ""
     content_types: frozenset[str] = field(default_factory=frozenset)
-    batch_size: int = int(os.environ.get("AGENT_INDEX_BATCH_SIZE", "16"))
+    batch_size: int = field(
+        default_factory=lambda: _int_env("AGENT_INDEX_BATCH_SIZE", 16)
+    )
     max_seq_length: int = 1024
     # Optional service unit that runs this model's engine subprocess.
     systemd_unit: str | None = None
@@ -105,8 +111,8 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
     code_model = os.environ.get(
         "AGENT_INDEX_MODEL", "jinaai/jina-embeddings-v2-base-code"
     )
-    batch_size = int(os.environ.get("AGENT_INDEX_BATCH_SIZE", "16"))
-    engine_host = os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
+    batch_size = _int_env("AGENT_INDEX_BATCH_SIZE", 16)
+    engine_host = _default_engine_host()
 
     return {
         "code": ModelProfile(
@@ -114,14 +120,40 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
             model_name=code_model,
             dim=768,
             engine_host=engine_host,
-            engine_port=int(os.environ.get("AGENT_INDEX_ENGINE_PORT", "8421")),
+            engine_port=_default_engine_port(),
             table_name="vectors_code",
             content_types=CODE_CONTENT_TYPES,
             batch_size=batch_size,
-            max_seq_length=int(os.environ.get("AGENT_INDEX_MAX_SEQ_LENGTH", "1024")),
+            max_seq_length=_int_env("AGENT_INDEX_MAX_SEQ_LENGTH", 1024),
             systemd_unit=os.environ.get("AGENT_INDEX_ENGINE_UNIT") or None,
         ),
     }
+
+
+def _default_engine_port() -> int:
+    """Resolve a decimal TCP port, preferring the engine-specific setting."""
+    current = os.environ.get("AGENT_INDEX_ENGINE_PORT", "")
+    if current.strip():
+        return _parse_engine_port(current) or 8421
+    legacy = _parse_engine_port(os.environ.get("AGENT_INDEX_PORT", ""))
+    return legacy or 8421
+
+
+def _parse_engine_port(value: str) -> int | None:
+    """Accept one to five ASCII decimal digits in the TCP port range."""
+    value = value.strip()
+    if not value.isascii() or not value.isdigit() or not 1 <= len(value) <= 5:
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
+def _default_engine_host() -> str:
+    """Keep the former AGENT_INDEX_HOST setting as a legacy fallback."""
+    current = os.environ.get("AGENT_INDEX_ENGINE_HOST", "")
+    if current.strip():
+        return current.strip()
+    return os.environ.get("AGENT_INDEX_HOST", "").strip() or "127.0.0.1"
 
 
 def _default_device() -> str:
@@ -264,9 +296,13 @@ class IndexConfig:
     model_name: str = os.environ.get(
         "AGENT_INDEX_MODEL", "jinaai/jina-embeddings-v2-base-code"
     )
-    batch_size: int = int(os.environ.get("AGENT_INDEX_BATCH_SIZE", "16"))
+    batch_size: int = field(
+        default_factory=lambda: _int_env("AGENT_INDEX_BATCH_SIZE", 16)
+    )
     device: str = field(default_factory=lambda: _default_device())
-    max_seq_length: int = int(os.environ.get("AGENT_INDEX_MAX_SEQ_LENGTH", "1024"))
+    max_seq_length: int = field(
+        default_factory=lambda: _int_env("AGENT_INDEX_MAX_SEQ_LENGTH", 1024)
+    )
 
     # Streaming embed batch size (chunks per embed+store batch) -- caps peak RAM
     # and bounds per-batch embed time. Capability-aware default (#115): 500 on
@@ -297,10 +333,12 @@ class IndexConfig:
     )
 
     # Search-path concurrency control.
-    search_embed_concurrency: int = int(
-        os.environ.get("AGENT_INDEX_SEARCH_EMBED_CONCURRENCY", "0")
+    search_embed_concurrency: int = field(
+        default_factory=lambda: _int_env("AGENT_INDEX_SEARCH_EMBED_CONCURRENCY", 0)
     )
-    search_max_queue: int = int(os.environ.get("AGENT_INDEX_SEARCH_MAX_QUEUE", "8"))
+    search_max_queue: int = field(
+        default_factory=lambda: _int_env("AGENT_INDEX_SEARCH_MAX_QUEUE", 8)
+    )
     search_timeout_s: float = float(os.environ.get("AGENT_INDEX_SEARCH_TIMEOUT_S", "25"))
 
     # Model profiles for multi-model support.
@@ -317,7 +355,9 @@ class IndexConfig:
         os.environ.get("AGENT_INDEX_CLUSTER_THRESHOLD", "0.92")
     )
     cluster_thresholds: dict[str, float] = field(default_factory=_default_cluster_thresholds)
-    cluster_min_size: int = int(os.environ.get("AGENT_INDEX_CLUSTER_MIN_SIZE", "2"))
+    cluster_min_size: int = field(
+        default_factory=lambda: _int_env("AGENT_INDEX_CLUSTER_MIN_SIZE", 2)
+    )
     # Python-only opt-in; each changed bucket must fit this canonical-row budget.
     cluster_slice_row_budget: int | None = None
 
@@ -339,8 +379,8 @@ class IndexConfig:
     engine_nice: int = field(default_factory=_default_engine_nice)
 
     # Engine subprocess defaults.
-    host: str = os.environ.get("AGENT_INDEX_HOST", "127.0.0.1")
-    port: int = int(os.environ.get("AGENT_INDEX_PORT", "8420"))
+    host: str = field(default_factory=_default_engine_host)
+    port: int = field(default_factory=_default_engine_port)
 
     # Optional backup target for fast recovery snapshots.
     backup_dir: Path = field(

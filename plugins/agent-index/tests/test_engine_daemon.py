@@ -45,6 +45,24 @@ def test_engine_home_default_and_override(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert daemon.engine_home() == tmp_path
 
 
+@pytest.mark.parametrize("legacy_port", ["", "not-an-integer", "-1", "0", "65536"])
+def test_engine_endpoint_defaults_through_empty_or_invalid_legacy_port(
+    monkeypatch: pytest.MonkeyPatch, legacy_port: str,
+) -> None:
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "")
+    monkeypatch.setenv("AGENT_INDEX_PORT", legacy_port)
+    assert daemon.engine_endpoint() == ("127.0.0.1", 8421)
+
+
+@pytest.mark.parametrize("legacy_port", ["8420", "not-an-integer"])
+def test_engine_endpoint_prefers_engine_port_over_legacy_service_port(
+    monkeypatch: pytest.MonkeyPatch, legacy_port: str,
+) -> None:
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "19421")
+    monkeypatch.setenv("AGENT_INDEX_PORT", legacy_port)
+    assert daemon.engine_endpoint() == ("127.0.0.1", 19421)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="actual Windows foreground re-exec contract")
 @pytest.mark.parametrize("linked", (False, True))
 def test_foreground_parent_home_reaches_real_reservation_before_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: bool) -> None:
@@ -401,9 +419,12 @@ def test_missing_manager_and_legacy_engine_keeps_provisioning_error(
 
 
 def test_engine_endpoint_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", "10.1.2.3")
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", " 10.1.2.3 ")
     monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "9001")
     assert daemon.engine_endpoint() == ("10.1.2.3", 9001)
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", " \t ")
+    monkeypatch.setenv("AGENT_INDEX_HOST", " 10.1.2.4 ")
+    assert daemon.engine_endpoint() == ("10.1.2.4", 9001)
 
 
 def test_engine_command_targets_durable_venv(tmp_path: Path) -> None:
@@ -737,6 +758,8 @@ def test_engine_admission_does_not_hide_programming_errors(
 def test_spawn_launches_through_spawn_daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured: dict[str, Any] = {}
     monkeypatch.delenv(daemon.ENGINE_LOG_LEVEL_ENV, raising=False)
+    monkeypatch.setenv("AGENT_INDEX_PORT", "")
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "")
     monkeypatch.setattr(
         daemon,
         "spawn_daemon",
@@ -759,6 +782,8 @@ def test_spawn_launches_through_spawn_daemon(monkeypatch: pytest.MonkeyPatch, tm
     assert kwargs["contained_fallback"] is True
     # One stdio log line per embedding request would grow without bound.
     assert kwargs["env"][daemon.ENGINE_LOG_LEVEL_ENV] == "warning"
+    assert kwargs["env"]["AGENT_INDEX_ENGINE_PORT"] == "8421"
+    assert kwargs["env"]["AGENT_INDEX_PORT"] == "8421"
 
 
 def test_spawn_keeps_an_explicit_engine_log_level(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
