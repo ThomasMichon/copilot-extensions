@@ -362,16 +362,9 @@ class _SessionHostRecoveryMixin:
         )
         from .session_host.container_transport import build_container_spawner
         from .session_host.spawner import RemoteHostDeadError
-        from .session_host_recovery_outcomes import (
-            LaunchHandles,
-            apply_remote_recovery_outcome,
-            capture_launch_handles,
-        )
+        from .session_host_recovery_outcomes import apply_remote_recovery_outcome
 
         groups: dict[str, tuple[Any, list[tuple[Session, Any]]]] = {}
-        # Handles of each inspected launch: cleanup touches only these, never a
-        # replacement's (see session_host_recovery_outcomes).
-        handles: dict[str, LaunchHandles] = {}
         for session in self._sessions.values():
             if session_ids is not None and session.session_id not in session_ids:
                 continue
@@ -385,7 +378,6 @@ class _SessionHostRecoveryMixin:
             existing = self._host_index.get(session.session_id)
             if existing is not None and not _authority_v2(existing):
                 continue
-            handles[session.session_id] = capture_launch_handles(self, session.session_id)
             cs_target = None
             container_target = (
                 target.container
@@ -523,7 +515,6 @@ class _SessionHostRecoveryMixin:
                 try:
                     recovered += await apply_remote_recovery_outcome(
                         self, session, existing, status, record,
-                        handles.get(session.session_id, (None, ())),
                     )
                 except Exception as exc:
                     log.warning("Could not apply remote Session Host recovery for %s (%s); "

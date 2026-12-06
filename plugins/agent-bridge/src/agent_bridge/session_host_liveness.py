@@ -44,12 +44,7 @@ class _HostLivenessMixin:
             if not still_current():
                 return
 
-            cleanups: list[Any] = []
-
             def settle() -> None:
-                cleanups.append(self._reap_host_record(
-                    rec, "Session Host child exit observed by attached client", remove_index=False,
-                ))
                 session.client = None
                 session.status = SessionStatus.STOPPED
                 self._db.update_session_status(
@@ -63,15 +58,10 @@ class _HostLivenessMixin:
                     })
                 self._clear_disconnected_reattach_retry_state(session.session_id)
 
-            # Fenced to this exact launch.
-            from .session_host_launch_fence import LaunchFencePendingError
-
-            with contextlib.suppress(LaunchFencePendingError):
-                self._fence_launch(session.session_id, rec, retire=True, apply=settle)
-            # Process and handle cleanup runs only after the lock is released.
-            for cleanup in cleanups:
-                if callable(cleanup):
-                    cleanup()
+            # The session settles only with this exact launch's retirement.
+            self._reap_if_current(
+                rec, "Session Host child exit observed by attached client", also=settle,
+            )
 
     def _rec_host_alive(self, rec: Any) -> bool:
         """Is a Session Host still alive? Boundary-aware.
@@ -131,43 +121,44 @@ class _HostLivenessMixin:
                 return False  # no longer a stale local record to settle
             if self._rec_host_alive(rec) and self._rec_child_alive(rec):
                 return False  # a concurrent resume already made it live again
-            from .session_host_launch_fence import LaunchFencePendingError
-
-            try:
-                # The turn and client are settled only for the launch indexed now.
-                self._fence_launch(session.session_id, rec)
-            except LaunchFencePendingError:
-                return False
             task = session._prompt_task
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
             client = session.client
-            # The client is settled only once the reap admits this launch.
-            if not self._reap_if_current(rec, "resume_worktree: local host child dead"):
-                return False
-            if client is not None:
-                client.mark_host_child_exited(-1)
-            if session.client is client:
-                session.client = None
-            session.status = SessionStatus.STOPPED
-            self._db.update_session_status(
-                session.session_id, SessionStatus.STOPPED.value, time.time()
+
+            def settle() -> None:
+                if client is not None:
+                    client.mark_host_child_exited(-1)
+                if session.client is client:
+                    session.client = None
+                session.status = SessionStatus.STOPPED
+                self._db.update_session_status(
+                    session.session_id, SessionStatus.STOPPED.value, time.time()
+                )
+                if session.event_log:
+                    session.event_log.append("session_state_changed", {
+                        "status": SessionStatus.STOPPED.value,
+                        "local_host_child_dead": True,
+                    })
+
+            # The client and status settle only with this launch's retirement.
+            return self._reap_if_current(
+                rec, "resume_worktree: local host child dead", also=settle,
             )
-            if session.event_log:
-                session.event_log.append("session_state_changed", {
-                    "status": SessionStatus.STOPPED.value,
-                    "local_host_child_dead": True,
-                })
-            return True
 
     def _live_host_records(self) -> list[Any]:
         """Records whose host is (boundary-appropriately) alive."""
         self = cast("SessionManager", self)
         if self._host_index is None:
             return []
-        return [r for r in self._host_index.all() if self._rec_host_alive(r)]
+        from .session_host_launch_fence import is_retiring
+
+        return [
+            r for r in self._host_index.all()
+            if not is_retiring(r) and self._rec_host_alive(r)
+        ]
 
     def _live_remote_host_sessions(self) -> set[str]:
         """Session ids backed by a live **remote** (ssh/codespace) Session Host.
@@ -215,12 +206,31 @@ class _HostLivenessMixin:
 
     def _prune_dead_hosts(self) -> None:
         """Drop records whose host is dead (local only -- remote is verified by
-        the reattach probe, never by a local pid check)."""
+        the reattach probe, never by a local pid check), and finish the
+        retirement a reap interrupted after committing its ``retiring`` intent.
+        A session whose launch operation is in flight is left to it."""
         self = cast("SessionManager", self)
         if self._host_index is None:
             return
-        for r in [r for r in self._host_index.all() if not self._rec_host_alive(r)]:
-            if self._db.retained_recovery_held(r.session_id):
+        from .session_host_launch_fence import is_retiring
+
+        for r in list(self._host_index.all()):
+            retiring = is_retiring(r)
+            if not retiring and self._rec_host_alive(r):
+                continue
+            if self._db.retained_recovery_held(r.session_id) or self._launch_lock_busy(r.session_id):
+                continue
+            if retiring:
+                self._reap_if_current(r, "finishing an interrupted retirement")
                 continue
             with contextlib.suppress(Exception):
                 self._fence_launch(r.session_id, r, retire=True)
+
+    def _launch_lock_busy(self, session_id: str) -> bool:
+        """Whether another operation holds ``session_id``'s launch lock."""
+        self = cast("SessionManager", self)
+        from .session_launch_lock import launch_lock_held
+
+        session = self._sessions.get(session_id)
+        lock = getattr(session, "_lifecycle_lock", None)
+        return bool(lock is not None and lock.locked() and not launch_lock_held(session))

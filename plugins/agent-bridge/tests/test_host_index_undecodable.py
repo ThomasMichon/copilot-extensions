@@ -74,12 +74,11 @@ def test_fence_fails_closed_on_an_undecodable_row(
     assert _stored_row(index._path, "s2") == _MALFORMED
 
 
-def test_compare_and_apply_refuses_an_undecodable_row(tmp_path: Path) -> None:
+def test_plain_admission_refuses_an_undecodable_row(tmp_path: Path) -> None:
     index, _good = _index_with_malformed(tmp_path)
-    assert index.holds_launch("s2", None) is False
-    assert index.apply_if_current("s2", None, None) is False
-    replacement = HostRecord(session_id="s2", port=1, host_pid=2, child_pid=3)
-    assert index.apply_if_current("s2", None, replacement) is False
+    with pytest.raises(HostIndexFenceError) as raised:
+        index.fenced_launch("s2", None)
+    assert raised.value.reason == "read"
     assert _stored_row(index._path, "s2") == _MALFORMED
 
 

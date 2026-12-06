@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -1152,16 +1152,17 @@ async def test_stopped_container_is_authoritative_remote_host_death(
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
 
-        def holds_launch(self, session_id: str, expected: object) -> bool:
-            return expected is self.existing
-
-        def apply_if_current(
-            self, session_id: str, expected: object, replacement: object,
-        ) -> bool:
+        def fenced_launch(
+            self, session_id: str, expected: object, *, retire: bool = False,
+            replacement: object = None, allow_absent: bool = False,
+            apply: Any = None, owner: object = None,
+        ) -> None:
             if replacement is not None or expected is not self.existing:
                 raise AssertionError("only the observed launch may be retired")
-            self.removed.append(session_id)
-            return True
+            if retire:
+                self.removed.append(session_id)
+            if apply is not None:
+                apply()
 
         def register(self, record: object) -> None:
             raise AssertionError("dead container record must not be registered")
@@ -1217,16 +1218,17 @@ async def test_container_state_probe_failure_retains_remote_authority(
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
 
-        def holds_launch(self, session_id: str, expected: object) -> bool:
-            return expected is self.existing
-
-        def apply_if_current(
-            self, session_id: str, expected: object, replacement: object,
-        ) -> bool:
+        def fenced_launch(
+            self, session_id: str, expected: object, *, retire: bool = False,
+            replacement: object = None, allow_absent: bool = False,
+            apply: Any = None, owner: object = None,
+        ) -> None:
             if replacement is not None or expected is not self.existing:
                 raise AssertionError("only the observed launch may be retired")
-            self.removed.append(session_id)
-            return True
+            if retire:
+                self.removed.append(session_id)
+            if apply is not None:
+                apply()
 
         def register(self, record: object) -> None:
             raise AssertionError("unknown authority must not be replaced")
@@ -1293,16 +1295,17 @@ async def test_confirmed_absent_remote_host_drops_stale_authority(
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
 
-        def holds_launch(self, session_id: str, expected: object) -> bool:
-            return expected is self.existing
-
-        def apply_if_current(
-            self, session_id: str, expected: object, replacement: object,
-        ) -> bool:
+        def fenced_launch(
+            self, session_id: str, expected: object, *, retire: bool = False,
+            replacement: object = None, allow_absent: bool = False,
+            apply: Any = None, owner: object = None,
+        ) -> None:
             if replacement is not None or expected is not self.existing:
                 raise AssertionError("only the observed launch may be retired")
-            self.removed.append(session_id)
-            return True
+            if retire:
+                self.removed.append(session_id)
+            if apply is not None:
+                apply()
 
         def register(self, record: object) -> None:
             raise AssertionError("confirmed-absent record must not be registered")
@@ -2967,7 +2970,7 @@ async def test_startup_reattach_skips_session_with_inflight_lifecycle_op(
 async def test_explicit_stop_stays_dormant_until_explicit_resume(
     tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     target = SpawnTarget(type="local", cwd=str(tmp_path))
     session = Session("session-1", "agent", target)
     session.status = SessionStatus.IDLE
@@ -2990,7 +2993,7 @@ async def test_explicit_stop_stays_dormant_until_explicit_resume(
     await manager.stop_session(session.session_id)
     assert _db_row(tmp_db, session.session_id)["background_recovery_enabled"] == 0
 
-    restarted = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    restarted = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     reattach = AsyncMock(return_value=True)
     rec = SimpleNamespace(
         session_id=session.session_id,
@@ -3353,7 +3356,7 @@ async def test_stop_serializes_with_inflight_reattach(
     """
     from agent_remote_driver.session_host.protocol import PROTOCOL_VERSION
 
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session("session-1", "agent", SpawnTarget(type="local", cwd=str(tmp_path)))
     session.status = SessionStatus.IDLE
     session.acp_session_id = "acp-1"
@@ -3521,7 +3524,7 @@ async def test_stop_persists_status_and_dormancy_atomically(
     """Status and the dormancy gate must land in one write (review of #3058)
     -- two separate writes could leave a row 'stopped' but still recovery-
     enabled if the daemon were interrupted between them."""
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     target = SpawnTarget(type="local", cwd=str(tmp_path))
     session = Session("session-1", "agent", target)
     session.status = SessionStatus.IDLE
@@ -4287,7 +4290,8 @@ class TestBackgroundTaskGate:
             child_pid=456,
         )
         session_manager._host_index.register(record)
-        reap = MagicMock()
+        # The stop's own settlement commits inside the reap's retiring fence.
+        reap = MagicMock(side_effect=lambda _rec, _reason, *, also=None: also and also())
         monkeypatch.setattr(session_manager, "_reap_host_record", reap)
 
         await session_manager.stop_session(
@@ -4295,7 +4299,7 @@ class TestBackgroundTaskGate:
             reap_host=True,
         )
 
-        reap.assert_called_once_with(record, "idle reap (#1826)")
+        reap.assert_called_once_with(record, "idle reap (#1826)", also=ANY)
         assert session.status == SessionStatus.STOPPED
 
     @pytest.mark.asyncio

@@ -215,9 +215,16 @@ async def recovery_fixture(writer_creation: Any, monkeypatch: pytest.MonkeyPatch
     rig.db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())
     instance: dict[str, Any] = {"installation_root": "original-bridge-owner", "pid": 42, "generation": 1}
     monkeypatch.setattr(inspection, "_instance", lambda: dict(instance))
+
+    def fenced_launch(_session_id: str, expected: Any, *, apply: Any = None, **_kwargs: Any) -> None:
+        # The complete, empty inventory admits only "still no launch".
+        assert expected is None
+        if apply is not None:
+            apply()
+
     rig.manager._host_index = SimpleNamespace(locked_inventory=lambda: SimpleNamespace(
         storage_complete=True, records=[],
-    ))
+    ), fenced_launch=fenced_launch)
     command = fixture.command
 
     async def recovery_command(args: Any, project: Any, *, owner_prefix: Any=None) -> Any:

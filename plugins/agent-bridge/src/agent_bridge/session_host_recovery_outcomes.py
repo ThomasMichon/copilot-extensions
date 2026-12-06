@@ -1,13 +1,13 @@
-"""Fenced application of remote Session Host recovery outcomes.
+"""Session Host recovery outcomes, applied under the session's launch lock.
 
-Startup recovery inspects far-side Session Host authority with awaits in
-between, so by the time an outcome arrives the session's indexed launch may
-have been retired or replaced -- by this bridge, or by another bridge sharing
-the same index file. Every outcome is therefore applied against FRESH durable
-state, compared by launch identity under the index's cross-process lock. A late
-outcome about a launch that is no longer indexed changes nothing, and cleanup
-touches only the handles captured for the inspected launch, so a replacement's
-record, forward, relays and target locks survive.
+Startup recovery inspects far-side Session Host authority (read-only) with
+awaits in between. Applying an outcome is a launch-bound operation, so it
+holds the session's launch lock (see ``session_host_launch_fence``): reused
+when the calling operation already holds it, skipped when another operation
+is in flight -- that operation owns the launch, and a later pass re-inspects
+it. The outcome then commits once through the index's compare-and-set, so a
+launch another bridge replaced or retired since the inspection is left as
+it is: its record, forward, relays and target locks survive.
 """
 
 from __future__ import annotations
@@ -27,12 +27,6 @@ LaunchHandles = tuple[Any, tuple[Any, ...]]
 def capture_launch_handles(manager: SessionManager, session_id: str) -> LaunchHandles:
     """The forward and relays installed for a session's launch right now."""
     return manager._forwards.get(session_id), tuple(manager._relays.get(session_id, ()))
-
-
-def _same_handles(left: LaunchHandles, right: LaunchHandles) -> bool:
-    return left[0] is right[0] and len(left[1]) == len(right[1]) and all(
-        a is b for a, b in zip(left[1], right[1])
-    )
 
 
 def _late(session_id: str) -> None:
@@ -83,21 +77,10 @@ def _apply_live(
     from .session_host_launch_fence import LaunchFencePendingError
 
     sid = session.session_id
-
-    def hold() -> None:
-        manager._remote_recovery_inconclusive.add(sid)
-
-    try:  # A late outcome must not touch the target lock either.
-        manager._fence_launch(sid, existing)
-    except LaunchFencePendingError as exc:
-        if not exc.superseded:
-            raise
-        _late(sid)
-        return 0
     try:
         pre_held = _reclaim_target_lock(manager, session)
     except Exception as exc:
-        if manager._hold_if_current(sid, existing, hold):
+        if manager._hold_if_current(sid, existing, lambda: manager._remote_recovery_inconclusive.add(sid)):
             log.warning("Live remote Session Host authority for %s could not "
                         "reclaim target ownership (%s)", sid, type(exc).__name__)
         return 0
@@ -120,28 +103,24 @@ def _apply_live(
 
 async def _apply_absent(
     manager: SessionManager, session: Session, existing: Any, status: str,
-    handles: LaunchHandles,
 ) -> None:
     from .session_host_launch_fence import LaunchFencePendingError
 
     sid = session.session_id
-    unchanged = False
+    # Under the launch lock the installed handles are the inspected launch's
+    # whenever the compare-and-set below admits it.
+    handles = capture_launch_handles(manager, sid)
 
     def settle() -> None:
         # Admitted: the inspected launch is retired durably, and its
-        # session-keyed state is released under the same fence.
-        nonlocal unchanged
+        # session-keyed state is released and its handles detached with it.
         manager._release_container_lock(sid)
         manager._release_unprotected_codespace_lock(sid)
         manager._set_container_launch_pending(sid, False)
         manager._remote_recovery_inconclusive.discard(sid)
         manager._remote_recovery_skipped.discard(sid)
-        if existing is None:
-            return
-        manager._disconnected_reattach_failures.pop(sid, None)
-        unchanged = _same_handles(capture_launch_handles(manager, sid), handles)
-        if not unchanged:
-            # Detached under the fence: a replacement's handles stay installed.
+        if existing is not None:
+            manager._disconnected_reattach_failures.pop(sid, None)
             manager._detach_launch_handles(sid, *handles)
 
     try:
@@ -153,12 +132,7 @@ async def _apply_absent(
         return
     if existing is None:
         return
-    if unchanged:
-        # Nothing awaited since the fence admitted these exact handles, and
-        # the ordinary teardown detaches them before its first await.
-        await manager._drop_forward(sid)
-    else:
-        await manager._stop_launch_handles(sid, *handles)
+    await manager._stop_launch_handles(sid, *handles)
     if status == "dead":
         log.info("Pruned confirmed-dead remote Session Host for %s", sid)
     else:
@@ -171,18 +145,37 @@ async def apply_remote_recovery_outcome(
     existing: Any,
     status: str,
     record: Any,
-    handles: LaunchHandles,
 ) -> int:
     """Apply one inspection outcome; returns how many records it newly recovered.
 
-    Every outcome is fenced to the inspected launch; a fence that cannot be
-    completed raises ``LaunchFencePendingError`` for the caller to hold.
+    Runs under the session's launch lock (see the module docstring). A fence
+    that cannot be completed raises ``LaunchFencePendingError`` for the caller
+    to hold.
     """
+    from .session_launch_lock import launch_lock_held
+
+    if launch_lock_held(session):
+        return await _apply_outcome(manager, session, existing, status, record)
+    if session._lifecycle_lock.locked():
+        log.info("A launch-bound operation is in flight for %s; leaving its "
+                 "recovery outcome to it", session.session_id)
+        return 0
+    async with session._lifecycle_lock:
+        return await _apply_outcome(manager, session, existing, status, record)
+
+
+async def _apply_outcome(
+    manager: SessionManager,
+    session: Session,
+    existing: Any,
+    status: str,
+    record: Any,
+) -> int:
     sid = session.session_id
     if status == "live" and record is not None:
         return _apply_live(manager, session, existing, record)
     if status in ("dead", "missing"):
-        await _apply_absent(manager, session, existing, status, handles)
+        await _apply_absent(manager, session, existing, status)
     elif status == "unknown":
         def hold_unknown() -> None:
             manager._remote_recovery_skipped.discard(sid)

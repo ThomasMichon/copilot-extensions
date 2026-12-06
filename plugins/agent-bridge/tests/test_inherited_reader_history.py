@@ -21,6 +21,7 @@ from agent_bridge.passive_refresh import InheritedRefresh, RefreshTarget
 from agent_bridge.routes.session_observations import observations
 from agent_bridge.routes.sessions import _sse_event_stream, wait_for_attention
 from agent_bridge.models import AttentionReason
+from agent_bridge.session_host.host_index import HostIndex
 from agent_bridge.session_manager import SessionManager
 from agent_bridge.session_observation_contract import ReadRequest, decode, read_position, validate_frame
 from agent_bridge.session_status import SessionStatus
@@ -84,7 +85,8 @@ def test_missing_history_cannot_advance_reader(tmp_db: Database) -> None:
 
 
 def _passive_manager(db: Database) -> SessionManager:
-    (Path(db.db_path).parent / "hosts").mkdir()
+    # A passive successor inherits the root its active predecessor provisioned.
+    HostIndex.provision_root(Path(db.db_path).parent / "hosts")
     return SessionManager(db, read_only_rehydrate=True)
 
 

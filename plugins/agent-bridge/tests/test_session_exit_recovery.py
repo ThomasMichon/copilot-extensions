@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agent_bridge import hosting_policy
+from agent_bridge import session_host_launch_fence as launch_fence
 from agent_bridge.models import SessionStatus
 from agent_bridge.native_send_admission import NativeSendPrompt, submit
 from agent_bridge.session_host.host_index import HostIndex, HostRecord
@@ -39,10 +40,10 @@ async def test_keyed_send_waits_for_old_client_exit_settlement(
         session_id=session.session_id, port=4321, host_pid=os.getpid(), child_pid=333,
     )
 
-    def reap(captured, _reason, *, remove_index):
+    def reap(captured, _reason, *, also):
         assert captured == rec
         assert session.client is old
-        assert remove_index is False
+        also()
 
     async def reattach(retained):
         assert retained is session
@@ -84,7 +85,7 @@ async def test_keyed_send_waits_for_old_client_exit_settlement(
 @pytest.mark.parametrize("replace_client", [False, True])
 @pytest.mark.parametrize("independent_index", [False, True])
 async def test_exit_settlement_rechecks_captured_custody_after_shutdown(
-    session_manager, tmp_db, mock_acp_client, replace_client, independent_index,
+    session_manager, tmp_db, mock_acp_client, replace_client, independent_index, monkeypatch,
 ):
     manager = session_manager
     session = prepare(manager, tmp_db, mock_acp_client)
@@ -108,11 +109,14 @@ async def test_exit_settlement_rechecks_captured_custody_after_shutdown(
         writer.register(new_rec)
 
     old.shutdown.side_effect = shutdown
-    manager._reap_host_record = Mock()
+    # The reap's own commit-time compare-and-set refuses a replacement another
+    # index instance wrote; nothing may be signalled for the stale launch.
+    kill = Mock(return_value=True)
+    monkeypatch.setattr(launch_fence, "_kill_pinned", kill)
     assert await manager.recover_disconnected_hosts() == 0
     assert session.client is (replacement if replace_client else old)
     assert session.status == SessionStatus.IDLE
     assert tmp_db.get_session(session.session_id)["status"] == "idle"
     assert HostIndex(manager._host_index._path).get(session.session_id) == new_rec
-    manager._reap_host_record.assert_not_called()
+    kill.assert_not_called()
     old.shutdown.assert_awaited_once()

@@ -15,7 +15,12 @@ from pathlib import Path
 
 import pytest
 from agent_procutil import no_window_kwargs
-from agent_bridge.session_host.host_index import ClaimConflict, HostIndex, HostRecord
+from agent_bridge.session_host.host_index import (
+    ClaimConflict,
+    HostIndex,
+    HostIndexFenceError,
+    HostRecord,
+)
 
 
 def _idx(tmp_path: Path) -> HostIndex:
@@ -50,13 +55,13 @@ else:
             check=True, capture_output=True, text=True, timeout=5, **no_window_kwargs(),
         ).stdout.strip()
 
-    with idx.retiring_current(original) as admitted:
-        assert admitted
-        assert register_peer() == "blocked"
+    seen = []
+    idx.fenced_launch("s1", original, retire=True, apply=lambda: seen.append(register_peer()))
+    assert seen == ["blocked"]
     assert register_peer() == "registered"
     assert HostIndex(tmp_path / "hosts.json").get("s1").host_pid == 333
-    with idx.retiring_current(original) as admitted:
-        assert not admitted
+    with pytest.raises(HostIndexFenceError, match="superseded"):
+        idx.fenced_launch("s1", original, retire=True)
     assert HostIndex(tmp_path / "hosts.json").get("s1").host_pid == 333
 
 

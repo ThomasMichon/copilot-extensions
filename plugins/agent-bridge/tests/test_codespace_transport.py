@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from agent_bridge.session_launch_lock import SessionLaunchLock
 from agent_bridge.session_host.codespace_transport import CodeSpaceTransport
 from ssh_manager import SSHConfig
 
@@ -476,7 +477,7 @@ async def test_replacement_resolves_dynamic_metadata_and_persists_concrete_child
     session = SimpleNamespace(
         session_id="synthetic", target=target, event_log=SimpleNamespace(append=lambda *a: None),
         mcp_servers=[], acp_session_id="old-acp", model_override=None, effort_override=None,
-        _codespace_ownership_lock=asyncio.Lock(),
+        _lifecycle_lock=SessionLaunchLock(), _codespace_ownership_lock=asyncio.Lock(),
     )
     manager._sessions = {session.session_id: session}
     manager._is_codespace_target = lambda target: True

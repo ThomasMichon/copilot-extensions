@@ -480,7 +480,10 @@ def codespace_session_operation(function: _Operation) -> _Operation:
     async def serialized(manager: Any, session: Any, *args: Any, **kwargs: Any) -> Any:
         if not manager._is_codespace_target(session.target):
             return await function(manager, session, *args, **kwargs)
-        async with session._codespace_ownership_lock:
+        from ..session_launch_lock import launch_lock_scope
+
+        # Session launch lock first, then ownership (the documented order).
+        async with launch_lock_scope(session), session._codespace_ownership_lock:
             if manager._sessions.get(session.session_id) is not session:
                 raise KeyError(session.session_id)
             from ..session_manager import _codespace_claim_key

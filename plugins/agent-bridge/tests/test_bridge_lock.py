@@ -1,8 +1,9 @@
 """Tests for the bridge-lock producer (#4272).
 
-`bridge_lock.write` / `remove_sync` shell to `agent-worktrees session-lock` to
-mark/clear a bridge-owned Copilot session's liveness for the worktree picker.
-Best-effort: no-op on missing args / missing binstub, never raise.
+`bridge_lock.write` shells to `agent-worktrees session-lock` to mark a
+bridge-owned Copilot session's liveness for the worktree picker, and
+`remove_owned` clears it only for the captured launch. Best-effort: no-op on
+missing args / missing binstub, never raise.
 """
 
 from __future__ import annotations
@@ -61,37 +62,46 @@ async def test_write_swallows_spawn_error():
         await bridge_lock.write("sid", "wt", 1)  # must not raise
 
 
-# ── remove_sync: guards + argv ──
+# ── remove_owned: bound to the captured launch, never the session alone ──
 
-def test_remove_sync_noops_without_session():
-    with patch.object(bridge_lock, "_agent_worktrees_bin") as m_bin:
-        bridge_lock.remove_sync("")
-    m_bin.assert_not_called()
+def _write_lock(path, **fields):
+    import json
 
-
-def test_remove_sync_noops_when_no_binstub():
-    with patch.object(bridge_lock, "_agent_worktrees_bin", return_value=None), \
-         patch("subprocess.Popen") as m_popen:
-        bridge_lock.remove_sync("sid")
-    m_popen.assert_not_called()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(fields), encoding="utf-8")
 
 
-def test_remove_sync_builds_correct_argv():
-    with patch.object(bridge_lock, "_agent_worktrees_bin",
-                      return_value="/bin/agent-worktrees"), \
-         patch("subprocess.Popen") as m_popen:
-        bridge_lock.remove_sync("sid-z")
-    argv = list(m_popen.call_args.args[0])
-    assert argv == [
-        "/bin/agent-worktrees", "session-lock", "remove", "--session", "sid-z",
-    ]
+@pytest.mark.parametrize(
+    ("fields", "removed"),
+    [
+        ({"session_id": "sid", "pid": 41, "start_time": "birth-41"}, True),
+        # A replacement launch of the same session rewrote the lock.
+        ({"session_id": "sid", "pid": 42, "start_time": "birth-42"}, False),
+        # Same pid reused by a different process.
+        ({"session_id": "sid", "pid": 41, "start_time": "birth-other"}, False),
+        ({"session_id": "other", "pid": 41, "start_time": "birth-41"}, False),
+    ],
+)
+def test_remove_owned_clears_only_the_captured_launchs_lock(tmp_path, monkeypatch, fields, removed):
+    path = tmp_path / "sid" / "bridge.lock"
+    monkeypatch.setattr(bridge_lock, "_lock_path", lambda _sid: path)
+    _write_lock(path, **fields)
+
+    assert bridge_lock.remove_owned("sid", 41, "birth-41") is removed
+    assert path.exists() is not removed
 
 
-def test_remove_sync_swallows_spawn_error():
-    with patch.object(bridge_lock, "_agent_worktrees_bin",
-                      return_value="/bin/agent-worktrees"), \
-         patch("subprocess.Popen", side_effect=OSError("boom")):
-        bridge_lock.remove_sync("sid")  # must not raise
+def test_remove_owned_never_raises_and_needs_a_pinned_child(tmp_path, monkeypatch):
+    path = tmp_path / "sid" / "bridge.lock"
+    monkeypatch.setattr(bridge_lock, "_lock_path", lambda _sid: path)
+    assert bridge_lock.remove_owned("sid", 41, "birth-41") is False  # no lock
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+    assert bridge_lock.remove_owned("sid", 41, "birth-41") is False
+    _write_lock(path, session_id="sid", pid=41, start_time="birth-41")
+    assert bridge_lock.remove_owned("sid", None) is False
+    assert bridge_lock.remove_owned("", 41) is False
+    assert path.exists()
 
 
 def test_child_env_scrubs_venv_markers():

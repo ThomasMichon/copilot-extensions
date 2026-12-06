@@ -1273,31 +1273,48 @@ are not atomic.
 
 A Session Host launch owns more than its `HostIndex` record: target and
 lattice locks, the launch-pending marker, the forward and relay supervisors and
-the recovery holds are all keyed by session id. Another bridge sharing the index
-file, or this bridge's own recovery, can therefore index a replacement launch
-while a caller is still awaiting something about the old one. Every
-launch-bound mutation goes through one primitive,
-`session_host_launch_fence.py`'s `_fence_launch` (backed by
-`HostIndex.fenced_launch`), and every site that decides across an await follows
-one rule:
+the recovery holds are all keyed by session id. A decision taken about an old
+launch must therefore never land on a replacement. Rather than re-checking after
+every await, `session_host_launch_fence.py` makes that interleaving impossible
+with five rules:
 
-1. capture the inspected record (and the handles installed for it);
-2. await;
-3. under the index's cross-process lock, re-read **fresh** durable state
-   fail-closed (never the cached `HostIndex.get()`) and compare launch identity
-   (session id, nonce, PIDs, creation time, boundary);
-4. if admitted, detach exactly the captured handles (a pure in-memory swap) and
-   mutate index and session state -- nothing else runs under the lock;
-5. after the lock is released, stop or kill the detached handles.
+1. **Per-session serialization.** Every launch-bound operation -- stop and end
+   (including CodeSpace claim release), cold drain and its settlement, forward
+   ensure/refresh, reattach, liveness reap, recovery outcomes and relaunch --
+   holds the session's `SessionLaunchLock` (`session_launch_lock.py`,
+   `session._lifecycle_lock`) for its whole duration, awaits included. Every
+   path that indexes a launch for the session holds it too, so in one bridge no
+   replacement can be indexed during another operation's await. Nested calls
+   reuse the caller's hold (`launch_lock_scope`). Lock order: turn start,
+   session launch lock, CodeSpace ownership, then the index mutation lock. The
+   index lock is synchronous and is never held across an await.
+2. **One commit-time compare-and-set.** Another bridge replaces a launch only by
+   adopting its claim from a proven-dead owner generation. Each operation
+   commits its durable mutation once, through `_fence_launch`
+   (`HostIndex.fenced_launch`): under the index's cross-process lock it re-reads
+   the file (never the cached `HostIndex.get()`) and compares launch identity
+   (session id, nonce, PIDs, creation time, boundary) and owner generation with
+   the record the operation captured before its first await.
+3. **Fail closed on absence.** A missing index file, an unexpected envelope or
+   an undecodable row for the session is unknown, never "no launch". Only
+   provisioning a first launch may create the index. A flush writes undecodable
+   rows back unchanged.
+4. **Side effects bound to captured identity.** The lattice bridge lock is
+   removed only while it still names the captured child (pid and start-time
+   token), synchronously and after the index lock is released. A local process
+   is signalled only while its pid still carries the recorded start-time token.
+5. **Durable intent before irreversible effects.** A local reap first commits a
+   `retiring` marker on the record, then signals, and retires the record only
+   once exit is confirmed. A failure before signalling changes nothing; a
+   failure after it is reported as signalled, and the marked record keeps the
+   cleanup obligation for the next recovery pass.
 
-A lock timeout, an unreadable index, a row for the session that cannot be
-decoded, a failed flush or a different launch all raise
+A lock timeout, an unreadable index, a failed flush or a different launch raises
 `LaunchFencePendingError` (a `RemoteHostRecoveryPendingError`). The session, its
-record, its handles and its target ownership are left as they are. A refused
-fence never adopts the record indexed now. A row that cannot be decoded is
-never read as an absent launch, and a flush writes it back unchanged. Process
-and relay teardown (including relay cleanup's `/proc` scans) never runs while
-the index lock is held.
+record, its handles and its target ownership are left as they are, and the
+launch indexed now is never adopted. Under the fence, handles are only detached
+(a pure in-memory swap); process and relay teardown, including relay cleanup's
+`/proc` scans, runs after the index lock is released.
 
 ### CodeSpace launch gate
 

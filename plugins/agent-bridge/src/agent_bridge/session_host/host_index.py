@@ -201,13 +201,27 @@ class HostIndex:
         except (json.JSONDecodeError, OSError):
             pass
 
-    def _load_or_raise(self) -> None:
+    def _load_or_raise(self, *, require_envelope: bool = False) -> None:
         """Like :meth:`_load`, but raises on a read failure of an existing
-        file instead of silently keeping stale in-memory state."""
+        file instead of silently keeping stale in-memory state.
+
+        ``require_envelope`` (launch fences) treats a missing file or an
+        envelope without a version-1 ``hosts`` mapping as unknown storage and
+        raises, never as an empty index: only explicit provisioning
+        (:meth:`provision_root`, a first :meth:`register`) may create one.
+        """
         if not self._path.exists():
+            if require_envelope:
+                raise FileNotFoundError("Session Host index is missing")
             self._records, self._undecodable = {}, {}
             return
         raw = json.loads(self._path.read_text())
+        if require_envelope and (
+            type(raw) is not dict
+            or type(raw.get("hosts")) is not dict
+            or raw.get("version") != 1
+        ):
+            raise ValueError("Session Host index envelope is not a version-1 host map")
         records: dict[str, HostRecord] = {}
         undecodable: dict[str, Any] = {}
         for sid, rec in raw.get("hosts", {}).items():
@@ -346,48 +360,6 @@ class HostIndex:
             existed = self._records.pop(session_id, None) is not None
         return existed
 
-    def holds_launch(self, session_id: str, expected: HostRecord | None) -> bool:
-        """Whether fresh durable state still holds ``expected``'s launch (``None``: no record)."""
-        with self._locked_records():
-            if session_id in self._undecodable:
-                return False
-            return launch_identity(self._records.get(session_id)) == launch_identity(expected)
-
-    def apply_if_current(
-        self, session_id: str, expected: HostRecord | None, replacement: HostRecord | None,
-    ) -> bool:
-        """Compare-and-apply one session's record against fresh durable state.
-
-        Under the cross-process lock, the change applies only while the index
-        still holds ``expected``'s launch (``None``: still no record). A
-        ``None`` replacement retires that launch; otherwise the replacement
-        keeps the current record's ownership and resume flag. A record another
-        writer added, replaced or retired since ``expected`` was observed is
-        left untouched and ``False`` is returned.
-        """
-        if replacement is not None and replacement.session_id != session_id:
-            raise ValueError("replacement record is for a different session")
-        with self._locked_records():
-            current = self._records.get(session_id)
-            if session_id in self._undecodable:
-                return False
-            if launch_identity(current) != launch_identity(expected):
-                return False
-            remaining = self._records.copy()
-            if replacement is None:
-                if current is None:
-                    return True
-                del remaining[session_id]
-            else:
-                if current is not None:
-                    replacement.owner_generation = current.owner_generation
-                    replacement.owner_pid = current.owner_pid
-                    replacement.resume_on_reattach = current.resume_on_reattach
-                remaining[session_id] = replacement
-            self._flush(remaining)
-            self._records = remaining
-        return True
-
     def fenced_launch(
         self,
         session_id: str,
@@ -397,19 +369,25 @@ class HostIndex:
         replacement: HostRecord | None = None,
         allow_absent: bool = False,
         apply: Callable[[], object] | None = None,
+        owner: str | None = None,
     ) -> None:
-        """Apply one launch-bound mutation against FRESH durable state.
+        """The single commit-time compare-and-set for one launch-bound operation.
 
         Under the cross-process lock, re-read the durable records (never this
         process's cache) and admit the mutation only while the session's
-        launch identity equals ``expected``'s (``None``: still no record).
-        With ``allow_absent`` an already-retired launch is admitted too. An
-        admitted ``retire`` or ``replacement`` (which keeps the current
-        record's ownership and resume flag) is flushed first; only then does
-        ``apply`` run, still under the lock, so it must not await or re-enter
-        this index. Every failure raises :class:`HostIndexFenceError` with
-        nothing changed and ``apply`` not run; a row for the session that
-        cannot be decoded is a ``read`` failure, never an absent launch.
+        launch identity equals ``expected``'s (``None``: still no record) and
+        its owner generation is still ``expected``'s or the caller's
+        ``owner`` -- a generation that adopted the launch from a proven-dead
+        owner fences out the stale one. With ``allow_absent`` an
+        already-retired launch is admitted too. An admitted ``retire`` or
+        ``replacement`` (which keeps the current record's ownership and
+        resume flag) is flushed first; only then does ``apply`` run, still
+        under the lock, so it must not await or re-enter this index. Every
+        failure raises :class:`HostIndexFenceError` with nothing changed and
+        ``apply`` not run. A missing index, an unexpected envelope or a row
+        for the session that cannot be decoded is a ``read`` failure, never
+        an absent launch -- except when provisioning a session's first launch
+        (``expected`` None with a ``replacement``), which may create the file.
         """
         if replacement is not None and replacement.session_id != session_id:
             raise ValueError("replacement record is for a different session")
@@ -420,7 +398,7 @@ class HostIndex:
                 raise HostIndexFenceError("lock") from None
             self._fenced_apply(
                 session_id, expected, retire=retire, replacement=replacement,
-                allow_absent=allow_absent, apply=apply,
+                allow_absent=allow_absent, apply=apply, owner=owner,
             )
 
     def _fenced_apply(
@@ -432,9 +410,15 @@ class HostIndex:
         replacement: HostRecord | None,
         allow_absent: bool,
         apply: Callable[[], object] | None,
+        owner: str | None,
     ) -> None:
+        provisioning = expected is None and replacement is not None and not retire
         try:
-            self._load_or_raise()
+            if provisioning and not self._path.exists():
+                # Explicit provisioning of a first launch creates the index.
+                self._records, self._undecodable = {}, {}
+            else:
+                self._load_or_raise(require_envelope=True)
         except (OSError, ValueError, AttributeError, TypeError):
             raise HostIndexFenceError("read") from None
         if session_id in self._undecodable:
@@ -443,8 +427,14 @@ class HostIndex:
         same = launch_identity(current) == launch_identity(expected)
         if not same and not (allow_absent and current is None):
             raise HostIndexFenceError("superseded")
+        adopter = current.owner_generation if current is not None else ""
+        if adopter and adopter not in {getattr(expected, "owner_generation", ""), owner}:
+            # Adopted by another generation since ``expected`` was read.
+            raise HostIndexFenceError("superseded")
         remaining: dict[str, HostRecord] | None = None
-        if replacement is not None:
+        # A retired launch is never resurrected; only a first (or still
+        # indexed) launch is written.
+        if replacement is not None and (current is not None or expected is None):
             stored = replacement
             if current is not None:
                 stored = replace(
@@ -461,7 +451,7 @@ class HostIndex:
                 self._flush(remaining)
             except (OSError, TypeError, ValueError):
                 raise HostIndexFenceError("flush") from None
-            if replacement is not None:
+            if replacement is not None and remaining.get(session_id) is not None:
                 # Committed: the caller's record now carries the same ownership.
                 replacement.owner_generation = stored.owner_generation
                 replacement.owner_pid = stored.owner_pid
@@ -470,19 +460,6 @@ class HostIndex:
             self._records = remaining
         if apply is not None:
             apply()
-
-    @contextmanager
-    def retiring_current(self, expected: HostRecord) -> Iterator[bool]:
-        """Fence synchronous settlement and removal against other generations.
-
-        The admitted body must not await or re-enter this index's mutation API.
-        """
-        with self._locked_reload():
-            if self._records.get(expected.session_id) != expected:
-                yield False
-                return
-            yield True
-            del self._records[expected.session_id]
 
     def retire_matching(self, session_id: str, matches: Callable[[HostRecord], bool]) -> bool | None:
         """Remove ``session_id``'s record only while it is still the one ``matches`` chose.

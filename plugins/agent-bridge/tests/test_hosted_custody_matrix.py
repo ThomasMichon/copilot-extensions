@@ -271,8 +271,8 @@ async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
 ) -> None:
     from agent_bridge import bridge_lock
 
-    removed: list[str] = []
-    monkeypatch.setattr(bridge_lock, "remove_sync", removed.append)
+    removed: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(bridge_lock, "remove_owned", lambda *args: removed.append(args) or True)
     world.host_exits = world.child_exits = gone
     index = _Index(record, readable=readable)
 
@@ -284,7 +284,7 @@ async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
     else:
         assert index.calls == ([retired] if readable else [])
         assert all(thread is not threading.main_thread() for thread in index.threads)
-    # The session-keyed bridge lock may already name a replacement launch.
+    # The bridge lock is not this reap's to clear; it may name a replacement.
     assert removed == []
 
 

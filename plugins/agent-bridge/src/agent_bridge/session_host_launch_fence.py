@@ -1,39 +1,56 @@
-"""One fenced primitive for every Session Host launch-bound mutation.
+"""Launch-bound Session Host mutations under one serialization model.
 
 A Session Host launch owns more than its index record: its target and lattice
-locks, its launch-pending marker, the forward and relay supervisors keyed by
-its session, and the recovery holds that block a duplicate relaunch. All of
-those are keyed by session id, so a late caller acting on an old launch could
-otherwise tear down or release what a replacement launch -- written by this
-bridge or by another bridge sharing the index file -- now owns.
+locks, its launch-pending marker, the forward and relay handles keyed by its
+session, and the recovery holds that block a duplicate relaunch. All of those
+are keyed by session id, so a decision taken about an old launch must never
+land on a replacement. Rather than re-checking after every await, the model
+makes that interleaving impossible:
 
-:meth:`_SessionHostLaunchFenceMixin._fence_launch` is the only way to change
-that state for a launch. Under the index's cross-process mutation lock it
-re-reads FRESH durable state (never this process's cached copy), compares the
-launch identity with the record the caller acted on, and only then applies
-the mutation. Anything that cannot complete the fence -- a lock timeout, an
-unreadable index (including an undecodable row for the session), a failed
-flush or a different launch -- raises :class:`LaunchFencePendingError` with
-nothing changed, so the session, its record and its target ownership stay
-retained for a later retry.
+1. **Per-session serialization.** Every launch-bound operation -- stop and
+   end, cold drain and its settlement, forward ensure/refresh, reattach,
+   liveness reap, recovery outcomes and relaunch, claim release -- holds the
+   session's :class:`~.session_launch_lock.SessionLaunchLock`
+   (``session._lifecycle_lock``) for its whole duration, awaits included, and
+   every path that indexes a launch for the session holds it too. In this
+   process no replacement can be indexed during another operation's await.
+   Lock order: turn start, session launch lock, CodeSpace ownership, then the
+   index mutation lock. The index lock is synchronous and never held across
+   an await.
+2. **One commit-time compare-and-set.** Another bridge replaces a launch only
+   by adopting its claim from a proven-dead owner generation. Each operation
+   commits its durable mutation once, through :meth:`_fence_launch`: under
+   the index lock it re-reads the file and compares launch identity and owner
+   generation with the record the operation captured. A fresh start indexes
+   its first launch before it can hold the launch lock, so an operation that
+   captured "no launch" is refused by that same compare-and-set.
+3. **Fail closed on absence.** A missing index, an unexpected envelope or an
+   undecodable row for the session is unknown, never "no launch": the fence
+   reports pending recovery. Only provisioning a first launch may create the
+   index.
+4. **Side effects bound to captured identity.** The lattice bridge-lock is
+   removed only while it still names the captured child, synchronously and
+   after the index lock is released; a local process is signalled only while
+   its pid still carries the recorded start-time token.
+5. **Durable intent before irreversible effects.** A local reap first commits
+   a ``retiring`` marker on the record, then signals, and retires the record
+   only once exit is confirmed. A failure before signalling changes nothing; a
+   failure after it raises with ``signalled`` set, and the marked record keeps
+   the cleanup obligation for the next recovery pass.
 
-Every site that decides across an await follows one rule:
-
-1. capture the inspected record (and the handles installed for it);
-2. await;
-3. under the index lock, re-read fail-closed and compare launch identity;
-4. if admitted, detach exactly the captured handles (a pure in-memory swap)
-   and mutate index and session state -- nothing else runs under the lock;
-5. after the lock is released, stop or kill the detached handles.
-
-A refused fence never adopts the record indexed now: it reports pending
-recovery and leaves that launch, its handles and its session state alone.
+Anything that cannot complete the fence raises
+:class:`LaunchFencePendingError`, which never adopts the launch indexed now and
+leaves the session, its record and its target ownership retained. Handles are
+detached under the fence (an in-memory swap) and stopped after it.
 """
 
 from __future__ import annotations
 
-import contextlib
+import sys
+import time
 from collections.abc import Callable
+from dataclasses import is_dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from .session_host_recovery_outcomes import capture_launch_handles
@@ -42,7 +59,7 @@ from .session_manager import RemoteHostRecoveryPendingError, log
 if TYPE_CHECKING:
     from .session_manager import SessionManager
 
-__all__ = ["LaunchFencePendingError"]
+__all__ = ["LaunchFencePendingError", "is_retiring"]
 
 Apply = Callable[[], object]
 
@@ -50,48 +67,85 @@ Apply = Callable[[], object]
 class LaunchFencePendingError(RemoteHostRecoveryPendingError):
     """A launch-bound mutation was not admitted; ownership is retained.
 
-    ``reason`` is ``lock``, ``read``, ``flush`` or ``superseded`` (the
-    expected launch is no longer the indexed one).
+    ``reason`` is ``lock``, ``read``, ``flush``, ``superseded`` (the expected
+    launch is no longer the indexed one) or ``exit`` (signalled processes did
+    not exit). ``signalled`` means local processes were already signalled, so
+    the failure is a pending cleanup obligation rather than "no effects".
     """
 
-    def __init__(self, session_id: str, reason: str) -> None:
+    def __init__(self, session_id: str, reason: str, *, signalled: bool = False) -> None:
+        retained = (
+            "signalled processes remain a cleanup obligation" if signalled
+            else "retained session and target ownership"
+        )
         super().__init__(
-            f"Session Host launch fence for {session_id} not admitted ({reason}); "
-            "retained session and target ownership"
+            f"Session Host launch fence for {session_id} not admitted ({reason}); {retained}"
         )
         self.session_id = session_id
         self.reason = reason
+        self.signalled = signalled
 
     @property
     def superseded(self) -> bool:
         return self.reason == "superseded"
 
 
-def _remove_bridge_lock(session_id: str) -> None:
-    with contextlib.suppress(Exception):
-        from . import bridge_lock
-        bridge_lock.remove_sync(session_id)
+def is_retiring(rec: Any) -> bool:
+    """Whether ``rec`` carries a committed local reap decision."""
+    extra = getattr(rec, "extra", None)
+    return isinstance(extra, dict) and extra.get("retiring") is True
 
 
-def _legacy_admit(
-    index: Any, session_id: str, expected: Any, *,
-    retire: bool, replacement: Any, allow_absent: bool,
-) -> bool:
-    """Compare-and-apply on an index without the fenced primitive."""
-    if replacement is not None:
-        admitted = bool(index.apply_if_current(session_id, expected, replacement))
-    elif retire:
-        admitted = bool(index.apply_if_current(session_id, expected, None))
-    else:
-        holds = getattr(index, "holds_launch", None)
-        admitted = True if holds is None else bool(holds(session_id, expected))
-    if not admitted and allow_absent:
-        admitted = bool(index.holds_launch(session_id, None))
-    return admitted
+def _is_zombie(pid: int) -> bool | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    fields = stat.rsplit(b")", 1)[-1].split()
+    return bool(fields) and fields[0] == b"Z"
+
+
+def _exited(pid: int, token: str) -> bool:
+    from zdd.diagnostics import process_start_time
+
+    if process_start_time(pid) != token:
+        return True
+    zombie = _is_zombie(pid)
+    # Without procfs, a forced kill (SIGKILL / taskkill /F) is trusted.
+    return zombie if zombie is not None else not sys.platform.startswith("linux")
+
+
+def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
+    """Force-kill each still-recorded process in order; whether all have exited.
+
+    A pid whose start-time token no longer matches names another process and
+    is left alone. Without a recorded token (a legacy record) the pid is
+    killed unpinned, as before. A pid can still be reused between the token
+    check and the signal; that window is the same one ``kill(2)`` always has.
+    """
+    from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
+    from zdd.diagnostics import process_start_time
+
+    pinned: list[tuple[int, str]] = []
+    for pid, token in pins:
+        if not pid:
+            continue
+        if token is not None:
+            if process_start_time(pid) != token:
+                continue
+            pinned.append((pid, token))
+        kill_pid(pid, force=True)
+        # Clear the zombie a host we parented leaves behind.
+        reap_zombie(pid)
+    for _ in range(25):
+        if all(_exited(pid, token) for pid, token in pinned):
+            return True
+        time.sleep(0.02)
+    return False
 
 
 class _SessionHostLaunchFenceMixin:
-    """Launch-fenced retirement, reap and recovery-hold helpers."""
+    """The fenced commit, reap and recovery-hold helpers."""
 
     def _fence_launch(
         self,
@@ -103,15 +157,16 @@ class _SessionHostLaunchFenceMixin:
         allow_absent: bool = False,
         apply: Apply | None = None,
     ) -> None:
-        """Apply one launch-bound mutation only while ``expected`` is indexed.
+        """Commit one launch-bound mutation only while ``expected`` is indexed.
 
-        ``expected`` is the record (``None``: no record) the caller acted on.
+        ``expected`` is the record (``None``: no record) the caller captured.
         ``retire`` removes it and ``replacement`` overwrites it (keeping its
         durable ownership); either is flushed before ``apply`` runs. With
         ``allow_absent`` an already-retired launch is admitted too. ``apply``
-        runs under the index lock, so it must be synchronous and must not
-        re-enter the index. Raises :class:`LaunchFencePendingError` with
-        nothing changed when the fence cannot be completed.
+        runs under the index lock, so it must be synchronous, must not
+        re-enter the index and must only detach handles, never stop them.
+        Raises :class:`LaunchFencePendingError` with nothing changed when the
+        fence cannot be completed.
         """
         self = cast("SessionManager", self)
         index = self._host_index
@@ -120,28 +175,18 @@ class _SessionHostLaunchFenceMixin:
                 apply()
             return
         fenced = getattr(index, "fenced_launch", None)
-        if callable(fenced):
-            from .session_host.host_index import HostIndexFenceError
+        if not callable(fenced):
+            raise LaunchFencePendingError(session_id, "read")
+        from .session_host.host_index import HostIndexFenceError
 
-            try:
-                fenced(
-                    session_id, expected, retire=retire, replacement=replacement,
-                    allow_absent=allow_absent, apply=apply,
-                )
-            except HostIndexFenceError as exc:
-                raise LaunchFencePendingError(session_id, exc.reason) from None
-            return
         try:
-            admitted = _legacy_admit(
-                index, session_id, expected, retire=retire,
-                replacement=replacement, allow_absent=allow_absent,
+            fenced(
+                session_id, expected, retire=retire, replacement=replacement,
+                allow_absent=allow_absent, apply=apply,
+                owner=getattr(self, "_generation_id", "") or None,
             )
-        except Exception:
-            raise LaunchFencePendingError(session_id, "read") from None
-        if not admitted:
-            raise LaunchFencePendingError(session_id, "superseded")
-        if apply is not None:
-            apply()
+        except HostIndexFenceError as exc:
+            raise LaunchFencePendingError(session_id, exc.reason) from None
 
     def _hold_if_current(
         self, session_id: str, inspected: Any, mark: Apply, *, allow_absent: bool = False,
@@ -204,23 +249,6 @@ class _SessionHostLaunchFenceMixin:
             raise
         return True
 
-    def _recheck_held(self, session_id: str, held: Any) -> Any:
-        """Re-validate a launch captured before an await; never adopt another.
-
-        Returns ``held`` while it is still indexed and ``None`` once it (or,
-        for ``held=None``, nothing) is absent. A different indexed launch, or
-        a fence that cannot complete, raises :class:`LaunchFencePendingError`.
-        """
-        if held is not None:
-            try:
-                self._fence_launch(session_id, held)
-                return held
-            except LaunchFencePendingError as exc:
-                if not exc.superseded:
-                    raise
-        self._fence_launch(session_id, None)
-        return None
-
     def _retire_reaped_record(self, rec: Any, also: Apply | None = None) -> None:
         """Retire exactly a confirmed-reaped record, then settle its launch state.
 
@@ -228,97 +256,73 @@ class _SessionHostLaunchFenceMixin:
         when the retirement is not admitted, so callers keep the session and
         its target ownership instead of deleting them.
         """
-        self = cast("SessionManager", self)
         sid = rec.session_id
-
-        def settle() -> None:
-            _remove_bridge_lock(sid)
-            if also is not None:
-                also()
-
         try:
-            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=also)
         except LaunchFencePendingError as exc:
             log.warning("Session Host record retirement for %s was not admitted (%s); "
                         "retaining the session", sid, exc.reason)
             raise
+        _remove_bridge_lock(rec)
 
-    def _reap_host_record(
-        self, rec: Any, reason: str, *, remove_index: bool = True,
-    ) -> Callable[[], None] | None:
-        """Reap a Session Host + its child and drop the durable index record.
+    def _reap_host_record(self, rec: Any, reason: str, *, also: Apply | None = None) -> None:
+        """Reap a Session Host and its child and retire the durable record.
 
-        Every session-keyed step runs only once the fence admits this exact
-        launch, so a replacement's handles are never touched. Under the lock
-        only the captured forward/relay handles are detached and the bridge
-        lock and retry state settled; killing processes, tearing down the
-        handles and scheduling the remote stop run after it is released.
-
-        ``remove_index=False`` means the caller already holds the fence for
-        this launch: the in-memory settle runs now and the process cleanup is
-        returned for the caller to run once its fence has released the lock.
-
-        A local Host's **child is killed first** -- a POSIX SIGTERM to the host
-        does not run its cleanup, so the child could otherwise orphan -- then
-        the host, then the record is retired. Raises
-        :class:`LaunchFencePendingError` when the launch is not admitted.
+        A **local** launch follows the durable-intent order: commit a
+        ``retiring`` marker (a failure here changes nothing), kill the child
+        then the host -- each only while its pid still carries the recorded
+        start-time token -- and retire the record once both have exited. A
+        failure after signalling raises with ``signalled`` set and leaves the
+        marked record as the cleanup obligation. A **remote** launch's pids
+        live on the far side: its record is retired with the captured
+        forward and relays detached under the fence; those are then killed
+        and the remote Host stopped in the background. ``also`` runs inside
+        the retiring fence, so the caller's session settlement lands only
+        with this launch's retirement. Raises :class:`LaunchFencePendingError`
+        when the launch is not admitted.
         """
         self = cast("SessionManager", self)
         sid = rec.session_id
-        boundary = getattr(rec, "boundary", "local")
+        local = getattr(rec, "boundary", "local") == "local"
         log.info(
             "Reaping Session Host for session %s (host pid=%s, child pid=%s): %s",
             sid, rec.host_pid, rec.child_pid, reason,
         )
-        handles = capture_launch_handles(self, sid) if boundary != "local" else (None, ())
-
-        def kill_local() -> None:
-            from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
-
-            kill_pid(rec.child_pid, force=True)
-            kill_pid(rec.host_pid, force=True)
-            # Clear the zombie a host we parented leaves behind.
-            reap_zombie(rec.child_pid)
-            reap_zombie(rec.host_pid)
+        handles = (None, ()) if local else capture_launch_handles(self, sid)
 
         def settle() -> None:
-            if boundary != "local":
+            if not local:
                 self._detach_launch_handles(sid, *handles)
-            _remove_bridge_lock(sid)
             self._disconnected_reattach_failures.pop(sid, None)
+            if also is not None:
+                also()
 
-        def cleanup() -> None:
-            if boundary != "local":
-                # host_pid/child_pid live on the FAR side: tear down the local
-                # forward and stop the remote Host instead.
-                self._kill_launch_handles_sync(*handles)
-                self._schedule_remote_reap(rec, reason)
+        if not local:
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+            self._kill_launch_handles_sync(*handles)
+            self._schedule_remote_reap(rec, reason)
+            return
+        if not is_retiring(rec) and is_dataclass(rec) and not isinstance(rec, type):
+            marked = replace(rec, extra={**(rec.extra or {}), "retiring": True})
+            self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
+        if not _kill_pinned(_pins(rec)):
+            log.warning("Session Host processes for %s did not exit; keeping the "
+                        "retiring record as a cleanup obligation", sid)
+            raise LaunchFencePendingError(sid, "exit", signalled=True)
+        try:
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+        except LaunchFencePendingError as exc:
+            raise LaunchFencePendingError(sid, exc.reason, signalled=True) from None
+        _remove_bridge_lock(rec)
 
-        if not remove_index:
-            settle()
-
-            def deferred() -> None:
-                if boundary == "local":
-                    kill_local()
-                cleanup()
-
-            return deferred
-        if boundary == "local":
-            # Kill only an admitted launch's processes, outside the index lock.
-            self._fence_launch(sid, rec, allow_absent=True)
-            kill_local()
-        self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
-        cleanup()
-        return None
-
-    def _reap_if_current(self, rec: Any, reason: str) -> bool:
+    def _reap_if_current(self, rec: Any, reason: str, *, also: Apply | None = None) -> bool:
         """:meth:`_reap_host_record` for callers that settle on success only.
 
         Returns whether the reap was admitted; an unadmitted reap is logged
         and leaves the session, record and handles as they are.
         """
         try:
-            self._reap_host_record(rec, reason)
+            self._reap_host_record(rec, reason, also=also)
         except LaunchFencePendingError as exc:
             log.warning("Session Host reap for %s was not admitted (%s); retaining it",
                         rec.session_id, exc.reason)
@@ -328,24 +332,18 @@ class _SessionHostLaunchFenceMixin:
     async def _reap_remote_launch(
         self, session: Any, rec: Any, *, kind: str = "Remote", contain_errors: bool = False,
     ) -> None:
-        """Tear down exactly ``rec``'s forward, then await its verified remote reap.
+        """Tear down ``rec``'s forward and relays, then await its verified remote reap.
 
-        The captured forward and relays are detached under the fence and
-        killed after it, so a replacement's handles survive. An unverified
-        reap marks the session failed -- only while the fence still admits
-        ``rec``, and without touching the relays now installed -- and
-        raises :class:`RemoteHostRecoveryPendingError`; the caller then
-        retires the record with :meth:`_retire_reaped_record`. A launch
-        replaced during the reap raises :class:`LaunchFencePendingError`
-        with the replacement and the session left alone.
+        The caller holds the session's launch lock, so the handles installed
+        now are ``rec``'s. An unverified reap marks the session failed --
+        fenced to ``rec`` -- and raises :class:`RemoteHostRecoveryPendingError`;
+        a confirmed one leaves retiring the record (with
+        :meth:`_retire_reaped_record`) to the caller.
         """
         self = cast("SessionManager", self)
         sid = rec.session_id
         handles = capture_launch_handles(self, sid)
-        self._fence_launch(
-            sid, rec, allow_absent=True,
-            apply=lambda: self._detach_launch_handles(sid, *handles),
-        )
+        self._detach_launch_handles(sid, *handles)
         self._kill_launch_handles_sync(*handles)
         try:
             confirmed = await self._remote_reap(rec, getattr(rec, "endpoint", None) or {})
@@ -355,8 +353,6 @@ class _SessionHostLaunchFenceMixin:
             log.warning("Remote stop retirement failed for %s", sid, exc_info=True)
             confirmed = False
         if not confirmed:
-            # Only an admitted launch's session is marked; a replacement or an
-            # unfinished fence leaves the session state untouched and pending.
             self._fence_launch(
                 sid, rec, allow_absent=True,
                 apply=lambda: self._mark_session_failed(
@@ -367,3 +363,22 @@ class _SessionHostLaunchFenceMixin:
                 f"{kind} Session Host reap is inconclusive; "
                 f"retained session {sid} and target ownership"
             )
+
+
+def _pins(rec: Any) -> list[tuple[int, str | None]]:
+    """Child first: a POSIX SIGKILL of the host does not run its cleanup."""
+    extra = getattr(rec, "extra", None) or {}
+    return [
+        (rec.child_pid, extra.get("child_process_start")),
+        (rec.host_pid, extra.get("host_process_start")),
+    ]
+
+
+def _remove_bridge_lock(rec: Any) -> None:
+    """Remove the lattice lock only while it still names ``rec``'s child."""
+    if getattr(rec, "boundary", "local") != "local":
+        return
+    from . import bridge_lock
+
+    extra = getattr(rec, "extra", None) or {}
+    bridge_lock.remove_owned(rec.session_id, rec.child_pid, extra.get("child_process_start"))

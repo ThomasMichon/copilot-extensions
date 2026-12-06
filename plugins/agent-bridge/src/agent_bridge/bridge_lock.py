@@ -4,10 +4,12 @@ A bridge-owned Copilot session runs with ``cwd=home`` (it is not launched inside
 the worktree), so it is invisible to the worktree picker's mux + registered-
 session scans -- the #1416 blind spot. This module marks such a session's
 liveness as a small file the picker reads cheaply: it shells to
-``agent-worktrees session-lock write/remove`` (the same binstub agent-bridge
-already uses for ``resolve`` / ``head-session``), which drops a provable-liveness
+``agent-worktrees session-lock write`` (the same binstub agent-bridge already
+uses for ``resolve`` / ``head-session``), which drops a provable-liveness
 ``bridge.lock`` -- keyed on the Copilot child's pid + start-time and carrying the
-bound worktree id -- beside Copilot's own ``inuse.<pid>.lock``.
+bound worktree id -- beside Copilot's own ``inuse.<pid>.lock``. Removal is
+local and bound to the captured launch (:func:`remove_owned`), never to the
+session id alone, so it cannot clear a replacement launch's lock.
 
 Best-effort throughout: never raises into the session flow, and a **missed
 removal is harmless** -- the lock is provable-liveness, so a reader ignores it the
@@ -17,9 +19,11 @@ moment the child pid dies (a future ``doctor`` sweep tidies stale files).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
-import subprocess
+import platform
+from pathlib import Path
 
 from agent_procutil import no_window_flags
 
@@ -79,28 +83,47 @@ async def write(session_id: str, worktree_id: str | None, child_pid: int | None)
         log.debug("bridge-lock write failed for %s: %s", session_id, exc)
 
 
-def remove_sync(session_id: str) -> None:
-    """Clear a session's bridge-lock (sync, fire-and-forget) at teardown.
+def _lock_path(session_id: str) -> Path:
+    """The ``bridge.lock`` path ``agent-worktrees session-lock`` writes for a session."""
+    if platform.system() == "Windows":
+        home = os.environ.get("USERPROFILE", str(Path.home()))
+    else:
+        home = str(Path.home())
+    return Path(home) / ".copilot" / "session-state" / session_id / "bridge.lock"
 
-    Called from the synchronous reap path, so it must not block the loop:
-    spawns the CLI and does **not** wait. Purely tidiness -- a lingering lock is
-    already ignored by the reader once the child pid dies -- so any failure
-    (no binstub, spawn error) is silently fine.
+
+def remove_owned(
+    session_id: str, child_pid: int | None, child_start: str | None = None,
+) -> bool:
+    """Clear a session's bridge-lock only while it still names the captured child.
+
+    The lock is keyed by session id, so a removal bound to the session alone
+    could delete the lock a replacement launch of the same session has
+    written since. This removal is synchronous and local: it reads the lock,
+    unlinks it only when it carries this session, the captured launch's child
+    pid and (when both are known) that child's start-time token, and
+    re-checks that the file was not rewritten in between. Returns whether a
+    lock was removed; never raises.
     """
-    if not session_id:
-        return
-    exe = _agent_worktrees_bin()
-    if not exe:
-        return
-    argv = [exe, "session-lock", "remove", "--session", session_id]
+    if not (session_id and child_pid):
+        return False
+    path = _lock_path(session_id)
     try:
-        subprocess.Popen(  # noqa: S603 -- fixed argv, exe via shutil.which
-            argv,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            env=_child_env(),
-            creationflags=_creationflags(),
-        )
-    except Exception as exc:  # noqa: BLE001 -- best-effort tidiness only
-        log.debug("bridge-lock remove spawn failed for %s: %s", session_id, exc)
+        before = path.stat()
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or payload.get("session_id") != session_id
+            or payload.get("pid") != child_pid
+        ):
+            return False
+        recorded = payload.get("start_time")
+        if child_start and recorded and recorded != child_start:
+            return False
+        after = path.stat()
+        if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+            return False
+        path.unlink()
+    except (OSError, ValueError):
+        return False
+    return True

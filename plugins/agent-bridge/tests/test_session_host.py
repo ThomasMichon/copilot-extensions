@@ -2093,7 +2093,6 @@ async def test_new_forward_cancellation_stops_untracked_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
-    from types import SimpleNamespace
 
     cancelled = False
 
@@ -2109,11 +2108,15 @@ async def test_new_forward_cancellation_stops_untracked_process(
         "agent_bridge.session_host.endpoints.forward_from_endpoint",
         lambda _endpoint: SlowForward(),
     )
-    rec = SimpleNamespace(
-        session_id="s1",
+    from agent_bridge.session_host.host_index import HostRecord
+
+    # The forward is admitted against the indexed launch before it is built.
+    rec = HostRecord(
+        session_id="s1", port=0, host_pid=1, child_pid=2,
         boundary="codespace",
         endpoint={"kind": "codespace", "host": "example"},
     )
+    session_manager._host_index.register(rec)
 
     task = asyncio.create_task(session_manager._ensure_forward(rec))
     await asyncio.sleep(0)
@@ -2385,12 +2388,14 @@ async def test_confirmed_dead_remote_authority_is_pruned(
         "agent_bridge.session_host.codespace_transport.build_codespace_spawner",
         lambda *args, **kwargs: DeadSpawner(),
     )
-    drop = AsyncMock()
-    monkeypatch.setattr(session_manager, "_drop_forward", drop)
+    # The confirmed-dead launch's own forward is detached and stopped.
+    forward = AsyncMock()
+    session_manager._forwards["s1"] = forward
 
     assert await session_manager._recover_remote_host_records() == 0
     assert session_manager._host_index.get("s1") is None
-    drop.assert_awaited_once_with("s1")
+    forward.cancel.assert_awaited_once()
+    assert "s1" not in session_manager._forwards
 
 
 @pytest.mark.asyncio
@@ -3062,7 +3067,8 @@ async def test_recovery_settles_attached_client_after_child_exit(
         host_pid=os.getpid(),
         child_pid=222,
     ))
-    reap = MagicMock()
+    # The session settles inside the reap's retiring fence.
+    reap = MagicMock(side_effect=lambda _rec, _reason, *, also=None: also and also())
     monkeypatch.setattr(session_manager, "_reap_host_record", reap)
 
     assert await session_manager.recover_disconnected_hosts() == 0

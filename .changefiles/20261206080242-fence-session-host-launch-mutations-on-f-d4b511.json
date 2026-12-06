@@ -1,5 +1,5 @@
 {
-  "comment": "Fence Session Host launch mutations on fresh durable state: re-read the index under its lock fail-closed, compare launch identity, detach exact handles under the lock and stop them after it",
+  "comment": "Serialize Session Host launch-bound operations behind one per-session launch lock and commit each with a single fail-closed compare-and-set on the durable index; bind bridge-lock removal and process signals to the captured launch identity, and record a durable retiring intent before signalling",
   "changes": [
     {
       "plugin": "agent-bridge",

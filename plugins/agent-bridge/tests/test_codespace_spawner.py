@@ -28,6 +28,7 @@ from ssh_manager import SSHConfig
 
 from agent_remote_driver.session_host import bundle as bundle_mod
 from agent_remote_driver.session_host import protocol as proto
+from agent_bridge.session_launch_lock import SessionLaunchLock
 from agent_bridge.session_host import endpoints as endpoints_mod
 from agent_bridge.session_host import spawner as sp
 from agent_bridge.session_host.endpoints import (
@@ -404,7 +405,7 @@ async def test_dynamic_hook_created_checkout_full_start_sequence(
             session = SimpleNamespace(
                 session_id="replacement", target=target, event_log=SimpleNamespace(append=lambda *a: None),
                 mcp_servers=[], acp_session_id="old-acp", model_override=None, effort_override=None,
-                _codespace_ownership_lock=asyncio.Lock(),
+                _lifecycle_lock=SessionLaunchLock(), _codespace_ownership_lock=asyncio.Lock(),
             )
             session_manager._sessions[session.session_id] = session
             operation = session_manager._resume_via_new_remote_host(
