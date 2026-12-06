@@ -500,7 +500,7 @@
       ],
       "exclude": [],
       "level": "pending",
-      "requirements": "tools/typecheck-yaml-requirements.txt"
+      "requirements": "tools/typecheck-machines-requirements.txt"
     },
     {
       "name": "agent-mcp",
