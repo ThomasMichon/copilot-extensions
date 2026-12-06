@@ -127,6 +127,8 @@ function Start-CENativeBootstrapProcess {
         Set-CENativeBootstrapProcess $receipt $process
         $admission=$true
         while ($clock.ElapsedMilliseconds -lt 25000) {
+            # Only a record read after observed exit can classify that exit.
+            $exited = $process.HasExited
             $record = Invoke-CENativeBootstrapRecord $receipt {
                 param($path)
                 Read-CENativeBootstrapRecord $path $receipt.instance_id
@@ -140,7 +142,7 @@ function Start-CENativeBootstrapProcess {
                 if ($hostProcess) { $hostProcess.Dispose(); $hostProcess=$null }
                 return $process
             }
-            if ($process.HasExited) { throw 'Native bootstrap exited before its running acknowledgement.' }
+            if ($exited) { throw 'Native bootstrap exited before its running acknowledgement.' }
             [Threading.Thread]::Sleep(25)
         }
         throw 'Native bootstrap running acknowledgement timed out; inspect its original instance.'

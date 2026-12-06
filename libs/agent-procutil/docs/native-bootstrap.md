@@ -112,6 +112,9 @@ control supplies its interpreter only at that explicit transition.
 
 The factory controls additionally prove actual caller-Job loss, contained-mode
 suppression, explicit environment/cwd and normal exit/console settlement.
+A real-child barrier also finishes the guarded target after the factory reads
+`running`; the next final snapshot must accept normal completion without adding
+`spawn_failure`.
 Controlled WMI snapshots with real retained process handles cover console and
 child command mismatches, child-parent mismatch, and original processes that
 exit before verification despite a matching subsequent snapshot. These do not

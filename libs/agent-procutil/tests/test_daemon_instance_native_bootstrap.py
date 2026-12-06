@@ -447,6 +447,57 @@ def test_native_launch_factory_cleanup_requires_the_original_verified_process_ha
     assert not list(registry.glob("*.instance"))
 
 
+def test_native_launch_factory_accepts_normal_exit_after_its_running_snapshot(
+    receiver: Path, tmp_path: Path,
+) -> None:
+    from agent_procutil.daemon_instances import (
+        DaemonLeasePolicy, daemon_test_lifecycle, inspect_instances,
+    )
+
+    release = tmp_path / "release"
+    completed = tmp_path / "completed"
+    target = tmp_path / "target.ps1"
+    target.write_text(
+        "$deadline=[Diagnostics.Stopwatch]::StartNew(); "
+        f"while (-not [IO.File]::Exists({literal(release)})) {{ "
+        "if ($deadline.ElapsedMilliseconds -gt 10000) { throw 'release not received' }; "
+        "[Threading.Thread]::Sleep(10) }; "
+        f"[IO.File]::WriteAllText({literal(completed)},'normal'); exit 0",
+        encoding="utf-8",
+    )
+    factory = receiver.with_name("native_bootstrap_launch.ps1")
+    source = factory.read_text(encoding="utf-8")
+    marker = "$identity = Get-CENativeBootstrapProcess $process"
+    assert source.count(marker) == 1
+    source = source.replace(marker, (
+        "if ($record.state -ceq 'running') { "
+        f"[IO.File]::WriteAllText({literal(release)},'release'); "
+        "if (-not $process.WaitForExit(5000)) { throw 'normal fixture did not exit' } }; "
+        + marker
+    ))
+    factory.write_text(source, encoding="utf-8")
+    registry = tmp_path / "registry"
+    with daemon_test_lifecycle(
+        owner="native-bootstrap-completion-snapshot", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=10, max_lifetime_seconds=30),
+    ) as lifecycle:
+        result = run_receiver(receiver, tmp_path, (
+            f". {literal(factory)}; $env:COPILOT_EXTENSIONS_TEST_CONTAINED='1'; "
+            f"$p=Start-CENativeBootstrapProcess -Script {literal(target)} -Arguments @() "
+            f"-WorkingDirectory {literal(tmp_path)} -LogPath {literal(tmp_path / 'private/launch.log')} "
+            "-BudgetSeconds 20; "
+            "try { if (-not $p.WaitForExit(3000)) { throw 'returned process did not exit' }; "
+            "@{code=$p.ExitCode} | ConvertTo-Json -Compress "
+            "} finally { $p.Dispose() }"
+        ), lifecycle=lifecycle)
+        assert result.returncode == 0, result.stdout + result.stderr
+        details = json.loads(result.stdout)
+        assert details["code"] == 0 and completed.read_text() == "normal"
+        record, = inspect_instances(registry)
+        assert record["state"] == "finished" and "spawn_failure" not in record
+    assert not list(registry.glob("*.instance"))
+
+
 @pytest.mark.parametrize("mode", [
     "reserved-exited", "bound-exited", "bound-live", "bound-mismatch", "bound-admission",
 ])
