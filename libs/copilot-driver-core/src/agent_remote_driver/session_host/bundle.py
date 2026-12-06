@@ -56,6 +56,7 @@ _DRIVER_MODULES = (
 _PROCUTIL_MODULES = (
     "__init__.py", "_async.py", "_caller_owned.py", "_darwin_caller_owned.py", "_job_scopes.py",
     "_suspended_handoff.py",
+    "_daemon_instance_bootstrap.py", "_daemon_instance_bootstrap_identity.py",
     "_daemon_instance_child.py", "_daemon_instance_identity.py", "_daemon_instance_native.py",
     "_daemon_instance_owner.py", "_daemon_instance_clock.py", "_daemon_instance_reconcile.py",
     "_daemon_instance_records.py", "_daemon_instance_io.py",
