@@ -315,24 +315,17 @@ class HostIndex:
         return existed
 
     @contextmanager
-    def retiring_current(self, expected: HostRecord, *, retire: bool = True) -> Iterator[bool]:
+    def retiring_current(self, expected: HostRecord) -> Iterator[bool]:
         """Fence synchronous settlement and removal against other generations.
 
-        Admits the body only while ``expected`` is the current record and, with
-        ``retire``, removes it afterwards. The admitted body must not await or
-        re-enter this index's mutation API. The removal swaps in a copy, so a
-        retirement run off the event loop never mutates a dict a loop-side
-        reader is iterating.
+        The admitted body must not await or re-enter this index's mutation API.
         """
         with self._locked_reload():
             if self._records.get(expected.session_id) != expected:
                 yield False
                 return
             yield True
-            if retire:
-                remaining = self._records.copy()
-                del remaining[expected.session_id]
-                self._records = remaining
+            del self._records[expected.session_id]
 
     def release_exited_local(
         self, expected: HostRecord, *, settle: Callable[[HostRecord], bool] | None = None,

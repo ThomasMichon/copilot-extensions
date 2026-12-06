@@ -43,17 +43,11 @@ class _HostLivenessMixin:
                 await client.shutdown()
             if not still_current():
                 return
-            # A far-side record stays until its scheduled stop confirms this
-            # exact launch gone; only a local one is retired here. The index
-            # lock covers the retirement only: a local bridge-lock is cleared
-            # (a subprocess) once it is released.
-            local = getattr(rec, "boundary", "local") == "local"
-            with self._host_index.retiring_current(rec, retire=local) as admitted:
+            with self._host_index.retiring_current(rec) as admitted:
                 if not admitted:
                     return
                 self._reap_host_record(
-                    rec, "Session Host child exit observed by attached client",
-                    remove_index=not local,
+                    rec, "Session Host child exit observed by attached client", remove_index=False,
                 )
                 session.client = None
                 session.status = SessionStatus.STOPPED
@@ -67,10 +61,6 @@ class _HostLivenessMixin:
                         "exit_code": client.host_child_exit_code,
                     })
                 self._clear_disconnected_reattach_retry_state(session.session_id)
-            if local:
-                with contextlib.suppress(Exception):
-                    from . import bridge_lock
-                    bridge_lock.remove_sync(session.session_id)
 
     def _rec_host_alive(self, rec: Any) -> bool:
         """Is a Session Host still alive? Boundary-aware.
@@ -184,14 +174,11 @@ class _HostLivenessMixin:
         ``note_heartbeats``, ``recover_disconnected_hosts``,
         ``refresh_host_reapable`` (including the managed-message drain
         backstop) and ``reconcile_wedged_running`` would touch: a RUNNING
-        session, any session holding a client, a non-terminal session with a
-        Session Host record, or a far-side stop retry that has come due. When
-        it is False every one of those steps is a no-op, so the heartbeat skips
-        them (and their host probes) safely.
+        session, any session holding a client, or a non-terminal session with a
+        Session Host record. When it is False every one of those steps is a
+        no-op, so the heartbeat skips them (and their host probes) safely.
         """
         self = cast("SessionManager", self)
-        if self._remote_retirement_due():
-            return True
         for session in list(self._sessions.values()):
             if session.status == SessionStatus.RUNNING or session.client is not None:
                 return True

@@ -28,9 +28,9 @@ result read-only:
 * **Pending when unsure.** Anything else -- an unreadable authority, boot id
   or ``/proc`` entry, a Host held by another front, a child or session member
   that outlives its Host, a Host that does not exit in time -- is *pending*.
-  Callers keep their record and refuse a relaunch beside it; a later stop
-  recomputes the same evidence from scratch, so a retry can never forget a
-  survivor.
+  Callers that await the verdict keep their record and refuse a relaunch
+  beside it; a later stop recomputes the same evidence from scratch, so a
+  retry can never forget a survivor.
 * **Exact authority retirement.** Only a launch-abort asks for the authority
   file to be retired. The file is first renamed to a private name, which
   captures exactly the inode that was published at that instant; it is removed

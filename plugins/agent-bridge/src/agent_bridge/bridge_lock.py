@@ -12,21 +12,14 @@ bound worktree id -- beside Copilot's own ``inuse.<pid>.lock``.
 Best-effort throughout: never raises into the session flow, and a **missed
 removal is harmless** -- the lock is provable-liveness, so a reader ignores it the
 moment the child pid dies (a future ``doctor`` sweep tidies stale files).
-
-Launch-bound ordering: a removal is fire-and-forget, so this process tracks it
-until it exits, and a later ``write`` for the same session first waits for (or
-kills) it -- a delayed teardown cleanup can never delete the replacement
-launch's lock.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import subprocess
-import threading
 
 from agent_procutil import no_window_flags
 
@@ -37,10 +30,6 @@ log = logging.getLogger(__name__)
 # The CLI just writes/removes a tiny file -- fast. Bound the wait so a wedged
 # binstub can never stall a session launch.
 _TIMEOUT_S = 8.0
-
-# Removals this process spawned that may still be running, by session.
-_pending_removals: dict[str, list[subprocess.Popen[bytes]]] = {}
-_pending_lock = threading.Lock()
 
 
 def _child_env() -> dict[str, str]:
@@ -67,7 +56,6 @@ async def write(session_id: str, worktree_id: str | None, child_pid: int | None)
     """
     if not (session_id and worktree_id and child_pid):
         return
-    await _await_removals(session_id)
     exe = _agent_worktrees_bin()
     if not exe:
         log.debug("agent-worktrees binstub not found -- bridge-lock write skipped")
@@ -106,7 +94,7 @@ def remove_sync(session_id: str) -> None:
         return
     argv = [exe, "session-lock", "remove", "--session", session_id]
     try:
-        proc = subprocess.Popen(  # noqa: S603 -- fixed argv, exe via shutil.which
+        subprocess.Popen(  # noqa: S603 -- fixed argv, exe via shutil.which
             argv,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -116,32 +104,3 @@ def remove_sync(session_id: str) -> None:
         )
     except Exception as exc:  # noqa: BLE001 -- best-effort tidiness only
         log.debug("bridge-lock remove spawn failed for %s: %s", session_id, exc)
-        return
-    with _pending_lock:
-        for sid, procs in list(_pending_removals.items()):
-            # ``poll`` also reaps a finished removal, so none lingers as a zombie.
-            procs[:] = [p for p in procs if p.poll() is None]
-            if not procs:
-                del _pending_removals[sid]
-        _pending_removals.setdefault(session_id, []).append(proc)
-
-
-async def _await_removals(session_id: str) -> None:
-    """Let this session's earlier removals finish before its lock is rewritten."""
-    with _pending_lock:
-        procs = _pending_removals.pop(session_id, [])
-    if procs:
-        # One worker settles them all, even if this await is cancelled.
-        await asyncio.to_thread(_settle_removals, procs)
-
-
-def _settle_removals(procs: list[subprocess.Popen[bytes]]) -> None:
-    for proc in procs:
-        try:
-            proc.wait(timeout=_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(Exception):
-                proc.kill()
-                proc.wait(timeout=1.0)
-        except Exception:  # noqa: BLE001 -- best-effort, never break a launch
-            pass

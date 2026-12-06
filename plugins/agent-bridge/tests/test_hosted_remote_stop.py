@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import hashlib
 import json
-import logging
 import os
 import shlex
 import signal
@@ -828,231 +827,17 @@ async def test_an_unconfirmed_remote_stop_retains_custody(
     released.assert_not_called()
 
 
-@pytest.fixture
-def lock_removals(session_manager: Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    removed: list[str] = []
-    monkeypatch.setattr("agent_bridge.bridge_lock.remove_sync", removed.append)
-    session_manager._kill_forward_sync = MagicMock()
-    session_manager._release_container_lock = MagicMock()
-    return removed
-
-
-async def _settle_reaps(manager: Any) -> None:
-    while manager._remote_reap_tasks:
-        await asyncio.gather(*list(manager._remote_reap_tasks))
-
-
-def _registered(manager: Any, **overrides: Any) -> Any:
-    manager._host_index.register(_remote_record(**overrides))
-    return manager._host_index.get("s1")
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("result", "retired"), [
-    (SimpleNamespace(exit_code=0, stdout=_output()), True),
-    (SimpleNamespace(exit_code=0, stdout=_output("pending", "session census unsettled")), False),
-    (SimpleNamespace(exit_code=1, stdout=""), False),
-])
-async def test_a_scheduled_reap_retires_the_record_only_once_the_launch_is_gone(
-    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
-    result: Any, retired: bool,
+async def test_a_scheduled_reap_asks_the_host_and_never_sends_a_signal(
+    session_manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    far_side["result"] = result
-    record = _registered(session_manager)
+    monkeypatch.setattr("agent_bridge.bridge_lock.remove_sync", lambda _sid: None)
+    session_manager._kill_forward_sync = MagicMock()
+    record = _remote_record()
 
     session_manager._reap_host_record(record, "scheduled reap")
-    assert session_manager._host_index.get("s1") == record
-    await _settle_reaps(session_manager)
+    await asyncio.gather(*list(session_manager._remote_reap_tasks))
 
-    assert (session_manager._host_index.get("s1") is None) == retired
-    assert lock_removals == []  # a remote launch never writes a bridge-lock
-    # A retained record is retried by a later pass; one stop is in flight at a time.
-    session_manager._reap_host_record(record, "first retry")
-    session_manager._reap_host_record(record, "second retry")
-    await _settle_reaps(session_manager)
-    assert len(far_side["commands"]) == 2
-
-
-@pytest.mark.asyncio
-async def test_a_confirmed_reap_never_removes_a_replacement_launch(
-    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
-) -> None:
-    record = _registered(session_manager)
-    session_manager._reap_host_record(record, "superseded launch")
-    replacement = _registered(session_manager, nonce="replacement", host_pid=902, child_pid=903)
-
-    await _settle_reaps(session_manager)
-
-    assert session_manager._host_index.get("s1") == replacement
-    assert lock_removals == []
-
-
-@pytest.mark.asyncio
-async def test_a_reap_without_a_running_loop_retains_the_record(
-    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
-) -> None:
-    record = _registered(session_manager)
-
-    await asyncio.to_thread(session_manager._reap_host_record, record, "no loop")
-
-    assert session_manager._host_index.get("s1") == record
-    assert far_side["commands"] == [] and lock_removals == []
-    # The retirement intent survives: the next heartbeat starts the stop.
-    assert session_manager.heartbeat_work_pending()
-    assert await session_manager.retry_remote_retirements() == 1
-    await _settle_reaps(session_manager)
-    assert session_manager._host_index.get("s1") is None
-    assert len(session_manager._remote_retirements) == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("result", "retired"), [
-    (SimpleNamespace(exit_code=0, stdout=_output()), True),
-    (SimpleNamespace(exit_code=0, stdout=_output("pending", "session members outlived the host")),
-     False),
-])
-async def test_an_observed_far_side_exit_keeps_the_record_until_the_stop_confirms(
-    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
-    result: Any, retired: bool,
-) -> None:
-    from agent_bridge.session_status import SessionStatus
-    from agent_bridge.spawn_target import SpawnTarget
-    from agent_bridge.session_manager import Session
-
-    far_side["result"] = result
-    record = _registered(session_manager)
-    client: Any = SimpleNamespace(host_child_exit_code=3, shutdown=AsyncMock())
-    session = Session("s1", "far-side", SpawnTarget(type="local", cwd="."))
-    session.client = client
-    session_manager._sessions["s1"] = session
-    session_manager._db = MagicMock()
-    session_manager._db.retained_recovery_held.return_value = False
-
-    await session_manager._settle_exited_host_client(session, record, client)
-    assert session.status == SessionStatus.STOPPED
-    assert session_manager._host_index.get("s1") == record
-    await _settle_reaps(session_manager)
-
-    assert (session_manager._host_index.get("s1") is None) == retired
-
-
-_PENDING = SimpleNamespace(exit_code=0, stdout=_output("pending", "session census unsettled"))
-
-
-async def _orphan_pending_stop(manager: Any, far_side: dict[str, Any]) -> tuple[Any, Any]:
-    """Startup's "no adoptable session" reap of an orphan whose first stop is pending."""
-    far_side["result"] = _PENDING
-    record = _registered(manager)
-    manager._reap_host_record(record, "no adoptable session")
-    await _settle_reaps(manager)
-    book = manager._remote_retirements
-    assert (book._entries["s1"].rec, book._entries["s1"].attempts) == (record, 1)
-    assert manager._host_index.get("s1") == record
-    assert not manager.heartbeat_work_pending()  # backed off; no session owns it
-    return record, book
-
-
-@pytest.mark.asyncio
-async def test_the_heartbeat_retries_a_pending_orphan_stop_until_it_retires_that_record(
-    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
-) -> None:
-    _record, book = await _orphan_pending_stop(session_manager, far_side)
-
-    book._entries["s1"].due = 0.0
-    assert session_manager.heartbeat_work_pending()
-    far_side["result"] = SimpleNamespace(exit_code=0, stdout=_output())
-    assert await session_manager.retry_remote_retirements() == 1
-    await _settle_reaps(session_manager)
-
-    assert session_manager._host_index.get("s1") is None
-    assert len(book) == 0 and not session_manager.heartbeat_work_pending()
-    assert len(far_side["commands"]) == 2 and lock_removals == []
-
-
-@pytest.mark.asyncio
-async def test_a_retry_never_stops_a_replacement_launch(
-    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
-) -> None:
-    _record, book = await _orphan_pending_stop(session_manager, far_side)
-    replacement = _registered(session_manager, nonce="replacement", host_pid=902, child_pid=903)
-
-    book._entries["s1"].due = 0.0
-    assert await session_manager.retry_remote_retirements() == 0
-
-    assert len(book) == 0
-    assert session_manager._host_index.get("s1") == replacement
-    assert len(far_side["commands"]) == 1
-
-
-@pytest.mark.asyncio
-async def test_retries_stop_at_the_attempt_cap_and_keep_the_durable_record(
-    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_bridge import session_host_retirement as retirement
-
-    warned = MagicMock()
-    # The retirement module logs through the shared "agent-bridge" logger.
-    monkeypatch.setattr(logging.getLogger("agent-bridge"), "warning", warned)
-    record, book = await _orphan_pending_stop(session_manager, far_side)
-    backoff = []
-    for _ in range(retirement._RETRY_ATTEMPTS - 1):
-        entry = book._entries["s1"]
-        backoff.append(entry.due - time.monotonic())
-        entry.due = 0.0
-        assert await session_manager.retry_remote_retirements() == 1
-        await _settle_reaps(session_manager)
-
-    assert [round(delay / 30) for delay in backoff] == [1, 2, 4, 8, 16]
-    assert len(book) == 0 and not session_manager.heartbeat_work_pending()
-    abandoned = [call.args[1:] for call in warned.call_args_list if "unconfirmed" in call.args[0]]
-    assert abandoned == [("s1", retirement._RETRY_ATTEMPTS)]
-    assert session_manager._host_index.get("s1") == record  # for the next startup reap
-    assert len(far_side["commands"]) == retirement._RETRY_ATTEMPTS
-
-
-@pytest.mark.asyncio
-async def test_a_local_exit_clears_the_bridge_lock_after_releasing_the_index_lock(
-    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_remote_driver.session_host import osutil
-
-    from agent_bridge.session_manager import Session
-    from agent_bridge.session_status import SessionStatus
-    from agent_bridge.spawn_target import SpawnTarget
-
-    killed: list[int] = []
-    monkeypatch.setattr(osutil, "kill_pid", lambda pid, force=False: killed.append(pid))
-    monkeypatch.setattr(osutil, "reap_zombie", lambda _pid: None)
-    index = session_manager._host_index
-    held: list[bool] = []
-    locked_index = index._locked_index
-
-    @contextlib.contextmanager
-    def tracked(**kwargs: Any) -> Iterator[None]:
-        with locked_index(**kwargs):
-            held.append(True)
-            try:
-                yield
-            finally:
-                held.pop()
-
-    monkeypatch.setattr(index, "_locked_index", tracked)
-    removals: list[tuple[str, bool]] = []
-    monkeypatch.setattr(
-        "agent_bridge.bridge_lock.remove_sync", lambda sid: removals.append((sid, bool(held))),
-    )
-    record = _registered(session_manager, boundary="local", endpoint={}, state_file="", nonce="")
-    client: Any = SimpleNamespace(host_child_exit_code=3, shutdown=AsyncMock())
-    session = Session("s1", "local-exit", SpawnTarget(type="local", cwd="."))
-    session.client = client
-    session_manager._sessions["s1"] = session
-    session_manager._db = MagicMock()
-    session_manager._db.retained_recovery_held.return_value = False
-
-    await session_manager._settle_exited_host_client(session, record, client)
-
-    assert session.status == SessionStatus.STOPPED
-    assert index.get("s1") is None and killed == [901, 900]
-    assert removals == [("s1", False)]
-
+    (command,) = far_side["commands"]
+    assert _arguments(command)["nonce_sha256"] == hashlib.sha256(NONCE.encode()).hexdigest()
+    assert "kill" not in command
