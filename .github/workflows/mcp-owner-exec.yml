@@ -78,6 +78,10 @@ on:
       - "plugins/agent-mcp/tests/native/generation_copilot_provider.py"
       - "plugins/agent-mcp/tests/native/generation_headed_transport.py"
 
+concurrency:
+  group: mcp-owner-exec-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 permissions:
   contents: read
 

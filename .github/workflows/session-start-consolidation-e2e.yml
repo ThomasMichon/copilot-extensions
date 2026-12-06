@@ -29,6 +29,10 @@ on:
     - cron: "0 9 * * 1"
   workflow_dispatch: {}
 
+concurrency:
+  group: session-start-consolidation-e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

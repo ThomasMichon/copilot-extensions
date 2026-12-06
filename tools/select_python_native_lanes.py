@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Select affected subsystems for .github/workflows/python-selection-native.yml.
+
+Reads changed paths from git (merge-base diff on pull_request) and emits boolean
+outputs for each subsystem so single-plugin PRs do not run all 14 subsystems.
+Fails closed (all=true) on workflow_dispatch, shared-library changes, workflow
+edits, or unavailable diff history.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+SUBSYSTEMS: tuple[str, ...] = (
+    "command_bootstrap",
+    "index",
+    "budget",
+    "mcp",
+    "codespaces",
+    "containers",
+    "ssh",
+    "logger",
+    "pull_requests",
+    "worktrees",
+    "dispatch",
+    "machines",
+    "bridge",
+    "vault",
+)
+
+# Plugin directory prefixes -> affected subsystem(s).
+_PLUGIN_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("plugins/agent-bridge/", ("bridge",)),
+    ("plugins/agent-codespaces/", ("codespaces",)),
+    ("plugins/agent-containers/", ("containers",)),
+    ("plugins/agent-dispatch/", ("dispatch", "command_bootstrap")),
+    ("plugins/agent-index/", ("index",)),
+    ("plugins/agent-logger/", ("logger",)),
+    ("plugins/agent-machines/", ("machines",)),
+    ("plugins/agent-mcp/", ("mcp",)),
+    ("plugins/agent-pull-requests/", ("pull_requests",)),
+    ("plugins/agent-ssh/", ("ssh",)),
+    ("plugins/agent-vault/", ("vault",)),
+    ("plugins/agent-worktrees/", ("worktrees",)),
+    ("plugins/budget-guidance/", ("budget",)),
+)
+
+# Payload-invocation test filename prefixes -> affected subsystem(s).
+_PAYLOAD_TEST_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("libs/payload-invocation/tests/test_bridge_", ("bridge",)),
+    ("libs/payload-invocation/tests/test_budget_", ("budget",)),
+    ("libs/payload-invocation/tests/test_codespaces_", ("codespaces",)),
+    ("libs/payload-invocation/tests/test_containers_", ("containers",)),
+    ("libs/payload-invocation/tests/test_dispatch_", ("dispatch", "command_bootstrap")),
+    ("libs/payload-invocation/tests/test_index_", ("index",)),
+    ("libs/payload-invocation/tests/test_logger_", ("logger",)),
+    ("libs/payload-invocation/tests/test_machines_", ("machines",)),
+    ("libs/payload-invocation/tests/test_mcp_", ("mcp",)),
+    ("libs/payload-invocation/tests/test_pull_requests_", ("pull_requests",)),
+    ("libs/payload-invocation/tests/test_ssh_", ("ssh",)),
+    ("libs/payload-invocation/tests/test_vault_", ("vault",)),
+    ("libs/payload-invocation/tests/test_worktrees_", ("worktrees",)),
+)
+
+
+def classify_paths(changed_paths: Sequence[str], *, trigger_paths: Sequence[str] | None = None) -> dict[str, bool]:
+    """Map changed repository paths to subsystem flags, failing closed to all=True."""
+    del trigger_paths  # reserved for callers that pre-filter
+    selected: dict[str, bool] = {"all": False, **{name: False for name in SUBSYSTEMS}}
+    if not changed_paths:
+        selected["all"] = True
+        for name in SUBSYSTEMS:
+            selected[name] = True
+        return selected
+
+    for raw in changed_paths:
+        path = raw.replace("\\", "/").strip()
+        if not path:
+            continue
+        matched: tuple[str, ...] | None = None
+        for prefix, targets in _PLUGIN_PREFIX_MAP:
+            if path.startswith(prefix):
+                matched = targets
+                break
+        if matched is None:
+            for prefix, targets in _PAYLOAD_TEST_PREFIX_MAP:
+                if path.startswith(prefix):
+                    matched = targets
+                    break
+        if matched is None:
+            # Shared library, workflow file, tooling, or unclassified path -> fail closed.
+            selected["all"] = True
+            for name in SUBSYSTEMS:
+                selected[name] = True
+            return selected
+        for target in matched:
+            selected[target] = True
+
+    return selected
+
+
+def changed_files_from_git(event: str, base: str, head: str, repo: Path) -> list[str] | None:
+    """Return changed file paths for pull_request via merge-base, else None (fail closed)."""
+    if event != "pull_request" or not base or not head:
+        return None
+    try:
+        merge_base = subprocess.check_output(
+            ["git", "merge-base", base, head],
+            cwd=repo,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).strip()
+        if not merge_base:
+            return None
+        diff_output = subprocess.check_output(
+            ["git", "diff", "--name-only", merge_base, head],
+            cwd=repo,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [line.strip() for line in diff_output.splitlines() if line.strip()]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--event", required=True)
+    parser.add_argument("--base", default="")
+    parser.add_argument("--head", default="")
+    parser.add_argument("--repo", default=".")
+    parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
+    args = parser.parse_args(argv)
+
+    changed = changed_files_from_git(args.event, args.base, args.head, Path(args.repo))
+    selection = classify_paths(changed or [])
+    if args.github_output:
+        with Path(args.github_output).open("a", encoding="utf-8") as handle:
+            for key, value in selection.items():
+                handle.write(f"{key}={'true' if value else 'false'}\n")
+    print(json.dumps(selection, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

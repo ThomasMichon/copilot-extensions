@@ -13,7 +13,7 @@ def test_maintenance_workflow_preserves_branch_scope_and_trusted_label_job():
     )
     triggers = workflow.get("on", workflow.get(True))
     assert set(triggers) == {"schedule", "label", "workflow_dispatch"}
-    assert [row["cron"] for row in triggers["schedule"]] == ["30 9 * * 1", "17 * * * *"]
+    assert [row["cron"] for row in triggers["schedule"]] == ["30 9 * * 1", "17 */6 * * *"]
     assert triggers["label"]["types"] == ["created", "edited"]
     assert triggers["workflow_dispatch"]["inputs"]["labels_only"]["default"] is False
     branch = workflow["jobs"]["sweep"]

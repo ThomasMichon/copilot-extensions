@@ -32,6 +32,10 @@ on:
       - libs/agent-procutil/src/agent_procutil/native_child.py
       - tools/installer_engine_ref.py
 
+concurrency:
+  group: index-managed-service-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

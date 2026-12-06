@@ -166,7 +166,15 @@ def test_source_keeps_job_permissions_and_promotion_consumer(
         '});\n'
     )
     assert refresh == expected
-    assert metadata_workflows[SIGNAL] == snapshot[SIGNAL]
+    signal_current = deepcopy(metadata_workflows[SIGNAL])
+    signal_original = deepcopy(snapshot[SIGNAL])
+    signal_conc = signal_current.pop("concurrency")
+    assert signal_conc == {
+        "group": "pr-signal-${{ github.event.pull_request.number || github.ref }}-${{ github.event.before || 'head' }}",
+        "cancel-in-progress": True,
+    }
+    signal_original.pop("concurrency", None)
+    assert signal_current == signal_original
     assert metadata_workflows[SIGNAL]["permissions"] == {}
 
 

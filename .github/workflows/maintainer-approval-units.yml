@@ -12,6 +12,10 @@ on:
       - .github/actions/pr-signal.test.cjs
       - .github/actions/legacy-check-runs.cjs
 
+concurrency:
+  group: maintainer-approval-units-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

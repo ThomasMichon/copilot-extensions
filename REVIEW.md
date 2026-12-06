@@ -158,6 +158,15 @@ specifically when reviewing a pull request, not a replacement for them.
   Require path gating, a focused smoke contract, and a scheduled/manual
   exhaustive lane. Do not recommend pooling where real process boundaries
   are the behavior under test.
+- **GitHub Actions workflow efficiency (`.github/workflows/*.yml`).** Apply
+  `docs/patterns/github-actions-workflows.md` whenever a PR adds or edits a
+  workflow. Flag missing `concurrency:` cancellation on PR or `pr/**` push
+  workflows, multi-plugin job fan-out without changed-files path scoping,
+  redundant per-plugin VMs or >4 macOS jobs where warm consolidated OS shards
+  with cached `uv`/Python setup apply, unnecessary serial `needs:` hops within
+  the same trust/environment boundary, and over-broad `workflow_run` or hourly
+  schedule triggers. Do not recommend weakening a security or privilege
+  boundary to save a hop.
 - **Performance impact.** For launch, hook, callback, repeated-scan or
   process-producing changes, apply CONTRIBUTING.md's Performance impact
   contract and `docs/patterns/performance-measurement.md`. Check actual blocking

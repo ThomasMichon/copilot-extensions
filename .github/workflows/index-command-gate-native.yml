@@ -38,6 +38,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: index-command-gate-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   index-command-gate-linux:
     runs-on: ubuntu-latest
@@ -60,6 +64,7 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.13.7"
+          enable-cache: true
       - name: Prepare independent bootstrap and application interpreters
         run: uv python install --no-bin --no-registry cpython@3.11.18 cpython@3.10.20
       - name: Qualify actual command gates
@@ -168,6 +173,24 @@ jobs:
           and r['uv_invocations']==2*r['bootstrap_uv_lookups']+r['application_uv_lookups']
           for r in reports);
           print(json.dumps({'index_command_gate_performance':reports},sort_keys=True))"
+      - name: Qualify native Darwin cache ACL admission
+        if: runner.os == 'macOS'
+        env:
+          PYTEST_ADDOPTS: "--tb=short -vv"
+        run: >-
+          python tools/run-plugin-tests.py agent-procutil
+          --test-file tests/test_python_cache_acl.py --allow-explicit-tiers
+          --junit-dir qualification-evidence/python-cache-acl
+      - name: Require every native Darwin ACL control
+        if: runner.os == 'macOS'
+        run: >-
+          python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
+          cases=[c for p in Path('qualification-evidence/python-cache-acl').rglob('*.xml')
+          for c in ET.parse(p).iter('testcase')];
+          native=[c for c in cases if c.attrib['name'].startswith('test_native_macos_absent_acl_and_explicit_grant')];
+          assert len(native)==2, native;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          print(f'native={len(native)} total={len(cases)}')"
   index-command-gate-macos:
     runs-on: macos-latest
     timeout-minutes: 8
@@ -177,38 +200,6 @@ jobs:
       EXPECTED_CONSTRUCTION_CASES: "8"
       EXPECTED_DEPENDENCY_CASES: "8"
     steps: *command-gate-steps
-  python-cache-acl-macos:
-    runs-on: macos-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version-file: .python-version
-      - name: Pin uv to .python-version
-        uses: ./.github/actions/pin-uv-python
-      - uses: astral-sh/setup-uv@v9.0.0
-        with:
-          version: "0.13.7"
-      - name: Qualify native Darwin cache ACL admission
-        env:
-          PYTEST_ADDOPTS: "--tb=short -vv"
-        run: >-
-          python tools/run-plugin-tests.py agent-procutil
-          --test-file tests/test_python_cache_acl.py --allow-explicit-tiers
-          --junit-dir qualification-evidence/python-cache-acl
-      - name: Require every native Darwin ACL control
-        run: >-
-          python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
-          cases=[c for p in Path('qualification-evidence/python-cache-acl').rglob('*.xml')
-          for c in ET.parse(p).iter('testcase')];
-          native=[c for c in cases if c.attrib['name'].startswith('test_native_macos_absent_acl_and_explicit_grant')];
-          assert len(native)==2, native;
-          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
-          print(f'native={len(native)} total={len(cases)}')"
   index-command-gate-windows:
     runs-on: windows-latest
     timeout-minutes: 8
