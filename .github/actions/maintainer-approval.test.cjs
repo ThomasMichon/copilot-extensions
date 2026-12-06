@@ -402,8 +402,11 @@ test("catch-up re-reads reviews missed by the last read and retries incomplete s
     node(sha(2), [minutesAgo(32)], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=1`),
     node(sha(3), [minutesAgo(32)], minutesAgo(30), "reviews-through=none"),
     // Submitted in the same second as a review that was read, but not read itself.
-    node(sha(12), [[minutesAgo(32), 7], [minutesAgo(32), 8]], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=7`),
-    node(sha(13), [[minutesAgo(32), 7], [minutesAgo(32), 8]], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=7,8`),
+    // Review IDs exceed 32 bits; GraphQL returns fullDatabaseId as a string.
+    node(sha(12), [[minutesAgo(32), "6209732912"], [minutesAgo(32), "6209732913"]], minutesAgo(30),
+      `reviews-through=${minutesAgo(32)}&read=6209732912`),
+    node(sha(13), [[minutesAgo(32), "6209732912"], [minutesAgo(32), "6209732913"]], minutesAgo(30),
+      `reviews-through=${minutesAgo(32)}&read=6209732912,6209732913`),
     // A killed job's pending status, or an error's failure: 10, 20, 40... minutes apart.
     node(sha(4), [], minutesAgo(10), "incomplete=1"),
     node(sha(5), [], minutesAgo(9), "incomplete=1"),
@@ -418,6 +421,7 @@ test("catch-up re-reads reviews missed by the last read and retries incomplete s
   ];
   const github = { graphql: async (query) => {
     assert.match(query, /createdAt targetUrl/);
+    assert.match(query, /databaseId: fullDatabaseId/);
     return { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes } } };
   } };
   assert.deepEqual(await gate.staleHeads({ github, context, now }),

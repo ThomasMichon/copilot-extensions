@@ -252,7 +252,7 @@ const STALE_QUERY = `query($owner: String!, $repo: String!, $base: String!, $cur
         headRefOid
         authorAssociation
         reviews(last: 10, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
-          nodes { submittedAt databaseId }
+          nodes { submittedAt databaseId: fullDatabaseId }
         }
         commits(last: 1) { nodes { commit { oid status { context(name: "${CONTEXT}") { createdAt targetUrl } } } } }
       }
