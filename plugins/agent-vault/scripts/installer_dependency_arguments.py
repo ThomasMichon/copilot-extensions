@@ -254,7 +254,7 @@ def cutoff_arguments(
     if (re.search(r"(?m)^\s*dependency_mode:\s*(?!Transitive\b)\S+", settings)
             or re.search(r"(?m)^\s*build_isolation:\s*(?!Isolate\b)\S+", settings)):
         raise error_type("dependency or isolated-build resolution cannot bypass seasoning")
-    indexes = list(re.finditer(r"(?m)^\s*index_locations: IndexLocations \{", settings))
+    indexes = list(re.finditer(r"(?m)^\s*(?:index_locations|index_options): IndexLocations \{", settings))
     if len(indexes) != 1:
         raise error_type("UV registry source configuration is unsupported")
     index_body, indexes_end = balanced(settings, settings.index("{", indexes[0].start()), "{", "}")

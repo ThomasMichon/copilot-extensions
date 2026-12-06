@@ -375,6 +375,35 @@ def test_missing_unknown_or_truncated_configuration_refuses(projection):
         policy.cutoff_arguments(projection, now=NOW)
 
 
+@pytest.mark.parametrize("operation,projection", [
+    ("install", "PipInstallSettings"),
+    ("compile", "PipCompileSettings"),
+])
+def test_uv_01313_index_options_projection_is_accepted_and_validated(operation, projection):
+    uv_01313 = settings().replace("PipInstallSettings {", f"{projection} {{").replace(
+        "index_locations: IndexLocations {", "index_options: IndexLocations {",
+    )
+    expected = ["--exclude-newer", "2026-10-06T00:00:00Z"] + (["--reinstall"] if operation == "install" else [])
+    assert policy.cutoff_arguments(uv_01313, now=NOW, _operation=operation) == expected
+
+    with pytest.raises(policy.DependencyPolicyError, match="flat-index"):
+        policy.cutoff_arguments(
+            uv_01313.replace("flat_index: []", 'flat_index: ["https://example.invalid/wheels"]'),
+            now=NOW, _operation=operation,
+        )
+    with pytest.raises(policy.DependencyPolicyError, match="index-specific"):
+        policy.cutoff_arguments(
+            uv_01313.replace("exclude_newer: None,", "exclude_newer: Some(Disabled),"),
+            now=NOW, _operation=operation,
+        )
+    duplicate = uv_01313.replace(
+        "index_options: IndexLocations {",
+        "index_locations: IndexLocations { indexes: [], flat_index: [], },\n        index_options: IndexLocations {",
+    )
+    with pytest.raises(policy.DependencyPolicyError, match="registry source"):
+        policy.cutoff_arguments(duplicate, now=NOW, _operation=operation)
+
+
 def test_probe_preserves_arguments_environment_and_cwd(monkeypatch, tmp_path):
     calls = []
 
