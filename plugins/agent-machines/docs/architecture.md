@@ -100,6 +100,32 @@ layouts, unknown entries, invalid manifests, and destination collisions before
 writing. Apply rolls back completed moves if a later filesystem operation
 fails. It never guesses machine scoping from package gates.
 
+## Inert automatic-update ownership primitive
+
+`automatic_update_ownership.py` provides an optional policy reader and an
+unacquired shared `zdd.CutoverLock`; existing update and scheduler entrypoints
+do not use them yet. Reading a policy never enrolls, retires or updates anything.
+There is no dependency on an installed or running Manager.
+
+The policy is `automatic-updates.json` under `WORKTREE_MANAGER_ROOT`, or
+`.worktree-manager` under an explicitly supplied home, `USERPROFILE`, or the
+current home, in that order. Its exact version-1 fields are `schema`
+(`copilot-extensions.automatic-updates`), integer `version` (`1`), `owner`
+(`manager`, `external`, `disabled`), nonempty `provenance`, boolean
+`user_disabled`, integer `interval_seconds` (300–86400), nullable `project` and
+nullable `external_controller`. Manager ownership requires a nonempty project;
+external ownership requires a nonempty controller, which must otherwise be null.
+An explicit user disable cannot name an enabled owner. Unknown, missing,
+duplicate, malformed or unreadable fields/files are refused, not treated as an
+absent policy. Absence preserves standalone interpretation. A disabled policy's
+refusal applies only to automatic requests, not explicit updates.
+
+Consumers can acquire the transaction guard beneath that same policy root at
+`automatic-updates/update-transaction/zdd-cutover.lock`. Constructing it performs
+no filesystem writes; acquisition uses ZDD's existing exclusive OS lock.
+This primitive alone neither establishes an active owner nor qualifies a
+scheduler handoff or an installed update.
+
 ## Requirement-package schema
 
 `src\agent_machines\manifest.py` implements schema version `5` and retains read
