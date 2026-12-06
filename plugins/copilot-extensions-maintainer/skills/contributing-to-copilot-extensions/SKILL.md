@@ -295,8 +295,8 @@ installer. Know which kind you are changing.
    named owner. Do not create a parallel scheduler or bypass another
    repository's required workflow to finish this step.
    When rollout is authorized, use the repo's update binstub on each target
-   (over SSH for remotes): **`<repo> update`** -- the harness project binstub (e.g. `my-project update` <!-- marketplace-isolation: allow deployment-management -->
-   or `dotfiles update`); bare `agent-worktrees update` is only the fallback
+   (over SSH for remotes): **`<repo> update`** -- the harness project binstub (e.g. `my-project update`
+   or `dotfiles update`); bare `agent-worktrees update` is only the fallback <!-- marketplace-isolation: allow deployment-management -->
    when no project binstub exists. This single flow does
    everything: it refreshes the marketplace catalog, updates **every** registered
    plugin's payload — runtime AND payload-only (`efforts`, `visions`,
