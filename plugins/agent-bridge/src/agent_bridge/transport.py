@@ -38,6 +38,7 @@ from .session_lifecycle_cli import (
     _agent_worktrees_launch_prefix,
 )
 from .spawn_target import PluginRef as PluginRef, SpawnTarget as SpawnTarget
+from .ssh_auth_hooks import RELAY_HOOK_NAME as RELAY_HOOK_NAME, plan_auth_hooks
 from .windows_ssh_launch import (
     _WINDOWS_INLINE_COMMAND_LIMIT as _WINDOWS_INLINE_COMMAND_LIMIT,
     _WINDOWS_SSH_SHELLS,
@@ -48,12 +49,6 @@ from .windows_ssh_launch import (
 from .stale_launcher import _reresolve_stale_interpreter as _reresolve_stale_interpreter
 
 log = logging.getLogger("agent-bridge")
-
-# Auth hook that reverse-forwards the credential relay over SSH. Its port is
-# sourced from the daemon's *live* relay (get_live_relay_port) rather than a
-# static machines.yaml value, so the relay's actually-bound port is honored and
-# machines.yaml need not hardcode the port per machine.
-RELAY_HOOK_NAME = "git-credential-relay"
 
 # Max bytes for a single newline-delimited ACP JSON-RPC frame read from an agent
 # subprocess's stdout. asyncio's StreamReader defaults to 64 KiB per line, which
@@ -914,45 +909,13 @@ async def prepare_ssh_launch(
     # The local auth-relay port liveness is the early-warning signal -- if it is
     # down, remote auth cannot work.
     tracker.started(ConnectStage.TARGET_AUTH_ENV, f"host={target.host}")
-    port_forwards: list[str] = []
-    auth_env: dict[str, str] = {}
-    dead_ports: list[int] = []
-    for hook in _effective_auth_hooks(target.auth_hooks):
-        local_port = hook.get("local_port", 0)
-        remote_port = hook.get("remote_port") or local_port
-        hook_name = hook.get("name", "unknown")
-        if local_port:
-            if not _check_port_alive(local_port):
-                dead_ports.append(local_port)
-                log.warning(
-                    "Auth hook '%s': local port %d is not listening -- "
-                    "skipping port forward (auth may not work on remote)",
-                    hook_name, local_port,
-                )
-            else:
-                port_forwards.append(f"-R {remote_port}:127.0.0.1:{local_port}")
-                log.info(
-                    "Auth hook '%s': forwarding remote:%d -> local:%d",
-                    hook_name, remote_port, local_port,
-                )
-        hook_env = hook.get("env", {})
-        if hook_env:
-            auth_env.update(hook_env)
-            log.info(
-                "Auth hook '%s': injecting env vars: %s",
-                hook_name, list(hook_env.keys()),
-            )
-    if dead_ports:
-        tracker.failed(
-            ConnectStage.TARGET_AUTH_ENV,
-            f"auth relay local port(s) not listening: {dead_ports}",
-            retryable=False,
-        )
-    else:
-        tracker.reached(
-            ConnectStage.TARGET_AUTH_ENV,
-            f"forwards={len(port_forwards)} env={list(auth_env.keys())}",
-        )
+    hooks = plan_auth_hooks(
+        _effective_auth_hooks(target.auth_hooks),
+        tracker=tracker,
+        port_alive=_check_port_alive,
+    )
+    port_forwards = hooks.forwards
+    auth_env = hooks.env
 
     # Merge auth env into target env (auth hooks have lowest precedence)
     if auth_env:

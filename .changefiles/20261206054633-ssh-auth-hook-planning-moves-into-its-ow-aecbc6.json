@@ -1,0 +1,9 @@
+{
+  "comment": "Refactor: SSH auth-hook planning moves out of the transport module into its own module, unchanged. Forwards, environment, stage reporting and log lines are identical.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
