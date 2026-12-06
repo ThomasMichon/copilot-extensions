@@ -258,12 +258,12 @@ def _revalidate_cleanup_safety(
     if not yaml_path.exists():
         return RevalidationResult(False, f"worktree not found: {wt_id}", "gone")
 
-    def _fresh_liveness(latest: tracking.WorktreeRecord) -> tuple[
+    def _fresh_liveness(latest: tracking.WorktreeRecord, retired: bool) -> tuple[
         git_ops.WorktreeStateInfo, set[str], sessions.SessionContext
     ]:
         from .retained_checkout import record_only_state
 
-        retired_info = record_only_state(latest, repo.anchor)
+        retired_info = record_only_state(latest, repo.anchor, retired=retired)
         session_ctx = sessions.scan_sessions_fast([latest])
         active_paths = _build_active_paths([latest], session_ctx, copilot_only=False)
         if retired_info is not None:
@@ -302,14 +302,14 @@ def _revalidate_cleanup_safety(
             latest, fresh_info, failures=failures, warnings=warnings, reaped=reap is not None,
         )
 
-    from .retained_checkout import prepare_record
+    from .retained_checkout import prepared_record
 
-    prepare_record(yaml_path, repo)
     try:
         from . import worktree_lifecycle
 
-        with worktree_lifecycle.guard(yaml_path), tracking._RecordLock(
-            yaml_path, require_sidecar=True,
+        # After lifecycle admission (busy launch refuses first), before the lock.
+        with worktree_lifecycle.guard(yaml_path), prepared_record(yaml_path, repo), (
+            tracking._RecordLock(yaml_path, require_sidecar=True)
         ):
             from .execution_spaces import ExecutionSpaceError, require_cleanup_identity
 
@@ -327,7 +327,9 @@ def _revalidate_cleanup_safety(
                     "dispatch-pending",
                 )
             try:
-                require_cleanup_identity(latest, repo.anchor)
+                # Admitted once: a checkout that reappears during the liveness
+                # probes below is a replacement, never this record's to reap.
+                retired = require_cleanup_identity(latest, repo.anchor)
             except ExecutionSpaceError as exc:
                 return RevalidationResult(False, str(exc), "execution-space")
             if _hosted_session_blocks_cleanup(latest):
@@ -338,7 +340,7 @@ def _revalidate_cleanup_safety(
                 return RevalidationResult(
                     False, "mux presence is unknown; cleanup deferred", "mux-unknown",
                 )
-            fresh_info, active_paths, session_ctx = _fresh_liveness(latest)
+            fresh_info, active_paths, session_ctx = _fresh_liveness(latest, retired)
             if sessions.mux_session_name(latest.worktree_id) in mux and session_lease.pane_holds_checkout(
                 latest, active_paths, session_ctx.active_sessions,
             ):
