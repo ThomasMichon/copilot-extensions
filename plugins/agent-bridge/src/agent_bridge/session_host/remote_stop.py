@@ -22,6 +22,9 @@ result read-only:
   complete scans of ``/proc`` that agree (see ``_CENSUS``): a member can fork
   and exit while one scan runs, so a single scan, or one that lost a pid
   mid-read, proves nothing and a census that never settles stays pending.
+  A zombie counts as dead only once its task list holds no other thread (see
+  ``_OBSERVE``): a leader that called ``pthread_exit()`` is a zombie while
+  its other threads still run.
 * **Pending when unsure.** Anything else -- an unreadable authority, boot id
   or ``/proc`` entry, a Host held by another front, a child or session member
   that outlives its Host, a Host that does not exit in time -- is *pending*.
@@ -137,6 +140,42 @@ def census(leader):
     return "unsettled"
 """
 
+#: How the far side reads one pid, kept separate so its /proc cases can be
+#: exercised directly. ``observe(pid)`` returns (state, session, start tokens),
+#: ``None`` when the pid vanished before it was read, or ``UNREADABLE``. The
+#: start time is accepted both parsed past the command name and as the
+#: launcher's plain split records it, so either spelling matches. A dead state
+#: is believed only once the pid's task list holds no other thread: a
+#: thread-group leader that called ``pthread_exit()`` reads as a zombie while
+#: its other threads still run, so it counts as live; an unreadable task list
+#: is unreadable evidence and a vanished one makes the scan incomplete.
+_OBSERVE = """
+def observe(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            raw = handle.read().decode("utf-8", "replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError:
+        return UNREADABLE
+    close = raw.rfind(")")
+    fields = raw[close + 2:].split() if close >= 0 else []
+    if len(fields) < 20:
+        return UNREADABLE
+    plain = raw.split()
+    state = fields[0]
+    if state in DEAD:
+        try:
+            tasks = os.listdir("/proc/%d/task" % pid)
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except OSError:
+            return UNREADABLE
+        if any(task != str(pid) for task in tasks):
+            state = "threads"
+    return (state, fields[3], (fields[19], plain[21] if len(plain) > 21 else ""))
+"""
+
 _SCRIPT = """
 import hashlib
 import hmac
@@ -212,24 +251,7 @@ def ticks_field(record, key):
     return ""
 
 
-def observe(pid):
-    # (state, session, start tokens) or None (absent) or UNREADABLE. The start
-    # time is accepted both parsed past the command name and as the launcher's
-    # plain split records it, so either spelling of the same process matches.
-    try:
-        with open("/proc/%d/stat" % pid, "rb") as handle:
-            raw = handle.read().decode("utf-8", "replace")
-    except (FileNotFoundError, ProcessLookupError):
-        return None
-    except OSError:
-        return UNREADABLE
-    close = raw.rfind(")")
-    fields = raw[close + 2:].split() if close >= 0 else []
-    if len(fields) < 20:
-        return UNREADABLE
-    plain = raw.split()
-    return (fields[0], fields[3], (fields[19], plain[21] if len(plain) > 21 else ""))
-
+""" + _OBSERVE + """
 
 def current_boot():
     try:

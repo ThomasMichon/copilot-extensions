@@ -1301,12 +1301,27 @@ consecutive complete scans of `/proc` that find no live member of the Host's
 launch session and the same exited members, within a bounded number of quick
 scans. A process that vanishes between a scan's listing and its read makes
 that scan partial, because it may have forked a member the listing missed.
+A zombie counts as exited only when its `/proc/<pid>/task` lists no other
+thread: a thread-group leader that called `pthread_exit()` is a zombie while
+its other threads still run. An unreadable task list is unreadable evidence.
 Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
 exact record or abort the launch. Every other outcome keeps the record and
 refuses a relaunch as pending: a refused attach, a Host that does not exit, a
 survivor, a census that does not settle, a different or unreadable authority,
 an unreadable `/proc`, or malformed output. A scheduled reaping stop also
 keeps the record when it cannot run.
+
+A reaping stop that does not confirm `gone` leaves a retirement intent for
+that exact record, including an orphan record that startup found with no
+adoptable session. The heartbeat retries it with bounded backoff: six attempts
+in all, 30 s apart at first and doubling, about 15 minutes in total. The
+intent is dropped once that record is retired or replaced. After the last
+attempt the durable record remains for the next startup reap. The HostIndex
+lock covers only the index retirement, which runs off the event loop: a
+remote launch never holds a bridge-lock, and a local settle clears its
+bridge-lock after releasing the index lock. A later bridge-lock write for the
+same session first waits for that removal, so a delayed cleanup never deletes
+the replacement launch's lock.
 
 A failed launch also retires its authority file. The file is renamed
 atomically to a private name and removed only if it still names this session

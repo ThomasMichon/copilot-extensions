@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import shlex
 import signal
@@ -584,6 +585,120 @@ def test_the_session_census_is_empty_only_after_two_agreeing_complete_scans(
     assert _census(scans) == expected
 
 
+# /proc/42/stat: the session is field 3 and the start time field 19 past the name.
+_STAT = "42 (python) {state} 1 {leader} {leader} " + " ".join(["0"] * 15) + " 555 0 0"
+
+
+def _observe(stat: Any, tasks: Any) -> Any:
+    """Read pid 42 through the far-side ``observe`` over scripted /proc reads.
+
+    ``stat`` and ``tasks`` are the stat text and task listing, or the
+    exception reading each raises.
+    """
+    from agent_bridge.session_host import remote_stop
+
+    class _Handle:
+        def __init__(self, path: str) -> None:
+            assert path == "/proc/42/stat"
+            if isinstance(stat, BaseException):
+                raise stat
+
+        def __enter__(self) -> Any:
+            return SimpleNamespace(read=lambda: stat.encode())
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def listdir(path: str) -> list[str]:
+        assert path == "/proc/42/task"
+        if isinstance(tasks, BaseException):
+            raise tasks
+        return list(tasks)
+
+    namespace: dict[str, Any] = {
+        "open": lambda path, _mode: _Handle(path), "os": SimpleNamespace(listdir=listdir),
+        "UNREADABLE": "unreadable", "DEAD": ("Z", "X"),
+    }
+    exec(remote_stop._OBSERVE, namespace)
+    return namespace["observe"](42)
+
+
+@pytest.mark.parametrize(("stat", "tasks", "expected"), [
+    pytest.param(_STAT.format(state="S", leader=77), ["42", "43"], ("S", "77", ("555", "555")),
+                 id="running-with-threads"),
+    pytest.param(_STAT.format(state="Z", leader=77), ["42"], ("Z", "77", ("555", "555")),
+                 id="zombie-alone"),
+    pytest.param(_STAT.format(state="Z", leader=77), [], ("Z", "77", ("555", "555")),
+                 id="zombie-empty-task-list"),
+    pytest.param(_STAT.format(state="Z", leader=77), ["42", "43"],
+                 ("threads", "77", ("555", "555")), id="zombie-leader-with-live-threads"),
+    pytest.param(_STAT.format(state="X", leader=77), ["43"],
+                 ("threads", "77", ("555", "555")), id="dead-leader-with-other-task"),
+    pytest.param(_STAT.format(state="Z", leader=77), PermissionError("task list"), "unreadable",
+                 id="task-list-unreadable"),
+    pytest.param(_STAT.format(state="Z", leader=77), FileNotFoundError("task list"), None,
+                 id="task-list-vanished"),
+    pytest.param(FileNotFoundError("stat"), ["42"], None, id="stat-vanished"),
+    pytest.param(PermissionError("stat"), ["42"], "unreadable", id="stat-unreadable"),
+    pytest.param("42 (short) Z 1", ["42"], "unreadable", id="stat-truncated"),
+])
+def test_a_zombie_is_dead_only_once_no_other_thread_remains(
+    stat: Any, tasks: Any, expected: Any,
+) -> None:
+    assert _observe(stat, tasks) == expected
+
+
+# A launcher that leaves a session member whose leader thread has called
+# pthread_exit(): the member reads as a zombie while a worker thread runs on.
+_THREADED_MEMBER = r"""
+import subprocess, sys
+member = subprocess.Popen([sys.executable, "-c", '''
+import ctypes, os, sys, threading, time
+threading.Thread(target=time.sleep, args=(60,)).start()
+print(os.getpid(), flush=True)
+ctypes.CDLL(None).pthread_exit(None)
+'''], stdout=subprocess.PIPE, text=True)
+sys.stdout.write(member.stdout.readline())
+sys.stdout.flush()
+"""
+
+
+def _task_count(pid: int) -> int:
+    try:
+        return len(os.listdir(f"/proc/{pid}/task"))
+    except FileNotFoundError:
+        return 0
+
+
+@linux_only
+def test_a_zombie_leader_with_live_threads_keeps_the_session_pending() -> None:
+    launcher = subprocess.Popen(
+        [sys.executable, "-c", _THREADED_MEMBER], stdout=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    member = int(launcher.stdout.readline())  # type: ignore[union-attr]
+    launcher.wait(timeout=10)
+    try:
+        deadline = time.monotonic() + 10
+        while (_stat(member) or ["?"])[0] != "Z" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (_stat(member) or ["?"])[0] == "Z" and _task_count(member) == 2
+        session_pending = _run(remote_stop_command("", "s1", "", pids=(launcher.pid,)))
+        member_pending = _run(remote_stop_command("", "s1", "", pids=(member,)))
+    finally:
+        os.kill(member, _SIGKILL)
+    deadline = time.monotonic() + 10
+    while _task_count(member) > 1 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gone = _run(remote_stop_command("", "s1", "", pids=(launcher.pid,)))
+
+    assert session_pending == StopVerdict(False, "session members outlived the host", "kept")
+    assert member_pending == StopVerdict(
+        False, "a recorded pid is present without an authority", "kept",
+    )
+    assert gone == StopVerdict(True, "host exited", "kept")
+
+
 def _output(state: str = "gone", reason: str = "host exited", authority: str = "kept") -> str:
     return STOP_MARKER + json.dumps({"state": state, "reason": reason, "authority": authority})
 
@@ -750,7 +865,7 @@ async def test_a_scheduled_reap_retires_the_record_only_once_the_launch_is_gone(
     await _settle_reaps(session_manager)
 
     assert (session_manager._host_index.get("s1") is None) == retired
-    assert lock_removals == (["s1"] if retired else [])
+    assert lock_removals == []  # a remote launch never writes a bridge-lock
     # A retained record is retried by a later pass; one stop is in flight at a time.
     session_manager._reap_host_record(record, "first retry")
     session_manager._reap_host_record(record, "second retry")
@@ -782,6 +897,12 @@ async def test_a_reap_without_a_running_loop_retains_the_record(
 
     assert session_manager._host_index.get("s1") == record
     assert far_side["commands"] == [] and lock_removals == []
+    # The retirement intent survives: the next heartbeat starts the stop.
+    assert session_manager.heartbeat_work_pending()
+    assert await session_manager.retry_remote_retirements() == 1
+    await _settle_reaps(session_manager)
+    assert session_manager._host_index.get("s1") is None
+    assert len(session_manager._remote_retirements) == 0
 
 
 @pytest.mark.asyncio
@@ -813,4 +934,125 @@ async def test_an_observed_far_side_exit_keeps_the_record_until_the_stop_confirm
     await _settle_reaps(session_manager)
 
     assert (session_manager._host_index.get("s1") is None) == retired
+
+
+_PENDING = SimpleNamespace(exit_code=0, stdout=_output("pending", "session census unsettled"))
+
+
+async def _orphan_pending_stop(manager: Any, far_side: dict[str, Any]) -> tuple[Any, Any]:
+    """Startup's "no adoptable session" reap of an orphan whose first stop is pending."""
+    far_side["result"] = _PENDING
+    record = _registered(manager)
+    manager._reap_host_record(record, "no adoptable session")
+    await _settle_reaps(manager)
+    book = manager._remote_retirements
+    assert (book._entries["s1"].rec, book._entries["s1"].attempts) == (record, 1)
+    assert manager._host_index.get("s1") == record
+    assert not manager.heartbeat_work_pending()  # backed off; no session owns it
+    return record, book
+
+
+@pytest.mark.asyncio
+async def test_the_heartbeat_retries_a_pending_orphan_stop_until_it_retires_that_record(
+    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
+) -> None:
+    _record, book = await _orphan_pending_stop(session_manager, far_side)
+
+    book._entries["s1"].due = 0.0
+    assert session_manager.heartbeat_work_pending()
+    far_side["result"] = SimpleNamespace(exit_code=0, stdout=_output())
+    assert await session_manager.retry_remote_retirements() == 1
+    await _settle_reaps(session_manager)
+
+    assert session_manager._host_index.get("s1") is None
+    assert len(book) == 0 and not session_manager.heartbeat_work_pending()
+    assert len(far_side["commands"]) == 2 and lock_removals == []
+
+
+@pytest.mark.asyncio
+async def test_a_retry_never_stops_a_replacement_launch(
+    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
+) -> None:
+    _record, book = await _orphan_pending_stop(session_manager, far_side)
+    replacement = _registered(session_manager, nonce="replacement", host_pid=902, child_pid=903)
+
+    book._entries["s1"].due = 0.0
+    assert await session_manager.retry_remote_retirements() == 0
+
+    assert len(book) == 0
+    assert session_manager._host_index.get("s1") == replacement
+    assert len(far_side["commands"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_retries_stop_at_the_attempt_cap_and_keep_the_durable_record(
+    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import session_host_retirement as retirement
+
+    warned = MagicMock()
+    # The retirement module logs through the shared "agent-bridge" logger.
+    monkeypatch.setattr(logging.getLogger("agent-bridge"), "warning", warned)
+    record, book = await _orphan_pending_stop(session_manager, far_side)
+    backoff = []
+    for _ in range(retirement._RETRY_ATTEMPTS - 1):
+        entry = book._entries["s1"]
+        backoff.append(entry.due - time.monotonic())
+        entry.due = 0.0
+        assert await session_manager.retry_remote_retirements() == 1
+        await _settle_reaps(session_manager)
+
+    assert [round(delay / 30) for delay in backoff] == [1, 2, 4, 8, 16]
+    assert len(book) == 0 and not session_manager.heartbeat_work_pending()
+    abandoned = [call.args[1:] for call in warned.call_args_list if "unconfirmed" in call.args[0]]
+    assert abandoned == [("s1", retirement._RETRY_ATTEMPTS)]
+    assert session_manager._host_index.get("s1") == record  # for the next startup reap
+    assert len(far_side["commands"]) == retirement._RETRY_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_a_local_exit_clears_the_bridge_lock_after_releasing_the_index_lock(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver.session_host import osutil
+
+    from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.spawn_target import SpawnTarget
+
+    killed: list[int] = []
+    monkeypatch.setattr(osutil, "kill_pid", lambda pid, force=False: killed.append(pid))
+    monkeypatch.setattr(osutil, "reap_zombie", lambda _pid: None)
+    index = session_manager._host_index
+    held: list[bool] = []
+    locked_index = index._locked_index
+
+    @contextlib.contextmanager
+    def tracked(**kwargs: Any) -> Iterator[None]:
+        with locked_index(**kwargs):
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+    monkeypatch.setattr(index, "_locked_index", tracked)
+    removals: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        "agent_bridge.bridge_lock.remove_sync", lambda sid: removals.append((sid, bool(held))),
+    )
+    record = _registered(session_manager, boundary="local", endpoint={}, state_file="", nonce="")
+    client: Any = SimpleNamespace(host_child_exit_code=3, shutdown=AsyncMock())
+    session = Session("s1", "local-exit", SpawnTarget(type="local", cwd="."))
+    session.client = client
+    session_manager._sessions["s1"] = session
+    session_manager._db = MagicMock()
+    session_manager._db.retained_recovery_held.return_value = False
+
+    await session_manager._settle_exited_host_client(session, record, client)
+
+    assert session.status == SessionStatus.STOPPED
+    assert index.get("s1") is None and killed == [901, 900]
+    assert removals == [("s1", False)]
 

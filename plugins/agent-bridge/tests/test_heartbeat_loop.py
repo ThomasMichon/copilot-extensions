@@ -65,6 +65,17 @@ class TestHeartbeatWorkPending:
         stopped = _session(SessionStatus.STOPPED, running=None)
         assert _manager({"s": stopped}, records=["s"]).heartbeat_work_pending()
 
+    def test_a_due_far_side_stop_retry_is_pending(self) -> None:
+        manager = _manager({}, records=[])
+        orphan = SimpleNamespace(session_id="orphan")
+        book = manager._retirement_book()
+        book.note(orphan)
+        assert manager.heartbeat_work_pending()
+        book.started(orphan)  # its stop is in flight: nothing to retry this tick
+        assert not manager.heartbeat_work_pending()
+        book.settle(orphan, done=False, now=time.monotonic())  # backed off
+        assert not manager.heartbeat_work_pending()
+
 
 class _Sessions:
     def __init__(self) -> None:
@@ -88,6 +99,10 @@ class _Sessions:
         self._record("reattach")
         return 0
 
+    async def retry_remote_retirements(self) -> int:
+        self._record("retire")
+        return 0
+
     async def refresh_host_reapable(self) -> None:
         self._record("reapable")
 
@@ -96,7 +111,7 @@ class _Sessions:
         return 0
 
 
-_ALL_STEPS = ["heartbeat", "reattach", "reapable", "wedged"]
+_ALL_STEPS = ["heartbeat", "reattach", "retire", "reapable", "wedged"]
 
 
 class _Loop:
@@ -183,11 +198,12 @@ async def test_pending_work_runs_every_step_each_tick() -> None:
     await loop.run(ticks=3)
     assert loop.cold == 3
     assert loop.sessions.calls == _ALL_STEPS * 3
-    assert loop.checkpoints[:6] == [
+    assert loop.checkpoints[:7] == [
         "iteration-boundary:heartbeat",
         "pre-mutation:recover-disconnected-hosts",
         "pre-mutation:heartbeat",
         "pre-mutation:recover-disconnected-hosts",
+        "pre-mutation:retry-remote-retirements",
         "pre-mutation:refresh-host-reapable",
         "pre-mutation:reconcile-wedged-running",
     ]
@@ -204,7 +220,7 @@ async def test_step_failure_is_isolated_and_backoff_ends_the_tick() -> None:
     loop.sessions.calls.clear()
     loop.back_off_at = {"pre-mutation:refresh-host-reapable"}
     await loop.run(ticks=1)
-    assert loop.sessions.calls == ["heartbeat", "reattach"]
+    assert loop.sessions.calls == ["heartbeat", "reattach", "retire"]
 
 
 def test_idle_gate_needs_a_ready_full_pass() -> None:
@@ -314,8 +330,8 @@ async def test_daemon_heartbeat_wires_the_idle_gate(
     monkeypatch.setattr(
         SessionManager, "note_heartbeats", lambda _self: maintenance.append("heartbeat"),
     )
-    for method in ("recover_disconnected_hosts", "refresh_host_reapable",
-                   "reconcile_wedged_running"):
+    for method in ("recover_disconnected_hosts", "retry_remote_retirements",
+                   "refresh_host_reapable", "reconcile_wedged_running"):
         monkeypatch.setattr(SessionManager, method, maintain(method))
     app = app_module.create_app(
         config=ServiceConfig(port=0, db_path=str(tmp_path / "idle.db"),

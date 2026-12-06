@@ -320,7 +320,9 @@ class HostIndex:
 
         Admits the body only while ``expected`` is the current record and, with
         ``retire``, removes it afterwards. The admitted body must not await or
-        re-enter this index's mutation API.
+        re-enter this index's mutation API. The removal swaps in a copy, so a
+        retirement run off the event loop never mutates a dict a loop-side
+        reader is iterating.
         """
         with self._locked_reload():
             if self._records.get(expected.session_id) != expected:
@@ -328,7 +330,9 @@ class HostIndex:
                 return
             yield True
             if retire:
-                del self._records[expected.session_id]
+                remaining = self._records.copy()
+                del remaining[expected.session_id]
+                self._records = remaining
 
     def release_exited_local(
         self, expected: HostRecord, *, settle: Callable[[HostRecord], bool] | None = None,
