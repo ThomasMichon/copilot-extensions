@@ -35,6 +35,7 @@ from ssh_manager.process import register_process_cleanup, run_process_cleanup
 from ssh_manager.redaction import (
     RedactedSSHConnectionError,
     RedactedSSHLaunchError,
+    redacted_body,
     redacted_call,
 )
 from ssh_manager.relay_channel import SupervisedRelayForward, _SettleResult, _VenueStopped
@@ -547,6 +548,61 @@ def test_runner_shutdown_reports_an_outstanding_cleanup_value_free(
         process_mod._CLEANUPS.pop(id(proc), None)
 
     assert reports, "the runner reports a cleanup that fails during shutdown"
+    text = _reported(reports) + "\n" + _rendered(caplog)
+    if redact:
+        _assert_value_free(text)
+    else:
+        assert SECRET in text
+
+
+async def _proxy_writer_cleanup_at_shutdown(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
+    # Termination and the writer cleanup both fail once the runner cancels them.
+    terminating = asyncio.Event()
+
+    async def terminate(_process: Any) -> None:
+        terminating.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise _boom("termination") from None
+
+    async def close_writer(_writer: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise _boom("writer cleanup") from None
+
+    monkeypatch.setattr(proxy, "terminate_ssh_process_tree", terminate)
+    monkeypatch.setattr(proxy, "_close_writer", close_writer)
+    broker = proxy._ProxyBroker([sys.executable, "-c", "pass"], None, redact_diagnostics=redact)
+    cleanup = broker._cleanup_connection
+    asyncio.get_running_loop().create_task(redacted_body(
+        redact, "proxy connection cleanup", lambda: cleanup(_Proc(), [], None, None),  # type: ignore[arg-type]
+    ))
+    await terminating.wait()
+
+
+@pytest.mark.parametrize("redact", [True, False], ids=["redacted", "default"])
+def test_runner_shutdown_never_chains_a_termination_failure_onto_the_writer_cleanup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, redact: bool,
+) -> None:
+    # The writer cleanup is still pending at runner shutdown and fails after
+    # its cancellation, while the connection cleanup, handling its own
+    # termination failure, reads that outcome. The runner then reports the
+    # writer task's stored exception, so reading it must never chain the
+    # termination failure onto it.
+    reports: list[dict[str, Any]] = []
+
+    async def main() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: reports.append(context),
+        )
+        await _proxy_writer_cleanup_at_shutdown(monkeypatch, redact)
+
+    caplog.set_level(logging.DEBUG)
+    asyncio.run(main())
+
+    assert reports, "the runner reports the writer cleanup that fails during shutdown"
     text = _reported(reports) + "\n" + _rendered(caplog)
     if redact:
         _assert_value_free(text)

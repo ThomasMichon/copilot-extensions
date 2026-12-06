@@ -42,8 +42,8 @@ from .redaction import (
     RedactedSSHLaunchError as RedactedSSHLaunchError,
     await_task,
     error_type_name,
-    isolated_call,
     redacted_body,
+    redacted_call,
     retrieve_outcome,
     withheld_launch_program,
 )
@@ -329,7 +329,7 @@ class _ProxyBroker:
                 task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-            await writer_cleanup
+            await redacted_call(self._redact, "proxy connection cleanup", writer_cleanup)
 
     async def _close(self) -> None:
         if self._server is not None:
@@ -477,12 +477,10 @@ async def create_ssh_subprocess(
     included -- and its watchers log exit codes and exception type names
     only, never proxy stderr, profile, destination or traceback.
     """
-    return await isolated_call(
+    return await redacted_call(
         redact_diagnostics, "launch",
-        partial(_launch_ssh, args, config, kwargs, redact=redact_diagnostics),
+        _launch_ssh(args, config, kwargs, redact=redact_diagnostics),
         redacted=RedactedSSHLaunchError,
-        # A launch finishing as its caller is cancelled: nobody owns the process.
-        unclaimed=terminate_ssh_process_tree,
     )
 
 

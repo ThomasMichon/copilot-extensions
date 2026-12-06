@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .redaction import await_task, redacted_body, retrieve_outcome
+from .redaction import await_task, redacted_body, redacted_call, retrieve_outcome
 
 if TYPE_CHECKING:
     from agent_procutil import JobHandle
@@ -164,12 +164,16 @@ async def terminate_ssh_process_tree(
     grace: float = TERMINATE_GRACE,
 ) -> None:
     """Terminate an SSH root and the ProxyCommand descendants it spawned."""
+    entry = _CLEANUPS.get(id(proc))
+    redact = entry is not None and entry.redact
     cleanup = asyncio.create_task(run_process_cleanup(proc))
     try:
         await _terminate_ssh_process_tree(proc, grace=grace)
     finally:
         _close_unreaped_transport(proc)
-        await cleanup
+        # Under the policy, the cleanup's stored failure is never raised here,
+        # where it would chain the termination error this block may handle.
+        await redacted_call(redact, "process cleanup", cleanup)
 
 
 def _close_unreaped_transport(proc: asyncio.subprocess.Process) -> None:

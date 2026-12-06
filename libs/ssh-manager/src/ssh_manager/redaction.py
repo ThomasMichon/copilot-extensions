@@ -11,16 +11,26 @@ Every background task's outcome is retrieved and logged the same way, and
 :func:`withheld_launch_program` keeps a launched program out of asyncio's
 debug-mode launch records.
 
-Redaction changes only what an exit *says*: which exits raise, when they
-raise and cancellation are unchanged, and :class:`asyncio.CancelledError`
-(like any other non-``Exception`` ``BaseException``) passes through as-is.
-With the policy off, every helper here is the plain operation it wraps.
+Redacted operations run in their caller's task. While one runs, a record
+that agent-procutil's helpers log with an exception keeps only a fresh,
+argument-free instance of that exception's type, with no chain or traceback,
+so a caller's handled exception cannot reach a log record through its
+implicit context. An awaited task's stored failure is read, never raised
+again, so a waiter's handled exception never chains onto an object asyncio
+may still report.
+
+Redaction changes only what an exit *says*: which exits raise and
+cancellation are unchanged, a failing exit raises one event-loop step later
+(see :func:`redacted_call`), and :class:`asyncio.CancelledError` (like any
+other non-``Exception`` ``BaseException``) passes through as-is. With the
+policy off, every helper here is the plain operation it wraps.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import logging
 import os
@@ -29,7 +39,6 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Any, NoReturn, TypeVar, cast
 
 _T = TypeVar("_T")
-_log = logging.getLogger("ssh-manager")
 
 
 class RedactedSSHConnectionError(ConnectionError):
@@ -112,84 +121,6 @@ async def _redacted_task_body(
     return await redacted_call(True, stage, body(), passthrough=passthrough)
 
 
-async def isolated_call(
-    enabled: bool,
-    stage: str,
-    body: Callable[[], Coroutine[Any, Any, _T]],
-    *,
-    passthrough: tuple[type[Exception], ...] = (),
-    redacted: Callable[[str], RedactedSSHConnectionError] | None = None,
-    unclaimed: Callable[[_T], Awaitable[None]] | None = None,
-) -> _T:
-    """``await body()``; under the policy, in its own task with a value-free exit.
-
-    A coroutine awaited in the caller's task treats the exception the caller
-    is handling as the implicit context of anything raised inside it, and
-    agent-procutil logs some of those failures (Job assignment, resume and
-    close) with their traceback. Under the policy the body therefore runs in a
-    fresh task, which starts with no handled exception; cancelling the caller
-    cancels that task. With the policy off this is ``await body()``.
-
-    A body run in the caller's own task hands its result straight to the
-    caller's frame. In its own task it can finish just as the caller is
-    cancelled, leaving a result nobody received: ``unclaimed`` (for example
-    retiring a launched process) is then awaited on that result before the
-    cancellation propagates.
-    """
-    if not enabled:
-        return await body()
-    task = asyncio.ensure_future(_redacted_task_body(stage, body, passthrough))
-    # Wait, then read the finished task, rather than ``await task``: a failure
-    # delivered by awaiting a pending task is thrown back up the awaiting
-    # coroutines, and CPython chains each frame's handled exception onto it as
-    # it passes. Waking from wait() resumes normally. Cancelling the caller
-    # cancels the task and still waits for it to settle, as ``await task`` does.
-    while not task.done():
-        try:
-            await asyncio.wait({task})
-        except asyncio.CancelledError:
-            if not task.cancel():
-                # Already finished: as with ``await task``, the caller's own
-                # cancellation wins and the outcome, already value-free, is
-                # dropped -- a successful one only once ``unclaimed`` retired it.
-                await _retire_unclaimed(stage, task, unclaimed)
-                raise
-    return await redacted_call(
-        True, stage, task, passthrough=passthrough, redacted=redacted,
-    )
-
-
-_RETIREMENTS: set[asyncio.Future[None]] = set()
-
-
-async def _retire_unclaimed(
-    stage: str,
-    task: asyncio.Future[_T],
-    unclaimed: Callable[[_T], Awaitable[None]] | None,
-) -> None:
-    """Retire ``task``'s successful result, which its cancelled caller never got.
-
-    The retirement runs in its own task with a value-free exit, so a further
-    cancellation of the caller leaves it running; its outcome is then
-    retrieved and logged value-free.
-    """
-    if task.cancelled() or task.exception() is not None or unclaimed is None:
-        return
-    result = task.result()
-    retire_stage = f"{stage} retirement"
-    retirement = asyncio.ensure_future(
-        _redacted_task_body(retire_stage, functools.partial(_retire, unclaimed, result), ()),
-    )
-    _RETIREMENTS.add(retirement)
-    retirement.add_done_callback(_RETIREMENTS.discard)
-    retirement.add_done_callback(retrieve_outcome(retire_stage, _log))
-    await asyncio.wait({retirement})
-
-
-async def _retire(unclaimed: Callable[[_T], Awaitable[None]], result: _T) -> None:
-    await unclaimed(result)
-
-
 async def redacted_call(
     enabled: bool,
     stage: str,
@@ -206,23 +137,104 @@ async def redacted_call(
     ``redacted`` factory fixes the exit's type. ``passthrough`` types carry
     control flow their callers match on, so they keep their type, but leave as
     a fresh value-free instance (see :func:`_value_free_copy`) with no chain.
+
+    A coroutine runs in the caller's task, with third-party records it logs
+    made value-free (see :class:`_ThirdPartyChainRedactor`). A future or task
+    is awaited as ``await task`` would -- cancelling this waiter cancels it and
+    still waits for it to settle -- but its stored failure is never raised
+    here: raising it would chain whatever this frame's callers are handling
+    onto that stored object, which asyncio may still report (a task still
+    outstanding at runner shutdown) after this exit has left.
+
+    A failing exit raises one event-loop step later, from the task's ordinary
+    resume rather than from a throw into it, so no awaiting frame chains the
+    exception it is handling onto the error; a cancellation delivered in that
+    step leaves as the cancellation.
     """
     if not enabled:
         return await awaitable
-    if isinstance(awaitable, asyncio.Future) and awaitable.done():
-        # Inspect a finished future without raising its stored exception:
-        # raising it here would chain whatever this frame's callers are
-        # handling onto that stored object, which asyncio may still report
-        # (an outstanding task at shutdown) after this exit has left.
+    if isinstance(awaitable, asyncio.Future):
+        await _settle(awaitable)
         failure = None if awaitable.cancelled() else awaitable.exception()
         if not isinstance(failure, Exception):
             return cast(_T, awaitable.result())
-        _raise_detached(_exit_error(failure, stage, passthrough, redacted))
-    try:
-        return await awaitable
-    except Exception as exc:  # noqa: BLE001 - re-raised value-free below
-        error = _exit_error(exc, stage, passthrough, redacted)
+        error = _exit_error(failure, stage, passthrough, redacted)
+    else:
+        _install_third_party_redactor()
+        scope = _REDACTING.set(True)
+        try:
+            return await awaitable
+        except Exception as exc:  # noqa: BLE001 - re-raised value-free below
+            error = _exit_error(exc, stage, passthrough, redacted)
+        finally:
+            _REDACTING.reset(scope)
+    # A failure that reached this task through a throw (a failed future, a
+    # cancellation) unwinds the rest of the way through that throw, and CPython
+    # chains the handled exception of every awaiting frame that has one onto
+    # whatever unwinds past it. Resuming once more raises the error through the
+    # task's ordinary path instead.
+    await asyncio.sleep(0)
     _raise_detached(error)
+
+
+async def _settle(future: asyncio.Future[Any]) -> None:
+    """Wait for ``future`` as ``await future`` would, without raising its outcome.
+
+    Cancelling this waiter cancels ``future`` and keeps waiting for it to
+    settle; one that had already finished leaves with the waiter's own
+    cancellation, its outcome retrieved.
+    """
+    while not future.done():
+        try:
+            await asyncio.wait({future})
+        except asyncio.CancelledError:
+            if not future.cancel():
+                if not future.cancelled():
+                    future.exception()
+                raise
+
+
+# Set while a redacted operation runs in the current task (and inherited by the
+# tasks and threads it starts).
+_REDACTING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ssh_manager_redacting", default=False,
+)
+_THIRD_PARTY_LOGGERS = ("agent-procutil",)
+
+
+class _ThirdPartyChainRedactor(logging.Filter):
+    """Keeps a third-party record's exception value-free under the policy.
+
+    agent-procutil's Windows Job helpers log their own failures with
+    ``exc_info``. Logged inside a caller's ``except`` block, that exception's
+    implicit context is the caller's exception, which can carry secrets. While
+    a redacted operation runs, such a record keeps only a fresh, argument-free
+    instance of the logged exception's type, with no chain or traceback.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if _REDACTING.get() and record.exc_info and record.exc_info[1] is not None:
+            value = record.exc_info[1]
+            if isinstance(value, Exception):
+                copy = _value_free_copy(value)
+                record.exc_info = (type(copy), copy, None)
+            else:
+                record.exc_info = None
+            record.exc_text = None
+        return True
+
+
+_THIRD_PARTY_REDACTOR: _ThirdPartyChainRedactor | None = None
+_THIRD_PARTY_REDACTOR_LOCK = threading.Lock()
+
+
+def _install_third_party_redactor() -> None:
+    global _THIRD_PARTY_REDACTOR
+    with _THIRD_PARTY_REDACTOR_LOCK:
+        if _THIRD_PARTY_REDACTOR is None:
+            _THIRD_PARTY_REDACTOR = _ThirdPartyChainRedactor()
+            for name in _THIRD_PARTY_LOGGERS:
+                logging.getLogger(name).addFilter(_THIRD_PARTY_REDACTOR)
 
 
 def _exit_error(
@@ -279,7 +291,7 @@ def redacted_exit(
 ) -> Callable[
     [Callable[..., Coroutine[Any, Any, _T]]], Callable[..., Coroutine[Any, Any, _T]]
 ]:
-    """Run an async method through :func:`isolated_call`.
+    """Run an async method through :func:`redacted_call`.
 
     The policy is the instance's ``_redact`` flag, read per call.
     """
@@ -289,9 +301,9 @@ def redacted_exit(
     ) -> Callable[..., Coroutine[Any, Any, _T]]:
         @functools.wraps(method)
         async def wrapper(self: Any, *args: Any, **kwargs: Any) -> _T:
-            return await isolated_call(
+            return await redacted_call(
                 bool(getattr(self, "_redact", False)), stage,
-                functools.partial(method, self, *args, **kwargs), passthrough=passthrough,
+                method(self, *args, **kwargs), passthrough=passthrough,
             )
 
         return wrapper

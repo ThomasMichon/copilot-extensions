@@ -10,10 +10,8 @@ value or leave an unawaited coroutine behind when the policy is on.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import gc
 import logging
-import sys
 import traceback
 import warnings
 from typing import Any
@@ -123,13 +121,14 @@ async def test_redacted_launch_withholds_the_program_from_asyncio_debug_records(
     assert SECRET not in _rendered(caplog)
 
 
-async def test_a_launch_finishing_as_its_caller_is_cancelled_is_retired(
+async def test_a_launch_finishing_as_its_caller_is_cancelled_reaches_the_caller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The isolated launch task completes in the same step that cancels its
-    # caller, so the caller's frame never receives the process.
+    # The launch runs in its caller's task, so a cancellation requested as it
+    # finishes is delivered at the caller's next suspension, once the caller
+    # already holds the process.
     launched = _SuspendedProc()
-    retired: list[Any] = []
+    received: list[Any] = []
     owner: asyncio.Future[Any] | None = None
 
     async def launch(*_args: Any, **_kwargs: Any) -> _SuspendedProc:
@@ -137,21 +136,18 @@ async def test_a_launch_finishing_as_its_caller_is_cancelled_is_retired(
         owner.cancel()
         return launched
 
-    async def terminate(process: Any) -> None:
-        retired.append(process)
-
     monkeypatch.setattr(proxy, "_launch_ssh", launch)
-    monkeypatch.setattr(proxy, "terminate_ssh_process_tree", terminate)
 
-    async def own() -> Any:
-        return await proxy.create_ssh_subprocess(
+    async def own() -> None:
+        received.append(await proxy.create_ssh_subprocess(
             "ssh", "-N", HOST, config=_config(), redact_diagnostics=True,
-        )
+        ))
+        await asyncio.sleep(0)
 
     owner = asyncio.ensure_future(own())
     with pytest.raises(asyncio.CancelledError):
         await owner
-    assert retired == [launched]
+    assert received == [launched]
 
 
 def test_withheld_program_rewrites_only_records_naming_it(
@@ -241,16 +237,18 @@ def test_withheld_programs_that_overlap_leave_no_remainder(
     assert caplog.records[0].getMessage() == "execute program <redacted>"
 
 
-class _Isolated:
+class _Exits:
     def __init__(self, redact: bool) -> None:
         self._redact = redact
         self.settled = False
 
-    @redacted_exit("isolated method")
-    async def handled(self) -> BaseException | None:
-        return sys.exc_info()[1]
+    @redacted_exit("redacted method")
+    async def acquires(self, owner: asyncio.Future[Any]) -> str:
+        # Cancellation of the caller is requested as the body succeeds.
+        owner.cancel()
+        return "resource"
 
-    @redacted_exit("isolated method")
+    @redacted_exit("redacted method")
     async def fails_from_a_future(self) -> None:
         # The failure reaches this method by being thrown into it from a
         # pending future, the path that chains handled exceptions.
@@ -258,7 +256,7 @@ class _Isolated:
         asyncio.get_running_loop().call_soon(failing.set_exception, RuntimeError(SECRET))
         await failing
 
-    @redacted_exit("isolated method")
+    @redacted_exit("redacted method")
     async def settles_slowly(self, started: asyncio.Event) -> None:
         started.set()
         try:
@@ -269,14 +267,23 @@ class _Isolated:
 
 
 @pytest.mark.parametrize("redact", [True, False], ids=["redacted", "default"])
-async def test_redacted_exit_runs_without_the_callers_handled_exception(redact: bool) -> None:
-    try:
-        raise RuntimeError(SECRET)
-    except RuntimeError as handled:
-        seen = await _Isolated(redact).handled()
-        expected = None if redact else handled
+async def test_a_redacted_exit_finishing_as_its_caller_is_cancelled_hands_over_its_result(
+    redact: bool,
+) -> None:
+    # A resource-acquiring exit (a forward or relay establish) runs in its
+    # caller's task: its result reaches the caller before the cancellation.
+    received: list[str] = []
+    owner: asyncio.Future[None] | None = None
 
-    assert seen is expected
+    async def own() -> None:
+        assert owner is not None
+        received.append(await _Exits(redact).acquires(owner))
+        await asyncio.sleep(0)
+
+    owner = asyncio.ensure_future(own())
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert received == ["resource"]
 
 
 class _ExitingProc:
@@ -318,7 +325,7 @@ async def test_redacted_exit_after_a_thrown_failure_keeps_the_callers_exception_
         raise RuntimeError(f"caller is handling {SECRET}")
     except RuntimeError:
         with pytest.raises(Exception) as raised:
-            await _Isolated(True).fails_from_a_future()
+            await _Exits(True).fails_from_a_future()
 
     error = raised.value
     assert error.__cause__ is None and error.__context__ is None
@@ -326,16 +333,16 @@ async def test_redacted_exit_after_a_thrown_failure_keeps_the_callers_exception_
 
 
 async def test_cancelling_a_redacted_exit_waits_for_its_body_to_settle() -> None:
-    isolated = _Isolated(True)
+    exits = _Exits(True)
     started = asyncio.Event()
-    caller = asyncio.ensure_future(isolated.settles_slowly(started))
+    caller = asyncio.ensure_future(exits.settles_slowly(started))
     await started.wait()
 
     caller.cancel()
     with pytest.raises(asyncio.CancelledError):
         await caller
 
-    assert isolated.settled
+    assert exits.settled
 
 
 class _ShutdownCleanup:
@@ -349,18 +356,13 @@ class _ShutdownCleanup:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            # Fail only after the cancelled waiter is waiting on this body again,
-            # so the waiter always reads the finished failure.
-            for _ in range(3):
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.sleep(0)
             raise RuntimeError(f"cleanup failed: {SECRET}") from None
 
 
 def test_runner_shutdown_never_reports_a_waiting_callers_exception() -> None:
-    # The runner cancels both the waiter and the cleanup body, the body fails,
-    # the waiter reads that failure inside its secret-bearing handler, and the
-    # runner then reports the body task's stored exception.
+    # The cleanup body runs in the waiter's task, inside its secret-bearing
+    # handler. The runner cancels the waiter, the body fails, and the runner
+    # then reports the waiter task's stored exception.
     reports: list[dict[str, Any]] = []
     waiters: list[asyncio.Task[None]] = []
 
@@ -380,7 +382,7 @@ def test_runner_shutdown_never_reports_a_waiting_callers_exception() -> None:
     asyncio.run(main())
 
     reported = [context["exception"] for context in reports if context.get("exception")]
-    assert len(reported) == 2, "the runner reports the waiter and the cleanup body"
+    assert reported, "the runner reports the waiter's failure"
     links: list[BaseException] = []
     for exc in reported:
         link: BaseException | None = exc

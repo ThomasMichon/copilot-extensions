@@ -34,6 +34,7 @@ from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 from .redaction import (
     RedactedSSHConnectionError,
     redacted_body,
+    redacted_call,
     redacted_exit,
     retrieve_outcome,
 )
@@ -353,7 +354,7 @@ class SupervisedRelayForward:
         if task is not None and not task.done():
             task.cancel()
             try:
-                await task
+                await redacted_call(self._redact, "credential relay monitor", task)
             except asyncio.CancelledError:
                 pass
         await self._cancel_process()
