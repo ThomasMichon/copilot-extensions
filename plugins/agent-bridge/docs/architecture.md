@@ -1296,17 +1296,23 @@ and that child's descendants itself. The command carries only the nonce's
 SHA-256, never the nonce.
 
 The far side then verifies read-only. It checks the authority file's session
-and nonce, the boot id, and the Host and child start ticks. It also checks
-that no process remains in the Host's launch session. Only a confirmed-empty
-launch reports `gone`, which lets the bridge drop the record or abort the
-launch. Every other outcome keeps the record and refuses a relaunch as
-pending: a refused attach, a Host that does not exit, a survivor, a different
-or unreadable authority, an unreadable `/proc`, or malformed output.
+and nonce, the boot id, and the Host and child start ticks. It then needs two
+consecutive complete scans of `/proc` that find no live member of the Host's
+launch session and the same exited members, within a bounded number of quick
+scans. A process that vanishes between a scan's listing and its read makes
+that scan partial, because it may have forked a member the listing missed.
+Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
+exact record or abort the launch. Every other outcome keeps the record and
+refuses a relaunch as pending: a refused attach, a Host that does not exit, a
+survivor, a census that does not settle, a different or unreadable authority,
+an unreadable `/proc`, or malformed output. A scheduled reaping stop also
+keeps the record when it cannot run.
 
 A failed launch also retires its authority file. The file is renamed
 atomically to a private name and removed only if it still names this session
 and nonce; a raced replacement is linked back. Records that lack a nonce or an
-absolute state path get an absence-only check, which never stops a live Host.
+absolute state path get an absence-only check, which never stops a live Host;
+recovery declares such a Host dead only when that check reports `gone`.
 A process that leaves the launch session (`setsid` or daemonizing) is outside
 this custody.
 

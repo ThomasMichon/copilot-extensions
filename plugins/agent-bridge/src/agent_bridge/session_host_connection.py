@@ -644,7 +644,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         removes the record. Cross-platform via ``osutil.kill_pid`` (on Windows
         ``taskkill /T`` collects the process tree, and the host's kill-on-close
         job also takes the child). Used for both the explicit-terminate reap
-        (#1786) and the version-mux stranded/forced reap.
+        (#1786) and the version-mux stranded/forced reap. A far-side record is
+        instead handed to a scheduled Host-owned stop and removed only once
+        that stop confirms the exact launch gone.
         """
         self = cast("SessionManager", self)
         from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
@@ -670,7 +672,12 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 rec.session_id,
                 release_container_lock=False,
             )
-            self._schedule_remote_reap(rec, reason)
+            # The far-side record (and its bridge-lock) is retired only by the
+            # scheduled stop, once the far side confirms this exact launch
+            # gone; a pending stop or no running loop keeps it for a retry.
+            self._schedule_remote_reap(rec, reason, retire=remove_index)
+            self._disconnected_reattach_failures.pop(rec.session_id, None)
+            return
         if remove_index:
             with contextlib.suppress(Exception):
                 self._host_index.remove(rec.session_id)
@@ -725,14 +732,16 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 with contextlib.suppress(Exception):
                     proc.kill()
 
-    def _schedule_remote_reap(self, rec: Any, reason: str) -> None:
+    def _schedule_remote_reap(self, rec: Any, reason: str, *, retire: bool = True) -> None:
         """Fire-and-forget a Host-owned stop of a detached far-side Host.
 
         Uses the durable endpoint's SSH config (no live Spawner needed) to run
         :meth:`_remote_reap` over the tunnel. Best-effort: if there is no running
         loop, the exec fails or the far side cannot prove the launch gone, the
         record is retained and the Host lingers until the CodeSpace stops --
-        never fatal, and never touches a local process.
+        never fatal, and never touches a local process. With ``retire`` a
+        confirmed stop then removes the index record, only while it still names
+        this exact launch.
         """
         self = cast("SessionManager", self)
         endpoint = getattr(rec, "endpoint", None) or {}
@@ -742,9 +751,27 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(self._remote_reap(rec, endpoint))
+        name = f"remote-reap:{rec.session_id}"
+        if any(t.get_name() == name and not t.done() for t in self._remote_reap_tasks):
+            return  # a retained record's stop is retried by a later pass
+        task = loop.create_task(
+            self._remote_reap_and_retire(rec, endpoint, retire=retire), name=name,
+        )
         self._remote_reap_tasks.add(task)
         task.add_done_callback(self._remote_reap_tasks.discard)
+
+    async def _remote_reap_and_retire(
+        self, rec: Any, endpoint: dict[str, Any], *, retire: bool,
+    ) -> bool:
+        self = cast("SessionManager", self)
+        confirmed = await self._remote_reap(rec, endpoint)
+        if confirmed and retire and self._host_index is not None:
+            with self._host_index.retiring_current(rec) as admitted:
+                if admitted:
+                    with contextlib.suppress(Exception):
+                        from . import bridge_lock
+                        bridge_lock.remove_sync(rec.session_id)
+        return confirmed
 
     async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         self = cast("SessionManager", self)

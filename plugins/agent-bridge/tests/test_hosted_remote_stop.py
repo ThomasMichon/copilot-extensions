@@ -13,6 +13,7 @@ file only when the retired inode still names this launch.
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -32,6 +33,7 @@ import pytest
 from agent_procutil import no_window_flags
 
 from agent_bridge.session_host.remote_stop import (
+    CENSUS_SCANS,
     REASONS,
     STOP_MARKER,
     StopVerdict,
@@ -379,6 +381,26 @@ def test_an_absence_only_check_names_no_host(host_factory: Any) -> None:
 
 
 @linux_only
+def test_dead_roots_with_a_live_session_member_are_pending_until_a_reboot(
+    host_factory: Any,
+) -> None:
+    launch = host_factory(mode="orphan")
+    assert launch.stop().gone is False
+    orphan = launch.orphan()
+    try:
+        boot = str(launch.authority["boot_id"])
+        same_boot = _run(remote_stop_command("", "s1", "", pids=launch.pids, boot_id=boot))
+        rebooted = _run(remote_stop_command("", "s1", "", pids=launch.pids, boot_id="earlier-boot"))
+        assert _alive(orphan), "the absence-only check signals nothing"
+    finally:
+        os.kill(orphan, _SIGKILL)
+    _wait_dead(orphan)
+
+    assert same_boot == StopVerdict(False, "session members outlived the host", "kept")
+    assert rebooted == StopVerdict(True, "far side rebooted", "kept")
+
+
+@linux_only
 def test_process_identity_decides_reuse_and_ambiguity(host_factory: Any) -> None:
     launch = host_factory()
 
@@ -464,7 +486,7 @@ def test_the_command_carries_only_the_nonce_digest() -> None:
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": "/home/u/.agent-bridge/session-hosts/host-s1.json",
         "session_id": "s1", "nonce_sha256": hashlib.sha256(b"secret-nonce").hexdigest(),
-        "pids": [900, 901], "wait": 5.0, "retire": True,
+        "pids": [900, 901], "wait": 5.0, "retire": True, "boot": "",
     }
 
 
@@ -481,6 +503,7 @@ def test_the_command_carries_only_the_nonce_digest() -> None:
     (("", "s1", ""), {}),
     (("", "s1", ""), {"pids": (900,), "retire_authority": True}),
     (("", "s1", "n"), {"pids": (900,)}),
+    (("", "s1", ""), {"pids": (900,), "boot_id": 7}),
 ])
 def test_invalid_stop_arguments_raise_without_naming_values(
     args: tuple[str, str, str], kwargs: dict[str, Any],
@@ -489,6 +512,76 @@ def test_invalid_stop_arguments_raise_without_naming_values(
         remote_stop_command(*args, **kwargs)
 
     assert args[0] not in str(raised.value) or not args[0]
+
+
+# ---------------------------------------------------------------------------
+# The session census, under scripted interleavings.
+# ---------------------------------------------------------------------------
+
+_LEADER = 77
+_MEMBER = ("S", str(_LEADER), ("5", "5"))
+_ZOMBIE = ("Z", str(_LEADER), ("6", "6"))
+_STRANGER = ("S", "1", ("7", "7"))
+_VANISHED = None
+
+
+def _census(scans: list[dict[int, Any] | None]) -> tuple[str, int]:
+    """Run the far-side census over scripted scans of /proc.
+
+    Each scan is the pids its listing shows, mapped to what reading each one
+    then finds (``None``: it vanished first), or ``None`` for an unreadable
+    listing. The last scan repeats. The namespace has no way to signal.
+    """
+    from agent_bridge.session_host import remote_stop
+
+    taken: list[dict[int, Any]] = []
+
+    def listdir(_path: str) -> list[str]:
+        scan = scans[min(len(taken), len(scans) - 1)]
+        if scan is None:
+            taken.append({})
+            raise OSError("listing denied")
+        taken.append(scan)
+        return ["self", "1", *(str(pid) for pid in scan)]
+
+    def observe(pid: int) -> Any:
+        return taken[-1][pid]
+
+    namespace: dict[str, Any] = {
+        "os": SimpleNamespace(listdir=listdir, getpid=lambda: 1),
+        "time": SimpleNamespace(sleep=lambda _seconds: None),
+        "observe": observe, "UNREADABLE": "unreadable", "DEAD": ("Z", "X"),
+    }
+    exec(remote_stop._CENSUS, namespace)
+    return namespace["census"](_LEADER), len(taken)
+
+
+@pytest.mark.parametrize(("scans", "expected"), [
+    # A member forks and exits while the first scan runs: its parent vanished
+    # mid-read, so the scan proves nothing and the next one finds the child.
+    pytest.param([{10: _VANISHED}, {11: _MEMBER}], ("members", 2), id="fork-during-census"),
+    pytest.param([{10: _VANISHED}, {11: _ZOMBIE}, {11: _ZOMBIE}], ("empty", 3),
+                 id="forked-member-dies-before-the-rescan"),
+    pytest.param([{11: _MEMBER}], ("members", 1), id="live-member"),
+    pytest.param([{20: _STRANGER}], ("empty", 2), id="two-clean-scans"),
+    pytest.param([{_LEADER: _ZOMBIE}], ("empty", 2), id="persistent-zombie-leader"),
+    pytest.param([{}, {12: _ZOMBIE}, {12: _ZOMBIE}], ("empty", 3), id="new-zombie-then-stable"),
+    pytest.param([{12: _ZOMBIE}, {}, {}], ("empty", 3), id="zombie-reaped-then-stable"),
+    pytest.param([{10: _VANISHED}], ("unsettled", CENSUS_SCANS), id="vanishing-every-scan"),
+    pytest.param([{10: _VANISHED} if attempt % 2 else {} for attempt in range(CENSUS_SCANS)],
+                 ("unsettled", CENSUS_SCANS), id="unrelated-churn-every-other-scan"),
+    pytest.param([{10: _VANISHED} if attempt % 2 else {} for attempt in range(CENSUS_SCANS - 2)]
+                 + [{}], ("empty", CENSUS_SCANS), id="churn-settles-on-the-last-pair"),
+    pytest.param([{12 + attempt % 2: _ZOMBIE} for attempt in range(CENSUS_SCANS)],
+                 ("unsettled", CENSUS_SCANS), id="dead-set-never-settles"),
+    pytest.param([None], ("unreadable", 1), id="listing-unreadable"),
+    pytest.param([{}, None], ("unreadable", 2), id="listing-unreadable-on-rescan"),
+    pytest.param([{10: "unreadable"}], ("unreadable", 1), id="pid-unreadable"),
+])
+def test_the_session_census_is_empty_only_after_two_agreeing_complete_scans(
+    scans: list[dict[int, Any] | None], expected: tuple[str, int],
+) -> None:
+    assert _census(scans) == expected
 
 
 def _output(state: str = "gone", reason: str = "host exited", authority: str = "kept") -> str:
@@ -511,6 +604,12 @@ def _output(state: str = "gone", reason: str = "host exited", authority: str = "
     (0, _output("reaped"), StopVerdict(False, "stop output malformed")),
     (0, _output(reason="anything else"), StopVerdict(False, "stop output malformed")),
     (0, _output(authority="deleted"), StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + json.dumps({"state": "gone", "reason": [], "authority": "kept"}),
+     StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + json.dumps({"state": "gone", "reason": "host exited", "authority": {}}),
+     StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + json.dumps({"state": ["gone"], "reason": "host exited", "authority": "kept"}),
+     StopVerdict(False, "stop output malformed")),
 ])
 def test_only_a_well_formed_gone_verdict_confirms(
     returncode: int | None, output: str | None, expected: StopVerdict,
@@ -574,7 +673,7 @@ async def test_remote_reap_asks_the_records_own_host(
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": _STATE_FILE, "session_id": "s1",
         "nonce_sha256": hashlib.sha256(NONCE.encode()).hexdigest(),
-        "pids": [900, 901], "wait": 10.0, "retire": False,
+        "pids": [900, 901], "wait": 10.0, "retire": False, "boot": "",
     }
     released.assert_called_once_with("s1")
 
@@ -612,3 +711,106 @@ async def test_an_unconfirmed_remote_stop_retains_custody(
 
     assert not await session_manager._remote_reap(record, record.endpoint)
     released.assert_not_called()
+
+
+@pytest.fixture
+def lock_removals(session_manager: Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    removed: list[str] = []
+    monkeypatch.setattr("agent_bridge.bridge_lock.remove_sync", removed.append)
+    session_manager._kill_forward_sync = MagicMock()
+    session_manager._release_container_lock = MagicMock()
+    return removed
+
+
+async def _settle_reaps(manager: Any) -> None:
+    while manager._remote_reap_tasks:
+        await asyncio.gather(*list(manager._remote_reap_tasks))
+
+
+def _registered(manager: Any, **overrides: Any) -> Any:
+    manager._host_index.register(_remote_record(**overrides))
+    return manager._host_index.get("s1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("result", "retired"), [
+    (SimpleNamespace(exit_code=0, stdout=_output()), True),
+    (SimpleNamespace(exit_code=0, stdout=_output("pending", "session census unsettled")), False),
+    (SimpleNamespace(exit_code=1, stdout=""), False),
+])
+async def test_a_scheduled_reap_retires_the_record_only_once_the_launch_is_gone(
+    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
+    result: Any, retired: bool,
+) -> None:
+    far_side["result"] = result
+    record = _registered(session_manager)
+
+    session_manager._reap_host_record(record, "scheduled reap")
+    assert session_manager._host_index.get("s1") == record
+    await _settle_reaps(session_manager)
+
+    assert (session_manager._host_index.get("s1") is None) == retired
+    assert lock_removals == (["s1"] if retired else [])
+    # A retained record is retried by a later pass; one stop is in flight at a time.
+    session_manager._reap_host_record(record, "first retry")
+    session_manager._reap_host_record(record, "second retry")
+    await _settle_reaps(session_manager)
+    assert len(far_side["commands"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_reap_never_removes_a_replacement_launch(
+    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
+) -> None:
+    record = _registered(session_manager)
+    session_manager._reap_host_record(record, "superseded launch")
+    replacement = _registered(session_manager, nonce="replacement", host_pid=902, child_pid=903)
+
+    await _settle_reaps(session_manager)
+
+    assert session_manager._host_index.get("s1") == replacement
+    assert lock_removals == []
+
+
+@pytest.mark.asyncio
+async def test_a_reap_without_a_running_loop_retains_the_record(
+    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
+) -> None:
+    record = _registered(session_manager)
+
+    await asyncio.to_thread(session_manager._reap_host_record, record, "no loop")
+
+    assert session_manager._host_index.get("s1") == record
+    assert far_side["commands"] == [] and lock_removals == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("result", "retired"), [
+    (SimpleNamespace(exit_code=0, stdout=_output()), True),
+    (SimpleNamespace(exit_code=0, stdout=_output("pending", "session members outlived the host")),
+     False),
+])
+async def test_an_observed_far_side_exit_keeps_the_record_until_the_stop_confirms(
+    session_manager: Any, far_side: dict[str, Any], lock_removals: list[str],
+    result: Any, retired: bool,
+) -> None:
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.spawn_target import SpawnTarget
+    from agent_bridge.session_manager import Session
+
+    far_side["result"] = result
+    record = _registered(session_manager)
+    client: Any = SimpleNamespace(host_child_exit_code=3, shutdown=AsyncMock())
+    session = Session("s1", "far-side", SpawnTarget(type="local", cwd="."))
+    session.client = client
+    session_manager._sessions["s1"] = session
+    session_manager._db = MagicMock()
+    session_manager._db.retained_recovery_held.return_value = False
+
+    await session_manager._settle_exited_host_client(session, record, client)
+    assert session.status == SessionStatus.STOPPED
+    assert session_manager._host_index.get("s1") == record
+    await _settle_reaps(session_manager)
+
+    assert (session_manager._host_index.get("s1") is None) == retired
+

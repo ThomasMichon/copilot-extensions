@@ -43,11 +43,15 @@ class _HostLivenessMixin:
                 await client.shutdown()
             if not still_current():
                 return
-            with self._host_index.retiring_current(rec) as admitted:
+            # A far-side record stays until its scheduled stop confirms this
+            # exact launch gone; only a local one is retired here.
+            local = getattr(rec, "boundary", "local") == "local"
+            with self._host_index.retiring_current(rec, retire=local) as admitted:
                 if not admitted:
                     return
                 self._reap_host_record(
-                    rec, "Session Host child exit observed by attached client", remove_index=False,
+                    rec, "Session Host child exit observed by attached client",
+                    remove_index=not local,
                 )
                 session.client = None
                 session.status = SessionStatus.STOPPED

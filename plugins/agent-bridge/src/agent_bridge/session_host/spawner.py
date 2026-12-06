@@ -796,20 +796,27 @@ class CodeSpaceSpawner:
             or not host_alive
             or (not child_alive and state_name != "child_exited")
         )
-        if should_reap and nonce:
+        if should_reap and not nonce and (host_alive or child_alive):
+            raise ConnectionError(
+                f"Remote Session Host survivor for {session_id} has no launch "
+                "nonce; it cannot be stopped through its Host"
+            )
+        if should_reap:
             # An asymmetric survivor is unsafe (a child without its Host is
             # unreachable; a Host without its child can never serve ACP), and
             # even a dead pair may leave session members behind. The bridge
-            # never signals: the Host is asked to stop its own tree and the
-            # far side confirms the whole launch session is empty.
+            # never signals: with the launch nonce the Host is asked to stop
+            # its own tree; without one nothing is asked to stop. Either way
+            # the far side must confirm the whole launch session is empty.
             try:
                 stop = remote_stop_command(
-                    state_remote, session_id, nonce, pids=(host_pid, child_pid),
+                    state_remote if nonce else "", session_id, nonce,
+                    pids=(host_pid, child_pid), boot_id=boot_id,
                 )
             except ValueError as exc:
                 raise ConnectionError(
                     f"Remote Session Host authority for {session_id} cannot be "
-                    "stopped through its Host"
+                    "verified through its Host"
                 ) from exc
             stop_rc, stop_out, _stop_err = await self._transport.run(stop, timeout=30.0)
             verdict = parse_stop_verdict(stop_rc, stop_out)
@@ -818,12 +825,6 @@ class CodeSpaceSpawner:
                     f"Remote Session Host cleanup could not verify death for "
                     f"{session_id} ({verdict.reason})"
                 )
-        elif should_reap and (host_alive or child_alive):
-            raise ConnectionError(
-                f"Remote Session Host survivor for {session_id} has no launch "
-                "nonce; it cannot be stopped through its Host"
-            )
-        if should_reap:
             log.info(
                 "Remote Session Host authority record for %s is not live "
                 "(host_pid=%s child_pid=%s liveness=%s state=%s)",

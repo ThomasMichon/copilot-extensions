@@ -18,7 +18,10 @@ result read-only:
   started stays in that session unless it deliberately leaves it); or the
   Host's pid naming a process that is neither the recorded start time nor that
   session's leader. Linux never reuses a pid while it still names a session, so
-  that last case proves the session is empty.
+  that last case proves the session is empty. Emptiness needs two consecutive
+  complete scans of ``/proc`` that agree (see ``_CENSUS``): a member can fork
+  and exit while one scan runs, so a single scan, or one that lost a pid
+  mid-read, proves nothing and a census that never settles stays pending.
 * **Pending when unsure.** Anything else -- an unreadable authority, boot id
   or ``/proc`` entry, a Host held by another front, a child or session member
   that outlives its Host, a Host that does not exit in time -- is *pending*.
@@ -71,6 +74,7 @@ REASONS = frozenset({
     "host identity is ambiguous",
     "child outlived its host",
     "session members outlived the host",
+    "session census unsettled",
     "a recorded pid is present without an authority",
     "host port unreachable",
     "host refused the stop request",
@@ -81,6 +85,57 @@ REASONS = frozenset({
     "stop output malformed",
 })
 _AUTHORITY_OUTCOMES = frozenset({"kept", "retired", "superseded", "absent", "failed"})
+
+
+#: One settled census of a launch's session, kept separate so its interleavings
+#: can be exercised directly. ``census(leader)`` is "empty" only after two
+#: consecutive complete scans of /proc find no live member of the session and
+#: the same dead (zombie) members. A scan is complete only when the listing was
+#: read and every listed pid was then observed; a pid that vanished between the
+#: listing and its read may have forked a member the listing missed, so that
+#: scan proves nothing. A member forked after one scan's listing descends from
+#: a process that scan listed: that process was seen live (caught), seen dead
+#: (so a second scan finds the child it left, or the child dies and changes the
+#: dead set), or vanished (incomplete). Anything else is "members",
+#: "unreadable" or, after the bounded attempts, "unsettled". The script never
+#: signals, so nothing is killed between scans. An unrelated process exiting
+#: mid-scan also makes that scan partial, so the budget is many quick scans.
+CENSUS_SCANS = 40
+
+_CENSUS = "CENSUS_SCANS = %d\n" % CENSUS_SCANS + """
+
+def census(leader):
+    me = os.getpid()
+    previous = None
+    for attempt in range(CENSUS_SCANS):
+        if attempt:
+            time.sleep(0.02)
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return "unreadable"
+        complete = True
+        dead = set()
+        for name in names:
+            if not name.isdigit() or int(name) == me:
+                continue
+            seen = observe(int(name))
+            if seen == UNREADABLE:
+                return "unreadable"
+            if seen is None:
+                complete = False
+                continue
+            if seen[1] != str(leader):
+                continue
+            if seen[0] not in DEAD:
+                return "members"
+            dead.add((name, seen[2][0]))
+        current = frozenset(dead) if complete else None
+        if current is not None and current == previous:
+            return "empty"
+        previous = current
+    return "unsettled"
+"""
 
 _SCRIPT = """
 import hashlib
@@ -99,6 +154,7 @@ nonce_sha = args["nonce_sha256"]
 recorded_pids = [int(pid) for pid in args["pids"]]
 wait = float(args["wait"])
 retire = bool(args["retire"])
+recorded_boot = args["boot"]
 UNREADABLE = "unreadable"
 DEAD = ("Z", "X")
 
@@ -183,41 +239,34 @@ def current_boot():
         return ""
 
 
-def census(leader):
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return None
-    me = os.getpid()
-    members = 0
-    for name in names:
-        if not name.isdigit() or int(name) == me:
-            continue
-        seen = observe(int(name))
-        if seen is None:
-            continue
-        if seen == UNREADABLE:
-            return None
-        if seen[0] not in DEAD and seen[1] == str(leader):
-            members += 1
-    return members
+""" + _CENSUS + """
+
+def settled(outcome):
+    if outcome == "empty":
+        return "gone", "host exited"
+    if outcome == "members":
+        return "pending", "session members outlived the host"
+    if outcome == "unsettled":
+        return "pending", "session census unsettled"
+    return "pending", "process evidence unreadable"
 
 
 def without_authority():
     if not recorded_pids:
         return "pending", "authority absent"
+    if recorded_boot:
+        boot = current_boot()
+        if not boot:
+            return "pending", "boot id unreadable"
+        if boot != recorded_boot:
+            return "gone", "far side rebooted"
     for pid in recorded_pids:
         seen = observe(pid)
         if seen == UNREADABLE:
             return "pending", "process evidence unreadable"
         if seen is not None and seen[0] not in DEAD:
             return "pending", "a recorded pid is present without an authority"
-    members = census(recorded_pids[0])
-    if members is None:
-        return "pending", "process evidence unreadable"
-    if members:
-        return "pending", "session members outlived the host"
-    return "gone", "host exited"
+    return settled(census(recorded_pids[0]))
 
 
 record, problem = load(path) if path else (None, "authority absent")
@@ -268,12 +317,7 @@ def assess():
         return "pending", "process evidence unreadable"
     if child is not None and child[0] not in DEAD and child_ticks in child[2]:
         return "pending", "child outlived its host"
-    members = census(host_pid)
-    if members is None:
-        return "pending", "process evidence unreadable"
-    if members:
-        return "pending", "session members outlived the host"
-    return "gone", "host exited"
+    return settled(census(host_pid))
 
 
 def frame(kind, payload):
@@ -400,6 +444,7 @@ def remote_stop_command(
     pids: tuple[int, ...] = (),
     wait_seconds: float = 10.0,
     retire_authority: bool = False,
+    boot_id: str = "",
 ) -> str:
     """Far-side command that stops one launch through its own Session Host.
 
@@ -409,7 +454,8 @@ def remote_stop_command(
     itself from the authority file it has verified. ``pids`` are the bridge
     record's Host and child pids, used only when the authority file is absent:
     the launch is then gone once every one of them is absent and the Host's
-    session is empty.
+    session is empty, or once the far side has rebooted since ``boot_id`` (the
+    launch's recorded kernel boot, when known).
 
     A record without a nonce or authority path cannot name its Host, so it
     cannot be stopped. Passing an empty ``state_path`` *and* ``nonce`` with the
@@ -429,6 +475,8 @@ def remote_stop_command(
         checked_remote_path(state_path)
         if not isinstance(nonce, str) or not nonce:
             raise ValueError("a far-side stop requires the launch nonce")
+    if not isinstance(boot_id, str):
+        raise ValueError("a far-side stop boot id must be text")
     if not 0 < float(wait_seconds) <= MAX_WAIT_SECONDS:
         raise ValueError("far-side stop wait must be within (0, 60] seconds")
     args = json.dumps({
@@ -439,6 +487,7 @@ def remote_stop_command(
         "pids": list(pids),
         "wait": float(wait_seconds),
         "retire": bool(retire_authority),
+        "boot": boot_id,
     })
     script = f"ARGS = {args!r}\n{_SCRIPT}"
     return f"python3 -I -S -c {shlex.quote(script)}"
@@ -463,9 +512,11 @@ def parse_stop_verdict(returncode: int | None, output: str | None) -> StopVerdic
     reason = data.get("reason")
     authority = data.get("authority")
     if (
-        state not in ("gone", "pending")
+        not isinstance(state, str) or not isinstance(reason, str)
+        or not isinstance(authority, str)
+        or state not in ("gone", "pending")
         or reason not in REASONS
         or authority not in _AUTHORITY_OUTCOMES
     ):
         return StopVerdict(False, "stop output malformed")
-    return StopVerdict(state == "gone", str(reason), str(authority))
+    return StopVerdict(state == "gone", reason, authority)

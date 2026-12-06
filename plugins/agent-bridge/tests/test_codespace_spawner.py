@@ -817,14 +817,20 @@ async def test_remote_authority_stops_asymmetric_survivor_through_its_host(
     assert [stop["pids"] for stop in t.stops] == [[111, 222]]
     assert t.stops[0]["nonce_sha256"] == hashlib.sha256(b"secure-nonce").hexdigest()
     assert t.stops[0]["retire"] is False
+    assert t.stops[0]["boot"] == "boot-one"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("liveness", "expected"), [
-    ("1:0", ConnectionError), ("0:1", ConnectionError), ("0:0", sp.RemoteHostDeadError),
+@pytest.mark.parametrize(("liveness", "stop_state", "expected", "checked"), [
+    ("1:0", "gone", ConnectionError, False),
+    ("0:1", "gone", ConnectionError, False),
+    ("0:0", "gone", sp.RemoteHostDeadError, True),
+    # Dead roots, but a descendant still lives in the Host's session.
+    ("0:0", "pending", ConnectionError, True),
 ])
 async def test_remote_authority_without_a_nonce_never_stops_a_survivor(
-    monkeypatch: pytest.MonkeyPatch, liveness: Any, expected: Any,
+    monkeypatch: pytest.MonkeyPatch, liveness: Any, stop_state: Any, expected: Any,
+    checked: bool,
 ) -> None:
     _patch_common(monkeypatch)
     state = {
@@ -832,13 +838,20 @@ async def test_remote_authority_without_a_nonce_never_stops_a_survivor(
         "nonce": "", "state": "stopped", "boot_id": "boot-one",
         "host_start_ticks": "100", "child_start_ticks": "101",
     }
-    t = _FakeTransport(state, liveness=liveness)
+    t = _FakeTransport(state, liveness=liveness, stop_state=stop_state)
 
     with pytest.raises(expected) as raised:
         await sp.CodeSpaceSpawner(t).recover_record("sess1")
 
     assert type(raised.value) is expected
-    assert t.stops == []
+    if stop_state == "pending":
+        assert "could not verify death" in str(raised.value)
+    # Without a nonce nothing is asked to stop: at most a read-only check that
+    # the recorded processes and the Host's whole session are gone.
+    assert t.stops == ([{
+        "marker": STOP_MARKER, "path": "", "session_id": "sess1", "nonce_sha256": "",
+        "pids": [111, 222], "wait": 10.0, "retire": False, "boot": "boot-one",
+    }] if checked else [])
 
 
 @pytest.mark.asyncio
