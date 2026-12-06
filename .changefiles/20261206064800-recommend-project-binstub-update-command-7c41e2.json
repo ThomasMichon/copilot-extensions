@@ -1,0 +1,17 @@
+{
+  "comment": "Recommend the harness project binstub (`<repo> update`) as the normal update command; bare `agent-worktrees update` is only the fallback when no project binstub exists.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "copilot-extensions-harness",
+      "type": "patch"
+    },
+    {
+      "plugin": "copilot-extensions-maintainer",
+      "type": "patch"
+    }
+  ]
+}
