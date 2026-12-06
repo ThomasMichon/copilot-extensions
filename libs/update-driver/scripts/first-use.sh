@@ -374,6 +374,8 @@ fi
 [[ "$expected_source" == "$source_id" ]] || {
     printf 'Owning source changed after native first-use admission.\n' >&2; exit 1;
 }
+unset UV_PYTHON_PREFERENCE UV_NO_MANAGED_PYTHON
+export UV_MANAGED_PYTHON=1
 digest="$(native_foundation_source_digest "$foundation")"
 bash "$foundation/scripts/foundation-produce.sh" "$root" "$digest"
 read_native_foundation_progress "$root"

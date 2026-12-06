@@ -1393,6 +1393,35 @@ function Start-CENativeBootstrapProcess {
     assert not (root / "queue.sqlite3").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows cold owner selection")
+def test_dispatch_cold_owner_normalizes_managed_selection_before_preparation(
+    materialized_dispatch: OwningPayload, area: Path,
+) -> None:
+    env, _adapter, _before, root, diagnostic, command = dispatch_native_setup(
+        materialized_dispatch, area,
+    )
+    producer = area / "foundation-source/libs/update-driver/scripts/foundation-produce.ps1"
+    producer.write_text("""
+param([string]$Root, [string]$SourceHash)
+if ($env:UV_PYTHON_PREFERENCE -or $env:UV_NO_MANAGED_PYTHON -or
+    $env:UV_MANAGED_PYTHON -cne '1') { throw 'conflicting managed selection reached preparation' }
+[IO.File]::WriteAllText((Join-Path $Root 'managed-owner-entered'), '1')
+exit 37
+""", encoding="utf-8")
+    env.update(UV_PYTHON_PREFERENCE="only-system", UV_NO_MANAGED_PYTHON="1")
+    result = subprocess.run(
+        command, env=env, cwd=materialized_dispatch[2],
+        capture_output=True, text=True, timeout=90, **no_window_kwargs(),
+    )
+    assert result.returncode != 0
+    marker = root / "managed-owner-entered"
+    assert marker.is_file() and marker.read_text() == "1", (
+        result.stdout + result.stderr + diagnostic()
+    )
+    assert "Foundation construction failed" in result.stderr, result.stdout + result.stderr + diagnostic()
+    assert not (root / "queue.sqlite3").exists()
+
+
 def test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive(
     materialized_dispatch: OwningPayload, area: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1534,6 +1563,18 @@ def test_dispatch_caller_breakaway_refuses_without_native_lifetime_owner(
 def assert_dispatch_consumers(
     payload: Path, installation: Path, project: Path, env: dict[str, str],
 ) -> None:
+    root = installation.parent / ".copilot-extensions/update-driver"
+    completed = [
+        item for item in _requests(root)
+        if item.spec.backend == "owning-plugin-provision"
+        and item.state == "completed" and item.exit_code == 0
+    ]
+    assert completed
+    context = dict(completed[-1].spec.context)
+    env = dict(env)
+    for key in ("PATH", "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR"):
+        env[key] = context[key]
+    assert shutil.which("uv", path=env["PATH"]) is not None
     selected = (installation / "current-version").read_text().strip()
     slot = installation / "versions" / selected
     python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")

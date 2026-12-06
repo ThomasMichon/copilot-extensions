@@ -335,10 +335,8 @@ def cold_environment(
         directory = profile / relative
         directory.mkdir(parents=True, exist_ok=True)
         env[key] = str(directory)
-    env.pop("UV_PYTHON_PREFERENCE", None)
-    env.pop("UV_NO_MANAGED_PYTHON", None)
     env.update(
-        AGENT_VAULT_HOME=str(installation), UV_MANAGED_PYTHON="1",
+        AGENT_VAULT_HOME=str(installation), UV_PYTHON_PREFERENCE="only-managed",
         UV_PYTHON_DOWNLOADS="automatic", UV_NO_PROGRESS="1",
     )
     if sys.platform == "linux" and env.get("COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT"):
@@ -435,8 +433,7 @@ def test_cold_environment_can_supply_windows_caller_python_without_product_runti
     installation = area / "profile/.agent-logger"
     env = cold_environment(installation, project, area, python_prerequisite=True)
     assert Path(shutil.which("python", path=env["PATH"])).samefile(sys.executable)
-    assert env["UV_MANAGED_PYTHON"] == "1"
-    assert "UV_PYTHON_PREFERENCE" not in env and "UV_NO_MANAGED_PYTHON" not in env
+    assert env["UV_PYTHON_PREFERENCE"] == "only-managed"
     assert not installation.exists() and not any((installation.parent / "python").iterdir())
 
 

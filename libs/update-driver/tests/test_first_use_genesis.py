@@ -63,9 +63,7 @@ def test_native_cold_first_use_survives_caller_loss_and_keeps_ordinary_result(
     posix.write_text(posix.read_text().replace(
         "exit 7", 'while [[ ! -f "$3/release" ]]; do sleep .1; done\nexit 7',
     ), encoding="utf-8")
-    env = dict(os.environ, UV_MANAGED_PYTHON="1", UV_PYTHON_DOWNLOADS="automatic")
-    env.pop("UV_PYTHON_PREFERENCE", None)
-    env.pop("UV_NO_MANAGED_PYTHON", None)
+    env = dict(os.environ, UV_PYTHON_PREFERENCE="only-managed", UV_PYTHON_DOWNLOADS="automatic")
     env.pop("COPILOT_EXTENSIONS_TEST_CONTAINED", None)
     env.pop("UPDATE_DRIVER_WITNESS", None)
     caller_log = (area / "native-caller.log").open("w")

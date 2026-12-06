@@ -427,6 +427,8 @@ $nativeBootstrap = $null -ne $cold -and $cold.supported
 if ($nativeBootstrap -and -not [AppDomain]::CurrentDomain.GetData('copilot-native-bootstrap-v1')) {
     throw 'Cold first-use ownership requires its native launch admission.'
 }
+Remove-Item Env:UV_PYTHON_PREFERENCE, Env:UV_NO_MANAGED_PYTHON -ErrorAction SilentlyContinue
+$env:UV_MANAGED_PYTHON = '1'
 $producer = Start-NativeFoundationProducer -Root $Root -Plugin $foundation -NativeBootstrap:$nativeBootstrap
 try {
     $null = $producer.Handle

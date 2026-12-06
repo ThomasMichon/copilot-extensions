@@ -16,9 +16,12 @@ the former catalog stopped at 3.11.16. Qualification copies its foundation from
 the materialized payload, not stale developer helper copies, and its external-UV
 fixture uses the same seasoned release. That run exposed UV's rejection of the
 deprecated preference environment alongside explicit managed-Python selection.
-The isolated prerequisite owner and cold fixtures now select managed Python
-without that conflicting preference. These corrections still require a fresh
-complete native result.
+The finite first-use owner and its isolated prerequisite process now normalize
+those inherited selectors before preparation and ordinary submission. Legacy
+cold fixtures retain their original environment contract. Post-install help
+checks use only the completed request's recorded, actually acquired UV/store
+context; cold callers still expose no host UV or Python. These corrections still
+require a fresh complete native result.
 
 The cold Windows first-use and foundation owners retain separate instances,
 original absolute deadlines and the canonical bounded-child capture owner.
