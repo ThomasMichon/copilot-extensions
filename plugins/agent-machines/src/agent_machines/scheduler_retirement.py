@@ -1,14 +1,17 @@
-"""Explicit file/activity proofs; no scheduler entrypoint calls these helpers yet."""
+"""Explicit file, definition and activity checks; no scheduler entrypoint calls them."""
 
 from __future__ import annotations
 
 import os
+import re
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn, Protocol
+from typing import Any, NoReturn, Protocol
+
+from .legacy_fleet_definitions import historical_linux_bodies
 
 
 class CommandOutcome(Protocol):
@@ -250,3 +253,101 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
     if active == "failed" and sub != "failed":
         raise RetirementRefused(f"unknown failed unit substate for {unit}: {sub}")
     return activity
+
+
+def linux_unit_directories(tasks: Any, home: Path | None) -> tuple[Path, ...]:
+    """Locate legacy and native user-unit directories without creating them."""
+    legacy = tasks._linux_unit_dir(home)
+    configured = os.environ.get("XDG_CONFIG_HOME")
+    if not configured:
+        return (legacy,)
+    xdg = Path(configured)
+    if not xdg.is_absolute():
+        raise RetirementRefused("XDG_CONFIG_HOME is not absolute; unit paths cannot be verified")
+    native = xdg / "systemd" / "user"
+    return (legacy,) if native == legacy else (legacy, native)
+
+
+def definition_machine(text: str) -> str | None:
+    """Recover a possible self-update machine selector before full-body matching."""
+    match = re.search(r" --machine ([A-Za-z0-9][A-Za-z0-9_.:-]*)$", text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def owned_linux_service_bodies(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> set[str]:
+    """Render supported complete definitions, not merely matching actions."""
+    current = (
+        tasks.render_linux_service_unit(tier, home=home, machine=machine)
+        if kind == "self"
+        else tasks.render_linux_service_unit(tier, home=home)
+    )
+    bodies = {current}
+    if kind == "fleet":
+        return bodies | historical_linux_bodies(tasks, home=home)
+    bodies.update(
+        "".join(
+            line for line in body.splitlines(keepends=True) if not line.startswith("Environment=")
+        )
+        for body in tuple(bodies)
+    )
+    return bodies
+
+
+def _single_linux_unit_directory(tasks: Any, home: Path | None) -> Path:
+    directories = linux_unit_directories(tasks, home)
+    if len(directories) != 1:
+        raise RetirementRefused(
+            "XDG_CONFIG_HOME differs from the legacy scheduler directory; "
+            f"inspect both {directories[0]} and {directories[1]} before retirement/adoption"
+        )
+    return directories[0]
+
+
+def inspect_linux_definition(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> tuple[bool, Path, str]:
+    """Recognize captured service/timer definitions; grant no inactivity proof."""
+    directory = _single_linux_unit_directory(tasks, home)
+    unit = tasks.TIER_SPECS[tier].task_name
+    service, timer = directory / f"{unit}.service", directory / f"{unit}.timer"
+    proof = LinuxUnitProof.capture((service, timer))
+    body = ""
+    for path in (service, timer):
+        contents = proof.files[path].contents
+        if contents is None:
+            continue
+        try:
+            text = contents.decode("utf-8")
+        except UnicodeError as exc:
+            raise RetirementRefused(f"legacy unit is not UTF-8: {path}") from exc
+        expected = (
+            owned_linux_service_bodies(
+                kind, tasks, tier, home=home,
+                machine=(
+                    machine if machine is not None
+                    else definition_machine(text) if kind == "self" else None
+                ),
+            )
+            if path == service
+            else {tasks.render_linux_timer_unit(tier)}
+        )
+        if text not in expected:
+            raise RetirementRefused(f"same-name unit does not match an exact owned body: {path}")
+        if path == service:
+            body = text
+    if _single_linux_unit_directory(tasks, home) != directory:
+        raise RetirementRefused("legacy unit directory changed during inspection")
+    proof.verify()
+    return any(item.contents is not None for item in proof.files.values()), directory, body

@@ -1,0 +1,9 @@
+{
+  "comment": "Add unwired guarded Linux scheduler definition recognition",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
