@@ -16,11 +16,14 @@ def discard_on_failure(output: Path, *, enabled: bool) -> Iterator[None]:
     created = output.stat()
     try:
         yield
-    except BaseException:
-        if enabled:
-            procutil_module("scratch").remove_scratch(
-                output, expected_directory_identity=(created.st_dev, created.st_ino),
-            )
+    except BaseException as error:
+        if enabled and not procutil_module("scratch").remove_scratch(
+            output, expected_directory_identity=(created.st_dev, created.st_ino),
+        ):
+            message = f"Failed preparation output could not be fully removed and remains at {output}"
+            if isinstance(error, Exception):
+                raise OSError(message) from error
+            print(message, file=sys.stderr)
         raise
 
 

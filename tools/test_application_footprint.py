@@ -447,6 +447,44 @@ def test_frozen_preparation_discards_its_output_only_when_published_applications
     assert output.exists() is not published
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_export_failure_discards_the_prepared_output_only_for_published_applications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    output = tmp_path / "prepared"
+    output.mkdir()
+
+    def export(snapshots: dict[str, Path], destination: Path, **options: Any) -> Path:
+        assert destination == output / "footprint"
+        destination.mkdir()
+        (destination / "partial.txt").write_text("partial")
+        raise ValueError("export validation failed")
+
+    monkeypatch.setattr(footprint, "export", export)
+    with pytest.raises(ValueError, match="export validation failed"):
+        footprint.export_prepared(
+            {"worktree-manager": str(tmp_path)}, output, published_applications=published, deadline=time.monotonic() + 30,
+        )
+    assert output.exists() is not published
+
+
+def test_incomplete_discard_of_a_failed_output_is_reported_with_its_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import source_preparation_process as processes
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+    monkeypatch.setattr(
+        processes, "procutil_module", lambda name: SimpleNamespace(remove_scratch=lambda *a, **k: False),
+    )
+    with pytest.raises(OSError, match="remains at") as error:
+        with processes.discard_on_failure(output, enabled=True):
+            raise ValueError("preparation failed")
+    assert str(output) in str(error.value)
+    assert isinstance(error.value.__cause__, ValueError)
+
+
 def test_export_returns_normalized_directly_consumable_path(
     tmp_path: Path, prepared: tuple[Path, Path, list[str]],
 ) -> None:

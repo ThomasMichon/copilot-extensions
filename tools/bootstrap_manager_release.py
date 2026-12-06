@@ -227,8 +227,9 @@ def main(argv: list[str] | None = None) -> int:
             snapshots = {name: str(prepare_snapshot(checkout, args.commit, args.repository,
                              output / name, Path(uv), deadline, component=name,
                              extras=extras.get(name, ()))) for name in components}
-        print(application_footprint.export({k: Path(v) for k, v in snapshots.items()},
-                                          output / "footprint", deadline=deadline))
+        print(application_footprint.export_prepared(
+            snapshots, output, published_applications=args.published_applications, deadline=deadline,
+        ))
     elif args.frozen_seeds:
         parser.error("frozen preparation requires an explicit component roster")
     else:

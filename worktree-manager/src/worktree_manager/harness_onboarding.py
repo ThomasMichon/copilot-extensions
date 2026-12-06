@@ -173,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.frozen_seeds and not args.stage:
         parser.error("explicit frozen preparation requires --stage")
+    published_applications = application_footprints.install_footprint() == "new"
     root, commit = args.root, args.source_commit
     slot = runtime_identity.running_application_slot()
     if (slot is None or not root.is_absolute() or not re.fullmatch(r"[a-f0-9]{40}", commit)
@@ -279,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
             options.append("--index-host")
         if args.frozen_seeds:
             options.extend(["--frozen-seeds", *args.frozen_seeds])
-            if application_footprints.install_footprint() == "new":
+            if published_applications:
                 options.append("--published-applications")
         with phase(root, "preparation"):
             produce(workspace / "suite", *options)
