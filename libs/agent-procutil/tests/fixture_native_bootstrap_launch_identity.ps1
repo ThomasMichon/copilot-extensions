@@ -6,6 +6,7 @@ $env:COPILOT_EXTENSIONS_TEST_CONTAINED = $null
 $script:fixtureKills = [Collections.Generic.List[string]]::new()
 $script:fixtureLaunchCommand = $null
 $script:fixtureChildCommand = $null
+$script:fixtureCreationFlags = $null
 
 function Start-IdentityFixture {
     $start = [Diagnostics.ProcessStartInfo]::new()
@@ -58,6 +59,7 @@ function Invoke-CimMethod {
     param($ClassName, $MethodName, $Arguments, $OperationTimeoutSec)
     $script:fixtureLaunchCommand = $Arguments.CommandLine
     $script:fixtureChildCommand = ($Arguments.CommandLine -split ' --headless ', 2)[1]
+    $script:fixtureCreationFlags = $Arguments.ProcessStartupInformation.CreateFlags
     return @{ReturnValue=0; ProcessId=$script:fixtureHost.process.Id}
 }
 
@@ -127,6 +129,7 @@ try {
         failure=$failure.Message; settled=$failure.Data['ReservationSettled']
         admission=$failure.Data['AdmissionPossible']; record=$record
         kills=@($script:fixtureKills.ToArray())
+        creation_flags=$script:fixtureCreationFlags
         host_pid=$script:fixtureHost.process.Id; child_pid=$script:fixtureChild.process.Id
         host_alive=(-not $script:fixtureHost.process.HasExited)
         child_alive=(-not $script:fixtureChild.process.HasExited)

@@ -80,7 +80,7 @@ function Start-CENativeBootstrapProcess {
             $launchCommand = '"' + $console + '" --headless ' + $command
             $block = [string[]]@($environment.GetEnumerator() | ForEach-Object { $_.Key + '=' + $_.Value })
             $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
-                ShowWindow=[uint16]0; CreateFlags=[uint32]8; EnvironmentVariables=$block
+                ShowWindow=[uint16]0; CreateFlags=[uint32]0x01000008; EnvironmentVariables=$block
             }
             $attempted=$true
             $result = Invoke-CimMethod -ClassName Win32_Process `

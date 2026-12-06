@@ -425,6 +425,8 @@ def test_native_launch_factory_cleanup_requires_the_original_verified_process_ha
         assert result.returncode == 0, result.stdout + result.stderr
         details = json.loads(result.stdout)
         assert details["control_alive"] is True and details["admission"] is False
+        assert details["creation_flags"] & 0x01000000
+        assert details["creation_flags"] & 0x00000008
         if stage == "matching":
             assert details["failure"] == "injected binding failure after identity verification"
             assert details["settled"] is True and details["record"] is None

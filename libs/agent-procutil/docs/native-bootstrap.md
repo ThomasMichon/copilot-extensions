@@ -79,7 +79,9 @@ also a successful launch; the returned retained process still supplies its exit
 status. A failed-launch settlement is not treated as that normal finish.
 
 The durable Windows path creates the stock `conhost.exe --headless` host through
-the existing WMI creation boundary. This gives stock PowerShell usable console
+the existing WMI creation boundary, requesting both `DETACHED_PROCESS` and
+`CREATE_BREAKAWAY_FROM_JOB` as the ordinary durable owner does. A refused
+creation does not retry without breakaway. This gives stock PowerShell usable console
 handles without a visible console or an inherited caller Job. The factory
 authenticates the retained console process against its complete creation
 command, then authenticates its direct PowerShell child against the exact
