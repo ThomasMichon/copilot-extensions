@@ -263,7 +263,7 @@ def parse_probe_output(output: object) -> AuthorityProbe:
     # The far side reports the boot id exactly as the launcher records it
     # (stripped); a value with whitespace or control characters can only be
     # corrupt, and a boot-id mismatch would otherwise read as a reboot.
-    if not isinstance(boot_id, str) or (boot_id and not safe_token(boot_id)):
+    if not isinstance(boot_id, str) or (boot_id and not _boot_token(boot_id)):
         raise _malformed("boot id")
     if not isinstance(raw_procs, dict):
         raise _malformed("process readings")
@@ -391,7 +391,7 @@ def parse_authority(record: dict[str, Any], session_id: str) -> HostAuthority:
             ("port", not 0 < port <= _MAX_PORT),
             ("state", state not in _STATES),
             ("nonce", not nonce),
-            ("boot_id", not safe_token(boot_id)),
+            ("boot_id", not _boot_token(boot_id)),
         ) if bad
     ]
     if failed:
@@ -405,6 +405,14 @@ def parse_authority(record: dict[str, Any], session_id: str) -> HostAuthority:
         child_pid=child_pid, port=port, boot_id=boot_id, host_ticks=str(host_ticks),
         child_ticks=str(child_ticks), record=record,
     )
+
+
+def _boot_token(value: str) -> bool:
+    """An ASCII token, as the kernel writes a boot id.
+
+    Any other spelling is corrupt, and comparing it would read as a reboot.
+    """
+    return value.isascii() and safe_token(value)
 
 
 def process_identity(

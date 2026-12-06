@@ -695,8 +695,14 @@ def test_probe_output_is_parsed_as_received_not_stripped() -> None:
     assert probe.boot_id == "boot"
 
 
-@pytest.mark.parametrize("boot_id", [" boot", "boot ", "boot\n", "bo ot", "\tboot", "boot\x00"])
-def test_a_boot_id_with_whitespace_is_malformed_never_a_reboot(boot_id: str) -> None:
+@pytest.mark.parametrize(
+    "boot_id",
+    [
+        " boot", "boot ", "boot\n", "bo ot", "\tboot", "boot\x00",
+        "b\u00f6ot", "boot\ud800", "boot\u200b",
+    ],
+)
+def test_a_malformed_boot_id_is_never_a_reboot(boot_id: str) -> None:
     """Never stripped into a match nor compared into a false reboot."""
     with pytest.raises(ConnectionError) as caught:
         parse_probe_output(_raw_probe(boot_id=boot_id))
@@ -705,8 +711,10 @@ def test_a_boot_id_with_whitespace_is_malformed_never_a_reboot(boot_id: str) -> 
     _assert_value_free(caught.value)
 
 
-@pytest.mark.parametrize("boot_id", [" boot", "boot ", "bo ot", "boot\n"])
-def test_a_recorded_boot_id_with_whitespace_is_rejected(boot_id: str) -> None:
+@pytest.mark.parametrize(
+    "boot_id", [" boot", "boot ", "bo ot", "boot\n", "b\u00f6ot", "boot\ud800", "boot\u200b"],
+)
+def test_a_malformed_recorded_boot_id_is_rejected(boot_id: str) -> None:
     with pytest.raises(ValueError, match="failed: boot_id"):
         parse_authority(_authority(boot_id=boot_id), "s1")
 
