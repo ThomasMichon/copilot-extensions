@@ -143,14 +143,20 @@ function statusMarker(targetUrl) {
 
 // Counts consecutive incomplete attempts from the head's latest status. The
 // read precedes the pending write so that write already carries the count; if
-// it fails, counting restarts rather than delaying the fail-closed write.
+// it fails, counting restarts rather than delaying the fail-closed write. The
+// combined status lists each context's latest status once, so this context is
+// normally on the first page; later pages are read until it is found.
 async function nextAttempt(github, context, core, headSha) {
   try {
-    const { data } = await github.rest.repos.listCommitStatusesForRef({
-      ...context.repo, ref: headSha, per_page: 100,
-    });
-    const latest = data.find((status) => status.context === CONTEXT);
-    return (statusMarker(latest?.target_url)?.incomplete || 0) + 1;
+    for (let page = 1; ; page++) {
+      const { data } = await github.rest.repos.getCombinedStatusForRef({
+        ...context.repo, ref: headSha, per_page: 100, page,
+      });
+      const statuses = data.statuses || [];
+      const latest = statuses.find((status) => status.context === CONTEXT);
+      if (latest) return (statusMarker(latest.target_url)?.incomplete || 0) + 1;
+      if (statuses.length < 100) return 1;
+    }
   } catch (error) {
     core.warning?.(`Could not read the previous ${CONTEXT} status on ${headSha}: ${error.message}`);
     return 1;

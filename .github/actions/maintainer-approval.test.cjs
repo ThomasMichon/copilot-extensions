@@ -78,9 +78,15 @@ function fakeGithub(state) {
         return { data: { content: Buffer.from("* @alice @bob\n").toString("base64"), encoding: "base64" } };
       },
       createCommitStatus: async (args) => { calls.statuses.push(args); return { data: { id: calls.statuses.length } }; },
-      // Newest first, like GitHub; `state.statuses` holds statuses from earlier runs.
-      listCommitStatusesForRef: async ({ ref }) => ({ data: [...calls.statuses].reverse()
-        .concat(state.statuses || []).filter((status) => (status.sha || ref) === ref) }),
+      // Like GitHub, the latest status per context, newest first and paged;
+      // `state.statuses` holds statuses from earlier runs, newest first.
+      getCombinedStatusForRef: async ({ ref, per_page, page }) => {
+        const latest = new Map();
+        for (const status of [...calls.statuses].reverse().concat(state.statuses || [])) {
+          if ((status.sha || ref) === ref && !latest.has(status.context)) latest.set(status.context, status);
+        }
+        return { data: { statuses: [...latest.values()].slice((page - 1) * per_page, page * per_page) } };
+      },
     },
     checks: {
       listForRef: async ({ ref, check_name }) => ({ data: { check_runs: (state.legacy || [])
@@ -137,6 +143,13 @@ test("statuses record the newest review read, or which incomplete attempt they a
   await assert.rejects(gate.publishHead({ github: failing.github, context, core, headSha: HEAD }), /API unavailable/);
   assert.equal(final(failing.calls).target_url, `${RUN}#incomplete=4`);
 
+  // The count survives other contexts pushing this one onto a later page.
+  const others = Array.from({ length: 100 }, (_, i) => ({ context: `other-${i}`, target_url: RUN }));
+  const paged = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
+    statuses: [...others, { context: gate.CONTEXT, target_url: `${RUN}#incomplete=5` }] });
+  await gate.publishHead({ github: paged.github, context, core, headSha: HEAD });
+  assert.equal(paged.calls.statuses[0].target_url, `${RUN}#incomplete=6`);
+
   const reset = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
     statuses: [{ context: gate.CONTEXT, target_url: `${RUN}#reviews-through=none` }] });
   await gate.publishHead({ github: reset.github, context, core, headSha: HEAD });
@@ -145,7 +158,7 @@ test("statuses record the newest review read, or which incomplete attempt they a
 
 test("an unreadable attempt count still fails closed as a first incomplete attempt", async () => {
   const unreadable = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
-  unreadable.github.rest.repos.listCommitStatusesForRef = async () => { throw new Error("statuses unreadable"); };
+  unreadable.github.rest.repos.getCombinedStatusForRef = async () => { throw new Error("statuses unreadable"); };
   const warnings = [];
   await gate.publishHead({ github: unreadable.github, context, core: { info() {}, warning: (m) => warnings.push(m) },
     headSha: HEAD });
