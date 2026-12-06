@@ -311,6 +311,24 @@ No production secret is read or written by the planning slice.
 
 ## Journal
 
+### 2026-12-06 - Compound endpoint review correction
+
+Review of #15546 identified a remote fallback that interpreted an already
+compound-aware response a second time. Reproduction through the actual endpoint
+confirmed both a false match for a repeated suffix and rejection of a unique
+compound selector whose bare name was ambiguous.
+
+The endpoint now advertises its compound behavior in an additive response field.
+The caller trusts capable hits and misses, retaining the two-query adapter only
+for legacy literal-only providers within the same deadline. A capability change
+during that fallback refuses rather than mixing interpretations. All 50 focused
+current/legacy lookup tests pass, including the reproduced cases and genuine
+literal/compound collisions. Whole-file strict typing passed for the three
+changed Python files on both targets, using a fresh, normally prepared checker
+cache after an incomplete existing typeshed cache failed an independent control.
+Python lint and whitespace checks passed. Release and installed acceptance
+remain open.
+
 ### 2026-12-06 - Short-ID source implementation and validation
 
 The source now emits a validated four-character allocation suffix with producer

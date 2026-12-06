@@ -72,6 +72,12 @@ class RemoteCodenameMatch:
     worktree_id: str
 
 
+@dataclass(frozen=True)
+class _LookupResponse:
+    worktree_id: str | None
+    compound_handles: bool
+
+
 class AmbiguousCodenameError(ValueError):
     """More than one machine reports the same codename.
 
@@ -136,11 +142,8 @@ def _remote_probe_cmd(shell: str, project: str, codename: str) -> str:
     return f"bash -lc '{inner}'"
 
 
-def _parse_lookup(stdout: str, *, strict: bool = False) -> str | None:
-    """Extract the matched ``worktree_id`` from a ``codename-lookup`` JSON
-    envelope (or None on any parse failure/no-match). Tolerates surrounding
-    shell/banner noise by scanning for the JSON object, exactly like
-    ``claimant.py``'s ``_parse_alive``."""
+def _parse_lookup_response(stdout: str, *, strict: bool = False) -> _LookupResponse | None:
+    """Read identity and capability from the executing endpoint's JSON response."""
     start = stdout.find("{")
     end = stdout.rfind("}")
     try:
@@ -149,6 +152,8 @@ def _parse_lookup(stdout: str, *, strict: bool = False) -> str | None:
         data = json.loads(stdout[start:end + 1])
         if not isinstance(data, dict) or type(data.get("found")) is not bool:
             raise ValueError("invalid lookup response")
+        if type(data.get("compound_handles", False)) is not bool:
+            raise ValueError("invalid lookup capability")
         if data["found"] and not (
             isinstance(data.get("worktree_id"), str) and data["worktree_id"]
         ):
@@ -157,15 +162,22 @@ def _parse_lookup(stdout: str, *, strict: bool = False) -> str | None:
         if strict:
             raise IncompleteCodenameLookupError("Codename lookup returned an invalid response")
         return None
-    if not data.get("found"):
-        return None
-    worktree_id = data.get("worktree_id")
-    return worktree_id if isinstance(worktree_id, str) and worktree_id else None
+    worktree_id = data.get("worktree_id") if data["found"] else None
+    return _LookupResponse(
+        worktree_id if isinstance(worktree_id, str) and worktree_id else None,
+        data.get("compound_handles") is True,
+    )
 
 
-def _probe_machine(
+def _parse_lookup(stdout: str, *, strict: bool = False) -> str | None:
+    """Extract a matched identity, retaining the legacy reader's return shape."""
+    response = _parse_lookup_response(stdout, strict=strict)
+    return response.worktree_id if response else None
+
+
+def _probe_machine_response(
     machine_key: str, project: str, codename: str, *, timeout: float, strict: bool = False,
-) -> str | None:
+) -> _LookupResponse | None:
     """SSH to *machine_key* and ask its local ``codename-lookup`` endpoint.
 
     Legacy lookup failures degrade to ``None``. Strict compound lookup raises
@@ -208,22 +220,43 @@ def _probe_machine(
                 f"Codename lookup on '{machine_key}' failed or reported an ambiguous selector"
             )
         return None
-    return _parse_lookup(proc.stdout, strict=strict)
+    return _parse_lookup_response(proc.stdout, strict=strict)
+
+
+def _probe_machine(
+    machine_key: str, project: str, codename: str, *, timeout: float, strict: bool = False,
+) -> str | None:
+    """Return a remote identity without exposing optional endpoint capabilities."""
+    response = _probe_machine_response(
+        machine_key, project, codename, timeout=timeout, strict=strict,
+    )
+    return response.worktree_id if response else None
 
 
 def _probe_compound_machine(
     machine_key: str, project: str, selector: str, base: str, suffix: str, *, timeout: float,
 ) -> list[RemoteCodenameMatch]:
-    """Use old endpoint syntax for both literal and compound interpretations."""
+    """Trust capable endpoints; adapt only legacy literal-only responses."""
     deadline = time.monotonic() + timeout + 4
     identities: set[str] = set()
     for query in (selector, base):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise IncompleteCodenameLookupError(f"Codename lookup timed out on '{machine_key}'")
-        identity = _probe_machine(machine_key, project, query, timeout=remaining, strict=True)
+        response = _probe_machine_response(
+            machine_key, project, query, timeout=remaining, strict=True,
+        )
+        if response is None:
+            continue
+        if query == base and response.compound_handles:
+            raise IncompleteCodenameLookupError(
+                f"Codename lookup capability changed on '{machine_key}'"
+            )
+        identity = response.worktree_id
         if identity and (query == selector or worktree_short_id(identity) == suffix):
             identities.add(identity)
+        if response.compound_handles:
+            break
     return [
         RemoteCodenameMatch(machine=machine_key, worktree_id=identity)
         for identity in sorted(identities)

@@ -1,5 +1,6 @@
 """Compound public handles retain literal-name, privacy and lookup semantics."""
 
+import argparse
 import json
 import subprocess
 import time
@@ -117,7 +118,7 @@ def test_old_remote_endpoint_disambiguates_suffixes_and_keeps_literal_collisions
         remote.resolve_codename_cross_machine_unique("quiet-widget-a1b2", project="demo")
 
 
-def test_new_remote_endpoint_matches_are_deduplicated_with_one_machine_deadline(
+def test_legacy_remote_endpoint_matches_are_deduplicated_with_one_machine_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     responses = {"first": {
@@ -131,6 +132,83 @@ def test_new_remote_endpoint_matches_are_deduplicated_with_one_machine_deadline(
         "quiet-widget-a1b2", project="demo", timeout=8,
     ) == remote.RemoteCodenameMatch("first", "first-a1b2")
     assert [timeout for _, _, timeout in calls] == [12, 9]
+
+
+def _current_remote_fixture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entries: list[tuple[str, str]],
+) -> list[str]:
+    from agent_worktrees import output, session_metadata_cli
+
+    _remote_fixture(monkeypatch, {"first": {}})
+    records = [
+        tracking.parse_record_data(
+            {"repo": "demo", "codename": name, "worktree_id": identifier,
+             "branch": f"worktree/{identifier}"},
+            path=tmp_path / f"{identifier}.yaml",
+        )
+        for name, identifier in entries
+    ]
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(tracking, "list_records", lambda *a: records)
+    emitted: list[dict[str, object]] = []
+    monkeypatch.setattr(output, "_json_output", emitted.append)
+    calls: list[str] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        query = argv[-1].split("codename-lookup ", 1)[1].split(" ", 1)[0]
+        calls.append(query)
+        try:
+            code = session_metadata_cli.cmd_codename_lookup(
+                argparse.Namespace(codename=query, json=True),
+            )
+        except SystemExit:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="ambiguous selector")
+        return subprocess.CompletedProcess(argv, code, stdout=json.dumps(emitted[-1]), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize("entries,selector,expected", [
+    ([("quiet-widget", "record-dead")], "quiet-widget-dead-dead", None),
+    ([("quiet-widget", "first-a1b2"), ("quiet-widget", "second-c3d4")],
+     "quiet-widget-a1b2", remote.RemoteCodenameMatch("first", "first-a1b2")),
+    ([("quiet-widget-dead", "record-beef")],
+     "quiet-widget-dead", remote.RemoteCodenameMatch("first", "record-beef")),
+])
+def test_current_remote_endpoint_interprets_selector_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    entries: list[tuple[str, str]], selector: str, expected: remote.RemoteCodenameMatch | None,
+) -> None:
+    calls = _current_remote_fixture(monkeypatch, tmp_path, entries)
+    assert remote.resolve_codename_cross_machine_unique(selector, project="demo") == expected
+    assert calls == [selector]
+
+
+def test_current_remote_endpoint_rejects_literal_compound_collision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    calls = _current_remote_fixture(monkeypatch, tmp_path, [
+        ("quiet-widget", "first-a1b2"), ("quiet-widget-a1b2", "literal-ffff"),
+    ])
+    with pytest.raises(remote.IncompleteCodenameLookupError, match="ambiguous"):
+        remote.resolve_codename_cross_machine_unique("quiet-widget-a1b2", project="demo")
+    assert calls == ["quiet-widget-a1b2"]
+
+
+def test_remote_upgrade_during_legacy_fallback_is_not_reinterpreted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _remote_fixture(monkeypatch, {"first": {}})
+    responses = iter([
+        '{"found":false,"worktree_id":null}',
+        '{"found":true,"worktree_id":"record-dead","compound_handles":true}',
+    ])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, stdout=next(responses), stderr="",
+    ))
+    with pytest.raises(remote.IncompleteCodenameLookupError, match="capability changed"):
+        remote.resolve_codename_cross_machine_unique("quiet-widget-dead-dead", project="demo")
 
 
 def test_unavailable_remote_is_not_absence_or_unique_local_match(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,7 +236,10 @@ def test_compound_local_and_remote_collision_refuses_launch(monkeypatch: pytest.
     assert "Ambiguous" in error and "local-a1b2" in error
 
 
-@pytest.mark.parametrize("response", ["garbage", "[]", '{"found":true}', '{"found":"false"}'])
+@pytest.mark.parametrize("response", [
+    "garbage", "[]", '{"found":true}', '{"found":"false"}',
+    '{"found":false,"compound_handles":"true"}',
+])
 def test_compound_lookup_rejects_malformed_remote_evidence(response: str) -> None:
     with pytest.raises(remote.IncompleteCodenameLookupError):
         remote._parse_lookup(response, strict=True)

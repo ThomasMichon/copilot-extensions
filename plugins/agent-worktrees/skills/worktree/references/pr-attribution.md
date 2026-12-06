@@ -81,9 +81,16 @@ cross-machine SSH scan when no local match exists:
 Compound selectors match both an actual assigned literal name and the
 name/suffix pair, without blindly stripping a final hexadecimal word.
 `resolve`/`embody` check remote collisions even after a local compound match;
-multiple matches refuse rather than choosing an owner. They query both
-interpretations through the old `codename-lookup <name> --json` syntax and
-filter returned suffixes locally within the existing per-machine deadline.
+multiple matches refuse rather than choosing an owner. The existing
+`codename-lookup <name> --json` endpoint advertises `compound_handles: true`
+on both matches and misses when it already evaluates both interpretations.
+Clients use that response directly. An absent or false capability denotes
+the supported literal-only legacy endpoint: clients also query the bare name
+and filter its returned suffix locally, sharing the existing per-machine
+deadline. Invalid capability values or an upgrade during that fallback refuse
+the incomplete lookup rather than interpreting a suffix twice. Old readers
+ignore the additive field; old providers and provider rollback retain this
+legacy path, with no retirement scheduled.
 Unavailable or malformed compound-lookup responses are explicit incomplete
 results, not absence or proof of uniqueness. The existing
 `AGENT_WORKTREES_NO_REMOTE_CODENAME` opt-out limits lookup to the local store.
