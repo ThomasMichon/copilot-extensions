@@ -18,6 +18,8 @@ from agent_dispatch.reap import (
     _Census,
     _confirmed_gone_or_reused,
     _iter_proc,
+    _scan_ps,
+    _scan_win,
     _split_cmdline,
     coordinator_install_dir,
     is_coordinator_cmdline,
@@ -139,7 +141,7 @@ def test_a_ps_listing_refuses_every_leased_launch_and_flags_its_pid() -> None:
     # listing line carrying the bootstrap is read as a coordinator -- not even a
     # genuine one -- and its pid is reported as unclassified.
     leased = f"python -c {_LEASED_BOOTSTRAP}"
-    census = parse_ps_output(
+    procs, unclassified = _scan_ps(
         "\n".join([
             f"1 {leased} /tmp/site -m unrelated serve",
             f"2 {leased} /tmp/site agent-dispatch serve  -m unrelated serve",
@@ -149,14 +151,29 @@ def test_a_ps_listing_refuses_every_leased_launch_and_flags_its_pid() -> None:
             "6 python -m unrelated serve",
         ])
     )
-    assert [p.pid for p in census] == [5]
-    assert census.unclassified == {1, 2, 3, 4}
+    assert [p.pid for p in procs] == [5]
+    assert unclassified == [1, 2, 3, 4]
 
 
 def test_a_windows_listing_flags_a_process_with_no_command_line() -> None:
-    census = parse_win_output("7\t\n8\tpython -m agent_dispatch serve\n9\tpython -m other\n")
-    assert [p.pid for p in census] == [8]
-    assert census.unclassified == {7}
+    procs, unclassified = _scan_win("7\t\n8\tpython -m agent_dispatch serve\n9\tpython -m other\n")
+    assert [p.pid for p in procs] == [8]
+    assert unclassified == [7]
+
+
+def test_the_public_listing_parsers_return_a_plain_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ps = parse_ps_output("5 python -m agent_dispatch serve\n")
+    win = parse_win_output("8\tpython -m agent_dispatch serve\n")
+    assert type(ps) is list and [p.pid for p in ps] == [5]
+    assert type(win) is list and [p.pid for p in win] == [8]
+    monkeypatch.setattr(
+        reap_mod, "_iter_coordinator_processes_strict",
+        lambda: _Census([CoordProc(pid=5, cmdline="x")], [6]),
+    )
+    census = reap_mod.iter_coordinator_processes()
+    assert type(census) is list and [p.pid for p in census] == [5]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="procfs is POSIX-only")

@@ -329,13 +329,13 @@ def is_foreign_home_coordinator(cmdline: str, home: Path) -> bool:
     return os.path.isabs(launch.program) and not _within(launch.program, home)
 
 
-def parse_ps_output(text: str) -> _Census:
-    """Parse ``ps -eo pid=,args=`` output into coordinator procs (pure).
+def _scan_ps(text: str) -> tuple[list[CoordProc], list[int]]:
+    """Coordinators in ``ps -eo pid=,args=`` output, and the pids it refused.
 
     Each match keeps the exact vector :func:`_listing_vector` rebuilt, rendered
     so later parsing of :attr:`CoordProc.cmdline` cannot re-read the lossy
     listing differently. A listing it refuses (a leased launch) is not dropped
-    silently: its pid is recorded as unclassified.
+    silently: its pid is returned as unclassified.
     """
     procs: list[CoordProc] = []
     unclassified: list[int] = []
@@ -358,14 +358,14 @@ def parse_ps_output(text: str) -> _Census:
         cmdline = _render_vector(vector)
         if is_coordinator_cmdline(cmdline):
             procs.append(CoordProc(pid=pid, cmdline=cmdline))
-    return _Census(procs, unclassified)
+    return procs, unclassified
 
 
-def parse_win_output(text: str) -> _Census:
-    """Parse ``<pid>\\t<commandline>`` lines (Win32_Process) into procs (pure).
+def _scan_win(text: str) -> tuple[list[CoordProc], list[int]]:
+    """Coordinators in ``<pid>\\t<commandline>`` lines, and the unreadable pids.
 
     A process with no command line (CIM reports none for one it may not read) is
-    recorded as unclassified.
+    returned as unclassified.
     """
     procs: list[CoordProc] = []
     unclassified: list[int] = []
@@ -381,7 +381,17 @@ def parse_win_output(text: str) -> _Census:
             procs.append(CoordProc(pid=pid, cmdline=cmd))
         elif not cmd.strip():
             unclassified.append(pid)
-    return _Census(procs, unclassified)
+    return procs, unclassified
+
+
+def parse_ps_output(text: str) -> list[CoordProc]:
+    """Parse ``ps -eo pid=,args=`` output into coordinator procs (pure)."""
+    return _scan_ps(text)[0]
+
+
+def parse_win_output(text: str) -> list[CoordProc]:
+    """Parse ``<pid>\\t<commandline>`` lines (Win32_Process) into procs (pure)."""
+    return _scan_win(text)[0]
 
 
 def _iter_proc(proc_root: Path = Path("/proc")) -> _Census | None:
@@ -423,7 +433,7 @@ def _iter_posix() -> list[CoordProc]:
     out = subprocess.run(  # noqa: S603 -- fixed argv, no shell; ps via PATH by design
         argv, capture_output=True, text=True, timeout=_ENUM_TIMEOUT_S, check=False,
     )
-    return parse_ps_output(out.stdout or "")
+    return _Census(*_scan_ps(out.stdout or ""))
 
 
 def _iter_windows() -> list[CoordProc]:
@@ -438,13 +448,13 @@ def _iter_windows() -> list[CoordProc]:
         argv, capture_output=True, text=True, timeout=_ENUM_TIMEOUT_S, check=False,
         **no_window_kwargs(),
     )
-    return parse_win_output(out.stdout or "")
+    return _Census(*_scan_win(out.stdout or ""))
 
 
 def iter_coordinator_processes() -> list[CoordProc]:
     """Enumerate live coordinator processes (best-effort; ``[]`` on failure)."""
     try:
-        return _iter_coordinator_processes_strict()
+        return list(_iter_coordinator_processes_strict())
     except Exception:  # best-effort: enumeration must never raise into a caller
         log.debug("coordinator enumeration failed", exc_info=True)
         return []
