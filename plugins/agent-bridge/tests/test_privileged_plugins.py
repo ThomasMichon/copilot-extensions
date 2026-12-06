@@ -435,8 +435,6 @@ async def test_receiver_cold_resume_keeps_binding_through_real_manager(
     mock_acp_client: MagicMock,
     resume_failure: str | None,
 ) -> None:
-    from agent_bridge import session_manager as core
-
     root = checkout(tmp_path / "receiver")
     payload = marketplace(root)
     settings = root / ".github" / "copilot" / "settings.json"
@@ -469,14 +467,17 @@ async def test_receiver_cold_resume_keeps_binding_through_real_manager(
     assert not restarted._provider_backed_target(current.target)
     monkeypatch.setattr(restarted, "_try_reattach_live_host", AsyncMock(return_value=False))
 
-    async def spawn(target: SpawnTarget, **kwargs: Any) -> MagicMock:
+    async def host_resume(target: SpawnTarget, **kwargs: Any) -> tuple[Any, str]:
+        # The cold resume relaunches the same prepared local copilot under a
+        # Session Host, which loads the retained native conversation.
         await prepare(target)
-        process = MagicMock()
-        process.proc.pid = 12345
-        return process
+        load_id = kwargs["load_session_id"]
+        await mock_acp_client.load_session(
+            cwd=kwargs.get("session_cwd"), session_id=load_id, mcp_servers=kwargs.get("mcp_servers"),
+        )
+        return mock_acp_client, load_id
 
-    monkeypatch.setattr(core, "spawn", AsyncMock(side_effect=spawn))
-    monkeypatch.setattr(core, "AcpClient", MagicMock(return_value=mock_acp_client))
+    monkeypatch.setattr(restarted, "_connect_via_session_host", host_resume)
     agent = BridgeAgent(restarted, resolver=resolver, default_agent="worker")
     native_id = current.acp_session_id
     if resume_failure is not None:
@@ -746,24 +747,38 @@ async def test_parent_provenance_survives_restart_and_refusal_never_recreates(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     mock_acp_client: MagicMock,
+    hosted_acp_open: Any,
     failure: Exception,
     attempts: int,
 ) -> None:
-    from agent_bridge import session_manager as core
+    from agent_bridge import hosted_transport_launch
+    from agent_bridge.hosted_transport_launch import HostedLaunch
 
     monkeypatch.setattr(elevated, "is_process_elevated", lambda: False)
     monkeypatch.setattr("agent_bridge.session_resume._MAX_RESUME_ROUNDS", 2)
     monkeypatch.setattr(venue_plugins, "resolve_controller_cwd", AsyncMock(return_value=str(tmp_path)))
-    process = MagicMock()
-    process.proc.pid = 12345
-    spawned = AsyncMock(return_value=process)
-    monkeypatch.setattr(core, "spawn", spawned)
+
+    async def prepared(target: SpawnTarget, **_kwargs: Any) -> Any:
+        return HostedLaunch(argv=list(target.spawn_command or []), env={}, cwd=str(tmp_path), boundary="elevated")
+
+    spawned = AsyncMock(side_effect=prepared)
+    monkeypatch.setattr(hosted_transport_launch, "prepare_hosted_launch", spawned)
     mock_acp_client._initialize_result = InitializeResponse(
         protocol_version=PROTOCOL_VERSION, field_meta={
             module.META_KEY: {"version": 1, "repository_hosting_version": 1},
         },
     )
-    monkeypatch.setattr(core, "AcpClient", MagicMock(return_value=mock_acp_client))
+    connects: list[dict[str, Any]] = []
+
+    async def host_connect(self: SessionManager, _target: SpawnTarget, **kwargs: Any) -> Any:
+        # The hosted relay binds verified context after initialize and before
+        # session/new or session/load, exactly as the real Host connect does.
+        connects.append(kwargs)
+        assert kwargs["hosted_launch"].boundary == "elevated"
+        await module.bind_privileged_context(mock_acp_client, kwargs["privileged_session"])
+        return await hosted_acp_open(mock_acp_client, kwargs)
+
+    monkeypatch.setattr(SessionManager, "_connect_via_session_host", host_connect)
     target = SpawnTarget(
         type="command", elevated=True, cwd=str(tmp_path),
         env={"REQUEST": "kept"},
@@ -794,13 +809,14 @@ async def test_parent_provenance_survives_restart_and_refusal_never_recreates(
     mock_acp_client.load_session.side_effect = failure
     mock_acp_client.stderr_tail.return_value = ""
     mock_acp_client.new_session.reset_mock()
-    mock_acp_client.shutdown.reset_mock()
     spawned.reset_mock()
+    connects.clear()
     with pytest.raises(type(failure), match="legacy|relay lost"):
         await session_manager.resume_session(session.session_id, allow_recreate=True)
     assert session.status == SessionStatus.STOPPED and spawned.await_count == attempts
     mock_acp_client.new_session.assert_not_awaited()
-    assert mock_acp_client.shutdown.await_count == attempts
+    assert len(connects) == attempts
+    assert all(c["load_session_id"] == session.acp_session_id for c in connects)
     assert mock_acp_client._privileged_launch_context.digest() == original.digest()
 
 

@@ -98,7 +98,9 @@ An observational prepare/read, one-shot begin and original outcome report
 preserve distinct native acceptance, consumption and unknown state across
 closure and reopen. These DB primitives do not enroll transports automatically.
 The linked guide describes explicit internal local process-owned ACP selection
-and final-send wiring; complete runtime qualification remains false.
+and final-send wiring; complete runtime qualification remains false. Bridge no
+longer launches process-owned ACP sessions, so that selection currently refuses
+runtime sessions.
 
 ## Internal inbox handoff owner
 

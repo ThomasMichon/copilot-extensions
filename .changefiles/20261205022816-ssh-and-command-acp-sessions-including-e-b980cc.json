@@ -1,0 +1,9 @@
+{
+  "comment": "SSH and command ACP sessions (including elevated launches) now run under a local Session Host, so they survive bridge restarts and drains; a hosted SSH session owns its auth-hook forwards on per-session ports and refuses hooks that cannot advertise them; the process-owned ACP transport path is removed and unrecognised target shapes are refused. On a Windows bridge, an SSH session whose route goes through a ProxyCommand or ProxyJump is refused with a non-retryable error naming the limitation, because the Session Host does not yet host the proxy broker such a route needs on Windows.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}

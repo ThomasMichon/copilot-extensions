@@ -12,21 +12,18 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from repository_policy import AgentHostingError
 
-from agent_remote_driver.session_preferences import client_preferences
 from .retained_metadata_import import MetadataImport
 from .cold_outages import admitted_recovery, guarded_resume, recovery_admission
 from .session_status import SessionStatus
 from .acquisition_worktree_writer import session_writer
-from .owned_workspace import (
-    can_resume_allocation, prepare_session as prepare_owned_workspace, retains_allocation,
-)
+from .owned_workspace import can_resume_allocation, retains_allocation
 from .startup_progress import lifecycle_lock, observed, phase
 from .transport import SpawnTarget
-from .privileged_plugins import CONTEXT_KEY, PrivilegedLaunchRefused, relay_agent, start_client
+from .privileged_plugins import CONTEXT_KEY, PrivilegedLaunchRefused, relay_agent
+from .hosted_transport_launch import spawner_stderr_tail
 from .session_manager import (
     _MAX_RESUME_ROUNDS,
     _default_cwd,
-    _venue_workspace_cwd,
     Session,
     log,
 )
@@ -44,12 +41,6 @@ _NATIVE_OWNER_CALLER_PREFIX = "native-owner-resume:"
 class _ResumeHostOptions(TypedDict, total=False):
     acquisition_launch: AcquisitionLaunchOwner
     recovery_operation: RetainedRecovery
-
-
-def _core() -> Any:
-    from . import session_manager as core
-
-    return core
 
 
 def _record_launch_refused(session: Any, exc: Any) -> None:
@@ -298,7 +289,6 @@ class _SessionResumeMixin:
             ):
                 # Creation identity survives an interrupted acknowledgement too.
                 allow_recreate = False
-            core = _core()
             allocation_recovery = can_resume_allocation(session)
             if not session.acp_session_id and retains_allocation(session):
                 allow_recreate = False
@@ -440,6 +430,7 @@ class _SessionResumeMixin:
 
             for attempt in range(1, _MAX_RESUME_ROUNDS + 1):
                 client = None
+                custody = self._hosted_launch_custody()
                 try:
                     session.target = resume_target
                     if recovery_operation is not None:
@@ -449,6 +440,7 @@ class _SessionResumeMixin:
                         from .cold_outages import launching
 
                         launching(self, session)
+                    host_result: tuple[AcpClient, str] | None
                     with phase("session-host-preparation"):
                         if (
                             acquisition_launch is not None or recovery_operation is not None
@@ -482,54 +474,14 @@ class _SessionResumeMixin:
                     )
                     client = host_result[0] if host_result is not None else None
                     if client is None:
-                        with phase("process-preparation"):
-                            await prepare_owned_workspace(session, self._db)
-                            agent_proc = await core.spawn(session.target)
-                        client = core.AcpClient(
-                            on_event=on_acp_event,
-                            on_permission=permission_callback,
-                            model_override=session.model_override,
-                            effort_override=session.effort_override,
-                            **client_preferences(session.target, self._db, session_id),
-                        )
-                        from .retained_session_recovery import permission_held
-
-                        if permission_callback or permission_held(self._db, session.target):
-                            client.auto_approve = False
-                        # Bound each round so a stalled Copilot ACP launch (the
-                        # "Resuming…"/extension-reload race, #1468) fails fast and
-                        # we re-roll, rather than hanging in STARTING.
-                        with phase("acp-initialize"):
-                            await asyncio.wait_for(
-                                start_client(client, agent_proc.proc, session),
-                                timeout=self._timeouts.session_start,
-                            )
-                        if session.acp_session_id:
-                            with phase("native-session-load"):
-                                await asyncio.wait_for(
-                                    client.load_session(
-                                        cwd=(
-                                            _venue_workspace_cwd(session.target)
-                                            or session.target.cwd
-                                            or _default_cwd(session.target)
-                                        ),
-                                        session_id=session.acp_session_id,
-                                        mcp_servers=session.mcp_servers,
-                                    ),
-                                    timeout=self._timeouts.session_new,
-                                )
-                            resumed_acp_id = session.acp_session_id
-                        else:
-                            resumed_acp_id = await asyncio.wait_for(
-                                client.new_session(
-                                    cwd=(
-                                        _venue_workspace_cwd(session.target)
-                                        or session.target.cwd
-                                        or _default_cwd(session.target)
-                                    ),
-                                    mcp_servers=session.mcp_servers,
-                                ),
-                                timeout=self._timeouts.session_new,
+                        # Every other target (local, SSH, command) re-launches
+                        # under a local Session Host; each round owns its Host.
+                        with phase("session-host-preparation"):
+                            client, resumed_acp_id = await self._connect_owned_host(
+                                session, on_acp_event=on_acp_event,
+                                permission_callback=permission_callback,
+                                load_session_id=session.acp_session_id or None,
+                                custody=custody,
                             )
 
                     if load_existing and resumed_acp_id != session.acp_session_id:
@@ -575,6 +527,8 @@ class _SessionResumeMixin:
                     if client is not None and recovery_operation is None:
                         with contextlib.suppress(Exception):
                             await client.shutdown()
+                    with contextlib.suppress(Exception):
+                        await custody.reap(self, session_id, "resume cancelled")
                     if recovery_operation is None:
                         session.client = None
                     raise
@@ -614,7 +568,9 @@ class _SessionResumeMixin:
                         raise
                     # Capture the child's startup stderr tail BEFORE tearing the
                     # client down, so the retry marker records why it stalled.
-                    stderr_tail = client.stderr_tail() if client else ""
+                    stderr_tail = (
+                        getattr(client, "stderr_tail", lambda: "")() if client else ""
+                    ) or spawner_stderr_tail(custody)
                     # Many stall exceptions (notably ``asyncio.TimeoutError()``)
                     # have an empty ``str()`` -- keep the type so markers/logs are
                     # interpretable.
@@ -626,6 +582,7 @@ class _SessionResumeMixin:
                         if client:
                             with contextlib.suppress(Exception):
                                 await client.shutdown()
+                        await custody.reap(self, session_id, "resume attempt failed")
                         session.client = None
                     if (
                         cold_outage is not None or acquisition_launch is not None
@@ -704,6 +661,7 @@ class _SessionResumeMixin:
             # (#1468). Only reached when allow_recreate and no round succeeded.
             if session.status != SessionStatus.IDLE:
                 recreate_client: AcpClient | None = None
+                recreate_custody = self._hosted_launch_custody()
                 try:
                     host_result = await self._resume_via_new_remote_host(
                         session,
@@ -714,33 +672,9 @@ class _SessionResumeMixin:
                     if host_result is not None:
                         recreate_client, new_acp = host_result
                     else:
-                        await prepare_owned_workspace(session, self._db)
-                        agent_proc = await core.spawn(session.target)
-                        recreate_client = core.AcpClient(
-                            on_event=on_acp_event,
-                            on_permission=permission_callback,
-                            model_override=session.model_override,
-                            effort_override=session.effort_override,
-                            **client_preferences(session.target, self._db, session_id),
-                        )
-                        from .retained_session_recovery import permission_held
-
-                        if permission_callback or permission_held(self._db, session.target):
-                            recreate_client.auto_approve = False
-                        await asyncio.wait_for(
-                            start_client(recreate_client, agent_proc.proc, session),
-                            timeout=self._timeouts.session_start,
-                        )
-                        new_acp = await asyncio.wait_for(
-                            recreate_client.new_session(
-                                cwd=(
-                                    _venue_workspace_cwd(session.target)
-                                    or session.target.cwd
-                                    or _default_cwd(session.target)
-                                ),
-                                mcp_servers=session.mcp_servers,
-                            ),
-                            timeout=self._timeouts.session_new,
+                        recreate_client, new_acp = await self._connect_owned_host(
+                            session, on_acp_event=on_acp_event,
+                            permission_callback=permission_callback, custody=recreate_custody,
                         )
                     old_acp = session.acp_session_id
                     session.client = recreate_client
@@ -794,6 +728,8 @@ class _SessionResumeMixin:
                     if recreate_client:
                         with contextlib.suppress(Exception):
                             await recreate_client.shutdown()
+                    with contextlib.suppress(Exception):
+                        await recreate_custody.reap(self, session_id, "recreate failed")
                     exc_desc = f"{type(exc).__name__}: {exc}".rstrip(": ")
                     if isinstance(exc, LaunchRefusedError):
                         # A refusal at the recreate step is the same terminal
@@ -887,7 +823,6 @@ class _SessionResumeMixin:
 
             await require_session_hosting(self, session, operation="resync", fence=hosting_fence)
             require_unassociated_session(self, session, operation="resync")
-            core = _core()
             if session.status == SessionStatus.RUNNING:
                 turn_live = (
                     session._prompt_task is not None
@@ -927,30 +862,39 @@ class _SessionResumeMixin:
                     self._handle_usage_update(session, data)
 
             client: AcpClient | None = None
+            custody = self._hosted_launch_custody()
             try:
-                core = _core()
-                await prepare_owned_workspace(session, self._db)
                 from .acp_permission_posture import preapproved_target
                 from .retained_session_recovery import permission_held
+                from .venue_launch_policy import gate_raw_codespace_spawn
 
-                agent_proc = await core.spawn(preapproved_target(
+                target = preapproved_target(
                     session.target,
                     manual_permissions=permission_held(self._db, session.target),
-                ))
-                client = core.AcpClient(
-                    on_event=on_capture,
-                    model_override=session.model_override,
-                    effort_override=session.effort_override,
-                    **client_preferences(session.target, self._db, session_id),
                 )
-                await start_client(client, agent_proc.proc, session)
-                # suppress_replay=False -> the replayed history is captured.
-                await client.load_session(
-                    cwd=session.target.cwd or _default_cwd(session.target),
-                    session_id=session.acp_session_id,
-                    mcp_servers=session.mcp_servers,
-                    suppress_replay=False,
+                # A refused CodeSpace resync must leave the previous Host alone.
+                await gate_raw_codespace_spawn(target)
+                # The replay replaces the agent: retire the previous Host so
+                # its child does not keep serving the same ACP session. A
+                # far-side Host is retired only once its exit is verified.
+                previous = self._host_index.get(session_id)
+                if previous is not None:
+                    await self._retire_replaced_host(previous, "resync replaces the agent")
+                session.target = target
+                # CodeSpace/container sessions relaunch their far-side Host,
+                # exactly like resume/recreate; anything else is hosted locally.
+                result = await self._resume_via_new_remote_host(
+                    session, on_acp_event=on_capture, permission_callback=None,
+                    load_existing=True, suppress_replay=False, keep_auto_approve=True,
                 )
+                if result is None:
+                    result = await self._connect_owned_host(
+                        session, on_acp_event=on_capture, permission_callback=None,
+                        load_session_id=session.acp_session_id, target=target,
+                        suppress_replay=False, keep_auto_approve=True,
+                        session_cwd=target.cwd or _default_cwd(target), custody=custody,
+                    )
+                client = result[0]
 
                 count = 0
                 if session.event_log:
@@ -975,6 +919,8 @@ class _SessionResumeMixin:
                 if client:
                     with contextlib.suppress(Exception):
                         await client.shutdown()
+                with contextlib.suppress(Exception):
+                    await custody.reap(self, session_id, "resync failed")
                 session.client = None
                 session.status = SessionStatus.STOPPED
                 self._db.update_session_status(

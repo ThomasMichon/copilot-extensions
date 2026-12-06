@@ -766,6 +766,40 @@ Bridge journal into the core. On Windows the host breaks
 away from the daemon's job; on POSIX it runs in its own session, so a daemon
 restart does not inherently close the child's pipes.
 
+Every ACP session is hosted; there is no bridge-owned process transport. SSH
+and command targets (mesh agents, `spawn_command` providers and elevated
+launches) run their transport process -- a self-contained `ssh` client that
+does not use the daemon's ControlMaster, or the provider/elevated command -- as
+the child of a local Session Host. The daemon still performs the pre-launch
+work (hosting policy, auth-hook forwards, connectivity, remote worktree and
+plugin preparation) and records the Host in the durable index, so a restart or
+cutover detaches and reattaches instead of cancelling the turn. Only the local
+end is hosted: the SSH network leg depends on the client staying up. The client
+owns its auth-hook `-R` forwards on per-session remote ports (see
+[Auth Hooks](machine-config.md#auth-hooks)), so tearing down the daemon's
+ControlMaster leaves them in place, but they reach the daemon's local relay,
+which must come back on the same port after a restart. Hosting the SSH far side
+is follow-up work.
+Unrecognised target shapes refuse to launch. On a Windows bridge, an SSH target
+whose route goes through a `ProxyCommand` or `ProxyJump` also refuses to launch,
+with a non-retryable SSH-stage connect error naming the limitation: on Windows
+such a route must run behind a proxy broker owned by the process that launches
+the client, and the Session Host does not host one yet.
+
+An explicit stop, idle reap or end of a hosted transport kills its child and
+Host and then waits for the child to exit, recording a
+`hosted_transport_reaped` event with the outcome. Each signal is bound to the
+start time recorded for that process at launch. A pid that no longer matches
+has been reused, so the daemon leaves it alone, logs it and records it as
+`identity_refused`. A POSIX sudo-wrapped
+elevated child runs as root, so the daemon cannot signal it. Killing its Host
+closes the child's stdin, and the agent exits on EOF. The daemon allows a
+longer grace period for that exit and records the unsignalable pids. If the
+child ignores EOF, it can outlive the stop. The daemon then logs a warning
+naming the survivor and cannot end it without elevation. On Windows, the
+elevated transport is the user-level relay command, so it is signalled
+directly.
+
 The legacy version-1 Session Host connection reads and validates the complete
 `ATTACH` cursor and configured connect nonce before displacing its current
 frontend or changing reap timers, detach state or the acknowledgement cursor.

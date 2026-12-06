@@ -16,10 +16,11 @@ per-boundary transport in the ACP hot path. ``refresh_endpoint`` is what the
 liveness-driven reattach driver calls on ``disconnected`` before it redials: a
 no-op for a local Host, a re-establish-the-forward for SSH / CodeSpace.
 
-Phase P2a ships this seam with the **local** implementation only (a refactor of
-the shipped ``launch_session_host`` path) plus the connect-auth **nonce**;
-``ElevatedSpawner`` / ``SshSpawner`` / ``CodeSpaceSpawner`` are additive later
-slices that reuse this exact interface.
+Implementations: :class:`LocalSpawner` (local copilot, and -- via
+``hosted_transport_launch`` -- machine-mesh SSH clients and command/elevated
+transports as local children) and :class:`CodeSpaceSpawner` (CodeSpace and
+container far sides). A far-side ``SshSpawner`` for mesh hosts, and an elevated
+far side, are additive slices that reuse this exact interface.
 """
 
 from __future__ import annotations
@@ -34,13 +35,16 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
+
+if TYPE_CHECKING:
+    from .host_index import HostRecord
 
 log = logging.getLogger("agent-bridge.session-host.spawner")
 
@@ -125,7 +129,7 @@ class SpawnedHost:
     nonce: str = ""
     state_file: str = ""
     proc: Any = None
-    endpoint: dict = field(default_factory=dict)
+    endpoint: dict[str, Any] = field(default_factory=dict)
     forward: Any = None
     relay: Any = None
     _refresh: Callable[[], Awaitable[None]] | None = None
@@ -378,7 +382,7 @@ class CodeSpaceSpawner:
         from ssh_manager import LocalForward
 
         from .. import __version__
-        from . import protocol as proto
+        from agent_remote_driver.session_host import protocol as proto
         from agent_remote_driver.session_host.bundle import build_session_host_bundle
         from ..portable_policy import selected_context
         from .endpoints import (
@@ -452,7 +456,7 @@ class CodeSpaceSpawner:
         from ..relay_state import get_live_relay_port
         relays = relay_forwards_from_ssh_config(
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
-            host_port_resolver=get_live_relay_port,
+            host_port_resolver=lambda: get_live_relay_port() or 0,
             reconnect_gate=getattr(self._transport, "reconnect_allowed", None),
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse)
@@ -509,7 +513,7 @@ class CodeSpaceSpawner:
                 await forward.cancel()
             await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
             raise
-        started_relays = []
+        started_relays: list[Any] = []
         for relay, relay_port in zip(relays, relay_ports, strict=True):
             try:
                 if relay not in preparation_relays:
@@ -552,7 +556,7 @@ class CodeSpaceSpawner:
                 continue
             started_relays.append(relay)
 
-        extra = {}
+        extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
         if callable(get_extra):
             extra = get_extra() or {}
@@ -584,7 +588,9 @@ class CodeSpaceSpawner:
             _refresh=_refresh,
         )
 
-    async def _require_remote_cleanup(self, state_remote, session_id, nonce, failure):
+    async def _require_remote_cleanup(
+        self, state_remote: str, session_id: str, nonce: str, failure: BaseException,
+    ) -> None:
         try:
             confirmed = await self._abort_remote_launch(state_remote, session_id, expected_nonce=nonce)
         except BaseException:
@@ -730,7 +736,7 @@ print("__REAPED__")
             return bool(await is_running())
         return True
 
-    async def recover_record(self, session_id: str):
+    async def recover_record(self, session_id: str) -> HostRecord | None:
         """Rebuild a HostRecord from the far-side authority file.
 
         Used when the frontend DB survived but its local HostIndex did not. The
@@ -904,7 +910,7 @@ print("__REAPED__")
             if spec
         ]
         config = self._transport.ssh_config()
-        extra = {}
+        extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
         if callable(get_extra):
             extra = get_extra() or {}
@@ -943,10 +949,11 @@ print("__REAPED__")
         fail_open: bool = True,
     ) -> Callable[[], Awaitable[bool]]:
         from .endpoints import transport_serving_probe
-        return transport_serving_probe(
+        probe: Callable[[], Awaitable[bool]] = transport_serving_probe(
             self._transport, relay_port, fail_open=fail_open,
             timeout=max(self._ready_timeout, self._relay_ready_timeout),
         )
+        return probe
 
     async def _poll_state(
         self,
@@ -963,6 +970,7 @@ print("__REAPED__")
             _rc, out, _err = await self._transport.run(cmd, timeout=15.0)
             out = (out or "").strip()
             if out:
+                data: dict[str, Any]
                 try:
                     data = json.loads(out)
                 except json.JSONDecodeError:

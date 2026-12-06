@@ -9,7 +9,13 @@ from typing import Any
 
 
 class _SessionHostLaunchCustodyMixin:
-    def _register_host_launch(self, spawned: Any, session_id: str) -> Any:
+    _host_index: Any
+    _forwards: dict[str, Any]
+    _relays: dict[str, list[Any]]
+
+    def _register_host_launch(
+        self, spawned: Any, session_id: str, extra: dict[str, Any] | None = None,
+    ) -> Any:
         from . import __version__
         from .session_host.host_index import HostRecord
         from zdd.diagnostics import process_start_time
@@ -35,6 +41,7 @@ class _SessionHostLaunchCustodyMixin:
                         "host_process_start": process_start_time(spawned.host_pid),
                         "child_process_start": process_start_time(spawned.child_pid),
                     } if spawned.boundary == "local" else {}),
+                    **(extra or {}),
                 },
             )
             self._host_index.register(record)

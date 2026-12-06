@@ -19,6 +19,7 @@ from .session_host_reattach import _SessionHostReattachMixin
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
+    from .hosted_transport_launch import HostedLaunch
     from .local_launch_owner import LocalLaunchOwner
     from .local_launch_preparation import PreparedLocalLaunch
     from .retained_session_recovery import RetainedRecovery
@@ -60,6 +61,11 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         prepared_local_launch: PreparedLocalLaunch | None = None,
         acquisition_launch: LocalLaunchOwner | None = None,
         recovery_operation: RetainedRecovery | None = None,
+        hosted_launch: HostedLaunch | None = None,
+        privileged_session: Any | None = None,
+        suppress_replay: bool = True,
+        keep_auto_approve: bool = False,
+        session_cwd: str | None = None,
     ) -> tuple[AcpClient, str]:
         """Spawn a child inside a survivable Session Host and drive ACP over the
         reattachable loopback endpoint (Session-Host mode).
@@ -70,7 +76,12 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         the remote-boundary ``endpoint`` descriptor -- so a restarted frontend
         can re-forward and reattach. Teardown DETACHES (host-mode
         ``AcpClient.shutdown``), never reaping the child inadvertently -- goal 1.
+
+        ``hosted_launch`` hosts a prepared SSH/command transport process
+        instead of a local copilot launch; ``privileged_session`` binds the
+        elevated relay's source context after ACP ``initialize``.
         """
+        from .hosted_transport_launch import child_exit_handler, spawner_stderr_tail
         from .session_host.acp_adapter import open_acp_streams
         self = cast("SessionManager", self)
         from agent_remote_driver.session_host.client import SessionHostClient
@@ -87,6 +98,11 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 ready_timeout=self._timeouts.session_host_ready,
             )
         spawner = cast(Any, spawner)
+        if hosted_launch is not None and (
+            remote_child_argv is not None or prepared_local_launch is not None
+            or acquisition_launch is not None or recovery_operation is not None
+        ):
+            raise ValueError("A hosted transport launch carries its own child and custody")
         if acquisition_launch is not None:
             if type(spawner) is not LocalSpawner or remote_child_argv is not None:
                 raise ValueError("Original acquisition requires the actual local Host spawner")
@@ -108,11 +124,18 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         timing = _AcpLaunchTiming(
             session_id=session_id,
             mode="session-host",
-            boundary=getattr(spawner, "boundary", "unknown"),
+            boundary=(
+                hosted_launch.boundary if hosted_launch is not None
+                else getattr(spawner, "boundary", "unknown")
+            ),
         )
 
         env: dict[str, str] | None
-        if remote_child_argv is not None:
+        if hosted_launch is not None:
+            # SSH/command transport: its pre-launch work already ran; the local
+            # Host owns the prepared transport process's stdio.
+            args, work_dir, env = list(hosted_launch.argv), hosted_launch.cwd, dict(hosted_launch.env)
+        elif remote_child_argv is not None:
             # Remote boundary (CodeSpace/mesh): the child runs on the FAR side,
             # so there is no local worktree to resolve -- the Spawner is handed
             # the remote copilot argv + remote cwd directly, and the far-side
@@ -183,7 +206,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             # 127.0.0.1:<local_port>. spawn() blocks briefly on host readiness,
             # so it is already off-loop.
             step_started = time.monotonic()
-            if remote_child_argv is None:
+            if remote_child_argv is None and hosted_launch is None:
                 require_path_hosting(work_dir)
             else:
                 await require_target_hosting(target)
@@ -246,7 +269,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             # Surface a mid-session transport drop (loopback socket down, host +
             # child alive) as ``disconnected`` so the reattach driver fires (P1).
             streams.on_transport_lost = client.mark_transport_lost
-            streams.on_child_exit = client.mark_host_child_exited
+            stderr_log = getattr(spawner, "stderr_log", None) if hosted_launch is not None else None
+            on_child_exit = child_exit_handler(client, stderr_log, on_acp_event)
+            streams.on_child_exit = on_child_exit
             # Retain the host control channel so the manager can push STATUS
             # (reapable) / DETACH (graceful) for host self-reap (#51).
             client.session_host_client = sock
@@ -256,7 +281,10 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 recovery_operation.session.client = client
             from .retained_session_recovery import permission_held
 
-            if permission_callback or recovery_operation is not None or permission_held(self._db, target):
+            if (
+                (permission_callback or recovery_operation is not None or permission_held(self._db, target))
+                and not keep_auto_approve
+            ):
                 client.auto_approve = False
             with capture_acp_parse_errors() as parse_errors:
                 try:
@@ -273,12 +301,17 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     ))
                     timing.add("acp_initialize", time.monotonic() - step_started)
                     if streams.child_exit_code is not None:
-                        client.mark_host_child_exited(streams.child_exit_code)
+                        on_child_exit(streams.child_exit_code)
+                        tail = spawner_stderr_tail(spawner)
                         raise ConnectionError(
                             "Session Host child exited during ACP startup "
-                            f"(code={streams.child_exit_code})"
+                            f"(code={streams.child_exit_code})" + (f"\n{tail}" if tail else "")
                         )
-                    session_cwd = remote_cwd or target.cwd or _default_cwd(target)
+                    if privileged_session is not None:
+                        from .privileged_plugins import bind_privileged_context
+
+                        await bind_privileged_context(client, privileged_session)
+                    session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
                     if load_session_id:
@@ -291,6 +324,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                                 session_id=load_session_id,
                                 mcp_servers=mcp_servers,
                                 timing_callback=timing.add,
+                                **({} if suppress_replay else {"suppress_replay": False}),
                                 **({"acquisition_launch": acquisition_launch} if acquisition_launch is not None else {}),
                                 **({"recovery_operation": recovery_operation} if recovery_operation is not None else {}),
                             ),
@@ -313,15 +347,16 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     log.info("ACP launch timing: result=ok %s", timing.summary())
                 except (TimeoutError, asyncio.TimeoutError) as exc:
                     # Leave a queryable marker so a stalled session-host resume/launch
-                    # is not a silent [starting]->[stopped] (#1468). The child's
-                    # stderr lives in the Session Host here (not this frontend), so
-                    # the tail is empty -- the always-logged child stderr carries it.
+                    # is not a silent [starting]->[stopped] (#1468). A hosted
+                    # transport child's stderr tail comes from the Host's bounded
+                    # log; a local copilot child's stderr is not captured.
                     with contextlib.suppress(Exception):
                         on_acp_event("acp_launch_timeout", {
                             "stage": "LAUNCH_ACP",
                             "mode": "session-host",
                             "handshake_timeout_s": self._timeouts.session_start,
                             "session_new_timeout_s": self._timeouts.session_new,
+                            "stderr_tail": spawner_stderr_tail(spawner),
                             "timing_ms": timing.step_map_ms(),
                             **launch_stall_details(client, list(target.copilot_args)),
                         })
@@ -403,13 +438,26 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                             session_id, truncation_note,
                         )
                         raise ConnectionError(f"{exc} -- {truncation_note}") from exc
+                    tail = spawner_stderr_tail(spawner)
+                    if tail and isinstance(exc, ConnectionError):
+                        raise ConnectionError(f"{exc}\n{tail}") from exc
                     raise
 
         record = (
             acquisition_launch._host_record if acquisition_launch is not None
             else recovery_operation.host_record if recovery_operation is not None
-            else self._register_host_launch(spawned, session_id)
+            else self._register_host_launch(
+                spawned, session_id,
+                {
+                    "hosted_transport": hosted_launch.boundary,
+                    **({"stderr_log": stderr_log} if stderr_log else {}),
+                } if hosted_launch is not None else None,
+            )
         )
+        if hosted_launch is not None:
+            # The transport child is not a local copilot: no local privileged
+            # launch evidence or worktree liveness lock describes it.
+            return client, acp_sid
         if record is not None:
             from .privileged_plugins import remember_host_launch
 
@@ -636,7 +684,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         ):
             self._release_codespace_lock(session_id)
 
-    def _reap_host_record(self, rec: Any, reason: str, *, remove_index: bool = True) -> None:
+    def _reap_host_record(self, rec: Any, reason: str, *, remove_index: bool = True) -> list[int]:
         """Reap a Session Host + its child and drop the durable index record.
 
         Kills the **child first** -- a POSIX SIGTERM to the host does not run its
@@ -645,6 +693,10 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         ``taskkill /T`` collects the process tree, and the host's kill-on-close
         job also takes the child). Used for both the explicit-terminate reap
         (#1786) and the version-mux stranded/forced reap.
+
+        A hosted transport's child tree and Host are instead terminated only
+        while they still carry the start-time identity recorded at launch;
+        returns the pids refused because they no longer do.
         """
         self = cast("SessionManager", self)
         from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
@@ -653,14 +705,36 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             "Reaping Session Host for session %s (host pid=%s, child pid=%s): %s",
             rec.session_id, rec.host_pid, rec.child_pid, reason,
         )
+        refused: list[int] = []
         boundary = getattr(rec, "boundary", "local")
         if boundary == "local":
-            kill_pid(rec.child_pid, force=True)
-            kill_pid(rec.host_pid, force=True)
+            from .hosted_transport_launch import is_hosted_transport, terminate_hosted_tree
+
+            if is_hosted_transport(rec):
+                extra = getattr(rec, "extra", None) or {}
+                _, denied, refused = terminate_hosted_tree(
+                    rec.child_pid, extra.get("child_process_start"),
+                    rec.host_pid, extra.get("host_process_start"),
+                )
+                if denied:
+                    log.warning(
+                        "Session %s: hosted transport process(es) %s run as another "
+                        "user and cannot be signalled; stopping their Host closes "
+                        "their stdin so they exit on EOF", rec.session_id, denied,
+                    )
+                if refused:
+                    log.warning(
+                        "Session %s: left pid(s) %s alone; they are no longer the "
+                        "processes its hosted transport launched", rec.session_id, refused,
+                    )
+            else:
+                kill_pid(rec.child_pid, force=True)
+                kill_pid(rec.host_pid, force=True)
             # Clear the zombie a host we parented leaves behind (no-op for a
             # reattached host that init reaps, or on Windows).
-            reap_zombie(rec.child_pid)
-            reap_zombie(rec.host_pid)
+            for pid in (rec.child_pid, rec.host_pid):
+                if pid not in refused:
+                    reap_zombie(pid)
         else:
             # Remote (CodeSpace / mesh) boundary: host_pid/child_pid live on the
             # FAR side -- killing those pid numbers locally would hit unrelated
@@ -681,6 +755,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             from . import bridge_lock
             bridge_lock.remove_sync(rec.session_id)
         self._disconnected_reattach_failures.pop(rec.session_id, None)
+        return refused
 
     def _kill_forward_sync(
         self,

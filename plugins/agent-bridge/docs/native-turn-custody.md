@@ -42,6 +42,9 @@ An internal source owner may call `SessionManager.enroll_native_turn_transport`
 with its existing installation and enrolled frontend admission. This selects
 only an idle local process-owned `AcpClient`, retaining the actual manager,
 database, Session, target/cwd, client, Process and SDK connection references.
+Bridge ACP sessions now always run under a Session Host, so no runtime launch
+produces such a client; this selection refuses them until it gains a hosted
+transport adapter.
 The child and frontend births are observed through the existing process helper;
 the consumer receives a fresh in-memory incarnation. Repeated selection is
 idempotent only while that original owner remains current. No inbox

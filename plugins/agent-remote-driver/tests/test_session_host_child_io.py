@@ -49,13 +49,17 @@ def test_take_child_options_unsets_named_variables_and_consumes_the_options() ->
     "raw", ["", " ", "not json", '{"VIRTUAL_ENV": 1}', '["ok", 2]', '["ok", ""]'],
 )
 def test_take_child_options_refuses_a_malformed_unset_list(raw: str) -> None:
-    with pytest.raises(ValueError, match="JSON list of names"):
+    with pytest.raises(ValueError) as refused:
         take_child_options({CHILD_ENV_UNSET_ENV: raw, "VIRTUAL_ENV": "/venv"})
+    message = str(refused.value)
+    assert message == f"{CHILD_ENV_UNSET_ENV} must be a JSON list of variable names"
+    assert raw.strip() == "" or raw not in message
 
 
 def test_take_child_options_refuses_an_empty_stderr_log_and_ignores_absent_options() -> None:
-    with pytest.raises(ValueError, match="stderr log"):
+    with pytest.raises(ValueError) as refused:
         take_child_options({CHILD_STDERR_LOG_ENV: ""})
+    assert str(refused.value) == f"{CHILD_STDERR_LOG_ENV} must name a file"
     env = {"VIRTUAL_ENV": "/venv"}
     assert take_child_options(env) is None
     assert take_child_options({CHILD_ENV_UNSET_ENV: "[]", "KEEP": "1"}) is None
@@ -152,7 +156,10 @@ async def test_existing_stderr_log_is_replaced_by_a_fresh_private_file(tmp_path:
     if os.name == "posix":
         log_path.chmod(0o644)
     other_name = tmp_path / "hardlinked.log"
-    os.link(log_path, other_name)
+    try:
+        os.link(log_path, other_name)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"hard links are unavailable here: {exc}")
     process, reader = _stderr_process(b"fresh\n")
     reader.feed_eof()
     capture_stderr(process, str(log_path))

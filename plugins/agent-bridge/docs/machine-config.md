@@ -491,6 +491,26 @@ In this example, agent-bridge adds an SSH `-R` reverse port forward for
 the remote agent process, where `<relay-port>` is the daemon's live relay port
 (the declared `9857` is the fallback).
 
+> **A hosted SSH session owns its forwards.** The SSH client of an ACP session
+> runs under a Session Host and outlives the bridge's own SSH connection, so it
+> cannot share that connection's listeners. The connection keeps each hook's
+> declared `remote_port` (bridge-side preparation such as worktree resolution
+> uses it); the session's client forwards every live hook on a per-session
+> remote port of its own (chosen from 20000-32767) and rewrites each `env`
+> value equal to the declared `remote_port` to name that port — so the remote
+> agent above sees `LC_GIT_CREDENTIAL_RELAY=<session-port>`. A live hook whose
+> `env` names no port cannot tell the remote side where its listener is, so a
+> hosted SSH session refuses it (stage `TARGET_AUTH_ENV`) instead of launching
+> without the forward. Forwards declared in the SSH profile itself
+> (`RemoteForward`/`LocalForward`/`DynamicForward`) keep their usual
+> best-effort meaning: the client binds them as configured but neither owns
+> nor guarantees them, and on POSIX the bridge's own connection usually holds
+> them already, so the client's duplicate bind is only an SSH warning. A
+> profile `RemoteForward` on one of the session's far-side ports, or a profile
+> that clears all forwarding, is refused. Without profile forwards a session forward that
+> cannot bind ends the client at launch; beside profile forwards it surfaces
+> later, typically as a failed credential request.
+
 ### File Locations
 
 `config adopt` searches these paths (first match wins):

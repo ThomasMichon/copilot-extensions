@@ -1,0 +1,9 @@
+{
+  "comment": "The elevated sub-daemon relay command no longer carries the sub-daemon token as a command-line argument (visible in process listings); the bridge passes it to acp-connect through AGENT_BRIDGE_ACP_CONNECT_TOKEN, which acp-connect reads and removes from its environment. An explicit --token is still accepted.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

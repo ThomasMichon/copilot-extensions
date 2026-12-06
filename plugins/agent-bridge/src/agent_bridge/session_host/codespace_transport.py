@@ -26,12 +26,17 @@ import re
 import shlex
 import subprocess
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import wraps
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import quote
 
 from agent_procutil import no_window_flags
-from ssh_manager import CodespaceConfigSource, ConnectionManager
+from ssh_manager import CodespaceConfigSource, ConnectionManager, SSHConfig
+
+if TYPE_CHECKING:
+    from .spawner import CodeSpaceSpawner, SpawnedHost
 
 log = logging.getLogger("agent-bridge.session-host.codespace")
 # CodeSpace states in which an SSH reconnect would have to start (re-wake) it.
@@ -80,8 +85,12 @@ class CodeSpaceTransport:
         self, command: str, *, timeout: float = 60.0, input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
         await self._ensure()
-        kwargs = {"input_bytes": input_bytes} if input_bytes is not None else {}
-        res = await self._manager.exec_command(self._name, command, timeout=timeout, **kwargs)
+        if input_bytes is not None:
+            res = await self._manager.exec_command(
+                self._name, command, timeout=timeout, input_bytes=input_bytes,
+            )
+        else:
+            res = await self._manager.exec_command(self._name, command, timeout=timeout)
         return (res.exit_code, res.stdout, res.stderr)
 
     async def close(self) -> None:
@@ -179,7 +188,7 @@ class CodeSpaceTransport:
                 or not data["state"].strip()
             ):
                 raise RuntimeError("CodeSpace availability did not identify the requested target")
-            return data["state"]
+            return str(data["state"])
 
         pinned_env = getattr(self._source, "_gh_env", None)
         env = dict(pinned_env if pinned_env is not None else os.environ)
@@ -244,10 +253,10 @@ class CodeSpaceTransport:
                 f"{(err or out).decode(errors='replace').strip()}"
             )
 
-    def ssh_config(self):  # -> ssh_manager.SSHConfig
+    def ssh_config(self) -> SSHConfig:
         return self._source.get_ssh_config()
 
-    def endpoint_extra(self) -> dict:
+    def endpoint_extra(self) -> dict[str, Any]:
         return {"codespace": self._name, "repo": self._repo}
 
     def reverse_forwards(self) -> list[str]:
@@ -289,20 +298,21 @@ def workspace_folder_from_acp_command(acp_command: str) -> str | None:
 
 def _workspace_environment_probe(argument: str) -> str:
     """Parse only the provider's variable/fallback grammar; never shell-eval it."""
-    variables = []
-    value = argument
-    while value.startswith("${"):
-        match = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)", value)
+    variables: list[str] = []
+    remaining = argument
+    value: str | None = argument
+    while remaining.startswith("${"):
+        match = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)", remaining)
         if match is None:
             raise RuntimeError("Unsupported venue execution checkout expression")
         variables.append(match.group(1))
-        tail = value[match.end():]
+        tail = remaining[match.end():]
         if tail == "}":
             value = None
             break
         if not tail.startswith(":-") or not tail.endswith("}"):
             raise RuntimeError("Unsupported venue execution checkout expression")
-        value = tail[2:-1]
+        remaining = value = tail[2:-1]
     if not variables or value is not None and (
         value != "." and not value.startswith("/")
         or any(character in value for character in "$`{};|&\"'\r\n")
@@ -323,7 +333,7 @@ def _workspace_environment_probe(argument: str) -> str:
     )
 
 
-async def resolve_execution_workspace(target: dict, transport) -> str:
+async def resolve_execution_workspace(target: dict[str, Any], transport: Any) -> str:
     """Resolve a fresh/replacement child's leading `cd` without launching it."""
     from ..portable_policy import codespace_receiving_command
 
@@ -364,10 +374,10 @@ async def resolve_execution_workspace(target: dict, transport) -> str:
             raise RuntimeError(f"Could not resolve the venue execution checkout (exit {rc})")
     target["workspace_folder"] = path
     target["acp_command"] = f"cd {shlex.quote(path)} && {command.strip()}"
-    return path
+    return str(path)
 
 
-async def _refresh_checkout_metadata(target: dict) -> None:
+async def _refresh_checkout_metadata(target: dict[str, Any]) -> None:
     """Ask the provider to refresh legacy clone targets; never parse their shell."""
     provider = target.get("provider_command")
     if not isinstance(provider, list) or not provider or not all(
@@ -412,7 +422,9 @@ async def _refresh_checkout_metadata(target: dict) -> None:
     target["acp_command"] = codespace_receiving_command(target)
 
 
-async def provision_execution_checkout(target: dict, transport, *, prelude: str = "") -> None:
+async def provision_execution_checkout(
+    target: dict[str, Any], transport: Any, *, prelude: str = "",
+) -> None:
     """Run only the provider's separate clone step, inside the ready relay barrier."""
     if (
         "checkout_provision_command" not in target
@@ -434,10 +446,12 @@ async def provision_execution_checkout(target: dict, transport, *, prelude: str 
         raise RuntimeError(f"Required execution checkout provisioning failed (exit {rc})")
 
 
-def codespace_child_preparer(target, transport, *, prelude, controller_cwd,
-                             prepare_plugins, append_plugin_dirs):
+def codespace_child_preparer(
+    target: dict[str, Any], transport: Any, *, prelude: str, controller_cwd: str | None,
+    prepare_plugins: Callable[..., Awaitable[Any]], append_plugin_dirs: Callable[[str, Any], str],
+) -> Callable[[list[str]], Awaitable[list[str]]]:
     """Share the authenticated checkout/preparation barrier across fresh/recovery."""
-    async def prepare_codespace_child(argv):
+    async def prepare_codespace_child(argv: list[str]) -> list[str]:
         await provision_execution_checkout(target, transport, prelude=prelude)
         workspace = target.get("workspace_folder") or ""
         validation = (
@@ -457,10 +471,13 @@ def codespace_child_preparer(target, transport, *, prelude, controller_cwd,
     return prepare_codespace_child
 
 
-def codespace_session_operation(function):
+_Operation = TypeVar("_Operation", bound=Callable[..., Awaitable[Any]])
+
+
+def codespace_session_operation(function: _Operation) -> _Operation:
     """Serialize recovery/finalization with admission and explicit teardown."""
     @wraps(function)
-    async def serialized(manager, session, *args, **kwargs):
+    async def serialized(manager: Any, session: Any, *args: Any, **kwargs: Any) -> Any:
         if not manager._is_codespace_target(session.target):
             return await function(manager, session, *args, **kwargs)
         async with session._codespace_ownership_lock:
@@ -472,14 +489,16 @@ def codespace_session_operation(function):
             if claim_key is not None:
                 manager._acquire_codespace_lock(session.session_id, claim_key[0])
             return await function(manager, session, *args, **kwargs)
-    return serialized
+    return cast("_Operation", serialized)
 
 
 @asynccontextmanager
-async def codespace_provider_call(function, *args, **kwargs):
+async def codespace_provider_call(
+    function: Callable[..., Any], *args: Any, **kwargs: Any,
+) -> AsyncIterator[Any]:
     """Settle one bounded provider call and its local receipt before cancellation."""
     operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    cancellation = None
+    cancellation: asyncio.CancelledError | None = None
     try:
         while not operation.done():
             try:
@@ -499,9 +518,12 @@ async def codespace_provider_call(function, *args, **kwargs):
 
 
 @asynccontextmanager
-async def codespace_launch_ownership(manager, session_id, target, owner, core, *,
-                                    holder_ref=None, replace_session_id=None, retain_on_error=False,
-                                    claim_metadata=None, persist_claim_metadata=None):
+async def codespace_launch_ownership(
+    manager: Any, session_id: str, target: dict[str, Any], owner: str, core: Any, *,
+    holder_ref: str | None = None, replace_session_id: str | None = None,
+    retain_on_error: bool = False, claim_metadata: dict[str, Any] | None = None,
+    persist_claim_metadata: Callable[[], None] | None = None,
+) -> AsyncIterator[Callable[[], None]]:
     """Rollback only this start's resources, including preflight/cancellation failures."""
     from ..session_manager import CodespaceClaimConflictError, CodespaceCoordinationRejectedError
     from .spawner import RemoteSpawnCleanupPendingError
@@ -511,11 +533,11 @@ async def codespace_launch_ownership(manager, session_id, target, owner, core, *
     locked = claimed = transferred = False
     connect_started = False
 
-    def enter_connect():
+    def enter_connect() -> None:
         nonlocal connect_started
         connect_started = True
 
-    def restore_lock():
+    def restore_lock() -> None:
         if transferred:
             manager._transfer_codespace_lock(session_id, replace_session_id, name)
         elif locked and not already_held:
@@ -575,14 +597,14 @@ async def codespace_launch_ownership(manager, session_id, target, owner, core, *
         raise
 
 
-def parse_codespace_target(spawn_command: list[str]) -> dict | None:
+def parse_codespace_target(spawn_command: list[str]) -> dict[str, Any] | None:
     """Recognize a codespace command-target from its ``spawn_command`` shape.
 
     ``agent-codespaces``'s bridge provider registers each CodeSpace as a command
     agent: ``… agent_codespaces ssh --stdio <name> --repo <repo> --remote-cmd
     <acp_command>``. This extracts ``{name, repo, acp_command, workspace_folder}``
     so the daemon can route the agent through the :class:`CodeSpaceSpawner`
-    (Session-Host mode) instead of the front-owns-stdio path -- **without** a
+    (far-side Session Host) instead of hosting the stdio command locally -- **without** a
     provider-API change. ``workspace_folder`` is the ``cd`` target parsed from
     ``acp_command`` (used as the ACP session cwd; see
     :func:`workspace_folder_from_acp_command`).
@@ -637,7 +659,7 @@ def build_codespace_spawner(
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
     provision_prelude: str = "",
-):
+) -> CodeSpaceSpawner:
     """Construct a :class:`CodeSpaceSpawner` wired to a CodeSpace transport.
 
     ``relay_port`` (the daemon's credential-relay port) is carried on the
@@ -650,7 +672,7 @@ def build_codespace_spawner(
     from .spawner import CodeSpaceSpawner
 
     class _PolicyGatedSpawner(CodeSpaceSpawner):
-        async def spawn(self, child_argv, **kwargs):
+        async def spawn(self, child_argv: list[str], **kwargs: Any) -> SpawnedHost:
             import asyncio
 
             from ..venue_launch_policy import ensure_codespace_launch_allowed

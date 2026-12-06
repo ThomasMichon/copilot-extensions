@@ -24,11 +24,11 @@ unknown; startup does not wait for acknowledgement. The existing hosting,
 native-head, holder, prompt and session admission behavior remains in force.
 
 An interrupted allocation retains its original key in the session target.
-Process-owned resume uses that same origin operation before spawning; a lost
-capture does not authorize a new key or another receiving child. A historical
-legacy attempt without that intent refuses this recovery path and must be
-inspected through its original owner. No current attempt is retroactively
-adopted or cleared.
+Hosted resume, including SSH and command transports, uses that same origin
+operation before launching its Session Host; a lost capture does not authorize
+a new key or another receiving child. A historical legacy attempt without that
+intent refuses this recovery path and must be inspected through its original
+owner. No current attempt is retroactively adopted or cleared.
 
 Ordinary resume admits a failed or stopped pre-native allocation only when its
 original session-bound intent remains valid, no receiving child has yet been

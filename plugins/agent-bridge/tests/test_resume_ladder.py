@@ -3,61 +3,61 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent_bridge.models import SessionStatus
+from agent_bridge.db import Database
 from agent_bridge.session_manager import _MAX_RESUME_ROUNDS, SessionManager
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.transport import SpawnTarget
 
 
-def _mock_agent_proc():
-    proc = MagicMock()
-    proc.proc = MagicMock()
-    proc.proc.pid = 12345
-    proc.proc.returncode = None
-    proc.proc.stderr.readline = AsyncMock(return_value=b"")
-    return proc
-
-
-def _events(session, event_type):
+def _events(session: Any, event_type: str) -> list[Any]:
     return [e for e in session.event_log.get_events() if e.event == event_type]
 
 
-async def _make_stopped_session(sm, spawn_target, mock_acp_client):
+async def _make_stopped_session(
+    sm: SessionManager, spawn_target: SpawnTarget, mock_acp_client: MagicMock,
+    hosted_acp_open: Any,
+) -> Any:
     """Create an IDLE session, then mark it STOPPED so it is resumable."""
-    mock_acp_client.start = AsyncMock()
+    mock_acp_client.start_streams = AsyncMock()
     mock_acp_client.load_session = AsyncMock()
-    # Session Hosts are always on (dotfiles#1478): a local start now connects via
-    # _connect_via_session_host (a survivable host over a loopback socket) which
-    # can't stand up in a unit test. Stub it to hand back the mock client + a
-    # stable acp id. (resume_session still uses the classic spawn/load_session
-    # path the module-level patches cover.)
-    async def _fake_host_connect(target, **kwargs):
-        return mock_acp_client, mock_acp_client.acp_session_id
-    sm._connect_via_session_host = _fake_host_connect
+    # A real Session Host can't stand up in a unit test. Every resume round and
+    # the recreate relaunch under their own Host, whose connect performs the
+    # ACP handshake and loads (or creates) the native session itself; the fake
+    # emulates that so the ladder sees each round's stall or success.
+    async def _fake_host_connect(target: SpawnTarget, **kwargs: Any) -> tuple[Any, str]:
+        if kwargs.get("spawner") is not None or kwargs.get("hosted_launch") is not None:
+            await mock_acp_client.start_streams(None, None)
+        opened: tuple[Any, str] = await hosted_acp_open(mock_acp_client, kwargs)
+        return opened
+    cast(Any, sm)._connect_via_session_host = _fake_host_connect
     session = await sm.start_session(spawn_target, agent_name="a")
     session.status = SessionStatus.STOPPED
     sm._db.update_session_status(
         session.session_id, SessionStatus.STOPPED.value, 0.0
     )
-    # Force the fresh-child path (no live Session Host to reattach to).
-    sm._try_reattach_live_host = AsyncMock(return_value=False)
+    # Force the fresh-Host path (no live Session Host to reattach to).
+    cast(Any, sm)._try_reattach_live_host = AsyncMock(return_value=False)
     return session
 
 
 @pytest.mark.asyncio
-async def test_resume_retries_then_succeeds(tmp_db, spawn_target, mock_acp_client):
+async def test_resume_retries_then_succeeds(
+    tmp_db: Database, spawn_target: SpawnTarget, mock_acp_client: MagicMock, hosted_acp_open: Any,
+) -> None:
     """A stalled first launch is re-rolled; the second attempt lands IDLE, and the
-    stalled round is recorded as an acp_resume_retry event (with the stderr tail)."""
-    with patch("agent_bridge.session_manager.spawn", return_value=_mock_agent_proc()), \
-         patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
+    stalled round is recorded as an acp_resume_retry event."""
+    with patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
         sm = SessionManager(tmp_db)
-        session = await _make_stopped_session(sm, spawn_target, mock_acp_client)
+        session = await _make_stopped_session(sm, spawn_target, mock_acp_client, hosted_acp_open)
         session.mcp_servers = [{"name": "gitea-mcp"}]
 
         # First launch stalls (TimeoutError), second succeeds.
-        mock_acp_client.start = AsyncMock(side_effect=[asyncio.TimeoutError(), None])
+        mock_acp_client.start_streams = AsyncMock(side_effect=[asyncio.TimeoutError(), None])
         mock_acp_client.load_session = AsyncMock()
         mock_acp_client.stderr_tail = MagicMock(return_value="Resuming...")
 
@@ -68,7 +68,9 @@ async def test_resume_retries_then_succeeds(tmp_db, spawn_target, mock_acp_clien
     assert len(retries) == 1
     assert retries[0].data["attempt"] == 1
     assert retries[0].data["will_retry"] is True
-    assert retries[0].data["stderr_tail"] == "Resuming..."
+    # A hosted round's child stderr stays with its Session Host, not this
+    # frontend, so the marker carries no tail.
+    assert retries[0].data["stderr_tail"] == ""
     # Regression guard: a resumed session
     # must re-mount its declared MCP servers via load_session, or a
     # task-bound tool (e.g. a reviewer's dedicated Gitea credential) silently
@@ -78,15 +80,16 @@ async def test_resume_retries_then_succeeds(tmp_db, spawn_target, mock_acp_clien
 
 
 @pytest.mark.asyncio
-async def test_resume_exhausts_ladder_then_raises(tmp_db, spawn_target, mock_acp_client):
+async def test_resume_exhausts_ladder_then_raises(
+    tmp_db: Database, spawn_target: SpawnTarget, mock_acp_client: MagicMock, hosted_acp_open: Any,
+) -> None:
     """Every round stalls -> after _MAX_RESUME_ROUNDS the resume raises and the
     session is left STOPPED, with one retry marker per round (last: will_retry False)."""
-    with patch("agent_bridge.session_manager.spawn", return_value=_mock_agent_proc()), \
-         patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
+    with patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
         sm = SessionManager(tmp_db)
-        session = await _make_stopped_session(sm, spawn_target, mock_acp_client)
+        session = await _make_stopped_session(sm, spawn_target, mock_acp_client, hosted_acp_open)
 
-        mock_acp_client.start = AsyncMock(side_effect=asyncio.TimeoutError())
+        mock_acp_client.start_streams = AsyncMock(side_effect=asyncio.TimeoutError())
         mock_acp_client.stderr_tail = MagicMock(return_value="")
 
         with pytest.raises(asyncio.TimeoutError):
@@ -102,19 +105,20 @@ async def test_resume_exhausts_ladder_then_raises(tmp_db, spawn_target, mock_acp
 
 
 @pytest.mark.asyncio
-async def test_resume_recreates_when_allowed(tmp_db, spawn_target, mock_acp_client):
+async def test_resume_recreates_when_allowed(
+    tmp_db: Database, spawn_target: SpawnTarget, mock_acp_client: MagicMock, hosted_acp_open: Any,
+) -> None:
     """allow_recreate: after the stop->resume ladder is exhausted, a FRESH ACP
     session (new_session) is created in place -- same bridge id, new acp id,
     context dropped -- recorded as acp_resume_recreated (#1468)."""
-    with patch("agent_bridge.session_manager.spawn", return_value=_mock_agent_proc()), \
-         patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
+    with patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
         sm = SessionManager(tmp_db)
-        session = await _make_stopped_session(sm, spawn_target, mock_acp_client)
+        session = await _make_stopped_session(sm, spawn_target, mock_acp_client, hosted_acp_open)
         old_acp = session.acp_session_id
 
         # start() always succeeds; every load_session (resume) stalls; the fresh
         # new_session (recreate) succeeds.
-        mock_acp_client.start = AsyncMock()
+        mock_acp_client.start_streams = AsyncMock()
         mock_acp_client.load_session = AsyncMock(side_effect=asyncio.TimeoutError())
         mock_acp_client.new_session = AsyncMock(return_value="fresh-acp-999")
         mock_acp_client.stderr_tail = MagicMock(return_value="Resuming...")
@@ -150,15 +154,16 @@ async def test_resume_recreates_when_allowed(tmp_db, spawn_target, mock_acp_clie
 
 
 @pytest.mark.asyncio
-async def test_resume_recreate_failure_raises(tmp_db, spawn_target, mock_acp_client):
+async def test_resume_recreate_failure_raises(
+    tmp_db: Database, spawn_target: SpawnTarget, mock_acp_client: MagicMock, hosted_acp_open: Any,
+) -> None:
     """If even the fresh new_session recreate fails, the session is left STOPPED
     and the error surfaces (no silent wedged session)."""
-    with patch("agent_bridge.session_manager.spawn", return_value=_mock_agent_proc()), \
-         patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
+    with patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
         sm = SessionManager(tmp_db)
-        session = await _make_stopped_session(sm, spawn_target, mock_acp_client)
+        session = await _make_stopped_session(sm, spawn_target, mock_acp_client, hosted_acp_open)
 
-        mock_acp_client.start = AsyncMock()
+        mock_acp_client.start_streams = AsyncMock()
         mock_acp_client.load_session = AsyncMock(side_effect=asyncio.TimeoutError())
         mock_acp_client.new_session = AsyncMock(side_effect=RuntimeError("no fresh"))
         mock_acp_client.stderr_tail = MagicMock(return_value="")

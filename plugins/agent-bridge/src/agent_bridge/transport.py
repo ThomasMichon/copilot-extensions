@@ -38,6 +38,7 @@ from .session_lifecycle_cli import (
     _agent_worktrees_launch_prefix,
 )
 from .spawn_target import PluginRef as PluginRef, SpawnTarget as SpawnTarget
+from .ssh_auth_hooks import plan_auth_hooks
 from .windows_ssh_launch import (
     _WINDOWS_INLINE_COMMAND_LIMIT as _WINDOWS_INLINE_COMMAND_LIMIT,
     _WINDOWS_SSH_SHELLS,
@@ -891,6 +892,7 @@ async def prepare_ssh_launch(
     tracker: ConnectTracker | None = None,
     connect_timeout: float | None = None,
     session_id: str = "",
+    own_forwards: bool = False,
 ) -> tuple[Any, str, list[str]]:
     """Prepare a remote Copilot ACP launch over SSH without opening its channel.
 
@@ -898,7 +900,10 @@ async def prepare_ssh_launch(
     ConnectionManager, the remote launch command and the live auth-hook ``-R``
     forwards. Auth hooks are applied (forwards to the master connection, env
     into the remote command, local liveness checked first); ssh-manager's base
-    args carry the SSH hardening. With ``connect_timeout`` the SSH connect
+    args carry the SSH hardening. With ``own_forwards`` the returned forwards
+    are session-owned ones on ports of their own, for a client that must not
+    depend on the master's listeners, and the remote command's hook env names
+    those ports (see :func:`~agent_bridge.ssh_auth_hooks.plan_auth_hooks`). With ``connect_timeout`` the SSH connect
     (stage SSH_TO_TARGET) retries with backoff until the deadline; without it,
     one fast attempt is made. ``tracker`` records per-stage checkpoints.
     """
@@ -913,46 +918,14 @@ async def prepare_ssh_launch(
     # Stage 4 (prep side): resolve auth hooks into port forwards and env vars.
     # The local auth-relay port liveness is the early-warning signal -- if it is
     # down, remote auth cannot work.
-    tracker.started(ConnectStage.TARGET_AUTH_ENV, f"host={target.host}")
-    port_forwards: list[str] = []
-    auth_env: dict[str, str] = {}
-    dead_ports: list[int] = []
-    for hook in _effective_auth_hooks(target.auth_hooks):
-        local_port = hook.get("local_port", 0)
-        remote_port = hook.get("remote_port") or local_port
-        hook_name = hook.get("name", "unknown")
-        if local_port:
-            if not _check_port_alive(local_port):
-                dead_ports.append(local_port)
-                log.warning(
-                    "Auth hook '%s': local port %d is not listening -- "
-                    "skipping port forward (auth may not work on remote)",
-                    hook_name, local_port,
-                )
-            else:
-                port_forwards.append(f"-R {remote_port}:127.0.0.1:{local_port}")
-                log.info(
-                    "Auth hook '%s': forwarding remote:%d -> local:%d",
-                    hook_name, remote_port, local_port,
-                )
-        hook_env = hook.get("env", {})
-        if hook_env:
-            auth_env.update(hook_env)
-            log.info(
-                "Auth hook '%s': injecting env vars: %s",
-                hook_name, list(hook_env.keys()),
-            )
-    if dead_ports:
-        tracker.failed(
-            ConnectStage.TARGET_AUTH_ENV,
-            f"auth relay local port(s) not listening: {dead_ports}",
-            retryable=False,
-        )
-    else:
-        tracker.reached(
-            ConnectStage.TARGET_AUTH_ENV,
-            f"forwards={len(port_forwards)} env={list(auth_env.keys())}",
-        )
+    hooks = plan_auth_hooks(
+        _effective_auth_hooks(target.auth_hooks),
+        host=target.host,
+        tracker=tracker,
+        port_alive=_check_port_alive,
+        own_forwards=own_forwards,
+    )
+    port_forwards, auth_env = hooks.forwards, hooks.env
 
     # Merge auth env into target env (auth hooks have lowest precedence)
     if auth_env:
@@ -1094,6 +1067,13 @@ async def prepare_ssh_launch(
         if replacement is not None:
             launch_target = replace(target, copilot_args=_prepared_plugin_args(target, replacement))
 
+    if hooks.owned_env:
+        # The hosted client's own forward ports win over any declared port the
+        # target's env carries (persisted from an earlier launch); they are not
+        # persisted, and the connection-side prep above keeps the declared ones.
+        from dataclasses import replace as _with
+        launch_target = _with(launch_target, env={**launch_target.env, **hooks.owned_env})
+
     # Stages 5-7 happen remotely inside the binstub; the device breadcrumb
     # (in the remote command) is the on-device proof of arrival.
     remote_cmd = _build_remote_cmd(launch_target, session_id=session_id)
@@ -1104,7 +1084,7 @@ async def prepare_ssh_launch(
                 _guarded_windows_script(launch_target, session_id),
             )
     log.info("Prepared SSH agent launch on %s: %s", target.host, remote_cmd)
-    return manager, remote_cmd, port_forwards
+    return manager, remote_cmd, hooks.owned_forwards if own_forwards else port_forwards
 
 
 async def spawn_ssh(
@@ -1201,12 +1181,14 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
     # Fail soft with an actionable error rather than a raw connection failure.
     from . import elevated
     _relay_agent = elevated.relay_agent_for(target.spawn_command)
+    relay_env: dict[str, str] = {}
     if _relay_agent is not None:
         loop = asyncio.get_running_loop()
         try:
-            target.spawn_command = await loop.run_in_executor(
+            relay = await loop.run_in_executor(
                 None, lambda: elevated.rekick_relay_command(_relay_agent)
             )
+            target.spawn_command, relay_env = relay
         except Exception as exc:
             raise RuntimeError(
                 f"elevated sub-daemon for '{_relay_agent}' is not running and "
@@ -1220,7 +1202,7 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONHOME", None)
     scrub_posix_fd_state(env)
-    env.update(target.env)
+    env.update({**target.env, **relay_env})
 
     spawn_command = _reresolve_stale_interpreter(list(target.spawn_command))
     if _is_agent_containers_target(target) and target.copilot_args:

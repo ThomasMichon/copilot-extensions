@@ -6,12 +6,12 @@ import asyncio
 import contextlib
 import os
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from repository_policy import AgentHostingError
 
 from .connect import ConnectTracker
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .session_host.codespace_transport import codespace_session_operation
 from .session_manager import (
     _append_plugin_dirs,
@@ -23,6 +23,7 @@ from .session_manager import (
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
+    from .session_manager import SessionManager
 
 
 def _core() -> Any:
@@ -45,10 +46,11 @@ class _SessionHostRecoveryMixin:
         test double) is treated as "claim not required" -- True -- so this
         never blocks a caller that predates Phase 3's claim wiring.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None or not getattr(self, "_generation_id", None):
             return True
         from .session_host.host_index import ClaimConflict
-        from .session_host.osutil import pid_alive
+        from agent_remote_driver.session_host.osutil import pid_alive
 
         try:
             self._host_index.claim(
@@ -118,6 +120,7 @@ class _SessionHostRecoveryMixin:
         own stop (goal 1 -- never reap mid-turn); an incompatible host whose
         child has already stopped is reaped so it stops pinning its old install.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         self._rehydrate(merge=True)
@@ -333,6 +336,7 @@ class _SessionHostRecoveryMixin:
         targets. The Session Host itself is authoritative for host/child PID,
         port, nonce, version, and relay-forward metadata.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .relay_state import get_live_relay_port
@@ -390,6 +394,7 @@ class _SessionHostRecoveryMixin:
                     )
                     groups[name] = (spawner, [])
             else:
+                assert cs_target is not None
                 codespace_name = cs_target["name"]
                 name = f"codespace:{codespace_name}"
                 if name not in groups:
@@ -410,7 +415,9 @@ class _SessionHostRecoveryMixin:
 
         semaphore = asyncio.Semaphore(3)
 
-        async def _inspect_group(spawner: Any, entries: list[tuple[Session, Any]]):
+        async def _inspect_group(
+            spawner: Any, entries: list[tuple[Session, Any]],
+        ) -> list[tuple[Session, Any, str, Any]]:
             async with semaphore:
                 inspect_before_connect = (
                     not allow_wake
@@ -439,7 +446,7 @@ class _SessionHostRecoveryMixin:
                             (session, existing, status, None)
                             for session, existing in entries
                         ]
-                results = []
+                results: list[tuple[Session, Any, str, Any]] = []
                 for session, existing in entries:
                     try:
                         record = await spawner.recover_record(session.session_id)
@@ -613,6 +620,7 @@ class _SessionHostRecoveryMixin:
         prompt drives the turn itself, and it avoids re-entering ``submit_prompt``
         from within a resume.
         """
+        self = cast("SessionManager", self)
         from .acquisition_launch_owner import require_unassociated_session
 
         require_unassociated_session(self, session, operation="Host reattachment")
@@ -669,9 +677,9 @@ class _SessionHostRecoveryMixin:
             age_seconds=(time.time() - rec.created_at) if rec.created_at else None,
             stale_reap_seconds=self._session_host_stale_reap_seconds,
         )
-        authority_v2 = (getattr(rec, "extra", {}) or {}).get(
+        authority_v2 = bool((getattr(rec, "extra", {}) or {}).get(
             "remote_authority_v2"
-        )
+        ))
         if plan.disposition is not HostDisposition.REATTACH:
             if (
                 getattr(rec, "boundary", "local") != "local"
@@ -714,8 +722,15 @@ class _SessionHostRecoveryMixin:
         on_acp_event: Any,
         permission_callback: Any | None,
         load_existing: bool = True,
+        suppress_replay: bool = True,
+        keep_auto_approve: bool = False,
     ) -> tuple[AcpClient, str] | None:
-        """Replace a dead remote Host and load/create its ACP session."""
+        """Replace a dead remote Host and load/create its ACP session.
+
+        ``suppress_replay=False`` / ``keep_auto_approve=True`` serve a resync,
+        which rebuilds its log from the loaded session's replay.
+        """
+        self = cast("SessionManager", self)
         target = session.target
         container_target = (
             target.container
@@ -775,9 +790,9 @@ class _SessionHostRecoveryMixin:
                 )
                 core = _core()
                 from .venue_plugins import prepare_venue_plugins
-                async def prepare_container_child(argv):
+                async def prepare_container_child(argv: list[str]) -> list[str]:
                     plugin_dirs = await prepare_venue_plugins(
-                        container_target, spawner.transport, remote_cwd,
+                        container_target, spawner.transport, cast(str, remote_cwd),
                         remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd,
                     )
                     return _container_remote_child_argv(
@@ -785,7 +800,7 @@ class _SessionHostRecoveryMixin:
                     )
                 spawner.prepare_child = prepare_container_child
                 tracker = ConnectTracker(
-                    session.event_log.append,
+                    session.event_log.append if session.event_log else None,
                     session_id=session.session_id,
                 )
                 return await self._connect_via_session_host(
@@ -808,6 +823,8 @@ class _SessionHostRecoveryMixin:
                     ),
                     model=session.model_override,
                     effort=session.effort_override,
+                    suppress_replay=suppress_replay,
+                    keep_auto_approve=keep_auto_approve,
                 )
             except Exception as exc:
                 if isinstance(exc, RemoteSpawnCleanupPendingError):
@@ -883,7 +900,7 @@ class _SessionHostRecoveryMixin:
                 append_plugin_dirs=_append_plugin_dirs,
             )
             tracker = ConnectTracker(
-                session.event_log.append,
+                session.event_log.append if session.event_log else None,
                 session_id=session.session_id,
             )
             return await self._connect_via_session_host(
@@ -899,6 +916,8 @@ class _SessionHostRecoveryMixin:
                 load_session_id=(session.acp_session_id if load_existing else None),
                 model=session.model_override,
                 effort=session.effort_override,
+                suppress_replay=suppress_replay,
+                keep_auto_approve=keep_auto_approve,
             )
         except BaseException as exc:
             if isinstance(exc, RemoteSpawnCleanupPendingError):
@@ -917,6 +936,7 @@ class _SessionHostRecoveryMixin:
         availability: dict[str, bool],
     ) -> bool:
         """Check venue availability without SSH, once per CodeSpace per pass."""
+        self = cast("SessionManager", self)
         from .session_host.codespace_transport import (
             CodeSpaceTransport,
             parse_codespace_target,

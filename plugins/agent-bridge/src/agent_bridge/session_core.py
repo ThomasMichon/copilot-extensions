@@ -80,12 +80,12 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         self._remote_credential_policy = None
         self._sessions: dict[str, Session] = {}
         self._resolver: Any | None = None
-        # Session-Host mode is now the ONLY mode (dotfiles#1478): every local and
-        # CodeSpace child lives in a survivable Session Host that outlives a
-        # frontend restart. The host index is the durable session_id ->
-        # host-endpoint map used to reattach. (ssh/command targets still use the
-        # process-owned transport in start_session -- an SshSpawner/ElevatedSpawner
-        # to host those far-side is the remaining gap, ThomasMichon/copilot-extensions#566.)
+        # Session-Host mode is the ONLY mode (dotfiles#1478): every ACP child
+        # lives in a survivable Session Host that outlives a frontend restart --
+        # local copilot and SSH/command transports under a local Host, CodeSpace
+        # and container children under a far-side Host. The host index is the
+        # durable session_id -> host-endpoint map used to reattach. (Hosting SSH
+        # children far-side is ThomasMichon/copilot-extensions#566.)
         self._session_host_stale_reap_seconds = session_host_stale_reap_seconds
         self._graceful_cancel_settle_seconds = graceful_cancel_settle_seconds
         # Redeploy turn-cancel policy (dotfiles#1661). Default False = the
@@ -561,8 +561,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         # Session Host is PRESERVED across the restart (its turn keeps running on
         # the host and the successor reattaches), so the drain must not block
         # waiting for it to "settle" -- it never will, and it doesn't need to.
-        # Only genuinely non-preservable busy work (process-owned command/ssh
-        # turns, background sub-agents) is waited on. When cancelling is opt-in,
+        # Only genuinely non-preservable busy work (a session without a live
+        # Host record, background sub-agents) is waited on. When cancelling is opt-in,
         # nothing is preserved and every busy session is waited on as before.
         preserved: set[str] = (
             {r.session_id for r in self._live_host_records()}

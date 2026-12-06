@@ -782,8 +782,8 @@ class _SessionPromptMixin:
     def _is_codespace_target(self, target: "SpawnTarget") -> bool:
         """True if this target is a CodeSpace boundary agent -- structured
         ``codespace`` metadata, or a codespace-shaped ``spawn_command``. Such a
-        target must run under a Session Host (never the process-owned path), so
-        ``connect`` refuses to fall through to that path for one. A CodeSpace
+        target must run under its far-side CodeSpace Session Host, so ``connect``
+        refuses to host its raw stdio command locally instead. A CodeSpace
         target that cannot be resolved to a spawner is a misconfiguration to
         surface, not to silently honor."""
         cs = getattr(target, "codespace", None)

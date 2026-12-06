@@ -16,7 +16,9 @@ agent, while we proxy the frames to the remote bridge.
 
 Auth mirrors ``routes/acp_ws.py``: the bearer token is carried both as a
 ``bearer.<token>`` WebSocket subprotocol (browser-compatible convention) and as
-an ``Authorization: Bearer <token>`` header.
+an ``Authorization: Bearer <token>`` header. A spawning bridge passes the token
+in ``AGENT_BRIDGE_ACP_CONNECT_TOKEN`` rather than ``--token``, keeping it out of
+process listings.
 
 Transport is built on **wsproto** (sans-I/O, already an agent-bridge dependency)
 over an asyncio stream, deliberately avoiding the ``websockets`` library to keep
@@ -36,6 +38,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .sessions_loading import SESSIONS_LOADING_WINDOW_S, error_detail
+
+ACP_CONNECT_TOKEN_ENV = "AGENT_BRIDGE_ACP_CONNECT_TOKEN"
 
 log = logging.getLogger("agent-bridge")
 
@@ -290,7 +294,11 @@ async def _relay(url: str, token: str | None) -> int:
 
 def cmd_acp_connect(args: Any) -> None:
     """CLI entry: ``agent-bridge acp-connect <ws-url> [--token T] [--stdio]``."""
-    token = getattr(args, "token", None)
+    import os
+
+    # Popped so the token never outlives its one use in this process's env.
+    env_token = os.environ.pop(ACP_CONNECT_TOKEN_ENV, None) or None
+    token = getattr(args, "token", None) or env_token
     if token is None and not getattr(args, "no_token", False):
         # Default to this machine's bridge token (same-host loopback relays).
         from .config import load_or_create_auth_token
