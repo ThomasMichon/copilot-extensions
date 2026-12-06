@@ -781,7 +781,7 @@ def test_a_copied_library_depending_on_a_sibling_application_omits_only_that_app
     ))
     report = applications.materialize(candidate)
     assert sorted(line.split()[0] for line in report) == ["OK", "OMIT"], report
-    assert "outside its source closure: agent-sibling" in next(
+    assert "outside its source closure: agent-sibling (a copied library's base dependency" in next(
         line for line in report if line.startswith("OMIT")
     )
     assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
@@ -957,6 +957,43 @@ def test_a_carried_library_with_only_a_manifest_still_gets_its_rewritten_manifes
     assert (emitted / "libs/gamma/src/gamma_lib/__init__.py").is_file()
 
 
+@pytest.mark.parametrize("requirement", [
+    "alpha-lib trailing junk",
+    "agent-sibling @ https://example.invalid/agent_sibling-1-py3-none-any.whl",
+    "./vendored/agent-sibling",
+    "agent-sibling>=1 ; extra ==",
+])
+@pytest.mark.parametrize("where", ["base", "extra"])
+def test_a_requirement_that_is_not_a_complete_pep_508_name_skips_only_that_application(
+    candidate: Path, requirement: str, where: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate)
+    if where == "base":
+        _require(plugin, requirement)
+    else:
+        manifest = plugin / "pyproject.toml"
+        manifest.write_text(manifest.read_text() + (
+            f'[project.optional-dependencies]\nfleet = [{json.dumps(requirement)}]\n'
+        ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    skipped = next(line for line in report if line.startswith("SKIP"))
+    assert "PEP 508" in skipped or "direct reference" in skipped, skipped
+    assert not (candidate / "apps/agent-example").exists()
+
+
+def test_a_dependency_group_entry_that_is_not_a_requirement_or_an_include_skips_only_that_application(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text() + '[dependency-groups]\ndev = [{path = "./vendored"}]\n')
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "must be strings" in next(line for line in report if line.startswith("SKIP"))
+
+
 @pytest.mark.parametrize("table", ["optional-dependencies", "dependency-groups"])
 def test_a_malformed_requirement_table_skips_only_that_application(
     candidate: Path, table: str,
@@ -1024,7 +1061,7 @@ def test_a_bracket_line_inside_a_multiline_string_is_not_a_table_header(
 
 @pytest.mark.parametrize(
     ("literal", "kept"),
-    [('"""requests ; extra == "x""""', 'requests ; extra == "x"'), ('"""requests"""""', 'requests""')],
+    [('"""requests ; extra == "x""""', 'requests ; extra == "x"'), ('"""requests ; extra == """""', 'requests ; extra == ""')],
 )
 def test_a_multiline_string_closing_after_content_quotes_does_not_swallow_adjacent_fields(
     candidate: Path, literal: str, kept: str,
@@ -1222,6 +1259,28 @@ def test_source_binding_ignores_an_omitted_application_and_binds_the_rest(candid
     assert sorted(line.split()[0] for line in bound) == ["OK", "OMIT"], bound
     assert (candidate / "apps/worktree-manager/runtime-source.json").is_file()
     assert not (candidate / "apps/agent-example").exists()
+
+
+def test_source_binding_does_not_turn_an_application_that_was_not_emitted_into_a_skip(
+    candidate: Path, native_file_symlink: Callable[..., None], tmp_path: Path,
+) -> None:
+    (candidate / "apps").mkdir()
+    native_file_symlink(candidate / "apps/worktree-manager", tmp_path / "missing", target_is_directory=True)
+    bound = applications.bind_source(candidate, source_commit="a" * 40, source_tree="b" * 40)
+    assert [line.split()[0] for line in bound] == ["OMIT"], bound
+    assert not (tmp_path / "missing").exists()
+
+
+def test_source_binding_refuses_an_application_output_that_is_a_live_link(
+    candidate: Path, native_file_symlink: Callable[..., None], tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (candidate / "apps").mkdir()
+    native_file_symlink(candidate / "apps/worktree-manager", outside, target_is_directory=True)
+    bound = applications.bind_source(candidate, source_commit="a" * 40, source_tree="b" * 40)
+    assert [line.split()[0] for line in bound] == ["SKIP"], bound
+    assert not (outside / "runtime-source.json").exists()
 
 
 def test_a_vendor_pointer_failure_in_a_carried_sibling_stays_a_fatal_skip(

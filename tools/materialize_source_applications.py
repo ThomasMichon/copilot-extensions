@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
 
@@ -28,6 +28,7 @@ else:
 _DECLARATION = "application-source.json"
 _APPLICATION_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _HELPER = "_standalone_runtime_build.py"
+_OUTSIDE = "application source requires first-party projects outside its source closure: "
 
 
 class ApplicationOmitted(ValueError):
@@ -340,14 +341,23 @@ def _first_party(root: Path) -> dict[str, Path | None]:
 
 
 def _requirement(requirement: Any) -> tuple[str, tuple[str, ...]] | None:
-    """The normalized project name and the extras a requirement string selects."""
-    match = re.match(
-        r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?", str(requirement),
-    )
-    if match is None:
+    """The normalized project name and extras of a complete PEP 508 name requirement, else it refuses.
+
+    A direct reference, a local path or trailing text refuses, since sibling adoption depends on the parse.
+    """
+    from packaging.requirements import InvalidRequirement, Requirement
+
+    if isinstance(requirement, dict) and set(requirement) == {"include-group"}:
         return None
-    extras = tuple(_normalized(part.strip()) for part in (match.group(2) or "").split(",") if part.strip())
-    return _normalized(match.group(1)), extras
+    try:
+        if not isinstance(requirement, str):
+            raise InvalidRequirement("not a string")
+        parsed = Requirement(requirement)
+        if parsed.url is not None:
+            raise InvalidRequirement("a direct reference")
+    except InvalidRequirement as error:
+        raise ValueError(f"application source requirement {requirement!r} is not a PEP 508 name: {error}") from error
+    return _normalized(parsed.name), tuple(sorted({_normalized(extra) for extra in parsed.extras}))
 
 
 def _requirements(value: Any) -> list[Any]:
@@ -448,12 +458,15 @@ def _application(root: Path, directory: Path | None) -> bool:
     )
 
 
-def _unclaimed(first_party: dict[str, Path | None], root: Path, name: str) -> str:
-    """A first-party project that cannot be carried, with the reason the source refuses it."""
+def _unclaimed(first_party: dict[str, Path | None], root: Path, name: str, origin: str = "") -> str:
+    """A first-party project that cannot be carried, with the reasons the source refuses it."""
     directory = first_party.get(name)
+    reasons = [origin] if origin else []
     if directory is None:
-        return f"{name} (ambiguous: more than one project has this name)"
-    return name if _application(root, directory) else f"{name} (not an application)"
+        reasons.insert(0, "ambiguous: more than one project has this name")
+    elif not _application(root, directory):
+        reasons.insert(0, "not an application")
+    return f"{name} ({'; '.join(reasons)})" if reasons else name
 
 
 def _adopt(root: Path, directory: Path, closure: _Closure, name: str) -> None:
@@ -484,10 +497,8 @@ def _adopt(root: Path, directory: Path, closure: _Closure, name: str) -> None:
                 relative = path.relative_to(local).as_posix()
                 if path.is_file() and relative != "pyproject.toml":
                     closure.files[f"{folder}/{relative}"] = path
-        if (local / "pyproject.toml").is_file():
-            closure.base += _register(
-                closure, library, tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")),
-            )
+        if (manifest := local / "pyproject.toml").is_file():
+            closure.base += _register(closure, library, tomllib.loads(manifest.read_text(encoding="utf-8")))
     members = _project_members(root, directory, data, _resources(directory, root), {})
     for relative, path in members.items():
         closure.files[f"{location}/{relative}"] = path
@@ -523,8 +534,7 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
     if isinstance(project, dict):
         requirements = _requirements(project.get("dependencies", []))
         tables = [_setting(project, "optional-dependencies"), _setting(data, "dependency-groups")]
-        for items in (items for table in tables for items in table.values()):
-            requirements += _requirements(items)
+        requirements += [item for table in tables for items in table.values() for item in _requirements(items)]
         declared = {_normalized(key) for key in mappings}
         for requirement in requirements:
             parsed = _requirement(requirement)
@@ -543,15 +553,13 @@ def _close_manifest(
     """Keep first-party requirements inside the project's own source closure.
 
     A source-form install locks every extra and dependency group, and a sibling application
-    outside the copied tree resolves from no index. Integration extras and groups that name one
-    are emptied of that requirement, matching a prepared footprint that selects no extras. A base
-    dependency on one is satisfied by carrying that application, flat beside its libraries, in the
-    emitted tree, so the install resolves it from there; one that is not an application, or that
-    cannot be carried, refuses, as does one a copied library makes, which this tree cannot rewrite.
-    A requirement also reaches a sibling through the extras it selects on a carried project, so
-    those are followed through the carried projects' own extras, and through the application's own
-    extras when a base dependency selects them, since those extras are then part of the mandatory
-    closure.
+    outside the copied tree resolves from no index. Extras and groups that name one are emptied of
+    that requirement, matching a prepared footprint that selects no extras. A base dependency on
+    one is satisfied by carrying that application, flat beside its libraries, in the emitted tree;
+    one that is not an application, or cannot be carried, refuses, as does one a copied library
+    makes, which this tree cannot rewrite. A requirement also reaches a sibling through the extras
+    it selects on a carried project, followed through those projects' own extras and through the
+    application's own extras when a base dependency selects them, as those are then mandatory.
     """
     data = tomllib.loads(text)
     project = data["project"]
@@ -572,10 +580,8 @@ def _close_manifest(
         closure.where.setdefault(key, local.relative_to(source).as_posix())
         closure.origin.setdefault(key, local)
         closure.directories[local] = local.relative_to(source).as_posix()
-        if (local / "pyproject.toml").is_file():
-            libraries += _register(
-                closure, key, tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")),
-            )
+        if (manifest := local / "pyproject.toml").is_file():
+            libraries += _register(closure, key, tomllib.loads(manifest.read_text(encoding="utf-8")))
 
     def outside(
         requirement: Any, sink: set[str] | None = None, followed: frozenset[tuple[str, str]] = frozenset(),
@@ -583,10 +589,9 @@ def _close_manifest(
     ) -> list[str]:
         """First-party projects outside the closure that a requirement reaches, through selected extras.
 
-        A name reached through the extras of a library the source already copies goes to the sink as
-        well: that library's manifest is copied unchanged, so it cannot gain a source for it.
-        The application's own extras are trimmed, so a selection of one reaches a sibling only
-        from a base dependency, where it is part of the mandatory closure and trimming cannot help.
+        A name reached through the extras of a library the source already copies also goes to the sink:
+        that library's manifest is copied unchanged, so it cannot gain a source for it. The
+        application's own extras are trimmed, so one reaches a sibling only from a base dependency.
         Without `copied_extras`, only names that do not depend on a copied library's extras are found.
         """
         parsed = _requirement(requirement)
@@ -610,16 +615,18 @@ def _close_manifest(
                     )
         return sorted(found)
 
-    def refuse(blocked: list[str]) -> ValueError:
-        return ApplicationOmitted(
-            "application source requires first-party projects outside its source closure: " + ", ".join(blocked),
-        )
+    def refuse(blocked: Iterable[str], origin: str = "", via: Collection[str] = ()) -> ValueError:
+        listed = [_unclaimed(first_party, root, name, origin if name in via else "") for name in sorted(blocked)]
+        return ApplicationOmitted(_OUTSIDE + ", ".join(listed))
 
     # A copied library's own base dependencies are locked with the application's.
     fixed = {name for item in libraries for name in outside(item)}
     base = _requirements(project.get("dependencies", []))
     if fixed:
-        raise refuse(sorted(fixed | {name for item in base for name in outside(item)}))
+        raise refuse(
+            fixed | {name for item in base for name in outside(item)},
+            "a copied library's base dependency, whose manifest cannot be rewritten", fixed,
+        )
     while True:
         stuck: set[str] = set()
         every = [*base, *closure.base]
@@ -633,12 +640,12 @@ def _close_manifest(
             if (directory := first_party.get(name)) and _application(root, directory)
         ]
         if not carried:
-            raise refuse(sorted(stuck | set(blocked)) if stuck else [_unclaimed(first_party, root, n) for n in blocked])
+            raise refuse(blocked, "reached through a copied library's extra, whose manifest cannot be rewritten", stuck)
         name, directory = carried[0]
         try:
             _adopt(root, directory, closure, name)
         except ApplicationOmitted as error:
-            raise refuse([f"{name} ({error})"]) from error
+            raise ApplicationOmitted(f"{_OUTSIDE}{name} ({error})") from error
     omitted: list[str] = []
 
     def keep(table: dict[str, Any], label: str) -> dict[str, Any]:
@@ -863,24 +870,18 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
         target = destination / entry
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
-    for entry, text in closure.texts.items():
+    texts = {
+        **closure.texts, "pyproject.toml": manifest, "MANIFEST.in": _manifest_in(members),
+        ".gitattributes": "* -text\n", ".python-version": python + "\n",
+    }
+    for entry, text in texts.items():
         (destination / entry).parent.mkdir(parents=True, exist_ok=True)
         (destination / entry).write_text(text, encoding="utf-8", newline="\n")
-    (destination / "pyproject.toml").write_text(manifest, encoding="utf-8", newline="\n")
-    (destination / "MANIFEST.in").write_text(_manifest_in(members), encoding="utf-8", newline="\n")
-    (destination / ".gitattributes").write_text("* -text\n", encoding="utf-8", newline="\n")
-    (destination / ".python-version").write_text(python + "\n", encoding="utf-8", newline="\n")
-    for filename, text in launchers.items():
+    (destination / "bin").mkdir(exist_ok=True)
+    for filename, text in {**launchers, **{f"bin/{stub}": body for stub, body in setup_binstubs().items()}}.items():
         path = destination / filename
         path.write_text(text, encoding="utf-8", newline="\r\n" if path.suffix == ".ps1" else "")
         if path.suffix == ".sh" or not path.suffix:
-            path.chmod(0o700)
-    directory = destination / "bin"
-    directory.mkdir(exist_ok=True)
-    for filename, text in setup_binstubs().items():
-        path = directory / filename
-        path.write_text(text, encoding="utf-8", newline="\r\n" if path.suffix == ".ps1" else "")
-        if path.suffix == ".sh":
             path.chmod(0o700)
     if problems := materialized_local_source_problems(destination):
         raise ValueError("; ".join(problems))
@@ -929,7 +930,7 @@ def bind_source(root: Path, *, source_commit: str, source_tree: str) -> list[str
     for source, name in _declared(root):
         application = root / "apps" / name
         target = application / "runtime-source.json"
-        if not application.exists() and not application.is_symlink():
+        if not application.exists():
             lines.append(f"OMIT {application}: not emitted")
             continue
         try:
@@ -963,7 +964,7 @@ def _bind(root: Path, source: Path, name: str, source_commit: str, source_tree: 
     source_name = declared.get("name") if isinstance(declared, dict) else None
     if (
         not isinstance(project_name, str) or not isinstance(source_name, str)
-        or re.sub(r"[-_.]+", "-", project_name).lower() != re.sub(r"[-_.]+", "-", source_name).lower()
+        or _normalized(project_name) != _normalized(source_name)
         or not isinstance(version, str)
     ):
         raise ValueError("application source project identity is invalid")
