@@ -25,6 +25,7 @@ def powershell_task_provider(
     disallow_start_if_on_batteries: bool | None = False,
     stop_if_going_on_batteries: bool | None = False,
     start_when_available: bool | None = True,
+    strict_mode: bool = True,
 ) -> str:
     payload = {
         "execute": "conhost.exe",
@@ -48,8 +49,9 @@ def powershell_task_provider(
     boundary = "$null" if start_boundary is None else tasks._ps_literal(start_boundary)
     expiry = "$null" if end_boundary is None else tasks._ps_literal(end_boundary)
     delay = "$null" if random_delay is None else tasks._ps_literal(random_delay)
+    strict = "Set-StrictMode -Version Latest" if strict_mode else "Set-StrictMode -Off"
     return f"""
-Set-StrictMode -Version Latest
+{strict}
 $ErrorActionPreference = 'Stop'
 $fixture = ConvertFrom-Json {tasks._ps_literal(json.dumps(payload))}
 $scenario = '{case}'
@@ -85,6 +87,11 @@ function Get-ScheduledTask {{
   $trigger.PSObject.TypeNames.Insert(
     0, 'Microsoft.Management.Infrastructure.CimInstance#{trigger_name}')
   if ($scenario -eq 'missing_delay') {{ $trigger.PSObject.Properties.Remove('RandomDelay') }}
+  if ($scenario -eq 'missing_end') {{ $trigger.PSObject.Properties.Remove('EndBoundary') }}
+  if ($scenario -eq 'missing_repetition') {{ $trigger.PSObject.Properties.Remove('Repetition') }}
+  if ($scenario -eq 'null_repetition') {{ $trigger.Repetition = $null }}
+  if ($scenario -eq 'missing_interval') {{ $trigger.Repetition.PSObject.Properties.Remove('Interval') }}
+  if ($scenario -eq 'missing_duration') {{ $trigger.Repetition.PSObject.Properties.Remove('Duration') }}
   $actions, $triggers = @($action), @($trigger)
   if ($scenario -eq 'empty_actions') {{ $actions = @() }}
   if ($scenario -eq 'empty_triggers') {{ $triggers = @() }}

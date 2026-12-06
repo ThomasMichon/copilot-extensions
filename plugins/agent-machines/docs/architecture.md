@@ -225,6 +225,9 @@ Triggers must have the renderer's unbounded end boundary and zero random
 delay. An observed empty native delay means its default of zero, while a
 missing/malformed delay observation remains unknown. Expired, randomly delayed
 or unobserved end-boundary definitions do not match.
+Property existence is checked explicitly, without relying on caller StrictMode.
+Missing repetition/interval/duration observations also stay unknown; an observed
+null repetition object is the native no-repetition default, not a missing field.
 An absent task is reported as having no conflicting definition. A matching
 present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
