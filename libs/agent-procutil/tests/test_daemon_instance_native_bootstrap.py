@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import Protocol, cast
 import zipfile
 
 import pytest
@@ -23,6 +24,15 @@ pytestmark = [
     pytest.mark.real_installer_processes,
     pytest.mark.skipif(os.name != "nt", reason="stock Windows PowerShell native receiver"),
 ]
+
+
+class NativePin(Protocol):
+    def gone(self) -> bool: ...
+    def kill(self) -> None: ...
+    def close(self) -> None: ...
+
+
+pin_process = cast(Callable[[dict[str, int]], NativePin], PinnedProcess)
 
 
 def literal(value: object) -> str:
@@ -277,7 +287,7 @@ def test_native_launch_factory_honors_real_caller_job_loss_and_console_settlemen
             pins = []
             try:
                 for identity in (details["process"], details["console"]):
-                    pin = PinnedProcess({
+                    pin = pin_process({
                         "pid": int(identity["pid"]), "birth": int(identity["birth"].split(":")[1]),
                     })
                     pins.append(pin)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import os
 import stat
 from dataclasses import dataclass
@@ -56,7 +57,7 @@ def _ordinary(path: Path, *, directory: bool = False) -> None:
 
 def inspect(plugin: Path) -> FoundationInputs:
     """Inspect one fixed sibling closure, equally on dev and a materialized payload."""
-    import tomllib
+    tomllib = importlib.import_module("tomllib")
 
     plugin = Path(plugin)
     if not plugin.is_absolute() or plugin.resolve() != plugin or plugin.name != "update-driver":
