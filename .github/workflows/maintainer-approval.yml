@@ -69,6 +69,18 @@ permissions:
   checks: write
   statuses: write
 
+# Each completed signal (including superseded, cancelled ones) wakes this
+# workflow. A signal's run only selects PRs from its head, its PR numbers and
+# its run-name hint, so queued runs with an identical selection coalesce to the
+# newest, which re-reads every fact. Running jobs are never cancelled, and every other
+# trigger (promotion verification, dispatch, push) keeps its own group.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'workflow_run'
+    && format('{0}-signal-{1}-{2}-{3}', github.workflow, github.event.workflow_run.head_sha, join(github.event.workflow_run.pull_requests.*.number, ','), github.event.workflow_run.display_title)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: false
+
 jobs:
   resolve:
     name: resolve-maintainer-approval-heads

@@ -161,6 +161,34 @@ or installation/update authorization. Later consumers still need their own
 custody, capability and effect admission. Inert-file tests qualify recognition
 only, not native execution or installed maintenance.
 
+## Unwired Manager capability observation
+
+`agent_machines.manager_capability.negotiate_manager_capability()` is an
+additive standalone compatibility observer. No existing update, scheduler or
+restore entrypoint calls it. Its caller supplies a bounded runner; the observer
+only requests `--version`, global `--help` and, after positive guarded-protocol
+recognition, `automatic-updates ownership --json`. It never requests an update,
+imports Manager, acquires a transaction lock or changes policy.
+
+Known legacy global help and the three-/four-row durable-update help are
+recognized independently of package-version ordering. Version output must
+agree with the selected installation. All relevant command headings are counted
+before shape validation, including bare or differently indented duplicates.
+Guarded support additionally requires
+a fixed retained invocation and a complete version-1 ownership reply naming
+that standard root and its default disabled policy. Any explicit local policy
+supersedes standalone observation. Failed, malformed, oversized or ambiguous
+replies are refusals, never evidence to retry an older command form.
+Selection and local policy are rechecked around each probe. Each runner call
+receives a sixty-second timeout; the observer rejects captured stdout beyond
+65,536 characters, while execution and capture containment remain runner-owned.
+
+The immutable result binds the recognized protocol to its selection observation;
+it holds no generation lease and grants no update authority. Later integration
+still needs the existing effect owner's admission, concurrency and no-replay
+rules. Focused inert-file/fake-protocol tests qualify this observer, not native
+Manager execution, installed maintenance or the eventual update transaction.
+
 ## Requirement-package schema
 
 `src\agent_machines\manifest.py` implements schema version `5` and retains read

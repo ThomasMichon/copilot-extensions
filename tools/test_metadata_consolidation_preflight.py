@@ -148,6 +148,12 @@ def test_source_keeps_job_permissions_and_promotion_consumer(
     original_selector = original["on"]["workflow_dispatch"]["inputs"].pop("pull_request_number", None)
     if original_selector is not None:
         assert original_selector == selector
+    # Signal coalescing is the only later top-level addition; its exact group
+    # contract is pinned by test_trusted_pr_policy.
+    coalescing = current.pop("concurrency")
+    assert coalescing["cancel-in-progress"] is False
+    assert "github.event.workflow_run.display_title" in coalescing["group"]
+    original.pop("concurrency", None)
     assert {key: value for key, value in current.items() if key != "jobs"} == {
         key: value for key, value in original.items() if key != "jobs"
     }
