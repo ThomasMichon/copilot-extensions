@@ -8,6 +8,8 @@ missing args / missing binstub, never raise.
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -16,14 +18,14 @@ from agent_bridge import bridge_lock
 
 
 class _FakeProc:
-    async def wait(self):
+    async def wait(self) -> int:
         return 0
 
 
 # ── write: guards ──
 
 @pytest.mark.asyncio
-async def test_write_noops_without_required_fields():
+async def test_write_noops_without_required_fields() -> None:
     with patch.object(bridge_lock, "_agent_worktrees_bin") as m_bin:
         await bridge_lock.write("", "wt", 123)
         await bridge_lock.write("sid", None, 123)
@@ -32,7 +34,7 @@ async def test_write_noops_without_required_fields():
 
 
 @pytest.mark.asyncio
-async def test_write_noops_when_no_binstub():
+async def test_write_noops_when_no_binstub() -> None:
     with patch.object(bridge_lock, "_agent_worktrees_bin", return_value=None), \
          patch("asyncio.create_subprocess_exec") as m_exec:
         await bridge_lock.write("sid", "wt", 123)
@@ -40,7 +42,7 @@ async def test_write_noops_when_no_binstub():
 
 
 @pytest.mark.asyncio
-async def test_write_builds_correct_argv():
+async def test_write_builds_correct_argv() -> None:
     with patch.object(bridge_lock, "_agent_worktrees_bin",
                       return_value="/bin/agent-worktrees"), \
          patch("asyncio.create_subprocess_exec",
@@ -54,7 +56,7 @@ async def test_write_builds_correct_argv():
 
 
 @pytest.mark.asyncio
-async def test_write_swallows_spawn_error():
+async def test_write_swallows_spawn_error() -> None:
     with patch.object(bridge_lock, "_agent_worktrees_bin",
                       return_value="/bin/agent-worktrees"), \
          patch("asyncio.create_subprocess_exec",
@@ -64,7 +66,7 @@ async def test_write_swallows_spawn_error():
 
 # ── remove_owned: bound to the captured launch, never the session alone ──
 
-def _write_lock(path, **fields):
+def _write_lock(path: Path, **fields: Any) -> None:
     import json
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +84,9 @@ def _write_lock(path, **fields):
         ({"session_id": "other", "pid": 41, "start_time": "birth-41"}, False),
     ],
 )
-def test_remove_owned_clears_only_the_captured_launchs_lock(tmp_path, monkeypatch, fields, removed):
+def test_remove_owned_clears_only_the_captured_launchs_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any], removed: bool,
+) -> None:
     path = tmp_path / "sid" / "bridge.lock"
     monkeypatch.setattr(bridge_lock, "_lock_path", lambda _sid: path)
     _write_lock(path, **fields)
@@ -91,7 +95,9 @@ def test_remove_owned_clears_only_the_captured_launchs_lock(tmp_path, monkeypatc
     assert path.exists() is not removed
 
 
-def test_remove_owned_never_raises_and_needs_a_pinned_child(tmp_path, monkeypatch):
+def test_remove_owned_never_raises_and_needs_a_pinned_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     path = tmp_path / "sid" / "bridge.lock"
     monkeypatch.setattr(bridge_lock, "_lock_path", lambda _sid: path)
     assert bridge_lock.remove_owned("sid", 41, "birth-41") is False  # no lock
@@ -104,7 +110,7 @@ def test_remove_owned_never_raises_and_needs_a_pinned_child(tmp_path, monkeypatc
     assert path.exists()
 
 
-def test_child_env_scrubs_venv_markers():
+def test_child_env_scrubs_venv_markers() -> None:
     with patch.dict("os.environ", {"VIRTUAL_ENV": "/x", "PYTHONPATH": "/y",
                                    "KEEP": "1"}, clear=False):
         env = bridge_lock._child_env()

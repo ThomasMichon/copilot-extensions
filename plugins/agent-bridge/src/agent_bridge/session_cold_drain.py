@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from zdd import diagnostics, process_exit
 
 from . import cold_outages
+from .session_launch_lock import deadline_scope
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
@@ -46,7 +47,7 @@ async def _lifecycle(session: Session, deadline: float) -> AsyncIterator[None]:
     if remaining <= 0:
         raise TimeoutError("cold drain lifecycle budget expired")
     # Acquired in this task's context, so its nested steps see the hold.
-    async with asyncio.timeout(remaining):
+    async with deadline_scope(asyncio.get_running_loop().time() + remaining):
         await session._lifecycle_lock.acquire()
     try:
         yield

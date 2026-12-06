@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -4290,8 +4290,7 @@ class TestBackgroundTaskGate:
             child_pid=456,
         )
         session_manager._host_index.register(record)
-        # The stop's own settlement commits inside the reap's retiring fence.
-        reap = MagicMock(side_effect=lambda _rec, _reason, *, also=None: also and also())
+        reap = MagicMock()
         monkeypatch.setattr(session_manager, "_reap_host_record", reap)
 
         await session_manager.stop_session(
@@ -4299,7 +4298,7 @@ class TestBackgroundTaskGate:
             reap_host=True,
         )
 
-        reap.assert_called_once_with(record, "idle reap (#1826)", also=ANY)
+        reap.assert_called_once_with(record, "idle reap (#1826)")
         assert session.status == SessionStatus.STOPPED
 
     @pytest.mark.asyncio

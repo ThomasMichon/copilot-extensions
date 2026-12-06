@@ -113,8 +113,7 @@ async def test_reaper_stops_idle_unwatched_past_ttl_and_reaps_host(
     mgr = _mgr(tmp_path, ttl=60)
     reasons: list[str] = []
     monkeypatch.setattr(
-        mgr, "_reap_host_record",
-        lambda rec, reason, *, also=None: (reasons.append(reason), also and also()),
+        mgr, "_reap_host_record", lambda rec, reason: reasons.append(reason)
     )
     s = _session(mgr, "s1", idle_for=120, subscribers=0)
     mgr._host_index.register(

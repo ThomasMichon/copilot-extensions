@@ -458,13 +458,14 @@ class _SessionHostConnectionMixin(
         from .session_host.endpoints import forward_from_endpoint
 
         sid = rec.session_id
-        # The caller holds the session's launch lock, but ``rec`` was read
-        # before it: admit the launch before selecting or refreshing a handle,
-        # so a replacement's forward is never refreshed (killed) for it.
-        self._fence_launch(sid, rec)
         existing = self._forwards.get(sid)
         try:
             if existing is not None:
+                # The caller holds the session's launch lock, but ``rec`` may
+                # have been read before it: admit the launch before refreshing
+                # (killing) the published handle, so a replacement's forward is
+                # never refreshed for it. A new forward is admitted at publish.
+                self._fence_launch(sid, rec)
                 fwd = existing
                 local_port = await existing.refresh()
             else:
@@ -496,11 +497,12 @@ class _SessionHostConnectionMixin(
     async def _commit_forward(
         self, rec: Any, endpoint: dict[str, Any], fwd: Any, local_port: int, *, new: bool,
     ) -> None:
-        """Publish ``fwd`` and, when the local port moved, its one fenced record commit.
+        """Publish ``fwd`` under one fenced commit (recording a moved local port).
 
         The caller holds the session's launch lock, so no replacement can be
-        indexed in this process meanwhile; the compare-and-set fences out
-        another bridge. On refusal a newly established forward is cancelled
+        indexed in this process meanwhile; the compare-and-set admits the
+        inspected launch -- and fences out another bridge -- even when the port
+        is unchanged. On refusal a newly established forward is cancelled
         unpublished and :class:`LaunchFencePendingError` propagates.
         """
         self = cast("SessionManager", self)
@@ -509,15 +511,18 @@ class _SessionHostConnectionMixin(
         def publish() -> None:
             self._forwards[sid] = fwd
 
-        if getattr(rec, "port", None) == local_port and endpoint.get("local_port") == local_port:
-            publish()
-            return
+        unchanged = (
+            getattr(rec, "port", None) == local_port and endpoint.get("local_port") == local_port
+        )
         updated = {**endpoint, "local_port": local_port}
         if is_dataclass(rec) and not isinstance(rec, type):
             try:
                 self._fence_launch(
-                    sid, rec, replacement=replace_record(rec, port=local_port, endpoint=updated),
-                    apply=publish,
+                    sid, rec, apply=publish,
+                    replacement=(
+                        None if unchanged
+                        else replace_record(rec, port=local_port, endpoint=updated)
+                    ),
                 )
             except LaunchFencePendingError:
                 if new:
@@ -526,6 +531,8 @@ class _SessionHostConnectionMixin(
                 raise
         else:
             publish()
+        if unchanged:
+            return
         rec.port = local_port
         rec.endpoint = updated
 

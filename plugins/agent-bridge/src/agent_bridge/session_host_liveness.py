@@ -58,10 +58,10 @@ class _HostLivenessMixin:
                     })
                 self._clear_disconnected_reattach_retry_state(session.session_id)
 
-            # The session settles only with this exact launch's retirement.
-            self._reap_if_current(
-                rec, "Session Host child exit observed by attached client", also=settle,
-            )
+            # The session settles only once this exact launch's retirement is
+            # admitted; the reap is synchronous under the session's launch lock.
+            if self._reap_if_current(rec, "Session Host child exit observed by attached client"):
+                settle()
 
     def _rec_host_alive(self, rec: Any) -> bool:
         """Is a Session Host still alive? Boundary-aware.
@@ -143,10 +143,12 @@ class _HostLivenessMixin:
                         "local_host_child_dead": True,
                     })
 
-            # The client and status settle only with this launch's retirement.
-            return self._reap_if_current(
-                rec, "resume_worktree: local host child dead", also=settle,
-            )
+            # The client and status settle only once this launch's retirement
+            # is admitted; the reap is synchronous under the launch lock.
+            if not self._reap_if_current(rec, "resume_worktree: local host child dead"):
+                return False
+            settle()
+            return True
 
     def _live_host_records(self) -> list[Any]:
         """Records whose host is (boundary-appropriately) alive."""

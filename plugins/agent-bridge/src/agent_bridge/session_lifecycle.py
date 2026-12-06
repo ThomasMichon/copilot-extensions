@@ -9,7 +9,7 @@ from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
 from .session_host_recovery_outcomes import capture_launch_handles
-from .session_launch_lock import end_lock_scope
+from .session_launch_lock import deadline_scope, end_lock_scope
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .session_manager import (
@@ -296,7 +296,7 @@ class _SessionLifecycleMixin:
                 return await operation
             # In this task, not in a ``wait_for`` child task (Python 3.11), so
             # the launch lock's hold mark stays visible to this operation.
-            async with asyncio.timeout_at(deadline):
+            async with deadline_scope(deadline):
                 return await operation
 
         if not exact:
@@ -429,7 +429,8 @@ class _SessionLifecycleMixin:
             if reap_host and rec is not None:
                 require_automatic_reap()
                 if rec.boundary == "local":
-                    self._reap_host_record(rec, "idle reap (#1826)", also=commit_stopped)
+                    self._reap_host_record(rec, "idle reap (#1826)")
+                    commit_stopped()
                 else:
                     await self._reap_remote_launch(session, rec, contain_errors=True)
 

@@ -272,7 +272,12 @@ async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
     from agent_bridge import bridge_lock
 
     removed: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(bridge_lock, "remove_owned", lambda *args: removed.append(args) or True)
+
+    def remove_owned(*args: Any) -> bool:
+        removed.append(args)
+        return True
+
+    monkeypatch.setattr(bridge_lock, "remove_owned", remove_owned)
     world.host_exits = world.child_exits = gone
     index = _Index(record, readable=readable)
 

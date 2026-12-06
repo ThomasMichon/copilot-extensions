@@ -265,7 +265,7 @@ class _SessionHostLaunchFenceMixin:
             raise
         _remove_bridge_lock(rec)
 
-    def _reap_host_record(self, rec: Any, reason: str, *, also: Apply | None = None) -> None:
+    def _reap_host_record(self, rec: Any, reason: str) -> None:
         """Reap a Session Host and its child and retire the durable record.
 
         A **local** launch follows the durable-intent order: commit a
@@ -276,10 +276,10 @@ class _SessionHostLaunchFenceMixin:
         marked record as the cleanup obligation. A **remote** launch's pids
         live on the far side: its record is retired with the captured
         forward and relays detached under the fence; those are then killed
-        and the remote Host stopped in the background. ``also`` runs inside
-        the retiring fence, so the caller's session settlement lands only
-        with this launch's retirement. Raises :class:`LaunchFencePendingError`
-        when the launch is not admitted.
+        and the remote Host stopped in the background. Raises
+        :class:`LaunchFencePendingError` when the launch is not admitted, so a
+        caller (holding the session's launch lock) settles its session only
+        after a successful return.
         """
         self = cast("SessionManager", self)
         sid = rec.session_id
@@ -294,8 +294,6 @@ class _SessionHostLaunchFenceMixin:
             if not local:
                 self._detach_launch_handles(sid, *handles)
             self._disconnected_reattach_failures.pop(sid, None)
-            if also is not None:
-                also()
 
         if not local:
             self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
@@ -303,7 +301,7 @@ class _SessionHostLaunchFenceMixin:
             self._schedule_remote_reap(rec, reason)
             return
         if not is_retiring(rec) and is_dataclass(rec) and not isinstance(rec, type):
-            marked = replace(rec, extra={**(rec.extra or {}), "retiring": True})
+            marked = replace(rec, extra={**(getattr(rec, "extra", None) or {}), "retiring": True})
             self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
         if not _kill_pinned(_pins(rec)):
             log.warning("Session Host processes for %s did not exit; keeping the "
@@ -315,14 +313,14 @@ class _SessionHostLaunchFenceMixin:
             raise LaunchFencePendingError(sid, exc.reason, signalled=True) from None
         _remove_bridge_lock(rec)
 
-    def _reap_if_current(self, rec: Any, reason: str, *, also: Apply | None = None) -> bool:
+    def _reap_if_current(self, rec: Any, reason: str) -> bool:
         """:meth:`_reap_host_record` for callers that settle on success only.
 
         Returns whether the reap was admitted; an unadmitted reap is logged
         and leaves the session, record and handles as they are.
         """
         try:
-            self._reap_host_record(rec, reason, also=also)
+            self._reap_host_record(rec, reason)
         except LaunchFencePendingError as exc:
             log.warning("Session Host reap for %s was not admitted (%s); retaining it",
                         rec.session_id, exc.reason)

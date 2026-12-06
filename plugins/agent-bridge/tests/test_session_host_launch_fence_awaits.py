@@ -313,8 +313,9 @@ class _Blocker:
                     _record("replacement", boundary="local", host_pid=_DEAD_PID - 40),
                 )
 
-        self.task = asyncio.get_running_loop().create_task(
-            replace_launch(), context=contextvars.Context(),
+        # A fresh context: the replacement is NOT part of the held operation.
+        self.task = contextvars.Context().run(
+            asyncio.get_running_loop().create_task, replace_launch(),
         )
 
     async def finish(self) -> None:
@@ -436,7 +437,7 @@ async def test_the_launch_lock_marks_only_its_holders_context() -> None:
         async with launch_lock_scope(session):  # a nested step reuses the hold
             assert launch_lock_held(session)
         assert await asyncio.create_task(held())  # a child task inherits it
-        fresh = asyncio.get_running_loop().create_task(held(), context=contextvars.Context())
+        fresh = contextvars.Context().run(asyncio.get_running_loop().create_task, held())
         assert not await fresh
         outliving = asyncio.Event()
 

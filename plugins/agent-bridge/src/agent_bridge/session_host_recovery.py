@@ -38,7 +38,7 @@ _Operation = TypeVar("_Operation", bound=Callable[..., Any])
 
 
 def _codespace_operation(function: _Operation) -> _Operation:
-    """Apply the untyped CodeSpace serialization decorator, keeping the signature."""
+    """Apply the CodeSpace serialization decorator, keeping the signature."""
     decorate: Callable[[_Operation], _Operation] = codespace_session_operation
     return decorate(function)
 
@@ -802,7 +802,7 @@ class _SessionHostRecoveryMixin:
             acp_command = cs_target["acp_command"]
             from .venue_plugins import prepare_venue_plugins
             from .session_host.codespace_transport import codespace_child_preparer
-            spawner.prepare_child = codespace_child_preparer(  # type: ignore[no-untyped-call]
+            spawner.prepare_child = codespace_child_preparer(
                 cs_target, spawner.transport, prelude=relay_prelude,
                 controller_cwd=controller_cwd, prepare_plugins=prepare_venue_plugins,
                 append_plugin_dirs=_append_plugin_dirs,

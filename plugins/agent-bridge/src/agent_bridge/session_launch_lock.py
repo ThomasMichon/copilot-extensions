@@ -16,10 +16,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import sys
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
-__all__ = ["SessionLaunchLock", "end_lock_scope", "launch_lock_held", "launch_lock_scope"]
+__all__ = [
+    "SessionLaunchLock", "deadline_scope", "end_lock_scope", "launch_lock_held",
+    "launch_lock_scope",
+]
 
 _HELD: contextvars.ContextVar[frozenset[object]] = contextvars.ContextVar(
     "agent_bridge_session_launch_locks", default=frozenset(),
@@ -33,7 +37,7 @@ class SessionLaunchLock(asyncio.Lock):
         super().__init__()
         self._token: object | None = None
 
-    async def acquire(self) -> bool:
+    async def acquire(self) -> Literal[True]:
         await super().acquire()
         token = self._token = object()
         _HELD.set(_HELD.get() | {token})
@@ -48,6 +52,17 @@ class SessionLaunchLock(asyncio.Lock):
 
     def held_in_context(self) -> bool:
         return self.locked() and self._token is not None and self._token in _HELD.get()
+
+
+def deadline_scope(when: float) -> contextlib.AbstractAsyncContextManager[Any]:
+    """Bound awaits by loop time ``when`` in the CURRENT task.
+
+    Unlike ``asyncio.wait_for`` (a child task on Python 3.11), a launch lock
+    acquired under this scope marks the caller's own context.
+    """
+    if sys.version_info >= (3, 11):
+        return asyncio.timeout_at(when)
+    raise RuntimeError("agent-bridge requires Python 3.11 or newer")
 
 
 def launch_lock_held(session: Any) -> bool:
@@ -66,7 +81,12 @@ async def launch_lock_scope(session: Any) -> AsyncIterator[None]:
     if launch_lock_held(session):
         yield
         return
-    async with session._lifecycle_lock:
+    lock = getattr(session, "_lifecycle_lock", None)
+    if lock is None:
+        # A real Session always carries one; a lightweight stand-in gets its own.
+        lock = SessionLaunchLock()
+        session._lifecycle_lock = lock
+    async with lock:
         yield
 
 

@@ -113,7 +113,7 @@ async def _apply_absent(
 
     def settle() -> None:
         # Admitted: the inspected launch is retired durably, and its
-        # session-keyed state is released and its handles detached with it.
+        # session-keyed state is released with it.
         manager._release_container_lock(sid)
         manager._release_unprotected_codespace_lock(sid)
         manager._set_container_launch_pending(sid, False)
@@ -121,7 +121,6 @@ async def _apply_absent(
         manager._remote_recovery_skipped.discard(sid)
         if existing is not None:
             manager._disconnected_reattach_failures.pop(sid, None)
-            manager._detach_launch_handles(sid, *handles)
 
     try:
         manager._fence_launch(sid, existing, retire=True, apply=settle)
@@ -132,7 +131,12 @@ async def _apply_absent(
         return
     if existing is None:
         return
-    await manager._stop_launch_handles(sid, *handles)
+    # Still under the launch lock, so no replacement could install handles
+    # meanwhile; stop them outside the index lock.
+    if capture_launch_handles(manager, sid) == handles:
+        await manager._drop_forward(sid)
+    else:
+        await manager._stop_launch_handles(sid, *handles)
     if status == "dead":
         log.info("Pruned confirmed-dead remote Session Host for %s", sid)
     else:
