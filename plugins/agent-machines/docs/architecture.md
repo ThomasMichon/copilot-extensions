@@ -196,6 +196,43 @@ rechecked before returning. Recognition is not loaded-fragment, drop-in,
 activity, lock, serialization or mutation-time admission; no scheduler
 entrypoint calls it, and it performs no systemd command or retirement effect.
 
+`windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
+snapshot shape that includes task path, principal identity/run level,
+action/trigger counts and repetition duration in whole seconds.
+Presence must be a boolean; missing or malformed definition fields remain
+unknown rather than being coerced into matching evidence.
+`windows_definition_owned()` compares complete current or historical definitions,
+not just the action. Within arguments it folds executable-path case only;
+subcommands, options, trigger markers and explicit machine selectors keep their
+case. Working-directory path spelling allows case/slash differences but not
+surrounding whitespace. An omitted
+self-update selector can be inferred from the current action's final argument,
+including the production renderer's Windows quoting and Unicode.
+Windows argument parsing uses space/tab separators, retaining non-breaking spaces
+inside unquoted paths. The caller must independently supply the expected
+principal name or SID in the same representation as the observed identity;
+missing or different identity refuses recognition, without account resolution
+or implicit adoption of the observed principal. Watchdog definitions require the
+rendered 3650-day repetition duration; daily definitions require no repetition.
+Start boundaries must retain the renderer's timezone-unspecified local clock
+(03:00 self sweep, 04:00 fleet sweep, 00:05 hourly phase), independently of
+their valid registration date. Missing/malformed, offset-bearing or shifted
+boundaries do not match. The renderer-owned execution settings must allow
+starting/continuing on batteries, have no execution time limit, and start when
+available. Those settings remain distinct from task enablement and activity;
+unobserved or malformed settings are not coerced into matching defaults.
+Triggers must have the renderer's unbounded end boundary and zero random
+delay. An observed empty native delay means its default of zero, while a
+missing/malformed delay observation remains unknown. Expired, randomly delayed
+or unobserved end-boundary definitions do not match.
+Property existence is checked explicitly, without relying on caller StrictMode.
+Missing repetition/interval/duration observations also stay unknown; an observed
+null repetition object is the native no-repetition default, not a missing field.
+An absent task is reported as having no conflicting definition. A matching
+present task may still be running, queued or unavailable for mutation: activity,
+lock, serialization and mutation-time checks remain separate. These helpers
+are unwired, execute no scheduler query and change no registration or ownership.
+
 ## Inert Manager selection recognition
 
 `agent_machines.manager_selection` observes a standard user-local

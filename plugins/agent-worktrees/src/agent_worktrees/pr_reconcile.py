@@ -27,12 +27,16 @@ worktree.
 
 from __future__ import annotations
 
+from typing import Any
+
 from . import tracking
 from .config import Config
 from .pr_ops import _reconcile_active_pr
 
 
-def tracked_pr_slug(pr, fallback: str = "", api_base: str = "") -> str | None:
+def tracked_pr_slug(
+    pr: tracking.PRRecord, fallback: str = "", api_base: str = "", provider: str = "",
+) -> str | None:
     """The hosting ``owner/name`` a tracked PR lives in: ``pr.repo``, else *fallback*
     (the worktree record's own ``repo``).
 
@@ -44,6 +48,7 @@ def tracked_pr_slug(pr, fallback: str = "", api_base: str = "") -> str | None:
     ``None`` (unresolvable; never guess). ``""`` when nothing is recorded. The one
     resolution every provider read of a tracked PR shares."""
     import re
+    from urllib.parse import unquote, urlsplit, urlunsplit
 
     from .pr_ops import _repo_slug_from_pr_url
 
@@ -53,11 +58,136 @@ def tracked_pr_slug(pr, fallback: str = "", api_base: str = "") -> str | None:
     url = (getattr(pr, "url", "") or "").strip()
     if not url:
         return None if slug else ""
-    url_number = re.search(r"/pulls?/(\d+)/?$", url)
-    number = getattr(pr, "number", None)
-    if url_number is None or (number and int(url_number.group(1)) != int(number)):
+    # Only the path names the PR: a query (an ADO ``?_a=files`` tab link) or
+    # fragment never supplies the number or the repository.
+    try:
+        parts = urlsplit(url)
+    except ValueError:
         return None
-    return _repo_slug_from_pr_url(url, api_base) or slug or None
+    # One optional trailing slash; any other empty segment is refused below.
+    path = parts.path[:-1] if parts.path.endswith("/") else parts.path
+    # The effective provider picks the one URL grammar it accepts: an Azure
+    # DevOps path never names a GitHub/Gitea PR, nor the reverse.
+    kind = (getattr(pr, "provider", "") or provider or "").strip()
+    marker = {"azure-devops": "pullrequest", "": "pulls?|pullrequest"}.get(kind, "pulls?")
+    url_number = re.search(rf"/(?:{marker})/(\d+)$", path, re.IGNORECASE)
+    number = getattr(pr, "number", None)
+    if url_number is None:
+        return None
+    try:
+        # An oversized digit run exceeds int()'s conversion limit: unresolvable.
+        if number and int(url_number.group(1)) != int(number):
+            return None
+    except ValueError:
+        return None
+    # Azure DevOps addresses a repository as ``<project>/_git/<repo>`` under
+    # either ``dev.azure.com/<org>`` or ``<org>.visualstudio.com`` (optionally
+    # ``/DefaultCollection``); its provider reads ``project/repo``. Only that
+    # whole route names a PR: no extra or missing segments. URL segments are
+    # percent-encoded; the provider encodes again, so decode them here.
+    if re.search(r"/pullrequest/\d+$", path, re.IGNORECASE):
+        # A dot or empty segment could resolve outside the organization the
+        # authority check compares the raw prefix against.
+        if any(unquote(seg) in ("", ".", "..") for seg in path.split("/")[1:]):
+            return None
+        host = (parts.hostname or "").casefold()
+        if host == "dev.azure.com":
+            prefix = r"/[^/]+"
+        elif host.endswith(".visualstudio.com"):
+            prefix = r"(?:/DefaultCollection)?"
+        else:
+            return None
+        ado = re.fullmatch(
+            rf"{prefix}/([^/]+)/_git/([^/]+)/pullrequest/\d+", path, re.IGNORECASE,
+        )
+        if ado is None:
+            return None
+        project, name = unquote(ado.group(1)), unquote(ado.group(2))
+        # An encoded slash would add a separator to the ``project/repo`` slug.
+        if "/" in project or "/" in name:
+            return None
+        return f"{project}/{name}"
+    if kind == "azure-devops":
+        return None
+    bare = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return _repo_slug_from_pr_url(bare, api_base) or slug or None
+
+
+class _VerifiedTargetProvider:
+    """Accept a read of a URL-derived Azure DevOps slug only when the provider
+    proved the response names that project and repository: ADO looks a PR up
+    by organization and number alone."""
+
+    verifies_target = True
+
+    def __init__(self, provider: Any) -> None:
+        self._provider = provider
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._provider, name)
+
+    def get_pull(self, repo: str, number: int, **kwargs: Any) -> Any:
+        pull = self._provider.get_pull(repo, number, **kwargs)
+        project, _, name = repo.partition("/")
+        # A URL addresses the project and repository by name or by ID, as
+        # native observation's ``validate_target`` accepts.
+        projects, repositories = (
+            {str(getattr(pull, f"target_{field}{suffix}", "") or "").casefold() for suffix in ("", "_id")} - {""}
+            for field in ("project", "repository")
+        )
+        if project.casefold() not in projects or name.casefold() not in repositories:
+            raise RuntimeError("provider response does not name the tracked PR's repository")
+        return pull
+
+    # Native observation validates the target in its own response; the plain
+    # ``az repos pr show`` snapshot does so on request, from the same response
+    # it builds the snapshot from -- one provider read either way.
+    def get_snapshot(self, repo: str, number: int, **kwargs: Any) -> Any:
+        return self._provider.get_snapshot(repo, number, verify_target=True, **kwargs)
+
+    def get_configured_snapshot(self, repo: str, number: int, **kwargs: Any) -> Any:
+        return self._provider.get_configured_snapshot(repo, number, verify_target=True, **kwargs)
+
+
+def require_verified_target(provider: Any, pr: tracking.PRRecord, fallback: str = "") -> Any:
+    """*provider*, wrapped to require target proof when the slug came from the URL."""
+    recorded = (getattr(pr, "repo", "") or fallback or "").strip()
+    if "/" in recorded or getattr(provider, "name", "") != "azure-devops":
+        return provider
+    return _VerifiedTargetProvider(provider)
+
+
+def live_provider(
+    provider: Any, active: tracking.PRRecord, record: tracking.WorktreeRecord | None,
+) -> Any:
+    """*provider* for a live ``pr-status`` read of *active*, target-verified
+    when its slug came from the tracked URL."""
+    return require_verified_target(provider, active, (getattr(record, "repo", "") if record else "") or "")
+
+
+UNTRUSTED_LIVE_TARGET = (
+    "tracked PR URL does not name the configured provider authority and PR "
+    "number; live evidence unavailable"
+)
+
+
+def live_target_repo(
+    active: tracking.PRRecord, record: tracking.WorktreeRecord | None, prcfg: Any,
+) -> str | None:
+    """The repository slug a live read of *active* uses.
+
+    A recorded ``owner/name`` is used as before. A slug recovered from the
+    tracked URL must pass the reconcile's ``trusted_target`` check (same
+    provider, authority and PR number); otherwise ``None``: live evidence is
+    unavailable and the provider is not queried."""
+    fallback = (getattr(record, "repo", "") if record else "") or ""
+    recorded = (active.repo or fallback).strip()
+    if "/" in recorded or not (active.url or "").strip():
+        return recorded
+    from .finalize_open_pr_gate import trusted_target
+
+    target = trusted_target(active, prcfg, fallback)
+    return target[1] if target else None
 
 
 def heal_numberless_active_pr(

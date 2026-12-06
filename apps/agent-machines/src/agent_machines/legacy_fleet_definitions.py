@@ -62,9 +62,10 @@ def historical_linux_bodies(tasks: Any, *, home: Path | None) -> set[str]:
     return bodies
 
 
-def _windows_action_key(action: str) -> tuple[str, ...]:
+def windows_action_key(action: str) -> tuple[str, ...]:
+    """Fold only the executable path, preserving command and selector spelling."""
     match = re.fullmatch(
-        r'--headless (?i:cmd\.exe) /c ("[^"]+"|[^"\s]+)( .*)?',
+        r'--headless (?i:cmd\.exe) /c ("[^"]+"|[^" \t]+)( .*)?',
         action,
     )
     if match is None:
@@ -81,15 +82,15 @@ def classify_fleet_trigger(
 ) -> str | None:
     """Classify an action only; callers must separately prove full ownership."""
     if windows:
-        actual = _windows_action_key(content)
-        if actual == _windows_action_key(tasks.task_action_arguments("sweep", home=home)):
+        actual = windows_action_key(content)
+        if actual == windows_action_key(tasks.task_action_arguments("sweep", home=home)):
             return "am-wrapper"
         for marked, arguments in zip(
             (False, True),
             historical_windows_arguments(tasks, home=home),
             strict=True,
         ):
-            if actual == _windows_action_key(arguments):
+            if actual == windows_action_key(arguments):
                 return "direct-manager-marked" if marked else "direct-manager-preflag"
         return None
     starts = [

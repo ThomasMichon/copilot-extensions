@@ -38,15 +38,43 @@ def windows_trigger_definition_script() -> str:
     return """
 $triggerKind = $null
 $triggerValue = $null
+$repetitionSeconds = $null
+$randomDelaySeconds = $null
+$endBoundary = $null
+$intervalObserved = $false
+$durationObserved = $false
+$intervalText = $null
+$durationText = $null
+$repetitionProperty = $trigger.PSObject.Properties['Repetition']
+if ($null -ne $repetitionProperty) {
+  if ($null -eq $repetitionProperty.Value) {
+    $intervalObserved = $true
+    $durationObserved = $true
+    $intervalText = ''
+    $durationText = ''
+  } else {
+    $intervalProperty = $repetitionProperty.Value.PSObject.Properties['Interval']
+    $durationProperty = $repetitionProperty.Value.PSObject.Properties['Duration']
+    if ($null -ne $intervalProperty) {
+      $intervalObserved = $true
+      $intervalText = [string]$intervalProperty.Value
+    }
+    if ($null -ne $durationProperty) {
+      $durationObserved = $true
+      $durationText = [string]$durationProperty.Value
+    }
+  }
+}
 if (($trigger.PSObject.TypeNames -contains
      'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger') -and
-    -not $trigger.Repetition.Interval) {
+    $intervalObserved -and $intervalText -eq '') {
   $triggerKind = 'daily'
   $triggerValue = [int]$trigger.DaysInterval
-} elseif ($trigger.PSObject.TypeNames -contains
-          'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskTimeTrigger') {
+} elseif (($trigger.PSObject.TypeNames -contains
+           'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskTimeTrigger') -and
+          $intervalObserved) {
   try {
-    $interval = [System.Xml.XmlConvert]::ToTimeSpan([string]$trigger.Repetition.Interval)
+    $interval = [System.Xml.XmlConvert]::ToTimeSpan($intervalText)
     if ($interval -eq [TimeSpan]::FromHours(1)) {
       $triggerKind = 'hourly'
       $triggerValue = 1
@@ -55,6 +83,39 @@ if (($trigger.PSObject.TypeNames -contains
     $triggerKind = $null
     $triggerValue = $null
   }
+}
+if ($durationObserved) {
+  if ($durationText -eq '') {
+    if ($triggerKind -eq 'daily') { $repetitionSeconds = 0 }
+  } else {
+    try {
+      $duration = [System.Xml.XmlConvert]::ToTimeSpan($durationText)
+      if ($duration.Ticks % [TimeSpan]::TicksPerSecond -eq 0) {
+        $repetitionSeconds = [long]$duration.TotalSeconds
+      }
+    } catch {
+      $repetitionSeconds = $null
+    }
+  }
+}
+$delayProperty = $trigger.PSObject.Properties['RandomDelay']
+if ($null -ne $delayProperty) {
+  try {
+    if ([string]$delayProperty.Value -eq '') {
+      $randomDelaySeconds = 0
+    } else {
+      $delay = [System.Xml.XmlConvert]::ToTimeSpan([string]$delayProperty.Value)
+      if ($delay.Ticks % [TimeSpan]::TicksPerSecond -eq 0) {
+        $randomDelaySeconds = [long]$delay.TotalSeconds
+      }
+    }
+  } catch {
+    $randomDelaySeconds = $null
+  }
+}
+$endProperty = $trigger.PSObject.Properties['EndBoundary']
+if ($null -ne $endProperty) {
+  $endBoundary = [string]$endProperty.Value
 }
 """.strip()
 
@@ -82,10 +143,19 @@ if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
 $action = $actions[0]
 $trigger = $triggers[0]
 $enabled = $null
+$executionSeconds = $null
 try {{
   $enabled = [bool]$task.Settings.Enabled
 }} catch {{
   $enabled = [string]$task.State -ne 'Disabled'
+}}
+try {{
+  $executionLimit = [System.Xml.XmlConvert]::ToTimeSpan([string]$task.Settings.ExecutionTimeLimit)
+  if ($executionLimit.Ticks % [TimeSpan]::TicksPerSecond -eq 0) {{
+    $executionSeconds = [long]$executionLimit.TotalSeconds
+  }}
+}} catch {{
+  $executionSeconds = $null
 }}
 {windows_trigger_definition_script()}
 [ordered]@{{
@@ -94,7 +164,12 @@ try {{
   action_count = $actions.Count
   trigger_count = $triggers.Count
   run_level = [string]$task.Principal.RunLevel
+  user_id = [string]$task.Principal.UserId
   enabled = $enabled
+  execution_limit_seconds = $executionSeconds
+  disallow_start_if_on_batteries = $task.Settings.DisallowStartIfOnBatteries
+  stop_if_going_on_batteries = $task.Settings.StopIfGoingOnBatteries
+  start_when_available = $task.Settings.StartWhenAvailable
   state = [string]$task.State
   logon_type = [string]$task.Principal.LogonType
   description = [string]$task.Description
@@ -103,5 +178,9 @@ try {{
   working_directory = [string]$action.WorkingDirectory
   trigger_kind = $triggerKind
   trigger_value = $triggerValue
+  repetition_seconds = $repetitionSeconds
+  start_boundary = [string]$trigger.StartBoundary
+  end_boundary = $endBoundary
+  random_delay_seconds = $randomDelaySeconds
 }} | ConvertTo-Json -Compress
 """.strip()

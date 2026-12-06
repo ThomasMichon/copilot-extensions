@@ -16,6 +16,16 @@ def powershell_task_provider(
     trigger_type: str = "daily",
     days_interval: int = 1,
     repetition_interval: str | None = None,
+    repetition_duration: str | None = None,
+    user_id: str | None = r"EXAMPLE\User",
+    start_boundary: str | None = None,
+    end_boundary: str | None = None,
+    random_delay: str | None = None,
+    execution_time_limit: str | None = "PT0S",
+    disallow_start_if_on_batteries: bool | None = False,
+    stop_if_going_on_batteries: bool | None = False,
+    start_when_available: bool | None = True,
+    strict_mode: bool = True,
 ) -> str:
     payload = {
         "execute": "conhost.exe",
@@ -23,6 +33,10 @@ def powershell_task_provider(
         "working_directory": tasks.task_working_directory(home),
         "description": tasks.task_description(tier),
         "task_path": "\\Foreign\\" if case == "foreign_path" else "\\",
+        "execution_time_limit": execution_time_limit,
+        "disallow_start_if_on_batteries": disallow_start_if_on_batteries,
+        "stop_if_going_on_batteries": stop_if_going_on_batteries,
+        "start_when_available": start_when_available,
     }
     trigger_name = {
         "daily": "MSFT_TaskDailyTrigger",
@@ -30,8 +44,14 @@ def powershell_task_provider(
         "event": "MSFT_TaskEventTrigger",
     }[trigger_type]
     interval = "$null" if repetition_interval is None else tasks._ps_literal(repetition_interval)
+    duration = "$null" if repetition_duration is None else tasks._ps_literal(repetition_duration)
+    principal_user = "$null" if user_id is None else tasks._ps_literal(user_id)
+    boundary = "$null" if start_boundary is None else tasks._ps_literal(start_boundary)
+    expiry = "$null" if end_boundary is None else tasks._ps_literal(end_boundary)
+    delay = "$null" if random_delay is None else tasks._ps_literal(random_delay)
+    strict = "Set-StrictMode -Version Latest" if strict_mode else "Set-StrictMode -Off"
     return f"""
-Set-StrictMode -Version Latest
+{strict}
 $ErrorActionPreference = 'Stop'
 $fixture = ConvertFrom-Json {tasks._ps_literal(json.dumps(payload))}
 $scenario = '{case}'
@@ -59,10 +79,19 @@ function Get-ScheduledTask {{
   }}
   $trigger = [pscustomobject]@{{
     DaysInterval = {days_interval}
-    Repetition = [pscustomobject]@{{ Interval = {interval} }}
+    StartBoundary = {boundary}
+    EndBoundary = {expiry}
+    RandomDelay = {delay}
+    Repetition = [pscustomobject]@{{ Interval = {interval}; Duration = {duration} }}
   }}
   $trigger.PSObject.TypeNames.Insert(
     0, 'Microsoft.Management.Infrastructure.CimInstance#{trigger_name}')
+  if ($scenario -eq 'missing_delay') {{ $trigger.PSObject.Properties.Remove('RandomDelay') }}
+  if ($scenario -eq 'missing_end') {{ $trigger.PSObject.Properties.Remove('EndBoundary') }}
+  if ($scenario -eq 'missing_repetition') {{ $trigger.PSObject.Properties.Remove('Repetition') }}
+  if ($scenario -eq 'null_repetition') {{ $trigger.Repetition = $null }}
+  if ($scenario -eq 'missing_interval') {{ $trigger.Repetition.PSObject.Properties.Remove('Interval') }}
+  if ($scenario -eq 'missing_duration') {{ $trigger.Repetition.PSObject.Properties.Remove('Duration') }}
   $actions, $triggers = @($action), @($trigger)
   if ($scenario -eq 'empty_actions') {{ $actions = @() }}
   if ($scenario -eq 'empty_triggers') {{ $triggers = @() }}
@@ -75,8 +104,16 @@ function Get-ScheduledTask {{
     TaskPath = $fixture.task_path
     Actions = $actions
     Triggers = $triggers
-    Settings = [pscustomobject]@{{ Enabled = $true }}
-    Principal = [pscustomobject]@{{ RunLevel = 'Limited'; LogonType = 'Interactive' }}
+    Settings = [pscustomobject]@{{
+      Enabled = $true
+      ExecutionTimeLimit = $fixture.execution_time_limit
+      DisallowStartIfOnBatteries = $fixture.disallow_start_if_on_batteries
+      StopIfGoingOnBatteries = $fixture.stop_if_going_on_batteries
+      StartWhenAvailable = $fixture.start_when_available
+    }}
+    Principal = [pscustomobject]@{{
+      RunLevel = 'Limited'; LogonType = 'Interactive'; UserId = {principal_user}
+    }}
     State = 'Ready'
     Description = $fixture.description
   }}
