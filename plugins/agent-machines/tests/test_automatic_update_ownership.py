@@ -236,6 +236,22 @@ def test_automatic_ownership_home_fallback(
     )
 
 
+@pytest.mark.parametrize("supplied_home", ["~", "~/nested"])
+def test_automatic_ownership_expands_supplied_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    supplied_home: str,
+) -> None:
+    profile = tmp_path / "profile"
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
+    monkeypatch.setenv("HOME", str(profile))
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    base = profile / "nested" if supplied_home.endswith("nested") else profile
+    assert ownership.ownership_policy_path(Path(supplied_home)) == (
+        base / ".worktree-manager" / "automatic-updates.json"
+    )
+
+
 def test_automatic_ownership_transaction_is_inert_until_acquired(tmp_path: Path) -> None:
     guard = ownership.suite_update_transaction(tmp_path)
     assert not guard.held

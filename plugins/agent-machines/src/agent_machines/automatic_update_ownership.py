@@ -7,11 +7,13 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 from zdd.cutover_lock import CutoverLock
 
 LEGACY_FLEET_TRIGGER = "legacy-agent-machines"
+OwnershipOwner = Literal["manager", "external", "disabled"]
+OwnershipState = Literal[OwnershipOwner, "standalone", "refused"]
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _FIELDS = {
     "schema",
@@ -29,7 +31,7 @@ _FIELDS = {
 class UpdateOwnership:
     """A policy observation, not an instruction to transfer ownership."""
 
-    state: str
+    state: OwnershipState
     path: Path
     detail: str
 
@@ -58,7 +60,7 @@ def ownership_policy_path(home: Path | None = None) -> Path:
     if root:
         return Path(root).expanduser() / "automatic-updates.json"
     base = home or Path(os.environ.get("USERPROFILE") or Path.home())
-    return base / ".worktree-manager" / "automatic-updates.json"
+    return base.expanduser() / ".worktree-manager" / "automatic-updates.json"
 
 
 def suite_update_transaction(home: Path | None = None) -> CutoverLock:
@@ -84,7 +86,7 @@ def _nonempty(value: Any) -> bool:
     )
 
 
-def validate_ownership_payload(payload: Any) -> str:
+def validate_ownership_payload(payload: Any) -> OwnershipOwner:
     """Validate the complete version-1 policy and return its declared owner."""
     if not isinstance(payload, dict) or set(payload) != _FIELDS:
         raise ValueError("policy must contain exactly the version-1 contract fields")
@@ -114,7 +116,7 @@ def validate_ownership_payload(payload: Any) -> str:
             raise ValueError("external ownership requires a nonempty external_controller")
     elif controller is not None:
         raise ValueError("external_controller must be null unless owner is external")
-    return owner
+    return cast(OwnershipOwner, owner)
 
 
 def _check_missing_policy_location(path: Path) -> None:

@@ -109,7 +109,7 @@ There is no dependency on an installed or running Manager.
 
 The policy is `automatic-updates.json` under `WORKTREE_MANAGER_ROOT`, or
 `.worktree-manager` under an explicitly supplied home, `USERPROFILE`, or the
-current home, in that order. Its exact version-1 fields are `schema`
+current home, in that order. Both root forms expand `~`. Its exact version-1 fields are `schema`
 (`copilot-extensions.automatic-updates`), integer `version` (`1`), `owner`
 (`manager`, `external`, `disabled`), nonempty `provenance`, boolean
 `user_disabled`, integer `interval_seconds` (300–86400), nullable `project` and
