@@ -1,0 +1,9 @@
+{
+  "comment": "Raise payload acquisition budget so large Windows payload updates finish Copilot's read-only fingerprint and hash passes",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
