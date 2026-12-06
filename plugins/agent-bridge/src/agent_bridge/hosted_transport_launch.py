@@ -343,6 +343,10 @@ class HostedLaunchCustody(LocalSpawner):
         if self.capture_stderr:
             self.stderr_log = _new_stderr_log(str(kwargs.get("session_id") or "session"))
             env[CHILD_STDERR_LOG_ENV] = self.stderr_log
+        if kwargs.get("cwd"):
+            # Every path handed to the Host is absolute: it resolves them
+            # from its own working directory, not this frontend's.
+            kwargs["cwd"] = os.path.abspath(kwargs["cwd"])
         kwargs["env"] = env
         launch = asyncio.ensure_future(super().spawn(child_argv, **kwargs))
         try:
@@ -465,10 +469,13 @@ def _new_stderr_log(session_id: str) -> str:
     accumulating forever.
     """
     import secrets
+    from pathlib import Path
 
     from .config import config_dir
 
-    directory = config_dir() / "hosted-stderr"
+    # The Host starts in its own directory, so a relative config root (for
+    # example AGENT_BRIDGE_CONFIG_DIR=state) must be anchored here first.
+    directory = Path(os.path.abspath(config_dir())) / "hosted-stderr"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     cutoff = time.time() - _STDERR_LOG_RETENTION_SECONDS
     for old in directory.glob("*.log"):
