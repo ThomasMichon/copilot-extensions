@@ -54,7 +54,8 @@ def _fields(body: str) -> dict[str, str]:
             if body[position:].strip().strip(","):
                 raise NativeFeedError("native feed fields are unsupported")
             break
-        name = match[1]
+        # uv 0.13.13 renamed PipSettings.index_locations to index_options (same type).
+        name = {"index_options": "index_locations"}.get(match[1], match[1])
         if name in result:
             raise NativeFeedError("native feed projection has duplicate fields")
         position += match.end()
