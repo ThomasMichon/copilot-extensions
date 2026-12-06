@@ -99,6 +99,26 @@ class CoordProc:
     cmdline: str
 
 
+class _Census(list[CoordProc]):
+    """The coordinators one enumeration found, plus the pids it could not classify.
+
+    A process whose command line could not be read, or whose ``ps`` listing was
+    refused, is neither a coordinator nor shown to be something else. Its pid is
+    ``unclassified``: a later check must treat it as possibly still ours, never
+    as confirmed gone.
+    """
+
+    def __init__(
+        self, procs: Iterable[CoordProc] = (), unclassified: Iterable[int] = (),
+    ) -> None:
+        super().__init__(procs)
+        self.unclassified = frozenset(unclassified)
+
+
+def _unclassified(procs: list[CoordProc]) -> frozenset[int]:
+    return procs.unclassified if isinstance(procs, _Census) else frozenset()
+
+
 @dataclass
 class ReapResult:
     """Outcome of a reap pass (best-effort; never raised)."""
@@ -143,12 +163,6 @@ def _is_absolute(path: str) -> bool:
     return ntpath.isabs(path) or posixpath.isabs(path)
 
 
-def _is_procutil_root(path: str) -> bool:
-    """True for an existing root that procutil would accept for the bootstrap."""
-    child = os.path.join(path, "agent_procutil", "_daemon_instance_child.py")
-    return _is_absolute(path) and os.path.isfile(child)
-
-
 def _leased_launch_rest(toks: list[str], start: int) -> list[str] | None:
     """The launch arguments after a leased bootstrap beginning at ``start``.
 
@@ -158,8 +172,8 @@ def _leased_launch_rest(toks: list[str], start: int) -> list[str] | None:
 
     Only an exact argument vector (the Windows command line, or a quoted
     rendering of ``/proc/<pid>/cmdline``) qualifies: it carries the bootstrap
-    and the whole root as one token each. A ``ps`` listing never reaches here
-    unquoted; :func:`_listing_vector` first rebuilds its vector or refuses it.
+    and the whole root as one token each. A ``ps`` listing never carries one;
+    :func:`_listing_vector` refuses it.
     """
     if toks[start:start + 1] != [_LEASED_BOOTSTRAP]:
         return None
@@ -177,32 +191,14 @@ def _render_vector(vector: list[str]) -> str:
 def _listing_vector(args: str) -> list[str] | None:
     """The argument vector behind one ``ps`` listing line, else ``None``.
 
-    ``ps`` joins the arguments with single spaces and adds no quoting, so the
-    words are the only literal fact and quotes are ordinary characters. A leased
-    launch's root can itself contain spaces; it is recovered from the original
-    text (whitespace runs intact) and only when exactly one extent is a procutil
-    import root. Several extents, or none, mean the listing cannot say where the
-    root ends and it is refused.
+    ``ps`` joins the arguments with single spaces and adds no quoting, so only
+    the whitespace-separated words are a literal fact. A leased launch puts the
+    procutil bootstrap and an import root, whose own spaces cannot be told from
+    argument boundaries, in front of its command. Rather than guess where that
+    root ends, any listing carrying the bootstrap is refused: the exact vector
+    (``/proc``, or the Windows command line) is the only evidence trusted for it.
     """
-    words = [(m.group(), m.start(), m.end()) for m in re.finditer(r"\S+", args)]
-    toks = [word for word, _, _ in words]
-    bootstrap = _LEASED_BOOTSTRAP.split()
-    for i in range(1, len(toks) - len(bootstrap) + 1):
-        if toks[i - 1] != "-c" or toks[i:i + len(bootstrap)] != bootstrap:
-            continue
-        first = i + len(bootstrap)
-        if first >= len(words):
-            return None
-        extents = [
-            stop for stop in range(first + 1, len(words) + 1)
-            if _is_procutil_root(args[words[first][1]:words[stop - 1][2]])
-        ]
-        if len(extents) != 1:
-            return None
-        stop = extents[0]
-        root = args[words[first][1]:words[stop - 1][2]]
-        return [*toks[:i], _LEASED_BOOTSTRAP, root, *toks[stop:]]
-    return toks
+    return None if _LEASED_BOOTSTRAP in args else args.split()
 
 
 def _parse_coordinator(cmdline: str) -> _CoordinatorLaunch | None:
@@ -334,14 +330,16 @@ def is_foreign_home_coordinator(cmdline: str, home: Path) -> bool:
     return os.path.isabs(launch.program) and not _within(launch.program, home)
 
 
-def parse_ps_output(text: str) -> list[CoordProc]:
+def parse_ps_output(text: str) -> _Census:
     """Parse ``ps -eo pid=,args=`` output into coordinator procs (pure).
 
     Each match keeps the exact vector :func:`_listing_vector` rebuilt, rendered
     so later parsing of :attr:`CoordProc.cmdline` cannot re-read the lossy
-    listing differently; a line whose vector cannot be rebuilt is dropped.
+    listing differently. A listing it refuses (a leased launch) is not dropped
+    silently: its pid is recorded as unclassified.
     """
     procs: list[CoordProc] = []
+    unclassified: list[int] = []
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -356,16 +354,22 @@ def parse_ps_output(text: str) -> list[CoordProc]:
             continue
         vector = _listing_vector(args)
         if vector is None:
+            unclassified.append(pid)
             continue
         cmdline = _render_vector(vector)
         if is_coordinator_cmdline(cmdline):
             procs.append(CoordProc(pid=pid, cmdline=cmdline))
-    return procs
+    return _Census(procs, unclassified)
 
 
-def parse_win_output(text: str) -> list[CoordProc]:
-    """Parse ``<pid>\\t<commandline>`` lines (Win32_Process) into procs (pure)."""
+def parse_win_output(text: str) -> _Census:
+    """Parse ``<pid>\\t<commandline>`` lines (Win32_Process) into procs (pure).
+
+    A process with no command line (CIM reports none for one it may not read) is
+    recorded as unclassified.
+    """
     procs: list[CoordProc] = []
+    unclassified: list[int] = []
     for line in text.splitlines():
         if "\t" not in line:
             continue
@@ -376,33 +380,40 @@ def parse_win_output(text: str) -> list[CoordProc]:
             continue
         if is_coordinator_cmdline(cmd):
             procs.append(CoordProc(pid=pid, cmdline=cmd))
-    return procs
+        elif not cmd.strip():
+            unclassified.append(pid)
+    return _Census(procs, unclassified)
 
 
-def _iter_proc(proc_root: Path = Path("/proc")) -> list[CoordProc] | None:
+def _iter_proc(proc_root: Path = Path("/proc")) -> _Census | None:
     """Coordinators read from ``<proc>/<pid>/cmdline``; ``None`` without procfs.
 
     Unlike a ``ps`` listing, which joins the arguments with single spaces, the
     NUL-separated vector keeps every argument boundary. The command line is
-    re-rendered quoted, so it splits back into the exact vector.
+    re-rendered quoted, so it splits back into the exact vector. A process that
+    exists but whose command line cannot be read is unclassified.
     """
     try:
         names = [name for name in os.listdir(proc_root) if name.isdigit()]
     except OSError:
         return None
     procs: list[CoordProc] = []
+    unclassified: list[int] = []
     for name in names:
         try:
             raw = (proc_root / name / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+            continue  # exited meanwhile
         except OSError:
-            continue  # exited meanwhile, or hidden from this user
+            unclassified.append(int(name))  # hidden from this user, or an I/O error
+            continue
         if b"agent_dispatch" not in raw and b"agent-dispatch" not in raw:
             continue
         parts = (raw[:-1] if raw.endswith(b"\0") else raw).split(b"\0")
         cmdline = shlex.join(os.fsdecode(part) for part in parts)
         if is_coordinator_cmdline(cmdline):
             procs.append(CoordProc(pid=int(name), cmdline=cmdline))
-    return procs
+    return _Census(procs, unclassified)
 
 
 def _iter_posix() -> list[CoordProc]:
@@ -471,25 +482,6 @@ def is_live_coordinator_pid(
     return any(p.pid == pid for p in procs)
 
 
-def _cmdline_unreadable(pid: int, proc_root: Path = Path("/proc")) -> bool:
-    """True when ``pid`` still has a procfs entry whose command line cannot be read.
-
-    :func:`_iter_proc` skips such a process, so its absence from a census does
-    not show it is gone or reused. Only a missing entry, or a readable command
-    line the census judged not to be ours, does. Without procfs the census
-    itself is the only evidence and this reports ``False``.
-    """
-    if not proc_root.is_dir():
-        return False
-    try:
-        (proc_root / str(pid) / "cmdline").read_bytes()
-    except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
-        return False
-    except OSError:
-        return True
-    return False
-
-
 def _confirmed_gone_or_reused(
     pid: int,
     *,
@@ -500,11 +492,12 @@ def _confirmed_gone_or_reused(
     an unrelated process). ``False`` -- meaning "do not skip escalation" --
     covers "it's still our coordinator" and every indeterminate outcome:
     enumeration itself failed (e.g. a transient ``ps``/CIM error), or the
-    census omitted ``pid`` only because its command line could not be read
-    (:func:`_cmdline_unreadable`). A failed probe must never be read as proof
-    of a safe-to-skip pid reuse, or a flaky enumeration call would silently
-    spare a genuine straggler and recreate the very false-"reaped" result this
-    module exists to prevent.
+    census could not classify ``pid`` (an unreadable command line, a refused
+    listing). The census's own verdict is the only evidence: there is no second
+    read to recover a skipped pid with. A failed probe must never be read as
+    proof of a safe-to-skip pid reuse, or a flaky enumeration call would
+    silently spare a genuine straggler and recreate the very false-"reaped"
+    result this module exists to prevent.
     The default ``list_procs`` is deliberately the *strict* (non-fail-soft)
     enumerator -- the fail-soft ``iter_coordinator_processes`` would collapse
     a real probe failure to ``[]``, which is indistinguishable here from "it
@@ -518,7 +511,7 @@ def _confirmed_gone_or_reused(
         return False
     if any(p.pid == pid for p in procs):
         return False
-    return not _cmdline_unreadable(pid)
+    return pid not in _unclassified(procs)
 
 
 def select_superseded_pids(
@@ -702,10 +695,11 @@ def reap_superseded_coordinators(
         return result
     if terminate is terminate_pid:
         def home_census() -> list[CoordProc]:
-            return [
-                p for p in _iter_coordinator_processes_strict()
-                if not is_foreign_home_coordinator(p.cmdline, root)
-            ]
+            census = _iter_coordinator_processes_strict()
+            return _Census(
+                (p for p in census if not is_foreign_home_coordinator(p.cmdline, root)),
+                _unclassified(census),
+            )
 
         def terminate_in_home(pid: int) -> bool:
             return terminate_pid(
