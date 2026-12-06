@@ -262,7 +262,11 @@ def _revalidate_cleanup_safety(
         git_ops.WorktreeStateInfo, set[str], sessions.SessionContext
     ]:
         from .execution_spaces import require_cleanup_identity
-        require_cleanup_identity(latest, repo.anchor)
+        # Paired members stay on the receipt-backed joint cleanup path.
+        retired = require_cleanup_identity(latest, repo.anchor) and not (
+            any((latest.pair_id, latest.pair_role, latest.pair_ref, latest.pair_kind))
+            and not (latest.pair_kind == "anchor" and latest.pair_role == "harness")
+        )
         session_ctx = sessions.scan_sessions_fast([latest])
         active_paths = _build_active_paths([latest], session_ctx, copilot_only=False)
         if latest.worktree_path and Path(latest.worktree_path).exists():
@@ -276,9 +280,13 @@ def _revalidate_cleanup_safety(
             )
             fresh_info = _apply_tracking_override(latest, fresh_info)
         elif latest.status == "finalized":
-            fresh_info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
+            fresh_info = git_ops.WorktreeStateInfo(
+                state=git_ops.WorktreeState.COMPLETED, retired_checkout=retired,
+            )
         else:
-            fresh_info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.GONE)
+            fresh_info = git_ops.WorktreeStateInfo(
+                state=git_ops.WorktreeState.GONE, retired_checkout=retired,
+            )
         return fresh_info, active_paths, session_ctx
 
     def _do_reap(
@@ -376,6 +384,9 @@ def _revalidate_cleanup_safety(
             if (
                 latest.status == "finalized" and latest.checkout_managed
                 and latest.worktree_path
+                # A verified retired checkout keeps its branch: only its
+                # ledger is retired, so there is nothing to strand here.
+                and not fresh_info.retired_checkout
             ):
                 try:
                     error = finalize_local.cleanup_error(repo, latest.worktree_path, latest.branch)

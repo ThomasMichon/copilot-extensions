@@ -77,6 +77,9 @@ class WorktreeStateInfo:
     alone is insufficient, since it stays False when no fetch was ever
     attempted (e.g. the caller passed ``fetch=False``), which would
     otherwise let a fetch-free classification masquerade as refreshed."""
+    retired_checkout: bool = False
+    """True when cleanup admission proved the record's checkout is a retired
+    original outside today's root: only its ledger may be retired."""
 
 
 @dataclass

@@ -1,0 +1,9 @@
+{
+  "comment": "records left at a former worktree root whose checkout is already gone (named for their id, local, outside every registered project's live namespace and no longer registered with Git) can be released and cleaned: cleanup retires only the ledger and revokes its trusted folder, leaving any branch or replacement checkout in place",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
