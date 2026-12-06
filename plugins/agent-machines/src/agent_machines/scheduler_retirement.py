@@ -373,7 +373,6 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         or activity.control_group
         or activity.fragment_path
         or activity.drop_ins
-        or activity.need_daemon_reload
     ):
         raise RetirementRefused(f"inconsistent not-found unit state for {unit}")
     if active == "inactive" and sub != "dead":
@@ -463,6 +462,8 @@ def _inspect_linux_definition_proof(
     """Recognize captured service/timer definitions; grant no inactivity proof."""
     unit = tasks.TIER_SPECS[tier].task_name
     service, timer = directory / f"{unit}.service", directory / f"{unit}.timer"
+    if set(proof.files) != {service, timer}:
+        proof._refuse("captured proof must address exactly the service and timer for this tier")
     body = ""
     for path in (service, timer):
         contents = proof.files[path].contents
@@ -470,8 +471,8 @@ def _inspect_linux_definition_proof(
             continue
         try:
             text = contents.decode("utf-8")
-        except UnicodeError as exc:
-            raise RetirementRefused(f"legacy unit is not UTF-8: {path}") from exc
+        except UnicodeError:
+            proof._refuse(f"legacy unit is not UTF-8: {path}")
         expected = (
             owned_linux_service_bodies(
                 kind, tasks, tier, home=home,
@@ -484,13 +485,17 @@ def _inspect_linux_definition_proof(
             else {tasks.render_linux_timer_unit(tier)}
         )
         if text not in expected:
-            raise RetirementRefused(f"same-name unit does not match an exact owned body: {path}")
+            proof._refuse(f"same-name unit does not match an exact owned body: {path}")
         if path == service:
             body = text
-    if _single_linux_unit_directory(tasks, home) != directory:
-        raise RetirementRefused("legacy unit directory changed during inspection")
+    try:
+        selected = _single_linux_unit_directory(tasks, home)
+    except RetirementRefused as exc:
+        proof._refuse(str(exc))
+    if selected != directory:
+        proof._refuse("legacy unit directory changed during inspection")
     proof.verify()
-    return any(item.contents is not None for item in proof.files.values()), directory, body
+    return any(proof.files[path].contents is not None for path in (service, timer)), directory, body
 
 
 def inspect_linux_definition(

@@ -86,14 +86,18 @@ def test_activity_never_mistakes_a_job_process_or_lifecycle_for_inactive(
 
 @pytest.mark.parametrize("timer", [False, True])
 @pytest.mark.parametrize("returncode", [0, 1])
-def test_complete_not_found_evidence_can_prove_absence(timer: bool, returncode: int) -> None:
+@pytest.mark.parametrize("reload", ["yes", "no"])
+def test_complete_not_found_evidence_retains_reload_hint(
+    timer: bool, returncode: int, reload: str,
+) -> None:
     runner = Runner(properties(
         timer=timer, LoadState="not-found", ActiveState="inactive",
-        SubState="dead", FragmentPath="",
+        SubState="dead", FragmentPath="", NeedDaemonReload=reload,
     ), returncode=returncode)
     activity = query_unit_activity("update.timer" if timer else "update.service", runner=runner)
     assert activity.load_state == "not-found"
     assert not activity.in_flight
+    assert activity.need_daemon_reload is (reload == "yes")
 
 
 @pytest.mark.parametrize(
@@ -107,7 +111,6 @@ def test_complete_not_found_evidence_can_prove_absence(timer: bool, returncode: 
         {"ControlGroup": "/user.slice/update.service"},
         {"FragmentPath": "/fixture/update.service"},
         {"DropInPaths": "/fixture/override.conf"},
-        {"NeedDaemonReload": "yes"},
     ],
 )
 def test_not_found_with_contradictory_evidence_refuses(changes: dict[str, str]) -> None:

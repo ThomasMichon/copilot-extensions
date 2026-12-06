@@ -96,6 +96,44 @@ def test_existing_proof_recognition_does_not_capture_again(
     assert not proof.mutated
 
 
+@pytest.mark.parametrize("shape", ["missing_service", "missing_timer", "extra"])
+def test_existing_proof_must_address_exactly_the_tier_pair(tmp_path: Path, shape: str) -> None:
+    directory = Tasks._linux_unit_dir(tmp_path)
+    paths: tuple[Path, ...] = (directory / "example-update.service", directory / "example-update.timer")
+    if shape == "missing_service":
+        paths = paths[1:]
+    elif shape == "missing_timer":
+        paths = paths[:1]
+    else:
+        unrelated = tmp_path / "unrelated"
+        unrelated.write_bytes(b"not a tier file")
+        paths = (*paths, unrelated)
+    proof = retirement.LinuxUnitProof.capture(paths)
+    with pytest.raises(retirement.RetirementRefused, match="exactly.*service.*timer"):
+        retirement._inspect_linux_definition_proof(
+            "self", Tasks, "sweep", proof, directory=directory, home=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("refusal", ["body", "scope"])
+def test_existing_proof_refusal_preserves_prior_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str,
+) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
+    service, timer = put_units(tmp_path, body)
+    proof = retirement.LinuxUnitProof.capture((service, timer))
+    replacement = "foreign replacement" if refusal == "body" else body
+    proof.write(service, replacement)
+    if refusal == "scope":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "different"))
+    with pytest.raises(retirement.RetirementPartialMutation) as caught:
+        retirement._inspect_linux_definition_proof(
+            "self", Tasks, "sweep", proof, directory=service.parent, home=tmp_path,
+        )
+    assert caught.value.changed
+    assert service.read_bytes() == replacement.encode()
+
+
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize("present", ["neither", "service", "timer", "both"])
 def test_current_and_partial_definitions(

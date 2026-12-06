@@ -176,9 +176,10 @@ missing `Job` and empty process identifiers still refuse. Service observations
 include `MainPID`, `ControlPID` and `ControlGroup`; jobs, processes, retained
 cgroups and active lifecycle states are never classified as inactive.
 Both service and timer queries require an observed `NeedDaemonReload=yes/no`;
-unknown/missing freshness refuses, and the observation is retained separately
-from process activity. Reload freshness is timestamp-based, not proof of the
-effective loaded definition. `systemctl show` can load a named unit while
+unknown/missing hints refuse, and the flag is retained independently of absence
+and process activity. The reload hint can reflect timestamps or manager-wide
+unit-file changes; it is not proof of the effective loaded definition.
+`systemctl show` can load a named unit while
 querying it, so this helper cannot establish non-loading absence or authorize
 Linux retirement.
 This helper does not inspect cgroup population, so even an empty retained
@@ -204,6 +205,10 @@ entrypoint calls it, and it performs no systemd command or retirement effect.
 The internal recognizer can consume an existing captured `LinuxUnitProof`
 without taking a second snapshot; it recognizes those exact captured bytes,
 not another directory generation that temporarily occupies the same path.
+That proof must capture exactly the addressed service and timer, including
+their explicit absence. Refusals preserve a prior mutation as
+`RetirementPartialMutation` rather than claiming that earlier file effects
+were absent.
 
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
 snapshot shape that includes task path, principal identity/run level,
