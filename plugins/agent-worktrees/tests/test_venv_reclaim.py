@@ -72,11 +72,14 @@ def test_recognition_refuses_anything_that_is_not_a_venv(tmp_path: Path, intrude
     assert venv_reclaim.unrecognized_roots(tmp_path) == [root]
 
 
-def test_preserved_test_run_content_is_a_data_blocker(tmp_path: Path) -> None:
-    result = tmp_path / ".test-runs" / "reports" / "result.json"
+def test_ignored_test_run_content_is_expendable_not_a_data_blocker(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    result = repo / ".test-runs" / "reports" / "result.json"
     result.parent.mkdir(parents=True)
     result.write_text("{}", encoding="utf-8")
-    assert "preserved test-root content" in (venv_reclaim.data_blocker(tmp_path) or "")
+    assert venv_reclaim.data_blocker(repo) is None
+    assert venv_reclaim.predelete_blocker(repo) is None
+    assert not (repo / ".test-runs").exists()
 
 
 def test_remove_tree_clears_read_only_files_and_keeps_the_marker_last(
@@ -138,14 +141,39 @@ def test_untracked_and_ignored_ignores_inherited_git_selectors(
     assert not venv_reclaim.untracked_and_ignored(tracked, ".test-venvs")
 
 
-def test_predelete_removes_only_recognized_ignored_untracked_roots(tmp_path: Path) -> None:
-    repo = _repo(tmp_path / "repo")
+def test_predelete_removes_all_untracked_ignored_entries_and_preserves_tracked_and_unignored(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo", ignore=".test-venvs/\n.test-runs/\nbuild/\n.effort-agenda/\n")
     _venv(repo / ".test-venvs" / "env")
+    nested = repo / "tools" / ".test-runs" / "run-1" / "report.json"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("{}", encoding="utf-8")
+    build_out = repo / "build" / "artifact.bin"
+    build_out.parent.mkdir(parents=True)
+    build_out.write_bytes(b"123")
+    unignored = repo / "scratch-notes.txt"
+    unignored.write_text("keep me", encoding="utf-8")
     fixture = _venv(repo / ".test-runs" / "env")
     _commit(repo, ".test-runs/env/pyvenv.cfg")
+
     assert venv_reclaim.predelete_blocker(repo) is None
     assert not (repo / ".test-venvs").exists()
-    assert (fixture / "pyvenv.cfg").exists() and (fixture / "Lib" / "site-packages" / "mod.py").exists()
+    assert not (repo / "tools" / ".test-runs").exists()
+    assert not (repo / "build").exists()
+    # Force-added tracked file inside ignored dir stays intact; unignored untracked file stays intact.
+    assert (fixture / "pyvenv.cfg").exists()
+    assert unignored.exists()
+
+
+def test_predelete_never_removes_effort_agenda_even_when_gitignored(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo", ignore=".test-runs/\n.effort-agenda/\n")
+    (repo / ".test-runs" / "a.txt").parent.mkdir(parents=True)
+    (repo / ".test-runs" / "a.txt").write_text("x", encoding="utf-8")
+    agenda = repo / ".effort-agenda"
+    agenda.mkdir()
+    (agenda / "agenda.db").write_text("keep", encoding="utf-8")
+    blocker = venv_reclaim.predelete_blocker(repo)
+    assert blocker and ".effort-agenda" in blocker
+    assert (agenda / "agenda.db").exists() and (repo / ".test-runs" / "a.txt").exists()
 
 
 def test_predelete_reports_a_root_it_cannot_remove(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -161,97 +189,32 @@ def test_predelete_reports_a_root_it_cannot_remove(tmp_path: Path, monkeypatch: 
     assert (env / "pyvenv.cfg").exists()
 
 
-def test_predelete_blocks_content_that_appeared_after_the_data_gate(tmp_path: Path) -> None:
-    repo = _repo(tmp_path / "repo")
-    env = _venv(repo / ".test-venvs" / "env")
-    assert venv_reclaim.data_blocker(repo) is None
-    late = repo / ".test-runs" / "reports" / "result.json"
-    late.parent.mkdir(parents=True)
-    late.write_text("{}", encoding="utf-8")
-    blocker = venv_reclaim.predelete_blocker(repo)
-    assert blocker and "preserved test-root content" in blocker
-    # Nothing is removed, not even the root that is still recognized.
-    assert late.exists() and (env / "Lib" / "site-packages" / "mod.py").exists()
-
-
-@pytest.mark.parametrize("bound", [("MAX_INSPECTED_ENTRIES", 3), ("MAX_INSPECTION_SECS", -1.0)])
-def test_inspection_over_its_bound_defers_and_removes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: tuple[str, float],
+def test_predelete_fails_closed_when_git_ignored_enumeration_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _repo(tmp_path / "repo")
     env = _venv(repo / ".test-venvs" / "env")
-    monkeypatch.setattr(venv_reclaim, *bound)
-    assert "exceeded its bound" in (venv_reclaim.data_blocker(repo) or "")
-    assert "exceeded its bound" in (venv_reclaim.predelete_blocker(repo) or "")
-    assert (env / "Lib" / "site-packages" / "mod.py").exists()
-
-
-def test_wide_directory_stops_enumerating_at_the_entry_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    repo = _repo(tmp_path / "repo")
-    wide = _venv(repo / ".test-venvs" / "env") / "Lib" / "site-packages"
-    for index in range(200):
-        (wide / f"m{index}.py").write_text("", encoding="utf-8")
-    real_scandir, pulled = os.scandir, [0]
-
-    class Counting:
-        def __init__(self, path: str) -> None:
-            self._entries = real_scandir(path)
-            self._wide = os.path.normcase(path).endswith(os.path.normcase(str(wide)))
-
-        def __enter__(self) -> Counting:
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            self._entries.close()
-
-        def __iter__(self) -> Counting:
-            return self
-
-        def __next__(self) -> os.DirEntry[str]:
-            entry = next(self._entries)
-            pulled[0] += self._wide
-            return entry
-
-    monkeypatch.setattr(venv_reclaim, "MAX_INSPECTED_ENTRIES", 30)
-    monkeypatch.setattr(os, "scandir", Counting)
-    assert "exceeded its bound" in (venv_reclaim.data_blocker(repo) or "")
-    assert 0 < pulled[0] < 200
-    assert "exceeded its bound" in (venv_reclaim.predelete_blocker(repo) or "")
-    assert (wide / "mod.py").exists()
-
-
-def test_delayed_final_metadata_lookup_defers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    repo = _repo(tmp_path / "repo")
-    env = _venv(repo / ".test-venvs" / "env")
-    (repo / ".test-venvs" / "scratch-owner.json").write_text("{}", encoding="utf-8")
-    clock, real_lstat = [0.0], venv_reclaim._lstat
-
-    def slow_final_lookup(path: str | Path) -> os.stat_result | None:
-        info = real_lstat(path)
-        if Path(path).name == "scratch-owner.json":  # sorts after env: the walk's last lookup
-            clock[0] += 1000.0
-        return info
-
-    monkeypatch.setattr(venv_reclaim, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(venv_reclaim, "_lstat", slow_final_lookup)
-    assert "exceeded its bound" in (venv_reclaim.data_blocker(repo) or "")
-    assert "exceeded its bound" in (venv_reclaim.predelete_blocker(repo) or "")
+    monkeypatch.setattr(
+        venv_reclaim.git_ops, "git",
+        lambda *a, **k: SimpleNamespace(returncode=128, stdout="", stderr="fatal"),
+    )
+    blocker = venv_reclaim.predelete_blocker(repo)
+    assert blocker and "cannot enumerate Git-ignored paths" in blocker and "Git root intact" in blocker
     assert (env / "pyvenv.cfg").exists()
 
 
-def test_slow_git_probe_defers_before_removal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_expendable_ignored_paths_ignores_inherited_git_selectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = _repo(tmp_path / "repo")
-    env = _venv(repo / ".test-venvs" / "env")
-    clock, real_probe = [0.0], venv_reclaim.untracked_and_ignored
-
-    def slow_probe(checkout: str | Path, name: str) -> bool:
-        clock[0] += 1000.0
-        return real_probe(checkout, name)
-
-    monkeypatch.setattr(venv_reclaim, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(venv_reclaim, "untracked_and_ignored", slow_probe)
-    assert "exceeded its bound" in (venv_reclaim.predelete_blocker(repo) or "")
-    assert (env / "pyvenv.cfg").exists()
+    _venv(repo / ".test-venvs" / "env")
+    _commit(repo, ".test-venvs/env/pyvenv.cfg")
+    other = _repo(tmp_path / "other")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    paths = venv_reclaim.expendable_ignored_paths(repo)
+    assert paths is not None
+    # Because .test-venvs/env/pyvenv.cfg is tracked, .test-venvs itself must not be listed as a whole root.
+    assert (repo / ".test-venvs") not in paths
 
 
 def _reap(record: tracking.WorktreeRecord, tmp_path: Path) -> tuple[int, list[str]]:
@@ -270,18 +233,29 @@ def reapable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sample_record: tra
     return replace(sample_record, worktree_path=str(checkout))
 
 
-def test_cleanup_keeps_checkout_with_preserved_test_run_content(
-    reapable: tracking.WorktreeRecord, tmp_path: Path,
+def test_cleanup_removes_ignored_test_run_content_before_git_worktree_remove(
+    reapable: tracking.WorktreeRecord, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    result = Path(reapable.worktree_path) / ".test-runs" / "reports" / "result.json"
+    checkout = Path(reapable.worktree_path)
+    result = checkout / ".test-runs" / "reports" / "result.json"
     result.parent.mkdir(parents=True)
     result.write_text("{}", encoding="utf-8")
-    failures, warnings = _reap(reapable, tmp_path)
-    assert failures == 1 and "preserved test-root content" in warnings[0]
-    assert result.exists()
+    seen: list[bool] = []
+
+    class Removed(Exception):
+        pass
+
+    def remove(anchor: str, path: str, *args: Any, **kwargs: Any) -> bool:
+        seen.append((Path(path) / ".test-runs").exists())
+        raise Removed
+
+    monkeypatch.setattr(git_ops, "remove_worktree", remove)
+    with pytest.raises(Removed):
+        _reap(reapable, tmp_path)
+    assert seen == [False] and (checkout / ".git").exists()
 
 
-def test_cleanup_defers_with_git_root_when_a_venv_cannot_be_removed(
+def test_cleanup_defers_with_git_root_when_an_ignored_path_cannot_be_removed(
     reapable: tracking.WorktreeRecord, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     checkout = Path(reapable.worktree_path)
@@ -316,40 +290,31 @@ def test_cleanup_removes_test_venvs_before_the_git_worktree(
     assert seen == [False] and (checkout / ".git").exists()
 
 
-def test_cleanup_process_blocker_skips_the_test_root_walk(
+def test_cleanup_process_blocker_skips_ignored_predelete(
     reapable: tracking.WorktreeRecord, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _venv(Path(reapable.worktree_path) / ".test-venvs" / "env")
     monkeypatch.setattr(procs, "checkout_retirement_blocker", lambda path: "pid 7 (python.exe) uses it")
-    monkeypatch.setattr(venv_reclaim, "_scan", lambda *a: pytest.fail("walk must not run"))
+    monkeypatch.setattr(venv_reclaim, "predelete_blocker", lambda *a: pytest.fail("predelete must not run"))
     failures, warnings = _reap(reapable, tmp_path)
     assert failures == 1 and "pid 7" in warnings[0]
 
 
-def test_cleanup_stops_before_git_remove_when_content_appears_late(
+def test_cleanup_stops_before_git_remove_when_effort_agenda_appears_late(
     reapable: tracking.WorktreeRecord, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     checkout = Path(reapable.worktree_path)
     env = _venv(checkout / ".test-venvs" / "env")
-    late = checkout / ".test-venvs" / "capture.json"
+    agenda = checkout / ".effort-agenda"
     real_gate = venv_reclaim.data_blocker
 
     def gate_then_write(path: str | Path) -> str | None:
         result = real_gate(path)
-        late.write_text("{}", encoding="utf-8")
+        agenda.mkdir()
+        (agenda / "agenda.db").write_text("state", encoding="utf-8")
         return result
 
     monkeypatch.setattr(venv_reclaim, "data_blocker", gate_then_write)
     failures, warnings = _reap(reapable, tmp_path)
-    assert failures == 1 and "preserved test-root content" in warnings[0]
-    assert late.exists() and (env / "pyvenv.cfg").exists() and (checkout / ".git").exists()
-
-
-def test_cleanup_defers_when_the_test_root_walk_exceeds_its_bound(
-    reapable: tracking.WorktreeRecord, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    env = _venv(Path(reapable.worktree_path) / ".test-venvs" / "env")
-    monkeypatch.setattr(venv_reclaim, "MAX_INSPECTED_ENTRIES", 3)
-    failures, warnings = _reap(reapable, tmp_path)
-    assert failures == 1 and "exceeded its bound" in warnings[0]
-    assert (env / "Lib" / "site-packages" / "mod.py").exists()
+    assert failures == 1 and ".effort-agenda" in warnings[0]
+    assert agenda.exists() and (env / "pyvenv.cfg").exists() and (checkout / ".git").exists()

@@ -1,34 +1,22 @@
-"""Checkout-local test virtual environments during whole-checkout disposal.
+"""Expendable Git-ignored content during whole-checkout disposal.
 
-Test runners have historically built per-plugin virtual environments under a
-checkout's ``.test-venvs`` (and sometimes ``.test-runs``) directory. Those
-environments are rebuildable, and Git-ignored content never holds a
-checkout's removal on its own. This module adds two things to the existing
-disposal in ``cleanup`` and ``finalize``:
+Everything matched by ``.gitignore`` (and repository exclude rules) inside a
+managed worktree checkout -- test virtual environments (``.test-venvs``),
+test run outputs (``.test-runs``, ``tools/.test-runs``), build outputs,
+caches, and similar disposable artifacts -- is treated as expendable during
+``finalize``, ``cleanup``, and ``dehydrate``.
 
-* Test-root content that is not a recognized test venv is preserved: it
-  holds the whole checkout (:func:`data_blocker`).
-* Recognized, untracked and Git-ignored test-venv roots are removed first,
-  while the checkout's Git root is still intact (:func:`predelete_blocker`).
-  A locked or deep venv then defers disposal with the checkout inspectable,
-  instead of leaving a partial checkout without a Git root.
+Explicitly preserved homes such as ``.effort-agenda`` remain protected by
+:mod:`checkout_data` whether or not Git ignores them, tracked files (including
+force-added files inside ignored directories) are never removed here, and
+non-ignored untracked files continue to be protected by each disposal's normal
+clean-tree checks.
 
-Recognition is conservative and mirrors the guided scanner in
-``tools/reclaim_legacy_test_dirs.py``. A root is recognized only when it is a
-real directory whose entries are complete Python virtual environments,
-platform/group directories holding only such environments, or known runner
-metadata files. An environment must have the standard layout: known
-top-level environment directories and files only, no evidence directory at
-any depth and no special files. Anything else -- reports, logs, captures,
-loose files or special files -- makes the whole root unrecognized.
-
-This module never decides that a venv is unused. Pre-removal runs only inside
-an existing disposal, after that disposal's own data and process gates, and
-removes nothing that the disposal would not remove next.
-
-Each inspection is bounded by :data:`MAX_INSPECTED_ENTRIES` and
-:data:`MAX_INSPECTION_SECS`. An inspection that exceeds either bound fails
-closed: the disposal is deferred and nothing is removed.
+Pre-removing expendable ignored paths while the checkout's Git root is still
+intact (:func:`predelete_blocker`) uses Windows ``\\\\?\\`` long paths and
+clears read-only attributes so deep virtual environments and test trees do not
+cause ``git worktree remove`` to fail partway or leave a checkout without its
+Git metadata.
 """
 
 from __future__ import annotations
@@ -38,11 +26,12 @@ import shutil
 import stat
 import time
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import git_ops
+from . import checkout_data, git_ops
 
 TEST_VENV_ROOT_NAMES = (".test-venvs", ".test-runs")
+_PRESERVED_ROOT_NAMES = frozenset({".effort-agenda"})
 
 _GROUP_FILES = frozenset({".gitignore", "cachedir.tag", ".lock", "scratch-owner.json"})
 _ENV_DIRS = frozenset({"bin", "scripts", "lib", "lib64", "include", "share", ".bootstrap-uv-cache"})
@@ -214,33 +203,98 @@ def unrecognized_roots(checkout: str | Path) -> list[Path]:
     return held
 
 
-def _preserved(roots: list[Path]) -> str:
-    return (
-        "preserved test-root content at " + ", ".join(str(root) for root in roots)
-        + " is not a recognized test venv; review it with tools/reclaim_legacy_test_dirs.py"
-    )
-
-
-def _over_budget(checkout: str | Path) -> str:
-    return (
-        f"test-root inspection in {checkout} exceeded its bound ({MAX_INSPECTED_ENTRIES} entries or "
-        f"{MAX_INSPECTION_SECS:g}s); disposal deferred and nothing removed. Review it with "
-        "tools/reclaim_legacy_test_dirs.py"
-    )
-
-
 def data_blocker(checkout: str | Path) -> str | None:
-    """Test-root content other than test venvs holds whole-checkout disposal.
+    """Git-ignored checkout content is expendable and does not hold disposal.
 
-    Such content is often Git-ignored run output, so the checkout's own data
-    gate does not see it. Call it after the disposal's process gate: the walk
-    is bounded, and an exceeded bound holds the checkout.
+    Explicitly preserved homes (such as ``.effort-agenda``) and tracked
+    submodules remain guarded by :func:`checkout_data.preservation_reason`,
+    and non-ignored untracked files remain guarded by each disposal's own
+    clean-tree checks.
     """
+    return None
+
+
+def _safe_relative_ignored_path(base: Path, rel: str) -> tuple[str, Path] | None:
+    """Validate an ignored repo-relative path and ensure no symlinked ancestor escapes *base*."""
+    cleaned = rel.rstrip("/")
+    if not cleaned:
+        return None
+    relative = PurePosixPath(cleaned)
+    if (
+        not relative.parts or relative.is_absolute() or PureWindowsPath(cleaned).drive
+        or "\\" in cleaned or any(ord(ch) < 32 for ch in cleaned)
+        or any(part in {".", "..", ".git"} for part in relative.parts)
+        or relative.parts[0] in _PRESERVED_ROOT_NAMES
+    ):
+        return None
+    current = base
+    for part in relative.parts[:-1]:
+        current = current / part
+        info = _lstat(current)
+        if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            return None
+    target = current / relative.parts[-1]
+    if _lstat(target) is None:
+        return None
+    return cleaned, target
+
+
+def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
+    """Return untracked Git-ignored paths safe to pre-remove before checkout disposal.
+
+    Uses Git's own ``status --ignored=matching`` resolution (stopping at
+    ignored directory roots rather than walking millions of files inside them),
+    skips explicitly preserved homes such as ``.effort-agenda``, and verifies
+    with ``git ls-files`` that no returned path contains a tracked file.
+    Returns ``None`` on Git inspection failure so callers fail closed.
+    """
+    base = Path(checkout)
+    if _lstat(base / ".git") is None:
+        return []
     try:
-        held = unrecognized_roots(checkout)
-    except InspectionBudgetExceeded:
-        return _over_budget(checkout)
-    return _preserved(held) if held else None
+        status = git_ops.git(
+            "--no-optional-locks", "--literal-pathspecs",
+            "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal",
+            cwd=base, check=False, timeout=_GIT_TIMEOUT_SECS, isolated_repository=True,
+        )
+    except Exception:
+        return None
+    if status.returncode != 0:
+        return None
+    candidates: list[tuple[str, Path]] = []
+    tokens = iter(status.stdout.split("\0"))
+    for entry in tokens:
+        if not entry:
+            continue
+        if len(entry) >= 2 and (entry[0] in {"R", "C"} or entry[1] in {"R", "C"}):
+            next(tokens, None)
+            continue
+        if not entry.startswith("!! "):
+            continue
+        validated = _safe_relative_ignored_path(base, entry[3:])
+        if validated is not None:
+            candidates.append(validated)
+    if not candidates:
+        return []
+    rel_specs = [rel for rel, _ in candidates]
+    try:
+        tracked = git_ops.git(
+            "--no-optional-locks", "--literal-pathspecs",
+            "ls-files", "-z", "--", *rel_specs,
+            cwd=base, check=False, timeout=_GIT_TIMEOUT_SECS, isolated_repository=True,
+        )
+    except Exception:
+        return None
+    if tracked.returncode != 0:
+        return None
+    tracked_paths = [item for item in tracked.stdout.split("\0") if item]
+    safe: list[Path] = []
+    for rel, target in candidates:
+        prefix = rel + "/"
+        if any(tp == rel or tp.startswith(prefix) for tp in tracked_paths):
+            continue
+        safe.append(target)
+    return safe
 
 
 def untracked_and_ignored(checkout: str | Path, name: str) -> bool:
@@ -317,39 +371,29 @@ def remove_tree(path: str | Path) -> None:
 
 
 def predelete_blocker(checkout: str | Path) -> str | None:
-    """Remove recognized test-venv roots while the checkout's Git root is intact.
+    """Remove expendable untracked Git-ignored paths while the checkout's Git root is intact.
 
     Call only inside a whole-checkout disposal, after its data and process
-    gates and immediately before ``git worktree remove``. Tracked or
-    not-ignored roots are left to that disposal's normal rules. Returns a
-    blocker, before anything is removed, when a root is no longer recognized
-    (content appeared after :func:`data_blocker`) or the walk exceeds its
-    bound; and when a recognized root could not be removed. The caller then
-    defers disposal with the checkout still inspectable.
+    gates and immediately before ``git worktree remove``. Explicitly preserved
+    homes (``.effort-agenda``), tracked files, and non-ignored untracked files
+    are never removed here. Returns a blocker when Git inspection fails or an
+    expendable path cannot be removed (for example, a process still holds an
+    open handle); the caller then defers disposal with the Git root intact.
     """
-    base, budget = Path(checkout), _Budget()
-    plan: list[tuple[Path, list[Path]]] = []
-    try:
-        for name in TEST_VENV_ROOT_NAMES:
-            root = base / name
-            venvs = disposable_venvs(root, budget)
-            if venvs is None:
-                if _is_real_dir(root):
-                    return _preserved([root])
-                continue
-            if untracked_and_ignored(base, name):
-                plan.append((root, venvs))
-        budget.check()  # the plan authorizes removal only within the bound
-    except InspectionBudgetExceeded:
-        return _over_budget(checkout)
-    for root, venvs in plan:
+    if preserved := checkout_data.preservation_hint(checkout):
+        return preserved
+    paths = expendable_ignored_paths(checkout)
+    if paths is None:
+        return (
+            f"cannot enumerate Git-ignored paths in {checkout}; "
+            "disposal deferred with the Git root intact"
+        )
+    for target in paths:
         try:
-            for venv in venvs:
-                remove_tree(venv)
-            remove_tree(root)
+            remove_tree(target)
         except OSError as exc:
             return (
-                f"test venv root {root} could not be removed ({exc.__class__.__name__}); "
+                f"expendable ignored path {target} could not be removed ({exc.__class__.__name__}); "
                 "a process may still use it. Disposal deferred with the Git root intact"
             )
     return None
@@ -375,7 +419,7 @@ def rmtree_best_effort(path: str | Path) -> None:
 
 __all__ = [
     "MAX_INSPECTED_ENTRIES", "MAX_INSPECTION_SECS", "TEST_VENV_ROOT_NAMES", "InspectionBudgetExceeded",
-    "clear_readonly_and_retry", "data_blocker", "disposable_venvs",
+    "clear_readonly_and_retry", "data_blocker", "disposable_venvs", "expendable_ignored_paths",
     "native_path", "predelete_blocker", "recognized_roots", "remove_tree", "rmtree_best_effort",
     "unrecognized_roots", "untracked_and_ignored",
 ]
