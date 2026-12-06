@@ -2398,25 +2398,76 @@ def test_session_start_guidance_rejects_session_root_escape(
     assert not (outside / "instructions").exists()
 
 
-@pytest.mark.parametrize("component", (".copilot", "session-state"))
 def test_session_start_guidance_rejects_state_root_escape(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, component: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(
         hook_client, "_command_catalog_context", lambda: "catalog"
     )
     outside = tmp_path / "outside"
     outside.mkdir()
-    if component == ".copilot":
-        link = tmp_path / ".copilot"
-    else:
-        copilot_root = tmp_path / ".copilot"
-        copilot_root.mkdir()
-        link = copilot_root / "session-state"
+    copilot_root = tmp_path / ".copilot"
+    copilot_root.mkdir()
+    link = copilot_root / "session-state"
     try:
         link.symlink_to(outside, target_is_directory=True)
     except OSError:
         pytest.skip("directory symlinks are not available")
+
+    assert not hook_client._write_session_guidance(
+        {"sessionId": "session-1"}, home=tmp_path
+    )
+    assert not (outside / "session-1").exists()
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except OSError:
+        if os.name != "nt":
+            pytest.skip("directory symlinks are not available")
+    completed = subprocess.run(
+        [os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True, check=False, **no_window_kwargs(),
+    )
+    if completed.returncode:
+        pytest.skip("directory junctions are not available")
+
+
+def test_session_start_guidance_follows_relocated_copilot_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        hook_client, "_command_catalog_context", lambda: "catalog"
+    )
+    relocated = tmp_path / "relocated-copilot-home"
+    relocated.mkdir()
+    _link_directory(tmp_path / ".copilot", relocated)
+
+
+    assert hook_client._write_session_guidance(
+        {"sessionId": "session-1"}, home=tmp_path
+    )
+    assert (
+        relocated / "session-state" / "session-1" / "instructions"
+        / "agent-worktrees" / "session-guidance.instructions.md"
+    ).is_file()
+
+
+def test_session_start_guidance_rejects_state_root_link_in_relocated_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        hook_client, "_command_catalog_context", lambda: "catalog"
+    )
+    relocated = tmp_path / "relocated-copilot-home"
+    relocated.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _link_directory(tmp_path / ".copilot", relocated)
+    _link_directory(relocated / "session-state", outside)
+
 
     assert not hook_client._write_session_guidance(
         {"sessionId": "session-1"}, home=tmp_path
