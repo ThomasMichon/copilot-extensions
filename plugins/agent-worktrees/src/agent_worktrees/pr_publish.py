@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import threading
 import time
+import sys
 import urllib.parse
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -101,6 +102,8 @@ def _identity(url: str, cwd: str) -> str:
             port = parts.port
         except ValueError:  # not a port: never the same destination as anything
             return "invalid:" + u
+        if parts.scheme == "ssh" and host == "ssh.github.com" and port == 443:
+            host, port = "github.com", None
         if port is not None and port != _DEFAULT_PORTS.get(parts.scheme.split("+")[-1]):
             host = f"{host}:{port}"
     elif sep and len(head) > 1 and "/" not in head and "\\" not in head:  # [user@]host:path
@@ -109,6 +112,11 @@ def _identity(url: str, cwd: str) -> str:
         return "path:" + os.path.normcase(os.path.abspath(os.path.join(cwd, u)))
     path = path.strip("/")
     return f"{host}/{path[:-4] if path.endswith('.git') else path}".lower()
+
+
+def canonical_head_identity(identity: str) -> str:
+    alias, separator, repository = identity.partition("/")
+    return "github.com/" + repository if separator and alias.casefold() == "ssh.github.com:443" else identity
 
 
 def _remote_snapshot(
@@ -192,9 +200,7 @@ def _tip(remote: str, branch: str, worktree_path: str) -> str | None:
     return ""
 
 
-def _provider_head(
-    repo: RepoConfig, pr: tracking.PRRecord, *, expected_ref: str = "", expected_identity: str = "",
-) -> str:
+def _provider_head(repo: RepoConfig, pr: tracking.PRRecord | None, *, expected_ref: str = "", expected_identity: str = "") -> str:
     """The PR's actual head commit, from the provider; "" when it can't be read."""
     number, slug = getattr(pr, "number", None), getattr(pr, "repo", "") or ""
     if not number or "/" not in slug:
@@ -230,7 +236,7 @@ def _own_remote(repo: RepoConfig, worktree_path: str) -> PushTarget | None:
     return PushTarget(repo.remote) if push_slug(repo.remote, cwd=worktree_path) else None
 
 
-def push_target(repo: RepoConfig, pr: tracking.PRRecord, worktree_path: str) -> PushTarget | None:
+def push_target(repo: RepoConfig, pr: tracking.PRRecord | None, worktree_path: str) -> PushTarget | None:
     """The git remote holding *pr*'s head, to push its updates to, read under
     :func:`publish_lock`: the branch tips it compares and the identity it returns
     come from one snapshot, never across a fork setup that repoints the remote
@@ -242,7 +248,7 @@ def push_target(repo: RepoConfig, pr: tracking.PRRecord, worktree_path: str) -> 
         return None
 
 
-def _select_push_target(repo: RepoConfig, pr: tracking.PRRecord, worktree_path: str) -> PushTarget | None:
+def _select_push_target(repo: RepoConfig, pr: tracking.PRRecord | None, worktree_path: str) -> PushTarget | None:
     """The git remote holding *pr*'s head, to push its updates to.
 
     The remote ``create-pr`` recorded on the PR, when it isn't the repo's own
@@ -265,7 +271,7 @@ def _select_push_target(repo: RepoConfig, pr: tracking.PRRecord, worktree_path: 
         return None
 
 
-def _discover_push_target(repo: RepoConfig, pr: tracking.PRRecord, worktree_path: str) -> PushTarget | None:
+def _discover_push_target(repo: RepoConfig, pr: tracking.PRRecord | None, worktree_path: str) -> PushTarget | None:
     """Resolve all candidate remotes within the selection's shared deadline."""
     recorded = (getattr(pr, "remote", "") or "").strip()
     if recorded:
@@ -315,7 +321,7 @@ def _discover_push_target(repo: RepoConfig, pr: tracking.PRRecord, worktree_path
     return PushTarget(found, slug if fork else "", candidate.head_identity if fork else "") if slug else None
 
 
-def push_remote(repo: RepoConfig, pr: tracking.PRRecord, worktree_path: str) -> str | None:
+def push_remote(repo: RepoConfig, pr: tracking.PRRecord | None, worktree_path: str) -> str | None:
     target = push_target(repo, pr, worktree_path)
     return target.remote if target else None
 
@@ -362,7 +368,7 @@ def _try_publish_lock(fh: BinaryIO) -> bool:
         fh.flush()
     fh.seek(0)
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             lock: Callable[[int, int, int], None] = getattr(msvcrt, "locking")
@@ -390,7 +396,7 @@ def _lock_publish_file(fh: BinaryIO, *, timeout: float = PUBLISH_LOCK_ACQUIRE_TI
 
 def _unlock_publish_file(fh: BinaryIO) -> None:
     fh.seek(0)
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         unlock: Callable[[int, int, int], None] = getattr(msvcrt, "locking")
@@ -433,7 +439,10 @@ def publish_lock(cwd: str, *, acquire_timeout: float | None = None,
         yield
         return
     with path.open("a+b") as fh:
-        _lock_publish_file(fh, timeout=acquire_timeout)
+        from . import git_acquisition_budget
+        remaining = git_acquisition_budget.remaining_timeout(acquire_timeout)
+        assert remaining is not None
+        _lock_publish_file(fh, timeout=remaining)
         held.add(key)
         try:
             yield
@@ -464,8 +473,7 @@ def record_rewrite_ownership(config: Config, record: tracking.WorktreeRecord, pr
         with metadata_lock(record.worktree_id, project=config.repo_name), tracking._RecordLock(path, require_sidecar=True):
             fresh = tracking.load_record(path)
             current = _publication_pr(fresh, pr)
-            if (current is None or not pr_publication_state.matches(current, pr)
-                    or current.branch != branch or current.head_sha != head_sha
+            if (current is None or not pr_publication_state.matches(current, pr) or current.branch != branch or current.head_sha != head_sha
                     or current.state not in ("open", "active")
                     or current.number != pr.number or current.repo.lower() != pr.repo.lower()
                     or current.provider != pr.provider):
@@ -488,8 +496,7 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
                  force_with_lease_expect: str | None = None,
                  timeout: float = push_timeout.DEFAULT_PUSH_TIMEOUT,
                  allow_history_rewrite: bool = False, repo: RepoConfig | None = None,
-                 strict_lease: bool = False,
-                 validate_source: Callable[[], None] | None = None) -> git_ops.PushResult:
+                 strict_lease: bool = False, validate_source: Callable[[], None] | None = None) -> git_ops.PushResult:
     """Verify the destination under the short configuration lock, then push a
     pinned URL without holding the clone-wide lock through hooks/network I/O.
     When it goes to
@@ -534,10 +541,10 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
             rewrite_args: _RewriteOptions = {"allow_history_rewrite": True} if allow_history_rewrite else {}
             # get-url expands insteadOf/pushInsteadOf before the snapshot leaves
             # the lock. A later remote-name repoint cannot redirect transport or auth.
-            destination_rows = urls.stdout.splitlines() if urls.returncode == 0 else []
-            if not destination_rows or any(not url.strip() for url in destination_rows):
+            destination_lines = urls.stdout.splitlines() if urls.returncode == 0 else []
+            if not destination_lines or any(not url.strip() for url in destination_lines):
                 return git_ops.PushResult(ok=False, stderr=UNREADABLE_REMOTE)
-            destinations = tuple(destination_rows)
+            destinations = tuple(destination_lines)
             if len({_identity(url, cwd) for url in destinations}) != 1:
                 return git_ops.PushResult(ok=False, stderr=UNREADABLE_REMOTE)
             fetch_url = fetch.stdout.rstrip("\r\n")
@@ -561,7 +568,7 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
                 prepared_pr = pr if prepared else None
                 if prepared:
                     if prepared_pr is None:
-                        raise ValueError("Prepared publication has no tracked PR.")
+                        raise ValueError("Prepared publication requires its tracked PR.")
                     if identity != prepared_pr.creation["identity"] or git_ops.git(
                         "rev-parse", "--verify", f"{refspec.partition(':')[0]}^{{commit}}",
                         cwd=cwd, isolated_repository=True,
@@ -614,8 +621,7 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
         return git_ops.PushResult(ok=False, stderr=str(exc))
 
 
-def update_remote(repo: RepoConfig, record: tracking.WorktreeRecord | None,
-                  branch: str, worktree_path: str, default: str,
+def update_remote(repo: RepoConfig, record: tracking.WorktreeRecord | None, branch: str, worktree_path: str, default: str,
                   owner: str = "", head_repo: str = "",
                   head_identity: str = "") -> tuple[str | None, str, str, str]:
     """Where ``create-pr`` pushes *branch*, the fork owner for its ``<owner>:<branch>``
@@ -748,8 +754,7 @@ def record_reconciled_head(
 
 
 def record_pushed_head(
-    config: Config, record: tracking.WorktreeRecord, worktree_id: str,
-    pushed_pr: tracking.PRRecord | None, head_sha: str,
+    config: Config, record: tracking.WorktreeRecord, worktree_id: str, pushed_pr: tracking.PRRecord | None, head_sha: str,
     *, remote: str = "", head_repo: str = "", head_identity: str = "", rebase_base_sha: str = "",
 ) -> None:
     """Record a successful push, then refresh provider observation and attribution."""

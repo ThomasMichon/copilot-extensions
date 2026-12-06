@@ -801,6 +801,16 @@ session transcripts.
 
 ## Behaviors
 
+### management-commands-have-one-transaction-owner
+
+An agent can invoke a normal management command without knowing how to
+coordinate writers. The backing service owns the operation, its durable
+outcome and the consistency of its readable views. Unrelated work makes
+progress independently. Losing a client or restarting a service must not
+leave a dead operation marked active indefinitely or repeat an uncertain
+external effect. Pure local tools and transparent external commands need no
+daemon of their own; neither is an alternate writer of managed state.
+
 ### proportionate-cooperation-safeguards
 The marketplace should stay lean: reliable, responsive, working inter-process
 cooperation is the outcome, not an expanding chain of proofs or defensive

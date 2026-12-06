@@ -13,6 +13,7 @@ import os
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from typing import TypeVar
 
 from . import activity, disposition_history, finalize as fin, git_ops, handoff_trace, locks, prune, procs, sessions, tracking
 from . import output
@@ -20,6 +21,9 @@ from . import claimant as claimant_mod
 from . import config as cfg
 from . import managed_worktree_guard, terminal_pair_progress
 from .checkout_hydration_catalog import is_dehydrated
+from .tracking_claims import effective_open_follow_up_count
+
+F = TypeVar("F", bound=Callable[..., Any])
 
 
 def _core() -> ModuleType:
@@ -27,30 +31,37 @@ def _core() -> ModuleType:
     return core
 
 
-def _core_helper(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
+def _core_helper(name: str, local: F) -> F:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return cast(Callable[..., Any], candidate)
+        return cast(F, candidate)
     return local
 
 REAP_SHELL_GRACE_SECS = 3600
 _NO_AUTO_CLEAN_ENV = "AGENT_WORKTREES_NO_AUTO_CLEAN"
 _AUTO_CLEAN_GRACE_ENV = "AGENT_WORKTREES_AUTO_CLEAN_GRACE_SECS"
 
-def _enumerate_launcher_shells() -> list[dict[str, Any]] | None: return cast(list[dict[str, Any]] | None, _core()._enumerate_launcher_shells())
-def _apply_tracking_override(*args: Any, **kwargs: Any) -> git_ops.WorktreeStateInfo: return cast(git_ops.WorktreeStateInfo, _core()._apply_tracking_override(*args, **kwargs))
-def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]: return cast(set[str], _core()._build_active_paths(*args, **kwargs))
-def _iso_epoch(*args: Any, **kwargs: Any) -> float | None: return cast(float | None, _core()._iso_epoch(*args, **kwargs))
-def _reap_worktree(*args: Any, **kwargs: Any) -> Any: return _core()._reap_worktree(*args, **kwargs)
+def _enumerate_launcher_shells() -> list[dict[str, Any]] | None:
+    return cast(list[dict[str, Any]] | None, _core()._enumerate_launcher_shells())
+def _apply_tracking_override(*args: Any, **kwargs: Any) -> git_ops.WorktreeStateInfo:
+    return cast(git_ops.WorktreeStateInfo, _core()._apply_tracking_override(*args, **kwargs))
+def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]:
+    return cast(set[str], _core()._build_active_paths(*args, **kwargs))
+def _iso_epoch(*args: Any, **kwargs: Any) -> float | None:
+    return cast(float | None, _core()._iso_epoch(*args, **kwargs))
+def _reap_worktree(*args: Any, **kwargs: Any) -> tuple[int, list[str]]:
+    return cast(tuple[int, list[str]], _core()._reap_worktree(*args, **kwargs))
 def _revalidate_cleanup_safety(*args: Any, **kwargs: Any) -> Any:
     from . import cleanup_gc_cli
 
     return cleanup_gc_cli._revalidate_cleanup_safety(*args, **kwargs)
-def reap_orphan_mux_sessions(*args: Any, **kwargs: Any) -> Any: return _core().reap_orphan_mux_sessions(*args, **kwargs)
-def select_orphan_launcher_shells(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]: return cast(tuple[list[dict[str, Any]], list[dict[str, Any]]], _core().select_orphan_launcher_shells(*args, **kwargs))
+def reap_orphan_mux_sessions(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return cast(dict[str, Any], _core().reap_orphan_mux_sessions(*args, **kwargs))
+def select_orphan_launcher_shells(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    return cast(tuple[list[dict[str, Any]], list[dict[str, Any]]], _core().select_orphan_launcher_shells(*args, **kwargs))
 
 
-def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser("reap-sessions", help="Reap leaked tmux/psmux sessions whose worktree is finalized, gone, or untracked AND has been idle past the grace window (never touches attached, active, or busy sessions)")
     p.add_argument("--dry-run", action="store_true", help="Report what would be reaped without killing anything")
     p.add_argument("--id", default=None, help="Target a single worktree id; same spare-attached/active/busy predicate as the full sweep")
@@ -64,61 +75,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
 
 def _enumerate_launcher_shells_posix() -> list[dict[str, Any]] | None:
-    proc = Path("/proc")
-    try:
-        entries = [e for e in proc.iterdir() if e.name.isdigit()]
-    except OSError:
-        return None
-    try:
-        clk = getattr(os, "sysconf")("SC_CLK_TCK")
-    except (ValueError, OSError):
-        clk = 100
-    boot = _proc_boot_time()
-    procs: list[dict[str, Any]] = []
-    for entry in entries:
-        pid = int(entry.name)
-        try:
-            comm = (entry / "comm").read_text(errors="ignore").strip().lower()
-        except OSError:
-            continue
-        # No name filter here: candidate selection (name + positive command-
-        # line signature) happens in select_orphan_launcher_shells, but the
-        # parent-alive check needs to walk the full ancestor chain up to the
-        # real controlling terminal/session leader, not just launcher/witness
-        # images. See _ancestor_chain_intact.
-        try:
-            cmdline = (
-                (entry / "cmdline")
-                .read_bytes()
-                .replace(b"\x00", b" ")
-                .decode(errors="ignore")
-                .strip()
-            )
-        except OSError:
-            cmdline = ""
-        ppid, sid, start_ticks = -1, -1, None
-        try:
-            stat = (entry / "stat").read_text(errors="ignore")
-            rparen = stat.rfind(")")
-            rest = stat[rparen + 1 :].split()
-            # After comm: state(0) ppid(1) pgrp(2) session(3) ... starttime(19).
-            ppid = int(rest[1])
-            sid = int(rest[3])
-            start_ticks = int(rest[19])
-        except (OSError, IndexError, ValueError):
-            pass
-        create_epoch = boot + (start_ticks / clk) if (boot and start_ticks is not None) else None
-        procs.append(
-            {
-                "pid": pid,
-                "ppid": ppid,
-                "name": comm,
-                "cmdline": cmdline,
-                "create_epoch": create_epoch,
-                "session_id": sid,
-            }
-        )
-    return procs
+    from .launcher_shell_inventory import enumerate_launcher_shells_posix
+
+    return enumerate_launcher_shells_posix(Path("/proc"), boot_time=_proc_boot_time)
 
 
 def _proc_boot_time() -> float | None:
@@ -226,9 +185,12 @@ def cmd_reap_shells(args: argparse.Namespace) -> int:
 
 # Moved to tracking.py (module-size split); re-exported here for existing
 # unqualified call sites and back-compat test access.
-_repo_for_record: Callable[[cfg.Config, tracking.WorktreeRecord], cfg.RepoConfig | None] = tracking._repo_for_record
+_repo_for_record = cast(
+    Callable[[cfg.Config, tracking.WorktreeRecord], cfg.RepoConfig | None], tracking._repo_for_record,
+)
 
 
+@managed_worktree_guard.foreign_publication_guard
 def _remove_managed_worktree(
     rec: tracking.WorktreeRecord,
     repo: cfg.RepoConfig,
@@ -248,6 +210,7 @@ def _remove_managed_worktree(
         require_joint(rec)
     except ValueError as exc:
         return False, [str(exc)]
+    expected_branch_oid: str | None = None
     yaml_path = tracking_path / f"{rec.worktree_id}.yaml"
     if reason := terminal_pair_progress.gc_preservation_reason(yaml_path):
         return False, [reason]
@@ -293,6 +256,10 @@ def _remove_managed_worktree(
                         fail_on_error=True,
                     )
                 }
+                if not force:
+                    if reason := preservation_reason(rec.worktree_path):
+                        return False, [reason]
+                    expected_branch_oid = managed_worktree_guard.landed_branch_oid(rec, repo)
                 if path_key in registered_paths:
                     if force:
                         removed = False
@@ -335,6 +302,8 @@ def _remove_managed_worktree(
             return False, [reason]
     if rec.branch:
         try:
+            if not force and expected_branch_oid is None:
+                expected_branch_oid = managed_worktree_guard.landed_branch_oid(rec, repo)
             branch_ref = f"refs/heads/{rec.branch}"
             branch_head = git_ops.git(
                 "rev-parse",
@@ -344,27 +313,14 @@ def _remove_managed_worktree(
                 check=False,
             )
             if branch_head.returncode == 0:
-                expected_branch_oid = branch_head.stdout.strip()
+                current_branch_oid = branch_head.stdout.strip()
                 if not force:
-                    upstream = f"{repo.remote}/{repo.default_branch}"
-                    ahead = git_ops.git(
-                        "rev-list",
-                        "--count",
-                        f"{upstream}..{rec.branch}",
-                        cwd=repo.anchor,
-                        check=False,
-                    )
-                    if ahead.returncode != 0:
-                        warns.append("branch ancestry recheck failed")
-                        return False, warns
-                    try:
-                        ahead_count = int(ahead.stdout.strip())
-                    except ValueError:
-                        warns.append("branch ancestry recheck was invalid")
-                        return False, warns
-                    if ahead_count:
-                        warns.append("branch gained local commits before removal")
-                        return False, warns
+                    if current_branch_oid != expected_branch_oid:
+                        return False, ["branch changed before removal"]
+                    if not git_ops.is_branch_merged(
+                        current_branch_oid, f"{repo.remote}/{repo.default_branch}", cwd=repo.anchor,
+                    ):
+                        return False, ["branch gained local commits before removal"]
                 if force:
                     removed_branch = (
                         git_ops.git(
@@ -382,7 +338,7 @@ def _remove_managed_worktree(
                             "update-ref",
                             "-d",
                             branch_ref,
-                            expected_branch_oid,
+                            current_branch_oid,
                             cwd=repo.anchor,
                             check=False,
                         ).returncode
@@ -417,7 +373,7 @@ def sweep_managed_worktrees(
     dry_run: bool = False,
     min_idle_secs: float | None = None,
     now: float | None = None,
-    config: cfg.Config | None=None,
+    config: cfg.Config | None = None,
     tracking_path: Path | None = None,
     worktree_ids: set[str] | None = None,
 ) -> dict[str, Any]:
@@ -500,7 +456,7 @@ def sweep_managed_worktrees(
         verdict = gc_mod.classify_managed_worktree(
             worktree_id=rec.worktree_id,
             kind=rec.kind,
-            follow_up=bool(cast(Callable[[tracking.WorktreeRecord], int], getattr(tracking, "effective_open_follow_up_count"))(rec)),
+            follow_up=bool(effective_open_follow_up_count(rec)),
             status=rec.status,
             git_state=git_state,
             has_live_mux=has_live_mux,
@@ -629,7 +585,7 @@ def sweep_managed_worktrees(
             fresh_verdict = gc_mod.classify_managed_worktree(
                 worktree_id=current.worktree_id,
                 kind=current.kind,
-                follow_up=bool(cast(Callable[[tracking.WorktreeRecord], int], getattr(tracking, "effective_open_follow_up_count"))(current)),
+                follow_up=bool(effective_open_follow_up_count(current)),
                 status=current.status,
                 git_state=fresh_git_state,
                 has_live_mux=fresh_name in fresh_mux,
@@ -668,6 +624,7 @@ def sweep_managed_worktrees(
                             ref, allow_remote=False,
                         ),
                     )
+                    from . import pr_foreign_receipts
                     if (
                         latest.worktree_id != yaml_path.stem
                         or latest.worktree_id != current.worktree_id
@@ -681,6 +638,7 @@ def sweep_managed_worktrees(
                         or latest.worktree_path != current.worktree_path
                         or latest.branch != current.branch
                         or latest.has_live_pr()
+                        or pr_foreign_receipts.owner_receipts(latest)[1]
                     ):
                         result["skipped"].append(
                             {

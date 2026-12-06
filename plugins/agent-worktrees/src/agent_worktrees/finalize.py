@@ -75,6 +75,7 @@ from .git_repository_environment import repository_identity_scope
 from .finalize_ref import resolve_finalize_ref as _resolve_finalize_ref
 from .finalize_ref import warn_if_tracked_branch_diverged as _warn_if_diverged
 from .pr_incremental_publish import push_refspec as _push_changes_pr_refspec
+from . import pr_retirement_consumers, pr_transport_fence
 
 
 def _warn_of_codespace_claims_for_worktree(worktree_id: str) -> None:
@@ -288,6 +289,9 @@ def push_changes(
             )
             return False
     branch = _worktree_branch(record, worktree_id)
+    if retirement_error := pr_retirement_consumers.publication_error(record):
+        output.err(retirement_error)
+        return False
     if explicit_rewrite:
         pr_publication_labels.validate_scope(repo.pr, record.active_pr() if record else None)
 
@@ -717,7 +721,7 @@ def _push_changes_pr(
     wt_branch = f"worktree/{worktree_id}"
     active_pr = record.pr
     if active_pr is None:
-        output.err("PR mode: no tracked PR to update.")
+        output.err("No tracked PR remains; reload publication before pushing.")
         return False
     feature = active_pr.branch
     worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
@@ -817,6 +821,9 @@ def _push_changes_pr(
         return True
 
     budget = publication_deadline.lifecycle_budget(repo.pr)
+    if pushed_pr is None:
+        output.err("Tracked PR changed before publication; reload it before retrying.")
+        return False
     lock_factory = cast(Callable[..., pr_authority.PublicationLock], pr_authority.PublicationLock)
     lock = lock_factory(FinalizeLock(lock_path, timeout=budget, stale_after=budget), record, pushed_pr, timeout=publication_deadline.lock_wait(repo.pr.push_timeout_seconds))
     try:
@@ -939,7 +946,10 @@ def _pr_finalize_precondition(
     Returns ``(ok, error_message)``.
     """
     remote = repo.remote
-    feature = record.pr.branch if record.pr is not None else ""
+    pr = record.pr
+    if pr is None:
+        return False, "Tracked PR qualification is missing."
+    feature = pr.branch
     cwd = worktree_path if Path(worktree_path).exists() else anchor
     upstream = f"{remote}/{repo.default_branch}"
     strategy = (getattr(repo.pr, "strategy", "") or "keep-alive").strip().lower()
@@ -1162,7 +1172,7 @@ def _rehome_abandoned_obligations(
     }
     expected = {(worktree_id, claim.ref) for claim in abandoned}
     if not expected.issubset(persisted):
-        missing = sorted(ref for owner, ref in expected - persisted)
+        missing = sorted(ref for owner, ref in expected if (owner, ref) not in persisted)
         output.err(
             "Affirmative handoff could not be durably persisted; finalize is "
             "refused and creator ownership is preserved. Missing: "
@@ -1200,6 +1210,7 @@ def _hydration_hold(record: tracking.WorktreeRecord | None, worktree_path: str, 
 
 
 @repository_identity_scope()
+@pr_transport_fence.qualification_scope
 def validate_and_finalize(
     worktree_id: str,
     config: Config,
@@ -1397,9 +1408,10 @@ def validate_and_finalize(
         output.err(dirty_err)
         return False
     if pr_mode:
-        if record is None:
-            output.err("PR finalization requires a tracking record.")
+        if record is None or record.pr is None:
+            output.err("Tracked PR qualification is missing; retain the checkout.")
             return False
+        tracked_pr = record.pr
         # PR mode (#4400 round 12): `assert_no_live_pr` above already refused
         # a still-open PR (short of --force-open-pr). `detach` allows an
         # early ok once pushed; other strategies require a genuine merge
@@ -1408,9 +1420,7 @@ def validate_and_finalize(
         if not ok:
             output.err(err or "PR finalize precondition not met.")
             return False
-        print(f"Verified: feature branch '{record.pr.branch}' is safely on {repo.remote}."
-              if record.pr and record.pr.branch else
-              f"Verified: tracked PR #{record.pr.number if record.pr else '?'}'s work is safely on {repo.remote}.")
+        pr_retirement_consumers.print_verified_pr(tracked_pr, repo.remote)
     elif wt_exists:
         # Validate against the worktree's ACTUAL current checkout, not just
         # the possibly-stale tracked `record.branch` name (#7723). A worktree
@@ -1480,8 +1490,7 @@ def validate_and_finalize(
             )
             return False
 
-    # After content validation, recheck fresh authority and claims under the
-    # record lock before freezing to finalizing, which blocks new claims.
+    # Recheck fresh authority and claims before freezing new claims.
     try:
         active_handoffs = claim_handoffs.active_bundle_ids_for_source(source_ref)
     except Exception as exc:
@@ -1504,6 +1513,8 @@ def validate_and_finalize(
                 require_record_mutation(record, config)
                 if record_guard is not None:
                     record_guard(record)
+                from . import retirement_safety
+                retirement_safety.require_publication_settled(record)
                 try:
                     from . import claim_handoffs
                     source_ref = tracking_claims.format_claim_ref(
@@ -1573,7 +1584,6 @@ def validate_and_finalize(
             )
             return False
 
-    # Acquire lock for cleanup
     lock = FinalizeLock(lock_path)
     try:
         lock.acquire()
@@ -1595,6 +1605,7 @@ def validate_and_finalize(
             require_record_mutation(record, config)
             if record_guard is not None:
                 record_guard(record)
+            cleanup_records.enter_context(pr_transport_fence.cleanup_guard(record, repo))
             checkout_managed = record.checkout_managed
             from . import paired_claims
             cleanup_records.enter_context(paired_claims.lifecycle_guard(record))
@@ -1618,10 +1629,10 @@ def validate_and_finalize(
         # PR mode (#4400 round 16): re-validate BEFORE reconciliation --
         # its rebase can itself drop a just-landed EMPTY race commit,
         # narrowing that window.
-        if pr_mode and record is not None:
-            from . import finalize_open_pr_gate
-            err = finalize_open_pr_gate.pr_precondition_recheck(
-                record, repo, worktree_path, anchor, precondition_fn=_pr_finalize_precondition)
+        if pr_mode:
+            err = pr_retirement_consumers.recheck_finalization(
+                record, repo, worktree_path, anchor, precondition_fn=_pr_finalize_precondition,
+            )
             if err:
                 output.err(err)
                 _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
@@ -1643,8 +1654,10 @@ def validate_and_finalize(
         data_blocker = data_blocker or (venv_reclaim.data_blocker(worktree_path) if removal_candidate and not process_blocker else None)
         # Recheck after inspection for both retained finalization and removal.
         # External writers can still race this check without a filesystem fence.
-        if pr_mode and record is not None:
-            err = finalize_open_pr_gate.pr_precondition_recheck(record, repo, worktree_path, anchor, precondition_fn=_pr_finalize_precondition)
+        if pr_mode:
+            err = pr_retirement_consumers.recheck_finalization(
+                record, repo, worktree_path, anchor, precondition_fn=_pr_finalize_precondition,
+            )
             if err:
                 output.err(err)
                 _rollback_finalizing_freeze(yaml_path, prior_status, worktree_id, config)
@@ -1754,19 +1767,7 @@ def validate_and_finalize(
                     )
 
             if pr_mode and record is not None and record.prs:
-                # Remove every tracked PR's local feature branch (serial +
-                # parallel); the remote branches are left intact as PR backing.
-                seen: set[str] = set()
-                for pr in record.prs:
-                    if not pr.branch or pr.branch in seen:
-                        continue
-                    seen.add(pr.branch)
-                    print(f"Removing local feature branch {pr.branch}...")
-                    git_ops.delete_branch(pr.branch, cwd=anchor, force=True)
-                    output.info(
-                        f"Remote feature branch '{pr.branch}' left intact on "
-                        f"{repo.remote} -- it backs the PR and is the recovery source."
-                    )
+                pr_retirement_consumers.remove_local_pr_branches(record, repo, anchor)
 
             wt_dir = Path(worktree_path)
             if wt_dir.exists():

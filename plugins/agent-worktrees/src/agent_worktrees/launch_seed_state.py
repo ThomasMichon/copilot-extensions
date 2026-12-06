@@ -5,11 +5,14 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import os
 import platform
 import re
+import threading
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, Literal, cast
 
@@ -21,6 +24,26 @@ from .worktree_status_daemon import _is_safe_identity_token
 
 class NativeSeedTransportError(ValueError):
     """A provider transition and a native prompt cannot both be admitted."""
+
+
+_removal_transaction: ContextVar[tuple[int, int, Path] | None] = ContextVar("seed_removal_transaction", default=None)
+
+
+@contextmanager
+def removal_transaction(path: Path, *, record_paths: list[Path] | None = None) -> Iterator[None]:
+    """Own launch admission before the record lock through local teardown."""
+    identity = (os.getpid(), threading.get_ident(), path.resolve())
+    if not record_paths and _removal_transaction.get() == identity:
+        yield
+        return
+    with launch_admission.guard(path, timeout=2), ExitStack() as lifetime:
+        for owner_path in sorted({path, *(record_paths or ())}, key=str):
+            lifetime.enter_context(tracking._RecordLock(owner_path, require_sidecar=True))
+        token = _removal_transaction.set(identity)
+        try:
+            yield
+        finally:
+            _removal_transaction.reset(token)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -320,7 +343,7 @@ def _dispatch(verb: str, args: dict[str, Any], *, min_version: int = 4) -> dict[
 
     def read_authority() -> dict[str, Any] | None:
         data = locks.read_lock(status_monitor_runtime._monitor_lock_path())
-        if (verb == "launch_seed_remove"
+        if (verb == "launch_seed_remove" and data is not None
                 and tracking_write.endpoint_from_rendezvous(data, verb=verb, min_version=1)
                 and not tracking_write.endpoint_from_rendezvous(data, verb=verb, min_version=5)):
             pid = cast(dict[str, Any], data).get("pid")
@@ -395,10 +418,17 @@ def finish(yaml_path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def remove(yaml_path: Path, *, remove_record: bool = False) -> dict[str, Any]:
-    return _dispatch("launch_seed_remove", {
+    """Keep nested removal in its existing record transaction, without IPC."""
+    args = {
         "yaml_path": str(yaml_path), "worktree_id": yaml_path.stem,
         "remove_record": remove_record,
-    }, min_version=5)
+    }
+    if _removal_transaction.get() == (os.getpid(), threading.get_ident(), yaml_path.resolve()):
+        try:
+            return _apply_remove(args)
+        except ExecutionSpaceError as exc:
+            raise ValueError(str(exc)) from exc
+    return _dispatch("launch_seed_remove", args, min_version=5)
 
 
 def pending(yaml_path: Path, record: tracking.WorktreeRecord | None = None) -> LaunchSeed | None:
@@ -425,9 +455,7 @@ def creation_text(yaml_path: Path, record: tracking.WorktreeRecord) -> str | Non
     return current.text if current.kind == "new" else None
 
 
-def settle_creation(
-    yaml_path: Path, receipt: dict[str, Any], result: dict[str, Any],
-) -> dict[str, Any]:
+def settle_creation(yaml_path: Path, receipt: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     from .pending_seed import nothing_typed
 
     if not receipt.get("seed"):
