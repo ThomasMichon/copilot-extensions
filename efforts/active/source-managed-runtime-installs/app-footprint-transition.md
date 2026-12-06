@@ -228,7 +228,17 @@ One promotion publishes both footprints; neither replaces the other.
   finalized Main checkout adopts them with the binding rewritten to Main's own
   commit/tree under an unchanged content digest (`adopt_published(...,
   bound=False)`), which is what lets the default Main channel self-update an
-  opted-in machine.
+  opted-in machine. The rebinding is acceptable only because the digest checked
+  first covers the complete application: adoption refuses any published content
+  the digest skips (generated/cache directories, bytecode, `*.egg-info`,
+  `build`/`dist` beside a `pyproject.toml`, a root `snapshot-provenance.json`),
+  links, a missing/unparsable identity and a digest mismatch, so a Main-commit
+  rebinding with an unchanged digest is the same bytes. Anything else fails
+  closed and Main's legacy install is unchanged.
+  Cost, compatibility and measurement of this wiring are stated in
+  [install-contract](../../../docs/install-contract.md): the producer tools come
+  from the same Manager runtime that passes the flag, so version skew yields the
+  legacy install or a truthful argument error before any effect.
 - **Process ownership.** The installer loads process ownership from a package
   root named `agent-procutil`. A published app that embeds its first-party code
   in `src` (worktree-manager) declares no such package, and the composition

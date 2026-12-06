@@ -93,6 +93,39 @@ is `new` makes the Manager preparation and frozen-seed entries pass
 a tree without a valid one fails closed with nothing left behind; an absent or
 `legacy` selector changes nothing, and a malformed one is an error.
 
+*Cost of the opt-in.* Published-application preparation runs once per
+install, update or onboarding (operator-initiated or the existing self-update
+cadence), never on a hook or polling path, inside the producer child that
+already runs under the caller's finite `--timeout` deadline. It adds, per
+selected roster app, one pass over the published `apps/<app>` tree to refuse
+links and content the digest skips, one assembly digest over the same files,
+and one copy over the project the build reads (Manager alone is about 1,900
+files; the full roster is about 14,000). It adds no subprocess, network or Git
+work and holds no shared-state, record or SQLite lock; installation ownership
+stays with the existing dedicated lease. Nothing is cached across runs because
+each tree's identity is verified fresh; failure is a refusal that removes the
+preparation output, not a retry loop. Measure it by running the producer
+(`tools/application_footprint.py`) twice on one frozen commit and composed
+tree, with and without `--published-applications`, repeating each several
+times and comparing median wall time; the added work is deterministic in the
+file count of the selected apps.
+
+*Compatibility.* The flag crosses no independently deployed boundary: Manager
+passes it only to producer tools it ships itself
+(`_runtime_assets/scripts/runtime-source-tools`, or the same checkout's `tools/`
+in source development), never to fetched or latest-payload code. The selected
+Manager runtime therefore always carries a producer that accepts the flag; a
+Manager that predates this change never passes it and a producer that predates
+it still rejects unknown syntax strictly, so skew yields the legacy install or a
+truthful argument error before any effect. Rolling Manager back reverts caller
+and producer together and leaves the selector file inert. The output JSON, exit
+codes and legacy default are unchanged. Readiness, current selections,
+retirement, the incumbent's recovery/provenance/fence veto, and state and
+session preservation under
+[authoritative runtime replacement](../visions/installer/README.md#authoritative-runtime-replacement)
+are untouched: only the *source* the slot is prepared from changes, and an
+unqualified source refuses before any slot is created.
+
 The canonical intent is
 [authoritative runtime replacement](../visions/installer/README.md#authoritative-runtime-replacement).
 This section is its normative installer contract, not a declaration that all
