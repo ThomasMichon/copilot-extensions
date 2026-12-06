@@ -217,6 +217,10 @@ Every returned definition payload, including partial definitions, carries its
 literal queried task name. Any absence payload supplied to the adapter must
 also retain that name. The adapter requires the nonempty name to match
 the caller's expected identity; a separate argument cannot relabel evidence.
+Before emitting a definition, the literal lookup requires the returned object's
+actual string task name to match the request with ordinal case-insensitive
+comparison. Missing, malformed and different returned names refuse; matching
+case variations retain the request's literal spelling in the payload.
 An explicit unavailable or malformed availability marker refuses adaptation
 before either present or absent evidence can reach retirement admission.
 Presence must be a boolean; missing or malformed definition fields remain

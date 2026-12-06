@@ -100,6 +100,34 @@ def test_not_found_query_cannot_supply_absence_evidence(
     assert not result.stdout.strip()
 
 
+@pytest.mark.parametrize("case", ["valid", "multiple_actions"])
+@pytest.mark.parametrize("returned_name", [None, "", "foreign-task", 42, False])
+def test_query_refuses_missing_or_foreign_returned_names(
+    tmp_path: Path, powershell: str, case: str, returned_name: object,
+) -> None:
+    provider = powershell_task_provider(
+        self_update_tasks, tmp_path, case=case, returned_name=returned_name,
+        omit_task_name=returned_name is None,
+    )
+    result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
+    assert result.returncode != 0
+    assert "different or unknown task name" in result.stderr
+    assert not result.stdout.strip()
+
+
+@pytest.mark.parametrize("case", ["valid", "multiple_actions"])
+def test_query_retains_requested_spelling_after_case_insensitive_identity_check(
+    tmp_path: Path, powershell: str, case: str,
+) -> None:
+    name = TIER_SPECS["sweep"].task_name
+    provider = powershell_task_provider(
+        self_update_tasks, tmp_path, case=case, returned_name=name.upper(),
+    )
+    result = run_query(powershell, provider, name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["task_name"] == name
+
+
 @pytest.mark.parametrize("kind,days,interval,expected_kind,expected_value", [
     ("daily", 1, None, "daily", 1),
     ("daily", 2, None, "daily", 2),

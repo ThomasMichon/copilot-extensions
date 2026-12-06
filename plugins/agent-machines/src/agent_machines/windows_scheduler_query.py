@@ -31,6 +31,14 @@ try {{
   $matches = @()
 }}
 if ($matches.Count -gt 1) {{ throw {_ps_literal(ambiguity_error)} }}
+if ($matches.Count -eq 1) {{
+  $returnedName = $matches[0].PSObject.Properties['TaskName']
+  if ($null -eq $returnedName -or $returnedName.Value -isnot [string] -or
+      -not [string]::Equals($returnedName.Value, {_ps_literal(task_name)},
+                           [StringComparison]::OrdinalIgnoreCase)) {{
+    throw 'Scheduled Task query returned a different or unknown task name'
+  }}
+}}
 """.strip()
 
 
