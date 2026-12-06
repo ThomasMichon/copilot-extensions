@@ -95,10 +95,19 @@ if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
 $action = $actions[0]
 $trigger = $triggers[0]
 $enabled = $null
+$executionSeconds = $null
 try {{
   $enabled = [bool]$task.Settings.Enabled
 }} catch {{
   $enabled = [string]$task.State -ne 'Disabled'
+}}
+try {{
+  $executionLimit = [System.Xml.XmlConvert]::ToTimeSpan([string]$task.Settings.ExecutionTimeLimit)
+  if ($executionLimit.Ticks % [TimeSpan]::TicksPerSecond -eq 0) {{
+    $executionSeconds = [long]$executionLimit.TotalSeconds
+  }}
+}} catch {{
+  $executionSeconds = $null
 }}
 {windows_trigger_definition_script()}
 [ordered]@{{
@@ -109,6 +118,10 @@ try {{
   run_level = [string]$task.Principal.RunLevel
   user_id = [string]$task.Principal.UserId
   enabled = $enabled
+  execution_limit_seconds = $executionSeconds
+  disallow_start_if_on_batteries = $task.Settings.DisallowStartIfOnBatteries
+  stop_if_going_on_batteries = $task.Settings.StopIfGoingOnBatteries
+  start_when_available = $task.Settings.StartWhenAvailable
   state = [string]$task.State
   logon_type = [string]$task.Principal.LogonType
   description = [string]$task.Description
@@ -118,5 +131,6 @@ try {{
   trigger_kind = $triggerKind
   trigger_value = $triggerValue
   repetition_seconds = $repetitionSeconds
+  start_boundary = [string]$trigger.StartBoundary
 }} | ConvertTo-Json -Compress
 """.strip()

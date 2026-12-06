@@ -13,6 +13,7 @@ import pytest
 from agent_procutil import no_window_kwargs
 
 from agent_machines import fleet_update_tasks, self_update_tasks
+from agent_machines.fleet_update_state import TIER_SPECS as FLEET_TIERS
 from agent_machines.self_update_state import TIER_SPECS
 from agent_machines.windows_scheduler_query import (
     windows_task_lookup_script,
@@ -133,6 +134,36 @@ def test_query_reports_repetition_duration(
     result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["repetition_seconds"] == seconds
+
+
+@pytest.mark.parametrize("start_boundary", ["2026-01-02T03:00:00", "2030-07-08T12:00:00", None])
+def test_query_retains_start_boundary(
+    tmp_path: Path, powershell: str, start_boundary: str | None,
+) -> None:
+    provider = powershell_task_provider(self_update_tasks, tmp_path, start_boundary=start_boundary)
+    result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["start_boundary"] == (start_boundary or "")
+
+
+@pytest.mark.parametrize(
+    ("limit", "seconds"), [("PT0S", 0), ("PT1M", 60), ("PT0.5S", None), ("invalid", None), (None, None)],
+)
+def test_query_retains_execution_settings(
+    tmp_path: Path, powershell: str, limit: str | None, seconds: int | None,
+) -> None:
+    provider = powershell_task_provider(
+        fleet_update_tasks, tmp_path, execution_time_limit=limit,
+        disallow_start_if_on_batteries=True, stop_if_going_on_batteries=None,
+        start_when_available=False,
+    )
+    result = run_query(powershell, provider, FLEET_TIERS["sweep"].task_name)
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads(result.stdout)
+    assert evidence["execution_limit_seconds"] == seconds
+    assert evidence["disallow_start_if_on_batteries"] is True
+    assert evidence["stop_if_going_on_batteries"] is None
+    assert evidence["start_when_available"] is False
 
 
 @pytest.mark.parametrize("name", [

@@ -44,6 +44,14 @@ def payload(
         "trigger_kind": spec.schedule_kind, "trigger_value": spec.schedule_value,
         "user_id": r"EXAMPLE\User",
         "repetition_seconds": 315360000 if spec.schedule_kind == "hourly" else 0,
+        "start_boundary": (
+            "2026-01-02T00:05:00" if spec.schedule_kind == "hourly"
+            else f"2026-01-02T0{3 if kind == 'self' else 4}:00:00"
+        ),
+        "execution_limit_seconds": 0,
+        "disallow_start_if_on_batteries": False,
+        "stop_if_going_on_batteries": False,
+        "start_when_available": True,
     }
 
 
@@ -201,6 +209,46 @@ def test_daily_definition_does_not_accept_a_repetition_duration() -> None:
     evidence = payload("fleet", "sweep")
     evidence["repetition_seconds"] = 300
     assert not owned("fleet", "sweep", evidence)
+
+
+@pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("fleet", "sweep"), ("self", "watchdog")])
+@pytest.mark.parametrize(
+    "boundary", ["changed", "different-date", "missing", "malformed", "offset", "fraction", "subsecond"],
+)
+def test_start_boundary_retains_rendered_local_time(kind: str, tier: str, boundary: str) -> None:
+    evidence = payload(kind, tier)
+    if boundary == "changed":
+        evidence["start_boundary"] = "2026-01-02T12:00:00"
+    elif boundary == "different-date":
+        evidence["start_boundary"] = evidence["start_boundary"].replace("2026-01-02", "2030-07-08")
+    elif boundary == "missing":
+        evidence.pop("start_boundary")
+    elif boundary == "offset":
+        evidence["start_boundary"] += "Z"
+    elif boundary in {"fraction", "subsecond"}:
+        evidence["start_boundary"] += ".0000000" if boundary == "fraction" else ".0000001"
+    else:
+        evidence["start_boundary"] = evidence["start_boundary"].replace("01-02", "99-99")
+    assert owned(kind, tier, evidence) is (boundary in {"different-date", "fraction"})
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("execution_limit_seconds", 60), ("disallow_start_if_on_batteries", True),
+        ("stop_if_going_on_batteries", True), ("start_when_available", False),
+        ("execution_limit_seconds", None), ("disallow_start_if_on_batteries", None),
+        ("stop_if_going_on_batteries", None), ("start_when_available", None),
+    ],
+)
+def test_renderer_execution_settings_are_required(kind: str, field: str, value: Any) -> None:
+    evidence = payload(kind, "sweep")
+    if value is None:
+        evidence.pop(field)
+    else:
+        evidence[field] = value
+    assert not owned(kind, "sweep", evidence)
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,11 @@ def powershell_task_provider(
     repetition_interval: str | None = None,
     repetition_duration: str | None = None,
     user_id: str | None = r"EXAMPLE\User",
+    start_boundary: str | None = None,
+    execution_time_limit: str | None = "PT0S",
+    disallow_start_if_on_batteries: bool | None = False,
+    stop_if_going_on_batteries: bool | None = False,
+    start_when_available: bool | None = True,
 ) -> str:
     payload = {
         "execute": "conhost.exe",
@@ -25,6 +30,10 @@ def powershell_task_provider(
         "working_directory": tasks.task_working_directory(home),
         "description": tasks.task_description(tier),
         "task_path": "\\Foreign\\" if case == "foreign_path" else "\\",
+        "execution_time_limit": execution_time_limit,
+        "disallow_start_if_on_batteries": disallow_start_if_on_batteries,
+        "stop_if_going_on_batteries": stop_if_going_on_batteries,
+        "start_when_available": start_when_available,
     }
     trigger_name = {
         "daily": "MSFT_TaskDailyTrigger",
@@ -34,6 +43,7 @@ def powershell_task_provider(
     interval = "$null" if repetition_interval is None else tasks._ps_literal(repetition_interval)
     duration = "$null" if repetition_duration is None else tasks._ps_literal(repetition_duration)
     principal_user = "$null" if user_id is None else tasks._ps_literal(user_id)
+    boundary = "$null" if start_boundary is None else tasks._ps_literal(start_boundary)
     return f"""
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -63,6 +73,7 @@ function Get-ScheduledTask {{
   }}
   $trigger = [pscustomobject]@{{
     DaysInterval = {days_interval}
+    StartBoundary = {boundary}
     Repetition = [pscustomobject]@{{ Interval = {interval}; Duration = {duration} }}
   }}
   $trigger.PSObject.TypeNames.Insert(
@@ -79,7 +90,13 @@ function Get-ScheduledTask {{
     TaskPath = $fixture.task_path
     Actions = $actions
     Triggers = $triggers
-    Settings = [pscustomobject]@{{ Enabled = $true }}
+    Settings = [pscustomobject]@{{
+      Enabled = $true
+      ExecutionTimeLimit = $fixture.execution_time_limit
+      DisallowStartIfOnBatteries = $fixture.disallow_start_if_on_batteries
+      StopIfGoingOnBatteries = $fixture.stop_if_going_on_batteries
+      StartWhenAvailable = $fixture.start_when_available
+    }}
     Principal = [pscustomobject]@{{
       RunLevel = 'Limited'; LogonType = 'Interactive'; UserId = {principal_user}
     }}

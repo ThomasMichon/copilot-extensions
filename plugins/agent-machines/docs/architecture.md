@@ -214,6 +214,13 @@ principal name or SID in the same representation as the observed identity;
 missing or different identity refuses recognition, without account resolution
 or implicit adoption of the observed principal. Watchdog definitions require the
 rendered 3650-day repetition duration; daily definitions require no repetition.
+Start boundaries must retain the renderer's timezone-unspecified local clock
+(03:00 self sweep, 04:00 fleet sweep, 00:05 hourly phase), independently of
+their valid registration date. Missing/malformed, offset-bearing or shifted
+boundaries do not match. The renderer-owned execution settings must allow
+starting/continuing on batteries, have no execution time limit, and start when
+available. Those settings remain distinct from task enablement and activity;
+unobserved or malformed settings are not coerced into matching defaults.
 An absent task is reported as having no conflicting definition. A matching
 present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers

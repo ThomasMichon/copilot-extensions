@@ -9,6 +9,7 @@ import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn, Protocol, TypeVar
 
@@ -404,18 +405,29 @@ def windows_task_snapshot(
         for name in (
             "state", "logon_type", "description", "execute", "arguments",
             "working_directory", "trigger_kind", "task_path", "run_level", "user_id",
+            "start_boundary",
         )
     }
     numbers = {
         name: payload.get(name) if type(payload.get(name)) is int else None
-        for name in ("trigger_value", "action_count", "trigger_count", "repetition_seconds")
+        for name in (
+            "trigger_value", "action_count", "trigger_count", "repetition_seconds",
+            "execution_limit_seconds",
+        )
+    }
+    booleans = {
+        name: payload.get(name) if type(payload.get(name)) is bool else None
+        for name in (
+            "enabled", "disallow_start_if_on_batteries", "stop_if_going_on_batteries",
+            "start_when_available",
+        )
     }
     return snapshot_type(
         task_name=task_name,
         present=payload["present"],
-        enabled=payload.get("enabled") if type(payload.get("enabled")) is bool else None,
         **strings,
         **numbers,
+        **booleans,
     )
 
 
@@ -445,6 +457,21 @@ def _windows_selector(token: str) -> str | None:
         index += 1
     value = "".join(parts)
     return value if not quoted and subprocess.list2cmdline([value]) == token else None
+
+
+def _windows_start_matches(boundary: str | None, kind: str, *, hourly: bool) -> bool:
+    """Match the renderer's local clock phase, not its registration date."""
+    if not isinstance(boundary, str) or re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.0{1,7})?",
+        boundary,
+    ) is None:
+        return False
+    try:
+        start = datetime.fromisoformat(boundary)
+    except ValueError:
+        return False
+    hour, minute = (0, 5) if hourly else (3 if kind == "self" else 4, 0)
+    return (start.hour, start.minute, start.second) == (hour, minute, 0)
 
 
 def windows_definition_owned(
@@ -488,4 +515,11 @@ def windows_definition_owned(
         and snapshot.trigger_kind == spec.schedule_kind
         and snapshot.trigger_value == spec.schedule_value
         and snapshot.repetition_seconds == (315360000 if spec.schedule_kind == "hourly" else 0)
+        and _windows_start_matches(
+            snapshot.start_boundary, kind, hourly=spec.schedule_kind == "hourly",
+        )
+        and snapshot.execution_limit_seconds == 0
+        and snapshot.disallow_start_if_on_batteries is False
+        and snapshot.stop_if_going_on_batteries is False
+        and snapshot.start_when_available is True
     )
