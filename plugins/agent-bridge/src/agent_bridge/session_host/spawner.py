@@ -42,6 +42,7 @@ from remote_login_shell import wrap_login_shell
 
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
+from .verified_reap import describe_outcome, reap_confirmed, verified_reap_command
 
 if TYPE_CHECKING:
     from .host_index import HostRecord
@@ -608,78 +609,9 @@ class CodeSpaceSpawner:
         *, expected_nonce: str | None = None,
     ) -> bool:
         """Identity-check and reap a Host after post-launch setup fails."""
-        script = f"""
-import json
-import os
-import signal
-import time
-
-path = {state_remote!r}
-session_id = {session_id!r}
-expected_nonce = {expected_nonce!r}
-try:
-    with open(path, encoding="utf-8") as handle:
-        state = json.load(handle)
-except FileNotFoundError:
-    print("__ABSENT__")
-    raise SystemExit(0 if expected_nonce is None else 48)
-
-if state.get("session_id") != session_id or expected_nonce is not None and state.get("nonce") != expected_nonce:
-    raise SystemExit(43)
-host_pid = int(state["host_pid"])
-child_pid = int(state["child_pid"])
-boot_id = str(state["boot_id"])
-host_start = str(state["host_start_ticks"])
-child_start = str(state["child_start_ticks"])
-
-def start_ticks(pid):
-    try:
-        return open(f"/proc/{{pid}}/stat", encoding="utf-8").read().split()[21]
-    except (FileNotFoundError, IndexError, OSError):
-        return ""
-
-try:
-    current_boot = open(
-        "/proc/sys/kernel/random/boot_id", encoding="utf-8"
-    ).read().strip()
-except OSError:
-    raise SystemExit(44)
-if current_boot != boot_id:
-    raise SystemExit(45)
-
-host_current = start_ticks(host_pid)
-child_current = start_ticks(child_pid)
-if host_current and host_current != host_start:
-    raise SystemExit(46)
-if child_current and child_current != child_start:
-    raise SystemExit(47)
-
-for sig in (signal.SIGTERM, signal.SIGKILL):
-    if start_ticks(host_pid) == host_start:
-        try:
-            os.killpg(host_pid, sig)
-        except ProcessLookupError:
-            pass
-    for pid, expected in ((host_pid, host_start), (child_pid, child_start)):
-        if start_ticks(pid) != expected:
-            continue
-        try:
-            os.kill(pid, sig)
-        except ProcessLookupError:
-            pass
-    time.sleep(0.25)
-if (
-    start_ticks(host_pid) == host_start
-    or start_ticks(child_pid) == child_start
-):
-    raise SystemExit(42)
-try:
-    os.unlink(path)
-except FileNotFoundError:
-    pass
-print("__REAPED__")
-"""
-        command = f"python3 -c {shlex.quote(script)}"
+        command = verified_reap_command(
+            state_remote, session_id, expected_nonce=expected_nonce, unlink_state=True,
+        )
         try:
             rc, out, _err = await self._transport.run(
                 command,
@@ -692,16 +624,13 @@ print("__REAPED__")
                 exc_info=True,
             )
             return False
-        confirmed = rc == 0 and (
-            "__REAPED__" in (out or "")
-            or expected_nonce is None and "__ABSENT__" in (out or "")
-        )
+        confirmed = reap_confirmed(rc, out, accept_absent=expected_nonce is None)
         if not confirmed:
             log.warning(
                 "Partial remote Session Host cleanup was inconclusive for %s "
-                "(rc=%s, output=%r)",
+                "(%s, output=%r)",
                 session_id,
-                rc,
+                describe_outcome(rc),
                 out,
             )
         return confirmed

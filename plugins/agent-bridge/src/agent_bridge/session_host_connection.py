@@ -828,12 +828,13 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     proc.kill()
 
     def _schedule_remote_reap(self, rec: Any, reason: str) -> None:
-        """Fire-and-forget a remote ``kill`` of a detached far-side Host.
+        """Fire-and-forget an identity-verified reap of a detached far-side Host.
 
-        Uses the durable endpoint's SSH config (no live Spawner needed) to run a
-        one-shot ``kill`` over the tunnel. Best-effort: if there is no running
-        loop or the exec fails, the detached Host lingers until the CodeSpace
-        stops -- never fatal, and never touches a local process.
+        Uses the durable endpoint's SSH config (no live Spawner needed) to run
+        :meth:`_remote_reap` over the tunnel. Best-effort: if there is no running
+        loop, the exec fails or the far side cannot verify the launch, the
+        detached Host lingers until the CodeSpace stops -- never fatal, and
+        never touches a local process.
         """
         self = cast("SessionManager", self)
         endpoint = getattr(rec, "endpoint", None) or {}
@@ -852,6 +853,11 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         from ssh_manager import ConnectionManager, SSHConfig
 
         from .session_host.endpoints import ssh_config_from_endpoint
+        from .session_host.verified_reap import (
+            describe_outcome,
+            reap_confirmed,
+            verified_reap_command,
+        )
 
         class _StaticSource:
             def __init__(self, cfg: SSHConfig) -> None:
@@ -870,38 +876,34 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         try:
             mgr = ConnectionManager()
             await mgr.ensure_connected(host, _StaticSource(cfg), [])
-            # Kill the host's whole PROCESS GROUP, not just the host pid. The
-            # host was launched via ``setsid`` (so it leads its own group,
-            # pgid == host_pid) and the ``bash -lc`` wrapper + the copilot
-            # grandchild inherit that group -- so ``kill -- -<pgid>`` takes the
-            # host AND copilot in one shot, with nothing orphaned (killing only
-            # host_pid would leave copilot reparented to init). Fall back to the
-            # bare pid if the group send is rejected. SIGTERM first (lets copilot
-            # flush), then SIGKILL as a backstop.
+            # Signal only the launch this record names: the far-side script
+            # re-reads its authority file (session, nonce, pids), the boot id
+            # and each start time before EVERY signal, and anything it cannot
+            # verify retains the record instead of signalling. A record
+            # without an authority file or nonce is never signalled; it is
+            # confirmed only once its pids are gone. The process group is
+            # signalled only while a verified member still belongs to it.
             pid = int(rec.host_pid)
             child_pid = int(rec.child_pid)
+            nonce = str(getattr(rec, "nonce", "") or "")
+            state_file = str(getattr(rec, "state_file", "") or "") if nonce else ""
             result = await mgr.exec_command(
                 host,
-                f"kill -TERM -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null; "
-                f"sleep 1; kill -KILL -{pid} 2>/dev/null || kill -KILL {pid} "
-                "2>/dev/null || true; "
-                "alive() { test -r /proc/$1/stat && "
-                "test \"$(awk '{print $3}' /proc/$1/stat 2>/dev/null)\" != Z; }; "
-                "i=0; while { alive "
-                f"{pid} || alive {child_pid}; "
-                "} && test $i -lt 20; do sleep 0.1; i=$((i+1)); done; "
-                f"if alive {pid} || alive {child_pid}; then exit 42; fi; "
-                "printf __REAPED__",
+                verified_reap_command(
+                    state_file,
+                    str(rec.session_id),
+                    expected_nonce=nonce or None,
+                    expected_pids=(pid, child_pid),
+                ),
                 timeout=20.0,
             )
-            confirmed_dead = (
-                result.exit_code == 0
-                and "__REAPED__" in (result.stdout or "")
+            confirmed_dead = reap_confirmed(
+                result.exit_code, result.stdout, accept_absent=False,
             )
             if not confirmed_dead:
                 raise RuntimeError(
                     f"remote reap could not verify process death "
-                    f"(rc={result.exit_code}, output={result.stdout!r})"
+                    f"({describe_outcome(result.exit_code)}, output={result.stdout!r})"
                 )
             log.info("Remote-reaped Session Host group for session %s (far pid=%s)",
                      rec.session_id, rec.host_pid)
