@@ -168,6 +168,13 @@ def test_unreadable_project_settings_are_refused(
     assert not _matches(relocated)
 
 
+def test_unreadable_receiving_project_settings_are_refused(
+    relocated: _Relocated, tmp_path: Path,
+) -> None:
+    (tmp_path / "example" / "config.yaml").write_text("repos: [unclosed\n", encoding="utf-8")
+    assert not _matches(relocated)
+
+
 def test_a_project_with_no_path_on_this_platform_is_skipped(
     relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -197,12 +204,12 @@ def test_other_project_roots_are_reread_only_when_their_settings_change(
     monkeypatch.setattr(retained_checkout, "_project_roots", counted)
     assert _matches(relocated)
     assert _matches(relocated)
-    assert reads == ["other"]
+    assert reads == ["example", "other"]
     settings.write_text(yaml.safe_dump({"repos": {"other": {
         "anchor": str(tmp_path / "o"), "worktree_root": str(relocated.old_root),
     }}}), encoding="utf-8")
     assert not _matches(relocated)
-    assert reads == ["other", "other"]
+    assert reads == ["example", "other", "other"]
 
 
 def test_registered_names_are_reread_only_when_a_registry_changes(
@@ -240,7 +247,7 @@ def test_a_project_with_drop_ins_is_always_reread(
     record = tracking.load_record(relocated.ledger)
     assert retained_checkout.retired_matches(record, relocated.config)
     assert retained_checkout.retired_matches(record, relocated.config)
-    assert reads == ["other", "other"]
+    assert reads == ["example", "other", "other"]
 
 
 def test_a_drop_in_project_does_not_reread_the_others(
@@ -261,7 +268,7 @@ def test_a_drop_in_project_does_not_reread_the_others(
     record = tracking.load_record(relocated.ledger)
     assert retained_checkout.retired_matches(record, relocated.config)
     assert retained_checkout.retired_matches(record, relocated.config)
-    assert reads == ["other", "third", "third"]
+    assert reads == ["example", "other", "third", "third"]
 
 
 def test_an_anchor_only_repos_registry_change_is_seen(
@@ -483,5 +490,26 @@ def test_a_replacement_that_appears_during_the_scan_is_not_reaped(
     assert not result.cleanable
     assert marker.read_text(encoding="utf-8") == "replacement"
     assert git_ops.git("rev-parse", "worktree/retired", cwd=relocated.anchor).stdout.strip() == commit
+    assert tracking.load_record(relocated.ledger).status == "finalized"
+    assert revoked == []
+
+
+def test_a_dangling_link_that_appears_during_the_scan_defers_retirement(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    revoked = _quiet_retirement(relocated, monkeypatch)
+    relocated.old_root.mkdir(parents=True, exist_ok=True)
+
+    def appear() -> None:
+        os.symlink(tmp_path / "missing", relocated.checkout, target_is_directory=True)
+
+    try:
+        appear()
+        relocated.checkout.unlink()
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a symlink here")
+    result, _ = _revalidate(relocated, monkeypatch, cleanup_error=None, reap_locked=True, scanned=appear)
+    assert not relocated.checkout.exists() and relocated.checkout.is_symlink()
+    assert not result.cleanable and result.bucket == "retirement-deferred"
     assert tracking.load_record(relocated.ledger).status == "finalized"
     assert revoked == []
