@@ -171,10 +171,13 @@ def _encode_row(row: dict[str, Any]) -> tuple[str, str]:
     return wid, payload
 
 
-def _decode_row(wid: str, payload: str) -> dict[str, Any]:
+def _decode_row(wid: str, payload: str, *, validated: bool = False) -> dict[str, Any]:
     try:
         row: dict[str, Any] = json.loads(payload)
-        identity, _encoded = _encode_row(row)
+        if validated and isinstance(row, dict):
+            identity = row.get("id")
+        else:
+            identity, _encoded = _encode_row(row)
     except (TypeError, json.JSONDecodeError, RecursionError) as exc:
         raise ProjectionError("invalid durable current row") from exc
     if identity != wid:
@@ -199,8 +202,11 @@ class _Publication:
     def read(self, ids: Iterable[str], *, quality: str, contract_version: int = 1) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
+        # prepare validates both complete wire forms before building a live publication.
+        # Advisory publications have no index and must validate their durable bytes.
+        validated = self.index is not None
         for wid in ids:
-            row = _decode_row(wid, self.rows[wid])
+            row = _decode_row(wid, self.rows[wid], validated=validated)
             if self.wire_platform is not None:
                 row = {"platform": self.wire_platform, **row}
             value = (
@@ -218,12 +224,14 @@ class _Publication:
                 observations.validate_rows([semantic], [value], self.revision)
             if contract_version == 2:
                 assert semantic is not None
-                observations.validate_wire_row(semantic)
+                if not validated:
+                    observations.validate_wire_row(semantic)
                 row = semantic
                 facts.append(copy.deepcopy(value))
             else:
                 row = observations.with_observation(row, value)
-                _encode_row(row)
+                if not validated:
+                    _encode_row(row)
             rows.append(row)
         result: dict[str, Any] = {
             "worktrees": rows,
