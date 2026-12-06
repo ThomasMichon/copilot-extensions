@@ -565,3 +565,14 @@ def test_a_dangling_link_that_appears_during_the_scan_defers_retirement(
     assert not result.cleanable and result.bucket == "retirement-deferred"
     assert tracking.load_record(relocated.ledger).status == "finalized"
     assert revoked == []
+
+
+def test_a_refused_tombstone_write_defers_retirement(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    revoked = _quiet_retirement(relocated, monkeypatch)
+    monkeypatch.setattr(tracking, "retire_record", lambda record, tracking_path: False)
+    failures, warnings = _reap(relocated, monkeypatch)
+    assert failures == 1 and "retirement deferred" in warnings[0]
+    assert tracking.load_record(relocated.ledger).status == "finalized"
+    assert revoked == []

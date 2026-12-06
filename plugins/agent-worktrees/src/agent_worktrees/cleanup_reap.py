@@ -39,6 +39,7 @@ def reap_worktree(
 
 def _retire_record_only(
     rec: tracking.WorktreeRecord, tracking_path: Path, event: str,
+    *, defer_as_failure: bool = False,
 ) -> tuple[int, list[str]]:
     """Retire the tracking record without touching its path or branch."""
     try:
@@ -46,10 +47,12 @@ def _retire_record_only(
     except ValueError as exc:
         return 1, [str(exc)]
     if not retired:
-        return 0, [
+        return int(defer_as_failure), [
             f"Tracking record for {rec.worktree_id} changed or is busy "
             "-- retirement deferred to a later pass."
         ]
+    if defer_as_failure:
+        permissions.remove_trusted_folder(rec.worktree_path)
     disposition_history.remove(rec.worktree_id)
     handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
     activity.log_event(event, worktree_id=rec.worktree_id, path=rec.worktree_path)
@@ -100,8 +103,10 @@ def _reap_locked(
                 f"Cannot retire {rec.worktree_id}: a checkout now exists at its retired path; "
                 "retirement deferred"
             ]
-        permissions.remove_trusted_folder(rec.worktree_path)
-        return _retire_record_only(rec, tracking_path, "retired_checkout_tracking_retired")
+        # A refused tombstone is a deferral; trust is revoked only once retired.
+        return _retire_record_only(
+            rec, tracking_path, "retired_checkout_tracking_retired", defer_as_failure=True,
+        )
 
     if rec.worktree_path and (reason := preservation_reason(rec.worktree_path)):
         return 1, [f"Cannot remove {rec.worktree_id}: {reason}"]
