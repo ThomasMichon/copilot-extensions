@@ -1,0 +1,1187 @@
+"""Far-side mesh SSH Session Host transport and destination-pinning tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import stat
+import time
+import traceback
+from types import SimpleNamespace
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from ssh_manager import ConnectionManager, SSHConfig, SSHProfileResolutionError
+
+from agent_bridge.session_host.endpoints import (
+    endpoint_from_ssh_config,
+    forward_from_endpoint,
+    ssh_config_from_endpoint,
+)
+from agent_bridge.session_host.ssh_destination import (
+    SshDestinationError,
+    SshEndpointError,
+    SshTransportError,
+    changed_fields,
+    machine_id_of,
+    pinned_config,
+    strict_port,
+)
+from agent_bridge.session_host.ssh_transport import (
+    HOME_END_MARKER,
+    REMOTE_DIR_SUFFIX,
+    MeshSshTransport,
+    SshRemoteError,
+    far_side_ssh_supported,
+    parse_home_reply,
+    plan_ssh_auth_hooks,
+    relay_spec_port,
+    ssh_connection_key,
+    ssh_remote_child_argv,
+    ssh_remote_dir,
+    ssh_transport_from_endpoint,
+)
+from agent_bridge.spawn_target import SpawnTarget
+
+RELAY = "git-credential-relay"
+MACHINE_ID = "0123456789abcdef0123456789abcdef"
+
+
+def _home(home: str, machine_id: str = MACHINE_ID) -> str:
+    """The far side's home/machine-id reply, exactly as it prints it."""
+    return f"{home}\n{machine_id}\n{HOME_END_MARKER}\n"
+
+
+HOME_REPLY = (0, _home("/home/u"))
+DESTINATION = {"hostname": "machine-a.example", "port": "22", "user": "u"}
+#: The destination a launch records: the profile's view plus the machine id.
+RECORDED = {**DESTINATION, "machine_id": MACHINE_ID}
+
+
+class _ScriptedManager:
+    """ssh-manager double answering far-side commands by substring."""
+
+    def __init__(
+        self, replies: dict[str, tuple[int, str]] | None = None, *,
+        connect_error: Exception | None = None, stderr: dict[str, str] | None = None,
+    ) -> None:
+        self.replies = dict(replies or {})
+        self.stderr = dict(stderr or {})
+        self.connect_error = connect_error
+        self.connected: list[tuple[str, Any]] = []
+        self.commands: list[tuple[str, str, bytes | None]] = []
+
+    async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
+        self.connected.append((name, forwards))
+        if self.connect_error is not None:
+            raise self.connect_error
+
+    async def exec_command(
+        self, name: str, command: str, *, timeout: float = 60.0,
+        input_bytes: bytes | None = None,
+    ) -> SimpleNamespace:
+        self.commands.append((name, command, input_bytes))
+        for marker, reply in self.replies.items():
+            if marker in command:
+                return SimpleNamespace(
+                    exit_code=reply[0], stdout=reply[1], stderr=self.stderr.get(marker, ""),
+                )
+        return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+
+class _LocalShellManager:
+    """ssh-manager double that executes far-side commands with a local ``sh``."""
+
+    async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
+        return None
+
+    async def exec_command(
+        self, name: str, command: str, *, timeout: float = 60.0,
+        input_bytes: bytes | None = None,
+    ) -> SimpleNamespace:
+        proc = await asyncio.create_subprocess_exec(
+            "sh", "-c", command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate(input_bytes)
+        return SimpleNamespace(
+            exit_code=proc.returncode, stdout=out.decode(), stderr=err.decode(),
+        )
+
+
+@pytest.fixture(autouse=True)
+def profile(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """The ``ssh -G`` view of every alias; tests edit it to retarget the alias.
+
+    Like OpenSSH, an explicit port or user overrides the profile's choice. An
+    ``"error"`` entry makes resolution fail.
+    """
+    current = dict(DESTINATION)
+
+    class _Profile:
+        def __init__(
+            self, host_alias: str, user: str | None = None, port: int | None = None,
+            config_file: str | None = None, **_options: Any,
+        ) -> None:
+            self.config = SSHConfig(
+                host_alias=host_alias, user=user, port=port, config_file=config_file,
+            )
+
+        def get_ssh_config(self) -> SSHConfig:
+            if current.get("error"):
+                raise SSHProfileResolutionError(current["error"])
+            values = dict(current)
+            if self.config.port is not None:
+                values["port"] = str(self.config.port)
+            if self.config.user:
+                values["user"] = self.config.user
+            return SSHConfig(
+                host_alias=self.config.host_alias, user=self.config.user,
+                port=self.config.port, config_file=self.config.config_file,
+                effective_config=tuple(values.items()),
+            )
+
+    monkeypatch.setattr("agent_bridge.session_host.ssh_transport.SSHProfileSource", _Profile)
+    return current
+
+
+def _manager(fake: object) -> ConnectionManager:
+    return cast(ConnectionManager, fake)
+
+
+def _transport(manager: object, **kwargs: Any) -> MeshSshTransport:
+    return MeshSshTransport("mesh-a", manager=_manager(manager), **kwargs)
+
+
+def _ssh_target(**overrides: Any) -> SpawnTarget:
+    values: dict[str, Any] = {"type": "ssh", "host": "mesh-a", "project": "proj", "cwd": "/w"}
+    values.update(overrides)
+    return SpawnTarget(**values)
+
+
+@pytest.mark.asyncio
+async def test_transport_uses_private_master_and_login_free_commands() -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager, reverse_forwards=["4100:127.0.0.1:4100"])
+
+    assert await transport.home_dir() == "/home/u"
+    assert await transport.home_dir() == "/home/u"
+    assert await transport.path_exists("/home/u/b.pyz") is False
+    await transport.run_script("echo hi")
+
+    # A key distinct from the interactive alias key, never carrying forwards,
+    # so the far-side transport cannot tear down the mesh launch's master; it
+    # covers the pinned destination, not just the alias.
+    assert manager.connected
+    identity = pinned_config(SSHConfig(host_alias="mesh-a"), DESTINATION).connection_identity
+    key = f"session-host-ssh:u@mesh-a:{identity}:port=profile"
+    assert all(entry == (key, []) for entry in manager.connected)
+    home_commands = [c for _n, c, _i in manager.commands if "$HOME" in c]
+    assert len(home_commands) == 1
+    assert manager.commands[-1][1:] == ("sh -s", b"echo hi")
+    assert transport.boundary == "ssh"
+    assert transport.reverse_forwards() == ["4100:127.0.0.1:4100"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "home_reply",
+    [
+        pytest.param((0, _home("relative")), id="relative-home"),
+        pytest.param((0, _home("")), id="empty-home"),
+        pytest.param((0, _home("/home//u")), id="home-not-normalized"),
+        pytest.param((0, _home("/home/u/../v")), id="home-dotdot"),
+        pytest.param((0, _home("/")), id="home-root"),
+        pytest.param((0, _home("//")), id="home-double-slash-root"),
+        pytest.param((0, _home("///")), id="home-triple-slash-root"),
+        pytest.param((1, _home("/home/u")), id="home-command-failed"),
+        pytest.param((0, f"/home/u\n{HOME_END_MARKER}\n"), id="machine-id-unreadable"),
+        pytest.param((0, _home("/home/u", "")), id="machine-id-empty"),
+        pytest.param((0, _home("/home/u", "not-a-machine-id")), id="machine-id-invalid"),
+        pytest.param((0, _home("/home/u", MACHINE_ID.upper())), id="machine-id-uppercase"),
+        pytest.param((0, _home("/home/u", f" {MACHINE_ID}")), id="machine-id-leading-space"),
+        pytest.param((0, _home("/home/u", f"{MACHINE_ID} ")), id="machine-id-trailing-space"),
+        pytest.param((0, _home(" /home/u")), id="home-leading-space"),
+        pytest.param((0, _home("/home/u/ /..")), id="home-dotdot-after-space"),
+        pytest.param((0, f"/home/u\n{MACHINE_ID}\n"), id="reply-without-end-marker"),
+        pytest.param(
+            (0, f"/home/u\n{MACHINE_ID}\nextra\n{HOME_END_MARKER}\n"), id="reply-extra-line",
+        ),
+        pytest.param((0, f"/home/u\n{MACHINE_ID}\n{HOME_END_MARKER}x\n"), id="reply-bad-marker"),
+    ],
+)
+async def test_a_launch_needs_a_verified_home_and_machine_id(
+    home_reply: tuple[int, str],
+) -> None:
+    transport = _transport(_ScriptedManager({"$HOME": home_reply}))
+
+    # The launch fails before it can record anything: an endpoint without a
+    # machine id could not later tell this machine from another.
+    with pytest.raises(SshRemoteError, match="remote home|machine id"):
+        await transport.home_dir()
+    assert transport.destination() == {}
+    assert "ssh_destination" not in transport.endpoint_extra()
+
+
+@pytest.mark.asyncio
+async def test_a_trailing_slash_home_is_normalized() -> None:
+    transport = _transport(_ScriptedManager({"$HOME": (0, _home("/home/u/"))}))
+
+    assert await transport.home_dir() == "/home/u"
+    assert ssh_remote_dir("/home/u") == f"/home/u/{REMOTE_DIR_SUFFIX}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("printed", "home"),
+    [
+        pytest.param("/home/u ", "/home/u ", id="trailing-space-kept"),
+        pytest.param("/home/u /", "/home/u ", id="space-then-slash"),
+        pytest.param("/home/a b", "/home/a b", id="inner-space-kept"),
+        pytest.param("/home/u\t", "/home/u\t", id="trailing-tab-kept"),
+    ],
+)
+async def test_a_home_is_used_exactly_as_printed(printed: str, home: str) -> None:
+    # ssh-manager drops trailing whitespace from stdout; the end marker keeps
+    # the home line intact, and only one documented trailing / is dropped.
+    transport = _transport(_ScriptedManager({"$HOME": (0, _home(printed))}))
+
+    assert await transport.home_dir() == home
+    assert ssh_remote_dir(home) == f"{home}/{REMOTE_DIR_SUFFIX}"
+
+
+@pytest.mark.parametrize("home", ["/", "//", "", "home/u", "/home/u/"])
+def test_a_host_directory_is_never_derived_from_the_root_or_a_bad_home(home: str) -> None:
+    # A home of / would put the Host's state at /.cache, outside any user's home.
+    with pytest.raises(ValueError):
+        ssh_remote_dir(home)
+
+
+@pytest.mark.asyncio
+async def test_every_connection_pins_the_destination_resolved_at_launch(
+    profile: dict[str, str],
+) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager)
+    await transport.home_dir()
+    profile["hostname"] = "machine-b.example"  # retargeted while the Host runs
+
+    await transport.run("true")
+    endpoint = endpoint_from_ssh_config(transport.ssh_config(), 4242, 5555, kind="ssh")
+
+    # The master, later commands and any forward rebuilt from the endpoint
+    # all keep reaching the machine the launch resolved.
+    assert transport.ssh_config().extra_options == {
+        "HostName": "machine-a.example", "Port": "22",
+    }
+    assert forward_from_endpoint(endpoint)._config.extra_options == {
+        "HostName": "machine-a.example", "Port": "22",
+    }
+    assert transport.endpoint_extra()["ssh_destination"] == {
+        **DESTINATION, "machine_id": MACHINE_ID,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_launch_needs_a_resolvable_destination(profile: dict[str, str]) -> None:
+    profile["error"] = "no such host"
+    transport = _transport(_ScriptedManager({"$HOME": HOME_REPLY}))
+
+    with pytest.raises(SshDestinationError):
+        await transport.home_dir()
+    assert transport.endpoint_extra() == {"mesh_host": "mesh-a"}
+
+
+@pytest.mark.asyncio
+async def test_endpoint_pins_the_resolved_login_user() -> None:
+    transport = _transport(_ScriptedManager({"$HOME": HOME_REPLY}))
+    assert transport.ssh_config().user is None
+    await transport.home_dir()
+
+    endpoint = endpoint_from_ssh_config(transport.ssh_config(), 4321, 5555, kind="ssh")
+    reap_cfg = ssh_config_from_endpoint(endpoint)
+
+    # A restarted bridge reaches the same account the launch resolved, even
+    # if the alias's configured user changes afterwards.
+    assert reap_cfg.user == "u"
+    assert reap_cfg.ssh_target == "u@mesh-a"
+
+
+@pytest.mark.asyncio
+async def test_transports_for_different_machines_never_share_a_master() -> None:
+    manager = _ScriptedManager()
+    first = _transport(manager, user="u")
+    same = _transport(manager, user="u")
+    other_port = _transport(manager, user="u", port=2222)
+    # An unset port lets the SSH profile pick (say 2222); an explicit 22
+    # overrides it, so it can be another machine despite the same identity.
+    explicit_22 = _transport(manager, user="u", port=22)
+    other_config = _transport(manager, user="u", config_file="/cfg/b")
+
+    for transport in (first, same, other_port, other_config, explicit_22):
+        await transport.run("true")
+
+    # ensure_connected replaces a master whose key is reused with another
+    # connection identity, so overlapping transports for different machines
+    # must not share a key; identical connections still share one master.
+    keys = [name for name, _forwards in manager.connected]
+    assert keys[0] == keys[1]
+    assert len(set(keys)) == 4
+    assert keys[4] != keys[0]
+
+
+@pytest.mark.asyncio
+async def test_unreachable_host_is_an_inconclusive_connection_error() -> None:
+    transport = _transport(_ScriptedManager(connect_error=ConnectionError("down")))
+
+    with pytest.raises(SshTransportError) as caught:
+        await transport.run("true")
+    assert isinstance(caught.value, ConnectionError)
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
+async def test_push_file_installs_private_file_atomically(tmp_path: Path) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes")
+    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+
+    await transport.push_file(str(payload), str(dest))
+    await transport.push_file(str(payload), str(dest))
+
+    assert dest.read_bytes() == b"bundle-bytes"
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+    assert stat.S_IMODE(dest.parent.stat().st_mode) == 0o700
+    assert [p.name for p in dest.parent.iterdir()] == ["bundle.pyz"]
+    assert await transport.path_exists(str(dest)) is True
+
+
+@pytest.mark.asyncio
+async def test_push_file_failure_raises() -> None:
+    transport = _transport(_ScriptedManager({"cat >": (1, "")}))
+
+    with pytest.raises(SshRemoteError, match="bundle copy"):
+        await transport.push_file(__file__, "/home/u/x")
+
+
+_BAD_REMOTE_PATHS = [
+    pytest.param("", id="empty"),
+    pytest.param("bundle.pyz", id="bare-name"),
+    pytest.param("cache/bundle.pyz", id="relative"),
+    pytest.param("/", id="root"),
+    pytest.param("//cache/bundle.pyz", id="double-slash-prefix"),
+    pytest.param("/home/u/../v/bundle.pyz", id="dotdot"),
+    pytest.param("/home/u/./bundle.pyz", id="dot"),
+    pytest.param("/home/u//bundle.pyz", id="repeated-slash"),
+    pytest.param("/home/u/cache/", id="trailing-slash"),
+    pytest.param("/home/u/bundle\n.pyz", id="newline"),
+    pytest.param("/home/u/bundle\x00.pyz", id="nul"),
+    pytest.param(7, id="non-string"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_path", _BAD_REMOTE_PATHS)
+async def test_remote_paths_must_be_absolute_and_normalized(remote_path: Any) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager)
+
+    with pytest.raises(ValueError):
+        await transport.push_file(__file__, remote_path)
+    with pytest.raises(ValueError):
+        await transport.path_exists(remote_path)
+    assert manager.commands == []
+    assert manager.connected == []
+
+
+@pytest.mark.asyncio
+async def test_push_file_refuses_a_file_directly_below_root() -> None:
+    manager = _ScriptedManager()
+    transport = _transport(manager)
+
+    # Its parent would be "/", which push_file would otherwise chmod 0700.
+    with pytest.raises(ValueError, match="below /"):
+        await transport.push_file(__file__, "/bundle.pyz")
+    assert manager.commands == []
+
+
+@pytest.mark.asyncio
+async def test_remote_paths_are_shell_quoted() -> None:
+    manager = _ScriptedManager()
+    transport = _transport(manager)
+    path = "/home/u/odd dir/$(touch x)/b;c.pyz"
+
+    await transport.path_exists(path)
+    await transport.push_file(__file__, path)
+
+    exists, push = manager.commands[0][1], manager.commands[1][1]
+    assert "'/home/u/odd dir/$(touch x)/b;c.pyz'" in exists
+    assert "mkdir -p '/home/u/odd dir/$(touch x)'" in push
+    assert "chmod 700 '/home/u/odd dir/$(touch x)'" in push
+    assert "'/home/u/odd dir/$(touch x)/b;c.pyz.tmp.'$$" in push
+    assert push.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 1
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"ssh_shell": "bash"}, True),
+        ({"ssh_shell": "sh"}, True),
+        ({"ssh_shell": "zsh"}, True),
+        ({"auth_hooks": [{"name": RELAY, "local_port": 4100}]}, True),
+        ({"ssh_shell": "pwsh"}, False),
+        ({"ssh_shell": "powershell"}, False),
+        ({"ssh_shell": "cmd"}, False),
+        ({"ssh_shell": "fish"}, False),
+        ({"elevated": True}, False),
+        ({"host": None}, False),
+        ({"type": "command"}, False),
+        ({"auth_hooks": [{"name": "other", "local_port": 5000}]}, False),
+        # Malformed input keeps a bridge-machine Host; it never raises.
+        ({"auth_hooks": [{"name": RELAY, "local_port": "4100"}]}, True),
+        ({"auth_hooks": [{"name": "env-only", "env": {"Y": "2"}}]}, True),
+        ({"auth_hooks": [{"name": RELAY, "local_port": True}]}, False),
+        ({"auth_hooks": [{"name": RELAY, "local_port": "abc"}]}, False),
+        ({"auth_hooks": [{"name": RELAY, "local_port": 70000}]}, False),
+        ({"auth_hooks": ["hook"]}, False),
+        ({"auth_hooks": {"name": RELAY}}, False),
+        ({"auth_hooks": [{"name": "env-only", "env": ["Y=2"]}]}, False),
+        ({"ssh_shell": ["bash"]}, False),
+        ({"host": "-oProxyCommand=x"}, False),
+        ({"host": "mesh a"}, False),
+        ({"host": 7}, False),
+    ],
+)
+def test_far_side_support_predicate(overrides: Any, expected: Any) -> None:
+    assert far_side_ssh_supported(_ssh_target(**overrides)) is expected
+
+
+def test_child_argv_uses_target_login_shell() -> None:
+    assert ssh_remote_child_argv("exec x", _ssh_target(ssh_shell="zsh")) == [
+        "zsh", "-lc", "exec x",
+    ]
+    with pytest.raises(ValueError):
+        ssh_remote_child_argv("x", _ssh_target(ssh_shell="pwsh"))
+
+
+def test_auth_plan_maps_relay_to_supervised_specs() -> None:
+    hooks: list[dict[str, Any]] = [
+        {"name": RELAY, "local_port": 4100, "remote_port": 4100,
+         "env": {"LC_GIT_CREDENTIAL_RELAY": "4100"}},
+        {"name": "other", "local_port": 5000, "env": {"X": "1"}},
+        {"name": RELAY, "local_port": 4200, "remote_port": 4200},
+        {"name": "env-only", "env": {"Y": "2"}},
+    ]
+
+    plan = plan_ssh_auth_hooks(hooks, port_alive=lambda port: port == 4100)
+
+    assert plan.reverse_forwards == ("4100:127.0.0.1:4100",)
+    assert plan.dead_ports == (4200,)
+    assert plan.unsupported_hooks == ("other",)
+    assert plan.env == {"LC_GIT_CREDENTIAL_RELAY": "4100", "X": "1", "Y": "2"}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(22, 22), ("2222", 2222), (1, 1), (65535, 65535), ("65535", 65535),
+     (True, None), (False, None), (1.0, None), ("0123", None), (" 22", None),
+     ("22 ", None), ("+22", None), ("-1", None), ("abc", None), ("", None),
+     ("\u0662\u0662", None), ("100000", None), (0, None), (65536, None), (-1, None),
+     ([22], None), ({"port": 22}, None), (None, None)],
+)
+def test_strict_port(value: object, expected: int | None) -> None:
+    assert strict_port(value) == expected
+
+
+#: Malformed hooks: each is reported unsupported and its environment dropped.
+_MALFORMED_HOOKS: list[Any] = [
+    pytest.param({"name": RELAY, "local_port": True, "env": {"E": "1"}}, id="bool-port"),
+    pytest.param({"name": RELAY, "local_port": 4100.0, "env": {"E": "1"}}, id="float-port"),
+    pytest.param({"name": RELAY, "local_port": "abc", "env": {"E": "1"}}, id="text-port"),
+    pytest.param({"name": RELAY, "local_port": "0123", "env": {"E": "1"}}, id="padded-port"),
+    pytest.param({"name": RELAY, "local_port": 70000, "env": {"E": "1"}}, id="port-too-big"),
+    pytest.param({"name": RELAY, "local_port": -1, "env": {"E": "1"}}, id="negative-port"),
+    pytest.param({"name": RELAY, "local_port": [4100], "env": {"E": "1"}}, id="list-port"),
+    pytest.param(
+        {"name": RELAY, "local_port": 4100, "remote_port": "x", "env": {"E": "1"}},
+        id="bad-remote-port",
+    ),
+    pytest.param(
+        {"name": RELAY, "local_port": 4100, "remote_port": False, "env": {"E": "1"}},
+        id="bool-remote-port",
+    ),
+    pytest.param({"name": RELAY, "local_port": 4100, "env": ["E=1"]}, id="env-list"),
+    pytest.param({"name": RELAY, "local_port": 4100, "env": {"E-1": "1"}}, id="env-key"),
+    pytest.param({"name": RELAY, "local_port": 4100, "env": {7: "1"}}, id="env-key-type"),
+    pytest.param({"name": RELAY, "local_port": 4100, "env": {"E": True}}, id="env-bool"),
+    pytest.param({"name": RELAY, "local_port": 4100, "env": {"E": ["1"]}}, id="env-list-value"),
+    pytest.param({"name": RELAY, "local_port": 4100, "env": {"E": "a\0b"}}, id="env-nul"),
+    pytest.param({"name": 7, "local_port": 4100, "env": {"E": "1"}}, id="name-type"),
+    pytest.param("hook", id="not-a-mapping"),
+    pytest.param(None, id="null-hook"),
+]
+
+
+@pytest.mark.parametrize("hook", _MALFORMED_HOOKS)
+def test_malformed_auth_hooks_are_reported_unsupported_and_never_raise(hook: Any) -> None:
+    plan = plan_ssh_auth_hooks([hook], port_alive=lambda _port: True)
+
+    assert plan.unsupported_hooks
+    assert plan.reverse_forwards == ()
+    assert plan.dead_ports == ()
+    assert "E" not in (plan.env or {})
+    assert far_side_ssh_supported(_ssh_target(auth_hooks=[hook])) is False
+
+
+@pytest.mark.parametrize(
+    ("hook", "spec"),
+    [
+        pytest.param({"name": RELAY, "local_port": "4100"}, "4100:127.0.0.1:4100", id="text"),
+        pytest.param({"name": RELAY, "local_port": 4100, "remote_port": 0},
+                     "4100:127.0.0.1:4100", id="remote-zero-is-same"),
+        pytest.param({"name": RELAY, "local_port": 4100, "remote_port": None},
+                     "4100:127.0.0.1:4100", id="remote-null-is-same"),
+        pytest.param({"name": RELAY, "local_port": 4100, "remote_port": "4100"},
+                     "4100:127.0.0.1:4100", id="remote-text"),
+        pytest.param({"name": RELAY, "local_port": 0, "env": {"E": 7}}, None, id="env-only-zero"),
+        pytest.param({"name": RELAY, "local_port": None}, None, id="env-only-null"),
+        pytest.param({"env": {"E": "1"}}, None, id="unnamed-env-only"),
+    ],
+)
+def test_well_formed_auth_hooks_are_planned(hook: dict[str, Any], spec: str | None) -> None:
+    plan = plan_ssh_auth_hooks([hook], port_alive=lambda _port: True)
+
+    assert plan.unsupported_hooks == ()
+    assert plan.reverse_forwards == (() if spec is None else (spec,))
+    assert all(isinstance(value, str) for value in (plan.env or {}).values())
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [("4100:127.0.0.1:4100", 4100), ("4100:127.0.0.1:4200", None),
+     ("4100:localhost:4100", None), ("0:127.0.0.1:0", None), ("x:127.0.0.1:x", None),
+     ("4100:127.0.0.1:4100:1", None), (4100, None), (None, None),
+     ("04100:127.0.0.1:04100", None)],
+)
+def test_relay_spec_port(spec: object, expected: int | None) -> None:
+    assert relay_spec_port(spec) == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"host_alias": ""}, {"host_alias": "-oProxyCommand=x"}, {"host_alias": "mesh a"},
+     {"user": ""}, {"user": "-l"}, {"user": "u\n"}, {"port": True}, {"port": 0},
+     {"port": 65536}, {"reverse_forwards": ["4100:0.0.0.0:4100"]},
+     {"reverse_forwards": ["4100"]}],
+)
+def test_transport_rejects_malformed_connection_arguments(kwargs: dict[str, Any]) -> None:
+    values: dict[str, Any] = {"host_alias": "mesh-a", **kwargs}
+    alias = values.pop("host_alias")
+
+    with pytest.raises(ValueError):
+        MeshSshTransport(alias, manager=_manager(_ScriptedManager()), **values)
+
+
+@pytest.mark.asyncio
+async def test_launch_endpoint_records_destination_and_remote_dir() -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager, user="u", reverse_forwards=["4100:127.0.0.1:4100"])
+
+    transport.remote_dir = ssh_remote_dir(await transport.home_dir())
+
+    assert transport.remote_dir == f"/home/u/{REMOTE_DIR_SUFFIX}"
+    assert transport.endpoint_extra() == {
+        "mesh_host": "mesh-a", "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",
+        "ssh_destination": {**DESTINATION, "machine_id": MACHINE_ID},
+    }
+    # The endpoint helper below records exactly what a launch does.
+    launched = endpoint_from_ssh_config(
+        transport.ssh_config(), 4242, 5555, kind="ssh",
+        reverse_forwards=transport.reverse_forwards(), extra=transport.endpoint_extra(),
+    )
+    assert launched == _endpoint()
+
+
+def _endpoint(
+    *, hostname: str = "machine-a.example", machine_id: str = MACHINE_ID,
+    port: int | None = None, config_file: str | None = None,
+) -> dict[str, Any]:
+    """The endpoint a launch records (see test_launch_endpoint_records_destination_and_remote_dir)."""
+    destination = {
+        **DESTINATION, "hostname": hostname, "port": str(port or 22),
+        "machine_id": machine_id,
+    }
+    config = pinned_config(
+        SSHConfig(host_alias="mesh-a", user="u", port=port, config_file=config_file),
+        destination,
+    )
+    remote_dir = f"/home/u/{REMOTE_DIR_SUFFIX}"
+    return endpoint_from_ssh_config(
+        config, 4242, 5555, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"],
+        extra={"mesh_host": "mesh-a", "remote_dir": remote_dir, "ssh_destination": destination},
+    )
+
+
+def _rebuilt(manager: object, endpoint: dict[str, Any] | None = None) -> MeshSshTransport:
+    return ssh_transport_from_endpoint(
+        endpoint if endpoint is not None else _endpoint(), manager=_manager(manager),
+    )
+
+
+def test_endpoint_round_trip_rebuilds_transport_and_forward() -> None:
+    endpoint = json.loads(json.dumps(_endpoint()))
+
+    rebuilt = _rebuilt(_ScriptedManager(), endpoint)
+    forward = forward_from_endpoint(endpoint)
+
+    assert rebuilt.host_alias == "mesh-a"
+    assert rebuilt.reverse_forwards() == ["4100:127.0.0.1:4100"]
+    assert rebuilt.remote_dir == f"/home/u/{REMOTE_DIR_SUFFIX}"
+    assert forward._config.host_alias == "mesh-a"
+    assert (forward._remote_port, forward.local_port) == (4242, 5555)
+    with pytest.raises(ValueError):
+        ssh_transport_from_endpoint({**endpoint, "kind": "codespace"})
+
+
+@pytest.mark.asyncio
+async def test_rebuilt_transport_pins_the_recorded_destination(profile: dict[str, str]) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    profile["user"] = "someone-else"  # the endpoint's explicit user still wins
+    rebuilt = _rebuilt(manager)
+
+    assert await rebuilt.run("echo probe") == (0, "", "")
+
+    assert rebuilt.ssh_config().extra_options == {
+        "HostName": "machine-a.example", "Port": "22",
+    }
+    assert rebuilt.endpoint_extra()["ssh_destination"] == _endpoint()["ssh_destination"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "home_reply"),
+    [
+        pytest.param({"hostname": "machine-b.example"}, HOME_REPLY, id="alias-retargeted"),
+        pytest.param({"port": "2222"}, HOME_REPLY, id="port-changed"),
+        pytest.param({"hostname": "mesh-a"}, HOME_REPLY, id="host-block-removed"),
+        pytest.param({"error": "bad config"}, HOME_REPLY, id="profile-unresolvable"),
+        pytest.param({}, (0, f"/home/u\n{'f' * 32}\n"), id="machine-id-changed"),
+        pytest.param({}, (0, "/home/u\n"), id="machine-id-unreadable"),
+        pytest.param({}, (0, "/home/u\nnot-a-machine-id\n"), id="machine-id-invalid"),
+        pytest.param({}, (0, _home("/home/v")), id="home-changed"),
+        pytest.param({}, (0, _home("/home//u")), id="home-not-normalized"),
+        pytest.param({}, (0, _home("/")), id="home-root"),
+        pytest.param({}, (0, _home("//")), id="home-double-slash-root"),
+        pytest.param({}, (1, ""), id="home-unreadable"),
+    ],
+)
+async def test_a_rebuilt_transport_never_runs_on_another_machine(
+    profile: dict[str, str], change: dict[str, str], home_reply: tuple[int, str],
+) -> None:
+    profile.update(change)  # the alias drifted between launch and restart
+    manager = _ScriptedManager({"$HOME": home_reply})
+
+    # The replacement machine would answer the inspection as if the Host were
+    # gone; drift is inconclusive instead and the command never runs.
+    with pytest.raises(SshDestinationError):
+        await _rebuilt(manager).run("echo probe")
+    assert not any("echo probe" in command for _n, command, _i in manager.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "destination",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param({"hostname": "machine-a.example", "user": "u"}, id="no-port"),
+        pytest.param({**RECORDED, "port": "x"}, id="bad-port"),
+        pytest.param({**DESTINATION, "machine_id": "not-an-id"}, id="bad-machine-id"),
+        pytest.param(DESTINATION, id="no-machine-id"),
+        pytest.param({**DESTINATION, "machine_id": ""}, id="empty-machine-id"),
+        pytest.param({**DESTINATION, "machine_id": 7}, id="non-string-machine-id"),
+        pytest.param({**DESTINATION, "machine_id": None}, id="null-machine-id"),
+        pytest.param({**RECORDED, "hostname": 7}, id="non-string"),
+        pytest.param({**RECORDED, "hostname": "machine a"}, id="hostname-space"),
+        pytest.param({**RECORDED, "user": "u\n"}, id="user-newline"),
+        pytest.param({**RECORDED, "port": "0022"}, id="padded-port"),
+        pytest.param({**RECORDED, "port": 22}, id="int-port"),
+        pytest.param({**RECORDED, "port": True}, id="bool-port"),
+        pytest.param({**RECORDED, "hostkeyalias": ["a"]}, id="hostkeyalias-type"),
+        pytest.param(["machine-a.example", "22"], id="wrong-shape"),
+    ],
+)
+async def test_a_rebuilt_transport_without_a_valid_destination_never_connects(
+    destination: Any,
+) -> None:
+    endpoint = _endpoint()
+    if destination is None:
+        endpoint.pop("ssh_destination")
+    else:
+        endpoint["ssh_destination"] = destination
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+
+    with pytest.raises(SshDestinationError):
+        await _rebuilt(manager, endpoint).run("echo probe")
+    assert manager.connected == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "remote_dir",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("", id="empty"),
+        pytest.param(f"home/u/{REMOTE_DIR_SUFFIX}", id="relative"),
+        pytest.param(f"/home/v/{REMOTE_DIR_SUFFIX}", id="other-home"),
+    ],
+)
+async def test_a_rebuilt_transport_needs_the_recorded_host_directory(
+    remote_dir: str | None,
+) -> None:
+    endpoint = _endpoint()
+    if remote_dir is None:
+        endpoint.pop("remote_dir")
+    else:
+        endpoint["remote_dir"] = remote_dir
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+
+    with pytest.raises(SshDestinationError):
+        await _rebuilt(manager, endpoint).run("echo probe")
+    assert not any("echo probe" in command for _n, command, _i in manager.commands)
+
+
+@pytest.mark.asyncio
+async def test_refresh_returns_the_launch_pinned_config(profile: dict[str, str]) -> None:
+    transport = _transport(_ScriptedManager({"$HOME": HOME_REPLY}))
+    await transport.home_dir()
+    source = transport._source
+    pinned = source.get_ssh_config()
+    profile["hostname"] = "machine-b.example"  # retargeted after the launch
+
+    # ssh-manager calls refresh() before a reconnect: it keeps the pinned
+    # destination rather than following the retargeted alias.
+    assert source.refresh() is pinned
+    assert source.refresh().extra_options["HostName"] == "machine-a.example"
+
+
+def test_connection_key_keeps_an_unset_port_apart_from_port_22() -> None:
+    unset = SSHConfig(host_alias="mesh-a", user="u")
+    explicit = SSHConfig(host_alias="mesh-a", user="u", port=22)
+
+    # connection_identity alone collapses the two, but an unset port lets the
+    # profile pick (for example 2222) while an explicit 22 overrides it.
+    assert unset.connection_identity == explicit.connection_identity
+    assert ssh_connection_key(unset) != ssh_connection_key(explicit)
+    assert ssh_connection_key(unset) == ssh_connection_key(SSHConfig(host_alias="mesh-a", user="u"))
+    assert ssh_connection_key(SSHConfig(host_alias="mesh-a", user="u", config_file="/cfg/b")) not in {
+        ssh_connection_key(unset), ssh_connection_key(explicit),
+    }
+
+
+def test_connection_key_rejects_an_invalid_port() -> None:
+    for port in (True, 0, 65536, -1, cast(Any, "22"), cast(Any, 1.5)):
+        with pytest.raises(SshEndpointError):
+            ssh_connection_key(SSHConfig(host_alias="mesh-a", user="u", port=port))
+
+
+def _with(path: str, value: Any) -> dict[str, Any]:
+    endpoint = json.loads(json.dumps(_endpoint()))
+    *parents, leaf = path.split(".")
+    node = endpoint
+    for parent in parents:
+        node = node[parent]
+    if value is _DROP:
+        node.pop(leaf, None)
+    else:
+        node[leaf] = value
+    return cast(dict[str, Any], endpoint)
+
+
+_DROP = object()
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "field"),
+    [
+        ("ssh", _DROP, "ssh"), ("ssh", None, "ssh"), ("ssh", ["mesh-a"], "ssh"),
+        ("ssh.host_alias", _DROP, "ssh.host_alias"), ("ssh.host_alias", "", "ssh.host_alias"),
+        ("ssh.host_alias", 7, "ssh.host_alias"), ("ssh.host_alias", "-oX", "ssh.host_alias"),
+        ("ssh.host_alias", "mesh a", "ssh.host_alias"),
+        ("ssh.user", "", "ssh.user"), ("ssh.user", 7, "ssh.user"),
+        ("ssh.user", ["u"], "ssh.user"), ("ssh.user", "u\nv", "ssh.user"),
+        ("ssh.port", "invalid", "ssh.port"), ("ssh.port", True, "ssh.port"),
+        ("ssh.port", 22.0, "ssh.port"), ("ssh.port", 0, "ssh.port"),
+        ("ssh.port", 65536, "ssh.port"), ("ssh.port", "0022", "ssh.port"),
+        ("ssh.port", [22], "ssh.port"), ("ssh.port", {"p": 22}, "ssh.port"),
+        ("ssh.config_file", 7, "ssh.config_file"), ("ssh.config_file", "", "ssh.config_file"),
+        ("ssh.config_file", "/c\nfg", "ssh.config_file"),
+        ("reverse_forwards", "4100:127.0.0.1:4100", "reverse_forwards"),
+        ("reverse_forwards", [4100], "reverse_forwards"),
+        ("reverse_forwards", ["4100:0.0.0.0:4100"], "reverse_forwards"),
+        ("reverse_forwards", {"a": 1}, "reverse_forwards"),
+        ("remote_dir", 7, "remote_dir"), ("remote_dir", ["/home/u"], "remote_dir"),
+        ("remote_dir", False, "remote_dir"), ("remote_dir", "/home/u/../v", "remote_dir"),
+        ("kind", "codespace", "endpoint"), ("kind", _DROP, "endpoint"),
+    ],
+)
+def test_malformed_endpoint_fields_are_inconclusive_and_value_free(
+    path: str, value: Any, field: str,
+) -> None:
+    with pytest.raises(SshEndpointError) as caught:
+        _rebuilt(_ScriptedManager(), _with(path, value))
+
+    error = caught.value
+    assert isinstance(error, ValueError) and isinstance(error, ConnectionError)
+    assert isinstance(error, SshDestinationError)
+    assert field in str(error)
+    assert value is _DROP or value is None or repr(value) not in str(error)
+    _assert_value_free(error)
+
+
+@pytest.mark.parametrize("endpoint", [None, [], "ssh", 7])
+def test_a_non_object_endpoint_is_inconclusive(endpoint: Any) -> None:
+    with pytest.raises(SshEndpointError):
+        ssh_transport_from_endpoint(endpoint, manager=_manager(_ScriptedManager()))
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "port"),
+    [("ssh.port", 2222, 2222), ("ssh.port", "2222", 2222), ("ssh.port", None, None),
+     ("reverse_forwards", None, None), ("ssh.user", None, None)],
+)
+def test_well_formed_endpoint_fields_are_accepted(
+    path: str, value: Any, port: int | None,
+) -> None:
+    rebuilt = _rebuilt(_ScriptedManager(), _with(path, value))
+
+    if path == "ssh.port":
+        assert rebuilt._config.port == port
+
+
+#: Recorded and observed far-side values that must never reach an error
+#: message: destinations, machine ids, homes and raw remote output.
+_SECRET_STDOUT = "STDOUT-SENTINEL"
+_SECRET_STDERR = "STDERR-SENTINEL"
+_SECRET_FAILURE = "FAILURE-SENTINEL u@machine-a.example"
+_NEVER_ECHOED = (
+    "machine-a.example", "machine-b.example", "2222", MACHINE_ID, "f" * 32,
+    "/home/u", "/home/v", "/srv", "mesh-a", _SECRET_STDOUT, _SECRET_STDERR,
+    "FAILURE-SENTINEL",
+)
+_LEAKY_HOME = f"/home/u\n{MACHINE_ID}\n{_SECRET_STDOUT}\n"
+
+
+def _assert_value_free(exc: BaseException) -> None:
+    """No recorded or observed value in the error, its chain or traceback."""
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    # The traceback without frames: frame lines quote this file's own source.
+    rendered = "".join(traceback.format_exception(type(exc), exc, None))
+    for text in (str(exc), repr(exc), rendered):
+        leaked = [value for value in _NEVER_ECHOED if value in text]
+        assert not leaked, f"{text!r} echoes {leaked}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "home_reply", "remote_dir"),
+    [
+        pytest.param({"hostname": "machine-b.example"}, HOME_REPLY, None, id="alias-retargeted"),
+        pytest.param({"port": "2222"}, HOME_REPLY, None, id="port-changed"),
+        pytest.param({}, (0, f"/home/u\n{'f' * 32}\n"), None, id="machine-id-changed"),
+        pytest.param({}, (0, _home("/home/v")), None, id="home-changed"),
+        pytest.param({}, (0, f"/home/u\n{_SECRET_STDOUT}\n"), None, id="machine-id-invalid"),
+        pytest.param({}, (0, _home("/home//u")), None, id="home-not-normalized"),
+        pytest.param({}, (1, _LEAKY_HOME), None, id="home-unreadable"),
+        pytest.param({}, HOME_REPLY, f"/srv/{REMOTE_DIR_SUFFIX}", id="host-directory-moved"),
+    ],
+)
+async def test_drift_and_verification_errors_never_echo_recorded_or_observed_values(
+    profile: dict[str, str], change: dict[str, str], home_reply: tuple[int, str],
+    remote_dir: str | None,
+) -> None:
+    profile.update(change)
+    endpoint = _endpoint()
+    if remote_dir is not None:
+        endpoint["remote_dir"] = remote_dir
+    manager = _ScriptedManager({"$HOME": home_reply}, stderr={"$HOME": _SECRET_STDERR})
+
+    with pytest.raises(SshDestinationError) as caught:
+        await _rebuilt(manager, endpoint).run("echo probe")
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "home_reply",
+    [
+        pytest.param((1, _LEAKY_HOME), id="home-command-failed"),
+        pytest.param((0, f"/\n{MACHINE_ID}\n{_SECRET_STDOUT}\n"), id="home-root"),
+        pytest.param((0, f"/home/u\n{_SECRET_STDOUT}\n"), id="machine-id-invalid"),
+    ],
+)
+async def test_launch_errors_never_echo_remote_output(home_reply: tuple[int, str]) -> None:
+    manager = _ScriptedManager({"$HOME": home_reply}, stderr={"$HOME": _SECRET_STDERR})
+
+    with pytest.raises(SshRemoteError) as caught:
+        await _transport(manager).home_dir()
+    _assert_value_free(caught.value)
+    assert "stderr present" in str(caught.value) or home_reply[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_bundle_copy_errors_never_echo_remote_output() -> None:
+    manager = _ScriptedManager(
+        {"cat >": (1, _LEAKY_HOME)}, stderr={"cat >": _SECRET_STDERR},
+    )
+
+    with pytest.raises(SshRemoteError, match=r"rc=1, stderr present") as caught:
+        await _transport(manager).push_file(__file__, "/home/u/x")
+    _assert_value_free(caught.value)
+
+
+class _FailingManager(_ScriptedManager):
+    """ssh-manager double whose connect or exec raises ``error`` (or stalls)."""
+
+    def __init__(
+        self, *, connect: BaseException | None = None, exec_: BaseException | None = None,
+        stall: str = "", timed_out: bool = False,
+    ) -> None:
+        super().__init__({"$HOME": HOME_REPLY})
+        self.connect = connect
+        self.exec_ = exec_
+        self.stall = stall
+        self.timed_out = timed_out
+        self.exec_timeouts: list[float] = []
+
+    async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
+        await asyncio.to_thread(source.get_ssh_config)
+        if self.stall == "connect":
+            await asyncio.sleep(3600)
+        if self.connect is not None:
+            raise self.connect
+
+    async def exec_command(
+        self, name: str, command: str, *, timeout: float = 60.0,
+        input_bytes: bytes | None = None,
+    ) -> SimpleNamespace:
+        self.exec_timeouts.append(timeout)
+        if self.stall == "exec":
+            await asyncio.sleep(3600)
+        if self.exec_ is not None:
+            raise self.exec_
+        if self.timed_out:
+            return SimpleNamespace(exit_code=-1, stdout=_SECRET_STDOUT, stderr=_SECRET_STDERR,
+                                   timed_out=True)
+        return await super().exec_command(
+            name, command, timeout=timeout, input_bytes=input_bytes,
+        )
+
+
+def _secret_failures() -> list[Any]:
+    return [
+        pytest.param(ConnectionError(_SECRET_FAILURE), id="manager-connection-error"),
+        pytest.param(RuntimeError(f"No connection to {_SECRET_FAILURE}"), id="no-master"),
+        pytest.param(OSError(f"ssh: {_SECRET_FAILURE}"), id="os-error"),
+        pytest.param(FileNotFoundError(f"ssh {_SECRET_FAILURE}"), id="ssh-missing"),
+        pytest.param(TimeoutError(_SECRET_FAILURE), id="timeout-error"),
+        pytest.param(asyncio.TimeoutError(_SECRET_FAILURE), id="asyncio-timeout"),
+        pytest.param(ValueError(_SECRET_FAILURE), id="value-error"),
+    ]
+
+
+async def _operations(
+    transport: MeshSshTransport, tmp_path: Path, timeout: float = 5.0,
+) -> list[Any]:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle")
+    return [
+        lambda: transport.run("true", timeout=timeout),
+        lambda: transport.run_script("true", timeout=timeout),
+        lambda: transport.path_exists("/home/u/b.pyz", timeout=timeout),
+        lambda: transport.home_dir(timeout=timeout),
+        lambda: transport.push_file(str(payload), "/home/u/b.pyz", timeout=timeout),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["connect", "exec"])
+@pytest.mark.parametrize("error", _secret_failures())
+async def test_every_transport_failure_is_inconclusive_and_value_free(
+    tmp_path: Path, where: str, error: BaseException,
+) -> None:
+    manager = (
+        _FailingManager(connect=error) if where == "connect" else _FailingManager(exec_=error)
+    )
+    transport = _transport(manager)
+
+    for operation in await _operations(transport, tmp_path):
+        with pytest.raises(SshTransportError) as caught:
+            await operation()
+        assert isinstance(caught.value, ConnectionError)
+        _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _secret_failures())
+async def test_a_rebuilt_transport_normalizes_failures_too(error: BaseException) -> None:
+    with pytest.raises(SshTransportError) as caught:
+        await _rebuilt(_FailingManager(connect=error)).run("true", timeout=5)
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(SSHProfileResolutionError(_SECRET_FAILURE), id="profile-error"),
+        pytest.param(OSError(_SECRET_FAILURE), id="ssh-g-missing"),
+        pytest.param(RuntimeError(_SECRET_FAILURE), id="unexpected"),
+    ],
+)
+async def test_profile_resolution_failures_are_value_free(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException,
+) -> None:
+    class _Broken:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def get_ssh_config(self) -> SSHConfig:
+            raise error
+
+    monkeypatch.setattr("agent_bridge.session_host.ssh_transport.SSHProfileSource", _Broken)
+
+    with pytest.raises(SshDestinationError) as caught:
+        await _transport(_ScriptedManager({"$HOME": HOME_REPLY})).home_dir()
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_command_is_inconclusive_and_value_free(tmp_path: Path) -> None:
+    transport = _transport(_FailingManager(timed_out=True))
+
+    for operation in await _operations(transport, tmp_path):
+        with pytest.raises(SshTransportError, match="timed out") as caught:
+            await operation()
+        _assert_value_free(caught.value)
+
+
+class _SlowProfile:
+    """An ``ssh -G`` that stalls (a thread ``to_thread`` cannot cancel)."""
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    def get_ssh_config(self) -> SSHConfig:
+        time.sleep(0.6)
+        raise SSHProfileResolutionError(_SECRET_FAILURE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", ["resolve", "connect", "exec"])
+async def test_one_deadline_bounds_the_whole_operation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stall: str,
+) -> None:
+    if stall == "resolve":
+        monkeypatch.setattr(
+            "agent_bridge.session_host.ssh_transport.SSHProfileSource", _SlowProfile,
+        )
+    manager = _FailingManager(stall="" if stall == "resolve" else stall)
+    transport = _transport(manager)
+    loop = asyncio.get_running_loop()
+
+    for operation in await _operations(transport, tmp_path, timeout=0.2):
+        started = loop.time()
+        with pytest.raises(SshTransportError, match="timed out") as caught:
+            await asyncio.wait_for(operation(), 10)
+        assert loop.time() - started < 0.5
+        _assert_value_free(caught.value)
+    # Each command gets only what is left of its operation's budget.
+    assert bool(manager.exec_timeouts) is (stall == "exec")
+    assert all(0 <= timeout <= 0.2 for timeout in manager.exec_timeouts)
+
+
+@pytest.mark.asyncio
+async def test_a_rebuilt_transport_verifies_the_machine_within_the_same_deadline() -> None:
+    manager = _FailingManager(stall="exec")
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    with pytest.raises(SshTransportError, match="timed out"):
+        await _rebuilt(manager).run("true", timeout=0.2)
+    assert loop.time() - started < 0.5
+    # Only the verification command ran: the deadline covers both.
+    assert len(manager.exec_timeouts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["connect", "exec"])
+async def test_cancellation_always_propagates(where: str) -> None:
+    manager = _FailingManager(stall=where)
+    task = asyncio.ensure_future(_transport(manager).run("true", timeout=30))
+    await asyncio.sleep(0.05)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize(
+    ("reply", "parsed"),
+    [
+        pytest.param(f"/h\n{MACHINE_ID}\n{HOME_END_MARKER}\n", ("/h", MACHINE_ID), id="full"),
+        pytest.param(f"/h\n{MACHINE_ID}\n{HOME_END_MARKER}", ("/h", MACHINE_ID), id="rstripped"),
+        pytest.param(f"/h\n{HOME_END_MARKER}\n", ("/h", ""), id="unreadable-id"),
+        pytest.param(f"/h \n {MACHINE_ID}\n{HOME_END_MARKER}", ("/h ", f" {MACHINE_ID}"),
+                     id="whitespace-kept"),
+        pytest.param(f"/h\n{MACHINE_ID}{HOME_END_MARKER}\n", None, id="id-without-newline"),
+        pytest.param(f"/h\n{MACHINE_ID}\n", None, id="no-marker"),
+        pytest.param(f"/h\na\nb\n{HOME_END_MARKER}\n", None, id="extra-line"),
+        pytest.param(f"{HOME_END_MARKER}\n", None, id="marker-only"),
+        pytest.param("", None, id="empty"),
+        pytest.param(None, None, id="none"),
+        pytest.param(["/h"], None, id="list"),
+    ],
+)
+def test_parse_home_reply_is_exact(reply: object, parsed: tuple[str, str] | None) -> None:
+    assert parse_home_reply(reply) == parsed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f" {MACHINE_ID}", f"{MACHINE_ID} ", f"{MACHINE_ID}\n", MACHINE_ID.upper(),
+        MACHINE_ID[:-1], f"{MACHINE_ID}0", "", None, 7, [MACHINE_ID], {MACHINE_ID: 1},
+    ],
+)
+def test_machine_id_of_rejects_anything_but_the_exact_id(text: object) -> None:
+    assert machine_id_of(text) == ""
+
+
+def test_machine_id_of_accepts_the_exact_id() -> None:
+    assert machine_id_of(MACHINE_ID) == MACHINE_ID
+
+
+@pytest.mark.parametrize(
+    ("current", "changed"),
+    [
+        pytest.param(DESTINATION, [], id="same"),
+        pytest.param({**DESTINATION, "hostname": "MACHINE-A.example"}, [], id="dns-case"),
+        pytest.param({**DESTINATION, "hostname": "machine-a.example "}, ["hostname"],
+                     id="hostname-space"),
+        pytest.param({**DESTINATION, "user": "U"}, ["user"], id="user-case"),
+        pytest.param({**DESTINATION, "user": " u"}, ["user"], id="user-space"),
+        pytest.param({**DESTINATION, "port": "022"}, ["port"], id="port-text"),
+    ],
+)
+def test_changed_fields_compares_values_as_resolved(
+    current: dict[str, str], changed: list[str],
+) -> None:
+    assert changed_fields(DESTINATION, current) == changed
