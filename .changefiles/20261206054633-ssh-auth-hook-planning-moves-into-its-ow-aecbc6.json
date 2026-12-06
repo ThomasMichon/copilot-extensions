@@ -1,0 +1,9 @@
+{
+  "comment": "SSH auth-hook planning moves into its own module and can give a client that does not use the shared SSH connection its own auth-hook forwards on per-session remote ports, advertised through the hook environment. Existing launches keep their current forwards.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
