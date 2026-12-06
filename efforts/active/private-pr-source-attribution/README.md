@@ -1,5 +1,15 @@
 # Private PR Source Attribution
 
+## Goal
+
+> We need to make sure we stamp codenames with the 4-digit worktree ids as well. That's likely an oversight. Having both will likely make this more robust. Also, I thought we'd switched to a mode where we encrypt the machine and source worktree id, from both the source worktree AND harness worktree, using a harness-local key from Vault. That vision is there; we should make sure we leverage that capability if we have it.
+
+The current bounded addition is to pair public producer and originating-root
+codenames with their four-character worktree suffixes while reusing the existing
+encrypted identity and shared Vault owner-key capability. Full private identity
+stays inside ciphertext. The original shared-key adoption and independent
+workflow obligations below remain open under their existing owners.
+
 - **Slug:** `private-pr-source-attribution`
 - **Repo:** copilot-extensions
 - **Branch(es):** independent per-slice PRs targeting `dev`
@@ -21,6 +31,7 @@ only protection of each machine's local copy is machine-bound.
 | Participant | Role in this effort | Reached via |
 |-------------|---------------------|-------------|
 | attribution owner | planning, sequential implementation and validation | this effort's managed worktree |
+| short-ID contributor | bounded Phase 7 marker/lookup contribution | #15534 and its pull requests |
 
 ## Coordination
 
@@ -48,6 +59,12 @@ rule change, credential/key/cache operation, execution or rollout follows.
   unknown diagnostics retain their original identities. Local standardized setup
   remains independent of remote Gateway availability. No new transport, key,
   credential, installation or rollout action follows from this intake.
+
+- **Short-ID attribution continuation (#15534):** The short-ID contributor owns
+  only the reviewed marker/lookup compatibility slice in
+  [short-identifiers.md](short-identifiers.md). Existing workflow enforcement,
+  Vault/key/cache and adopter/transport owners retain their unfinished work.
+  No new key, service, remote transport or bulk PR-body rewrite is introduced.
 
 ## Context
 
@@ -116,6 +133,14 @@ remote PR mutation. Adopter labels are optional public invocation configuration.
   machines; never allocate a PR identity key per machine. Retain file-key
   compatibility only as a reference to that same shared key, not independent
   machine key generation.
+
+  Public-safe operator amendment for #15534:
+
+  > We need to make sure we stamp codenames with the 4-digit worktree ids as well. That's likely an oversight. Having both will likely make this more robust. Also, I thought we'd switched to a mode where we encrypt the machine and source worktree id, from both the source worktree AND harness worktree, using a harness-local key from Vault. That vision is there; we should make sure we leverage that capability if we have it.
+
+  The short ID is the existing four-character hexadecimal suffix. The existing
+  contract above governs key scope: installation-local selection and protected
+  caches consume one owner-level Vault key, not separate machine keys.
 - [x] Do not use machine-bound KEKs as the shared identity key. Machine-bound
   protection wraps only the local cached copy of the common vault key.
 - [x] Serve routine PR publication and lookup from a protected local cached key
@@ -225,7 +250,19 @@ Agent-recommended maintenance of that existing required-context contract.
   original unknown diagnostic custody before any separately authorized retry;
   neither local fixture success nor a transport failure changes adoption authority.
 
+### Phase 7 - Public short-ID disambiguation (#15534)
+
+- [ ] Review the [bounded design and compatibility plan](short-identifiers.md) before implementation; retain existing independent parent gates.
+- [ ] Pair producer/root codenames with their validated short IDs at initial preparation and later managed updates, without publishing private identifier components or changing assigned tracking-store codenames.
+- [ ] Preserve bare-codename and old-token compatibility in normal lookup paths, qualify ambiguous/colliding names, and deliver through review, required CI and promotion.
+
 ## Validation Plan
+
+- [ ] **S15534:** Resolve the focused publication, root-snapshot, lookup,
+  privacy and version-skew cases in [short-identifiers.md](short-identifiers.md).
+  Verify release and permitted ordinary installed publication/lookup separately;
+  source completion does not close the existing shared-key multi-installation,
+  configured-consumer or workflow obligations.
 
 - [ ] **G11348:** Resolve every P11348/V11348 and continuing Coordination
   clause: inactive versus required commit contexts, BOTH terminal edit
@@ -273,6 +310,20 @@ obligations, not a preselected encryption implementation or a deployment action.
 No production secret is read or written by the planning slice.
 
 ## Journal
+
+### 2026-12-06 - Proposed short-ID disambiguation
+
+#15534 adds a bounded public disambiguator to the existing attribution flow.
+The exact operator wording was preserved and read back; the interpretation
+retains hexadecimal suffixes and the existing shared-owner-key contract.
+The source already captures both immediate producer and safe originating-root
+identity inside the encrypted envelope. Reuse it rather than add another
+encryption system. Existing short handles are not globally unique and remain
+evidence, not authority or current-custody proof.
+
+The proposed representation stays within the existing public-handle grammar
+where possible, with compatible lookup and explicit legacy degradation.
+No implementation, live key/cache operation or rollout is claimed.
 
 ### 2026-11-20 UTC - Proposed finite inactive-event correctness receiving
 
