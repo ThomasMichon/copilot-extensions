@@ -272,6 +272,40 @@ def test_native_application_refuses_without_disposable_owner(tmp_path: Path, mon
         )
 
 
+@pytest.mark.parametrize("case", ["default", "outside", "nested", "configured", "non-windows"])
+def test_native_application_default_sandbox_is_owner_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    if TYPE_CHECKING:
+        import plugin_test_lifecycle
+    else:
+        from tools import plugin_test_lifecycle
+    default = tmp_path / "default-private-root"
+    sandbox = default / "c-fixture"
+    if case == "outside":
+        sandbox = tmp_path / "outside"
+    elif case == "nested":
+        sandbox = default / "unrelated" / "c-fixture"
+    monkeypatch.setattr(plugin_test_lifecycle.sys, "platform", "linux" if case == "non-windows" else "win32")
+    monkeypatch.delenv("AGENT_SCRATCH_ROOT", raising=False)
+    if case == "configured":
+        monkeypatch.setenv("AGENT_SCRATCH_ROOT", str(default))
+    observed = []
+
+    def default_root(repo: Path, *, create: bool) -> Path:
+        assert repo == Path(plugin_test_lifecycle.__file__).resolve().parents[1]
+        assert create is False
+        observed.append(repo)
+        return default
+
+    monkeypatch.setattr(plugin_test_lifecycle, "scratch_root", default_root)
+    assert plugin_test_lifecycle._native_application_sandbox(
+        sandbox, tmp_path / "runner-temp",
+    ) is (case == "default")
+    assert bool(observed) is (case not in {"configured", "non-windows"})
+    assert not default.exists()
+
+
 @pytest.mark.parametrize("cleanup", ["settled", "held", "error"])
 @pytest.mark.parametrize("controller_failure", [False, True])
 def test_native_application_retains_runner_lease_limits_and_cleanup(
@@ -354,6 +388,18 @@ def test_native_application_retains_runner_lease_limits_and_cleanup(
         ) == 0
     assert events == ["pins", "lease", "bind", "run", "observe", "cleanup", "close-pins"]
     assert environment[plugin_test_containment.CONTAINED_ENV] == "1"
+    if cleanup == "settled" and not controller_failure:
+        events.clear()
+        monkeypatch.setattr(plugin_test_lifecycle.sys, "platform", "win32")
+        monkeypatch.setattr(plugin_test_lifecycle, "scratch_root", lambda *_args, **_kwargs: tmp_path.parent)
+        monkeypatch.delenv("AGENT_SCRATCH_ROOT", raising=False)
+        monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "separate-hosted-temp"))
+        assert plugin_test_containment.run_contained(
+            ["unused"], cwd=tmp_path, env=environment, sandbox=tmp_path,
+            limits=limits, native_application=True,
+        ) == 0
+        assert events == ["pins", "lease", "bind", "run", "observe", "cleanup", "close-pins"]
+        assert environment[plugin_test_containment.CONTAINED_ENV] == "1"
 
 
 @pytest.mark.parametrize("birth_matches", [False, True])

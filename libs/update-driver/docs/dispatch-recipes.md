@@ -2,16 +2,20 @@
 
 ## Current qualification boundary
 
-[Run 47651943737](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47651943737)
-at `5ca346e98f15d8117539f15936d24dbad90f0f78` completed with 22 selected
-successes and two failures. It is not native acceptance. The earlier diagnostic
+[Run 47654846480](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47654846480)
+at `7e048e79c2ad49ddb9ae2bcfab15d815ab2d9c42` completed with 23 selected
+successes and one failure. It is not native acceptance. The earlier diagnostic
 file ownership defect is fixed: the cold caller creates both logs through the
 shared private-file owner. A focused actual-front-door control now also admits
 and settles a real native reservation. The original hosted Windows case
 identifies the temporary drive root as owned by Network Service, outside the
 private-path ancestor policy. Its packet now retains the test owner's ordinary
 OS-temp scratch selection instead of forcing the runner's shared temporary
-drive. Ownership checks and filesystem ACLs are unchanged.
+drive. That moved the packet past the ancestor mismatch to the native test
+owner's runner-temp-only venue check. The
+[existing native test owner](../../../TESTING.md) now recognizes its canonical
+default Windows scratch sandbox too, while retaining hosted-only admission,
+leases, bounds and cleanup. Ownership checks and filesystem ACLs are unchanged.
 
 The canonical pinned UV catalog now includes the declared CPython 3.11.18 helper;
 the former catalog stopped at 3.11.16. Qualification copies its foundation from
@@ -25,8 +29,9 @@ checks use only the completed request's recorded, actually acquired UV/store
 context; cold callers still expose no host UV or Python. The Windows
 supervisor-failure control explicitly selects its expected failed receipt's
 context, preserving both the failed registration assertion and installed-help
-checks. All twelve Linux cells now pass. These corrections still require a
-fresh complete native result.
+checks. All twelve Linux cells and that Windows supervisor-failure cell now
+pass. The remaining original Windows packet still requires a fresh complete
+native result after the venue-owner correction.
 
 The cold Windows first-use and foundation owners retain separate instances,
 original absolute deadlines and the canonical bounded-child capture owner.

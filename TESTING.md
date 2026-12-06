@@ -1217,6 +1217,14 @@ A settled receipt's exited handle is released rather than counted against
 later sequential instances; present receipts or unconfirmed exits keep their
 pins. The existing inventory bound remains independent of the concurrent
 process-handle budget.
+The disposable GitHub-hosted native owner accepts its runner-temporary sandbox.
+On Windows it also accepts an immediate sandbox child of the canonical default
+test scratch root when no scratch override is configured. This keeps private
+bootstrap state off shared-volume ancestors without rewriting `RUNNER_TEMP`.
+Arbitrary configured roots and unrelated or nested directories outside runner
+temp remain refused. Hosted-owner, contained-caller, lease, resource-limit and
+cleanup requirements are unchanged; this does not admit a local or self-hosted
+native venue.
 Default-service acceptance uses the explicit leased native profile too:
 an ordinary contained install cannot prove that its service outlives the
 constructor's cleanup Job. Service checks read the selected generation's

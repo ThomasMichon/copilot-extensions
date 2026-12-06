@@ -463,6 +463,12 @@ coordinator, maintenance enrollment or rollout is proposed.
 This index links the current inline proposal and the dated sidecars retaining
 original entries and qualification details, newest first:
 
+- 2026-12-06 - the next native portfolio completed 23/24 cells. The remaining
+  original Windows packet correctly refused its default scratch sandbox under
+  the old runner-temp-only native venue check. That same hosted test owner now
+  recognizes its canonical default Windows sandbox without accepting arbitrary
+  configured roots, local/self-hosted venues or nested containment. Nineteen
+  focused admission/lifecycle controls pass; full qualification and merge remain.
 - 2026-12-06 - the current native portfolio completed 22/24 cells, including all
   twelve Linux cells. The Windows caller-loss packet now uses its native test
   owner's ordinary OS-temp selection rather than a Network Service-owned drive;

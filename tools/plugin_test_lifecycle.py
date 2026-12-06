@@ -8,7 +8,24 @@ import os
 from pathlib import Path
 import stat
 import sys
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    from plugin_test_resources import scratch_root
+elif __package__:
+    from .plugin_test_resources import scratch_root
+else:
+    from plugin_test_resources import scratch_root
+
+
+def _native_application_sandbox(sandbox: Path, runner_temp: Path) -> bool:
+    resolved = sandbox.resolve()
+    if resolved.is_relative_to(runner_temp.resolve()):
+        return True
+    return (
+        sys.platform == "win32" and os.environ.get("AGENT_SCRATCH_ROOT") is None
+        and resolved.parent == scratch_root(Path(__file__).resolve().parents[1], create=False).resolve()
+    )
 
 
 class _PinnedProcess(Protocol):
@@ -171,7 +188,7 @@ def run_contained(
             or owner.os.environ.get("GITHUB_ACTIONS") != "true"
             or owner.os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or not temporary or not owner.Path(temporary).is_absolute()
-            or not sandbox.resolve().is_relative_to(owner.Path(temporary).resolve())
+            or not _native_application_sandbox(sandbox, owner.Path(temporary))
             or owner.os.environ.get(owner.CONTAINED_ENV) == "1"
         ):
             raise owner.ContainmentError("Native application testing requires its disposable hosted CI owner.")
