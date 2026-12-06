@@ -1304,11 +1304,15 @@ that scan partial, because it may have forked a member the listing missed.
 A zombie counts as exited only when its `/proc/<pid>/task` lists no other
 thread: a thread-group leader that called `pthread_exit()` is a zombie while
 its other threads still run. An unreadable task list is unreadable evidence.
+An empty census counts only when the observer sees every process: a `/proc`
+mount with `hidepid` (other than `0`/`off`) omits other users' processes, so
+a member that changed its uid would be missed. Such a view is trusted only for
+root or a member of the mount's exempt `gid`.
 Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
 exact record or abort the launch. Every other outcome is unconfirmed: a
 refused attach, a Host that does not exit, a survivor, a census that does not
-settle, a different or unreadable authority, an unreadable `/proc`, or
-malformed output. Launch abort, cold recovery and an explicit or idle stop
+settle, a `/proc` view that may hide processes, a different or unreadable
+authority, an unreadable `/proc`, or malformed output. Launch abort, cold recovery and an explicit or idle stop
 await the verdict; unless it is `gone` they keep the record and the target's
 ownership and refuse a relaunch as pending. A fire-and-forget reaping stop (a
 version-mux sweep, or startup's reap of a record with no adoptable session)

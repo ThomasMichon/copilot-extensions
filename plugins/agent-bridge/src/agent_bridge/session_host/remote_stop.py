@@ -26,8 +26,9 @@ result read-only:
   ``_OBSERVE``): a leader that called ``pthread_exit()`` is a zombie while
   its other threads still run.
 * **Pending when unsure.** Anything else -- an unreadable authority, boot id
-  or ``/proc`` entry, a Host held by another front, a child or session member
-  that outlives its Host, a Host that does not exit in time -- is *pending*.
+  or ``/proc`` entry, a ``/proc`` view that may hide processes (see
+  ``_VERDICT``), a Host held by another front, a child or session member that
+  outlives its Host, a Host that does not exit in time -- is *pending*.
   Callers that await the verdict keep their record and refuse a relaunch
   beside it; a later stop recomputes the same evidence from scratch, so a
   retry can never forget a survivor.
@@ -78,6 +79,7 @@ REASONS = frozenset({
     "child outlived its host",
     "session members outlived the host",
     "session census unsettled",
+    "process view filtered",
     "a recorded pid is present without an authority",
     "host port unreachable",
     "host refused the stop request",
@@ -138,6 +140,58 @@ def census(leader):
             return "empty"
         previous = current
     return "unsettled"
+"""
+
+#: How a census outcome becomes a verdict, kept separate so the /proc view
+#: check can be exercised directly. An empty census proves the session empty
+#: only when this observer sees every process: a ``proc`` mount with
+#: ``hidepid`` (other than ``0``/``off``) omits other users' pids from the
+#: listing, so a member that changed its uid would be missed. Such a view is
+#: trusted only for root or a member of the mount's exempt ``gid``; otherwise
+#: the verdict is pending. The mount at ``/proc`` listed last in
+#: ``/proc/self/mountinfo`` is the one in effect; an unreadable table, or none
+#: at ``/proc``, is unreadable evidence.
+_VERDICT = """
+
+def procfs_view():
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return UNREADABLE
+    options = None
+    for line in lines:
+        head, separator, tail = line.partition(" - ")
+        mount = head.split()
+        source = tail.split()
+        if separator and len(mount) > 4 and len(source) > 2:
+            if mount[4] == "/proc" and source[0] == "proc":
+                options = source[2]
+    if options is None:
+        return UNREADABLE
+    values = dict(
+        option.partition("=")[::2] for option in options.split(",")
+    )
+    if values.get("hidepid", "0") in ("0", "off"):
+        return "full"
+    if os.geteuid() == 0 or values.get("gid") in {str(gid) for gid in os.getgroups()}:
+        return "full"
+    return "filtered"
+
+
+def settled(outcome):
+    if outcome == "empty":
+        view = procfs_view()
+        if view == "full":
+            return "gone", "host exited"
+        if view == "filtered":
+            return "pending", "process view filtered"
+        return "pending", "process evidence unreadable"
+    if outcome == "members":
+        return "pending", "session members outlived the host"
+    if outcome == "unsettled":
+        return "pending", "session census unsettled"
+    return "pending", "process evidence unreadable"
 """
 
 #: How the far side reads one pid, kept separate so its /proc cases can be
@@ -261,16 +315,7 @@ def current_boot():
         return ""
 
 
-""" + _CENSUS + """
-
-def settled(outcome):
-    if outcome == "empty":
-        return "gone", "host exited"
-    if outcome == "members":
-        return "pending", "session members outlived the host"
-    if outcome == "unsettled":
-        return "pending", "session census unsettled"
-    return "pending", "process evidence unreadable"
+""" + _CENSUS + _VERDICT + """
 
 
 def without_authority():

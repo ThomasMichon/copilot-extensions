@@ -584,6 +584,100 @@ def test_the_session_census_is_empty_only_after_two_agreeing_complete_scans(
     assert _census(scans) == expected
 
 
+def _proc_line(options: str, mount_point: str = "/proc", fstype: str = "proc") -> str:
+    return f"25 1 0:22 / {mount_point} rw,nosuid shared:13 - {fstype} proc {options}"
+
+
+_SYSFS = "24 1 0:21 / /sys rw shared:7 - sysfs sysfs rw"
+
+
+def _settled(
+    outcome: str, mountinfo: Any, *, euid: int = 1000, groups: tuple[int, ...] = (1000,),
+) -> tuple[str, str]:
+    """Turn a census outcome into a verdict through the far-side ``settled``.
+
+    ``mountinfo`` is the lines ``/proc/self/mountinfo`` shows, or the
+    exception reading it raises.
+    """
+    from agent_bridge.session_host import remote_stop
+
+    class _Handle:
+        def __init__(self, path: str) -> None:
+            assert path == "/proc/self/mountinfo"
+            if isinstance(mountinfo, BaseException):
+                raise mountinfo
+
+        def __enter__(self) -> Any:
+            return SimpleNamespace(read=lambda: "\n".join(mountinfo) + "\n")
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    namespace: dict[str, Any] = {
+        "open": lambda path, encoding: _Handle(path),
+        "os": SimpleNamespace(geteuid=lambda: euid, getgroups=lambda: list(groups)),
+        "UNREADABLE": "unreadable",
+    }
+    exec(remote_stop._VERDICT, namespace)
+    state, reason = namespace["settled"](outcome)
+    return str(state), str(reason)
+
+
+_GONE = ("gone", "host exited")
+_FILTERED = ("pending", "process view filtered")
+_UNREADABLE_VIEW = ("pending", "process evidence unreadable")
+
+
+@pytest.mark.parametrize(("mountinfo", "identity", "expected"), [
+    pytest.param([_SYSFS, _proc_line("rw")], {}, _GONE, id="no-hidepid"),
+    pytest.param([_proc_line("rw,hidepid=0")], {}, _GONE, id="hidepid-0"),
+    pytest.param([_proc_line("rw,hidepid=off")], {}, _GONE, id="hidepid-off"),
+    pytest.param([_proc_line("rw,hidepid=2")], {}, _FILTERED, id="hidepid-2"),
+    pytest.param([_proc_line("rw,hidepid=invisible")], {}, _FILTERED, id="hidepid-invisible"),
+    pytest.param([_proc_line("rw,hidepid=1")], {}, _FILTERED, id="hidepid-1"),
+    pytest.param([_proc_line("rw,hidepid=2")], {"euid": 0}, _GONE, id="root-sees-all"),
+    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {"groups": (1000, 27)}, _GONE,
+                 id="exempt-gid-member"),
+    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {}, _FILTERED, id="exempt-gid-non-member"),
+    pytest.param([_proc_line("rw"), _proc_line("rw,hidepid=2")], {}, _FILTERED,
+                 id="last-proc-mount-wins"),
+    pytest.param([_proc_line("rw,hidepid=2"), _proc_line("rw")], {}, _GONE,
+                 id="later-full-mount-wins"),
+    pytest.param([_proc_line("rw,hidepid=2", mount_point="/mnt/proc")], {}, _UNREADABLE_VIEW,
+                 id="no-mount-at-proc"),
+    pytest.param([_proc_line("rw", fstype="tmpfs")], {}, _UNREADABLE_VIEW,
+                 id="non-proc-at-proc"),
+    pytest.param(PermissionError("mountinfo"), {}, _UNREADABLE_VIEW, id="mountinfo-unreadable"),
+])
+def test_an_empty_census_is_gone_only_when_the_proc_view_hides_nothing(
+    mountinfo: Any, identity: dict[str, Any], expected: tuple[str, str],
+) -> None:
+    assert _settled("empty", mountinfo, **identity) == expected
+
+
+@pytest.mark.parametrize(("outcome", "expected"), [
+    pytest.param("members", ("pending", "session members outlived the host"), id="members"),
+    pytest.param("unsettled", ("pending", "session census unsettled"), id="unsettled"),
+    pytest.param("unreadable", _UNREADABLE_VIEW, id="unreadable"),
+])
+def test_a_non_empty_census_stays_pending_whatever_the_view(
+    outcome: str, expected: tuple[str, str],
+) -> None:
+    assert _settled(outcome, [_proc_line("rw")]) == expected
+    assert _settled(outcome, [_proc_line("rw,hidepid=2")]) == expected
+
+
+def test_a_member_hidden_by_hidepid_keeps_the_stop_pending() -> None:
+    # A member that changed its uid is missing from a hidepid=2 listing, so the
+    # census reads only an unrelated pid and comes back empty.
+    outcome = _census([{20: _STRANGER}])
+    assert outcome == ("empty", 2)
+
+    assert _settled(outcome[0], [_proc_line("rw,hidepid=2")]) == _FILTERED
+    assert _settled(outcome[0], [_proc_line("rw")]) == _GONE
+    assert REASONS >= {_FILTERED[1], _UNREADABLE_VIEW[1], _GONE[1]}
+
+
 # /proc/42/stat: the session is field 3 and the start time field 19 past the name.
 _STAT = "42 (python) {state} 1 {leader} {leader} " + " ".join(["0"] * 15) + " 555 0 0"
 
