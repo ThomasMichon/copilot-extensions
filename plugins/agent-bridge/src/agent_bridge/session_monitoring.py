@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
-from .models import SessionStatus
 from .session_manager import SessionBusyError, log
+from .session_status import SessionStatus
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
 
 
 class _SessionMonitoringMixin:
@@ -26,6 +29,7 @@ class _SessionMonitoringMixin:
         availability check on each pass, including venues skipped at startup.
         Returns the count reattached.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .session_host.version_mux import HostDisposition, plan_host
@@ -128,6 +132,7 @@ class _SessionMonitoringMixin:
         per-session isolated; a single failure never stalls the sweep. Returns the
         count reconciled (resynced + interrupted).
         """
+        self = cast("SessionManager", self)
         now = now if now is not None else time.time()
         healed = 0
         for sid, session in list(self._sessions.items()):
@@ -215,6 +220,7 @@ class _SessionMonitoringMixin:
         are still pinned. Empty (the common case) unless a breaking host-layer
         change has left older hosts running.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return []
         from .session_host.version_mux import is_compatible
@@ -235,6 +241,7 @@ class _SessionMonitoringMixin:
         is REAP_STOPPED or FORCE_REAP -- never touching a compatible host or a
         stranded host still within the bound. Returns the count reaped.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .session_host.version_mux import HostDisposition, plan_host
@@ -251,8 +258,8 @@ class _SessionMonitoringMixin:
             )
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                self._reap_host_record(rec, plan.reason)
-                reaped += 1
+                if self._reap_if_current(rec, plan.reason):
+                    reaped += 1
         return reaped
 
     # -- Subscriber tracking + idle reaper (#1826) ----------------------------
@@ -264,6 +271,7 @@ class _SessionMonitoringMixin:
         the session is being watched. Paired with ``remove_subscriber`` in the
         SSE stream's teardown. No-op for an unknown session.
         """
+        self = cast("SessionManager", self)
         sid = self._resolve_ref(session_id) or session_id
         s = self._sessions.get(sid)
         if s is not None:
@@ -276,6 +284,7 @@ class _SessionMonitoringMixin:
         idle-reaper TTL clock starts from the moment it became unwatched (not
         from the last turn).
         """
+        self = cast("SessionManager", self)
         sid = self._resolve_ref(session_id) or session_id
         s = self._sessions.get(sid)
         if s is not None:
@@ -298,6 +307,7 @@ class _SessionMonitoringMixin:
         Forge) merely connect/disconnect and never reap for resource reasons.
         Returns the count reaped. No-op unless enabled + Session-Host mode.
         """
+        self = cast("SessionManager", self)
         ttl = self._idle_reap_ttl_seconds
         if not ttl or ttl <= 0:
             return 0
@@ -367,6 +377,7 @@ class _SessionMonitoringMixin:
         ``last_output_at`` means the agent stalled while the channel is up. In
         memory only; cheap (a process poll per session). Returns the count beat.
         """
+        self = cast("SessionManager", self)
         now = now if now is not None else time.time()
         beat = 0
         for s in list(self._sessions.values()):

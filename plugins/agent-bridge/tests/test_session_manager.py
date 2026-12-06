@@ -1152,6 +1152,17 @@ async def test_stopped_container_is_authoritative_remote_host_death(
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
 
+        def holds_launch(self, session_id: str, expected: object) -> bool:
+            return expected is self.existing
+
+        def apply_if_current(
+            self, session_id: str, expected: object, replacement: object,
+        ) -> bool:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            self.removed.append(session_id)
+            return True
+
         def register(self, record: object) -> None:
             raise AssertionError("dead container record must not be registered")
 
@@ -1205,6 +1216,17 @@ async def test_container_state_probe_failure_retains_remote_authority(
 
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
+
+        def holds_launch(self, session_id: str, expected: object) -> bool:
+            return expected is self.existing
+
+        def apply_if_current(
+            self, session_id: str, expected: object, replacement: object,
+        ) -> bool:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            self.removed.append(session_id)
+            return True
 
         def register(self, record: object) -> None:
             raise AssertionError("unknown authority must not be replaced")
@@ -1270,6 +1292,17 @@ async def test_confirmed_absent_remote_host_drops_stale_authority(
 
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
+
+        def holds_launch(self, session_id: str, expected: object) -> bool:
+            return expected is self.existing
+
+        def apply_if_current(
+            self, session_id: str, expected: object, replacement: object,
+        ) -> bool:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            self.removed.append(session_id)
+            return True
 
         def register(self, record: object) -> None:
             raise AssertionError("confirmed-absent record must not be registered")
@@ -2534,6 +2567,15 @@ class TestRemoteForwardRelaySupervision:
         self._Relay.instances.clear()
 
     @staticmethod
+    def _indexed(manager: SessionManager, **fields: Any) -> Any:
+        """A real launch record, indexed so the launch fence admits it."""
+        from agent_bridge.session_host.host_index import HostRecord
+
+        rec = HostRecord(port=49555, host_pid=111, child_pid=222, **fields)
+        manager._host_index.register(rec)
+        return rec
+
+    @staticmethod
     def _endpoint(reverse_forwards: list[str] | None = None) -> dict[str, Any]:
         return {
             "kind": "codespace",
@@ -2559,7 +2601,8 @@ class TestRemoteForwardRelaySupervision:
         manager = SessionManager(
             tmp_db, session_host_state_dir=str(tmp_path),
         )
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="codespace",
             endpoint=self._endpoint(["9857:127.0.0.1:9857"]),
@@ -2582,7 +2625,8 @@ class TestRemoteForwardRelaySupervision:
         manager = SessionManager(
             tmp_db, session_host_state_dir=str(tmp_path),
         )
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="codespace",
             endpoint=self._endpoint(["9857:127.0.0.1:9857"]),
@@ -2606,7 +2650,8 @@ class TestRemoteForwardRelaySupervision:
         manager = SessionManager(
             tmp_db, session_host_state_dir=str(tmp_path),
         )
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="codespace",
             endpoint=self._endpoint(["9857:127.0.0.1:9857"]),
@@ -2634,7 +2679,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint(["9857:127.0.0.1:60000"])
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,
@@ -2689,7 +2735,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint(["9857:127.0.0.1:60000"])
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,
@@ -2732,7 +2779,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint()
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,
@@ -2760,7 +2808,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint()
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,

@@ -1,0 +1,9 @@
+{
+  "comment": "Fence Session Host launch mutations on fresh durable state: re-read the index under its lock fail-closed, compare launch identity, detach exact handles under the lock and stop them after it",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

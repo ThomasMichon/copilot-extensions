@@ -24,8 +24,8 @@ import os
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,30 @@ from zdd.claims import ClaimConflict, decide_acquire
 
 from .host_inventory import HostInventory, HostInventoryError
 
-__all__ = ["ClaimConflict", "HostIndex", "HostRecord"]
+__all__ = ["ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "launch_identity"]
+
+_LAUNCH_FIELDS = ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
+
+
+def launch_identity(record: object) -> tuple[object, ...] | None:
+    """The fields that tell one Host launch of a session from another (``None``: no record)."""
+    if record is None:
+        return None
+    return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
+
+
+class HostIndexFenceError(RuntimeError):
+    """A launch-fenced index mutation was not admitted; nothing was changed.
+
+    ``reason`` is one of ``lock`` (the cross-process lock timed out),
+    ``read`` (fresh durable state could not be read), ``superseded`` (the
+    expected launch is no longer indexed) or ``flush`` (the durable write
+    failed). The message is value-free.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Session Host index fence not admitted ({reason})")
+        self.reason = reason
 
 
 @dataclass
@@ -134,6 +157,9 @@ class HostIndex:
     def __init__(self, path: str | os.PathLike[str], *, load: bool = True) -> None:
         self._path = Path(path)
         self._records: dict[str, HostRecord] = {}
+        # Rows the last lenient read could not decode, kept verbatim: they
+        # are written back on every flush and fail every launch fence closed.
+        self._undecodable: dict[str, Any] = {}
         if load:
             self._load()
 
@@ -179,24 +205,29 @@ class HostIndex:
         """Like :meth:`_load`, but raises on a read failure of an existing
         file instead of silently keeping stale in-memory state."""
         if not self._path.exists():
-            self._records = {}
+            self._records, self._undecodable = {}, {}
             return
         raw = json.loads(self._path.read_text())
         records: dict[str, HostRecord] = {}
+        undecodable: dict[str, Any] = {}
         for sid, rec in raw.get("hosts", {}).items():
             try:
                 records[sid] = HostRecord(**rec)
             except TypeError:
-                continue
-        self._records = records
-        self._records = records
+                # Not a launch this build can read -- never "absent": the row
+                # survives flushes and holds its session's fence closed.
+                undecodable[sid] = rec
+        self._records, self._undecodable = records, undecodable
 
     def _flush(self, records: dict[str, HostRecord] | None = None) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if records is None:
             records = self._records
-        payload = {"version": 1,
-                   "hosts": {sid: asdict(r) for sid, r in records.items()}}
+        hosts: dict[str, Any] = {
+            sid: row for sid, row in self._undecodable.items() if sid not in records
+        }
+        hosts.update((sid, asdict(r)) for sid, r in records.items())
+        payload = {"version": 1, "hosts": hosts}
         # Atomic replace so a crashed write never corrupts the index.
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), suffix=".tmp")
         try:
@@ -244,6 +275,7 @@ class HostIndex:
 
                 inventory = read_inventory(self._path.absolute(), storage_only=True)
                 self._records = {record.session_id: record for record in inventory.records}
+                self._undecodable = {}
             else:
                 self._load_or_raise()
             yield
@@ -313,6 +345,131 @@ class HostIndex:
         with self._locked_reload():
             existed = self._records.pop(session_id, None) is not None
         return existed
+
+    def holds_launch(self, session_id: str, expected: HostRecord | None) -> bool:
+        """Whether fresh durable state still holds ``expected``'s launch (``None``: no record)."""
+        with self._locked_records():
+            if session_id in self._undecodable:
+                return False
+            return launch_identity(self._records.get(session_id)) == launch_identity(expected)
+
+    def apply_if_current(
+        self, session_id: str, expected: HostRecord | None, replacement: HostRecord | None,
+    ) -> bool:
+        """Compare-and-apply one session's record against fresh durable state.
+
+        Under the cross-process lock, the change applies only while the index
+        still holds ``expected``'s launch (``None``: still no record). A
+        ``None`` replacement retires that launch; otherwise the replacement
+        keeps the current record's ownership and resume flag. A record another
+        writer added, replaced or retired since ``expected`` was observed is
+        left untouched and ``False`` is returned.
+        """
+        if replacement is not None and replacement.session_id != session_id:
+            raise ValueError("replacement record is for a different session")
+        with self._locked_records():
+            current = self._records.get(session_id)
+            if session_id in self._undecodable:
+                return False
+            if launch_identity(current) != launch_identity(expected):
+                return False
+            remaining = self._records.copy()
+            if replacement is None:
+                if current is None:
+                    return True
+                del remaining[session_id]
+            else:
+                if current is not None:
+                    replacement.owner_generation = current.owner_generation
+                    replacement.owner_pid = current.owner_pid
+                    replacement.resume_on_reattach = current.resume_on_reattach
+                remaining[session_id] = replacement
+            self._flush(remaining)
+            self._records = remaining
+        return True
+
+    def fenced_launch(
+        self,
+        session_id: str,
+        expected: HostRecord | None,
+        *,
+        retire: bool = False,
+        replacement: HostRecord | None = None,
+        allow_absent: bool = False,
+        apply: Callable[[], object] | None = None,
+    ) -> None:
+        """Apply one launch-bound mutation against FRESH durable state.
+
+        Under the cross-process lock, re-read the durable records (never this
+        process's cache) and admit the mutation only while the session's
+        launch identity equals ``expected``'s (``None``: still no record).
+        With ``allow_absent`` an already-retired launch is admitted too. An
+        admitted ``retire`` or ``replacement`` (which keeps the current
+        record's ownership and resume flag) is flushed first; only then does
+        ``apply`` run, still under the lock, so it must not await or re-enter
+        this index. Every failure raises :class:`HostIndexFenceError` with
+        nothing changed and ``apply`` not run; a row for the session that
+        cannot be decoded is a ``read`` failure, never an absent launch.
+        """
+        if replacement is not None and replacement.session_id != session_id:
+            raise ValueError("replacement record is for a different session")
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._locked_index())
+            except (AlreadyRunningError, OSError):
+                raise HostIndexFenceError("lock") from None
+            self._fenced_apply(
+                session_id, expected, retire=retire, replacement=replacement,
+                allow_absent=allow_absent, apply=apply,
+            )
+
+    def _fenced_apply(
+        self,
+        session_id: str,
+        expected: HostRecord | None,
+        *,
+        retire: bool,
+        replacement: HostRecord | None,
+        allow_absent: bool,
+        apply: Callable[[], object] | None,
+    ) -> None:
+        try:
+            self._load_or_raise()
+        except (OSError, ValueError, AttributeError, TypeError):
+            raise HostIndexFenceError("read") from None
+        if session_id in self._undecodable:
+            raise HostIndexFenceError("read")
+        current = self._records.get(session_id)
+        same = launch_identity(current) == launch_identity(expected)
+        if not same and not (allow_absent and current is None):
+            raise HostIndexFenceError("superseded")
+        remaining: dict[str, HostRecord] | None = None
+        if replacement is not None:
+            stored = replacement
+            if current is not None:
+                stored = replace(
+                    replacement,
+                    owner_generation=current.owner_generation,
+                    owner_pid=current.owner_pid,
+                    resume_on_reattach=current.resume_on_reattach,
+                )
+            remaining = {**self._records, session_id: stored}
+        elif retire and current is not None:
+            remaining = {sid: r for sid, r in self._records.items() if sid != session_id}
+        if remaining is not None:
+            try:
+                self._flush(remaining)
+            except (OSError, TypeError, ValueError):
+                raise HostIndexFenceError("flush") from None
+            if replacement is not None:
+                # Committed: the caller's record now carries the same ownership.
+                replacement.owner_generation = stored.owner_generation
+                replacement.owner_pid = stored.owner_pid
+                replacement.resume_on_reattach = stored.resume_on_reattach
+                remaining[session_id] = replacement
+            self._records = remaining
+        if apply is not None:
+            apply()
 
     @contextmanager
     def retiring_current(self, expected: HostRecord) -> Iterator[bool]:
