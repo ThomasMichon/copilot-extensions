@@ -130,8 +130,8 @@ def test_native_activity_is_only_installed_windows_update(
     monkeypatch.setattr(update_acquisition, "_run_update", run)
     monkeypatch.setattr(update_acquisition, "_run_install", run)
     assert update_acquisition.acquire("agent-example", "m", "fixture").startswith("OK")
-    assert calls[0].get("native_write_deadline") == (220 if windows and installed else None)
-    assert calls[0]["timeout"] == 120
+    assert calls[0].get("native_write_deadline") == (1180 if windows and installed else None)
+    assert calls[0]["timeout"] == 600
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native spawn errors")
@@ -208,7 +208,7 @@ def test_only_quiescent_nonrefused_timeout_retries(
     assert len(calls) == (1 if refusal else 2)
 
 
-@pytest.mark.parametrize("elapsed,expected", [(209.5, [120, 0.5]), (211, [120])])
+@pytest.mark.parametrize("elapsed,expected", [(1169.5, [600, 0.5]), (1171, [600])])
 def test_windows_budget_reserves_the_cleanup_grace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, elapsed: float, expected: list[float],
 ) -> None:
@@ -228,7 +228,7 @@ def test_windows_budget_reserves_the_cleanup_grace(
     monkeypatch.setattr(update_acquisition, "_run_update", run)
     status = update_acquisition.acquire("agent-example", "m", "fixture")
     assert timeouts == expected
-    assert deadlines == [210] * len(expected)
+    assert deadlines == [1170] * len(expected)
     assert status.startswith("OK") is (len(expected) == 2)
 
 

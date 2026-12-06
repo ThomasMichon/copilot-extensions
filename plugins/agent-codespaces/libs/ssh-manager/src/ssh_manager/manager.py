@@ -12,16 +12,19 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .carrier import CarrierLease, CarrierUnavailable, PersistentCarrier
+from .carrier_protocol import _Process
 from .config_sources import ConfigSource, SSHConfig
+from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .platform import (
     PlatformInfo,
     detect_platform,
@@ -30,6 +33,7 @@ from .platform import (
 )
 from .process import PROCESS_CLEANUP_TIMEOUT, TERMINATE_GRACE, terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess
+from .self_contained_launch import self_contained_launch
 
 log = logging.getLogger("ssh-manager")
 
@@ -158,7 +162,7 @@ async def exec_with_retry(
     timeout: float | None = 60.0,
     input_bytes: bytes | None = None,
     attempts: int = 3,
-    reconnect=None,
+    reconnect: Callable[[], Awaitable[object]] | None = None,
 ) -> CommandResult:
     """``exec_command`` with retry and backoff on transient SSH/tunnel failures.
 
@@ -167,7 +171,7 @@ async def exec_with_retry(
     it best-effort awaits ``reconnect()`` to heal a dropped ControlMaster (a
     no-op for direct SSH, where each exec is a fresh connection).
     """
-    kwargs: dict = {"timeout": timeout}
+    kwargs: dict[str, Any] = {"timeout": timeout}
     if input_bytes is not None:
         kwargs["input_bytes"] = input_bytes
     result = await manager.exec_command(host, command, **kwargs)
@@ -671,6 +675,86 @@ class ConnectionManager:
         info.child_processes.append(proc)
         return proc
 
+    async def direct_stdio_command(
+        self,
+        host: str,
+        remote_cmd: str,
+        *,
+        port_forwards: Sequence[str] = (),
+        cwd: str | os.PathLike[str] | None = None,
+    ) -> tuple[list[str], dict[str, str] | None]:
+        """Argv and env for a self-contained stdio SSH client owned elsewhere.
+
+        Unlike :meth:`open_stdio_channel`, nothing is spawned or tracked here:
+        the command never rides this manager's ControlMaster, so a separate
+        owner such as a session host keeps it alive across
+        :meth:`disconnect_all`. ``remote_cmd`` follows the destination after
+        ``--``, so OpenSSH never reads it as client options, and
+        ``RemoteCommand=none`` overrides a profile ``RemoteCommand``. The
+        owner must spawn the command in ``cwd`` (default: the current
+        directory at this call): every ``ssh -G`` check runs there, so
+        relative paths in the command line or configuration name the same
+        files when the client starts.
+
+        ``port_forwards`` is deliberately narrow: each must be a loopback TCP
+        remote forward, ``-R [bind:]port:host:port`` with an optional
+        ``127.0.0.1``/``[::1]`` bind, a ``127.0.0.1``/``[::1]`` host and
+        explicit ports 1..65535. Local, dynamic, socket-path, wildcard or
+        non-loopback forwards and port 0 raise ``ValueError``. The client owns
+        exactly these forwards; a far-side port named by the connection's
+        configured remote forwards (``info.port_forwards``) is reserved for ssh
+        invocations this manager spawns, so a request for it, or a repeated
+        request, raises ``ValueError``.
+
+        On POSIX, proxy routes are kept exactly as configured. Each
+        ``ProxyJump`` hop, nested ones included, is resolved with
+        ``ssh -G``, and a hop whose ``ControlPath`` lies in this manager's
+        private socket directory raises ``ValueError``: it would ride a
+        ControlMaster that :meth:`disconnect_all` closes. A ``ProxyCommand``
+        body is not parsed (see :mod:`ssh_manager.self_contained_launch`). On
+        Windows a route through a ``ProxyCommand`` or ``ProxyJump`` needs a
+        proxy broker owned by the launching process, which this command
+        cannot provide, so it raises
+        :class:`~ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError`
+        (a ``ValueError``); ``proxy_command="none"`` disables a profile route.
+        The final command line is checked against the configuration OpenSSH
+        resolves for it (``ssh -G``): missing requested forwards,
+        multiplexing, or a launch that cannot be prepared or resolved raises
+        ``ValueError`` without echoing configuration values.
+
+        Forwards the configuration declares (profile, ``Include`` or
+        ``Match``) keep their usual best-effort semantics: the client neither
+        owns nor guarantees them. They are resolved without the requested
+        forwards, and a declared remote forward on a requested far-side port
+        -- identical to the request or not, whatever its bind address or
+        spelling -- raises ``ValueError``.
+        Without them, ``ExitOnForwardFailure`` ends the client when any
+        requested forward cannot be established, so it never runs without
+        one. With them, the forward-failure setting is left to the
+        configuration, so a requested forward that fails to bind surfaces
+        later (for example as a failed credential request), not at launch. A
+        configuration that clears all forwarding is kept for a client that
+        requests none and refused otherwise. See
+        :func:`~ssh_manager.forward_ownership.plan_forwarding`.
+        """
+        info = self._connections.get(host)
+        if info is None:
+            raise RuntimeError(
+                f"No connection to {host}. Call ensure_connected() first."
+            )
+        # Checks the requests against the connection's reserved ports; the
+        # launch adds them only after resolving the profile's own forwards.
+        owned_forward_args(host, info.port_forwards, port_forwards)
+        config = info.config
+        args = self._base_ssh_args(config)
+        # A profile RemoteCommand would make OpenSSH refuse ``remote_cmd``.
+        args[1:1] = [*MULTIPLEX_OFF_OPTIONS, "-o", "RemoteCommand=none"]
+        args.extend(["--", config.ssh_target, remote_cmd])
+        return await self_contained_launch(
+            host, args, config, info.env, port_forwards,
+            socket_dir=self._platform.socket_dir, cwd=cwd,
+        )
+
     async def close_stdio_channel(
         self,
         host: str,
@@ -747,11 +831,14 @@ class ConnectionManager:
                 await _terminate_process_tree(proc)
 
         def _new_carrier() -> PersistentCarrier:
+            # asyncio's Process satisfies the carrier's process protocol at
+            # runtime; its read-only ``returncode`` property is not a settable
+            # protocol attribute, and the closer receives what the opener made.
             return PersistentCarrier(
                 identity,
                 remote_command,
-                _open,
-                _close,
+                cast("Callable[[], Awaitable[_Process]]", _open),
+                cast("Callable[[_Process], Awaitable[None]]", _close),
                 on_retired=self._carrier_retired,
                 **options,
             )

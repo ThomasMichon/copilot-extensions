@@ -27,8 +27,10 @@ _TRANSIENT = re.compile(
     r"\bHTTP(?:/\d(?:\.\d)?)?\s+(?:502|503|504)\b",
     re.IGNORECASE,
 )
-_TOTAL_BUDGET_S = 240.0
-_ATTEMPT_TIMEOUT_S = 120.0
+# Copilot CLI fingerprints, copies and hashes the whole payload tree before it
+# writes; large payloads on Windows can stay read-only well past two minutes.
+_TOTAL_BUDGET_S = 1200.0
+_ATTEMPT_TIMEOUT_S = 600.0
 _BACKOFF_S = 1.0
 _WINDOWS = os.name == "nt"
 _POSIX_CLEANUP_S = 2.0

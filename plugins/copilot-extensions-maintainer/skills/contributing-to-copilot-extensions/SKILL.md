@@ -295,9 +295,9 @@ installer. Know which kind you are changing.
    named owner. Do not create a parallel scheduler or bypass another
    repository's required workflow to finish this step.
    When rollout is authorized, use the repo's update binstub on each target
-   (over SSH for remotes): **`<repo> update`** (e.g. `agent-worktrees update`, <!-- marketplace-isolation: allow deployment-management -->
-   or
-   any repo binstub such as `dotfiles update`). This single flow does
+   (over SSH for remotes): **`<repo> update`** -- the harness project binstub (e.g. `my-project update`
+   or `dotfiles update`); bare `agent-worktrees update` is only the fallback <!-- marketplace-isolation: allow deployment-management -->
+   when no project binstub exists. This single flow does
    everything: it refreshes the marketplace catalog, updates **every** registered
    plugin's payload — runtime AND payload-only (`efforts`, `visions`,
    `context-handoff`, `customizing-copilot`, `harness-*`) — rebuilds **every**
@@ -337,7 +337,7 @@ Reporting remains separate; see:
   change. Rollout needs separate authority.
 - **Don't hand-run `copilot plugin update` or a per-plugin `scripts/install.*` /
   `scripts/init.*`** — always deploy with the unified **`<repo> update`**
-  (`agent-worktrees update`). <!-- marketplace-isolation: allow deployment-management -->
+  (the harness project binstub, e.g. `my-project update`). <!-- marketplace-isolation: allow deployment-management -->
   One flow updates every plugin's payload AND
   rebuilds every runtime; the per-plugin installers are internals / local-test /
   recovery only. Running them by hand is easy to get wrong (wrong plugin, missed
