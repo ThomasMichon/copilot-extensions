@@ -34,8 +34,9 @@ from .git_repository_environment import (
     _NO_HOOKS_PATH as _NO_HOOKS_PATH,
     _REPOSITORY_CONTEXT_ENV as _REPOSITORY_CONTEXT_ENV,
     repository_identity_env as repository_identity_env,
-    credential_config_scoped,
-    identity_scoped,
+    credential_config_scoped as credential_config_scoped,
+    identity_scoped as identity_scoped,
+    git_execution_env,
 )
 from .git_errors import GitError as GitError, _redact_args as _redact_args
 from .git_fetch import _fetch_refspecs as _fetch_refspecs
@@ -213,10 +214,7 @@ def git(
     if observation_deadline is not None and not _windows_observation():
         raise push_timeout.ObservationUnavailable("bounded observation is Windows-only")
     prefix = ["-c", f"core.hooksPath={_NO_HOOKS_PATH}"] if no_hooks else []
-    env = (
-        repository_identity_env(preserve_credentials=credential_config_scoped())
-        if isolated_repository or identity_scoped() else os.environ.copy()
-    )
+    env = git_execution_env(isolated_repository=isolated_repository)
     from .update_auth_context import repository_environment, run_acquisition
     env = repository_environment(env)
     env = env_scrub.scrub_python_runtime_env({**env, "GIT_TERMINAL_PROMPT": "0"})

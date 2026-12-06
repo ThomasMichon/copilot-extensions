@@ -69,6 +69,8 @@ def test_real_publication_forwards_deadline_and_lock_budgets(
     monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
     attempts: list[float] = []
     waits: list[float] = []
+    acquisition_waits: list[float] = []
+    holder = 4 * timeout + 8 * NETWORK_HARD_TIMEOUT + 90
     lifecycle: list[dict[str, float]] = []
     bounded = push_timeout.run_bounded
     lock_file = pr_publish._lock_publish_file
@@ -83,7 +85,11 @@ def test_real_publication_forwards_deadline_and_lock_budgets(
         return bounded(argv, **kwargs)
 
     def acquire_file(fh: BinaryIO, *, timeout: float) -> None:
-        waits.append(timeout)
+        if timeout not in (holder, 1.0):
+            assert Path(fh.name).name in {"transport.lock", "agent-worktrees-publish.lock"}
+            acquisition_waits.append(timeout)
+        else:
+            waits.append(timeout)
         return lock_file(fh, timeout=timeout)
 
     def acquire_lifecycle(path: Path, **kwargs: float) -> object:
@@ -110,27 +116,42 @@ def test_real_publication_forwards_deadline_and_lock_budgets(
     assert finalize.push_changes(wid, config)
 
     assert attempts == [timeout] * 3
-    holder = 4 * timeout + 8 * NETWORK_HARD_TIMEOUT + 90
     assert waits and set(waits) == {holder, 1.0}
     assert waits.count(1.0) == 3
+    assert acquisition_waits and all(0 < wait <= timeout for wait in acquisition_waits)
     budget = 2 * holder
     assert lifecycle == [{"timeout": budget, "stale_after": budget}]
     assert marker.read_text().splitlines() == ["1"] * 3
 
 
-def test_auth_retry_retains_configured_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_auth_retry_retains_configured_bound(
+    pr_repo: tuple[cfg.Config, str, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _config, _wid, worktree, _remote = pr_repo
     attempts: list[dict[str, Any]] = []
+    native_git = git_ops.git
+    expected_destination = native_git(
+        "remote", "get-url", "--push", "origin", cwd=worktree, timeout=5, kill_tree=True,
+    ).stdout.strip()
+    auth_urls: list[str] = []
+
+    def auth(url: str) -> GitAuthArgs:
+        auth_urls.append(url)
+        return GitAuthArgs(["-c", "test.auth=true"], allow_ambient_retry=True)
+
     monkeypatch.setattr(
-        git_ops, "_auth_config_args",
-        lambda *a, **k: GitAuthArgs(["-c", "test.auth=true"], allow_ambient_retry=True),
+        git_ops, "_auth_config_args_for_url", auth,
     )
 
-    def git(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def git(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if "push" not in args:
+            return native_git(*args, **kwargs)
         attempts.append(kwargs)
         return subprocess.CompletedProcess(args, 1 if len(attempts) == 1 else 0, "", "denied")
 
     monkeypatch.setattr(git_ops, "git", git)
-    assert git_ops.push("origin", "change", cwd=".", timeout=300)
+    assert git_ops.push("origin", "HEAD:refs/heads/change", cwd=str(worktree), timeout=300)
+    assert auth_urls == [expected_destination]
     assert len(attempts) == 2
     assert all(a["timeout"] == 300 and a["kill_tree"] for a in attempts)
 

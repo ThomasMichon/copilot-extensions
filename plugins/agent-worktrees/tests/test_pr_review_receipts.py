@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import subprocess
 from typing import Any, cast
@@ -550,8 +551,11 @@ def test_github_creation_verification_uses_the_selected_enterprise_credential(
 
 
 @pytest.mark.parametrize("outcome", ["valid", "post-timeout", "startup-delay"])
+@pytest.mark.parametrize("clock_origin", [
+    1000.0, math.nextafter(512.0, 0.0),
+], ids=["exact-clock", "clock-boundary"])
 def test_foreign_creation_shares_the_frontend_deadline_through_provider_and_receipt_settlement(
-    _tracking_setup: Any, monkeypatch: pytest.MonkeyPatch, outcome: str,
+    _tracking_setup: Any, monkeypatch: pytest.MonkeyPatch, outcome: str, clock_origin: float,
 ) -> None:
     import time
     from agent_worktrees import pr_config, pr_foreign_create, pr_foreign_receipts
@@ -568,7 +572,7 @@ def test_foreign_creation_shares_the_frontend_deadline_through_provider_and_rece
     ))
     monkeypatch.setattr(providers, "get_provider", lambda *_: github.GitHubProvider())
     monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: None)
-    started = time.monotonic()
+    started = clock_origin
     elapsed = 40.0 if outcome == "startup-delay" else 0.0
     monkeypatch.setenv("AGENT_WORKTREES_FOREIGN_CREATE_DEADLINE_V1", str(started + 75))
     monkeypatch.setattr(time, "monotonic", lambda: started + elapsed)
@@ -620,7 +624,7 @@ def test_foreign_creation_shares_the_frontend_deadline_through_provider_and_rece
         assert result.get("error") and not any(method == "POST" for method, _ in calls), result
         assert not pr_foreign_receipts.owner_receipts(record)[0]
         assert elapsed <= 60
-    assert all(timeout <= 60 for _method, timeout in calls)
+    assert all(timeout <= 60 for _method, timeout in calls), calls
     assert elapsed < 75
 
 

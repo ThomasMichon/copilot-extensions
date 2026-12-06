@@ -58,6 +58,13 @@ operation, and historical admission and accepted remote-effect settlement
 remain unsupported. This finite consumer migration does not clear those gates
 or make the draft safe to adopt.
 
+PR-workflow push permission is also context-local. The existing
+`hooks.allow_pr_push()` API prepares only its own Git children's
+`AGENT_WORKTREES_PR_PUSH` value; it never changes the daemon's process-wide
+environment. Unrelated requests and overlapping requests that finish out of
+order keep their own permission. Explicit inherited child-environment values
+and ordinary pre-push hook checks retain their existing meaning.
+
 ## Prerequisites and scope
 
 Only the unchanged owning worktree incarnation, frozen attribution, immutable
@@ -226,6 +233,8 @@ explicit `--source-repo`, never a partial-network guess. Foreign creation shares
 one 75-second budget across discovery, lookup, provider creation and receipt
 settlement. Provider calls stop with 15 seconds reserved for settlement; their
 individual timeouts and admission/receipt lock waits cannot renew that budget.
+Per-call ceilings keep absolute-clock subtraction within the declared windows,
+including floating-point rounding at a clock boundary.
 The standalone fork reader retains its independent 120-second upper bound.
 
 The existing target-qualified author capability advertises
@@ -475,7 +484,7 @@ From a PowerShell repository-root shell:
 $priorExhaustive = $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE
 try {
     $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE = '1'
-    .\tools\run-tests.ps1 agent-worktrees -k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation" --allow-explicit-tiers --max-files-per-sub-suite 25 --subsuite-timeout 1800 --plugin-timeout 1800
+    .\tools\run-tests.ps1 agent-worktrees -k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation or publication_deadline" --allow-explicit-tiers --max-files-per-sub-suite 25 --subsuite-timeout 1800 --plugin-timeout 1800
 } finally {
     $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE = $priorExhaustive
 }
@@ -502,6 +511,7 @@ differently named foreign forks and retained-history routing. The lane also
 owns `test_pr_fork_source.py`, the retirement and physical-admission refusal
 controls in `test_pr_creation_reconcile.py` and `test_pr_legacy_admission.py`,
 the resident transport controls in `test_pr_creation_reconcile_daemon.py`,
+the concurrent Git permission controls in `test_pr_creation_reconcile_git_context.py`,
 the exact-head provider controls in `test_github_head_reconciliation.py`, and
 the four creation/review consumer files named in the selector.
 The native frontend's capability/forwarding controls live in
@@ -512,6 +522,11 @@ The retirement CLI controls use a disposable loopback resident rather than a
 caller-side fallback. Separate wire controls prove missing/older-owner refusal,
 concurrent project isolation and late completion after reply loss. They do
 not start an installed monitor or qualify historical publisher exclusion.
+The same manual replay includes `test_publication_deadline.py`, retaining
+configured transport/lifecycle bounds, actual pre-push hook invocation and the
+two-attempt authentication retry. Foreign creation controls use exact and
+floating-point-boundary clock origins without relaxing the shared-window
+assertions.
 `TestMissingTerminalReceipt` similarly requires all three ordered stages for
 each selected finalized/archived variant: preparation, conclusion and retry
 with renewed missing-source qualification.

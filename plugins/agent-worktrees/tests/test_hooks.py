@@ -5,10 +5,14 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from agent_worktrees import git_ops, hooks
+
+AnchorAndWorktree = tuple[Path, Path]
 
 
 def _git(*args: str, cwd: Path) -> str:
@@ -16,7 +20,7 @@ def _git(*args: str, cwd: Path) -> str:
 
 
 @pytest.fixture
-def anchor_and_worktree(tmp_path: Path):
+def anchor_and_worktree(tmp_path: Path) -> AnchorAndWorktree:
     """An anchor repo + one linked worktree on a worktree/<id> branch."""
     anchor = tmp_path / "anchor"
     git_ops.git("init", "-b", "master", str(anchor))
@@ -32,11 +36,11 @@ def anchor_and_worktree(tmp_path: Path):
 
 
 class TestDetection:
-    def test_in_worktree_true(self, anchor_and_worktree):
+    def test_in_worktree_true(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         _, wt = anchor_and_worktree
         assert hooks.in_worktree(str(wt)) is True
 
-    def test_in_worktree_false_for_anchor(self, anchor_and_worktree):
+    def test_in_worktree_false_for_anchor(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         assert hooks.in_worktree(str(anchor)) is False
 
@@ -45,11 +49,12 @@ class TestConfigResolution:
     """#234 defect 3: resolve PR mode from the anchor's committed in-repo config
     with no --project / active-project context, as a bare git-hook must."""
 
-    def test_anchor_from_worktree(self, anchor_and_worktree):
+    def test_anchor_from_worktree(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, wt = anchor_and_worktree
-        assert hooks._anchor_from_cwd(str(wt)).resolve() == anchor.resolve()
+        resolved = hooks._anchor_from_cwd(str(wt))
+        assert resolved is not None and resolved.resolve() == anchor.resolve()
 
-    def test_pr_enabled_reads_inrepo_config(self, anchor_and_worktree, monkeypatch):
+    def test_pr_enabled_reads_inrepo_config(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, wt = anchor_and_worktree
         monkeypatch.delenv("WORKTREE_PROJECT", raising=False)
         # No committed config -> PR mode off (fails open, not raising).
@@ -63,8 +68,8 @@ class TestConfigResolution:
         assert hooks._pr_enabled(str(anchor)) is True
 
     def test_protected_branches_reads_committed_config_once_per_decision(
-        self, anchor_and_worktree, monkeypatch,
-    ):
+        self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from agent_worktrees import config as cfg
 
         anchor, wt = anchor_and_worktree
@@ -79,9 +84,9 @@ class TestConfigResolution:
         _git("push", "origin", "master", cwd=anchor)
         _git("remote", "set-head", "origin", "master", cwd=anchor)
         load = cfg._load_inrepo_config
-        reads = []
+        reads: list[str] = []
 
-        def observed(path):
+        def observed(path: str) -> dict[str, Any]:
             reads.append(path)
             return load(path)
 
@@ -96,10 +101,10 @@ class TestConfigResolution:
         assert hooks._protected_branches(str(wt)) == ["changed"]
         assert reads == [str(anchor), str(anchor)]
 
-    def test_empty_config_is_not_read_again_for_default_branch(self, monkeypatch):
-        reads = []
+    def test_empty_config_is_not_read_again_for_default_branch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        reads: list[str | Path] = []
 
-        def empty(cwd):
+        def empty(cwd: str | Path) -> dict[str, Any]:
             reads.append(cwd)
             return {}
 
@@ -120,7 +125,7 @@ class TestRegistryDefaultBranch:
     which can lag behind a deliberate per-machine override (e.g. pointing a
     repo at ``dev`` ahead of the repo's own in-repo config catching up)."""
 
-    def test_falls_back_to_inrepo_when_unregistered(self, anchor_and_worktree):
+    def test_falls_back_to_inrepo_when_unregistered(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, wt = anchor_and_worktree
         cfg_dir = anchor / ".agent-worktrees"
         cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -128,8 +133,8 @@ class TestRegistryDefaultBranch:
         assert hooks._default_branch(str(wt)) == "master"
 
     def test_unconfigured_repo_falls_through_to_origin_head_not_fabricated_master(
-        self, anchor_and_worktree, _isolate_agent_worktrees_home
-    ):
+        self, anchor_and_worktree: AnchorAndWorktree, _isolate_agent_worktrees_home: Path,
+    ) -> None:
         """Regression (PR #3517 review finding): a registered repo with NO
         explicit ``default_branch`` anywhere (no machine-local, no in-repo)
         must resolve via ``origin/HEAD`` -- never the ``RepoConfig``
@@ -162,8 +167,8 @@ class TestRegistryDefaultBranch:
         assert hooks._default_branch(str(wt)) == "main"
 
     def test_machine_local_override_wins_over_inrepo(
-        self, anchor_and_worktree, _isolate_agent_worktrees_home
-    ):
+        self, anchor_and_worktree: AnchorAndWorktree, _isolate_agent_worktrees_home: Path,
+    ) -> None:
         anchor, wt = anchor_and_worktree
         fake_home = _isolate_agent_worktrees_home
         cfg_dir = anchor / ".agent-worktrees"
@@ -197,8 +202,8 @@ class TestRegistryDefaultBranch:
         assert hooks._protected_branches(str(wt)) == ["dev"]
 
     def test_config_d_dropin_default_branch_honored(
-        self, anchor_and_worktree, _isolate_agent_worktrees_home
-    ):
+        self, anchor_and_worktree: AnchorAndWorktree, _isolate_agent_worktrees_home: Path,
+    ) -> None:
         """A service-contributed ``config.d`` drop-in (e.g. vault-style
         machine-local contribution) must be honored here exactly as
         ``cfg.load_config()`` honors it for every other consumer."""
@@ -224,8 +229,9 @@ class TestRegistryDefaultBranch:
         assert hooks._protected_branches(str(wt)) == ["dev"]
 
     def test_projects_yaml_legacy_fallback_honored(
-        self, anchor_and_worktree, _isolate_agent_worktrees_home, monkeypatch
-    ):
+        self, anchor_and_worktree: AnchorAndWorktree, _isolate_agent_worktrees_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """The legacy adoption registry (``projects.yaml``) is a fallback
         ``cfg._resolve_adoption_defaults_from_registry`` also consults after
         ``repos.yaml``. NOTE: ``default_branch`` is retired from
@@ -255,21 +261,21 @@ class TestRegistryDefaultBranch:
             lambda: {"projects": {"proj": {"default_branch": "dev"}}},
         )
         assert hooks._default_branch(str(wt)) == "dev"
-    def test_blocks_default_branch_commit_in_worktree(self, anchor_and_worktree, monkeypatch):
+    def test_blocks_default_branch_commit_in_worktree(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, wt = anchor_and_worktree
         monkeypatch.chdir(wt)
         monkeypatch.setattr(hooks, "_current_branch", lambda cwd: "master")
         monkeypatch.setattr(hooks, "_default_branch", lambda cwd, **kwargs: "master")
         assert hooks._pre_commit() == 1
 
-    def test_allows_worktree_branch_commit(self, anchor_and_worktree, monkeypatch):
+    def test_allows_worktree_branch_commit(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, wt = anchor_and_worktree
         monkeypatch.chdir(wt)
         monkeypatch.setattr(hooks, "_default_branch", lambda cwd, **kwargs: "master")
         # Real branch is worktree/wt-aaaa -> allowed
         assert hooks._pre_commit() == 0
 
-    def test_allows_anchor_commit_on_default(self, anchor_and_worktree, monkeypatch):
+    def test_allows_anchor_commit_on_default(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, _ = anchor_and_worktree
         monkeypatch.chdir(anchor)
         monkeypatch.setattr(hooks, "_default_branch", lambda cwd, **kwargs: "master")
@@ -277,8 +283,8 @@ class TestRegistryDefaultBranch:
         assert hooks._pre_commit() == 0
 
     def test_blocks_commit_on_any_configured_protected_branch(
-        self, anchor_and_worktree, monkeypatch
-    ):
+        self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """#dev-branch-policy: a repo can protect more than one branch (e.g. a
         contribution branch that differs from the formal GitHub default)."""
         anchor, wt = anchor_and_worktree
@@ -291,7 +297,7 @@ class TestRegistryDefaultBranch:
         monkeypatch.setattr(hooks, "_current_branch", lambda cwd: "worktree/wt-aaaa")
         assert hooks._pre_commit() == 0
 
-    def test_protected_branches_falls_back_to_default_branch(self, monkeypatch):
+    def test_protected_branches_falls_back_to_default_branch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(hooks, "_inrepo", lambda cwd: {})
         monkeypatch.setattr(hooks, "_default_branch", lambda cwd, **kwargs: "master")
         assert hooks._protected_branches("/irrelevant") == ["master"]
@@ -303,11 +309,10 @@ class TestAnchorCommitGuard:
     but at git level so it fires even when the plugin's hooks don't load)."""
 
     @staticmethod
-    def _fake_entry():
-        import types
-        return types.SimpleNamespace(name="myrepo")
+    def _fake_entry() -> SimpleNamespace:
+        return SimpleNamespace(name="myrepo")
 
-    def test_resolver_matches_registered_anchor(self, anchor_and_worktree, monkeypatch):
+    def test_resolver_matches_registered_anchor(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, _ = anchor_and_worktree
         from agent_worktrees import repos
         resolved = str(hooks._anchor_from_cwd(str(anchor)))
@@ -317,7 +322,7 @@ class TestAnchorCommitGuard:
         got = hooks._worktree_class_anchor(str(anchor))
         assert got is not None and got.name == "myrepo"
 
-    def test_blocks_worktree_class_anchor_commit(self, anchor_and_worktree, monkeypatch):
+    def test_blocks_worktree_class_anchor_commit(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, _ = anchor_and_worktree
         monkeypatch.chdir(anchor)
         monkeypatch.delenv("ANCHOR_WRITE_GUARD", raising=False)
@@ -326,14 +331,14 @@ class TestAnchorCommitGuard:
         monkeypatch.setattr(allow_edits, "is_active", lambda name: False)
         assert hooks._pre_commit() == 1
 
-    def test_kill_switch_allows_anchor_commit(self, anchor_and_worktree, monkeypatch):
+    def test_kill_switch_allows_anchor_commit(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, _ = anchor_and_worktree
         monkeypatch.chdir(anchor)
         monkeypatch.setattr(hooks, "_worktree_class_anchor", lambda cwd: self._fake_entry())
         monkeypatch.setenv("ANCHOR_WRITE_GUARD", "off")
         assert hooks._pre_commit() == 0
 
-    def test_break_glass_allows_anchor_commit(self, anchor_and_worktree, monkeypatch):
+    def test_break_glass_allows_anchor_commit(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, _ = anchor_and_worktree
         monkeypatch.chdir(anchor)
         monkeypatch.delenv("ANCHOR_WRITE_GUARD", raising=False)
@@ -342,7 +347,7 @@ class TestAnchorCommitGuard:
         monkeypatch.setattr(allow_edits, "is_active", lambda name: name == "myrepo")
         assert hooks._pre_commit() == 0
 
-    def test_base_repo_adoption_allows_anchor_commit(self, anchor_and_worktree, monkeypatch):
+    def test_base_repo_adoption_allows_anchor_commit(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         """A worktree-class repo adopted in base-repo mode is edited in place
         (e.g. a CodeSpace's single-task checkout); its anchor is not guarded."""
         anchor, _ = anchor_and_worktree
@@ -358,7 +363,7 @@ class TestAnchorCommitGuard:
                             lambda: {"projects": {"myrepo": {"base_repo": False}}})
         assert hooks._pre_commit() == 1
 
-    def test_non_worktree_class_anchor_allowed(self, anchor_and_worktree, monkeypatch):
+    def test_non_worktree_class_anchor_allowed(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, _ = anchor_and_worktree
         monkeypatch.chdir(anchor)
         monkeypatch.delenv("ANCHOR_WRITE_GUARD", raising=False)
@@ -367,27 +372,27 @@ class TestAnchorCommitGuard:
 
 
 class TestPrePush:
-    def test_allows_when_pr_push_env_set(self, anchor_and_worktree, monkeypatch):
+    def test_allows_when_pr_push_env_set(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, wt = anchor_and_worktree
         monkeypatch.chdir(wt)
         monkeypatch.setenv("AGENT_WORKTREES_PR_PUSH", "1")
         assert hooks._pre_push() == 0
 
-    def test_blocks_worktree_push_in_pr_mode(self, anchor_and_worktree, monkeypatch):
+    def test_blocks_worktree_push_in_pr_mode(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, wt = anchor_and_worktree
         monkeypatch.chdir(wt)
         monkeypatch.delenv("AGENT_WORKTREES_PR_PUSH", raising=False)
         monkeypatch.setattr(hooks, "_pr_enabled", lambda cwd: True)
         assert hooks._pre_push() == 1
 
-    def test_allows_when_pr_mode_disabled(self, anchor_and_worktree, monkeypatch):
+    def test_allows_when_pr_mode_disabled(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, wt = anchor_and_worktree
         monkeypatch.chdir(wt)
         monkeypatch.delenv("AGENT_WORKTREES_PR_PUSH", raising=False)
         monkeypatch.setattr(hooks, "_pr_enabled", lambda cwd: False)
         assert hooks._pre_push() == 0
 
-    def test_allows_anchor_push(self, anchor_and_worktree, monkeypatch):
+    def test_allows_anchor_push(self, anchor_and_worktree: AnchorAndWorktree, monkeypatch: pytest.MonkeyPatch) -> None:
         anchor, _ = anchor_and_worktree
         monkeypatch.chdir(anchor)
         monkeypatch.delenv("AGENT_WORKTREES_PR_PUSH", raising=False)
@@ -396,28 +401,36 @@ class TestPrePush:
 
 
 class TestAllowPrPush:
-    def test_sets_and_restores(self):
+    def test_scopes_child_permission_without_changing_parent(self) -> None:
+        from agent_worktrees.git_repository_environment import git_execution_env
+
         os.environ.pop("AGENT_WORKTREES_PR_PUSH", None)
         with hooks.allow_pr_push():
-            assert os.environ["AGENT_WORKTREES_PR_PUSH"] == "1"
+            assert git_execution_env()["AGENT_WORKTREES_PR_PUSH"] == "1"
+            assert "AGENT_WORKTREES_PR_PUSH" not in os.environ
+            assert hooks._pre_push() == 0
         assert "AGENT_WORKTREES_PR_PUSH" not in os.environ
 
-    def test_restores_prior_value(self):
+    def test_restores_prior_value(self) -> None:
+        from agent_worktrees.git_repository_environment import git_execution_env
+
         os.environ["AGENT_WORKTREES_PR_PUSH"] = "prior"
         try:
             with hooks.allow_pr_push():
-                assert os.environ["AGENT_WORKTREES_PR_PUSH"] == "1"
+                assert git_execution_env()["AGENT_WORKTREES_PR_PUSH"] == "1"
+                assert os.environ["AGENT_WORKTREES_PR_PUSH"] == "prior"
             assert os.environ["AGENT_WORKTREES_PR_PUSH"] == "prior"
         finally:
             os.environ.pop("AGENT_WORKTREES_PR_PUSH", None)
 
 
 class TestInstallHooks:
-    def test_installs_shims(self, anchor_and_worktree):
+    def test_installs_shims(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         installed = hooks.install_hooks(anchor)
         assert set(installed) == set(hooks.HOOK_NAMES)
         hdir = hooks.hooks_dir_for(anchor)
+        assert hdir is not None
         for name in hooks.HOOK_NAMES:
             shim = hdir / name
             assert shim.exists()
@@ -437,16 +450,18 @@ class TestInstallHooks:
             local_idx = text.index(f"{name}.local")
             assert local_idx > fi_idx
 
-    def test_idempotent(self, anchor_and_worktree):
+    def test_idempotent(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         hooks.install_hooks(anchor)
         hooks.install_hooks(anchor)  # no raise, still present
         hdir = hooks.hooks_dir_for(anchor)
+        assert hdir is not None
         assert (hdir / "pre-commit").exists()
 
-    def test_refreshes_legacy_managed_shim_without_replacing_local_hook(self, anchor_and_worktree):
+    def test_refreshes_legacy_managed_shim_without_replacing_local_hook(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         hdir = hooks.hooks_dir_for(anchor)
+        assert hdir is not None
         hdir.mkdir(parents=True, exist_ok=True)
         target = hdir / "pre-push"
         target.write_text(
@@ -466,9 +481,10 @@ class TestInstallHooks:
         assert target.read_text() == hooks._pre_push_shim(anchor)
         assert local.read_bytes() == b"#!/bin/sh\nexit 53\n"
 
-    def test_preserves_foreign_hook(self, anchor_and_worktree):
+    def test_preserves_foreign_hook(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         hdir = hooks.hooks_dir_for(anchor)
+        assert hdir is not None
         hdir.mkdir(parents=True, exist_ok=True)
         (hdir / "pre-commit").write_text("#!/bin/sh\necho custom\n")
         hooks.install_hooks(anchor)
@@ -482,22 +498,22 @@ class TestHooksPathReconciliation:
     """core.hooksPath cleanup is an adopt (mutation) concern; detection is
     read-only for install/update warn (Phase 6, effort declarative-worktree-launch)."""
 
-    def test_stale_none_when_unset(self, anchor_and_worktree):
+    def test_stale_none_when_unset(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         assert hooks.stale_hooks_path(anchor) is None
 
-    def test_stale_detected_when_shadowing(self, anchor_and_worktree):
+    def test_stale_detected_when_shadowing(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         _git("config", "core.hooksPath", "tools/hooks", cwd=anchor)
         assert hooks.stale_hooks_path(anchor) == "tools/hooks"
 
-    def test_not_stale_when_points_at_managed_dir(self, anchor_and_worktree):
+    def test_not_stale_when_points_at_managed_dir(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         managed = hooks.hooks_dir_for(anchor)
         _git("config", "core.hooksPath", str(managed), cwd=anchor)
         assert hooks.stale_hooks_path(anchor) is None
 
-    def test_clear_unsets_and_returns_value(self, anchor_and_worktree):
+    def test_clear_unsets_and_returns_value(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         _git("config", "core.hooksPath", "tools/hooks", cwd=anchor)
         assert hooks.clear_stale_hooks_path(anchor) == "tools/hooks"
@@ -505,11 +521,11 @@ class TestHooksPathReconciliation:
         assert hooks._local_hooks_path(anchor) is None
         assert hooks.clear_stale_hooks_path(anchor) is None
 
-    def test_clear_noop_when_nothing_stale(self, anchor_and_worktree):
+    def test_clear_noop_when_nothing_stale(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         assert hooks.clear_stale_hooks_path(anchor) is None
 
-    def test_hook_health_fresh_then_armed_then_stale(self, anchor_and_worktree):
+    def test_hook_health_fresh_then_armed_then_stale(self, anchor_and_worktree: AnchorAndWorktree) -> None:
         anchor, _ = anchor_and_worktree
         # Fresh: no shims, no stale hooksPath.
         assert hooks.hook_health(anchor) == (False, None)

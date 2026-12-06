@@ -13,6 +13,7 @@ from . import env_scrub
 
 _identity_scoped = ContextVar("git_repository_identity_scoped", default=False)
 _credential_config_scoped = ContextVar("git_credential_config_scoped", default=False)
+_pr_push_scoped = ContextVar("git_pr_push_scoped", default=False)
 
 
 def identity_scoped() -> bool:
@@ -21,6 +22,30 @@ def identity_scoped() -> bool:
 
 def credential_config_scoped() -> bool:
     return _credential_config_scoped.get()
+
+
+def pr_push_scoped() -> bool:
+    return _pr_push_scoped.get()
+
+
+@contextmanager
+def allow_pr_push() -> Iterator[None]:
+    """Permit only the current request's Git children to make workflow pushes."""
+    token = _pr_push_scoped.set(True)
+    try:
+        yield
+    finally:
+        _pr_push_scoped.reset(token)
+
+
+def git_execution_env(*, isolated_repository: bool = False) -> dict[str, str]:
+    env = (
+        repository_identity_env(preserve_credentials=credential_config_scoped())
+        if isolated_repository or identity_scoped() else os.environ.copy()
+    )
+    if pr_push_scoped():
+        env["AGENT_WORKTREES_PR_PUSH"] = "1"
+    return env
 
 
 @contextmanager

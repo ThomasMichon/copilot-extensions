@@ -25,15 +25,19 @@ does not prove that an existing shim has been refreshed.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shlex
 import stat
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from . import config as cfg
 from . import git_ops
+from .git_repository_environment import allow_pr_push as allow_pr_push, pr_push_scoped
+
+if TYPE_CHECKING:
+    from .repos import RepoEntry
 
 HOOK_NAMES = ("pre-commit", "pre-push")
 
@@ -56,25 +60,6 @@ _SHIM_TEMPLATE = (
 )
 
 _SHIM_MARKER = "agent-worktrees PR-workflow hook shim"
-
-
-@contextlib.contextmanager
-def allow_pr_push():
-    """Mark the enclosed git push as a legitimate PR-workflow push.
-
-    Sets ``AGENT_WORKTREES_PR_PUSH=1`` so the pre-push hook permits the
-    feature-branch push that ``create-pr`` / ``push-changes`` perform, and
-    restores the prior value afterward.
-    """
-    prev = os.environ.get("AGENT_WORKTREES_PR_PUSH")
-    os.environ["AGENT_WORKTREES_PR_PUSH"] = "1"
-    try:
-        yield
-    finally:
-        if prev is None:
-            os.environ.pop("AGENT_WORKTREES_PR_PUSH", None)
-        else:
-            os.environ["AGENT_WORKTREES_PR_PUSH"] = prev
 
 
 # --- detection helpers ------------------------------------------------------
@@ -119,7 +104,7 @@ def _anchor_from_cwd(cwd: str | Path) -> Path | None:
     return common.parent
 
 
-def _inrepo(cwd: str | Path) -> dict:
+def _inrepo(cwd: str | Path) -> dict[str, Any]:
     """Read the repo's committed agent-worktrees config from *cwd*.
 
     Resolves the anchor from git-common-dir and reads the in-repo config
@@ -212,7 +197,7 @@ def _registry_default_branch(name: str) -> str | None:
     return None
 
 
-def _default_branch(cwd: str | Path, *, inrepo_config: dict | None = None) -> str | None:
+def _default_branch(cwd: str | Path, *, inrepo_config: dict[str, Any] | None = None) -> str | None:
     """Best-effort default branch, in the SAME precedence every other
     consumer (``create``/``push-changes``/``create-pr``, via
     ``cfg.load_config()``) uses: machine-local per-project override >
@@ -319,7 +304,7 @@ def _anchor_guard_off() -> bool:
     return False
 
 
-def _worktree_class_anchor(cwd: str | Path):
+def _worktree_class_anchor(cwd: str | Path) -> RepoEntry | None:
     """If *cwd*'s anchor is a **worktree-class** repo in the registry, return its
     ``RepoEntry``; else None.
 
@@ -404,8 +389,7 @@ def _pre_commit() -> int:
 
 
 def _pre_push() -> int:
-    # The CLI's own create-pr / push-changes set this for their legit push.
-    if os.environ.get("AGENT_WORKTREES_PR_PUSH") == "1":
+    if pr_push_scoped() or os.environ.get("AGENT_WORKTREES_PR_PUSH") == "1":
         return 0
     cwd = os.getcwd()
     if not in_worktree(cwd):

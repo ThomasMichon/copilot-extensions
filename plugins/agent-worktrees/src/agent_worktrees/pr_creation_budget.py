@@ -23,7 +23,9 @@ def remaining(maximum: float, *, provider: bool = False) -> float:
     if budget is None:
         return maximum
     deadline = budget.execution_deadline if provider else budget.deadline
-    return max(0.0, min(maximum, deadline - time.monotonic()))
+    ceiling = MAX_TIMEOUT - SETTLEMENT_RESERVE if provider else MAX_TIMEOUT
+    # Absolute-clock subtraction can round above the declared window.
+    return max(0.0, min(maximum, ceiling, deadline - time.monotonic()))
 
 
 def bounded(function: Callable[P, dict[str, Any]]) -> Callable[P, dict[str, Any]]:
