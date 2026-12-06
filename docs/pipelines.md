@@ -1199,12 +1199,17 @@ approval: the signal for its `pull_request_review` event, and any
 `workflow_run` consumer it would wake. Copilot's review therefore never
 re-evaluates the check as an event. Instead, a five-minute `schedule` catches
 up each open Dev PR authored by a collaborator (author association `OWNER` or
-`COLLABORATOR`) whose newest submitted review is newer than its head's latest
-`maintainer-approval` status, or whose head has none yet. One GraphQL query
-selects those heads; an idle run is a single short job, and queued scheduled
-runs coalesce. Each evaluation publishes a newer status, so a head is caught up
-once per review. Authors do not need to re-run the check after Copilot reviews;
-expect up to about five minutes plus Actions queue time.
+`COLLABORATOR`) whose head has no `maintainer-approval` status yet, or whose
+newest submitted review is newer than the newest review its latest status
+read. Each status records that in its details-link fragment
+(`#reviews-through=<time>`), so a review landing between an evaluation's last
+read and its final write is still caught up. A status left pending by a killed
+job, or failed closed by an error, is marked `#incomplete=<n>` instead and
+retried after 10, 20, 40, 80 and 160 minutes; after the sixth attempt it waits
+for the next review or signal. One GraphQL query selects those heads; an idle
+run is a single short job, and queued scheduled runs coalesce. A head is
+caught up once per review. Authors do not need to re-run the check after
+Copilot reviews; expect up to about five minutes plus Actions queue time.
 
 A required check belongs to a commit, not a pull request, so the check is
 evaluated per head: when several open Dev PRs share a head, it passes only if
