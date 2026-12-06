@@ -217,6 +217,50 @@ def test_expendable_ignored_paths_ignores_inherited_git_selectors(
     assert (repo / ".test-venvs") not in paths
 
 
+def test_expendable_ignored_paths_fails_closed_on_lstat_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    env = _venv(repo / ".test-venvs" / "env")
+    real_lstat = venv_reclaim._lstat_strict
+
+    def denied_target(path: str | Path) -> os.stat_result | None:
+        if Path(path).name == ".test-venvs":
+            raise PermissionError("access denied")
+        return real_lstat(path)
+
+    monkeypatch.setattr(venv_reclaim, "_lstat_strict", denied_target)
+    assert venv_reclaim.expendable_ignored_paths(repo) is None
+    blocker = venv_reclaim.predelete_blocker(repo)
+    assert blocker and "cannot enumerate Git-ignored paths" in blocker
+    assert (env / "pyvenv.cfg").exists()
+
+
+def test_expendable_ignored_paths_disables_fsmonitor_and_batches_ls_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _repo(tmp_path / "repo", ignore="cache-*/\n")
+    for idx in range(12):
+        folder = repo / f"cache-{idx:02d}-padding"
+        folder.mkdir()
+        (folder / "blob.txt").write_text("x", encoding="utf-8")
+
+    real_git = git_ops.git
+    calls: list[tuple[Any, ...]] = []
+
+    def spy_git(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", spy_git)
+    monkeypatch.setattr(venv_reclaim, "_LS_FILES_BATCH_CHARS", 60)
+    assert venv_reclaim.predelete_blocker(repo) is None
+    assert not any(repo.glob("cache-*"))
+    assert len(calls) >= 3  # 1 status + >=2 batched ls-files calls
+    for args in calls:
+        assert "-c" in args and "core.fsmonitor=false" in args
+
+
 def _reap(record: tracking.WorktreeRecord, tmp_path: Path) -> tuple[int, list[str]]:
     info: Any = SimpleNamespace(state=SimpleNamespace(value="completed"))
     repo: Any = SimpleNamespace(anchor=str(tmp_path / "anchor"), default_branch="main")

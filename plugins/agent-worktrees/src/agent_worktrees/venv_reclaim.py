@@ -42,6 +42,7 @@ _ENV_FILES = frozenset({
 _EVIDENCE_NAMES = frozenset({"reports", "evidence", "captures", "artifacts", "logs", "test-results"})
 _MAX_GROUP_DEPTH = 3
 _GIT_TIMEOUT_SECS = 30.0
+_LS_FILES_BATCH_CHARS = 8192
 MAX_INSPECTED_ENTRIES = 500_000
 MAX_INSPECTION_SECS = 30.0
 
@@ -214,8 +215,40 @@ def data_blocker(checkout: str | Path) -> str | None:
     return None
 
 
+def _lstat_strict(path: str | Path) -> os.stat_result | None:
+    """Return lstat result, ``None`` only for ``FileNotFoundError``; re-raise other OSErrors."""
+    try:
+        return os.lstat(native_path(path))
+    except FileNotFoundError:
+        return None
+
+
+def _batched_pathspecs(specs: list[str], *, max_chars: int | None = None) -> list[list[str]]:
+    """Split pathspecs into command-line-safe batches for Windows process launches."""
+    limit = _LS_FILES_BATCH_CHARS if max_chars is None else max_chars
+    batches: list[list[str]] = []
+    current: list[str] = []
+    size = 0
+    for spec in specs:
+        cost = len(spec) + 4
+        if current and size + cost > limit:
+            batches.append(current)
+            current = [spec]
+            size = cost
+        else:
+            current.append(spec)
+            size += cost
+    if current:
+        batches.append(current)
+    return batches
+
+
 def _safe_relative_ignored_path(base: Path, rel: str) -> tuple[str, Path] | None:
-    """Validate an ignored repo-relative path and ensure no symlinked ancestor escapes *base*."""
+    """Validate an ignored repo-relative path and ensure no symlinked ancestor escapes *base*.
+
+    Raises ``OSError`` on permission or I/O errors so callers fail closed
+    instead of treating an unreadable path as absent.
+    """
     cleaned = rel.rstrip("/")
     if not cleaned:
         return None
@@ -230,11 +263,11 @@ def _safe_relative_ignored_path(base: Path, rel: str) -> tuple[str, Path] | None
     current = base
     for part in relative.parts[:-1]:
         current = current / part
-        info = _lstat(current)
+        info = _lstat_strict(current)
         if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
             return None
     target = current / relative.parts[-1]
-    if _lstat(target) is None:
+    if _lstat_strict(target) is None:
         return None
     return cleaned, target
 
@@ -244,16 +277,20 @@ def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
 
     Uses Git's own ``status --ignored=matching`` resolution (stopping at
     ignored directory roots rather than walking millions of files inside them),
-    skips explicitly preserved homes such as ``.effort-agenda``, and verifies
-    with ``git ls-files`` that no returned path contains a tracked file.
-    Returns ``None`` on Git inspection failure so callers fail closed.
+    disables FSMonitor during the probe, skips explicitly preserved homes such
+    as ``.effort-agenda``, and verifies with batched ``git ls-files`` calls
+    that no returned path contains a tracked file. Returns ``None`` on Git or
+    filesystem inspection failure so callers fail closed.
     """
     base = Path(checkout)
-    if _lstat(base / ".git") is None:
-        return []
+    try:
+        if _lstat_strict(base / ".git") is None:
+            return []
+    except OSError:
+        return None
     try:
         status = git_ops.git(
-            "--no-optional-locks", "--literal-pathspecs",
+            "--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs",
             "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal",
             cwd=base, check=False, timeout=_GIT_TIMEOUT_SECS, isolated_repository=True,
         )
@@ -263,31 +300,36 @@ def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
         return None
     candidates: list[tuple[str, Path]] = []
     tokens = iter(status.stdout.split("\0"))
-    for entry in tokens:
-        if not entry:
-            continue
-        if len(entry) >= 2 and (entry[0] in {"R", "C"} or entry[1] in {"R", "C"}):
-            next(tokens, None)
-            continue
-        if not entry.startswith("!! "):
-            continue
-        validated = _safe_relative_ignored_path(base, entry[3:])
-        if validated is not None:
-            candidates.append(validated)
+    try:
+        for entry in tokens:
+            if not entry:
+                continue
+            if len(entry) >= 2 and (entry[0] in {"R", "C"} or entry[1] in {"R", "C"}):
+                next(tokens, None)
+                continue
+            if not entry.startswith("!! "):
+                continue
+            validated = _safe_relative_ignored_path(base, entry[3:])
+            if validated is not None:
+                candidates.append(validated)
+    except OSError:
+        return None
     if not candidates:
         return []
     rel_specs = [rel for rel, _ in candidates]
-    try:
-        tracked = git_ops.git(
-            "--no-optional-locks", "--literal-pathspecs",
-            "ls-files", "-z", "--", *rel_specs,
-            cwd=base, check=False, timeout=_GIT_TIMEOUT_SECS, isolated_repository=True,
-        )
-    except Exception:
-        return None
-    if tracked.returncode != 0:
-        return None
-    tracked_paths = [item for item in tracked.stdout.split("\0") if item]
+    tracked_paths: list[str] = []
+    for batch in _batched_pathspecs(rel_specs):
+        try:
+            tracked = git_ops.git(
+                "--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs",
+                "ls-files", "-z", "--", *batch,
+                cwd=base, check=False, timeout=_GIT_TIMEOUT_SECS, isolated_repository=True,
+            )
+        except Exception:
+            return None
+        if tracked.returncode != 0:
+            return None
+        tracked_paths.extend(item for item in tracked.stdout.split("\0") if item)
     safe: list[Path] = []
     for rel, target in candidates:
         prefix = rel + "/"
