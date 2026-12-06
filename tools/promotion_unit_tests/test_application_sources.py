@@ -348,3 +348,48 @@ def test_project_callback_budgets_preserve_declared_arguments() -> None:
             "callback_timeout_seconds": {"start": 600},
         }}},
     }) == (["prepare"], ["serve"])
+
+
+def test_a_published_application_is_bound_once_and_adopted_only_for_its_own_source(
+    tmp_path: Path,
+) -> None:
+    import published_application as published
+
+    commit, tree = "a" * 40, "b" * 40
+    application, source, wrong = tmp_path / "apps/example", tmp_path / "source", tmp_path / "wrong"
+    (application / "src/example").mkdir(parents=True)
+    (application / "pyproject.toml").write_bytes(b'[project]\nname = "example_app"\nversion = "1.2.3"\n')
+    (application / "src/example/__init__.py").write_bytes(b"VALUE = 1\n")
+    for path, name in ((source, "Example-App"), (wrong, "other")):
+        path.mkdir()
+        (path / "pyproject.toml").write_bytes(f'[project]\nname = "{name}"\nversion = "1.2.3"\n'.encode())
+    project = tmp_path / "plugins/example"
+    project.mkdir(parents=True)
+    (project / "stale.txt").write_bytes(b"old")
+
+    def adopt(name: str = "example", *, source_commit: str = commit) -> None:
+        published.adopt(tmp_path, project, name, source_commit=source_commit, source_tree=tree)
+
+    with pytest.raises(ValueError, match="is not published"):
+        adopt("missing")
+    with pytest.raises(ValueError, match="no valid source identity"):
+        adopt()
+    with pytest.raises(ValueError, match="project identity is invalid"):
+        published.bind(tmp_path, wrong, "example", commit, tree)
+    assert published.bind(tmp_path, source, "example", commit, tree).startswith("OK")
+    with pytest.raises(ValueError, match="already exists"):
+        published.bind(tmp_path, source, "example", commit, tree)
+    with pytest.raises(ValueError, match="bound to another source"):
+        adopt(source_commit="c" * 40)
+    (application / "src/example/__init__.py").write_bytes(b"VALUE = 2\n")
+    with pytest.raises(ValueError, match="does not match its source identity"):
+        adopt()
+    assert (project / "stale.txt").read_bytes() == b"old"
+
+    (application / "src/example/__init__.py").write_bytes(b"VALUE = 1\n")
+    adopt()
+    assert not (project / "stale.txt").exists()
+    assert sorted(path.relative_to(project).as_posix() for path in project.rglob("*") if path.is_file()) == [
+        "pyproject.toml", "runtime-source.json", "src/example/__init__.py",
+    ]
+    assert (project / "src/example/__init__.py").read_bytes() == b"VALUE = 1\n"
