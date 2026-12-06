@@ -876,6 +876,50 @@ def test_a_copied_library_selecting_a_root_extra_without_a_sibling_keeps_the_app
     assert emitted["project"]["optional-dependencies"] == {"fleet": ["requests"]}
 
 
+@pytest.mark.parametrize("dependent", ["agent-a", "agent-z"])
+def test_siblings_the_application_requires_directly_are_adopted_whatever_their_names_sort_to(
+    candidate: Path, dependent: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    other = "agent-z" if dependent == "agent-a" else "agent-a"
+    alpha = plugin / "libs/alpha/pyproject.toml"
+    alpha.write_text(alpha.read_text() + f'[project.optional-dependencies]\nfeature = ["{other}"]\n')
+    _plugin_sibling(candidate, dependent, 'dependencies = ["alpha-lib[feature]"]\n')
+    _plugin_sibling(candidate, other)
+    _require(plugin, "agent-a", "agent-z")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert sorted(path.name for path in (emitted / "libs").iterdir()) == ["agent-a", "agent-z", "alpha", "beta"]
+    assert tomllib.loads((emitted / "libs" / dependent / "pyproject.toml").read_text())["tool"]["uv"][
+        "sources"
+    ] == {"alpha-lib": {"path": "../alpha"}}
+
+
+@pytest.mark.parametrize("order", ["win-first", "unix-first"])
+def test_a_sibling_cannot_repeat_the_marker_specific_copies_of_a_library_it_gives_no_source_for(
+    candidate: Path, order: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate, manifest='dependencies = ["alpha-lib"]\n')
+    _require(plugin, "agent-sibling")
+    _write(plugin, "libs/alpha-unix/pyproject.toml", (plugin / "libs/alpha/pyproject.toml").read_text())
+    _write(plugin, "libs/alpha-unix/src/alpha_lib/__init__.py", "VALUE = 'alpha'\n")
+    copies = [
+        '{path = "libs/alpha", marker = "sys_platform == \'win32\'"}',
+        '{path = "libs/alpha-unix", marker = "sys_platform != \'win32\'"}',
+    ]
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace(
+        'alpha-lib = {path = "libs/alpha"}',
+        "alpha-lib = [" + ", ".join(copies if order == "win-first" else copies[::-1]) + "]",
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OMIT"], report
+    assert "alpha-lib has marker-specific sources" in next(line for line in report if line.startswith("OMIT"))
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
 @pytest.mark.parametrize("table", ["optional-dependencies", "dependency-groups"])
 def test_a_malformed_requirement_table_skips_only_that_application(
     candidate: Path, table: str,

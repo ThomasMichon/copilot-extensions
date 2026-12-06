@@ -270,8 +270,13 @@ def _project_manifest(source: Path) -> str:
     return text
 
 
-def _path_sources(source: Path, mappings: dict[str, Any]) -> Iterator[tuple[str, Path]]:
-    """Each local path-source tree the project reaches, transitively, with its dependency name."""
+def _path_sources(
+    source: Path, mappings: dict[str, Any], conditional: set[str] | None = None,
+) -> Iterator[tuple[str, Path]]:
+    """Each local path-source tree the project reaches, transitively, with its dependency name.
+
+    Names whose sources depend on a marker, extra or group are added to `conditional` when given.
+    """
     from python_project_inventory import contained_path
     from uv_editable_ref import read_uv_sources
 
@@ -280,7 +285,12 @@ def _path_sources(source: Path, mappings: dict[str, Any]) -> Iterator[tuple[str,
     while pending:
         current, sources = pending.pop()
         for name, mapping in sources.items():
-            for entry in mapping if isinstance(mapping, list) else [mapping]:
+            entries = mapping if isinstance(mapping, list) else [mapping]
+            if conditional is not None and any(
+                isinstance(entry, dict) and {"marker", "extra", "group"} & entry.keys() for entry in entries
+            ):
+                conditional.add(_normalized(name))
+            for entry in entries:
                 if isinstance(entry, dict) and "path" in entry:
                     local = contained_path(current / entry["path"], source)
                     if local in seen:
@@ -383,6 +393,7 @@ class _Closure:
     """The first-party projects the emitted tree carries, and what carrying siblings adds to it."""
 
     names: set[str]
+    conditional: set[str] = field(default_factory=set)
     extras: dict[str, dict[str, list[Any]]] = field(default_factory=dict)
     where: dict[str, str] = field(default_factory=dict)
     origin: dict[str, Path] = field(default_factory=dict)
@@ -460,7 +471,7 @@ def _adopt(root: Path, directory: Path, closure: _Closure, name: str) -> None:
     closure.placed.append(_Placed(directory, directory, location, name))
     closure.adopted.append(name)
     closure.base += _register(closure, name, data)
-    for key, local in _path_sources(directory, _setting(data, "tool", "uv", "sources")):
+    for key, local in _path_sources(directory, _setting(data, "tool", "uv", "sources"), closure.conditional):
         library = _normalized(key)
         folder = f"libs/{local.name}"
         if not _place(closure, library, local, folder):
@@ -518,6 +529,10 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
         for requirement in requirements:
             parsed = _requirement(requirement)
             if parsed and parsed[0] in closure.where and parsed[0] != placed.name and parsed[0] not in declared:
+                if parsed[0] in closure.conditional:
+                    raise ApplicationOmitted(
+                        f"{parsed[0]} has marker-specific sources, which {placed.name} cannot repeat",
+                    )
                 updated[parsed[0]] = {"path": _relative(closure.where[parsed[0]], placed.location)}
     return _table(text, "tool.uv.sources", updated) if updated != mappings else text
 
@@ -540,9 +555,10 @@ def _close_manifest(
     """
     data = tomllib.loads(text)
     project = data["project"]
-    reached = list(_path_sources(source, _setting(data, "tool", "uv", "sources")))
+    conditional: set[str] = set()
+    reached = list(_path_sources(source, _setting(data, "tool", "uv", "sources"), conditional))
     root_name = _normalized(str(project.get("name", "")))
-    closure = _Closure(names={root_name})
+    closure = _Closure(names={root_name}, conditional=conditional)
     closure.extras[root_name] = {
         _normalized(extra): _requirements(items)
         for extra, items in _setting(project, "optional-dependencies").items()
@@ -563,7 +579,7 @@ def _close_manifest(
 
     def outside(
         requirement: Any, sink: set[str] | None = None, followed: frozenset[tuple[str, str]] = frozenset(),
-        through: bool = False, mandatory: bool = True,
+        through: bool = False, mandatory: bool = True, copied_extras: bool = True,
     ) -> list[str]:
         """First-party projects outside the closure that a requirement reaches, through selected extras.
 
@@ -571,6 +587,7 @@ def _close_manifest(
         well: that library's manifest is copied unchanged, so it cannot gain a source for it.
         The application's own extras are trimmed, so a selection of one reaches a sibling only
         from a base dependency, where it is part of the mandatory closure and trimming cannot help.
+        Without `copied_extras`, only names that do not depend on a copied library's extras are found.
         """
         parsed = _requirement(requirement)
         if parsed is None:
@@ -583,11 +600,13 @@ def _close_manifest(
         if name == root_name and not mandatory:
             return []
         found: set[str] = set()
-        for extra in extras:
+        for extra in extras if copied_extras or name not in copied else ():
             if (name, extra) not in followed:
                 for item in closure.extras.get(name, {}).get(extra, []):
                     found.update(
-                        outside(item, sink, followed | {(name, extra)}, through or name in copied, mandatory),
+                        outside(
+                            item, sink, followed | {(name, extra)}, through or name in copied, mandatory, copied_extras,
+                        ),
                     )
         return sorted(found)
 
@@ -603,17 +622,18 @@ def _close_manifest(
         raise refuse(sorted(fixed | {name for item in base for name in outside(item)}))
     while True:
         stuck: set[str] = set()
-        blocked = sorted({name for item in [*base, *closure.base] for name in outside(item, stuck)})
-        if stuck:
-            raise refuse(sorted(stuck | set(blocked)))
+        every = [*base, *closure.base]
+        blocked = sorted({name for item in every for name in outside(item, stuck)})
         if not blocked:
             break
+        # Names a copied library's extras reach are adopted when the application requires them directly.
+        direct = {name for item in every for name in outside(item, copied_extras=False)}
         carried = [
-            (name, directory) for name in blocked
+            (name, directory) for name in sorted(direct)
             if (directory := first_party.get(name)) and _application(root, directory)
         ]
         if not carried:
-            raise refuse([_unclaimed(first_party, root, name) for name in blocked])
+            raise refuse(sorted(stuck | set(blocked)) if stuck else [_unclaimed(first_party, root, n) for n in blocked])
         name, directory = carried[0]
         try:
             _adopt(root, directory, closure, name)
