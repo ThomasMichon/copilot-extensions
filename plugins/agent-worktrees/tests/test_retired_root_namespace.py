@@ -408,10 +408,17 @@ def test_a_checkout_that_appears_after_admission_is_not_reaped(
 def _revalidate(
     relocated: _Relocated, monkeypatch: pytest.MonkeyPatch, *, cleanup_error: str | None,
     force: bool = False, reap_locked: bool = False, scanned: Callable[[], None] | None = None,
+    mux_scanned: Callable[[], None] | None = None,
 ) -> tuple[cleanup_gc_cli.RevalidationResult, list[git_ops.WorktreeStateInfo]]:
     reaped: list[git_ops.WorktreeStateInfo] = []
     monkeypatch.setattr(cleanup_gc_cli, "_hosted_session_blocks_cleanup", lambda record: False)
-    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: set())
+
+    def mux() -> set[str]:
+        if mux_scanned is not None:
+            mux_scanned()
+        return set()
+
+    monkeypatch.setattr(sessions, "_list_mux_sessions", mux)
     monkeypatch.setattr(
         sessions, "scan_sessions_fast",
         lambda records: sessions.SessionContext(active_sessions={}, turn_count={}),
@@ -490,6 +497,51 @@ def test_a_replacement_that_appears_during_the_scan_is_not_reaped(
     assert not result.cleanable
     assert marker.read_text(encoding="utf-8") == "replacement"
     assert git_ops.git("rev-parse", "worktree/retired", cwd=relocated.anchor).stdout.strip() == commit
+    assert tracking.load_record(relocated.ledger).status == "finalized"
+    assert revoked == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_linked_checkout_that_appears_during_the_mux_scan_is_not_reaped(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch, force: bool,
+) -> None:
+    revoked = _quiet_retirement(relocated, monkeypatch)
+    commit = _unpublished_commit(relocated)
+
+    def unexpected(*args: Any, **kwargs: Any) -> bool:
+        pytest.fail("a retired record must not remove a replacement checkout or the branch")
+
+    monkeypatch.setattr(git_ops, "remove_worktree", unexpected)
+    monkeypatch.setattr(git_ops, "delete_branch", unexpected)
+
+    def appear() -> None:
+        _git("worktree", "add", str(relocated.checkout), "worktree/retired", cwd=relocated.anchor)
+
+    result, reaped = _revalidate(
+        relocated, monkeypatch, cleanup_error=None, force=force, reap_locked=True, mux_scanned=appear,
+    )
+    assert [info.retired_checkout for info in reaped] == [True]
+    assert not result.cleanable and result.bucket == "retirement-deferred"
+    assert (relocated.checkout / ".git").exists()
+    assert git_ops.git("rev-parse", "worktree/retired", cwd=relocated.anchor).stdout.strip() == commit
+    assert tracking.load_record(relocated.ledger).status == "finalized"
+    assert revoked == []
+
+
+def test_a_path_that_becomes_unreadable_after_admission_defers_retirement(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    revoked = _quiet_retirement(relocated, monkeypatch)
+    original = Path.lstat
+
+    def denied(path: Path) -> os.stat_result:
+        if path == relocated.checkout:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    failures, warnings = _reap(relocated, monkeypatch)
+    assert failures == 1 and "cannot be proven absent" in warnings[0]
     assert tracking.load_record(relocated.ledger).status == "finalized"
     assert revoked == []
 

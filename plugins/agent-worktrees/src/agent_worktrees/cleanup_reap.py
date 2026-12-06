@@ -86,7 +86,16 @@ def _reap_locked(
         # Admission proved its checkout was already retired under a former
         # root: whatever now exists at that path or under that branch is not
         # this record's to reap, so only the ledger may be retired.
-        if os.path.lexists(rec.worktree_path):
+        try:
+            Path(rec.worktree_path).lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return 1, [
+                f"Cannot retire {rec.worktree_id}: its retired path cannot be proven absent ({exc}); "
+                "retirement deferred"
+            ]
+        else:
             return 1, [
                 f"Cannot retire {rec.worktree_id}: a checkout now exists at its retired path; "
                 "retirement deferred"

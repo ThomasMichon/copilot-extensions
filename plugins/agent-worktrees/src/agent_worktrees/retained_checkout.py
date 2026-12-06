@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -440,20 +442,26 @@ def _inventories(receiving: Path, namespaces: list[_Pair]) -> list[frozenset[str
     return inventories
 
 
-def record_only_state(record: WorktreeRecord, anchor: str) -> git_ops.WorktreeStateInfo | None:
+def record_only_state(
+    record: WorktreeRecord, anchor: str, *, retired: bool | None = None,
+) -> git_ops.WorktreeStateInfo | None:
     """Cleanup's liveness for a record admitted as a verified retired checkout.
 
     Raises like ``require_cleanup_identity``. Returns ``None`` unless admitted;
     paired members (other than a harness anchor) stay on the receipt-backed
     joint cleanup path. Once admitted, anything that later appears at the path
     is a replacement, which the reaper's record-only path defers on.
+    *retired* carries a disposition the caller already admitted, so a
+    replacement that appears afterwards cannot revoke it.
     """
     from .execution_spaces import require_cleanup_identity
 
     paired = any((record.pair_id, record.pair_role, record.pair_ref, record.pair_kind)) and not (
         record.pair_kind == "anchor" and record.pair_role == "harness"
     )
-    if not require_cleanup_identity(record, anchor) or paired:
+    if retired is None:
+        retired = require_cleanup_identity(record, anchor)
+    if not retired or paired:
         return None
     state = git_ops.WorktreeState.COMPLETED if record.status == "finalized" else git_ops.WorktreeState.GONE
     return git_ops.WorktreeStateInfo(state=state, retired_checkout=True)
@@ -473,6 +481,13 @@ def prepare_record(yaml_path: Path, repo: cfg.RepoConfig) -> None:
         prepare(project_record_config(record))
     except Exception:
         return
+
+
+@contextlib.contextmanager
+def prepared_record(yaml_path: Path, repo: cfg.RepoConfig) -> Iterator[None]:
+    """Run :func:`prepare_record` at this point in a ``with`` chain."""
+    prepare_record(yaml_path, repo)
+    yield
 
 
 def prepare(config: cfg.Config) -> None:
