@@ -1,0 +1,9 @@
+{
+  "comment": "Trim the handoff-fallback projection template under the 4 KiB projection budget so consuming repositories' projection sync no longer rejects it.",
+  "changes": [
+    {
+      "plugin": "context-handoff",
+      "type": "patch"
+    }
+  ]
+}
