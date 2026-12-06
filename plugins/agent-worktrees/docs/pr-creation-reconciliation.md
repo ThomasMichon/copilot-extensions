@@ -423,6 +423,63 @@ selected intact/damaged receipt: reconciliation, then native finalization
 with PR mode disabled and unlocked-observation assertions. It uses the same
 per-item and whole-flow bounds. Modeled boot and coverage owners remain
 explicitly source-only across every stage.
+
+## Source validation
+
+The manually dispatched `PR rebase full` workflow owns the complete
+head-scheme/publication-flow and refusal matrix on Linux and Windows. Use this
+exhaustive mode when changing replay authorization or its publication adapters;
+unrelated PRs and ordinary promotion runs do not pay the matrix cost.
+
+The Worktrees step scopes the unchanged selector through `PYTEST_ADDOPTS`.
+This lets the contained runner keep its ordinary 25-file sequential groups,
+rather than expanding the whole filtered test inventory into one Windows
+command. Every original file and pytest keyword remains in scope. The
+1,800-second sub-suite and plugin budgets and 35-minute job limit do not grow.
+The selector is step-local, so the subsequent native frontend packet remains
+unfiltered.
+
+From a PowerShell repository-root shell:
+
+```powershell
+$priorExhaustive = $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE
+$priorOptions = $env:PYTEST_ADDOPTS
+try {
+    $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE = '1'
+    $env:PYTEST_ADDOPTS = '-k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation"'
+    .\tools\run-tests.ps1 agent-worktrees --allow-explicit-tiers --max-files-per-sub-suite 25 --subsuite-timeout 1800 --plugin-timeout 1800
+} finally {
+    $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE = $priorExhaustive
+    $env:PYTEST_ADDOPTS = $priorOptions
+}
+.\tools\run-tests.ps1 agent-pull-requests --test-file tests/test_native_cli.py --test-file tests/test_native_foreign_source.py --allow-explicit-tiers --timeout 300 --plugin-timeout 900 --max-files-per-sub-suite 1
+```
+
+The same manual lane checks the native creation caller on both OSes, including
+current/prior capability selection, the real child-environment handoff and
+truthful unknown responses. Provider parsing uses synthetic transport responses;
+it does not install or contact Gitea or Azure services. Worktrees receipt,
+claim and lock persistence remain real. Foreign creation deadline controls
+share a synthetic clock across real adapter/request construction and durable
+receipt settlement, proving startup consumption and a retained unknown POST
+without a long-running backend.
+
+The lane covers exact operator-recovery previews, advanced live heads,
+backed-sync bookkeeping settlement, immutable source/lease races and ordinary
+stale-tip reconciliation against disposable Git repositories. It requires no
+live PR, credentials or effectful operator recovery.
+
+`test_pr_source_binding.py` covers real Git source movement at fence
+acquisition, physical GitHub endpoint aliases, nonblocking completion admission,
+differently named foreign forks and retained-history routing. The lane also
+owns `test_pr_fork_source.py`, the retirement and physical-admission refusal
+controls in `test_pr_creation_reconcile.py` and `test_pr_legacy_admission.py`,
+the exact-head provider controls in `test_github_head_reconciliation.py`, and
+the four creation/review consumer files named in the selector.
+The native frontend's capability/forwarding controls live in
+`agent-pull-requests/tests/test_native_foreign_source.py`; they require no forge
+or installed-runtime mutation. Local focused runs retain the existing
+30-second item and 300-second suite bounds.
 `TestMissingTerminalReceipt` similarly requires all three ordered stages for
 each selected finalized/archived variant: preparation, conclusion and retry
 with renewed missing-source qualification.

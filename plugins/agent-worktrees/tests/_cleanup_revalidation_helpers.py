@@ -249,7 +249,7 @@ class CleanupHarness:
             seq = [set()]
         calls = {"count": 0}
 
-        def _build(_records: Any, _ctx: Any = None) -> set[str]:
+        def _build(_records: Any, _ctx: Any = None, *, copilot_only: bool = True) -> set[str]:
             idx = min(calls["count"], len(seq) - 1)
             calls["count"] += 1
             return set(seq[idx])

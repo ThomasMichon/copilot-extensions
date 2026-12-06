@@ -21,14 +21,15 @@ jobs:
         env:
           AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE: "1"
           AGENT_WORKTREES_NATIVE_HEADLESS_TEST: "1"
+          PYTEST_ADDOPTS: >-
+            -k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation"
         run: >-
-          python tools/run-plugin-tests.py agent-worktrees
-          -k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation"
+          tools/run-tests agent-worktrees
           --allow-explicit-tiers
-          --subsuite-timeout 1800 --plugin-timeout 1800
+          --max-files-per-sub-suite 25 --subsuite-timeout 1800 --plugin-timeout 1800
       - name: Run native creation caller contracts
         run: >-
-          python tools/run-plugin-tests.py agent-pull-requests
+          tools/run-tests agent-pull-requests
           --test-file tests/test_native_cli.py
           --test-file tests/test_native_foreign_source.py
           --allow-explicit-tiers
@@ -47,14 +48,15 @@ jobs:
         env:
           AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE: "1"
           AGENT_WORKTREES_NATIVE_HEADLESS_TEST: "1"
+          PYTEST_ADDOPTS: >-
+            -k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation"
         run: >-
-          python tools/run-plugin-tests.py agent-worktrees
-          -k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation"
+          .\tools\run-tests.ps1 agent-worktrees
           --allow-explicit-tiers
-          --subsuite-timeout 1800 --plugin-timeout 1800
+          --max-files-per-sub-suite 25 --subsuite-timeout 1800 --plugin-timeout 1800
       - name: Run native creation caller contracts
         run: >-
-          python tools/run-plugin-tests.py agent-pull-requests
+          .\tools\run-tests.ps1 agent-pull-requests
           --test-file tests/test_native_cli.py
           --test-file tests/test_native_foreign_source.py
           --allow-explicit-tiers
