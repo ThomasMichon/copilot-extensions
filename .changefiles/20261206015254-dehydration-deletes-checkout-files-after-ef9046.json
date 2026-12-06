@@ -1,0 +1,9 @@
+{
+  "comment": "Dehydration deletes checkout files after releasing the finalize lock, so one slow delete no longer blocks other releases on the host",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

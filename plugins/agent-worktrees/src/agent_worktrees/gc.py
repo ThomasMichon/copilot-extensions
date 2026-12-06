@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 from .checkout_data import preservation_reason
-from .checkout_hydration_catalog import CATALOG_DIRNAME
+from .checkout_hydration_catalog import CATALOG_DIRNAME, TRASH_DIRNAME
 
 if TYPE_CHECKING:
     from .config import RepoConfig
@@ -98,7 +98,7 @@ def find_orphans(
         except OSError:
             continue
         for child in children:
-            if not child.is_dir() or child.name == CATALOG_DIRNAME:  # dehydration catalog
+            if not child.is_dir() or child.name in (CATALOG_DIRNAME, TRASH_DIRNAME):  # dehydration state
                 continue
             key = _norm(child)
             if key in reg or key in trk:

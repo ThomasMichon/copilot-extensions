@@ -27,6 +27,8 @@ from typing import IO, Any
 SCHEMA = "agent-worktrees.checkout-dehydration"
 SCHEMA_VERSION = 1
 CATALOG_DIRNAME = ".dehydrated"
+#: Unregistered checkouts awaiting deletion outside the finalize lock.
+TRASH_DIRNAME = ".dehydrate-trash"
 STAGE_REMOVING = "removing"
 STAGE_DEHYDRATED = "dehydrated"
 STAGE_REHYDRATING = "rehydrating"
