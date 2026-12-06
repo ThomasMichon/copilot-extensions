@@ -9,7 +9,7 @@ from __future__ import annotations
 import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from machine_transport import resolve_local_execution_context
@@ -862,6 +862,100 @@ class TestOriginIdentity:
 
 
 class TestMarkerComposition:
+    @pytest.mark.parametrize("surface", ["initial", "prepare", "refresh"])
+    def test_public_short_ids_use_the_same_root_snapshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str,
+    ) -> None:
+        from agent_worktrees import attribution_prepare_cli, pr_ops
+        from agent_worktrees.providers import attribution
+
+        root = _seed(tmp_path, monkeypatch, "harness", "root-c3d4",
+                     codename="amber-thicket", codename_source="built-in")
+        child = _seed(
+            tmp_path, monkeypatch, "ext", "private-host-win-20261201-123456-a1b2",
+            owner_ref="anomalous-potato/harness/root-c3d4#s1",
+            codename="harbor-lattice", codename_source="built-in",
+        )
+        config = _PROJECT_CONFIGS["ext"]
+        config.repo_name = "ext"
+        config.default_repo.pr.source_attribution = "codename"
+        config.repos = {"ext": config.default_repo}
+        # A legacy bare-name freeze must retain its decision on a later publication.
+        assert root_chain.resolve_root_codename(child, project="ext") == "amber-thicket"
+        root.codename = "changed-vocabulary"
+        tracking.save_record(root, tmp_path / ".harness" / "worktrees" / "root-c3d4.yaml")
+        if surface == "initial":
+            body = root_chain.compose_codename_body("Authored", child.codename, True, child, config)
+        elif surface == "prepare":
+            body = attribution_prepare_cli.prepare("Authored", child, config, head="abc")["body"]
+        else:
+            captured: list[str] = []
+            pr = tracking.PRRecord(
+                state="open", branch="feature/fixture", provider="gitea",
+                repo="example/project", number=42, attribution_mode="codename",
+                attribution_explicit=False,
+            )
+            config.default_repo.pr.provider = "gitea"
+            config.default_repo.pr.api_base = ""
+            config.default_repo.pr.token_env = ""
+            def publish(repo: str, number: int, marker: str, **kwargs: object) -> str:
+                captured.append(marker)
+                return ""
+
+            monkeypatch.setattr("agent_worktrees.providers.account_token_for_slug", lambda *a: None)
+            monkeypatch.setattr(
+                "agent_worktrees.providers.get_provider",
+                lambda *a: types.SimpleNamespace(
+                    publish_source_marker=publish,
+                ),
+            )
+            assert pr_ops.refresh_source_attribution(
+                child.worktree_id, cast(cfg.Config, config), child, pr, "abc",
+            ) == ""
+            body = captured[0]
+        fields = attribution.parse_marker(body)
+        assert fields == {"codename": "harbor-lattice-a1b2", "root": "amber-thicket-c3d4"}
+        assert child.worktree_id not in body and "private-host" not in body
+        assert child.codename == "harbor-lattice"
+
+    @pytest.mark.parametrize("verifiable", [True, False])
+    def test_changed_chain_revalidates_both_root_name_and_suffix(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifiable: bool,
+    ) -> None:
+        first = _seed(tmp_path, monkeypatch, "harness", "root-a1b2",
+                      codename="amber-thicket", codename_source="built-in")
+        _seed(tmp_path, monkeypatch, "harness", "other-c3d4",
+              codename="quiet-widget", codename_source="built-in")
+        child = _seed(tmp_path, monkeypatch, "ext", "child-beef",
+                      owner_ref="anomalous-potato/harness/root-a1b2#s1")
+        compute = root_chain._ensure_publishable_root_codename
+        hop_identity = root_chain._hop_identity
+        calls: list[str] = []
+
+        def identity(
+            project: str | None, record: tracking.WorktreeRecord,
+        ) -> tuple[str | None, str, str, str] | None:
+            if not verifiable and record.worktree_id == "other-c3d4":
+                return None
+            return hop_identity(project, record)
+
+        def reassign(
+            root: tracking.WorktreeRecord, project: str | None, *, ensure: bool,
+        ) -> str | None:
+            value = compute(root, project, ensure=ensure)
+            calls.append(root.worktree_id)
+            if root.worktree_id == first.worktree_id:
+                first.owner_ref = "anomalous-potato/harness/other-c3d4#s2"
+                tracking.save_record(first, tmp_path / ".harness" / "worktrees" / "root-a1b2.yaml")
+            return value
+
+        monkeypatch.setattr(root_chain, "_ensure_publishable_root_codename", reassign)
+        monkeypatch.setattr(root_chain, "_hop_identity", identity)
+        assert root_chain.resolve_root_codename(
+            child, project="ext", include_short_id=True,
+        ) == ("quiet-widget-c3d4" if verifiable else None)
+        assert calls == (["root-a1b2", "other-c3d4"] if verifiable else ["root-a1b2"])
+
     def test_build_codename_marker_with_root_includes_root_field(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -964,6 +1058,33 @@ class TestIdentityMarkerIntegration:
             "hello", "harbor-lattice", True, child, config,
         )
         assert "enc=" in result
+
+    def test_short_handles_preserve_both_private_identities(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _with_identity_key: bytes,
+    ) -> None:
+        from agent_worktrees import identity_marker
+
+        root = _seed(tmp_path, monkeypatch, "harness", "root-c3d4",
+                     codename="amber-thicket", codename_source="built-in")
+        _PROJECT_CONFIGS["harness"].default_repo.pr.source_attribution = "codename"
+        child = _seed(
+            tmp_path, monkeypatch, "ext", "child-a1b2",
+            owner_ref="anomalous-potato/harness/root-c3d4#s1",
+            codename="harbor-lattice", codename_source="built-in",
+        )
+        config = types.SimpleNamespace(repo_name="ext", machine="anomalous-potato")
+        assert child.codename is not None
+        marker = root_chain.build_codename_marker_with_root(child.codename, child, config)
+        fields = attribution_parse_marker(marker)
+        assert fields["codename"] == "harbor-lattice-a1b2"
+        assert fields["root"] == "amber-thicket-c3d4"
+        payload = identity_marker.decrypt_identity_payload(fields["enc"], key=_with_identity_key)
+        assert payload["worktree_id"] == child.worktree_id
+        assert payload["machine"] == "anomalous-potato"
+        assert payload["origin"] == {
+            "worktree_id": root.worktree_id, "project": "harness", "machine": "anomalous-potato",
+        }
+        assert "anomalous-potato" not in marker and root.worktree_id not in marker
 
     def test_no_identity_field_without_a_key(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         child = _seed(tmp_path, monkeypatch, "ext", "wt-child")

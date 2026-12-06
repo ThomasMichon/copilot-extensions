@@ -16,6 +16,19 @@ test("public source and workflow forms use the existing envelope", () => {
   assert.equal(gate.validate("Example: ``" + marker + "``\n" + marker), null);
 });
 
+test("compound public handles and legacy handles share the existing strict grammar", () => {
+  const token = Buffer.concat([Buffer.from("AWI1"), Buffer.alloc(28)]).toString("base64");
+  for (const handle of ["quiet-widget", "quiet-widget-a1b2", "quiet-dead-beef",
+                         "a".repeat(24) + "-" + "b".repeat(24) + "-c3d4"]) {
+    assert.equal(gate.validate(
+      `<!-- agent-worktrees:source codename=${handle} root=steady-bracket-c3d4 enc=${token} -->`,
+    ), null);
+  }
+  assert.ok(gate.validate(
+    "<!-- agent-worktrees:source codename=quiet-widget-a1b2 short_id=a1b2 -->",
+  ));
+});
+
 test("malformed, duplicate, raw and quoted forms fail without reflecting their values", () => {
   for (const body of [
     "", null, "Authored description", `${marker}\n${marker}`,

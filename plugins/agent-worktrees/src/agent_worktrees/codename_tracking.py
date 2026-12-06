@@ -15,9 +15,11 @@ further -- both are at or near their ``tools/check-module-size.py`` ceiling
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TypedDict
 
 from . import tracking
 from .codename import DEFAULT_WORDLIST, Wordlist, assign_codename, load_wordlist_or_default
+from .codename_attribution import matches_codename
 
 
 class CodenameAttributionPolicyError(RuntimeError):
@@ -37,7 +39,7 @@ class CodenameAttributionPolicyError(RuntimeError):
     """
 
 
-def classify_codename_source(codename_cfg) -> str:
+def classify_codename_source(codename_cfg: object) -> str:
     """Classify a repo's codename provenance ("built-in"/"custom") from its
     PARSED :class:`~agent_worktrees.codename_config.CodenameConfig`, using
     ``wordlist_path_configured`` -- never ``wordlist_path``'s own
@@ -113,7 +115,7 @@ def allocation_lock(tracking_path: Path) -> tracking._RecordLock:
     )
 
 
-def wordlist_for_repo(config) -> Wordlist:
+def wordlist_for_repo(config: object) -> Wordlist:
     """Resolve the :class:`Wordlist` a repo's config declares, falling back
     to the built-in neutral vocabulary. ``config`` is a loaded
     ``agent_worktrees.config.Config``.
@@ -129,7 +131,13 @@ def wordlist_for_repo(config) -> Wordlist:
     return load_wordlist_or_default(path)
 
 
-def allocation_policy_kwargs_for_repo(config) -> dict:
+class AllocationPolicyKwargs(TypedDict):
+    codename_source: str
+    pr_enabled: bool
+    source_attribution_configured: bool
+
+
+def allocation_policy_kwargs_for_repo(config: object) -> AllocationPolicyKwargs:
     """Resolve the ``ensure_codename`` allocation-policy kwargs
     (``codename_source``/``pr_enabled``/``source_attribution_configured``)
     from a repo's config, defensively degrading to the safe "no PR mode,
@@ -255,7 +263,10 @@ def find_record_by_codename(
     """
     if not codename:
         return None
-    for rec in tracking.list_records(tracking_path):
-        if rec.codename == codename:
-            return rec
-    return None
+    matches = [
+        rec for rec in tracking.list_records(tracking_path)
+        if matches_codename(codename, rec.codename, rec.worktree_id)
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous codename '{codename}' matches {len(matches)} worktrees")
+    return matches[0] if matches else None

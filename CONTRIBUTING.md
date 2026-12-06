@@ -56,11 +56,14 @@ not waive the metadata requirement.
 For a managed source, the minimal format is:
 
 ```html
-<!-- agent-worktrees:source codename=<assigned-public-handle> -->
+<!-- agent-worktrees:source codename=<assigned-public-handle>-<4hex> -->
 ```
 
-Use the worktree's actual assigned public codename, not a fabricated label.
-Optional `root` is another assigned public handle; optional `enc` is the
+Use the worktree's actual assigned public codename and validated four-character
+allocation suffix, not a fabricated label. Older bare codenames remain accepted;
+records without a safe suffix or room within the 64-character limit retain
+their bare handle. Optional `root` pairs the originating worktree's frozen public
+handle with its own suffix from the same validated chain. Optional `enc` is the
 base64 AWI1 envelope produced by the shared-key attribution tools. Handles are
 lowercase alphanumeric segments joined by hyphens, at most 64 characters.
 Encryption is optional; never publish raw machine, worktree or session fields
