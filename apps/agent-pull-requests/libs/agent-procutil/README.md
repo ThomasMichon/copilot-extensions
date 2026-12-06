@@ -1695,15 +1695,21 @@ mode permits independently admitted daemon breakaway. It does not change any
 caller Job's limits or let bounded descendants escape.
 One local lifecycle thread handles renewal/expiry per process.
 
+The optional [finite native bootstrap receiver](docs/native-bootstrap.md)
+preserves this inventory before an explicitly admitted Windows foundation has
+an interpreter. It is a bounded receiving protocol, not an automatic fallback,
+new launcher or consumer qualification.
+
 The default discovery root comes from the OS user's profile rather than an
 isolated `HOME`. Explicit test roots are supported. Schema 1 stores private,
 bounded `.instance` files containing `key<TAB>base64(UTF-8 value)` lines and
 per-instance `.lock` files. Windows uses the existing byte-lock offset
 `1 << 30`; Linux uses whole-file `flock`. Native birth tokens retain raw Windows
 creation FILETIME, Linux boot/namespace/start ticks, or Darwin start tuples.
-Windows path IDs use raw 64-bit volume/128-bit file identity consistently across
-Python versions. The registry stores no argv tails, credentials or environment
-dumps.
+Normal Windows path IDs use raw 64-bit volume/128-bit file identity consistently
+across Python versions. Explicit native-bootstrap records instead tag their
+paired NTFS volume-serial/file-index representation; no identity is silently
+truncated. The registry stores no argv tails, credentials or environment dumps.
 
 `cleanup_instance(receipt)` returns `InstanceCleanupResult(instance_id, status,
 reason, removed)`, with status `settled`, `held`, `live`, or `missing`. It never

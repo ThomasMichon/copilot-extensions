@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Callable, ContextManager, Proto
 
 from . import _daemon_instance_store as store
 from ._daemon_instance_clock import WallLeaseObservation
+from ._daemon_instance_bootstrap import BootstrapObservation
 from ._daemon_instance_records import (
     ProcessIdentity, admit_for_process, bind_for_process, finish_for_process, reserve_for_process,
 )
@@ -90,7 +91,9 @@ class ShellInstanceSession:
 
     def __init__(self, owner: ShellOwner) -> None:
         self.owner = owner
-        self._active: tuple[DaemonInstanceReceipt, WallLeaseObservation | None] | None = None
+        self._active: tuple[
+            DaemonInstanceReceipt, WallLeaseObservation | BootstrapObservation | None,
+        ] | None = None
         self._tokens: set[str] = set()
         self._guard_lock = threading.RLock()
         self._failed = False
@@ -132,9 +135,18 @@ class ShellInstanceSession:
             with store._locked(receipt, wait_seconds=1) as path:
                 source = store._read(path)["source"]
             return _metadata(receipt, source=source)
-        if command == "enter":
+        if command == "native-bootstrap-contract":
+            from ._daemon_instance_bootstrap import CLOCK, CONTRACT_VERSION
+
+            return {
+                "version": CONTRACT_VERSION, "same_process": True,
+                "absolute_clock": True, "clock": CLOCK,
+            }
+        if command in ("enter", "native-bootstrap-enter"):
             with self._guard_lock:
-                return self._enter(parameters, environment)
+                return self._enter(
+                    parameters, environment, native_bootstrap=command == "native-bootstrap-enter",
+                )
         if command == "exit":
             with self._guard_lock:
                 self._exit(request)
@@ -218,10 +230,15 @@ class ShellInstanceSession:
 
     def _enter(
         self, parameters: dict[str, Any], environment: dict[str, str],
+        *, native_bootstrap: bool = False,
     ) -> dict[str, object]:
         if len(self._tokens) >= 4096:
             raise ValueError("daemon guard reference bound exceeded")
         scopes = self.owner.scopes
+        if native_bootstrap and (
+            self._active is not None or not environment.get(INSTANCE_ENV)
+        ):
+            raise ValueError("native bootstrap handoff requires its original instance")
         if self._active is None:
             inherited = environment.get(INSTANCE_ENV)
             if inherited:
@@ -231,20 +248,29 @@ class ShellInstanceSession:
                     _spec(parameters, environment, admission=True), self.owner.identity,
                     environment=environment,
                 )
-            observation = None
+            observation: WallLeaseObservation | BootstrapObservation | None = None
             contained = False
 
             def contain(record: dict[str, str]) -> None:
                 nonlocal observation, scopes, contained
-                if record["purpose"] != "production":
+                if native_bootstrap:
+                    from ._daemon_instance_bootstrap import validate_handoff
+
+                    validate_handoff(record, parameters)
+                    observation = BootstrapObservation(record)
+                elif record["purpose"] != "production":
                     observation = WallLeaseObservation(
                         record, wall=store._wall_clock(), monotonic=store._monotonic_clock(),
                     )
+                if observation is not None:
                     scopes = self.owner.contain(environment)
                     contained = True
 
             try:
-                admit_for_process(receipt, self.owner.identity, before_admit=contain)
+                admit_for_process(
+                    receipt, self.owner.identity, before_admit=contain,
+                    native_bootstrap=native_bootstrap,
+                )
             except BaseException:
                 if contained:
                     self._failed = True
@@ -277,14 +303,26 @@ class ShellInstanceSession:
         receipt, observation = active
         if observation is None:
             return
+        if isinstance(observation, BootstrapObservation):
+            from ._daemon_instance_bootstrap import monotonic as observe_clock
+        else:
+            observe_clock = store._monotonic_clock
+
+        def past_observed() -> bool:
+            if isinstance(observation, BootstrapObservation):
+                return observation.past_observed(
+                    wall=store._wall_clock(), monotonic=observe_clock(),
+                )
+            return observation.past_hard(observe_clock())
+
         if not self._guard_lock.acquire(blocking=False):
-            if self._active == active and observation.past_hard(store._monotonic_clock()):
+            if self._active == active and past_observed():
                 self.owner.retire()
             return
         try:
             if self._active != active:
                 return
-            if observation.past_hard(store._monotonic_clock()):
+            if observation.past_hard(observe_clock()):
                 self.owner.retire()
                 return
             try:
@@ -293,10 +331,12 @@ class ShellInstanceSession:
                     if not self.owner.identity.matches(record) or record["state"] != "running":
                         raise ValueError("daemon monitor instance identity changed")
                     expired = observation.expired(
-                        record, wall=store._wall_clock(), monotonic=store._monotonic_clock(),
+                        record, wall=store._wall_clock(), monotonic=observe_clock(),
                     )
             except OSError as error:
                 if error.errno in (errno.EACCES, errno.EAGAIN):
+                    if past_observed():
+                        self.owner.retire()
                     return
                 raise
             if expired:
