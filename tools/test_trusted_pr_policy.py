@@ -93,6 +93,30 @@ def step(job: dict[str, Any], name: str) -> dict[str, Any]:
     return next(s for s in job["steps"] if s.get("name") == name)
 
 
+def assert_coalesces_only_identical_signals(workflow: dict[Any, Any]) -> None:
+    # Queued runs coalesce only when the signal's head and run-name hint (its
+    # whole selection) match; running jobs and other triggers never coalesce.
+    group = " ".join(workflow["concurrency"]["group"].split())
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+    assert group == (
+        "${{ github.event_name == 'workflow_run' && format('{0}-signal-{1}-{2}', "
+        "github.workflow, github.event.workflow_run.head_sha, "
+        "github.event.workflow_run.display_title) || format('{0}-run-{1}', "
+        "github.workflow, github.run_id) }}"
+    )
+
+
+def test_maintainer_approval_coalesces_only_identical_signals() -> None:
+    approval = yaml.safe_load(
+        (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
+    )
+    assert_coalesces_only_identical_signals(approval)
+    job_groups = [
+        job["concurrency"]["group"] for job in approval["jobs"].values() if "concurrency" in job
+    ]
+    assert job_groups == ["maintainer-approval-${{ github.repository }}-${{ matrix.head }}"]
+
+
 GUARD_STEP = "Check protected-path changes are submitted by the repo owner"
 STATUS_STEP = "Determine collaborator / Maintainer status"
 REQUEST_STEP = "Request Copilot review as a licensed Maintainer account"
@@ -106,7 +130,7 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
         "workflows": ["Pull request signal"], "types": ["completed"],
     }
     assert not (WORKFLOW.parent / "copilot-review-gate.yml").exists()
-    assert "concurrency" not in workflow
+    assert_coalesces_only_identical_signals(workflow)
     assert workflow["permissions"] == {"contents": "read", "pull-requests": "read"}
     jobs = workflow["jobs"]
     resolve = jobs["resolve"]
