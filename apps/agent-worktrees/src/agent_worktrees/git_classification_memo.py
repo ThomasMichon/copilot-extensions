@@ -35,6 +35,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import os
 import re
 import subprocess
@@ -68,6 +69,7 @@ _UNSAFE = ("@{", "..", "^", "~", ":", "?", "*", "[", "\\", " ", "\t")
 #: Git trims only ASCII whitespace; ref names may contain Unicode whitespace.
 _WS = " \t\r\n"
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_PACKED_REFS_MAX_CHARS = 2_000_000
 _CONFIG_ENV = frozenset({
     "GIT_ATTR_NOSYSTEM", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
@@ -242,6 +244,7 @@ def clear() -> None:
     with _lock:
         _entries.clear()
         _cherry_backoff.clear()
+    _cached_packed_refs.cache_clear()
 
 
 def _inherited_config() -> tuple[tuple[str, str], ...] | None:
@@ -312,6 +315,18 @@ def _packed_refs(common: Path) -> dict[str, str] | None:
         return {}
     except (OSError, UnicodeDecodeError):
         return None
+    if len(text) > _PACKED_REFS_MAX_CHARS:
+        return _parse_packed_refs(text)
+    return _cached_packed_refs(text).copy()
+
+
+@functools.lru_cache(maxsize=2)
+def _cached_packed_refs(text: str) -> dict[str, str]:
+    # Cache only the pure parse; every caller still reads and owns its result.
+    return _parse_packed_refs(text)
+
+
+def _parse_packed_refs(text: str) -> dict[str, str]:
     refs: dict[str, str] = {}
     for line in text.split("\n"):
         oid, _, name = line.partition(" ")
