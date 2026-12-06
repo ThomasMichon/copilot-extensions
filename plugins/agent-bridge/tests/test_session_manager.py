@@ -1152,6 +1152,17 @@ async def test_stopped_container_is_authoritative_remote_host_death(
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
 
+        def holds_launch(self, session_id: str, expected: object) -> bool:
+            return expected is self.existing
+
+        def apply_if_current(
+            self, session_id: str, expected: object, replacement: object,
+        ) -> bool:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            self.removed.append(session_id)
+            return True
+
         def register(self, record: object) -> None:
             raise AssertionError("dead container record must not be registered")
 
@@ -1205,6 +1216,17 @@ async def test_container_state_probe_failure_retains_remote_authority(
 
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
+
+        def holds_launch(self, session_id: str, expected: object) -> bool:
+            return expected is self.existing
+
+        def apply_if_current(
+            self, session_id: str, expected: object, replacement: object,
+        ) -> bool:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            self.removed.append(session_id)
+            return True
 
         def register(self, record: object) -> None:
             raise AssertionError("unknown authority must not be replaced")
@@ -1270,6 +1292,17 @@ async def test_confirmed_absent_remote_host_drops_stale_authority(
 
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
+
+        def holds_launch(self, session_id: str, expected: object) -> bool:
+            return expected is self.existing
+
+        def apply_if_current(
+            self, session_id: str, expected: object, replacement: object,
+        ) -> bool:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            self.removed.append(session_id)
+            return True
 
         def register(self, record: object) -> None:
             raise AssertionError("confirmed-absent record must not be registered")

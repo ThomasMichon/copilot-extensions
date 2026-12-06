@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import time
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from repository_policy import AgentHostingError
 
 from .connect import ConnectTracker
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .session_host.codespace_transport import codespace_session_operation
 from .session_manager import (
     _append_plugin_dirs,
@@ -23,12 +25,31 @@ from .session_manager import (
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
+    from .session_manager import SessionManager
 
 
 def _core() -> Any:
     from . import session_manager as core
 
     return core
+
+
+_Operation = TypeVar("_Operation", bound=Callable[..., Any])
+
+
+def _codespace_operation(function: _Operation) -> _Operation:
+    """Apply the untyped CodeSpace serialization decorator, keeping the signature."""
+    decorate: Callable[[_Operation], _Operation] = codespace_session_operation
+    return decorate(function)
+
+
+def _authority_v2(record: Any) -> bool:
+    """Whether a remote record is far-side authoritative (never pruned on a
+    failed attach). A mesh record always is: its malformed extra is held."""
+    extra = getattr(record, "extra", None)
+    if getattr(record, "boundary", None) == "ssh":
+        return True
+    return isinstance(extra, dict) and bool(extra.get("remote_authority_v2"))
 
 
 class _SessionHostRecoveryMixin:
@@ -45,10 +66,11 @@ class _SessionHostRecoveryMixin:
         test double) is treated as "claim not required" -- True -- so this
         never blocks a caller that predates Phase 3's claim wiring.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None or not getattr(self, "_generation_id", None):
             return True
         from .session_host.host_index import ClaimConflict
-        from .session_host.osutil import pid_alive
+        from agent_remote_driver.session_host.osutil import pid_alive
 
         try:
             self._host_index.claim(
@@ -118,6 +140,7 @@ class _SessionHostRecoveryMixin:
         own stop (goal 1 -- never reap mid-turn); an incompatible host whose
         child has already stopped is reaped so it stops pinning its old install.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         self._rehydrate(merge=True)
@@ -197,7 +220,7 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             if deadline - loop.time() <= 0:
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.warning(
                     "Startup Session Host reattach budget exhausted before %s",
                     rec.session_id,
@@ -219,7 +242,7 @@ class _SessionHostRecoveryMixin:
                 continue
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                self._reap_host_record(rec, plan.reason)
+                self._reap_if_current(rec, plan.reason)
                 continue
             if claim_hosts and not self._claim_host_record(rec):
                 # A live different generation still owns this record -- do not
@@ -247,12 +270,12 @@ class _SessionHostRecoveryMixin:
                 # A live host with no adoptable session -- ended out from under
                 # it (its row was deleted) or a pre-#1786 orphan. Reap it rather
                 # than leak the host + child forever.
-                self._reap_host_record(rec, "no adoptable session on reattach")
+                self._reap_if_current(rec, "no adoptable session on reattach")
                 continue
 
             remaining = deadline - loop.time()
             if remaining <= 0:
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.warning(
                     "Startup Session Host reattach budget exhausted before %s",
                     rec.session_id,
@@ -266,7 +289,7 @@ class _SessionHostRecoveryMixin:
             # is safe -- no `await` happens between them) and leave the session
             # for resume_session (or a later reconciliation pass) to finish.
             if session._lifecycle_lock.locked():
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.info(
                     "Skipping startup reattach for %s: an in-flight "
                     "resume/lifecycle operation already owns it",
@@ -290,9 +313,7 @@ class _SessionHostRecoveryMixin:
                             # dead. Local PIDs remain directly authoritative.
                             prune_on_fail=(
                                 getattr(rec, "boundary", "local") == "local"
-                                or not (getattr(rec, "extra", {}) or {}).get(
-                                    "remote_authority_v2"
-                                )
+                                or not _authority_v2(rec)
                             ),
                         ),
                         timeout=remaining,
@@ -304,7 +325,7 @@ class _SessionHostRecoveryMixin:
                 )
                 continue
             except asyncio.TimeoutError:
-                self._remote_recovery_inconclusive.add(rec.session_id)
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
                 log.warning(
                     "Startup Session Host reattach timed out for %s after %.1fs",
                     rec.session_id, remaining,
@@ -333,6 +354,7 @@ class _SessionHostRecoveryMixin:
         targets. The Session Host itself is authoritative for host/child PID,
         port, nonce, version, and relay-forward metadata.
         """
+        self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .relay_state import get_live_relay_port
@@ -342,8 +364,17 @@ class _SessionHostRecoveryMixin:
         )
         from .session_host.container_transport import build_container_spawner
         from .session_host.spawner import RemoteHostDeadError
+        from .session_host.ssh_spawner import group_mesh_record
+        from .session_host_recovery_outcomes import (
+            LaunchHandles,
+            apply_remote_recovery_outcome,
+            capture_launch_handles,
+        )
 
         groups: dict[str, tuple[Any, list[tuple[Session, Any]]]] = {}
+        # Handles of each inspected launch: cleanup touches only these, never a
+        # replacement's (see session_host_recovery_outcomes).
+        handles: dict[str, LaunchHandles] = {}
         for session in self._sessions.values():
             if session_ids is not None and session.session_id not in session_ids:
                 continue
@@ -355,12 +386,23 @@ class _SessionHostRecoveryMixin:
             if not session.acp_session_id and not has_container_target:
                 continue
             existing = self._host_index.get(session.session_id)
-            if (
-                existing is not None
-                and not (getattr(existing, "extra", {}) or {}).get(
-                    "remote_authority_v2"
-                )
-            ):
+            if existing is not None and not _authority_v2(existing):
+                continue
+            handles[session.session_id] = capture_launch_handles(self, session.session_id)
+            try:
+                if group_mesh_record(
+                    groups, session, existing,
+                    ready_timeout=self._timeouts.session_host_ready,
+                    unexpected_reap_seconds=self._session_host_unexpected_reap_seconds,
+                    active_reap_seconds=self._session_host_active_reap_seconds,
+                ):
+                    continue
+            except Exception as exc:
+                # A malformed mesh record is kept and held; others still recover.
+                log.warning("Indexed mesh Session Host record for %s is malformed (%s); "
+                            "holding it", session.session_id, type(exc).__name__)
+                log.debug("Malformed mesh Session Host record detail", exc_info=True)
+                self._hold_inspected(existing, session.session_id)
                 continue
             cs_target = None
             container_target = (
@@ -389,7 +431,7 @@ class _SessionHostRecoveryMixin:
                         ),
                     )
                     groups[name] = (spawner, [])
-            else:
+            elif cs_target:
                 codespace_name = cs_target["name"]
                 name = f"codespace:{codespace_name}"
                 if name not in groups:
@@ -410,7 +452,9 @@ class _SessionHostRecoveryMixin:
 
         semaphore = asyncio.Semaphore(3)
 
-        async def _inspect_group(spawner: Any, entries: list[tuple[Session, Any]]):
+        async def _inspect_group(
+            spawner: Any, entries: list[tuple[Session, Any]]
+        ) -> list[tuple[Session, Any, str, Any]]:
             async with semaphore:
                 inspect_before_connect = (
                     not allow_wake
@@ -439,7 +483,7 @@ class _SessionHostRecoveryMixin:
                             (session, existing, status, None)
                             for session, existing in entries
                         ]
-                results = []
+                results: list[tuple[Session, Any, str, Any]] = []
                 for session, existing in entries:
                     try:
                         record = await spawner.recover_record(session.session_id)
@@ -475,8 +519,8 @@ class _SessionHostRecoveryMixin:
                 len(pending), timeout_seconds,
             )
             for task in pending:
-                for session, _existing in task_entries[task]:
-                    self._remote_recovery_inconclusive.add(session.session_id)
+                for session, existing in task_entries[task]:
+                    self._hold_inspected(existing, session.session_id, discard_skipped=False)
 
         recovered = 0
         for task in done:
@@ -487,114 +531,22 @@ class _SessionHostRecoveryMixin:
                     "Remote Session Host authority recovery group failed",
                     exc_info=True,
                 )
-                for session, _existing in task_entries[task]:
-                    self._remote_recovery_skipped.add(session.session_id)
+                for session, existing in task_entries[task]:
+                    self._hold_if_current(
+                        session.session_id, existing,
+                        functools.partial(self._remote_recovery_skipped.add, session.session_id),
+                    )
                 continue
             for session, existing, status, record in results:
-                if status == "live" and record is not None:
-                    container_target = (
-                        session.target.container
-                        if isinstance(session.target.container, dict)
-                        and session.target.container.get("name")
-                        else None
+                try:
+                    recovered += await apply_remote_recovery_outcome(
+                        self, session, existing, status, record,
+                        handles.get(session.session_id, (None, ())),
                     )
-                    codespace_target = (
-                        session.target.codespace
-                        if isinstance(session.target.codespace, dict)
-                        and session.target.codespace.get("name")
-                        else None
-                    )
-                    if container_target is not None:
-                        try:
-                            self._acquire_container_lock(
-                                session.session_id,
-                                container_target["name"],
-                            )
-                        except Exception:
-                            self._remote_recovery_inconclusive.add(
-                                session.session_id
-                            )
-                            log.warning(
-                                "Live container Session Host authority for %s "
-                                "could not reclaim target ownership",
-                                session.session_id,
-                                exc_info=True,
-                            )
-                            continue
-                    elif codespace_target is not None:
-                        # Same-machine mirror of the container reclaim above
-                        # (claim-consistency sweep): the daemon's own in-memory
-                        # TargetLock bookkeeping is lost across a restart, so a
-                        # live remote host recovered here must re-acquire its
-                        # CodeSpace's same-machine lock too, not just the
-                        # container's.
-                        try:
-                            self._acquire_codespace_lock(
-                                session.session_id,
-                                codespace_target["name"],
-                            )
-                        except Exception:
-                            self._remote_recovery_inconclusive.add(
-                                session.session_id
-                            )
-                            log.warning(
-                                "Live CodeSpace Session Host authority for %s "
-                                "could not reclaim target ownership",
-                                session.session_id,
-                                exc_info=True,
-                            )
-                            continue
-                    self._remote_recovery_inconclusive.discard(session.session_id)
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    if existing is not None:
-                        record.resume_on_reattach = existing.resume_on_reattach
-                    self._host_index.register(record)
-                    if existing is None:
-                        recovered += 1
-                elif status == "dead":
-                    self._release_container_lock(session.session_id)
-                    self._release_unprotected_codespace_lock(session.session_id)
-                    self._set_container_launch_pending(
-                        session.session_id,
-                        False,
-                    )
-                    self._remote_recovery_inconclusive.discard(session.session_id)
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    if existing is not None:
-                        await self._drop_forward(session.session_id)
-                        self._host_index.remove(session.session_id)
-                        self._disconnected_reattach_failures.pop(
-                            session.session_id, None
-                        )
-                        log.info(
-                            "Pruned confirmed-dead remote Session Host for %s",
-                            session.session_id,
-                        )
-                elif status == "unknown":
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    self._remote_recovery_inconclusive.add(session.session_id)
-                elif status == "missing":
-                    self._release_container_lock(session.session_id)
-                    self._release_unprotected_codespace_lock(session.session_id)
-                    self._set_container_launch_pending(
-                        session.session_id,
-                        False,
-                    )
-                    self._remote_recovery_inconclusive.discard(session.session_id)
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    if existing is not None:
-                        await self._drop_forward(session.session_id)
-                        self._host_index.remove(session.session_id)
-                        self._disconnected_reattach_failures.pop(
-                            session.session_id, None
-                        )
-                        log.info(
-                            "Pruned confirmed-absent remote Session Host "
-                            "authority for %s",
-                            session.session_id,
-                        )
-                elif status == "skipped":
-                    self._remote_recovery_skipped.add(session.session_id)
+                except Exception as exc:
+                    log.warning("Could not apply remote Session Host recovery for %s (%s); "
+                                "holding it", session.session_id, type(exc).__name__)
+                    self._hold_inspected(existing, session.session_id)
         return recovered
 
     async def _try_reattach_live_host(self, session: Session) -> bool:
@@ -613,6 +565,7 @@ class _SessionHostRecoveryMixin:
         prompt drives the turn itself, and it avoids re-entering ``submit_prompt``
         from within a resume.
         """
+        self = cast("SessionManager", self)
         from .acquisition_launch_owner import require_unassociated_session
 
         require_unassociated_session(self, session, operation="Host reattachment")
@@ -621,10 +574,10 @@ class _SessionHostRecoveryMixin:
         if not session.acp_session_id:
             return False
         rec = self._host_index.get(session.session_id)
-        authority_v2 = bool(
+        authority_v2 = (
             rec is not None
             and getattr(rec, "boundary", "local") != "local"
-            and (getattr(rec, "extra", {}) or {}).get("remote_authority_v2")
+            and _authority_v2(rec)
         )
         if rec is None or authority_v2:
             await self._recover_remote_host_records(
@@ -669,9 +622,7 @@ class _SessionHostRecoveryMixin:
             age_seconds=(time.time() - rec.created_at) if rec.created_at else None,
             stale_reap_seconds=self._session_host_stale_reap_seconds,
         )
-        authority_v2 = (getattr(rec, "extra", {}) or {}).get(
-            "remote_authority_v2"
-        )
+        authority_v2 = _authority_v2(rec)
         if plan.disposition is not HostDisposition.REATTACH:
             if (
                 getattr(rec, "boundary", "local") != "local"
@@ -706,7 +657,7 @@ class _SessionHostRecoveryMixin:
             )
         return attached
 
-    @codespace_session_operation
+    @_codespace_operation
     async def _resume_via_new_remote_host(
         self,
         session: Session,
@@ -716,6 +667,7 @@ class _SessionHostRecoveryMixin:
         load_existing: bool = True,
     ) -> tuple[AcpClient, str] | None:
         """Replace a dead remote Host and load/create its ACP session."""
+        self = cast("SessionManager", self)
         target = session.target
         container_target = (
             target.container
@@ -775,9 +727,9 @@ class _SessionHostRecoveryMixin:
                 )
                 core = _core()
                 from .venue_plugins import prepare_venue_plugins
-                async def prepare_container_child(argv):
+                async def prepare_container_child(argv: list[str]) -> list[str]:
                     plugin_dirs = await prepare_venue_plugins(
-                        container_target, spawner.transport, remote_cwd,
+                        container_target, spawner.transport, cast(str, remote_cwd),
                         remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd,
                     )
                     return _container_remote_child_argv(
@@ -785,7 +737,7 @@ class _SessionHostRecoveryMixin:
                     )
                 spawner.prepare_child = prepare_container_child
                 tracker = ConnectTracker(
-                    session.event_log.append,
+                    session.event_log.append if session.event_log is not None else None,
                     session_id=session.session_id,
                 )
                 return await self._connect_via_session_host(
@@ -877,13 +829,13 @@ class _SessionHostRecoveryMixin:
             acp_command = cs_target["acp_command"]
             from .venue_plugins import prepare_venue_plugins
             from .session_host.codespace_transport import codespace_child_preparer
-            spawner.prepare_child = codespace_child_preparer(
+            spawner.prepare_child = codespace_child_preparer(  # type: ignore[no-untyped-call]
                 cs_target, spawner.transport, prelude=relay_prelude,
                 controller_cwd=controller_cwd, prepare_plugins=prepare_venue_plugins,
                 append_plugin_dirs=_append_plugin_dirs,
             )
             tracker = ConnectTracker(
-                session.event_log.append,
+                session.event_log.append if session.event_log is not None else None,
                 session_id=session.session_id,
             )
             return await self._connect_via_session_host(
@@ -917,6 +869,7 @@ class _SessionHostRecoveryMixin:
         availability: dict[str, bool],
     ) -> bool:
         """Check venue availability without SSH, once per CodeSpace per pass."""
+        self = cast("SessionManager", self)
         from .session_host.codespace_transport import (
             CodeSpaceTransport,
             parse_codespace_target,

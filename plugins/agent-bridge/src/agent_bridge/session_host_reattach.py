@@ -71,8 +71,10 @@ class _SessionHostReattachMixin:
             client_obj = session.client
             if client_obj is not None:
                 client_obj.mark_host_child_exited(exit_code)
-            self._reap_host_record(rec, f"Session Host child exited (code={exit_code})")
+            reaped = self._reap_if_current(rec, f"Session Host child exited (code={exit_code})")
             session.client = None
+            if not reaped:  # A replaced or unfenced launch keeps its status and record.
+                return
             session.status = SessionStatus.STOPPED
             self._db.update_session_status(rec.session_id, SessionStatus.STOPPED.value, time.time())
             if session.event_log:
@@ -151,15 +153,15 @@ class _SessionHostReattachMixin:
                 session.client = client
                 _settle_dead_child(child_exit_code)
                 return False
+            # A mesh SSH failure logs only its type: no far-side or ssh text.
+            mesh = getattr(rec, "boundary", "local") == "ssh"
             log.warning(
-                "Failed to reattach session %s to host pid=%s%s", rec.session_id, rec.host_pid,
-                "; pruning" if prune_on_fail else "", exc_info=True,
+                "Failed to reattach session %s to host pid=%s (%s)%s", rec.session_id,
+                rec.host_pid, type(exc).__name__, "; pruning" if prune_on_fail else "",
+                exc_info=not mesh,
             )
             if prune_on_fail and self._host_index is not None:
-                with contextlib.suppress(Exception):
-                    await self._drop_forward(rec.session_id)
-                with contextlib.suppress(Exception):
-                    self._host_index.remove(rec.session_id)
+                await self._prune_failed_reattach(rec)
             return False
 
         if send_resume and self._host_index is not None:
@@ -173,3 +175,31 @@ class _SessionHostReattachMixin:
             except Exception:
                 log.warning("Failed to send 'Resume' to reattached session %s", rec.session_id, exc_info=True)
         return True
+
+    async def _prune_failed_reattach(self, rec: Any) -> None:
+        """Prune the record of a failed reattach only while it is still that launch.
+
+        A replacement indexed meanwhile (by this or another bridge) keeps its
+        record, handles and target locks; only the handles installed for this
+        launch when the prune began are stopped.
+        """
+        self = cast("SessionManager", self)
+        from .session_manager import log
+
+        sid = rec.session_id
+        fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))
+
+        def release_targets() -> None:
+            self._release_container_lock(sid)
+            self._release_unprotected_codespace_lock(sid)
+            self._detach_launch_handles(sid, fwd, relays)
+
+        try:
+            retired = self._retire_index_launch(rec, apply=release_targets)
+        except Exception as exc:
+            log.warning("Could not prune Session Host record for %s (%s)", sid, type(exc).__name__)
+            return
+        if not retired:
+            return
+        with contextlib.suppress(Exception):
+            await self._stop_launch_handles(sid, fwd, relays)

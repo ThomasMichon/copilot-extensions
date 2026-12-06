@@ -1,0 +1,25 @@
+{
+  "comment": "Keep machine-mesh SSH forward and credential-relay diagnostics value-free. ssh-manager's LocalForward and SupervisedRelayForward gain an opt-in redact_diagnostics flag that withholds raw ssh stderr, destinations and argv from their logs and errors, and threads the same policy through create_ssh_subprocess into the Windows proxy broker (nested ProxyJump hops included) and its process and job watchers; with it set a launch failure raises a value-free RedactedSSHLaunchError naming only the exception type. The mesh SSH Session Host spawner, its default forward and forwards or relays rebuilt from ssh endpoints opt in, and a failed mesh relay start or reattach logs only its stage and exception type, without a traceback. CodeSpace and other callers keep their existing diagnostics.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

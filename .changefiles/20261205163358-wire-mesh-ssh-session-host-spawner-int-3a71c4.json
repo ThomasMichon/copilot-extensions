@@ -1,0 +1,9 @@
+{
+  "comment": "Add the far-side Session Host spawner for POSIX machine-mesh SSH targets and teach stop, liveness and startup recovery its ssh index records. Mesh Session Hosts are never signalled by PID: stop asks the Host to terminate itself over its nonce-authenticated connection and confirms exit with a read-only probe, a launch refuses to replace a Host that is not provably dead, and any uncertain far-side observation keeps the record and target ownership, refuses relaunch and sends nothing. A cached host bundle is reused only when its size and SHA-256 match, and a recorded endpoint is refused unless its destination, login user, port and HostName/Port/HostKeyAlias pins agree and it carries no second spelling of any option. Session start does not select this boundary yet.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
