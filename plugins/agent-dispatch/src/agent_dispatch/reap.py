@@ -138,21 +138,44 @@ def _install_marker(option: str) -> str | None:
     return value if sep and key == _INSTALL_MARKER else None
 
 
+def _is_absolute(path: str) -> bool:
+    return ntpath.isabs(path) or posixpath.isabs(path)
+
+
+def _is_procutil_root(path: str) -> bool:
+    """True for an existing root that procutil would accept for the bootstrap."""
+    child = os.path.join(path, "agent_procutil", "_daemon_instance_child.py")
+    return _is_absolute(path) and os.path.isfile(child)
+
+
 def _leased_launch_rest(toks: list[str], start: int) -> list[str] | None:
     """The launch arguments after a leased bootstrap beginning at ``start``.
 
     ``-c <bootstrap> <absolute procutil root> <original arguments>`` is how a
     leased launch is wrapped. The bootstrap must be the exact procutil program
-    (a single quoted token, or the same program split on whitespace by a
-    process listing) followed by an absolute root; anything else is ``None``.
+    followed by an absolute root; anything else is ``None``.
+
+    A quoted or exact argument vector carries the bootstrap as one token, so the
+    next token is the whole root. An unquoted process listing joins the vector
+    with spaces, which splits the bootstrap into words and leaves the root's
+    extent unknowable (``/tmp/site packages``, or a root that ends in words that
+    read like the launch). Only a root that really is a procutil import root
+    resolves it, and only when exactly one extent does.
     """
-    for pieces in ([_LEASED_BOOTSTRAP], _LEASED_BOOTSTRAP.split()):
-        end = start + len(pieces)
-        if toks[start:end] != pieces or end >= len(toks):
-            continue
-        if ntpath.isabs(toks[end]) or posixpath.isabs(toks[end]):
+    if toks[start:start + 1] == [_LEASED_BOOTSTRAP]:
+        end = start + 1
+        if end < len(toks) and _is_absolute(toks[end]):
             return toks[end + 1:]
-    return None
+        return None
+    words = _LEASED_BOOTSTRAP.split()
+    end = start + len(words)
+    if toks[start:end] != words:
+        return None
+    candidates = [
+        toks[stop:] for stop in range(end + 1, len(toks) + 1)
+        if _is_procutil_root(" ".join(toks[end:stop]))
+    ]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _parse_coordinator(cmdline: str) -> _CoordinatorLaunch | None:
@@ -320,7 +343,36 @@ def parse_win_output(text: str) -> list[CoordProc]:
     return procs
 
 
+def _iter_proc(proc_root: Path = Path("/proc")) -> list[CoordProc] | None:
+    """Coordinators read from ``<proc>/<pid>/cmdline``; ``None`` without procfs.
+
+    Unlike a ``ps`` listing, which joins the arguments with single spaces, the
+    NUL-separated vector keeps every argument boundary. The command line is
+    re-rendered quoted, so it splits back into the exact vector.
+    """
+    try:
+        names = [name for name in os.listdir(proc_root) if name.isdigit()]
+    except OSError:
+        return None
+    procs: list[CoordProc] = []
+    for name in names:
+        try:
+            raw = (proc_root / name / "cmdline").read_bytes()
+        except OSError:
+            continue  # exited meanwhile, or hidden from this user
+        if b"agent_dispatch" not in raw and b"agent-dispatch" not in raw:
+            continue
+        parts = (raw[:-1] if raw.endswith(b"\0") else raw).split(b"\0")
+        cmdline = shlex.join(os.fsdecode(part) for part in parts)
+        if is_coordinator_cmdline(cmdline):
+            procs.append(CoordProc(pid=int(name), cmdline=cmdline))
+    return procs
+
+
 def _iter_posix() -> list[CoordProc]:
+    procs = _iter_proc()
+    if procs is not None:
+        return procs
     argv = ["ps", "-eo", "pid=,args="]
     out = subprocess.run(  # noqa: S603 -- fixed argv, no shell; ps via PATH by design
         argv, capture_output=True, text=True, timeout=_ENUM_TIMEOUT_S, check=False,

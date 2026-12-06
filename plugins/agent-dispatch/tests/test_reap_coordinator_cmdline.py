@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -12,6 +13,7 @@ import pytest
 
 from agent_dispatch.reap import (
     CoordProc,
+    _iter_proc,
     coordinator_install_dir,
     is_coordinator_cmdline,
     reap_superseded_coordinators,
@@ -99,6 +101,77 @@ def test_recognizes_the_coordinator_behind_a_leased_bootstrap(
     assert not is_coordinator_cmdline(unrelated)
     other = render(_leased(sys.executable, "-m", "unrelated", "agent_dispatch", "serve", root=root))
     assert not is_coordinator_cmdline(other)
+
+
+def _procutil_root(parent: Path, name: str) -> Path:
+    root = parent / name
+    (root / "agent_procutil").mkdir(parents=True)
+    (root / "agent_procutil" / "_daemon_instance_child.py").write_text("")
+    return root
+
+
+# An argument vector rendered so it splits back exactly: the Windows command
+# line, or what /proc/<pid>/cmdline is turned into on POSIX.
+_EXACT = subprocess.list2cmdline if os.name == "nt" else shlex.join
+
+
+@pytest.mark.parametrize("render", [_EXACT, " ".join], ids=["exact", "listing"])
+def test_a_leased_root_containing_a_space_is_one_root(
+    tmp_path: Path, render: Callable[[list[str]], str],
+) -> None:
+    root = _procutil_root(tmp_path, "site packages")
+    argv = _leased(sys.executable, "-m", "agent_dispatch", "serve", "--port", "7", root=root)
+    assert is_coordinator_cmdline(render(argv))
+
+
+@pytest.mark.parametrize("render", [_EXACT, " ".join], ids=["exact", "listing"])
+def test_a_leased_root_that_reads_like_a_launch_does_not_make_a_coordinator(
+    tmp_path: Path, render: Callable[[list[str]], str],
+) -> None:
+    # The wrapped command is another module; only the root spells out a launch.
+    root = _procutil_root(tmp_path, "site-packages agent-dispatch serve")
+    argv = _leased(sys.executable, "-m", "unrelated", "serve", root=root)
+    assert not is_coordinator_cmdline(render(argv))
+
+
+def test_an_ambiguous_listing_of_a_leased_root_is_refused(tmp_path: Path) -> None:
+    _procutil_root(tmp_path, "site")
+    root = _procutil_root(tmp_path, "site packages")
+    argv = _leased(sys.executable, "-m", "agent_dispatch", "serve", root=root)
+    # ``<tmp>/site packages -m agent_dispatch serve`` could be either root, and a
+    # listing cannot say which; the exact vector still can.
+    assert not is_coordinator_cmdline(" ".join(argv))
+    assert is_coordinator_cmdline(_EXACT(argv))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="procfs is POSIX-only")
+def test_proc_census_preserves_argument_boundaries(tmp_path: Path) -> None:
+    root = _procutil_root(tmp_path, "site packages")
+    wrapped = _leased(sys.executable, "-m", "agent_dispatch", "serve", root=root)
+    lookalike = _leased(
+        sys.executable, "-m", "unrelated", "serve",
+        root=_procutil_root(tmp_path, "site-packages agent-dispatch serve"),
+    )
+    proc = tmp_path / "proc"
+    for pid, argv in {
+        "10": wrapped,
+        "11": lookalike,
+        "12": [sys.executable, "-m", "agent_dispatch", "serve"],
+        "13": [sys.executable, "-m", "agent_dispatch", "supervise", "serve"],
+        "14": [],
+    }.items():
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cmdline").write_bytes(
+            b"".join(os.fsencode(arg) + b"\0" for arg in argv)
+        )
+    (proc / "self").mkdir()
+    (proc / "15").mkdir()  # exited between listing and reading
+
+    procs = _iter_proc(proc)
+
+    assert procs is not None
+    assert sorted(p.pid for p in procs) == [10, 12]
+    assert _iter_proc(tmp_path / "missing") is None
 
 
 def test_only_the_exact_leased_bootstrap_is_accepted() -> None:
