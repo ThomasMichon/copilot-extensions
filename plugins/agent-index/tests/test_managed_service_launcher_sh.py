@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import venv
+from typing import cast
 
 import pytest
 
@@ -33,7 +34,10 @@ def _function(name: str) -> str:
 def _json_output(stdout: str) -> dict[str, object]:
     lines = [line for line in stdout.splitlines() if line.lstrip().startswith("{")]
     assert lines, "launcher did not emit a JSON object"
-    return json.loads(lines[-1])
+    value = json.loads(lines[-1])
+    assert isinstance(value, dict)
+    assert all(isinstance(key, str) for key in value)
+    return cast(dict[str, object], value)
 
 
 @pytest.fixture
@@ -343,7 +347,9 @@ def test_publication_finds_private_uv_without_path_uv(ingress: Ingress, mode: st
     (root / "current-version").write_text("1.0.0\n")
     result = _launch(root, mode, environment)
     assert result.returncode == 23, result.stdout + result.stderr
-    assert _json_output(result.stdout)["args"][0] == (
+    arguments = _json_output(result.stdout)["args"]
+    assert isinstance(arguments, list) and arguments
+    assert arguments[0] == (
         "start" if mode == "service" else "engine"
     )
     assert result.stderr == "application stderr\n"
