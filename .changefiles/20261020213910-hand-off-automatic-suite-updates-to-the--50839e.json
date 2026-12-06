@@ -1,0 +1,9 @@
+{
+  "comment": "Add a read-only Windows scheduled-task query compiler with literal-only identities, quote-safe data encoding, malformed definition and actual trigger evidence without changing scheduler consumers",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
