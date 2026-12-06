@@ -584,8 +584,10 @@ def test_the_session_census_is_empty_only_after_two_agreeing_complete_scans(
     assert _census(scans) == expected
 
 
-def _proc_line(options: str, mount_point: str = "/proc", fstype: str = "proc") -> str:
-    return f"25 1 0:22 / {mount_point} rw,nosuid shared:13 - {fstype} proc {options}"
+def _proc_line(
+    options: str, mount_point: str = "/proc", fstype: str = "proc", root: str = "/",
+) -> str:
+    return f"25 1 0:22 {root} {mount_point} rw,nosuid shared:13 - {fstype} proc {options}"
 
 
 _SYSFS = "24 1 0:21 / /sys rw shared:7 - sysfs sysfs rw"
@@ -685,8 +687,21 @@ _BINFMT = _proc_line("rw", mount_point="/proc/sys/fs/binfmt_misc", fstype="binfm
                  {}, _UNREADABLE_VIEW, id="mount-over-a-pid-file"),
     pytest.param([_proc_line("rw"), "garbled line"], {}, _UNREADABLE_VIEW, id="malformed-line"),
     # The boot id is read from /proc too: only proc may sit on its path.
-    pytest.param([_proc_line("rw"), _proc_line("ro", mount_point="/proc/sys")], {}, _GONE,
-                 id="proc-sys-read-only-rebind"),
+    pytest.param([_proc_line("rw"), _proc_line("ro", mount_point="/proc/sys", root="/sys")],
+                 {}, _GONE, id="proc-sys-read-only-rebind"),
+    pytest.param([_proc_line("rw"), _proc_line("ro", mount_point=_BOOT_ID,
+                                               root=_BOOT_ID[len("/proc"):])],
+                 {}, _GONE, id="boot-id-read-only-rebind"),
+    # A proc bind of another proc path still has type proc: its root gives it away.
+    pytest.param([_proc_line("rw"), _proc_line("ro", mount_point=_BOOT_ID,
+                                               root="/sys/kernel/random/uuid")],
+                 {}, _UNREADABLE_VIEW, id="proc-uuid-bound-over-boot-id"),
+    pytest.param([_proc_line("rw"), _proc_line("ro", mount_point="/proc/sys", root="/")],
+                 {}, _UNREADABLE_VIEW, id="proc-root-bound-over-proc-sys"),
+    pytest.param([_proc_line("rw", root="/sys")], {}, _UNREADABLE_VIEW,
+                 id="proc-subtree-bound-at-proc"),
+    pytest.param([_proc_line("rw"), _proc_line("rw", mount_point="/proc/77", root="/1")],
+                 {}, _UNREADABLE_VIEW, id="proc-bound-over-a-pid"),
     pytest.param([_proc_line("rw"), _proc_line("rw", mount_point="/proc/sys", fstype="tmpfs")],
                  {}, _UNREADABLE_VIEW, id="tmpfs-over-proc-sys"),
     pytest.param([_proc_line("rw"), _proc_line("ro", mount_point=_BOOT_ID, fstype="tmpfs")],

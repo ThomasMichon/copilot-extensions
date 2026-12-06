@@ -151,11 +151,13 @@ def census(leader):
 #: The far side does not try to prove an exemption: the kernel's group and
 #: ptrace checks depend on capabilities and on user-namespace id mappings that
 #: it cannot verify. ``/proc/self/mountinfo`` lists mounts in creation order,
-#: not stacking order, so any such mount at ``/proc`` filters the view. A
-#: non-``proc`` mount at ``/proc``, over a ``/proc/<pid>`` path or over the boot
-#: id's path may mask the evidence, and a ``/proc`` whose ``NSpid`` for this observer is not just its
-#: own pid belongs to another pid namespace; both are unreadable evidence, as
-#: is an unreadable or malformed table or no mount at ``/proc``.
+#: not stacking order, so any such mount at ``/proc`` filters the view.
+#: Unreadable evidence: any mount over a ``/proc/<pid>`` path; a mount at
+#: ``/proc`` or over the boot id's path that is not ``proc`` exposing that same
+#: path (its mountinfo root is the covered path, ``/`` for ``/proc`` itself),
+#: such as a ``proc`` bind of another file; a ``/proc`` from another pid
+#: namespace (this observer's ``NSpid`` is not just its own pid); and an
+#: unreadable or malformed table or no mount at ``/proc``.
 _VERDICT = """
 BOOT_ID = "/proc/sys/kernel/random/boot_id"
 
@@ -180,10 +182,14 @@ def procfs_view():
         if not separator or len(mount) < 5 or len(source) < 3:
             return UNREADABLE
         point = mount[4]
-        if point.startswith("/proc/") and point[6:].split("/")[0].isdigit():
+        if point != "/proc" and not point.startswith("/proc/"):
+            continue
+        covered = point[len("/proc"):]
+        if covered[1:].split("/")[0].isdigit():
             return UNREADABLE
-        masks_boot = (BOOT_ID + "/").startswith(point + "/")
-        if masks_boot and source[0] != "proc":
+        if point != "/proc" and not (BOOT_ID + "/").startswith(point + "/"):
+            continue
+        if source[0] != "proc" or mount[3] != (covered or "/"):
             return UNREADABLE
         if point != "/proc":
             continue

@@ -1311,10 +1311,12 @@ processes, so a member that changed its uid would be missed. Any such mount
 at `/proc` keeps the stop pending, whoever observes it: the kernel's
 exemptions depend on capabilities and on user-namespace id mappings that the
 far side cannot verify, and `/proc/self/mountinfo` lists mounts in creation
-order rather than stacking order. A non-`proc` mount at `/proc`, over a
-`/proc/<pid>` path or over the boot id's path, or a `/proc` from another pid
-namespace (`NSpid` is not just the observer's own pid) is unreadable
-evidence. A live Host is still asked to stop whatever the view.
+order rather than stacking order. Any mount over a `/proc/<pid>` path, a
+mount at `/proc` or over the boot id's path that is not `proc` exposing that
+same path (its mountinfo root is the covered path, `/` for `/proc`), or a
+`/proc` from another pid namespace (`NSpid` is not just the observer's own
+pid) is unreadable evidence. A live Host is still asked to stop whatever the
+view.
 Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
 exact record or abort the launch. Every other outcome is unconfirmed: a
 refused attach, a Host that does not exit, a survivor, a census that does not
