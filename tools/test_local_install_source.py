@@ -1086,6 +1086,7 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
     (source / "unselected-only.txt").write_text("not a build input")
     for relative in (
         "libs/versioned-runtime", "libs/installer-engine", "libs/agent-procutil/src/agent_procutil",
+        "fleet-manager/src/fleet_manager",
     ):
         resource = source / relative
         resource.mkdir(parents=True)
@@ -1108,7 +1109,7 @@ def test_suite_build_preserves_roster_versions_and_uses_one_toolchain(
             else ".marketplace/example-worker" if key == "example-worker" else "plugins/" + component
         )
         payload = source / relative
-        payload.mkdir(parents=True)
+        payload.mkdir(parents=True, exist_ok=True)
         name = (
             "copilot-extensions-worktree-manager" if component == "worktree-manager"
             else "agent-index-engine" if component == "index-engine" else component
@@ -1660,7 +1661,8 @@ def test_complete_application_reuse_revalidates_outputs_without_constructing(
         elif fault == "unreadable-config":
             open_file = Path.open
             def unavailable(path: Path, *args: Any, **kwargs: Any) -> Any:
-                if path == config:
+                # Windows retained paths use the extended `\\?\` spelling, which never equals `config`.
+                if os.path.normcase(str(path).removeprefix("\\\\?\\")) == os.path.normcase(str(config)):
                     raise PermissionError("fixture configuration is unreadable")
                 return open_file(path, *args, **kwargs)
             monkeypatch.setattr(Path, "open", unavailable)
@@ -2631,9 +2633,15 @@ def prepare_native_source_inputs(tmp_path: Path, request: pytest.FixtureRequest)
         "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_source.py",
         "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
         "versioned_runtime_construction.py", "versioned_runtime_publication.py",
+        "versioned_runtime_cache.py",
     ):
         if not standalone:
             shutil.copyfile(root / "libs" / "versioned-runtime" / name, scripts / name)
+    if not standalone:
+        shutil.copyfile(
+            root / "libs" / "installation-context" / "daemon_instance_runtime.pyz",
+            scripts / "daemon_instance_runtime.pyz",
+        )
     if not standalone and (not isinstance(options, dict) or options.get("legacy_bootstrap", True)):
         shutil.copyfile(
             root / "libs" / "installer-engine" / "runtime_launcher.py",
