@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import stat
@@ -43,6 +44,32 @@ def _refuse_links(name: str, paths: Iterable[Path]) -> None:
         info = current.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError(f"published application {name} must not contain links: {current}")
+
+
+def _refuse_uncovered(name: str, application: Path, owner: Any) -> None:
+    """Refuse what the assembly digest skips, so a verified digest covers the whole application.
+
+    The digest walks every file except generated and cache names, bytecode, the identity file
+    and a root provenance sidecar. A published application carries none of them; copying one
+    would put bytes in the adopted project that no digest vouches for.
+    """
+    for directory, directories, files in os.walk(application):
+        current = Path(directory)
+        project_root = (current / "pyproject.toml").is_file()
+        uncovered = [
+            current / entry for entry in directories
+            if entry in owner._GENERATED or entry.endswith(".egg-info")
+            or (project_root and entry in ("build", "dist"))
+        ] + [
+            current / entry for entry in files
+            if entry.endswith((".pyc", ".pyo"))
+            or (current == application and entry == "snapshot-provenance.json")
+        ]
+        if uncovered:
+            raise ValueError(
+                f"published application {name} carries content outside its source identity: "
+                f"{min(uncovered).relative_to(application).as_posix()}"
+            )
 
 
 def bind(root: Path, source: Path, name: str, source_commit: str, source_tree: str) -> str:
@@ -87,8 +114,17 @@ def bind(root: Path, source: Path, name: str, source_commit: str, source_tree: s
     return f"OK   {target} (source-qualified application identity)"
 
 
-def adopt(root: Path, project: Path, name: str, *, source_commit: str, source_tree: str) -> None:
-    """Replace ``project`` with the published ``apps/<name>`` after proving its identity."""
+def adopt(
+    root: Path, project: Path, name: str, *, source_commit: str, source_tree: str, bound: bool = True,
+) -> None:
+    """Replace ``project`` with the published ``apps/<name>`` after proving its identity.
+
+    The application must be byte-exact to its own digest and carry nothing the digest skips.
+    ``bound=False`` skips only the check that it is bound to this composed source: a finalized
+    Main carries the application bound to the promotion that produced it, and the caller then
+    rebinds those same bytes to Main's commit. That is safe because the digest verified here
+    covers the complete application, so the rebinding recomputes the identical digest.
+    """
     application = root / "apps" / name
     if not application.is_dir():
         raise ValueError(f"declared application {name} is not published")
@@ -96,6 +132,7 @@ def adopt(root: Path, project: Path, name: str, *, source_commit: str, source_tr
     chain = (root.joinpath(*parts[:count]) for count in range(1, len(parts) + 1))
     _refuse_links(name, (application, *application.rglob("*"), *chain))
     owner, fingerprints = _identity_owner()
+    _refuse_uncovered(name, application, owner)
     try:
         version = tomllib.loads(
             (application / "pyproject.toml").read_text(encoding="utf-8")
@@ -108,7 +145,7 @@ def adopt(root: Path, project: Path, name: str, *, source_commit: str, source_tr
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"published application {name} has no valid source identity: {error}") from error
-    if (identity.source_commit, identity.source_tree) != (source_commit, source_tree):
+    if bound and (identity.source_commit, identity.source_tree) != (source_commit, source_tree):
         raise ValueError(f"published application {name} is bound to another source")
     if digest != identity.assembly_hash:
         raise ValueError(f"published application {name} does not match its source identity")

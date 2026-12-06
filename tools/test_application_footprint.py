@@ -236,10 +236,11 @@ def test_invalid_prepared_application_never_publishes_a_footprint(
 
 @pytest.mark.parametrize("branch", ["dev", "main"])
 @pytest.mark.parametrize("explicit_source", [False, True])
+@pytest.mark.parametrize("published", [False, True])
 def test_cli_delegates_the_exact_source_and_one_budget_to_canonical_preparation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     prepared: tuple[Path, Path, list[str]], capsys: pytest.CaptureFixture[str],
-    branch: str, explicit_source: bool,
+    branch: str, explicit_source: bool, published: bool,
 ) -> None:
     import local_install_source
 
@@ -260,9 +261,11 @@ def test_cli_delegates_the_exact_source_and_one_budget_to_canonical_preparation(
         "--source-checkout", str(tmp_path), "--source-commit", "a" * 40,
         "--main-head", "b" * 40, "--branch", branch, "--output", str(output), "--timeout", "30",
         *(["--source-descriptor", json.dumps(descriptor)] if explicit_source else []),
+        *(["--published-applications"] if published else []),
     ]) == 0
     assert seen[0]["components"] == ("worktree-manager",)
     assert seen[0]["branch"] == branch
+    assert seen[0]["published_applications"] is published
     assert seen[0]["uv"] == shutil.which("uv")
     assert seen[0].get("source_descriptor") == (descriptor if explicit_source else None)
     assert 0 < seen[0]["deadline"] - time.monotonic() <= 30
@@ -417,6 +420,143 @@ def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
     assert seen == ["compose", "build", "profile", "settled"]
     assert json.loads((output / "applications.json").read_text()) == {"fixture": True}
     assert (repository / "input.txt").read_text() == "unselected dirty bytes\n"
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_frozen_preparation_discards_its_output_only_when_published_applications_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen_repo: tuple[Path, str, str],
+    published: bool,
+) -> None:
+    import local_install_source as preparation
+
+    repository, dev, commit = frozen_repo
+    output = tmp_path / "prepared"
+
+    def compose(repo: Path, selected: str, main: str, built: Path, **options: Any) -> dict[str, Any]:
+        assert options.get("published_applications", False) is published
+        built.mkdir(parents=True)
+        (built / "partial.txt").write_text("partial")
+        raise ValueError("application 'worktree-manager' is not published in the promoted tree")
+
+    monkeypatch.setattr(preparation, "compose", compose)
+    with pytest.raises(ValueError, match="is not published"):
+        footprint.prepare_frozen(
+            repository, commit, dev, dev, output, uv="fixture-uv",
+            deadline=time.monotonic() + 60, published_applications=published,
+        )
+    assert output.exists() is not published
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_frozen_roster_refusal_discards_the_created_output_for_published_applications(
+    tmp_path: Path, frozen_repo: tuple[Path, str, str], published: bool,
+) -> None:
+    repository, dev, commit = frozen_repo
+    output = tmp_path / "prepared"
+    with pytest.raises(ValueError, match="Invalid frozen application roster"):
+        footprint.prepare_frozen(
+            repository, commit, dev, dev, output, uv="fixture-uv", deadline=time.monotonic() + 60,
+            components=("worktree-manager", "worktree-manager"), published_applications=published,
+        )
+    assert output.exists() is not published
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_unconfirmed_native_cleanup_keeps_the_failed_output_and_its_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chained: bool,
+) -> None:
+    import source_preparation_process as processes
+
+    class Unsettled(Exception):
+        pass
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("an unsettled preparation output must not be removed")
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+    (output / "worker-output.txt").write_text("may still be written")
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda _name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=forbidden),
+    )
+    cleanup = Unsettled("cleanup unconfirmed")
+    with pytest.raises(Exception) as caught:
+        with processes.discard_on_failure(output, enabled=True):
+            if chained:
+                raise ValueError("preparation failed") from cleanup
+            raise cleanup
+    assert caught.value is cleanup or caught.value.__cause__ is cleanup
+    assert (output / "worker-output.txt").exists()
+
+
+def test_unconfirmed_cleanup_held_as_the_context_is_not_hidden_by_an_unrelated_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import source_preparation_process as processes
+
+    class Unsettled(Exception):
+        pass
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("an unsettled preparation output must not be removed")
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda _name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=forbidden),
+    )
+    with pytest.raises(RuntimeError):
+        with processes.discard_on_failure(output, enabled=True):
+            try:
+                raise Unsettled("cleanup unconfirmed")
+            except Unsettled:
+                raise RuntimeError("preparation failed") from ValueError("unrelated cause")
+    assert output.exists()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_export_failure_discards_the_prepared_output_only_for_published_applications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    output = tmp_path / "prepared"
+    output.mkdir()
+
+    def export(snapshots: dict[str, Path], destination: Path, **options: Any) -> Path:
+        assert destination == output / "footprint"
+        destination.mkdir()
+        (destination / "partial.txt").write_text("partial")
+        raise ValueError("export validation failed")
+
+    monkeypatch.setattr(footprint, "export", export)
+    with pytest.raises(ValueError, match="export validation failed"):
+        footprint.export_prepared(
+            {"worktree-manager": str(tmp_path)}, output, published_applications=published, deadline=time.monotonic() + 30,
+        )
+    assert output.exists() is not published
+
+
+def test_incomplete_discard_of_a_failed_output_is_reported_with_its_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import source_preparation_process as processes
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+
+    class Unsettled(Exception):
+        pass
+
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=lambda *a, **k: False),
+    )
+    with pytest.raises(OSError, match="remains at") as error:
+        with processes.discard_on_failure(output, enabled=True):
+            raise ValueError("preparation failed")
+    assert str(output) in str(error.value)
+    assert isinstance(error.value.__cause__, ValueError)
 
 
 def test_export_returns_normalized_directly_consumable_path(

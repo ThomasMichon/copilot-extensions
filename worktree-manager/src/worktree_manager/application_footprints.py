@@ -232,25 +232,38 @@ def plan(
     return tuple(applications[name] for name in ordered if name in wanted)
 
 
-def _require_opt_in() -> None:
-    """Source-form apps/<app> are Stage 1: a profile opts in with install-footprint=new."""
-    directory = Path.home() / ".copilot-extensions"
-    path = directory / "install-footprint"
+def _selector_path() -> Path:
+    return Path.home() / ".copilot-extensions" / "install-footprint"
+
+
+def install_footprint() -> str:
+    """The profile's install-footprint selector: ``legacy`` unless it opts in with ``new``.
+
+    A missing file selects ``legacy``; anything but exactly ``new`` or ``legacy`` (with an
+    optional newline) is refused rather than guessed.
+    """
+    path = _selector_path()
     try:
-        _ordinary(directory)
+        _ordinary(path.parent)
         value = _read(path, limit=9, label="install footprint selector")
     except FileNotFoundError:
         value = b"legacy"
     if value in (b"new", b"new\n", b"new\r\n"):
-        return
+        return "new"
     if value in (b"legacy", b"legacy\n", b"legacy\r\n"):
-        raise ValueError(
-            "source-form application installation is opt-in: write 'new' to "
-            f"{path} (the legacy installation remains the default)"
-        )
+        return "legacy"
     raise ValueError(
         f"invalid install footprint selector {path}: expected 'new' or 'legacy', found {value!r}"
     )
+
+
+def _require_opt_in() -> None:
+    """Source-form apps/<app> are Stage 1: a profile opts in with install-footprint=new."""
+    if install_footprint() != "new":
+        raise ValueError(
+            "source-form application installation is opt-in: write 'new' to "
+            f"{_selector_path()} (the legacy installation remains the default)"
+        )
 
 
 def plan_source(

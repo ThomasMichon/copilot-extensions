@@ -964,18 +964,22 @@ def promotion_outputs(root: Path) -> tuple[str, ...]:
     )
 
 
-def adopt_published(root: Path, project: Path, *, source_commit: str, source_tree: str) -> str | None:
+def adopt_published(
+    root: Path, project: Path, *, source_commit: str, source_tree: str, bound: bool = True,
+) -> str | None:
     """Make a declared project of a private composed tree its published application.
 
     Promotion published ``apps/<name>`` and bound it to the composed source. The project
     directory is replaced by exactly those bytes so every later build, assembly digest and
     profile reads the published application, never a second copy of its source. A project that
     has not opted in is left alone; an opted-in one whose application is missing, linked, bound
-    to another source or not byte-exact to its own digest fails closed.
+    to another source or not byte-exact to its own digest fails closed. A finalized Main carries
+    the application bound to the promotion source that produced it, so it passes ``bound=False``
+    to skip only that source binding; every other check still holds.
     """
     root = root.absolute()
     name = next((name for source, name in _declared(root) if source == project.absolute()), None)
     if name is None:
         return None
-    published.adopt(root, project, name, source_commit=source_commit, source_tree=source_tree)
+    published.adopt(root, project, name, source_commit=source_commit, source_tree=source_tree, bound=bound)
     return name
