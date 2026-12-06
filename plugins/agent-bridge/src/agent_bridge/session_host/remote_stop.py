@@ -146,11 +146,15 @@ def census(leader):
 #: check can be exercised directly. An empty census proves the session empty
 #: only when this observer sees every process: a ``proc`` mount with
 #: ``hidepid`` (other than ``0``/``off``) omits other users' pids from the
-#: listing, so a member that changed its uid would be missed. Such a view is
-#: trusted only for root or a member of the mount's exempt ``gid``; otherwise
-#: the verdict is pending. The mount at ``/proc`` listed last in
-#: ``/proc/self/mountinfo`` is the one in effect; an unreadable table, or none
-#: at ``/proc``, is unreadable evidence.
+#: listing, so a member that changed its uid would be missed. The trusted
+#: exemption mirrors Linux's ``has_pid_permissions()``: for ``hidepid`` ``1``
+#: or ``2`` (``noaccess``/``invisible``) an observer whose effective or
+#: supplementary groups include the mount's ``gid`` (``0`` when the table
+#: names none) sees every process. Every other filtered view -- including
+#: ``4``/``ptraceable``, which ignores the group, and root, whose visibility
+#: depends on ``CAP_SYS_PTRACE`` -- leaves the verdict pending. The mount at
+#: ``/proc`` listed last in ``/proc/self/mountinfo`` is the one in effect; an
+#: unreadable table, or none at ``/proc``, is unreadable evidence.
 _VERDICT = """
 
 def procfs_view():
@@ -172,10 +176,13 @@ def procfs_view():
     values = dict(
         option.partition("=")[::2] for option in options.split(",")
     )
-    if values.get("hidepid", "0") in ("0", "off"):
+    hidepid = values.get("hidepid", "off")
+    if hidepid in ("0", "off"):
         return "full"
-    if os.geteuid() == 0 or values.get("gid") in {str(gid) for gid in os.getgroups()}:
-        return "full"
+    if hidepid in ("1", "2", "noaccess", "invisible"):
+        groups = {str(gid) for gid in [os.getegid()] + os.getgroups()}
+        if values.get("gid", "0") in groups:
+            return "full"
     return "filtered"
 
 

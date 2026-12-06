@@ -592,7 +592,8 @@ _SYSFS = "24 1 0:21 / /sys rw shared:7 - sysfs sysfs rw"
 
 
 def _settled(
-    outcome: str, mountinfo: Any, *, euid: int = 1000, groups: tuple[int, ...] = (1000,),
+    outcome: str, mountinfo: Any, *, euid: int = 1000, egid: int = 1000,
+    groups: tuple[int, ...] = (1000,),
 ) -> tuple[str, str]:
     """Turn a census outcome into a verdict through the far-side ``settled``.
 
@@ -615,7 +616,9 @@ def _settled(
 
     namespace: dict[str, Any] = {
         "open": lambda path, encoding: _Handle(path),
-        "os": SimpleNamespace(geteuid=lambda: euid, getgroups=lambda: list(groups)),
+        "os": SimpleNamespace(
+            geteuid=lambda: euid, getegid=lambda: egid, getgroups=lambda: list(groups),
+        ),
         "UNREADABLE": "unreadable",
     }
     exec(remote_stop._VERDICT, namespace)
@@ -635,10 +638,27 @@ _UNREADABLE_VIEW = ("pending", "process evidence unreadable")
     pytest.param([_proc_line("rw,hidepid=2")], {}, _FILTERED, id="hidepid-2"),
     pytest.param([_proc_line("rw,hidepid=invisible")], {}, _FILTERED, id="hidepid-invisible"),
     pytest.param([_proc_line("rw,hidepid=1")], {}, _FILTERED, id="hidepid-1"),
-    pytest.param([_proc_line("rw,hidepid=2")], {"euid": 0}, _GONE, id="root-sees-all"),
-    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {"groups": (1000, 27)}, _GONE,
-                 id="exempt-gid-member"),
+    pytest.param([_proc_line("rw,hidepid=noaccess")], {}, _FILTERED, id="hidepid-noaccess"),
+    pytest.param([_proc_line("rw,hidepid=unknown")], {"egid": 0}, _FILTERED,
+                 id="unknown-mode"),
+    # Root's visibility depends on CAP_SYS_PTRACE, so euid 0 alone proves nothing.
+    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {"euid": 0, "egid": 0, "groups": (0,)},
+                 _FILTERED, id="capability-restricted-root"),
+    # With no gid= in the table, the kernel's exempt group is gid 0.
+    pytest.param([_proc_line("rw,hidepid=2")], {"euid": 0, "egid": 0, "groups": (0,)}, _GONE,
+                 id="default-gid-0-member"),
+    pytest.param([_proc_line("rw,hidepid=invisible,gid=27")], {"groups": (1000, 27)}, _GONE,
+                 id="exempt-gid-supplementary"),
+    pytest.param([_proc_line("rw,hidepid=2,gid=27")], {"egid": 27, "groups": ()}, _GONE,
+                 id="exempt-gid-primary"),
+    pytest.param([_proc_line("rw,hidepid=noaccess,gid=27")], {"groups": (27,)}, _GONE,
+                 id="exempt-gid-noaccess"),
     pytest.param([_proc_line("rw,hidepid=2,gid=27")], {}, _FILTERED, id="exempt-gid-non-member"),
+    # ptraceable ignores the group: only a ptrace check, which cannot be proven here.
+    pytest.param([_proc_line("rw,hidepid=4,gid=27")], {"egid": 27, "groups": (27,)},
+                 _FILTERED, id="ptraceable-ignores-gid"),
+    pytest.param([_proc_line("rw,hidepid=ptraceable")], {"euid": 0, "egid": 0, "groups": (0,)},
+                 _FILTERED, id="ptraceable-root"),
     pytest.param([_proc_line("rw"), _proc_line("rw,hidepid=2")], {}, _FILTERED,
                  id="last-proc-mount-wins"),
     pytest.param([_proc_line("rw,hidepid=2"), _proc_line("rw")], {}, _GONE,
