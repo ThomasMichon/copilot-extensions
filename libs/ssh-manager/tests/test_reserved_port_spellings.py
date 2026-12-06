@@ -8,6 +8,7 @@ import socket
 import subprocess
 
 import pytest
+from agent_procutil import no_window_kwargs
 
 from ssh_manager.forward_ownership import owned_forward_args, reserved_remote_ports
 
@@ -96,6 +97,7 @@ def test_listener_matches_openssh() -> None:
         result = subprocess.run(
             ["ssh", "-F", "none", "-G", "-R", spec, "peer.invalid"],
             capture_output=True, text=True, timeout=10, check=False,
+            **no_window_kwargs(),
         )
         if result.returncode != 0:
             continue
