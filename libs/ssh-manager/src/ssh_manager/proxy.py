@@ -42,8 +42,8 @@ from .redaction import (
     RedactedSSHLaunchError as RedactedSSHLaunchError,
     await_task,
     error_type_name,
+    isolated_call,
     redacted_body,
-    redacted_call,
     retrieve_outcome,
     withheld_launch_program,
 )
@@ -477,15 +477,11 @@ async def create_ssh_subprocess(
     included -- and its watchers log exit codes and exception type names
     only, never proxy stderr, profile, destination or traceback.
     """
-    if not redact_diagnostics:
-        return await _launch_ssh(args, config, kwargs, redact=False)
-    # Its own task: an exception the caller is handling must not become the
-    # implicit context of a failure inside the launch, which agent-procutil's
-    # Job helpers log with its traceback.
-    launch = asyncio.ensure_future(redacted_body(
-        True, "launch", partial(_launch_ssh, args, config, kwargs, redact=True),
-    ))
-    return await redacted_call(True, "launch", launch, redacted=RedactedSSHLaunchError)
+    return await isolated_call(
+        redact_diagnostics, "launch",
+        partial(_launch_ssh, args, config, kwargs, redact=redact_diagnostics),
+        redacted=RedactedSSHLaunchError,
+    )
 
 
 async def _spawn_owned(

@@ -111,6 +111,46 @@ async def _redacted_task_body(
     return await redacted_call(True, stage, body(), passthrough=passthrough)
 
 
+async def isolated_call(
+    enabled: bool,
+    stage: str,
+    body: Callable[[], Coroutine[Any, Any, _T]],
+    *,
+    passthrough: tuple[type[Exception], ...] = (),
+    redacted: Callable[[str], RedactedSSHConnectionError] | None = None,
+) -> _T:
+    """``await body()``; under the policy, in its own task with a value-free exit.
+
+    A coroutine awaited in the caller's task treats the exception the caller
+    is handling as the implicit context of anything raised inside it, and
+    agent-procutil logs some of those failures (Job assignment, resume and
+    close) with their traceback. Under the policy the body therefore runs in a
+    fresh task, which starts with no handled exception; cancelling the caller
+    cancels that task. With the policy off this is ``await body()``.
+    """
+    if not enabled:
+        return await body()
+    task = asyncio.ensure_future(_redacted_task_body(stage, body, passthrough))
+    # Wait, then read the finished task, rather than ``await task``: a failure
+    # delivered by awaiting a pending task is thrown back up the awaiting
+    # coroutines, and CPython chains each frame's handled exception onto it as
+    # it passes. Waking from wait() resumes normally. Cancelling the caller
+    # cancels the task and still waits for it to settle, as ``await task`` does.
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not task.cancel():
+                # Already finished: as with ``await task``, the caller's own
+                # cancellation wins; the outcome, already value-free, is dropped.
+                if not task.cancelled():
+                    task.exception()
+                raise
+    return await redacted_call(
+        True, stage, task, passthrough=passthrough, redacted=redacted,
+    )
+
+
 async def redacted_call(
     enabled: bool,
     stage: str,
@@ -183,7 +223,7 @@ def redacted_exit(
 ) -> Callable[
     [Callable[..., Coroutine[Any, Any, _T]]], Callable[..., Coroutine[Any, Any, _T]]
 ]:
-    """Route an async method's exit through :func:`redacted_call`.
+    """Run an async method through :func:`isolated_call`.
 
     The policy is the instance's ``_redact`` flag, read per call.
     """
@@ -193,9 +233,9 @@ def redacted_exit(
     ) -> Callable[..., Coroutine[Any, Any, _T]]:
         @functools.wraps(method)
         async def wrapper(self: Any, *args: Any, **kwargs: Any) -> _T:
-            return await redacted_call(
+            return await isolated_call(
                 bool(getattr(self, "_redact", False)), stage,
-                method(self, *args, **kwargs), passthrough=passthrough,
+                functools.partial(method, self, *args, **kwargs), passthrough=passthrough,
             )
 
         return wrapper
@@ -259,8 +299,9 @@ class _LaunchProgramRedactor(logging.Filter):
 
     With loop debugging on, asyncio logs ``execute program '<path>'`` for every
     subprocess it starts. Only a record whose text contains a program being
-    launched under the policy at that moment is rewritten, with the program
-    replaced; every other record passes through unchanged.
+    launched under the policy at that moment is rewritten, each span naming
+    one (quotes included) replaced by ``<redacted>``; every other record
+    passes through unchanged.
     """
 
     def __init__(self) -> None:
@@ -289,14 +330,43 @@ class _LaunchProgramRedactor(logging.Filter):
             message = record.getMessage()
         except Exception:  # noqa: BLE001 - a malformed record is left to its handler
             return True
-        rewritten = message
-        for program in programs:
-            rewritten = rewritten.replace(repr(program), repr(_WITHHELD_PROGRAM))
-            rewritten = rewritten.replace(program, _WITHHELD_PROGRAM)
+        rewritten = _withhold_spans(message, programs)
         if rewritten != message:
             record.msg = rewritten
             record.args = None
         return True
+
+
+def _withhold_spans(message: str, programs: tuple[str, ...]) -> str:
+    """``message`` with every span naming a held program replaced once.
+
+    Every occurrence of each program, quoted (``repr``) or bare, is located in
+    the original text first and overlapping spans are merged, so one held
+    program that is part of another can never leave a partly rewritten,
+    still-readable remainder.
+    """
+    spans: list[tuple[int, int]] = []
+    for form in {text for program in programs for text in (repr(program), program)}:
+        start = message.find(form)
+        while start != -1:
+            spans.append((start, start + len(form)))
+            start = message.find(form, start + 1)
+    if not spans:
+        return message
+    spans.sort()
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    parts: list[str] = []
+    position = 0
+    for start, end in merged:
+        parts.extend((message[position:start], _WITHHELD_PROGRAM))
+        position = end
+    parts.append(message[position:])
+    return "".join(parts)
 
 
 _LAUNCH_REDACTOR: _LaunchProgramRedactor | None = None

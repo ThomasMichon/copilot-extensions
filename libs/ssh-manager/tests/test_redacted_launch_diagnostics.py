@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import sys
 import traceback
 import warnings
 from typing import Any
@@ -19,12 +20,15 @@ from typing import Any
 import agent_procutil
 import pytest
 
+import ssh_manager.process as process_mod
 import ssh_manager.relay_channel as relay_mod
 from ssh_manager import proxy
 from ssh_manager.config_sources import SSHConfig
+from ssh_manager.forward import LocalForward
 from ssh_manager.redaction import (
     RedactedSSHLaunchError,
     redacted_body,
+    redacted_exit,
     withheld_launch_program,
 )
 from ssh_manager.relay_channel import SupervisedRelayForward
@@ -111,7 +115,7 @@ async def test_redacted_launch_withholds_the_program_from_asyncio_debug_records(
         loop.set_debug(False)
 
     launches = [r.getMessage() for r in caplog.records if r.name == "asyncio"]
-    assert any("execute program '<redacted>'" in message for message in launches)
+    assert any("execute program <redacted>" in message for message in launches)
     assert SECRET not in _rendered(caplog)
 
 
@@ -130,7 +134,7 @@ def test_withheld_program_rewrites_only_records_naming_it(
     asyncio_log.debug("after the launch %s", secret_program)
 
     assert [r.getMessage() for r in caplog.records] == [
-        "execute program '<redacted>'",
+        "execute program <redacted>",
         "execute program '/usr/bin/unrelated'",
         f"default policy {secret_program}",
         f"after the launch {secret_program}",
@@ -181,3 +185,119 @@ async def test_redacted_relay_immediate_start_stop_leaves_no_unawaited_monitor(
             gc.collect()
 
     assert not [w for w in caught if "never awaited" in str(w.message)]
+
+
+@pytest.mark.parametrize("held", [
+    ("ssh", f"/private/ssh-{SECRET}"),
+    ("x/s", f"/ssh-{SECRET}"),
+], ids=["contained", "overlapping"])
+def test_withheld_programs_that_overlap_leave_no_remainder(
+    caplog: pytest.LogCaptureFixture, held: tuple[str, str],
+) -> None:
+    asyncio_log = logging.getLogger("asyncio")
+    caplog.set_level(logging.DEBUG, logger="asyncio")
+
+    with withheld_launch_program(True, held[0]), withheld_launch_program(True, held[1]):
+        asyncio_log.debug("execute program %r", held[1])
+        asyncio_log.debug("execute program %s", "x" + held[1])
+
+    rendered = "\n".join(r.getMessage() for r in caplog.records)
+    assert SECRET not in rendered
+    assert caplog.records[0].getMessage() == "execute program <redacted>"
+
+
+class _Isolated:
+    def __init__(self, redact: bool) -> None:
+        self._redact = redact
+        self.settled = False
+
+    @redacted_exit("isolated method")
+    async def handled(self) -> BaseException | None:
+        return sys.exc_info()[1]
+
+    @redacted_exit("isolated method")
+    async def fails_from_a_future(self) -> None:
+        # The failure reaches this method by being thrown into it from a
+        # pending future, the path that chains handled exceptions.
+        failing: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_soon(failing.set_exception, RuntimeError(SECRET))
+        await failing
+
+    @redacted_exit("isolated method")
+    async def settles_slowly(self, started: asyncio.Event) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            self.settled = True
+
+
+@pytest.mark.parametrize("redact", [True, False], ids=["redacted", "default"])
+async def test_redacted_exit_runs_without_the_callers_handled_exception(redact: bool) -> None:
+    try:
+        raise RuntimeError(SECRET)
+    except RuntimeError as handled:
+        seen = await _Isolated(redact).handled()
+        expected = None if redact else handled
+
+    assert seen is expected
+
+
+class _ExitingProc:
+    pid = None
+    returncode: int | None = None
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+    async def wait(self) -> int | None:
+        return self.returncode
+
+
+@pytest.mark.parametrize("redact", [True, False], ids=["redacted", "default"])
+async def test_forward_cancel_job_close_failure_never_chains_a_callers_exception(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, redact: bool,
+) -> None:
+    # The real JobHandle.close() runs and logs its failure with a traceback.
+    monkeypatch.setattr(agent_procutil, "_kernel32", _unavailable)
+    proc = _ExitingProc()
+    monkeypatch.setitem(process_mod._OWNER_JOBS, id(proc), agent_procutil.JobHandle(object()))
+    forward = LocalForward(_config(), 4100, local_port=45123, redact_diagnostics=redact)
+    forward._proc = proc  # type: ignore[assignment]
+    caplog.set_level(logging.DEBUG)
+
+    try:
+        raise RuntimeError(f"caller is handling {SECRET}")
+    except RuntimeError:
+        await forward.cancel()
+
+    assert proc.returncode == -9
+    assert [r for r in caplog.records if r.name == agent_procutil.log.name and r.exc_info]
+    assert (SECRET in _rendered(caplog)) is not redact
+
+
+
+async def test_redacted_exit_after_a_thrown_failure_keeps_the_callers_exception_out() -> None:
+    try:
+        raise RuntimeError(f"caller is handling {SECRET}")
+    except RuntimeError:
+        with pytest.raises(Exception) as raised:
+            await _Isolated(True).fails_from_a_future()
+
+    error = raised.value
+    assert error.__cause__ is None and error.__context__ is None
+    assert SECRET not in "".join(traceback.format_exception(error))
+
+
+async def test_cancelling_a_redacted_exit_waits_for_its_body_to_settle() -> None:
+    isolated = _Isolated(True)
+    started = asyncio.Event()
+    caller = asyncio.ensure_future(isolated.settles_slowly(started))
+    await started.wait()
+
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    assert isolated.settled
