@@ -430,14 +430,11 @@ class _SessionLifecycleMixin:
                             "Remote Session Host reap is inconclusive; "
                             f"retained session {session_id} and target ownership"
                         )
-                    self._host_index.remove(session_id)
-                    with contextlib.suppress(Exception):
-                        from . import bridge_lock
-                        bridge_lock.remove_sync(session_id)
-                    # The conversation and provider claim remain reserved;
-                    # only its confirmed-retired connection is now free.
-                    self._release_codespace_lock(session_id)
-                    self._remote_recovery_inconclusive.discard(session_id)
+                    if self._retire_reaped_record(rec):
+                        # The conversation and provider claim remain reserved;
+                        # only its confirmed-retired connection is now free.
+                        self._release_codespace_lock(session_id)
+                        self._remote_recovery_inconclusive.discard(session_id)
 
             session.status = SessionStatus.STOPPED
             session._stop_requested = False  # the stop a notice announced has happened
@@ -646,7 +643,7 @@ class _SessionLifecycleMixin:
                 ):
                     self._kill_forward_sync(session_id)
                     with contextlib.suppress(Exception):
-                        self._host_index.remove(session_id)
+                        self._retire_index_launch(rec)
                 elif rec.boundary == "container":
                     self._kill_forward_sync(
                         session_id,
@@ -664,12 +661,8 @@ class _SessionLifecycleMixin:
                             "Container Session Host reap is inconclusive; "
                             f"retained session {session_id} and target ownership"
                         )
-                    with contextlib.suppress(Exception):
-                        self._host_index.remove(session_id)
-                    with contextlib.suppress(Exception):
-                        from . import bridge_lock
-                        bridge_lock.remove_sync(session_id)
-                    self._set_container_launch_pending(session_id, False)
+                    if self._retire_reaped_record(rec):
+                        self._set_container_launch_pending(session_id, False)
                 elif rec.boundary == "local":
                     self._reap_host_record(rec, "session ended")
                 else:
@@ -700,11 +693,7 @@ class _SessionLifecycleMixin:
                             "Remote Session Host reap is inconclusive; "
                             f"retained session {session_id} and target ownership"
                         )
-                    with contextlib.suppress(Exception):
-                        self._host_index.remove(session_id)
-                    with contextlib.suppress(Exception):
-                        from . import bridge_lock
-                        bridge_lock.remove_sync(session_id)
+                    self._retire_reaped_record(rec)
 
         if (
             container

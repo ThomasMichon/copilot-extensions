@@ -693,9 +693,10 @@ async def test_failed_launch_cleanup_stops_only_its_own_launch() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [True, False])
-async def test_remote_reap_releases_ownership_only_after_confirmed_stop(
+async def test_remote_reap_leaves_ownership_to_the_admitted_retirement(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, confirmed: bool,
 ) -> None:
+    """A confirmed stop alone must not release session-keyed locks a newer launch may hold."""
     stops: list[str] = []
     released: list[str] = []
 
@@ -716,7 +717,7 @@ async def test_remote_reap_releases_ownership_only_after_confirmed_stop(
     assert await session_manager._remote_reap(record, {"kind": "ssh"}) is confirmed
 
     assert stops == ["s1"]
-    assert bool(released) is confirmed
+    assert released == []
 
 
 def _indexed_mesh_record(

@@ -208,4 +208,4 @@ class _HostLivenessMixin:
             if self._db.retained_recovery_held(r.session_id):
                 continue
             with contextlib.suppress(Exception):
-                self._host_index.remove(r.session_id)
+                self._host_index.apply_if_current(r.session_id, r, None)

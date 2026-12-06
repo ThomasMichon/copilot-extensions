@@ -764,7 +764,9 @@ async def test_startup_recovery_timeout_does_not_hold_a_replaced_launch(
 
     await session_manager._recover_remote_host_records(timeout_seconds=0.05)
 
-    assert index.get("s1") is newer
+    from agent_bridge.session_host.host_index import launch_identity
+
+    assert launch_identity(index.get("s1")) == launch_identity(newer)
     assert "s1" not in session_manager._remote_recovery_inconclusive
 
 

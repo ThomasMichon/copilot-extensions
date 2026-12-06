@@ -364,8 +364,16 @@ class _SessionHostRecoveryMixin:
         from .session_host.container_transport import build_container_spawner
         from .session_host.spawner import RemoteHostDeadError
         from .session_host.ssh_spawner import group_mesh_record
+        from .session_host_recovery_outcomes import (
+            LaunchHandles,
+            apply_remote_recovery_outcome,
+            capture_launch_handles,
+        )
 
         groups: dict[str, tuple[Any, list[tuple[Session, Any]]]] = {}
+        # Handles of each inspected launch: cleanup touches only these, never a
+        # replacement's (see session_host_recovery_outcomes).
+        handles: dict[str, LaunchHandles] = {}
         for session in self._sessions.values():
             if session_ids is not None and session.session_id not in session_ids:
                 continue
@@ -379,6 +387,7 @@ class _SessionHostRecoveryMixin:
             existing = self._host_index.get(session.session_id)
             if existing is not None and not _authority_v2(existing):
                 continue
+            handles[session.session_id] = capture_launch_handles(self, session.session_id)
             try:
                 if group_mesh_record(
                     groups, session, existing,
@@ -528,115 +537,16 @@ class _SessionHostRecoveryMixin:
                         self._remote_recovery_skipped.add(session.session_id)
                 continue
             for session, existing, status, record in results:
-                if not self._indexes_inspected_launch(session.session_id, existing):
-                    # A late answer about a retired/replaced launch changes nothing.
-                    log.info("Session Host record for %s changed during recovery; "
-                             "ignoring the late outcome", session.session_id)
-                    continue
-                if status == "live" and record is not None:
-                    container_target = (
-                        session.target.container
-                        if isinstance(session.target.container, dict)
-                        and session.target.container.get("name")
-                        else None
+                try:
+                    recovered += await apply_remote_recovery_outcome(
+                        self, session, existing, status, record,
+                        handles.get(session.session_id, (None, ())),
                     )
-                    codespace_target = (
-                        session.target.codespace
-                        if isinstance(session.target.codespace, dict)
-                        and session.target.codespace.get("name")
-                        else None
-                    )
-                    if container_target is not None:
-                        try:
-                            self._acquire_container_lock(
-                                session.session_id,
-                                container_target["name"],
-                            )
-                        except Exception:
-                            self._remote_recovery_inconclusive.add(
-                                session.session_id
-                            )
-                            log.warning(
-                                "Live container Session Host authority for %s "
-                                "could not reclaim target ownership",
-                                session.session_id,
-                                exc_info=True,
-                            )
-                            continue
-                    elif codespace_target is not None:
-                        # Same-machine mirror of the container reclaim above
-                        # (claim-consistency sweep): the daemon's own in-memory
-                        # TargetLock bookkeeping is lost across a restart, so a
-                        # live remote host recovered here must re-acquire its
-                        # CodeSpace's same-machine lock too, not just the
-                        # container's.
-                        try:
-                            self._acquire_codespace_lock(
-                                session.session_id,
-                                codespace_target["name"],
-                            )
-                        except Exception:
-                            self._remote_recovery_inconclusive.add(
-                                session.session_id
-                            )
-                            log.warning(
-                                "Live CodeSpace Session Host authority for %s "
-                                "could not reclaim target ownership",
-                                session.session_id,
-                                exc_info=True,
-                            )
-                            continue
-                    self._remote_recovery_inconclusive.discard(session.session_id)
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    if existing is not None:
-                        record.resume_on_reattach = existing.resume_on_reattach
-                    self._host_index.register(record)
-                    if existing is None:
-                        recovered += 1
-                elif status == "dead":
-                    self._release_container_lock(session.session_id)
-                    self._release_unprotected_codespace_lock(session.session_id)
-                    self._set_container_launch_pending(
-                        session.session_id,
-                        False,
-                    )
-                    self._remote_recovery_inconclusive.discard(session.session_id)
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    if existing is not None:
-                        await self._drop_forward(session.session_id)
-                        self._host_index.remove(session.session_id)
-                        self._disconnected_reattach_failures.pop(
-                            session.session_id, None
-                        )
-                        log.info(
-                            "Pruned confirmed-dead remote Session Host for %s",
-                            session.session_id,
-                        )
-                elif status == "unknown":
+                except Exception as exc:
+                    log.warning("Could not apply remote Session Host recovery for %s (%s); "
+                                "holding it", session.session_id, type(exc).__name__)
                     self._remote_recovery_skipped.discard(session.session_id)
                     self._remote_recovery_inconclusive.add(session.session_id)
-                elif status == "missing":
-                    self._release_container_lock(session.session_id)
-                    self._release_unprotected_codespace_lock(session.session_id)
-                    self._set_container_launch_pending(
-                        session.session_id,
-                        False,
-                    )
-                    self._remote_recovery_inconclusive.discard(session.session_id)
-                    self._remote_recovery_skipped.discard(session.session_id)
-                    if existing is not None:
-                        await self._drop_forward(session.session_id)
-                        self._host_index.remove(session.session_id)
-                        self._disconnected_reattach_failures.pop(
-                            session.session_id, None
-                        )
-                        log.info(
-                            "Pruned confirmed-absent remote Session Host "
-                            "authority for %s",
-                            session.session_id,
-                        )
-                elif status == "skipped":
-                    self._remote_recovery_skipped.add(session.session_id)
         return recovered
 
     async def _try_reattach_live_host(self, session: Session) -> bool:

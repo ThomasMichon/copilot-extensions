@@ -32,14 +32,6 @@ class _HostLaunchOptions(TypedDict, total=False):
     recovery_operation: RetainedRecovery
 
 
-def _launch_identity(rec: Any) -> tuple[Any, ...]:
-    """The fields that tell one Host launch of a session from another."""
-    return tuple(
-        getattr(rec, name, None)
-        for name in ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
-    )
-
-
 def _core() -> Any:
     from . import session_manager as core
 
@@ -636,15 +628,46 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 await relay.stop()
 
     async def _drop_forward(self, session_id: str) -> None:
-        """Cancel and forget a session's remote-boundary forwards (if any)."""
+        """Cancel and forget a session's forwards; detached before any await,
+        so a replacement installed while the old ones stop is never touched."""
         self = cast("SessionManager", self)
-        await self._stop_relays(session_id)
+        relays = tuple(self._relays.pop(session_id, ()))
         fwd = self._forwards.pop(session_id, None)
+        self._release_container_lock(session_id)
+        self._release_unprotected_codespace_lock(session_id)
+        await self._stop_launch_handles(session_id, fwd, relays)
+
+    async def _stop_launch_handles(
+        self, session_id: str, fwd: Any, relays: tuple[Any, ...],
+    ) -> None:
+        """Stop exactly these captured handles; forget a session entry only if still them."""
+        self = cast("SessionManager", self)
+        if self._forwards.get(session_id) is fwd and fwd is not None:
+            self._forwards.pop(session_id, None)
+        current = self._relays.get(session_id)
+        if current is not None and relays:
+            kept = [relay for relay in current if all(relay is not old for old in relays)]
+            if kept:
+                self._relays[session_id] = kept
+            else:
+                self._relays.pop(session_id, None)
+        for relay in relays:
+            with contextlib.suppress(Exception):
+                await relay.stop()
         if fwd is not None:
             with contextlib.suppress(Exception):
                 await fwd.cancel()
-        self._release_container_lock(session_id)
-        self._release_unprotected_codespace_lock(session_id)
+
+    def _retire_index_launch(self, rec: Any) -> bool:
+        """Retire ``rec`` only while fresh durable state holds that launch.
+
+        ``False``: another launch is indexed; it keeps its record and locks.
+        """
+        self = cast("SessionManager", self)
+        index = self._host_index
+        if index is None or index.apply_if_current(rec.session_id, rec, None):
+            return True
+        return bool(index.holds_launch(rec.session_id, None))
 
     def _release_unprotected_codespace_lock(self, session_id: str) -> None:
         self = cast("SessionManager", self)
@@ -656,6 +679,28 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             and _codespace_claim_key(session.target) is None
         ):
             self._release_codespace_lock(session_id)
+
+    def _retire_reaped_record(self, rec: Any) -> bool:
+        """Retire exactly a confirmed-reaped record; ``False``: a newer launch keeps everything."""
+        self = cast("SessionManager", self)
+        try:
+            retired = self._retire_index_launch(rec)
+        except Exception as exc:
+            log.warning("Session Host index retire for %s failed (%s)",
+                        rec.session_id, type(exc).__name__)
+            retired = True
+        if not retired:
+            log.info("Session Host record for %s was replaced during its reap; "
+                     "leaving the newer launch", rec.session_id)
+            return False
+        if getattr(rec, "boundary", None) == "ssh":  # mesh stops leave target state to us
+            self._set_container_launch_pending(rec.session_id, False)
+            self._release_container_lock(rec.session_id)
+            self._release_unprotected_codespace_lock(rec.session_id)
+        with contextlib.suppress(Exception):
+            from . import bridge_lock
+            bridge_lock.remove_sync(rec.session_id)
+        return True
 
     def _reap_host_record(self, rec: Any, reason: str, *, remove_index: bool = True) -> None:
         """Reap a Session Host + its child and drop the durable index record.
@@ -702,8 +747,12 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             self._disconnected_reattach_failures.pop(rec.session_id, None)
             return
         if remove_index:
-            with contextlib.suppress(Exception):
-                self._host_index.remove(rec.session_id)
+            try:
+                if not self._retire_index_launch(rec):
+                    return  # a newer launch owns the session's record and locks
+            except Exception as exc:
+                log.warning("Session Host index retire for %s failed (%s)",
+                            rec.session_id, type(exc).__name__)
         # #4272 bridge-lock: best-effort clear the lattice lock at teardown.
         # Fire-and-forget (this reap path is sync); a lingering lock is already
         # ignored by the picker's reader once the child pid dies.
@@ -826,8 +875,11 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         with index.retiring_current(rec) as admitted:
             if not admitted:
                 # Retired elsewhere or replaced by a newer launch; that owner
-                # settles the session's marks and lock.
+                # settles the session's marks, locks and handles.
                 return
+        self._set_container_launch_pending(rec.session_id, False)
+        self._release_container_lock(rec.session_id)
+        self._release_unprotected_codespace_lock(rec.session_id)
         self._remote_recovery_inconclusive.discard(rec.session_id)
         with contextlib.suppress(Exception):
             from . import bridge_lock
@@ -837,16 +889,21 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         """Whether the index still holds the launch an awaited answer is about.
 
         ``inspected`` is the record (or ``None`` for no record) observed before
-        the await. Without an index nothing could have replaced the launch.
+        the await; the answer comes from fresh durable state, not this
+        process's cache. Without an index nothing could have replaced the
+        launch. An unreadable index cannot prove a replacement, so callers
+        keep their conservative (non-destructive) hold.
         """
         self = cast("SessionManager", self)
         index = self._host_index
         if index is None:
             return True
-        current = index.get(session_id)
-        if current is None or inspected is None:
-            return current is None and inspected is None
-        return _launch_identity(current) == _launch_identity(inspected)
+        try:
+            return bool(index.holds_launch(session_id, inspected))
+        except Exception as exc:
+            log.warning("Session Host index check for %s failed (%s)",
+                        session_id, type(exc).__name__)
+            return True
 
     async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         self = cast("SessionManager", self)
@@ -856,14 +913,11 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             # Mesh machines are persistent, so their PIDs are never signalled:
             # the Host is asked to terminate its own child and exit is verified
             # read-only. Anything uncertain stays inconclusive.
+            # Target locks are released by the caller once retiring this exact
+            # record is admitted (see _retire_mesh_record).
             from .session_host.ssh_spawner import stop_mesh_host_record
 
-            confirmed = await stop_mesh_host_record(rec, endpoint)
-            if confirmed:
-                self._set_container_launch_pending(rec.session_id, False)
-                self._release_container_lock(rec.session_id)
-                self._release_unprotected_codespace_lock(rec.session_id)
-            return confirmed
+            return bool(await stop_mesh_host_record(rec, endpoint))
         from ssh_manager import ConnectionManager, SSHConfig
 
         from .session_host.endpoints import ssh_config_from_endpoint

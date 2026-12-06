@@ -34,7 +34,16 @@ from zdd.claims import ClaimConflict, decide_acquire
 
 from .host_inventory import HostInventory, HostInventoryError
 
-__all__ = ["ClaimConflict", "HostIndex", "HostRecord"]
+__all__ = ["ClaimConflict", "HostIndex", "HostRecord", "launch_identity"]
+
+_LAUNCH_FIELDS = ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
+
+
+def launch_identity(record: object) -> tuple[object, ...] | None:
+    """The fields that tell one Host launch of a session from another (``None``: no record)."""
+    if record is None:
+        return None
+    return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
 
 
 @dataclass
@@ -313,6 +322,44 @@ class HostIndex:
         with self._locked_reload():
             existed = self._records.pop(session_id, None) is not None
         return existed
+
+    def holds_launch(self, session_id: str, expected: HostRecord | None) -> bool:
+        """Whether fresh durable state still holds ``expected``'s launch (``None``: no record)."""
+        with self._locked_records():
+            return launch_identity(self._records.get(session_id)) == launch_identity(expected)
+
+    def apply_if_current(
+        self, session_id: str, expected: HostRecord | None, replacement: HostRecord | None,
+    ) -> bool:
+        """Compare-and-apply one session's record against fresh durable state.
+
+        Under the cross-process lock, the change applies only while the index
+        still holds ``expected``'s launch (``None``: still no record). A
+        ``None`` replacement retires that launch; otherwise the replacement
+        keeps the current record's ownership and resume flag. A record another
+        writer added, replaced or retired since ``expected`` was observed is
+        left untouched and ``False`` is returned.
+        """
+        if replacement is not None and replacement.session_id != session_id:
+            raise ValueError("replacement record is for a different session")
+        with self._locked_records():
+            current = self._records.get(session_id)
+            if launch_identity(current) != launch_identity(expected):
+                return False
+            remaining = self._records.copy()
+            if replacement is None:
+                if current is None:
+                    return True
+                del remaining[session_id]
+            else:
+                if current is not None:
+                    replacement.owner_generation = current.owner_generation
+                    replacement.owner_pid = current.owner_pid
+                    replacement.resume_on_reattach = current.resume_on_reattach
+                remaining[session_id] = replacement
+            self._flush(remaining)
+            self._records = remaining
+        return True
 
     @contextmanager
     def retiring_current(self, expected: HostRecord) -> Iterator[bool]:

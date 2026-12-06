@@ -156,10 +156,7 @@ class _SessionHostReattachMixin:
                 "; pruning" if prune_on_fail else "", exc_info=True,
             )
             if prune_on_fail and self._host_index is not None:
-                with contextlib.suppress(Exception):
-                    await self._drop_forward(rec.session_id)
-                with contextlib.suppress(Exception):
-                    self._host_index.remove(rec.session_id)
+                await self._prune_failed_reattach(rec)
             return False
 
         if send_resume and self._host_index is not None:
@@ -173,3 +170,27 @@ class _SessionHostReattachMixin:
             except Exception:
                 log.warning("Failed to send 'Resume' to reattached session %s", rec.session_id, exc_info=True)
         return True
+
+    async def _prune_failed_reattach(self, rec: Any) -> None:
+        """Prune the record of a failed reattach only while it is still that launch.
+
+        A replacement indexed meanwhile (by this or another bridge) keeps its
+        record, handles and target locks; only the handles installed for this
+        launch when the prune began are stopped.
+        """
+        self = cast("SessionManager", self)
+        from .session_manager import log
+
+        sid = rec.session_id
+        fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))
+        try:
+            retired = self._retire_index_launch(rec)
+        except Exception as exc:
+            log.warning("Could not prune Session Host record for %s (%s)", sid, type(exc).__name__)
+            return
+        if not retired:
+            return
+        self._release_container_lock(sid)
+        self._release_unprotected_codespace_lock(sid)
+        with contextlib.suppress(Exception):
+            await self._stop_launch_handles(sid, fwd, relays)
