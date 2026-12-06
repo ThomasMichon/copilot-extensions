@@ -16,6 +16,7 @@ from .connect import ConnectError, ConnectStage
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
 from .session_host_launch_custody import _SessionHostLaunchCustodyMixin
 from .session_host_reattach import _SessionHostReattachMixin
+from .session_host.codespace_launch import with_private_child_settings
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -41,6 +42,7 @@ def _core() -> Any:
 class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostReattachMixin):
     """Session Host connection, relay, and reap helpers."""
 
+    @with_private_child_settings
     async def _connect_via_session_host(
         self,
         target: SpawnTarget,
@@ -117,7 +119,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             # so there is no local worktree to resolve -- the Spawner is handed
             # the remote copilot argv + remote cwd directly, and the far-side
             # Session Host owns copilot's stdio as a clean local pipe there.
-            args, work_dir, env = remote_child_argv, remote_cwd, {}
+            args, work_dir, env = remote_child_argv, remote_cwd, dict(target.env)
         else:
             args, work_dir, env = (
                 prepared_local_launch.resolve(target, session_id)
@@ -154,7 +156,6 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         verify_selected_instance(args, expected_instance)
         prepare_child = getattr(spawner, "prepare_child", None)
         if prepare_child is not None:
-
             async def prepare_bound_child(argv: list[str]) -> list[str]:
                 prepared = await step("plugin-sync", prepare_child(argv))
                 bound = bind_launch_purpose(
