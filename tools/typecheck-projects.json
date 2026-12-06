@@ -847,6 +847,42 @@
       "requirements": "tools/typecheck-runner-requirements.txt"
     },
     {
+      "name": "agent-pull-requests-service-application",
+      "include": [
+        "apps/agent-pull-requests-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-dispatch-service-application",
+      "include": [
+        "apps/agent-dispatch-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-ssh-service-application",
+      "include": [
+        "apps/agent-ssh-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-index-service-application",
+      "include": [
+        "apps/agent-index-service"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
       "name": "agent-bridge-application",
       "include": [
         "apps/agent-bridge"
