@@ -1062,7 +1062,8 @@ async def test_remote_reap_asks_the_records_own_host(
         "nonce_sha256": hashlib.sha256(NONCE.encode()).hexdigest(),
         "pids": [900, 901], "wait": 10.0, "retire": False, "boot": "",
     }
-    released.assert_called_once_with("s1")
+    # Only the caller's admitted retirement may release the launch's targets.
+    released.assert_not_called()
 
 
 @pytest.mark.asyncio
