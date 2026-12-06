@@ -130,6 +130,37 @@ no filesystem writes; acquisition uses ZDD's existing exclusive OS lock.
 This primitive alone neither establishes an active owner nor qualifies a
 scheduler handoff or an installed update.
 
+## Inert Manager selection recognition
+
+`agent_machines.manager_selection` observes a standard user-local
+`.worktree-manager` installation without importing or executing it. No existing
+update, scheduler or restore entrypoint calls this reader yet. It creates no
+state and is not a Manager runtime dependency.
+
+The reader requires a regular selector, complete payload with matching declared
+versions from a top-level literal payload assignment (parsed, never executed)
+and TOML `[project].version`, and a known
+installer-owned binstub protocol. Selector line endings follow the recognized
+platform launcher; other surrounding whitespace is refused. Retained generations
+add their attributable completion marker, bootstrap closure and executable
+interpreter; their invocation names that slot directly instead of redispatching
+through the mutable selector. The closure includes the runtime identity helper
+used by retention admission. Source/profile/repair generation suffixes remain distinct
+from the declared package version. Unknown stubs/layouts, custom roots,
+linked/reparse inputs and incomplete selections refuse recognition. A POSIX
+retained interpreter may itself be a link; its parent and payload may not.
+The literal launcher root must be absolute and agree with the policy root:
+an override containing unexpanded `~` is refused. Without an override, the
+launcher uses `HOME` on POSIX and `USERPROFILE` on Windows; a conflicting
+policy/supplied home is not evidence that the launcher selects that installation.
+
+`require_same_selection()` re-reads the observation and refuses changed or
+unavailable input using its content/metadata fingerprint. This is stale-input
+detection, not a held generation lease, runtime health check, capability grant
+or installation/update authorization. Later consumers still need their own
+custody, capability and effect admission. Inert-file tests qualify recognition
+only, not native execution or installed maintenance.
+
 ## Requirement-package schema
 
 `src\agent_machines\manifest.py` implements schema version `5` and retains read

@@ -6,17 +6,20 @@ import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, NoReturn, cast
 
 import pytest
 
 from agent_worktrees import worktrees_projection as projection
+from agent_worktrees.worktrees_projection_index import ProjectionError, ProjectionUnavailable
 
 
-def _row(wid="worktree-one", **extra):
+def _row(wid: str = "worktree-one", **extra: Any) -> dict[str, Any]:
     return {"id": wid, "state": "wip", "title": "Current task", **extra}
 
 
-def test_fact_only_publication_reuses_complete_identity_and_filter_indexes(tmp_path, monkeypatch):
+def test_fact_only_publication_reuses_complete_identity_and_filter_indexes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     first = _row(status="active", platform="windows", checkout_present=True)
@@ -37,24 +40,24 @@ def test_fact_only_publication_reuses_complete_identity_and_filter_indexes(tmp_p
     )["worktrees"] == [second]
 
 
-def test_cold_and_restarted_live_reads_are_explicitly_unready(tmp_path):
+def test_cold_and_restarted_live_reads_are_explicitly_unready(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         store.read("project")
     assert not path.exists()
     store.publish("project", [_row()], observed_at=10)
     store.close()
     restarted = projection.WorktreesProjection(path)
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         restarted.read("project")
     assert projection.read_advisory(path, "project")["projection"]["quality"] == "advisory"
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         projection.read_advisory(tmp_path / "missing.sqlite3", "project")
     assert not (tmp_path / "missing.sqlite3").exists()
 
 
-def test_message_field_rollback_refuses_expanded_advisory_but_can_publish_legacy_rows(tmp_path, monkeypatch):
+def test_message_field_rollback_refuses_expanded_advisory_but_can_publish_legacy_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "current.sqlite3"
     current = projection.WorktreesProjection(path)
     current.publish("project", [_row(message_activity={
@@ -63,7 +66,7 @@ def test_message_field_rollback_refuses_expanded_advisory_but_can_publish_legacy
     assert projection.read_advisory(path, "project")["worktrees"][0]["message_activity"]["version"] == 1
     monkeypatch.setattr(projection, "ROW_FIELDS", projection.ROW_FIELDS - {"message_activity"})
     monkeypatch.setattr(projection, "_OBJECT_FIELDS", projection._OBJECT_FIELDS - {"message_activity"})
-    with pytest.raises(projection.ProjectionError, match="undeclared"):
+    with pytest.raises(ProjectionError, match="undeclared"):
         projection.read_advisory(path, "project")
     legacy = projection.WorktreesProjection(path)
     legacy.activate(expected_generation=current.generation)
@@ -71,7 +74,7 @@ def test_message_field_rollback_refuses_expanded_advisory_but_can_publish_legacy
     assert projection.read_advisory(path, "project")["worktrees"] == [_row()]
 
 
-def test_publication_is_atomic_replaces_deletes_and_preserves_project_isolation(tmp_path):
+def test_publication_is_atomic_replaces_deletes_and_preserves_project_isolation(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row("one"), _row("two")], observed_at=10)
@@ -91,17 +94,17 @@ def test_publication_is_atomic_replaces_deletes_and_preserves_project_isolation(
         assert conn.execute("SELECT count(*) FROM worktrees_projection_row").fetchone()[0] == 2
 
 
-def test_invalid_replacement_never_replaces_last_complete_publication(tmp_path):
+def test_invalid_replacement_never_replaces_last_complete_publication(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row()], observed_at=1)
-    with pytest.raises(projection.ProjectionError, match="duplicate"):
+    with pytest.raises(ProjectionError, match="duplicate"):
         store.publish("project", [_row(), _row()], observed_at=2)
     assert store.read("project")["projection"]["revision"] == 1
     assert projection.read_advisory(path, "project")["projection"]["revision"] == 1
 
 
-def test_inputs_and_results_cannot_mutate_published_state(tmp_path):
+def test_inputs_and_results_cannot_mutate_published_state(tmp_path: Path) -> None:
     store = projection.WorktreesProjection(tmp_path / "current.sqlite3")
     row = _row(closure={"eligibility": {"safe": False}})
     store.publish("project", [row], observed_at=1)
@@ -112,11 +115,12 @@ def test_inputs_and_results_cannot_mutate_published_state(tmp_path):
 
 
 @pytest.mark.parametrize("field", ["resources", "prs", "sessions", "handoffs", "journal"])
-def test_history_is_not_a_current_row_field(tmp_path, field):
+def test_history_is_not_a_current_row_field(tmp_path: Path, field: str) -> None:
     store = projection.WorktreesProjection(tmp_path / "current.sqlite3")
-    with pytest.raises(projection.ProjectionError):
-        store.publish("project", [_row(**{field: []})], observed_at=1)
-    with pytest.raises(projection.ProjectionError):
+    extra: dict[str, Any] = {field: []}
+    with pytest.raises(ProjectionError):
+        store.publish("project", [_row(**extra)], observed_at=1)
+    with pytest.raises(ProjectionError):
         store.publish("project", [_row(closure={field: []})], observed_at=1)
 
 
@@ -130,22 +134,22 @@ def test_history_is_not_a_current_row_field(tmp_path, field):
     {"dirty": "false"},
     {"dirty": object()},
 ])
-def test_schema_bounds_refuse_instead_of_truncating(tmp_path, extra):
+def test_schema_bounds_refuse_instead_of_truncating(tmp_path: Path, extra: dict[str, Any]) -> None:
     store = projection.WorktreesProjection(tmp_path / "current.sqlite3")
-    with pytest.raises(projection.ProjectionError):
+    with pytest.raises(ProjectionError):
         store.publish("project", [_row(**extra)], observed_at=1)
 
 
-def test_point_reads_decode_one_slot_independent_of_unrelated_roster(tmp_path, monkeypatch):
+def test_point_reads_decode_one_slot_independent_of_unrelated_roster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row()] + [_row(f"other-{i}") for i in range(1100)], observed_at=1)
-    decoded = []
+    decoded: list[tuple[str, int]] = []
     original = projection._decode_row
 
-    def counted(wid, payload):
+    def counted(wid: str, payload: str, **kwargs: Any) -> dict[str, Any]:
         decoded.append((wid, len(payload.encode("utf-8"))))
-        return original(wid, payload)
+        return original(wid, payload, **kwargs)
 
     monkeypatch.setattr(projection, "_decode_row", counted)
     assert store.read("project", worktree_id="worktree-one")["worktrees"] == [_row()]
@@ -163,7 +167,7 @@ def test_point_reads_decode_one_slot_independent_of_unrelated_roster(tmp_path, m
     )["worktrees"] == [_row()]
 
 
-def test_durable_oversize_and_identity_corruption_are_explicit(tmp_path):
+def test_durable_oversize_and_identity_corruption_are_explicit(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row()], observed_at=1)
@@ -172,55 +176,55 @@ def test_durable_oversize_and_identity_corruption_are_explicit(tmp_path):
             "UPDATE worktrees_projection_row SET payload=?",
             ("x" * (projection.MAX_ROW_BYTES + 1),),
         )
-    with pytest.raises(projection.ProjectionError, match="byte bound"):
+    with pytest.raises(ProjectionError, match="byte bound"):
         projection.read_advisory(path, "project", worktree_id="worktree-one")
     with sqlite3.connect(path) as conn:
         conn.execute(
             "UPDATE worktrees_projection_row SET payload=?", (json.dumps(_row("wrong")),),
         )
-    with pytest.raises(projection.ProjectionError, match="identity mismatch"):
+    with pytest.raises(ProjectionError, match="identity mismatch"):
         projection.read_advisory(path, "project", worktree_id="worktree-one")
 
 
-def test_failed_durability_does_not_publish_partial_live_state(tmp_path, monkeypatch):
+def test_failed_durability_does_not_publish_partial_live_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row()], observed_at=1)
 
-    def refused(*args, **kwargs):
+    def refused(*args: Any, **kwargs: Any) -> NoReturn:
         raise sqlite3.OperationalError("writer unavailable")
 
-    monkeypatch.setattr(projection.sqlite3, "connect", refused)
+    monkeypatch.setattr(sqlite3, "connect", refused)
     with pytest.raises(sqlite3.OperationalError):
         store.publish("project", [_row(state="merged")], observed_at=2)
     assert store.read("project")["worktrees"] == [_row()]
     assert store.read("project")["projection"]["revision"] == 1
 
 
-def test_closed_publisher_cannot_accept_or_serve_new_current_rows(tmp_path):
+def test_closed_publisher_cannot_accept_or_serve_new_current_rows(tmp_path: Path) -> None:
     store = projection.WorktreesProjection(tmp_path / "current.sqlite3")
     store.publish("project", [_row()], observed_at=1)
     store.close()
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         store.publish("project", [_row()], observed_at=2)
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         store.read("project")
 
 
-def test_incomplete_durable_roster_is_not_an_empty_success(tmp_path):
+def test_incomplete_durable_roster_is_not_an_empty_success(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row()], observed_at=1)
     with sqlite3.connect(path) as conn:
         conn.execute("DELETE FROM worktrees_projection_row")
-    with pytest.raises(projection.ProjectionError, match="incomplete"):
+    with pytest.raises(ProjectionError, match="incomplete"):
         projection.read_advisory(path, "project")
     store.publish("project", [], observed_at=2)
     assert projection.read_advisory(path, "project")["worktrees"] == []
     assert projection.read_advisory(path, "project")["projection"]["roster_count"] == 0
 
 
-def test_total_row_byte_bound_is_not_just_a_field_size_bound(tmp_path):
+def test_total_row_byte_bound_is_not_just_a_field_size_bound(tmp_path: Path) -> None:
     store = projection.WorktreesProjection(tmp_path / "current.sqlite3")
     row = _row()
     scalar_fields = projection.ROW_FIELDS - (
@@ -228,24 +232,24 @@ def test_total_row_byte_bound_is_not_just_a_field_size_bound(tmp_path):
         projection._OBJECT_FIELDS | projection._ARRAY_FIELDS | {"id"}
     )
     row.update({field: "x" * projection.MAX_TEXT_BYTES for field in scalar_fields})
-    with pytest.raises(projection.ProjectionError, match="byte bound"):
+    with pytest.raises(ProjectionError, match="byte bound"):
         store.publish("project", [row], observed_at=1)
 
 
-def test_slow_persistence_never_holds_the_current_read_lock(tmp_path, monkeypatch):
+def test_slow_persistence_never_holds_the_current_read_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = projection.WorktreesProjection(tmp_path / "current.sqlite3")
     store.publish("project", [_row()], observed_at=1)
     entered = threading.Event()
     release = threading.Event()
-    connect = projection.sqlite3.connect
+    connect = sqlite3.connect
 
-    def slow_connect(*args, **kwargs):
+    def slow_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
         entered.set()
         if not release.wait(2):
             raise AssertionError("publisher was not released")
-        return connect(*args, **kwargs)
+        return cast(sqlite3.Connection, connect(*args, **kwargs))
 
-    monkeypatch.setattr(projection.sqlite3, "connect", slow_connect)
+    monkeypatch.setattr(sqlite3, "connect", slow_connect)
     with ThreadPoolExecutor(max_workers=1) as executor:
         published = executor.submit(
             store.publish, "project", [_row(state="merged")], observed_at=2,
@@ -259,7 +263,7 @@ def test_slow_persistence_never_holds_the_current_read_lock(tmp_path, monkeypatc
     assert store.read("project")["worktrees"] == [_row(state="merged")]
 
 
-def test_filters_precede_exact_and_unique_suffix_selection(tmp_path):
+def test_filters_precede_exact_and_unique_suffix_selection(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     rows = [
@@ -279,13 +283,13 @@ def test_filters_precede_exact_and_unique_suffix_selection(tmp_path):
         assert read(
             "project", platform_filter="linux", include_missing=False,
         )["worktrees"] == rows[1:2]
-        with pytest.raises(projection.ProjectionError, match="Ambiguous short ID"):
+        with pytest.raises(ProjectionError, match="Ambiguous short ID"):
             read("project", worktree_id="tail", include_missing=False)
         assert read("project", status_filter="unknown")["worktrees"] == []
         assert read("project", worktree_id="missing")["worktrees"] == []
 
 
-def test_semantic_archives_are_not_default_members_or_suffix_collisions(tmp_path):
+def test_semantic_archives_are_not_default_members_or_suffix_collisions(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     rows = [
@@ -311,7 +315,7 @@ def test_semantic_archives_are_not_default_members_or_suffix_collisions(tmp_path
         store.close()
 
 
-def test_codename_is_case_sensitive_and_ambiguity_precedes_filters(tmp_path):
+def test_codename_is_case_sensitive_and_ambiguity_precedes_filters(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     rows = [
@@ -321,7 +325,7 @@ def test_codename_is_case_sensitive_and_ambiguity_precedes_filters(tmp_path):
     ]
     store.publish("project", rows, observed_at=1)
     for read in (store.read, lambda project, **kw: projection.read_advisory(path, project, **kw)):
-        with pytest.raises(projection.ProjectionError, match="Ambiguous codename"):
+        with pytest.raises(ProjectionError, match="Ambiguous codename"):
             read("project", codename="quiet-knob", status_filter="active")
         assert read("project", codename="Quiet-Knob")["worktrees"] == rows[2:]
         assert read("project", codename="Quiet-Knob", status_filter="merged")["worktrees"] == []
@@ -329,7 +333,7 @@ def test_codename_is_case_sensitive_and_ambiguity_precedes_filters(tmp_path):
         assert read("project", worktree_id="one", codename="quiet-knob")["worktrees"] == rows[:1]
 
 
-def test_unknown_checkout_presence_is_unready_not_silently_dropped(tmp_path):
+def test_unknown_checkout_presence_is_unready_not_silently_dropped(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     rows = [
@@ -338,14 +342,14 @@ def test_unknown_checkout_presence_is_unready_not_silently_dropped(tmp_path):
     ]
     store.publish("project", rows, observed_at=1)
     for read in (store.read, lambda project, **kw: projection.read_advisory(path, project, **kw)):
-        with pytest.raises(projection.ProjectionUnavailable, match="checkout presence"):
+        with pytest.raises(ProjectionUnavailable, match="checkout presence"):
             read("project", include_missing=False)
         assert read(
             "project", include_missing=False, status_filter="merged",
         )["worktrees"] == rows[1:]
 
 
-def test_replacement_removes_stale_codenames_suffixes_and_filters(tmp_path):
+def test_replacement_removes_stale_codenames_suffixes_and_filters(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish(
@@ -360,25 +364,25 @@ def test_replacement_removes_stale_codenames_suffixes_and_filters(tmp_path):
         assert read("project", worktree_id="tail")["worktrees"] == [new]
 
 
-def test_indexed_selectors_do_not_visit_or_decode_unrelated_rows(tmp_path, monkeypatch):
+def test_indexed_selectors_do_not_visit_or_decode_unrelated_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     target = _row("prefix-target", codename="quiet-knob", status="active", platform="windows")
     store.publish("project", [target] + [
         _row(f"other-{i}", status="merged", platform="linux") for i in range(1100)
     ], observed_at=1)
-    decoded = []
+    decoded: list[str] = []
     original = projection._decode_row
 
-    def counted(wid, payload):
+    def counted(wid: str, payload: str, **kwargs: Any) -> dict[str, Any]:
         decoded.append(wid)
-        return original(wid, payload)
+        return original(wid, payload, **kwargs)
 
-    class PointOnly(dict):
-        def __iter__(self):
+    class PointOnly(dict[str, str]):
+        def __iter__(self) -> NoReturn:
             raise AssertionError("point read enumerated the roster")
 
-        def items(self):
+        def items(self) -> NoReturn:
             raise AssertionError("point read enumerated the roster")
 
     publication = store._projects["project"]
@@ -396,38 +400,41 @@ def test_indexed_selectors_do_not_visit_or_decode_unrelated_rows(tmp_path, monke
         assert any("SEARCH" in entry[3] and "INDEX" in entry[3] for entry in plan)
         assert not any("SCAN" in entry[3] for entry in plan)
     for read in (store.read, lambda project, **kw: projection.read_advisory(path, project, **kw)):
-        for selector in ({"worktree_id": "target"}, {"codename": "quiet-knob"}):
+        selectors: tuple[dict[str, Any], ...] = (
+            {"worktree_id": "target"}, {"codename": "quiet-knob"},
+        )
+        for selector in selectors:
             assert read(
                 "project", status_filter="active", platform_filter="windows", **selector,
             )["worktrees"] == [target]
     assert decoded == ["prefix-target"] * 4
 
 
-def test_ambiguous_selector_diagnostics_are_bounded(tmp_path):
+def test_ambiguous_selector_diagnostics_are_bounded(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row(f"other-{i}-tail") for i in range(1100)], observed_at=1)
     for read in (store.read, lambda project, **kw: projection.read_advisory(path, project, **kw)):
-        with pytest.raises(projection.ProjectionError, match="matches 1100") as caught:
+        with pytest.raises(ProjectionError, match="matches 1100") as caught:
             read("project", worktree_id="tail")
         assert len(str(caught.value).encode("utf-8")) < 512
 
 
-def test_only_explicit_generation_handover_can_replace_the_durable_writer(tmp_path):
+def test_only_explicit_generation_handover_can_replace_the_durable_writer(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     first = projection.WorktreesProjection(path)
     first.publish("project", [_row()], observed_at=1)
     replacement = projection.WorktreesProjection(path)
-    with pytest.raises(projection.ProjectionUnavailable, match="generation changed"):
+    with pytest.raises(ProjectionUnavailable, match="generation changed"):
         replacement.publish("project", [_row(state="merged")], observed_at=2)
     assert projection.read_advisory(path, "project")["worktrees"] == [_row()]
     replacement.activate(expected_generation=first.generation)
-    with pytest.raises(projection.ProjectionUnavailable, match="not published"):
+    with pytest.raises(ProjectionUnavailable, match="not published"):
         replacement.read("project")
     replacement.publish("project", [_row(state="merged")], observed_at=2)
-    with pytest.raises(projection.ProjectionUnavailable, match="superseded"):
+    with pytest.raises(ProjectionUnavailable, match="superseded"):
         first.publish("project", [_row(state="dirty")], observed_at=3)
-    with pytest.raises(projection.ProjectionUnavailable):
+    with pytest.raises(ProjectionUnavailable):
         first.read("project")
     assert replacement.read("project")["worktrees"] == [_row(state="merged")]
     assert (
@@ -436,23 +443,23 @@ def test_only_explicit_generation_handover_can_replace_the_durable_writer(tmp_pa
     )
 
 
-def test_late_owner_cannot_reclaim_or_reuse_a_successor_generation(tmp_path):
+def test_late_owner_cannot_reclaim_or_reuse_a_successor_generation(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     first = projection.WorktreesProjection(path)
     first.activate()
     replacement = projection.WorktreesProjection(path)
     replacement.activate(expected_generation=first.generation)
-    with pytest.raises(projection.ProjectionUnavailable, match="superseded"):
+    with pytest.raises(ProjectionUnavailable, match="superseded"):
         first.activate(expected_generation=replacement.generation)
     duplicate = projection.WorktreesProjection(path, generation=replacement.generation)
-    with pytest.raises(projection.ProjectionError, match="new generation"):
+    with pytest.raises(ProjectionError, match="new generation"):
         duplicate.activate(expected_generation=replacement.generation)
     replacement.publish("project", [_row()], observed_at=1)
     replacement.activate()
     assert replacement.read("project")["projection"]["revision"] == 1
 
 
-def test_advisory_read_never_claims_publication_ownership(tmp_path):
+def test_advisory_read_never_claims_publication_ownership(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     store = projection.WorktreesProjection(path)
     store.publish("project", [_row()], observed_at=1)
