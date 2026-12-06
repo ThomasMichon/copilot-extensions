@@ -69,6 +69,143 @@ def owned(
     )
 
 
+def admit(
+    kind: str, tier: str, evidence: dict[str, Any], home: Path, *,
+    machine: str | None = None, expected_user: str | None = r"EXAMPLE\User",
+) -> None:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    snapshot = retirement.windows_task_snapshot(
+        SimpleNamespace, tasks.TIER_SPECS[tier].task_name, evidence,
+    )
+    retirement.require_windows_retirement(
+        kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+    )
+
+
+@pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("self", "watchdog"), ("fleet", "sweep")])
+@pytest.mark.parametrize(("state", "enabled"), [("Ready", True), ("Disabled", False)])
+def test_retirement_admits_known_inactive_definitions_without_creating_state(
+    tmp_path: Path, kind: str, tier: str, state: str, enabled: bool,
+) -> None:
+    evidence = payload(kind, tier, home=tmp_path)
+    evidence.update(state=state, enabled=enabled)
+    admit(kind, tier, evidence, tmp_path)
+    assert not (tmp_path / ".agent-machines").exists()
+
+
+def test_absent_retirement_needs_no_guessed_definition_or_identity(tmp_path: Path) -> None:
+    admit("self", "sweep", {"present": False}, tmp_path, expected_user=None)
+    assert not (tmp_path / ".agent-machines").exists()
+
+
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_live_record_blocks_retirement_even_if_task_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool, kind: str,
+) -> None:
+    from agent_machines import fleet_update_state, self_update_state
+
+    state = fleet_update_state if kind == "fleet" else self_update_state
+    lock = state.lock_path("sweep", tmp_path)
+    lock.parent.mkdir(parents=True)
+    contents = b'{"pid": 42}'
+    lock.write_bytes(contents)
+    monkeypatch.setattr(retirement, "_recorded_pid_alive", lambda pid: True)
+    evidence = payload(kind, "sweep", home=tmp_path) if present else {"present": False}
+    with pytest.raises(retirement.RetirementBusy, match="lock is active"):
+        admit(kind, "sweep", evidence, tmp_path)
+    assert lock.read_bytes() == contents
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_unknown_lock_state_is_not_retirement_admission(
+    tmp_path: Path, present: bool,
+) -> None:
+    from agent_machines import self_update_state
+
+    lock = self_update_state.lock_path("sweep", tmp_path)
+    lock.parent.mkdir(parents=True)
+    lock.write_bytes(b'{"pid": true}')
+    evidence = payload("self", "sweep", home=tmp_path) if present else {"present": False}
+    with pytest.raises(retirement.RetirementRefused, match="lock owner cannot be verified"):
+        admit("self", "sweep", evidence, tmp_path)
+    assert lock.read_bytes() == b'{"pid": true}'
+
+
+@pytest.mark.parametrize("state", ["Running", "Queued"])
+def test_known_inflight_task_is_busy(tmp_path: Path, state: str) -> None:
+    evidence = payload("self", "sweep", home=tmp_path)
+    evidence["state"] = state
+    with pytest.raises(retirement.RetirementBusy, match=state):
+        admit("self", "sweep", evidence, tmp_path)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("state", "Unknown"), ("state", None), ("enabled", None), ("enabled", 0),
+])
+def test_unknown_activity_or_enablement_refuses_retirement(
+    tmp_path: Path, field: str, value: Any,
+) -> None:
+    evidence = payload("self", "sweep", home=tmp_path)
+    evidence[field] = value
+    with pytest.raises(retirement.RetirementRefused, match="inactivity"):
+        admit("self", "sweep", evidence, tmp_path)
+
+
+@pytest.mark.parametrize("expected_user", [None, r"EXAMPLE\AnotherUser"])
+def test_retirement_forwards_independently_trusted_principal(
+    tmp_path: Path, expected_user: str | None,
+) -> None:
+    evidence = payload("self", "sweep", home=tmp_path)
+    with pytest.raises(retirement.RetirementRefused, match="exact owned"):
+        admit("self", "sweep", evidence, tmp_path, expected_user=expected_user)
+
+
+def test_retirement_forwards_explicit_case_sensitive_machine_selector(tmp_path: Path) -> None:
+    evidence = payload("self", "sweep", home=tmp_path, machine="Example-A")
+    admit("self", "sweep", evidence, tmp_path, machine="Example-A")
+    with pytest.raises(retirement.RetirementRefused, match="exact owned"):
+        admit("self", "sweep", evidence, tmp_path, machine="example-a")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("arguments", "--headless foreign-command"), ("random_delay_seconds", 10),
+])
+def test_retirement_retains_full_definition_checks(
+    tmp_path: Path, field: str, value: Any,
+) -> None:
+    evidence = payload("self", "sweep", home=tmp_path)
+    evidence[field] = value
+    with pytest.raises(retirement.RetirementRefused, match="exact owned"):
+        admit("self", "sweep", evidence, tmp_path)
+
+
+@pytest.mark.parametrize("presence", [None, 0, "false"])
+def test_direct_retirement_cannot_coerce_unknown_presence(
+    tmp_path: Path, presence: Any,
+) -> None:
+    with pytest.raises(retirement.RetirementRefused, match="presence"):
+        retirement.require_windows_retirement(
+            "self", self_update_tasks, SimpleNamespace(present=presence), "sweep", home=tmp_path,
+        )
+
+
+def test_direct_retirement_refuses_incomplete_definition(tmp_path: Path) -> None:
+    with pytest.raises(retirement.RetirementRefused, match="incomplete"):
+        retirement.require_windows_retirement(
+            "self", self_update_tasks, SimpleNamespace(present=True), "sweep", home=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_unavailable_snapshot_cannot_admit_retirement(tmp_path: Path, present: bool) -> None:
+    snapshot = SimpleNamespace(present=present, unavailable=True)
+    with pytest.raises(retirement.RetirementRefused, match="availability"):
+        retirement.require_windows_retirement(
+            "self", self_update_tasks, snapshot, "sweep", home=tmp_path,
+        )
+
+
 @pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("self", "watchdog"), ("fleet", "sweep")])
 def test_current_complete_definition(kind: str, tier: str) -> None:
     evidence = payload(kind, tier)

@@ -1,0 +1,9 @@
+{
+  "comment": "Add unwired Windows retirement admission using complete definition, trusted principal, activity and recorded lock evidence.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

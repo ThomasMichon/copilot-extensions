@@ -253,6 +253,18 @@ their lifecycle serialization and mutation-time admission. This helper remains
 unwired; inert process bindings and fixture files do not qualify native
 installed-host behavior.
 
+`require_windows_retirement()` combines the recorded-lock observer with supplied
+Windows definition/activity evidence. A live recorded owner refuses as busy,
+even for an absent task; unknown lock state refuses. Only explicit task absence
+without declared unavailability can bypass definition checks. Present tasks must
+match the complete definition and independently supplied expected principal,
+retain a known `Ready`/`Disabled`
+state and have observed boolean enablement. Running/queued tasks refuse as busy;
+unknown/incomplete observations refuse instead of becoming inactivity evidence.
+This additive helper performs no scheduler query or mutation and is not called
+by an entrypoint. Its caller still owns fresh observation, lifecycle
+serialization and mutation-time admission.
+
 ## Inert Manager selection recognition
 
 `agent_machines.manager_selection` observes a standard user-local
