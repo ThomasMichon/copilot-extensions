@@ -275,8 +275,6 @@ def retire_launch(
     members and sends nothing; only a signal that ``"failed"`` (none was
     delivered) is attempted again.
     """
-    from agent_remote_driver.session_host.osutil import reap_zombie
-
     (host_pid, host_start), (child_pid, child_start) = host, child
     group = host_pid if group_leader and host_start else 0
     pids = {"host": host_pid, "child": child_pid, **({"group": group} if group else {})}
@@ -299,7 +297,7 @@ def retire_launch(
         if found["host"]:
             # Clear the zombie a Host we parented leaves behind: until it is
             # reaped it keeps its process group alive.
-            reap_zombie(host_pid)
+            _reap_original_host(host_pid, host_start)
         found["child"] = hosted_cleanup_pending.exited(child_pid, child_start)
         if group:
             found["group"] = hosted_cleanup_pending.group_gone(group, str(host_start))
@@ -337,6 +335,45 @@ def retire_launch(
             session_id, members, outcome,
         )
     return retired
+
+
+def _reap_original_host(pid: int, start: str | None) -> None:
+    """Reap the Host's zombie only while ``pid`` still names that Host.
+
+    A zombie keeps its pid allocated, so a pid that now names a different
+    process means the original Host was already reaped, and a numeric
+    ``waitpid`` could consume another child's exit status instead. On Linux
+    the pid is pinned with a pidfd, its start identity is checked, and the
+    reap goes through that pidfd. Elsewhere the pid is reaped unless its
+    identity is readable and names a different process (a zombie's identity
+    may not be readable there). A Host recorded without an identity is left
+    to its parent: nothing proves the pid is still the Host.
+    """
+    if sys.platform == "win32" or not start:
+        return
+    from agent_remote_driver.session_host.osutil import reap_zombie
+    from zdd.diagnostics import process_start_time
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    by_pidfd = getattr(os, "P_PIDFD", None)
+    if callable(pidfd_open) and by_pidfd is not None:
+        try:
+            fd = pidfd_open(pid)
+        except ProcessLookupError:
+            return
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                if process_start_time(pid) == start:
+                    with contextlib.suppress(ChildProcessError, OSError):
+                        os.waitid(by_pidfd, fd, os.WEXITED | os.WNOHANG)
+            finally:
+                os.close(fd)
+            return
+    current = process_start_time(pid)
+    if current is None or current == start:
+        reap_zombie(pid, attempts=1)
 
 
 def _record_identity(rec: Any) -> tuple[tuple[int, str | None], tuple[int, str | None], bool]:
