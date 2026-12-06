@@ -25,6 +25,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,8 +50,9 @@ log = logging.getLogger(__name__)
 class HostedLaunch:
     """A prepared transport launch: what a Session Host runs as its child.
 
-    ``boundary`` names the transport for launch-timing logs: ``ssh``,
-    ``command`` or ``elevated``.
+    ``env`` is an overlay on the Host's environment (see
+    :func:`launch_overlay`). ``boundary`` names the transport for
+    launch-timing logs: ``ssh``, ``command`` or ``elevated``.
     """
 
     argv: list[str]
@@ -109,6 +111,7 @@ async def prepare_hosted_launch(
     # An ssh client's config checks run in that same directory, so relative
     # paths in its argv or configuration name the files the child will use.
     host_cwd = await asyncio.to_thread(_host_cwd)
+    env: Mapping[str, str] | None
     if target.type == "command" or target.spawn_command:
         argv, env = await prepare_command_launch(target)
         boundary = "elevated" if target.elevated else "command"
@@ -144,22 +147,40 @@ async def prepare_hosted_launch(
             raise ConnectError(
                 ConnectStage.SSH_TO_TARGET, msg, retryable=False, cause=exc,
             ) from exc
-        env, boundary = dict(ssh_env or {}), "ssh"
+        # ssh-manager's ``None`` inherits the ambient environment; a mapping,
+        # even an empty one, is the client's complete environment.
+        env, boundary = ssh_env, "ssh"
     else:
         raise RuntimeError(
             f"Target type {target.type!r} has no Session Host transport; "
             "refusing to launch it outside a Session Host"
         )
-    if env:
-        # A prepared environment is complete: the Host overlays it on its own
-        # environment, so names it deliberately dropped (the bridge's
-        # virtualenv, descriptor state, an SSH profile's pinned environment)
-        # must be unset in the child explicitly.
-        env = dict(env)
-        unset = sorted(name for name in os.environ if name not in env)
-        if unset:
-            env[CHILD_ENV_UNSET_ENV] = json.dumps(unset)
-    return HostedLaunch(argv=list(argv), env=env, cwd=host_cwd, boundary=boundary)
+    return HostedLaunch(argv=list(argv), env=launch_overlay(env), cwd=host_cwd, boundary=boundary)
+
+
+def launch_overlay(env: Mapping[str, str] | None) -> dict[str, str]:
+    """The Host launch overlay that gives a transport child exactly ``env``.
+
+    ``None`` inherits the Host's environment, so the overlay is empty. A
+    mapping -- including an empty one, which inherits nothing -- is the
+    child's complete environment: the Host overlays it on its own
+    environment, so every inherited name it does not supply (the bridge's
+    virtualenv and credentials, descriptor state) is listed for the Host to
+    unset in the child.
+    """
+    if env is None:
+        return {}
+    overlay = dict(env)
+    unset = unset_names(os.environ, overlay)
+    if unset:
+        overlay[CHILD_ENV_UNSET_ENV] = json.dumps(unset)
+    return overlay
+
+
+def unset_names(names: Iterable[str], supplied: Iterable[str]) -> list[str]:
+    """The ``names`` a child must not inherit because ``supplied`` lacks them."""
+    keys = set(supplied)
+    return sorted({name for name in names if name not in keys})
 
 
 def _host_cwd() -> str:
@@ -346,8 +367,7 @@ class HostedLaunchCustody(LocalSpawner):
         if CHILD_ENV_UNSET_ENV in env:
             # Never unset a name the final launch overlay supplies itself
             # (for example the session id added after preparation).
-            unset = [name for name in json.loads(env[CHILD_ENV_UNSET_ENV]) if name not in env]
-            env[CHILD_ENV_UNSET_ENV] = json.dumps(unset)
+            env[CHILD_ENV_UNSET_ENV] = json.dumps(unset_names(json.loads(env[CHILD_ENV_UNSET_ENV]), env))
         if self.capture_stderr:
             # Creating and pruning the log directory is filesystem work; keep
             # it off the event loop like the Host launch itself.
