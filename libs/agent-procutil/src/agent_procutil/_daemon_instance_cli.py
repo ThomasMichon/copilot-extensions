@@ -38,7 +38,14 @@ def main(arguments: list[str] | None = None) -> int:
     cleanup.add_argument("record", type=Path)
     cleanup.add_argument("timeout", type=float)
     cleanup.add_argument("--no-terminate", action="store_true")
-    cleanup.add_argument("--collection", action="store_true")
+    cleanup.add_argument(
+        "--collection",
+        action="store_true",
+        help=(
+            "reconcile collection semantics: settle only the control record "
+            "of exited finished residents; never removes artifacts"
+        ),
+    )
     cleanup.add_argument("--runtime-root", type=Path)
     options = parser.parse_args(arguments)
     if not sys.platform.startswith("linux") or sys.version_info < (3, 10):

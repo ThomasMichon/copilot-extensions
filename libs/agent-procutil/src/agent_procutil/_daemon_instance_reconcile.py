@@ -117,7 +117,7 @@ def reconcile(
                     # A resident's own guard exit writes "finished"; only its
                     # control record is collectable, after observed exit.
                     finished_resident = (
-                        production and candidate.get("lifecycle", "resident") == "resident"
+                        production and (candidate.get("lifecycle") or "resident") == "resident"
                         and candidate.get("state") == "finished"
                     )
                     if not (finite_production or finished_resident) and (
@@ -144,7 +144,7 @@ def settle_resident(
     removed: list[str],
 ) -> tuple[Literal["settled", "held", "live"], str] | None:
     """Remove only a finished resident's control record after observed exit."""
-    if record["purpose"] != "production" or record.get("lifecycle", "resident") != "resident":
+    if record["purpose"] != "production" or (record.get("lifecycle") or "resident") != "resident":
         return None
     if record["state"] != "finished":
         return "held", "resident-production"

@@ -8,11 +8,16 @@ import shlex
 import subprocess
 import sys
 from typing import NoReturn
+from unittest.mock import Mock
 
 import pytest
 
 from agent_procutil import _daemon_instance_store as store
-from agent_procutil.daemon_instances import DaemonInstanceReceipt, DaemonInstanceSpec
+from agent_procutil.daemon_instances import (
+    DaemonInstanceReceipt,
+    DaemonInstanceSpec,
+    InstanceCleanupResult,
+)
 
 
 @pytest.fixture
@@ -113,10 +118,10 @@ def test_reconcile_retries_after_interruption_following_witness_removal(
     store._write(witness, {**store._read(receipt.record_path), "tree_settled": "1"})
     original_unlink = Path.unlink
 
-    def interrupted_unlink(self: Path, *args: object, **kwargs: object) -> None:
+    def interrupted_unlink(self: Path, missing_ok: bool = False) -> None:
         if self == receipt.record_path:
             raise OSError("interrupted")
-        original_unlink(self, *args, **kwargs)
+        original_unlink(self, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", interrupted_unlink)
     try:
@@ -153,6 +158,23 @@ def test_explicit_resident_cleanup_is_not_restricted_to_collection(
     receipt, _ = _finished_resident(runtime, state="running")
     assert store.cleanup(receipt, _collection=True).reason == "resident-production"
     assert store.cleanup(receipt).status == "settled"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux CLI owner")
+def test_cli_collection_cleanup_forwards_collection_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import _daemon_instance_cli as cli
+
+    receipt = DaemonInstanceReceipt("a" * 32, tmp_path)
+    cleanup = Mock(return_value=InstanceCleanupResult(receipt.instance_id, "settled", "collected"))
+    monkeypatch.setattr(store, "cleanup", cleanup)
+    assert cli.main([
+        "cleanup", str(receipt.record_path), "5", "--no-terminate", "--collection",
+    ]) == 0
+    cleanup.assert_called_once_with(
+        receipt, stop_timeout=5, terminate=False, runtime_root=None, _collection=True,
+    )
 
 
 @pytest.mark.skipif(
