@@ -32,6 +32,7 @@ class LocalSpawner:
     ) -> SpawnedHost:
         from .. import __version__
         from . import spawner as core
+        from .pinned_host import PinnedSpawnedHost
 
         nonce = core.new_nonce()
         def launch() -> SpawnedHost:
@@ -44,10 +45,14 @@ class LocalSpawner:
                 **({"acquisition_launch": acquisition_launch} if acquisition_launch is not None else {}),
                 **({"retained_recovery": recovery_operation} if recovery_operation is not None else {}),
             )
-            spawned = core.SpawnedHost(
+            spawned = PinnedSpawnedHost(
                 local_port=handle.port, host_pid=handle.host_pid, child_pid=handle.child_pid,
                 protocol_version=handle.protocol_version, boundary=self.boundary,
                 nonce=nonce, state_file=handle.state_file, proc=handle.proc, _refresh=None,
+                # Fakes and older launchers may carry no pins: absent is None.
+                host_start=getattr(handle, "host_start", None),
+                child_start=getattr(handle, "child_start", None),
+                host_group_leader=getattr(handle, "host_group_leader", False) is True,
             )
             if acquisition_launch is not None:
                 acquisition_launch.retain_host(spawned)

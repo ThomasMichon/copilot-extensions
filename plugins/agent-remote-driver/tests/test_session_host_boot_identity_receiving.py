@@ -23,9 +23,11 @@ def test_relocated_compact_host_observes_the_same_native_boot_in_fresh_processes
     script = """
 import sys,uuid
 sys.path.insert(0,sys.argv[1])
-from agent_remote_driver.session_host import launcher
+from agent_remote_driver.session_host import host_custody, launcher
 assert launcher.__file__.startswith(sys.argv[1])
-observed=launcher._boot_id()
+assert host_custody.__file__.startswith(sys.argv[1])
+assert launcher.boot_id is host_custody.boot_id
+observed=host_custody.boot_id()
 if sys.platform == "win32" or sys.platform.startswith("linux"):
     assert str(uuid.UUID(observed)) == observed
 else:
