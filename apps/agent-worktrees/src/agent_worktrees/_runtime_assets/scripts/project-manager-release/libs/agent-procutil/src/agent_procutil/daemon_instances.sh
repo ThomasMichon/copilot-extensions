@@ -371,7 +371,9 @@ reconcile_daemon_instances() (
         if [[ "$id" =~ ^[a-f0-9]{32}$ ]] && _di_read "$path" record; then
             [[ -z "$runtime_root" || "${record[runtime_root]:-}" == "$runtime_root" ]] || continue
             if [[ "${record[purpose]:-}" == production ]]; then
-                [[ "${record[lifecycle]:-resident}" == finite-worker ]] || continue
+                [[ "${record[lifecycle]:-resident}" == finite-worker ||
+                    ( "${record[lifecycle]:-resident}" == resident &&
+                        "${record[state]:-}" == finished ) ]] || continue
             fi
             local remaining
             if [[ "$binding_state" == unknown ]]; then
@@ -393,7 +395,7 @@ reconcile_daemon_instances() (
             remaining="$(awk -v a="$start" -v b="$now" -v limit="$seconds" \
                 'BEGIN { printf "%.6f", limit-(b-a) }')"
             awk -v n="$remaining" 'BEGIN { exit !(n>0) }' || break
-            local -a options=()
+            local -a options=(--collection)
             [[ "$terminate" == true ]] || options+=(--no-terminate)
             [[ -z "$runtime_root" ]] || options+=(--runtime-root "$runtime_root")
             "$python" -I -S -B "$target" cleanup "$path" "$remaining" "${options[@]}" || {

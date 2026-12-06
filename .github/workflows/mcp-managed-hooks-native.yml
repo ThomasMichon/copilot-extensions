@@ -26,6 +26,10 @@ on:
       - plugins/agent-ssh/hooks.json
       - plugins/agent-ssh/tests/test_write_session_guidance.py
 
+concurrency:
+  group: mcp-managed-hooks-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

@@ -20,6 +20,10 @@ on:
       - worktree-manager/tests/production_picker/test_current_worktrees_feed.py
       - worktree-manager/tests/production_picker/test_resident_transport.py
 
+concurrency:
+  group: worktrees-roster-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

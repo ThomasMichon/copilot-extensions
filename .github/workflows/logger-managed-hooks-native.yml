@@ -39,6 +39,10 @@ on:
       - tools/build-bootstrap-capture.py
       - plugins/agent-bridge/tests/test_bootstrap_task_native.py
 
+concurrency:
+  group: logger-managed-hooks-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

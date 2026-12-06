@@ -1755,7 +1755,8 @@ disposable** instances and observed-exit finite control records. It never
 signals a live process by default: expired live instances remain held, including
 their supervisors. Explicit lifecycle owners may opt into `terminate=True`;
 that retains the existing identity, lease, protection and self-cleanup checks.
-Resident production and unexpired disposable records are preserved.
+Resident production records are preserved unless their own guard marked them
+`finished` (see below); unexpired disposable records are preserved.
 An optional absolute, unredirected `runtime_root` selects only records with that
 exact runtime anchor, not other installations or nested anchors. Cleanup checks
 the scope again under the instance lock before process queries or mutations.
@@ -1770,6 +1771,12 @@ Already-exited owned artifacts may be settled; live, protected, uncertain,
 foreign-runtime and resident-production records retain their existing holds.
 The additional finite-production control-record case requires observed native
 exit and never inherits disposable-artifact reclamation authority.
+A resident production record that its own guard marked `finished` is likewise
+collectable only as a control record: collection requires observed native exit
+(and a dead supervisor with settled descendants when supervised), never stops a
+process and never removes the resident's declared artifacts. Collection skips
+other resident states, including crash-stale `running` records, protected work and
+spawn failures. This bounds registry growth from clean resident restarts.
 Collectors resume lexicographically after the last visited canonical instance
 key and wrap at EOF, so protected, unexpired and held rows cannot permanently
 starve later entries. Count and whole-call time bounds still apply. The same
