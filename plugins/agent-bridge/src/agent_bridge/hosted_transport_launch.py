@@ -258,6 +258,7 @@ class HostedRetirement:
 def retire_launch(
     session_id: str, nonce: str, *, host: tuple[int, str | None],
     child: tuple[int, str | None], group_leader: bool = False, elevated: bool = False,
+    earlier_stop: str | None = None,
 ) -> HostedRetirement:
     """Stop one hosted launch through its Host and confirm what is gone.
 
@@ -268,6 +269,11 @@ def retire_launch(
     positive evidence within the exit grace. Only a launch whose every member
     is confirmed gone releases its hold; a failed hold leaves the caller's
     index record as the obligation. Blocking: run it off the event loop.
+
+    ``earlier_stop`` is the outcome of a previous attempt's Host signal. A
+    retry after ``"signalled"`` or ``"refused"`` only re-observes the
+    members and sends nothing; only a signal that ``"failed"`` (none was
+    delivered) is attempted again.
     """
     from agent_remote_driver.session_host.osutil import reap_zombie
 
@@ -299,9 +305,12 @@ def retire_launch(
             found["group"] = hosted_cleanup_pending.group_gone(group, str(host_start))
         return {name: "gone" if gone else "pending" for name, gone in found.items()}
 
-    outcome = "gone" if hosted_cleanup_pending.exited(host_pid, host_start) else signal_pinned(
-        host_pid, host_start,
-    )
+    if hosted_cleanup_pending.exited(host_pid, host_start):
+        outcome = "gone"
+    elif earlier_stop in {"signalled", "refused"}:
+        outcome = earlier_stop
+    else:
+        outcome = signal_pinned(host_pid, host_start)
     grace = ELEVATED_EXIT_GRACE_S if elevated else _REAP_GRACE_S
     deadline = time.monotonic() + grace
     members = statuses()
@@ -420,7 +429,11 @@ class HostedLaunchCustody(LocalSpawner):
         # The Host index whose live records name the stderr logs pruning keeps.
         self.index_path = index_path
         self.spawned: SpawnedHost | None = None
+        # Only a completed reap is final; an unfinished one is retried.
         self.reaped: dict[str, Any] | None = None
+        self._pending_reap: dict[str, Any] | None = None
+        self._retired: HostedRetirement | None = None
+        self._closed = False
         # A sudo-wrapped child runs as another user and exits on its stdin
         # EOF once its Host is gone; its retirement waits the longer grace.
         self.elevated = False
@@ -477,7 +490,17 @@ class HostedLaunchCustody(LocalSpawner):
         }
 
     async def reap(self, manager: SessionManager, session_id: str, reason: str) -> dict[str, Any] | None:
-        """Stop this launch through its Host; retire its records only once gone."""
+        """Stop this launch through its Host; retire its records only once gone.
+
+        Only a completed reap (every member confirmed gone and the index
+        record settled) is cached. An unfinished one is returned uncached, so
+        a later call re-observes the members and retries the conditional
+        index retirement -- without signalling the Host again once it was
+        signalled. The session's bridge lock is never removed here: a marker
+        is keyed by session, not launch, so removing it could delete a
+        replacement launch's live marker; a dead launch's marker is already
+        ignored by its readers.
+        """
         spawned = self.spawned
         if spawned is None:
             return None
@@ -488,35 +511,53 @@ class HostedLaunchCustody(LocalSpawner):
             session_id, spawned.host_pid, spawned.child_pid, reason,
         )
         host_start, child_start, group_leader = pinned_identities(spawned)
-        retired = await asyncio.to_thread(
-            retire_launch, session_id, spawned.nonce,
-            host=(spawned.host_pid, host_start), child=(spawned.child_pid, child_start),
-            group_leader=group_leader, elevated=self.elevated,
-        )
+        retired = self._retired
+        if retired is None or not retired.gone:
+            retired = await asyncio.to_thread(
+                retire_launch, session_id, spawned.nonce,
+                host=(spawned.host_pid, host_start), child=(spawned.child_pid, child_start),
+                group_leader=group_leader, elevated=self.elevated,
+                earlier_stop=_stop_outcome(self._retired),
+            )
+            self._retired = retired
+        settled: bool | None = None
         if retired.gone:
             settled = await asyncio.to_thread(
                 retire_index_record, getattr(manager, "_host_index", None), session_id,
                 lambda record: same_launch(record, spawned.nonce, spawned.host_pid, host_start),
             )
-            if settled is not False:
-                from . import bridge_lock
-
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(bridge_lock.remove_sync, session_id)
-        with contextlib.suppress(Exception):
-            await spawned.aclose()
-        self.reaped = {
+        if not self._closed:
+            self._closed = True
+            with contextlib.suppress(Exception):
+                await spawned.aclose()
+        result = {
             "pid": spawned.child_pid, "host_pid": spawned.host_pid, "reaped": retired.gone,
             **({} if retired.gone else {"cleanup_pending": True, "members": dict(retired.members)}),
+            **({"index_pending": True} if settled is False else {}),
             **({"signal_failed": retired.failed} if retired.failed else {}),
             **({"identity_refused": retired.refused} if retired.refused else {}),
         }
-        return self.reaped
+        if retired.gone and settled is not False:
+            self.reaped, self._pending_reap = result, None
+        else:
+            self._pending_reap = result
+        return result
 
     @property
     def cleanup_pending(self) -> bool:
         """Whether a reaped launch left processes not yet seen to exit."""
-        return bool(self.reaped and self.reaped.get("cleanup_pending"))
+        return bool(self._pending_reap and self._pending_reap.get("cleanup_pending"))
+
+
+def _stop_outcome(retired: HostedRetirement | None) -> str | None:
+    """The outcome of an earlier attempt's one Host signal, if any."""
+    if retired is None:
+        return None
+    if retired.signalled:
+        return "signalled"
+    if retired.refused:
+        return "refused"
+    return "failed" if retired.failed else None
 
 
 _STDERR_LOG_RETENTION_SECONDS = 7 * 24 * 3600

@@ -196,6 +196,24 @@ def test_an_unreadable_ledger_entry_refuses_every_relaunch(world: _World) -> Non
         hosted_cleanup_pending.require_settled("sid-u")
 
 
+def test_an_unlistable_ledger_directory_refuses_every_relaunch(
+    world: _World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world.host_exits = world.child_exits = False
+    retired = retire_launch("sid-l", "n", host=(_HOST, _HOST_START), child=(_CHILD, _CHILD_START))
+    assert retired.held_durably
+
+    def denied(path: Any) -> Any:
+        raise PermissionError(13, "listing denied", str(path))
+
+    # Creating the lease still works; only the listing is refused.
+    monkeypatch.setattr(os, "scandir", denied)
+
+    assert hosted_cleanup_pending.settled("sid-l", grace=0) is False
+    with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+        hosted_cleanup_pending.require_settled("sid-l")
+
+
 # -- record level: the index is retired only for a confirmed, matching launch --
 
 
@@ -264,7 +282,43 @@ async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
     else:
         assert index.calls == ([retired] if readable else [])
         assert all(thread is not threading.main_thread() for thread in index.threads)
-    assert removed == (["sid-r"] if retired else [])
+    # The session-keyed bridge lock may already name a replacement launch.
+    assert removed == []
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_reap_is_retried_without_a_second_stop_signal(world: _World) -> None:
+    world.host_exits = world.child_exits = False
+    index = _Index(_record(), readable=False)
+    manager = cast(Any, SimpleNamespace(_host_index=index))
+    custody = _custody()
+    closed: list[bool] = []
+
+    async def aclose() -> None:
+        closed.append(True)
+
+    cast(Any, custody.spawned).aclose = aclose
+
+    first = await custody.reap(manager, "sid-r", "test")
+    assert first is not None and first["cleanup_pending"] is True and custody.cleanup_pending
+    assert custody.reaped is None and len(world.gated) == 1
+
+    # The members exit after the grace; a retry only re-observes them.
+    world.host_exits = world.child_exits = True
+    second = await custody.reap(manager, "sid-r", "test")
+    assert second is not None and second["reaped"] is True and "cleanup_pending" not in second
+    assert second["index_pending"] is True and custody.reaped is None
+    assert not custody.cleanup_pending
+
+    # The failed index retirement is retried; only then is the reap final.
+    index.readable = True
+    third = await custody.reap(manager, "sid-r", "test")
+    assert third is not None and "index_pending" not in third and custody.reaped is third
+    assert index.calls == [True]
+    assert await custody.reap(manager, "sid-r", "test") is third
+
+    assert len(world.gated) == 1 and world.raw_kills == []
+    assert closed == [True]
 
 
 def test_same_launch_needs_the_nonce_and_the_pinned_host_token() -> None:
@@ -343,6 +397,40 @@ def test_a_creation_token_is_pinned_only_for_an_unreaped_child() -> None:
     assert created_start_token(SimpleNamespace(pid=os.getppid())) is None
 
 
+class _WinHandle(int):
+    closed = False
+
+
+@pytest.mark.parametrize(
+    ("process", "token"),
+    [
+        (SimpleNamespace(pid=7, _transport=SimpleNamespace(
+            is_closing=lambda: False, _proc=SimpleNamespace(_handle=_WinHandle(11)))), "born-11"),
+        (SimpleNamespace(pid=7, _handle=_WinHandle(12)), "born-12"),
+        (SimpleNamespace(pid=7, _transport=SimpleNamespace(
+            is_closing=lambda: True, _proc=SimpleNamespace(_handle=_WinHandle(13)))), None),
+        (SimpleNamespace(pid=7, _transport=SimpleNamespace(is_closing=lambda: False, _proc=None)), None),
+        (SimpleNamespace(pid=7, _handle=None), None),
+        (SimpleNamespace(pid=7, _handle=SimpleNamespace(closed=True)), None),
+    ],
+    ids=["asyncio child, transport open", "Popen handle", "already-exited child, transport closed",
+         "transport released its Popen", "closed Popen", "closed handle object"],
+)
+def test_a_windows_creation_token_is_read_only_through_the_held_creation_handle(
+    monkeypatch: pytest.MonkeyPatch, process: Any, token: str | None,
+) -> None:
+    from agent_remote_driver.session_host import host_custody
+
+    def no_pid_lookup(pid: int) -> str:
+        raise AssertionError("a Windows creation token must never be looked up by pid")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(host_custody, "process_start_time", no_pid_lookup)
+    monkeypatch.setattr(host_custody, "_handle_birth", lambda handle: f"windows:born-{int(handle)}")
+
+    assert host_custody.created_start_token(process) == token
+
+
 @pytest.mark.parametrize(
     ("reported_pid", "reported", "created", "pinned"),
     [
@@ -365,6 +453,52 @@ def test_the_creation_token_is_authoritative_for_a_host_the_launcher_created(
 
 
 # -- the real Host stops its own tree -------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Windows job ends the tree with the Host")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leader", [True, False], ids=["group leader", "contained"])
+async def test_the_owner_stop_never_reaches_a_descendant_census(
+    monkeypatch: pytest.MonkeyPatch, leader: bool,
+) -> None:
+    from agent_remote_driver.session_host import host as host_mod
+    from agent_remote_driver.session_host import host_custody, osutil
+
+    def census(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the owner stop must not enumerate or signal numeric descendants")
+
+    monkeypatch.setattr(host_mod, "_tree_kill", census)
+    monkeypatch.setattr(osutil, "kill_pid", census)
+    monkeypatch.setattr(os, "kill", census)
+    groups: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, signum: groups.append((pgid, signum)))
+    monkeypatch.setattr(host_custody, "is_group_leader", lambda: leader)
+    events: list[str] = []
+
+    class _Child:
+        returncode: int | None = None
+
+        def kill(self) -> None:
+            events.append("child.kill")
+
+    class _Host:
+        async def _self_reap(self, reason: str) -> None:
+            raise AssertionError("the owner stop must not use the census-based self-reap")
+
+        async def close(self) -> None:
+            events.append("host.close")
+
+    await host_custody._owner_stop(_Host(), _Child())
+
+    assert groups == ([(0, signal.SIGTERM)] if leader else [])
+    assert events == ["child.kill", "host.close"]
+
+    reaped = _Child()
+    reaped.returncode = 0
+    events.clear()
+    await host_custody._owner_stop(_Host(), reaped)
+    assert events == ["host.close"]
+
 
 
 @pytest.fixture

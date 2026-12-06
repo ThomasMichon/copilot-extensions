@@ -248,6 +248,18 @@ def release(session_id: str, nonce: str) -> bool:
         return False
 
 
+def _entries() -> list[Path]:
+    """Every ledger entry path; an unlistable directory raises.
+
+    ``Path.glob`` swallows listing errors, which would read an unreadable
+    ledger as empty and release a survivor's hold.
+    """
+    directory = _directory()
+    with os.scandir(directory) as listing:
+        names = sorted(entry.name for entry in listing if entry.name.endswith(".json"))
+    return [directory / name for name in names]
+
+
 def _settle_once(session_id: str, *, others: bool = False) -> tuple[bool, bool]:
     """Remove each settled entry of ``session_id`` (or, with ``others``, of
     every other session); return ``(all settled, any elevated)``.
@@ -259,7 +271,7 @@ def _settle_once(session_id: str, *, others: bool = False) -> tuple[bool, bool]:
     own = f"{_digest(session_id, 32)}."
     settled_all, elevated = True, False
     with _exclusive():
-        for path in sorted(_directory().glob("*.json")):
+        for path in _entries():
             if path.name.startswith(own) is others:
                 continue
             try:
