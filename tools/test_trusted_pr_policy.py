@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
@@ -93,6 +94,46 @@ def step(job: dict[str, Any], name: str) -> dict[str, Any]:
     return next(s for s in job["steps"] if s.get("name") == name)
 
 
+def assert_coalesces_only_identical_signals(workflow: dict[Any, Any]) -> None:
+    # Queued runs coalesce only when the signal's head, PR numbers and run-name
+    # hint (its whole selection) match; running jobs and other triggers never do.
+    group = " ".join(workflow["concurrency"]["group"].split())
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+    assert group == (
+        "${{ github.event_name == 'workflow_run' && format('{0}-signal-{1}-{2}-{3}', "
+        "github.workflow, github.event.workflow_run.head_sha, "
+        "join(github.event.workflow_run.pull_requests.*.number, ','), "
+        "github.event.workflow_run.display_title) || format('{0}-run-{1}', "
+        "github.workflow, github.run_id) }}"
+    )
+
+
+def test_maintainer_approval_coalesces_only_identical_signals() -> None:
+    approval = yaml.safe_load(
+        (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
+    )
+    assert_coalesces_only_identical_signals(approval)
+    job_groups = [
+        job["concurrency"]["group"] for job in approval["jobs"].values() if "concurrency" in job
+    ]
+    assert job_groups == ["maintainer-approval-${{ github.repository }}-${{ matrix.head }}"]
+
+
+def test_signal_coalescing_keys_cover_every_selection_input() -> None:
+    # Coalescing is only safe while two signals with one key select the same
+    # pull requests. Every signal field the shared selection reads must be in
+    # the key; `path` is validated to be the single signal workflow.
+    source = (ROOT / ".github" / "actions" / "pr-signal.cjs").read_text(encoding="utf-8")
+    selection = source[source.index("function selection("):source.index("function summarize(")]
+    fields = set(re.findall(r"\brun\.([a-z_]+)", selection)) - {"path"}
+    assert fields == {"head_sha", "pull_requests", "display_title"}
+    for name in ("workflow-lockdown-guard.yml", "maintainer-approval.yml"):
+        flow = yaml.safe_load((WORKFLOW.parent / name).read_text(encoding="utf-8"))
+        group = flow["concurrency"]["group"]
+        for field in fields:
+            assert f"github.event.workflow_run.{field}" in group, (name, field)
+
+
 GUARD_STEP = "Check protected-path changes are submitted by the repo owner"
 STATUS_STEP = "Determine collaborator / Maintainer status"
 REQUEST_STEP = "Request Copilot review as a licensed Maintainer account"
@@ -106,7 +147,7 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
         "workflows": ["Pull request signal"], "types": ["completed"],
     }
     assert not (WORKFLOW.parent / "copilot-review-gate.yml").exists()
-    assert "concurrency" not in workflow
+    assert_coalesces_only_identical_signals(workflow)
     assert workflow["permissions"] == {"contents": "read", "pull-requests": "read"}
     jobs = workflow["jobs"]
     resolve = jobs["resolve"]
