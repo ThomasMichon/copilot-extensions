@@ -1,0 +1,9 @@
+{
+  "comment": "Add an unwired non-loading systemd manager reader with typed absence and bounded connection cleanup",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

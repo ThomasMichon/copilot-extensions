@@ -189,6 +189,21 @@ Fragment and drop-in paths are preserved for later definition checks, not
 treated as proof of ownership. No scheduler entrypoint calls this helper yet,
 and querying activity does not authorize retirement or change update ownership.
 
+`systemd_manager_reader.read_manager_units()` separately performs exact,
+non-loading `GetUnit` calls through the Linux-only `dbus-fast` dependency.
+Only a matching `NoSuchUnit` error from the addressed unique manager owner
+produces `UnloadedUnit(name)`; denial, unavailable manager/transport and malformed
+replies refuse. `LoadedUnit` retains the queried name and returned object path,
+not effective definition or inactivity evidence. The observation records the
+explicit bus path, bus ID, manager owner/PID/account and typed `UnitPath` array,
+preserving spaces and search order. Changed owner or search path refuses.
+One shared deadline includes connection, authentication, Hello, queries and
+disconnect settlement; no helper process, enumeration, unit-property read,
+`LoadUnit` or shell command is used. The caller still owns endpoint/search-root
+policy, lifecycle serialization and fresh mutation-time checks. No entrypoint
+calls this reader yet; isolated-systemd qualification, effective loaded-definition
+binding and Linux retirement admission remain separate work.
+
 `inspect_linux_definition()` is a separate unwired read-only helper. It captures
 both unit paths through `LinuxUnitProof`, decodes the captured UTF-8 bytes and
 requires exact complete service and timer bodies. Supported forms include
