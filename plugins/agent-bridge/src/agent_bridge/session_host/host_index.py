@@ -327,6 +327,31 @@ class HostIndex:
             yield True
             del self._records[expected.session_id]
 
+    def retire_matching(self, session_id: str, matches: Callable[[HostRecord], bool]) -> bool | None:
+        """Remove ``session_id``'s record only while it is still the one ``matches`` chose.
+
+        Both the read and the conditional removal use the strict inventory
+        under the cross-process mutex: an unreadable index raises rather than
+        reading as absent, and a record another generation registered between
+        the match and the removal is kept. ``matches`` runs outside the mutex.
+        Returns ``None`` without a record, ``False`` when it does not match or
+        was replaced, ``True`` once removed. Blocking: run it off the event loop.
+        """
+        with self._locked_records(strict=True):
+            current = self._records.get(session_id)
+        if current is None:
+            return None
+        if not matches(current):
+            return False
+        with self._locked_records(strict=True):
+            if self._records.get(session_id) != current:
+                return False
+            remaining = self._records.copy()
+            del remaining[session_id]
+            self._flush(remaining)
+            self._records = remaining
+        return True
+
     def release_exited_local(
         self, expected: HostRecord, *, settle: Callable[[HostRecord], bool] | None = None,
         inherited_by: str | None = None,
