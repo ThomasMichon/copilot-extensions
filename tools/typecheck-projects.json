@@ -847,6 +847,132 @@
       "requirements": "tools/typecheck-runner-requirements.txt"
     },
     {
+      "name": "agent-bridge-application",
+      "include": [
+        "apps/agent-bridge"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-codespaces-application",
+      "include": [
+        "apps/agent-codespaces"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-containers-application",
+      "include": [
+        "apps/agent-containers"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-dispatch-application",
+      "include": [
+        "apps/agent-dispatch"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-index-application",
+      "include": [
+        "apps/agent-index"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-logger-application",
+      "include": [
+        "apps/agent-logger"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-machines-application",
+      "include": [
+        "apps/agent-machines"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-mcp-application",
+      "include": [
+        "apps/agent-mcp"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-pull-requests-application",
+      "include": [
+        "apps/agent-pull-requests"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-remote-driver-application",
+      "include": [
+        "apps/agent-remote-driver"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-ssh-application",
+      "include": [
+        "apps/agent-ssh"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-vault-application",
+      "include": [
+        "apps/agent-vault"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-worktrees-application",
+      "include": [
+        "apps/agent-worktrees"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "budget-guidance-application",
+      "include": [
+        "apps/budget-guidance"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
       "name": "worktree-manager",
       "include": [
         "worktree-manager"
