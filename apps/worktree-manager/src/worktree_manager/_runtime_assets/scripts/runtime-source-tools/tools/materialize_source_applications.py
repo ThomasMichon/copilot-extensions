@@ -14,7 +14,10 @@ from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
 
 import materialize_installer_engine as assets
+import published_application as published
 from promotion_complete_source import _path as source_path
+from promotion_release_scope import load_scope
+from published_application import normalized as _normalized
 
 _TOOLING = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_TOOLING / "libs/installer-engine"))
@@ -307,10 +310,6 @@ def _local_members(source: Path, mappings: dict[str, Any]) -> dict[str, Path]:
             if path.is_file():
                 members[path.relative_to(source).as_posix()] = path
     return members
-
-
-def _normalized(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def _first_party(root: Path) -> dict[str, Path | None]:
@@ -863,6 +862,13 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
         raise ValueError("application source commands conflict with project inputs")
     for entry in launchers:
         source_path(entry)
+    scope = load_scope(root)
+    if scope is not None:
+        # Promotion publishes only the released paths, so the emitted bytes are exactly those.
+        members = {
+            entry: path for entry, path in members.items()
+            if scope.released(f"apps/{name}/{entry}")
+        }
     for path in members.values():
         if problem := assets.derived_path_problem(path, root, required=True):
             raise ValueError(problem)
@@ -935,52 +941,10 @@ def bind_source(root: Path, *, source_commit: str, source_tree: str) -> list[str
             lines.append(f"OMIT {application}: not emitted")
             continue
         try:
-            lines.append(_bind(root, source, name, source_commit, source_tree))
+            lines.append(published.bind(root, source, name, source_commit, source_tree))
         except (OSError, ValueError, RuntimeError) as error:
             lines.append(f"SKIP {target}: {error}")
     return lines
-
-
-def _bind(root: Path, source: Path, name: str, source_commit: str, source_tree: str) -> str:
-    application = root / "apps" / name
-    target = application / "runtime-source.json"
-    if problem := assets.derived_path_problem(target, root, required=False):
-        raise ValueError(problem)
-    if target.exists():
-        raise ValueError("application source association already exists")
-    from standalone_python_artifacts import TRUSTED_ROOT
-
-    previous = sys.path[:]
-    try:
-        sys.path.insert(0, str(TRUSTED_ROOT / "libs/versioned-runtime"))
-        import versioned_runtime_identity as owner
-        import versioned_runtime_fingerprint as fingerprints
-    finally:
-        sys.path[:] = previous
-    metadata = tomllib.loads((application / "pyproject.toml").read_text(encoding="utf-8"))
-    project = metadata.get("project")
-    declared = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8")).get("project")
-    project_name = project.get("name") if isinstance(project, dict) else None
-    version = project.get("version") if isinstance(project, dict) else None
-    source_name = declared.get("name") if isinstance(declared, dict) else None
-    if (
-        not isinstance(project_name, str) or not isinstance(source_name, str)
-        or _normalized(project_name) != _normalized(source_name)
-        or not isinstance(version, str)
-    ):
-        raise ValueError("application source project identity is invalid")
-    digest = owner.assembly_hash(
-        application, native_path=fingerprints.native_path,
-        fingerprint=fingerprints.fingerprint_source,
-    )
-    identity = owner.SourceIdentity(
-        name, version, source_commit, source_tree, digest,
-        owner.runtime_version(version, source_commit, digest),
-    )
-    document = identity.document()
-    owner.parse_source_identity(document, package_version=version, plugin=name)
-    target.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
-    return f"OK   {target} (source-qualified application identity)"
 
 
 def bind_promotion_source(root: Path, read_identity: Callable[[], str]) -> list[str]:
@@ -998,3 +962,20 @@ def promotion_outputs(root: Path) -> tuple[str, ...]:
         f"apps/{name}" for _source, name in _declared(root)
         if (root / "apps" / name / "runtime-source.json").is_file()
     )
+
+
+def adopt_published(root: Path, project: Path, *, source_commit: str, source_tree: str) -> str | None:
+    """Make a declared project of a private composed tree its published application.
+
+    Promotion published ``apps/<name>`` and bound it to the composed source. The project
+    directory is replaced by exactly those bytes so every later build, assembly digest and
+    profile reads the published application, never a second copy of its source. A project that
+    has not opted in is left alone; an opted-in one whose application is missing, linked, bound
+    to another source or not byte-exact to its own digest fails closed.
+    """
+    root = root.absolute()
+    name = next((name for source, name in _declared(root) if source == project.absolute()), None)
+    if name is None:
+        return None
+    published.adopt(root, project, name, source_commit=source_commit, source_tree=source_tree)
+    return name

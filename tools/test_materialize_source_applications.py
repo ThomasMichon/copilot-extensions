@@ -387,6 +387,167 @@ def test_second_application_emits_beside_manager_with_its_nested_libraries(
     ]
 
 
+def _release_scope(root: Path) -> None:
+    _write(root, "tools/promotion-release-scope.json", json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope/v1",
+        "release_roots": ["apps", "libs", "plugins", "tools", "worktree-manager"],
+        "excluded": {},
+    }))
+    _write(root, "tools/promotion-release-scope-patterns.json", json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope-patterns/v1",
+        "excluded_patterns": {"*/*/libs/*/tests": "tests inside a vendored library copy"},
+    }))
+
+
+def test_an_emitted_application_carries_exactly_what_promotion_releases(candidate: Path) -> None:
+    import versioned_runtime_source as owner
+    from promotion_release_scope import load_scope
+
+    plugin = _add_plugin_application(candidate)
+    _write(plugin, "libs/alpha/tests/test_alpha.py", "def test_alpha():\n    pass\n")
+    _release_scope(candidate)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    emitted = candidate / "apps/agent-example"
+    assert (emitted / "libs/alpha/src/alpha_lib/__init__.py").is_file()
+    assert not (emitted / "libs/alpha/tests").exists()
+    assert all(line.startswith("OK") for line in applications.bind_source(
+        candidate, source_commit="a" * 40, source_tree="b" * 40,
+    ))
+    scope = load_scope(candidate)
+    assert scope is not None and all(
+        scope.released(path.relative_to(candidate).as_posix())
+        for path in emitted.rglob("*") if path.is_file()
+    )
+    assert owner.read_source_identity(emitted, "0.4.0", plugin="agent-example") is not None
+    assert (plugin / "libs/alpha/tests/test_alpha.py").is_file()
+
+
+def test_an_application_carrying_unreleased_paths_is_not_bound(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _write(plugin, "libs/alpha/tests/test_alpha.py", "def test_alpha():\n    pass\n")
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    _release_scope(candidate)
+    bound = applications.bind_source(candidate, source_commit="a" * 40, source_tree="b" * 40)
+    skipped = [line for line in bound if line.startswith("SKIP")]
+    assert len(skipped) == 1 and "agent-example" in skipped[0], bound
+    assert "outside the release scope" in skipped[0]
+    assert not (candidate / "apps/agent-example/runtime-source.json").exists()
+
+
+def test_an_application_carrying_a_link_is_not_bound(candidate: Path) -> None:
+    _add_plugin_application(candidate)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    emitted = candidate / "apps/agent-example"
+    try:
+        (emitted / "linked.json").symlink_to(emitted / "pyproject.toml")
+    except OSError:
+        pytest.skip("symbolic links are not permitted here")
+    bound = applications.bind_source(candidate, source_commit="a" * 40, source_tree="b" * 40)
+    skipped = [line for line in bound if line.startswith("SKIP")]
+    assert len(skipped) == 1 and "must not contain links" in skipped[0], bound
+    assert not (emitted / "runtime-source.json").exists()
+
+
+def _published(candidate: Path) -> tuple[Path, Path]:
+    """A plugin whose application was emitted and bound to one source, as promotion does."""
+    plugin = _add_plugin_application(candidate)
+    _write(plugin, "skills/legacy/SKILL.md", "legacy only\n")
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    assert all(line.startswith("OK") for line in applications.bind_source(
+        candidate, source_commit="a" * 40, source_tree="b" * 40,
+    ))
+    return plugin, candidate / "apps/agent-example"
+
+
+def test_a_published_application_replaces_its_project_byte_exactly(candidate: Path) -> None:
+    plugin, emitted = _published(candidate)
+    published = _tree(emitted)
+    assert applications.adopt_published(
+        candidate, plugin, source_commit="a" * 40, source_tree="b" * 40,
+    ) == "agent-example"
+    assert _tree(plugin) == published
+    assert not (plugin / "skills").exists() and not (plugin / "application-source.json").exists()
+    assert applications.adopt_published(
+        candidate, plugin, source_commit="a" * 40, source_tree="b" * 40,
+    ) is None
+
+
+def test_a_project_that_has_not_opted_in_is_not_adopted(candidate: Path) -> None:
+    plugin = candidate / "plugins/agent-legacy"
+    _write(plugin, "pyproject.toml", '[project]\nname = "agent-legacy"\nversion = "1.0"\n')
+    before = _tree(plugin)
+    assert applications.adopt_published(
+        candidate, plugin, source_commit="a" * 40, source_tree="b" * 40,
+    ) is None
+    assert _tree(plugin) == before
+
+
+def _tamper_published(emitted: Path) -> None:
+    (emitted / "ready.json").write_text('{"ready": false}\n', encoding="utf-8")
+
+
+def _unbind_published(emitted: Path) -> None:
+    (emitted / "runtime-source.json").unlink()
+
+
+def _unpublish(emitted: Path) -> None:
+    shutil.rmtree(emitted)
+
+
+@pytest.mark.parametrize(("damage", "problem", "source"), [
+    (_tamper_published, "does not match its source identity", ("a" * 40, "b" * 40)),
+    (_unbind_published, "has no valid source identity", ("a" * 40, "b" * 40)),
+    (_unpublish, "is not published", ("a" * 40, "b" * 40)),
+    (lambda _emitted: None, "is bound to another source", ("c" * 40, "b" * 40)),
+    (lambda _emitted: None, "is bound to another source", ("a" * 40, "c" * 40)),
+])
+def test_a_published_application_that_is_not_exact_is_refused(
+    candidate: Path, damage: Callable[[Path], None], problem: str, source: tuple[str, str],
+) -> None:
+    plugin, emitted = _published(candidate)
+    damage(emitted)
+    before = _tree(plugin)
+    with pytest.raises(ValueError, match=problem):
+        applications.adopt_published(
+            candidate, plugin, source_commit=source[0], source_tree=source[1],
+        )
+    assert _tree(plugin) == before
+
+
+def test_a_published_application_carrying_a_link_is_refused(candidate: Path) -> None:
+    plugin, emitted = _published(candidate)
+    try:
+        (emitted / "linked.json").symlink_to(emitted / "ready.json")
+    except OSError:
+        pytest.skip("symbolic links are not permitted here")
+    before = _tree(plugin)
+    with pytest.raises(ValueError, match="must not contain links"):
+        applications.adopt_published(
+            candidate, plugin, source_commit="a" * 40, source_tree="b" * 40,
+        )
+    assert _tree(plugin) == before
+
+
+@pytest.mark.parametrize("linked", ["project", "ancestor"])
+def test_a_project_reached_through_a_link_is_never_replaced(
+    candidate: Path, tmp_path: Path, linked: str,
+) -> None:
+    plugin, _emitted = _published(candidate)
+    target = plugin if linked == "project" else plugin.parent
+    outside = tmp_path / "outside"
+    shutil.move(target, outside)
+    try:
+        target.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not permitted here")
+    before = _tree(outside)
+    with pytest.raises(ValueError, match="must not contain links"):
+        applications.adopt_published(
+            candidate, plugin, source_commit="a" * 40, source_tree="b" * 40,
+        )
+    assert _tree(outside) == before
+
+
 def test_the_repository_projects_are_scanned_once_for_all_declared_applications(
     candidate: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 
 from artifact_source_build import PromotionArtifactError, validate_static_build
@@ -104,7 +105,10 @@ def build_inputs(source: Path, *, root: Path | None) -> tuple[dict[str, object],
         raise PromotionArtifactError("runtime resource source must not be linked")
     helper = source / "scripts/standalone_build.py"
     trusted = TRUSTED_ROOT / "libs/versioned-runtime/standalone_build.py"
-    if not helper.is_file() or helper.read_bytes() != trusted.read_bytes():
+    # A published application ships its Python project only: the resources are already embedded in
+    # its package and the build helper travels at the project root instead of in plugin scripts.
+    published = not os.path.lexists(source / "scripts") and (source / "runtime-source.json").is_file()
+    if not published and (not helper.is_file() or helper.read_bytes() != trusted.read_bytes()):
         raise PromotionArtifactError("runtime build helper differs from the trusted builder")
     declarations = [
         node.value for node in ast.parse(trusted.read_text(encoding="utf-8")).body
@@ -116,6 +120,20 @@ def build_inputs(source: Path, *, root: Path | None) -> tuple[dict[str, object],
     if len(declarations) != 1:
         raise PromotionArtifactError("invalid trusted runtime resource declaration")
     mapping = ast.literal_eval(declarations[0])
+    if published:
+        embedded_helper = source / "_standalone_runtime_build.py"
+        if not embedded_helper.is_file() or embedded_helper.read_bytes() != trusted.read_bytes():
+            raise PromotionArtifactError("included runtime build helper differs from its source")
+        resources = {
+            "agent_containers/" + destination: source / "src/agent_containers" / destination
+            for destination in (*mapping.values(), "_runtime_profile.py")
+        }
+        for name, path in resources.items():
+            if not path.is_file():
+                raise PromotionArtifactError(f"missing runtime resource: {name}")
+        return validate_static_build(
+            source, trusted_setup=(TRUSTED_ROOT / CONSUMER / "setup.py").read_bytes(),
+        ), {}
     resources = {
         "agent_containers/" + destination: source / "scripts" / name
         for name, destination in mapping.items()

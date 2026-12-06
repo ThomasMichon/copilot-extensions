@@ -5,13 +5,14 @@ These are construction inputs, not release approval or runtime activation.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from collections.abc import Callable, Iterator, Sequence
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -508,6 +509,52 @@ def _profile_feed(
     return policy, feed
 
 
+def _embedded_procutil(
+    owner: ExitStack, snapshot: Path, selected: source_inputs.ProjectSource, packages: set[Path],
+) -> tuple[Path, ...]:
+    """A package root for the process ownership a published application embeds.
+
+    The installer loads process ownership from a package root named ``agent-procutil``. An
+    application published with its first-party code in its own ``src`` no longer declares that
+    package, and the composition carries the library without its project metadata. The root is
+    therefore built, for the life of ``owner``, from the application's embedded copy, and only
+    when that copy is byte-identical to the composition's library, so the code that owns
+    processes while installing is the code the application ships.
+    """
+    for root in packages:
+        try:
+            name = dependencies._toml(root / "pyproject.toml")["project"]["name"]
+        except (OSError, ValueError, KeyError, TypeError, dependencies.DependencyPolicyError) as error:
+            raise ProfileError(f"package root has no readable project name: {root}") from error
+        if name == "agent-procutil":
+            return ()
+    embedded = selected.payload / "src" / "agent_procutil"
+    if not embedded.is_dir():
+        return ()
+    library = source_inputs._member(snapshot, "source/libs/agent-procutil") / "src" / "agent_procutil"
+
+    def files(directory: Path) -> dict[str, bytes]:
+        found: dict[str, bytes] = {}
+        for path in sorted(directory.rglob("*")):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ProfileError("process-ownership source must not contain links")
+            if path.is_file() and not path.name.upper().startswith("LICENSE"):
+                found[path.relative_to(directory).as_posix()] = path.read_bytes()
+        return found
+
+    shipped = files(embedded)
+    if shipped != files(library):
+        raise ProfileError("embedded process-ownership source differs from the selected source closure")
+    root = Path(owner.enter_context(tempfile.TemporaryDirectory(prefix="ce-procutil-"))).resolve(strict=True)
+    (root / "pyproject.toml").write_text('[project]\nname = "agent-procutil"\nversion = "0"\n', encoding="utf-8")
+    for name, content in shipped.items():
+        destination = root / "src" / "agent_procutil" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(content)
+    return (root,)
+
+
 def _prepare_profile(
     snapshot: Path, selected: source_inputs.ProjectSource, wheels: dict[str, dict[str, Any]],
     record: dict[str, Any], output: Path, transaction: dependencies.RetainedUVInstall,
@@ -526,54 +573,56 @@ def _prepare_profile(
         max_total_metadata_bytes=128 << 20, max_wheel_bytes=128 << 20,
         max_closure_bytes=512 << 20, max_temporary_bytes=1 << 30,
     )
-    packages = set(engine._package_roots(selected.payload))
-    associated = {row.get("wheel_directory") for row in wheels.values()}
-    for project in selected.record["projects"].values():
-        if project.get("wheels") in associated:
-            packages.update(engine._package_roots(
-                source_inputs._member(snapshot, project["payload"]),
-            ))
-    acquisition = acquire_wheel_inputs(
-        record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
-        cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
-        ssl_context=feed.context, proxies=feed.proxies,
-        procutil=frozen_procutil(engine.FrozenInputs(
-            selected.payload, tuple(sorted(packages)),
-            selected.identity.assembly_hash,
-        )),
-    ) if record["files"] else nullcontext(None)
-    with acquisition as acquired:
-        project = selected.project
-        archives = dict(acquired.snapshot.paths) if acquired is not None else {}
-        archives.update({
-            wheel["filename"]: source_inputs._member(
-                snapshot, wheel.get("wheel_directory", project["wheels"]) + "/" + wheel["filename"],
-            )
-            for wheel in wheels.values()
-        })
-        expected = {item["filename"]: item["sha256"] for item in record["files"]}
-        expected.update({item["filename"]: item["sha256"] for item in wheels.values()})
-        if len(archives) != len(record["files"]) + len(wheels):
-            raise ProfileError("registry and associated first-party wheel filenames collide")
-        with retain_wheel_inputs(
-            archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-            max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-        ) as retained:
-            profile = complete_profile(
-                selected, record["target"], record["roots"], retained,
-                policy_id=policy["policyId"], acquisition_id=feed.policy_id, deadline=deadline,
-            )
-            runtime = retained.subset(tuple(item["filename"] for item in profile.record()["wheels"]))
-            inputs = profile_wheel_inputs(
-                profile, runtime, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
-                max_metadata_bytes=4 << 20, limits=wheel_limits(), deadline=deadline,
-            )
-            inputs.verify()
-            prepared = _write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
-            inputs.verify()
-            if acquired is not None:
-                (output / "acquisition.json").write_bytes(acquired.evidence_json)
-            return prepared
+    with ExitStack() as owner:
+        packages = set(engine._package_roots(selected.payload))
+        associated = {row.get("wheel_directory") for row in wheels.values()}
+        for project in selected.record["projects"].values():
+            if project.get("wheels") in associated:
+                packages.update(engine._package_roots(
+                    source_inputs._member(snapshot, project["payload"]),
+                ))
+        packages.update(_embedded_procutil(owner, snapshot, selected, packages))
+        acquisition = acquire_wheel_inputs(
+            record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
+            cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
+            ssl_context=feed.context, proxies=feed.proxies,
+            procutil=frozen_procutil(engine.FrozenInputs(
+                selected.payload, tuple(sorted(packages)),
+                selected.identity.assembly_hash,
+            )),
+        ) if record["files"] else nullcontext(None)
+        with acquisition as acquired:
+            project = selected.project
+            archives = dict(acquired.snapshot.paths) if acquired is not None else {}
+            archives.update({
+                wheel["filename"]: source_inputs._member(
+                    snapshot, wheel.get("wheel_directory", project["wheels"]) + "/" + wheel["filename"],
+                )
+                for wheel in wheels.values()
+            })
+            expected = {item["filename"]: item["sha256"] for item in record["files"]}
+            expected.update({item["filename"]: item["sha256"] for item in wheels.values()})
+            if len(archives) != len(record["files"]) + len(wheels):
+                raise ProfileError("registry and associated first-party wheel filenames collide")
+            with retain_wheel_inputs(
+                archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
+                max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
+            ) as retained:
+                profile = complete_profile(
+                    selected, record["target"], record["roots"], retained,
+                    policy_id=policy["policyId"], acquisition_id=feed.policy_id, deadline=deadline,
+                )
+                runtime = retained.subset(tuple(item["filename"] for item in profile.record()["wheels"]))
+                inputs = profile_wheel_inputs(
+                    profile, runtime, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
+                    max_metadata_bytes=4 << 20, limits=wheel_limits(), deadline=deadline,
+                )
+                inputs.verify()
+                prepared = _write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
+                inputs.verify()
+                if acquired is not None:
+                    (output / "acquisition.json").write_bytes(acquired.evidence_json)
+                return prepared
 
 
 def prepare_registry_lock(
