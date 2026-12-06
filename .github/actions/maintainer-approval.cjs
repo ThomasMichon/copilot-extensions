@@ -80,7 +80,7 @@ async function evaluateHead(github, context, headSha) {
   });
   const roster = await readRoster(github, context, BASE);
   const decisions = [];
-  let reviewsThrough = 0;
+  const reviewsThrough = { at: 0, ids: [] };
   for (const { number } of open.filter((pr) => pr.head.sha === headSha).sort((a, b) => a.number - b.number)) {
     const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
     if (pr.state !== "open" || pr.base.ref !== BASE || pr.head.sha !== headSha) continue;
@@ -88,7 +88,9 @@ async function evaluateHead(github, context, headSha) {
       ...context.repo, pull_number: number, per_page: 100,
     });
     for (const review of reviews) {
-      reviewsThrough = Math.max(reviewsThrough, Date.parse(review.submitted_at || "") || 0);
+      const at = Date.parse(review.submitted_at || "");
+      if (at > reviewsThrough.at) Object.assign(reviewsThrough, { at, ids: [String(review.id)] });
+      else if (at === reviewsThrough.at) reviewsThrough.ids.push(String(review.id));
     }
     decisions.push({ number, author: pr.user?.login, result: decide(pr, reviews, roster),
       reviews: reviews.map((review) => [review.id, review.state, review.commit_id]) });
@@ -124,21 +126,23 @@ async function stableEvaluation(github, context, headSha, attempts) {
 }
 
 // Each status records in its target_url fragment what the scheduled catch-up
-// needs to know: a completed decision records the newest review it read
-// (`reviews-through=<time>` or `none`), and a pending or fail-closed status
-// records which consecutive incomplete attempt it is (`incomplete=<n>`).
+// needs to know: a completed decision records when the newest review it read
+// was submitted and, because that time has one-second precision, which reviews
+// from that second it read (`reviews-through=<time>&read=<id>,...` or `none`).
+// A pending or fail-closed status records which consecutive incomplete attempt
+// it is (`incomplete=<n>`).
 const RETRY_LIMIT = 6;
 const RETRY_BASE_MS = 10 * 60 * 1000;
 
 function statusMarker(targetUrl) {
-  const match = /#(reviews-through|incomplete)=([^#]+)$/.exec(String(targetUrl || ""));
+  const match = /#(reviews-through|incomplete)=([^#&]+)(?:&read=([0-9,]+))?$/.exec(String(targetUrl || ""));
   if (!match) return null;
   if (match[1] === "incomplete") {
     const attempt = Number(match[2]);
-    return Number.isInteger(attempt) && attempt > 0 ? { incomplete: attempt } : null;
+    return Number.isInteger(attempt) && attempt > 0 && !match[3] ? { incomplete: attempt } : null;
   }
   const at = match[2] === "none" ? 0 : Date.parse(match[2]);
-  return Number.isFinite(at) ? { reviewsThrough: at } : null;
+  return Number.isFinite(at) ? { reviewsThrough: at, read: new Set((match[3] || "").split(",")) } : null;
 }
 
 // Counts consecutive incomplete attempts from the head's latest status. The
@@ -173,8 +177,8 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
   if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
   const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
   const incomplete = `${runUrl}#incomplete=${await nextAttempt(github, context, core, headSha)}`;
-  const completed = (reviewsThrough) =>
-    `${runUrl}#reviews-through=${reviewsThrough ? new Date(reviewsThrough).toISOString() : "none"}`;
+  const completed = ({ at, ids }) => `${runUrl}#reviews-through=` +
+    (at ? `${new Date(at).toISOString()}&read=${[...ids].sort().join(",")}` : "none");
   const publish = (state, description, targetUrl = incomplete) => github.rest.repos.createCommitStatus({
     ...context.repo, sha: headSha, context: CONTEXT, state, description: describe(description),
     target_url: targetUrl,
@@ -219,7 +223,7 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
   }
   if (!evaluated) {
     await finish("failure", `No open ${BASE} pull request currently has this head; reopening one re-evaluates it.`,
-      headSha, completed(0));
+      headSha, completed({ at: 0 }));
     return null;
   }
   const state = evaluated.ok ? "success" : "failure";
@@ -232,11 +236,11 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
 // would wake -- is held for Actions approval, so Copilot's review never wakes
 // this check. A schedule instead re-evaluates each open base head authored by a
 // collaborator (Contributor or Maintainer) that has no status yet, a submitted
-// review newer than the newest review its latest status read, or an incomplete
-// latest status (left pending by a killed job, or failed closed on an error)
-// whose backoff has elapsed. A completed evaluation records the reviews it read,
-// so a head is caught up once per review, including one that landed after its
-// last read. Incomplete attempts retry after 10, 20, 40, 80 and 160 minutes and
+// review its latest completed status did not read, or an incomplete latest
+// status (left pending by a killed job, or failed closed on an error) whose
+// backoff has elapsed. A completed evaluation records the reviews it read, so a
+// head is caught up once per review, including one that landed after its last
+// read. Incomplete attempts retry after 10, 20, 40, 80 and 160 minutes and
 // then wait for the next review or signal. A status without a marker predates
 // them and is compared by its own time.
 const COLLABORATOR_AUTHORS = new Set(["OWNER", "COLLABORATOR"]);
@@ -248,7 +252,7 @@ const STALE_QUERY = `query($owner: String!, $repo: String!, $base: String!, $cur
         headRefOid
         authorAssociation
         reviews(last: 10, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
-          nodes { submittedAt }
+          nodes { submittedAt databaseId }
         }
         commits(last: 1) { nodes { commit { oid status { context(name: "${CONTEXT}") { createdAt targetUrl } } } } }
       }
@@ -256,12 +260,15 @@ const STALE_QUERY = `query($owner: String!, $repo: String!, $base: String!, $cur
   }
 }`;
 
-function needsCatchUp(reviewedAt, status, now) {
+function needsCatchUp(reviews, status, now) {
   const statusAt = Date.parse(status?.createdAt || "");
   if (!Number.isFinite(statusAt)) return true;
   const marker = statusMarker(status.targetUrl);
-  if (marker?.reviewsThrough !== undefined) return reviewedAt > marker.reviewsThrough;
-  if (reviewedAt > statusAt) return true;
+  if (marker?.reviewsThrough !== undefined) {
+    return reviews.some(({ at, id }) => at > marker.reviewsThrough ||
+      (at === marker.reviewsThrough && !marker.read.has(id)));
+  }
+  if (reviews.some(({ at }) => at > statusAt)) return true;
   return Boolean(marker) && marker.incomplete < RETRY_LIMIT &&
     now - statusAt >= RETRY_BASE_MS * 2 ** (marker.incomplete - 1);
 }
@@ -276,8 +283,9 @@ async function staleHeads({ github, context, now = Date.now() }) {
       const commit = pr.commits.nodes[0]?.commit;
       if (!COLLABORATOR_AUTHORS.has(pr.authorAssociation)) continue;
       if (!SHA.test(String(pr.headRefOid || "")) || commit?.oid !== pr.headRefOid) continue;
-      const reviewedAt = Math.max(0, ...pr.reviews.nodes.map((r) => Date.parse(r.submittedAt || "") || 0));
-      if (needsCatchUp(reviewedAt, commit.status?.context, now)) heads.add(pr.headRefOid);
+      const reviews = pr.reviews.nodes.map((r) => ({ at: Date.parse(r.submittedAt || ""), id: String(r.databaseId) }))
+        .filter(({ at }) => Number.isFinite(at));
+      if (needsCatchUp(reviews, commit.status?.context, now)) heads.add(pr.headRefOid);
     }
     cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
   } while (cursor);

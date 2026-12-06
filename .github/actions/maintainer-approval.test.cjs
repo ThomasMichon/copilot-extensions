@@ -119,15 +119,16 @@ test("publishHead publishes a pending status, then the decision, on the head com
 
 const RUN = "https://github.com/o/r/actions/runs/1";
 const urls = (calls) => calls.statuses.map((status) => status.target_url);
-const submitted = (login, state, at) => ({ ...review(login, state), submitted_at: at });
+const submitted = (login, state, at, id) => ({ ...review(login, state), submitted_at: at, id });
 
 test("statuses record the newest review read, or which incomplete attempt they are", async () => {
-  const reviews = [submitted("alice", "COMMENTED", "2026-12-06T05:30:00Z"),
-    submitted("alice", "APPROVED", "2026-12-06T05:40:00Z"), review("bob", "PENDING")];
+  const reviews = [submitted("alice", "COMMENTED", "2026-12-06T05:30:00Z", 21),
+    submitted("Copilot", "COMMENTED", "2026-12-06T05:40:00Z", 23), review("bob", "PENDING"),
+    submitted("alice", "APPROVED", "2026-12-06T05:40:00Z", 22)];
   const approved = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD, reviews }] });
   await gate.publishHead({ github: approved.github, context, core, headSha: HEAD });
   assert.deepEqual(urls(approved.calls),
-    [`${RUN}#incomplete=1`, `${RUN}#reviews-through=2026-12-06T05:40:00.000Z`]);
+    [`${RUN}#incomplete=1`, `${RUN}#reviews-through=2026-12-06T05:40:00.000Z&read=22,23`]);
 
   const unreviewed = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
   await gate.publishHead({ github: unreviewed.github, context, core, headSha: HEAD });
@@ -390,15 +391,19 @@ test("catch-up re-reads reviews missed by the last read and retries incomplete s
   const sha = (n) => n.toString(16).repeat(40);
   const node = (head, reviews, createdAt, fragment) => ({
     headRefOid: head, authorAssociation: "COLLABORATOR",
-    reviews: { nodes: reviews.map((submittedAt) => ({ submittedAt })) },
+    reviews: { nodes: reviews.map((review) => Array.isArray(review) ?
+      { submittedAt: review[0], databaseId: review[1] } : { submittedAt: review, databaseId: 1 }) },
     commits: { nodes: [{ commit: { oid: head, status: { context: { createdAt,
       targetUrl: `${RUN}${fragment === undefined ? "" : "#" + fragment}` } } } }] },
   });
   const nodes = [
     // Landed after the final read but before the final write.
-    node(sha(1), [minutesAgo(31)], minutesAgo(30), `reviews-through=${minutesAgo(32)}`),
-    node(sha(2), [minutesAgo(32)], minutesAgo(30), `reviews-through=${minutesAgo(32)}`),
+    node(sha(1), [minutesAgo(31)], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=1`),
+    node(sha(2), [minutesAgo(32)], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=1`),
     node(sha(3), [minutesAgo(32)], minutesAgo(30), "reviews-through=none"),
+    // Submitted in the same second as a review that was read, but not read itself.
+    node(sha(12), [[minutesAgo(32), 7], [minutesAgo(32), 8]], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=7`),
+    node(sha(13), [[minutesAgo(32), 7], [minutesAgo(32), 8]], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=7,8`),
     // A killed job's pending status, or an error's failure: 10, 20, 40... minutes apart.
     node(sha(4), [], minutesAgo(10), "incomplete=1"),
     node(sha(5), [], minutesAgo(9), "incomplete=1"),
@@ -416,5 +421,5 @@ test("catch-up re-reads reviews missed by the last read and retries incomplete s
     return { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes } } };
   } };
   assert.deepEqual(await gate.staleHeads({ github, context, now }),
-    [sha(1), sha(3), sha(4), sha(7), sha(9), sha(11)].sort());
+    [sha(1), sha(3), sha(4), sha(7), sha(9), sha(11), sha(12)].sort());
 });

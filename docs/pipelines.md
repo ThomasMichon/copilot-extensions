@@ -1199,10 +1199,11 @@ approval: the signal for its `pull_request_review` event, and any
 `workflow_run` consumer it would wake. Copilot's review therefore never
 re-evaluates the check as an event. Instead, a five-minute `schedule` catches
 up each open Dev PR authored by a collaborator (author association `OWNER` or
-`COLLABORATOR`) whose head has no `maintainer-approval` status yet, or whose
-newest submitted review is newer than the newest review its latest status
-read. Each status records that in its details-link fragment
-(`#reviews-through=<time>`), so a review landing between an evaluation's last
+`COLLABORATOR`) whose head has no `maintainer-approval` status yet, or has a
+submitted review its latest status did not read. Each status records that in
+its details-link fragment (`#reviews-through=<time>&read=<ids>`: the newest
+review time it read, and which reviews from that second, since review times
+have one-second precision), so a review landing between an evaluation's last
 read and its final write is still caught up. A status left pending by a killed
 job, or failed closed by an error, is marked `#incomplete=<n>` instead and
 retried after 10, 20, 40, 80 and 160 minutes; after the sixth attempt it waits

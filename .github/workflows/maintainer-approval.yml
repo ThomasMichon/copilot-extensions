@@ -25,8 +25,8 @@
 # GitHub holds every run that Copilot's own review triggers for Actions
 # approval (the signal, and any workflow_run it would wake), so Copilot's
 # review never reaches this workflow as an event. A five-minute schedule
-# re-evaluates only heads with a review newer than what their latest status
-# read, or an incomplete status due for a backoff retry; an idle run is one
+# re-evaluates only heads with a review their latest status did not read,
+# or an incomplete status due for a backoff retry; an idle run is one
 # short job.
 #
 # A merged change to `dev`'s CODEOWNERS changes the Maintainer roster for every
