@@ -1149,10 +1149,13 @@ async def test_plain_listing_recrawls_a_stale_source_in_the_background(
     request: Any = SimpleNamespace(app=app)
     body: dict[str, Any] = {"error": "timed out waiting for current roster"}
     reads = 0
+    release = asyncio.Event()
 
     async def source(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
         nonlocal reads
         reads += 1
+        if "worktrees" in body:
+            await release.wait()
         return json.dumps(body), ""
 
     monkeypatch.setattr(worktrees, "_run_local_ex", source)
@@ -1163,14 +1166,23 @@ async def test_plain_listing_recrawls_a_stale_source_in_the_background(
         cache._cache = {"other": []}
         body = {"worktrees": [{"id": "recovered"}]}
         first = reads
-        await worktrees.list_worktrees(request, render=False, refresh=False)
+        listing = await asyncio.wait_for(
+            worktrees.list_worktrees(request, render=False, refresh=False), timeout=5,
+        )
+        assert "local" not in listing["groups"]
+        for _ in range(100):
+            if reads > first:
+                break
+            await asyncio.sleep(0.01)
+        assert reads > first
+        release.set()
         for _ in range(100):
             if cache._cache.get("local"):
                 break
             await asyncio.sleep(0.01)
-        assert reads > first
         assert [entry.id for entry in cache.get_all()["local"]] == ["recovered"]
     finally:
+        release.set()
         await cache.stop()
 
 
