@@ -186,9 +186,29 @@ def _job_is_change_gated(job: dict[str, Any]) -> bool:
     return "needs." in cond and ".outputs." in cond
 
 
-def _expand_cron_field(field: str, low: int, high: int) -> set[int] | None:
+_MONTH_NAMES: dict[str, str] = {
+    "jan": "1", "feb": "2", "mar": "3", "apr": "4",
+    "may": "5", "jun": "6", "jul": "7", "aug": "8",
+    "sep": "9", "oct": "10", "nov": "11", "dec": "12",
+}
+_DOW_NAMES: dict[str, str] = {
+    "sun": "0", "mon": "1", "tue": "2", "wed": "3",
+    "thu": "4", "fri": "5", "sat": "6",
+}
+
+
+def _expand_cron_field(
+    field: str, low: int, high: int, names: dict[str, str] | None = None,
+) -> set[int] | None:
+    normalized = field
+    if names:
+        normalized = re.sub(
+            r"[A-Za-z]+",
+            lambda m: names.get(m.group(0).lower(), m.group(0)),
+            field,
+        )
     values: set[int] = set()
-    for part in field.split(","):
+    for part in normalized.split(","):
         token = part.strip()
         if not token:
             return None
@@ -223,14 +243,14 @@ def _cron_runs_more_often_than_6h(expr: str) -> bool:
 
     parts = expr.strip().split()
     if len(parts) != 5:
-        return False
+        return True  # fail closed on malformed cron expressions
     minutes = _expand_cron_field(parts[0], 0, 59)
     hours = _expand_cron_field(parts[1], 0, 23)
     dom = _expand_cron_field(parts[2], 1, 31)
-    months = _expand_cron_field(parts[3], 1, 12)
-    raw_dow = _expand_cron_field(parts[4], 0, 7)
+    months = _expand_cron_field(parts[3], 1, 12, _MONTH_NAMES)
+    raw_dow = _expand_cron_field(parts[4], 0, 7, _DOW_NAMES)
     if None in (minutes, hours, dom, months, raw_dow):
-        return False
+        return True  # fail closed on unparseable cron expressions
     assert minutes is not None and hours is not None and dom is not None and months is not None and raw_dow is not None
     dow = {0 if d == 7 else d for d in raw_dow}  # 0=Sun .. 6=Sat
     dom_restricted = parts[2].strip() != "*"
