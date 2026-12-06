@@ -1201,12 +1201,14 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
     # Fail soft with an actionable error rather than a raw connection failure.
     from . import elevated
     _relay_agent = elevated.relay_agent_for(target.spawn_command)
+    relay_env: dict[str, str] = {}
     if _relay_agent is not None:
         loop = asyncio.get_running_loop()
         try:
-            target.spawn_command = await loop.run_in_executor(
+            relay = await loop.run_in_executor(
                 None, lambda: elevated.rekick_relay_command(_relay_agent)
             )
+            target.spawn_command, relay_env = relay
         except Exception as exc:
             raise RuntimeError(
                 f"elevated sub-daemon for '{_relay_agent}' is not running and "
@@ -1220,7 +1222,7 @@ async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[s
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONHOME", None)
     scrub_posix_fd_state(env)
-    env.update(target.env)
+    env.update({**target.env, **relay_env})
 
     spawn_command = _reresolve_stale_interpreter(list(target.spawn_command))
     if _is_agent_containers_target(target) and target.copilot_args:
