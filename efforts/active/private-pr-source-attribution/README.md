@@ -311,6 +311,22 @@ No production secret is read or written by the planning slice.
 
 ## Journal
 
+### 2026-12-06 - Complete compound collision inventory
+
+A subsequent review reproduced successful compound lookups when the tracking
+store skipped an unreadable colliding literal-name record. Both local lookup
+surfaces now share strict compound enumeration; directory enumeration or record
+load failures refuse instead of becoming an apparently unique match. Bare-name
+lookup retains its previous best-effort behavior. The endpoint therefore cannot
+advertise a successful compound result from that incomplete inventory.
+
+Three regressions failed before the correction, covering malformed records,
+record read denial and directory enumeration denial. All 80 focused
+attribution/lookup/tracking tests pass afterward, including the actual endpoint
+and retained bare-name behavior. Whole-file strict typing passes for all three
+changed Python files on Linux and Windows; lint passes. Required CI, review,
+promotion and installed acceptance remain separate gates.
+
 ### 2026-12-06 - Compound endpoint review correction
 
 Review of #15546 identified a remote fallback that interpreted an already

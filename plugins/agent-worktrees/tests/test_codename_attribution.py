@@ -4,10 +4,10 @@ import argparse
 import json
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -40,27 +40,25 @@ def test_long_handles_are_not_truncated_and_suffix_like_names_remain_literal() -
     assert public_codename("quiet-dead", "record-beef") == "quiet-dead-beef"
 
 
+def _write_record(tracking_path: Path, name: str, identifier: str) -> None:
+    (tracking_path / f"{identifier}.yaml").write_text(json.dumps({
+        "repo": "demo", "codename": name, "worktree_id": identifier,
+        "branch": f"worktree/{identifier}",
+    }), encoding="utf-8")
+
+
 def test_local_selectors_disambiguate_without_prioritizing_literal_matches(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    def record(name: str, identifier: str) -> tracking.WorktreeRecord:
-        return tracking.parse_record_data(
-            {"repo": "demo", "codename": name, "worktree_id": identifier,
-             "branch": f"worktree/{identifier}"},
-            path=tmp_path / f"{identifier}.yaml",
-        )
-
-    records = [
-        record("quiet-widget", "first-a1b2"),
-        record("quiet-widget", "second-c3d4"),
-    ]
+    _write_record(tmp_path, "quiet-widget", "first-a1b2")
+    _write_record(tmp_path, "quiet-widget", "second-c3d4")
     monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
-    monkeypatch.setattr(tracking, "list_records", lambda *a: records)
     assert worktree_identity.resolve_worktree_id_by_codename("quiet-widget-a1b2") == "first-a1b2"
-    assert codename_tracking.find_record_by_codename(tmp_path, "quiet-widget-c3d4") is records[1]
+    found = codename_tracking.find_record_by_codename(tmp_path, "quiet-widget-c3d4")
+    assert found is not None and found.worktree_id == "second-c3d4"
     with pytest.raises(SystemExit):
         worktree_identity.resolve_worktree_id_by_codename("quiet-widget")
-    records.append(record("quiet-widget-a1b2", "literal-ffff"))
+    _write_record(tmp_path, "quiet-widget-a1b2", "literal-ffff")
     with pytest.raises(SystemExit):
         worktree_identity.resolve_worktree_id_by_codename("quiet-widget-a1b2")
     with pytest.raises(ValueError, match="Ambiguous"):
@@ -140,16 +138,9 @@ def _current_remote_fixture(
     from agent_worktrees import output, session_metadata_cli
 
     _remote_fixture(monkeypatch, {"first": {}})
-    records = [
-        tracking.parse_record_data(
-            {"repo": "demo", "codename": name, "worktree_id": identifier,
-             "branch": f"worktree/{identifier}"},
-            path=tmp_path / f"{identifier}.yaml",
-        )
-        for name, identifier in entries
-    ]
+    for name, identifier in entries:
+        _write_record(tmp_path, name, identifier)
     monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
-    monkeypatch.setattr(tracking, "list_records", lambda *a: records)
     emitted: list[dict[str, object]] = []
     monkeypatch.setattr(output, "_json_output", emitted.append)
     calls: list[str] = []
@@ -194,6 +185,57 @@ def test_current_remote_endpoint_rejects_literal_compound_collision(
     with pytest.raises(remote.IncompleteCodenameLookupError, match="ambiguous"):
         remote.resolve_codename_cross_machine_unique("quiet-widget-a1b2", project="demo")
     assert calls == ["quiet-widget-a1b2"]
+
+
+@pytest.mark.parametrize("failure", ["malformed", "permission"])
+def test_compound_lookup_refuses_unreadable_colliding_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+) -> None:
+    _current_remote_fixture(monkeypatch, tmp_path, [
+        ("quiet-widget", "first-a1b2"), ("quiet-widget-a1b2", "literal-ffff"),
+    ])
+    unreadable = tmp_path / "literal-ffff.yaml"
+    if failure == "malformed":
+        unreadable.write_text("codename: [", encoding="utf-8")
+    else:
+        load_record = tracking.load_record
+
+        def guarded_load(path: Path, **kwargs: Any) -> tracking.WorktreeRecord:
+            if path == unreadable:
+                raise PermissionError("record cannot be read")
+            return load_record(path, **kwargs)
+
+        monkeypatch.setattr(tracking, "load_record", guarded_load)
+
+    with pytest.raises(ValueError, match="Incomplete codename lookup"):
+        codename_tracking.find_record_by_codename(tmp_path, "quiet-widget-a1b2")
+    with pytest.raises(SystemExit):
+        worktree_identity.resolve_worktree_id_by_codename("quiet-widget-a1b2")
+    with pytest.raises(remote.IncompleteCodenameLookupError):
+        remote.resolve_codename_cross_machine_unique("quiet-widget-a1b2", project="demo")
+    assert worktree_identity.resolve_worktree_id_by_codename("quiet-widget") == "first-a1b2"
+    found = codename_tracking.find_record_by_codename(tmp_path, "quiet-widget")
+    assert found is not None and found.worktree_id == "first-a1b2"
+
+
+def test_compound_lookup_refuses_unreadable_tracking_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _current_remote_fixture(monkeypatch, tmp_path, [("quiet-widget", "first-a1b2")])
+    iterdir = Path.iterdir
+
+    def guarded_iterdir(path: Path) -> Iterator[Path]:
+        if path == tmp_path:
+            raise PermissionError("directory cannot be read")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+    with pytest.raises(ValueError, match="Incomplete codename lookup"):
+        codename_tracking.find_record_by_codename(tmp_path, "quiet-widget-a1b2")
+    with pytest.raises(SystemExit):
+        worktree_identity.resolve_worktree_id_by_codename("quiet-widget-a1b2")
+    with pytest.raises(remote.IncompleteCodenameLookupError):
+        remote.resolve_codename_cross_machine_unique("quiet-widget-a1b2", project="demo")
 
 
 def test_remote_upgrade_during_legacy_fallback_is_not_reinterpreted(

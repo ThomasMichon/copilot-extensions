@@ -80,6 +80,9 @@ cross-machine SSH scan when no local match exists:
 
 Compound selectors match both an actual assigned literal name and the
 name/suffix pair, without blindly stripping a final hexadecimal word.
+Their local inventory must be complete: an unreadable tracking directory or
+record refuses the lookup rather than hiding a possible literal-name collision.
+Legacy bare-name lookups retain their existing best-effort record enumeration.
 `resolve`/`embody` check remote collisions even after a local compound match;
 multiple matches refuse rather than choosing an owner. The existing
 `codename-lookup <name> --json` endpoint advertises `compound_handles: true`

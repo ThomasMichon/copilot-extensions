@@ -19,7 +19,7 @@ from typing import TypedDict
 
 from . import tracking
 from .codename import DEFAULT_WORDLIST, Wordlist, assign_codename, load_wordlist_or_default
-from .codename_attribution import matches_codename
+from .codename_attribution import matches_codename, split_codename_selector
 
 
 class CodenameAttributionPolicyError(RuntimeError):
@@ -255,6 +255,36 @@ def ensure_codename(
     return record
 
 
+def matching_codename_records(
+    tracking_path: Path, codename: str,
+) -> list[tracking.WorktreeRecord]:
+    """Compound selectors require a complete local collision inventory."""
+    if split_codename_selector(codename) is None:
+        records = tracking.list_records(tracking_path)
+    else:
+        try:
+            paths = sorted(path for path in tracking_path.iterdir() if path.match("*.yaml"))
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise ValueError("Incomplete codename lookup: cannot enumerate tracking records") from exc
+        records = []
+        reporting_context = None
+        for path in paths:
+            try:
+                record = tracking.load_record(path, reporting_context=reporting_context)
+            except Exception as exc:
+                raise ValueError(
+                    f"Incomplete codename lookup: cannot read tracking record '{path.name}'"
+                ) from exc
+            reporting_context = record._reporting_context
+            records.append(record)
+    return [
+        record for record in records
+        if matches_codename(codename, record.codename, record.worktree_id)
+    ]
+
+
 def find_record_by_codename(
     tracking_path: Path, codename: str,
 ) -> tracking.WorktreeRecord | None:
@@ -263,10 +293,7 @@ def find_record_by_codename(
     """
     if not codename:
         return None
-    matches = [
-        rec for rec in tracking.list_records(tracking_path)
-        if matches_codename(codename, rec.codename, rec.worktree_id)
-    ]
+    matches = matching_codename_records(tracking_path, codename)
     if len(matches) > 1:
         raise ValueError(f"Ambiguous codename '{codename}' matches {len(matches)} worktrees")
     return matches[0] if matches else None

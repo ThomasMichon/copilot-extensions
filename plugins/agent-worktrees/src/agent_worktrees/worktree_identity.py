@@ -25,7 +25,7 @@ from agent_procutil import no_window_kwargs
 from . import config as cfg
 from . import git_ops, output, tracking
 from .creation_identity import IdentityMode, new_tracking_identity, validate_mode
-from .codename_attribution import matches_codename
+from .codename_tracking import matching_codename_records
 from .tracking_lifecycle import create_new_record_if_absent
 
 
@@ -399,18 +399,18 @@ def resolve_worktree_id_by_codename(codename: str) -> str | None:
     within the current project's tracking directory.
 
     Returns ``None`` for an empty/unmatched codename. Raises ``SystemExit``
-    on an ambiguous codename (should not happen in practice -- codenames are
+    on an incomplete compound lookup or ambiguous codename (codenames are
     assigned collision-free per project -- but a legacy/hand-edited YAML
     could duplicate one, so this fails loudly rather than picking silently).
     """
     if not codename:
         return None
     tdir = cfg.tracking_dir()
-    matches = [
-        rec.worktree_id
-        for rec in tracking.list_records(tdir)
-        if matches_codename(codename, rec.codename, rec.worktree_id)
-    ]
+    try:
+        matches = [rec.worktree_id for rec in matching_codename_records(tdir, codename)]
+    except ValueError as exc:
+        output.err(str(exc))
+        raise SystemExit(1) from exc
     if len(matches) > 1:
         output.err(
             f"Ambiguous codename '{codename}' matches {len(matches)} worktrees: "
