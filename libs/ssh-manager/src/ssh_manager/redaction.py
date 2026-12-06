@@ -7,7 +7,9 @@ and the original exception's type, with its cause and context cut. The
 original carries ssh stderr, proxy output, argv, destinations or a far
 side's own text, so it must not reach ``str``, ``repr``, a chained
 traceback, a log record or asyncio's "exception was never retrieved" report.
-Every background task's outcome is retrieved and logged the same way.
+Every background task's outcome is retrieved and logged the same way, and
+:func:`withheld_launch_program` keeps a launched program out of asyncio's
+debug-mode launch records.
 
 Redaction changes only what an exit *says*: which exits raise, when they
 raise and cancellation are unchanged, and :class:`asyncio.CancelledError`
@@ -18,9 +20,12 @@ With the policy off, every helper here is the plain operation it wraps.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
-from collections.abc import Awaitable, Callable, Coroutine
+import os
+import threading
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Any, NoReturn, TypeVar
 
 _T = TypeVar("_T")
@@ -78,22 +83,32 @@ def error_type_name(exc: BaseException) -> str:
 def redacted_body(
     enabled: bool,
     stage: str,
-    coro: Coroutine[Any, Any, _T],
+    body: Callable[[], Coroutine[Any, Any, _T]],
     *,
     passthrough: tuple[type[Exception], ...] = (),
 ) -> Coroutine[Any, Any, _T]:
-    """``coro``, made value-free inside the task that will run it.
+    """The coroutine ``body()``, made value-free inside the task that runs it.
 
     Retrieving a background task's outcome does not stop every reporter:
     ``asyncio.run()`` reports the failure of any task still pending at
     shutdown, even after ``task.exception()`` was called. Under the policy a
     background task's body therefore leaves through :func:`redacted_call`
-    itself, so the exception a task stores is already value-free. With the
-    policy off, ``coro`` is returned as-is.
+    itself, so the exception a task stores is already value-free. ``body`` is
+    called only once the task starts, so a task cancelled before its first
+    step leaves no unawaited inner coroutine behind. With the policy off,
+    ``body()`` is returned as-is.
     """
     if not enabled:
-        return coro
-    return redacted_call(True, stage, coro, passthrough=passthrough)
+        return body()
+    return _redacted_task_body(stage, body, passthrough)
+
+
+async def _redacted_task_body(
+    stage: str,
+    body: Callable[[], Coroutine[Any, Any, _T]],
+    passthrough: tuple[type[Exception], ...],
+) -> _T:
+    return await redacted_call(True, stage, body(), passthrough=passthrough)
 
 
 async def redacted_call(
@@ -234,3 +249,84 @@ async def await_task(
         task.add_done_callback(retrieve_outcome(stage, logger))
         raise
     return await redacted_call(True, stage, task, passthrough=passthrough)
+
+
+_WITHHELD_PROGRAM = "<redacted>"
+
+
+class _LaunchProgramRedactor(logging.Filter):
+    """Rewrites ``asyncio`` records naming a program launched under the policy.
+
+    With loop debugging on, asyncio logs ``execute program '<path>'`` for every
+    subprocess it starts. Only a record whose text contains a program being
+    launched under the policy at that moment is rewritten, with the program
+    replaced; every other record passes through unchanged.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._held: dict[str, int] = {}
+
+    def hold(self, program: str) -> None:
+        with self._lock:
+            self._held[program] = self._held.get(program, 0) + 1
+
+    def release(self, program: str) -> None:
+        with self._lock:
+            remaining = self._held.get(program, 0) - 1
+            if remaining > 0:
+                self._held[program] = remaining
+            else:
+                self._held.pop(program, None)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        with self._lock:
+            programs = tuple(self._held)
+        if not programs:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 - a malformed record is left to its handler
+            return True
+        rewritten = message
+        for program in programs:
+            rewritten = rewritten.replace(repr(program), repr(_WITHHELD_PROGRAM))
+            rewritten = rewritten.replace(program, _WITHHELD_PROGRAM)
+        if rewritten != message:
+            record.msg = rewritten
+            record.args = None
+        return True
+
+
+_LAUNCH_REDACTOR: _LaunchProgramRedactor | None = None
+_LAUNCH_REDACTOR_LOCK = threading.Lock()
+
+
+def _launch_redactor() -> _LaunchProgramRedactor:
+    global _LAUNCH_REDACTOR
+    with _LAUNCH_REDACTOR_LOCK:
+        if _LAUNCH_REDACTOR is None:
+            _LAUNCH_REDACTOR = _LaunchProgramRedactor()
+            logging.getLogger("asyncio").addFilter(_LAUNCH_REDACTOR)
+        return _LAUNCH_REDACTOR
+
+
+@contextlib.contextmanager
+def withheld_launch_program(enabled: bool, program: object) -> Iterator[None]:
+    """Under the policy, keep ``program`` out of asyncio's launch records.
+
+    Wrap a subprocess launch whose executable is ``program``: while it runs,
+    asyncio's debug-mode launch records show ``<redacted>`` in its place.
+    With the policy off this does nothing.
+    """
+    text = os.fspath(program) if isinstance(program, (str, os.PathLike)) else None
+    if not enabled or not isinstance(text, str) or not text:
+        yield
+        return
+    redactor = _launch_redactor()
+    redactor.hold(text)
+    try:
+        yield
+    finally:
+        redactor.release(text)

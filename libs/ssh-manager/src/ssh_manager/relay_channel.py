@@ -336,7 +336,7 @@ class SupervisedRelayForward:
         await self.establish()
         if self._monitor_task is None or self._monitor_task.done():
             self._monitor_task = asyncio.create_task(
-                redacted_body(self._redact, "credential relay monitor", self._monitor()),
+                redacted_body(self._redact, "credential relay monitor", self._monitor),
                 name="ssh-manager-relay-monitor",
             )
             if self._redact:
@@ -383,7 +383,9 @@ class SupervisedRelayForward:
         except RuntimeError:
             return
         cleanup = loop.create_task(
-            redacted_body(self._redact, "credential relay cleanup", self._terminate(proc)),
+            redacted_body(
+                self._redact, "credential relay cleanup", lambda: self._terminate(proc),
+            ),
         )
         self._cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._cleanup_tasks.discard)

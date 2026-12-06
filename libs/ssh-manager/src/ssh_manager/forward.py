@@ -298,7 +298,7 @@ class LocalForward:
                 await await_task(
                     self._redact, "local forward teardown",
                     asyncio.ensure_future(redacted_body(
-                        self._redact, "local forward teardown", self._kill(proc),
+                        self._redact, "local forward teardown", lambda: self._kill(proc),
                     )), log,
                 )
                 if self._proc is proc:

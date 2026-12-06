@@ -13,7 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, TypeVar
@@ -45,6 +45,7 @@ from .redaction import (
     redacted_body,
     redacted_call,
     retrieve_outcome,
+    withheld_launch_program,
 )
 
 log = logging.getLogger("ssh-manager.proxy")
@@ -181,7 +182,9 @@ class _ProxyBroker:
             writer.close()
             return
         task = asyncio.create_task(
-            redacted_body(self._redact, "proxy connection", self._serve(reader, writer)),
+            redacted_body(
+                self._redact, "proxy connection", partial(self._serve, reader, writer),
+            ),
         )
         self._clients.add(task)
         task.add_done_callback(self._clients.discard)
@@ -202,8 +205,8 @@ class _ProxyBroker:
                 **({"redact": True} if self._redact else {}),
             )
             return process, None
-        return await spawn_in_kill_on_close_job(
-            *self._command, **options,
+        return await _spawn_owned(
+            self._redact, *self._command, **options,
             **(no_window_kwargs() if _is_windows() else ssh_subprocess_kwargs()),
         )
 
@@ -235,10 +238,10 @@ class _ProxyBroker:
                 _track_redacted_job(process, child_job, self._redact)
             if process.stdin is None or process.stdout is None or process.stderr is None:
                 raise RuntimeError("SSH proxy did not receive its redirected streams")
-            inbound = asyncio.create_task(self._body(_pump(reader, process.stdin)))
-            outbound = asyncio.create_task(self._body(_pump(process.stdout, writer)))
-            exited = asyncio.create_task(self._body(process.wait()))
-            errors = asyncio.create_task(self._body(drain_stderr(process.stderr)))
+            inbound = asyncio.create_task(self._body(partial(_pump, reader, process.stdin)))
+            outbound = asyncio.create_task(self._body(partial(_pump, process.stdout, writer)))
+            exited = asyncio.create_task(self._body(process.wait))
+            errors = asyncio.create_task(self._body(partial(drain_stderr, process.stderr)))
             tasks = [inbound, outbound, exited, errors]
             done, _pending = await asyncio.wait(
                 [inbound, outbound, exited], return_when=asyncio.FIRST_COMPLETED,
@@ -282,17 +285,19 @@ class _ProxyBroker:
         finally:
             cleanup = asyncio.create_task(redacted_body(
                 self._redact, "proxy connection cleanup",
-                self._cleanup_connection(process, tasks, writer, child_job),
+                partial(self._cleanup_connection, process, tasks, writer, child_job),
             ))
             self._cleanups.add(cleanup)
             cleanup.add_done_callback(self._cleanups.discard)
             await await_task(self._redact, "proxy connection cleanup", cleanup, log)
 
-    def _body(self, coro: Coroutine[Any, Any, _T]) -> Coroutine[Any, Any, _T]:
+    def _body(
+        self, body: Callable[[], Coroutine[Any, Any, _T]],
+    ) -> Coroutine[Any, Any, _T]:
         # A connection's own tasks: value-free under the policy, keeping the
         # control-flow types _serve matches on.
         return redacted_body(
-            self._redact, "proxy connection", coro,
+            self._redact, "proxy connection", body,
             passthrough=(asyncio.IncompleteReadError, asyncio.TimeoutError, TimeoutError),
         )
 
@@ -310,7 +315,9 @@ class _ProxyBroker:
         child_job: JobHandle | None,
     ) -> None:
         writer_cleanup = asyncio.create_task(
-            redacted_body(self._redact, "proxy connection cleanup", _close_writer(writer)),
+            redacted_body(
+                self._redact, "proxy connection cleanup", partial(_close_writer, writer),
+            ),
         )
         try:
             if process is not None:
@@ -340,7 +347,7 @@ class _ProxyBroker:
     async def close(self) -> None:
         if self._close_task is None:
             self._close_task = asyncio.create_task(
-                redacted_body(self._redact, "proxy close", self._close()),
+                redacted_body(self._redact, "proxy close", self._close),
             )
         await await_task(self._redact, "proxy close", self._close_task, log)
 
@@ -420,7 +427,7 @@ def _track_owner_job(
         return
     _OWNER_JOBS[id(process)] = job_handle
     watcher = asyncio.create_task(redacted_body(
-        redact, "owner job watcher", _close_owner_job_when_process_ends(process),
+        redact, "owner job watcher", partial(_close_owner_job_when_process_ends, process),
     ))
     _OWNER_JOB_WATCHERS.add(watcher)
     watcher.add_done_callback(partial(_job_watcher_done, redact=redact))
@@ -470,11 +477,22 @@ async def create_ssh_subprocess(
     included -- and its watchers log exit codes and exception type names
     only, never proxy stderr, profile, destination or traceback.
     """
-    return await redacted_call(
-        redact_diagnostics, "launch",
-        _launch_ssh(args, config, kwargs, redact=redact_diagnostics),
-        redacted=RedactedSSHLaunchError,
-    )
+    if not redact_diagnostics:
+        return await _launch_ssh(args, config, kwargs, redact=False)
+    # Its own task: an exception the caller is handling must not become the
+    # implicit context of a failure inside the launch, which agent-procutil's
+    # Job helpers log with its traceback.
+    launch = asyncio.ensure_future(redacted_body(
+        True, "launch", partial(_launch_ssh, args, config, kwargs, redact=True),
+    ))
+    return await redacted_call(True, "launch", launch, redacted=RedactedSSHLaunchError)
+
+
+async def _spawn_owned(
+    redact: bool, *args: str, **kwargs: Any,
+) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
+    with withheld_launch_program(redact, args[0] if args else None):
+        return await spawn_in_kill_on_close_job(*args, **kwargs)
 
 
 async def _launch_ssh(
@@ -507,8 +525,8 @@ async def _create_prepared_ssh(
             or _option(config, "proxyjump") is not None
         ):
             args = _broker_args(args, "none")
-        process, job_handle = await spawn_in_kill_on_close_job(
-            *args, **ssh_subprocess_kwargs(**kwargs)
+        process, job_handle = await _spawn_owned(
+            redact, *args, **ssh_subprocess_kwargs(**kwargs)
         )
         _track_redacted_job(process, job_handle, redact)
         return process
@@ -531,7 +549,8 @@ async def _create_prepared_ssh(
     broker = _ProxyBroker(command, kwargs.get("env"), **broker_options)
     try:
         port = await broker.start()
-        process, job_handle = await spawn_in_kill_on_close_job(
+        process, job_handle = await _spawn_owned(
+            redact,
             *_broker_args(args, _client_command(port, capability, shell=shell is not None)),
             **ssh_subprocess_kwargs(**kwargs),
         )
@@ -540,7 +559,9 @@ async def _create_prepared_ssh(
         await broker.close()
         raise
     register_process_cleanup(process, broker.close, **({"redact": True} if redact else {}))
-    watcher = asyncio.create_task(redacted_body(redact, "proxy cleanup", _watch_process(process)))
+    watcher = asyncio.create_task(
+        redacted_body(redact, "proxy cleanup", partial(_watch_process, process)),
+    )
     _WATCHERS.add(watcher)
     watcher.add_done_callback(partial(_watcher_done, redact=redact))
     return process

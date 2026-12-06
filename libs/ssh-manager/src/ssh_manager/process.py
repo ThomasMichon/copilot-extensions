@@ -95,7 +95,7 @@ async def run_process_cleanup(
     if entry.task is None:
         entry.task = asyncio.ensure_future(
             redacted_body(
-                True, "process cleanup", _invoke_cleanup(entry.close),
+                True, "process cleanup", lambda: _invoke_cleanup(entry.close),
                 passthrough=(TimeoutError, asyncio.TimeoutError),
             ) if entry.redact else entry.close()
         )
