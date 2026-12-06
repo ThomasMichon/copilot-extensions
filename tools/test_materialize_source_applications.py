@@ -313,18 +313,23 @@ def test_source_application_does_not_replace_an_existing_output(candidate: Path)
     assert (candidate / "apps/worktree-manager/keep.txt").read_text() == "keep\n"
 
 
-def _add_plugin_application(candidate: Path, name: str = "agent-example") -> Path:
-    """A plugin application whose local libraries reference one another."""
-    plugin = candidate / "plugins" / name
+def _plugin_manifest(name: str, dependencies: list[str]) -> str:
     package = name.replace("-", "_")
-    _write(plugin, "pyproject.toml", (
+    return (
         f'[project]\nname = "{name}"\nversion = "0.4.0"\nrequires-python = ">=3.11"\n'
-        f'dependencies = ["alpha-lib"]\n[project.scripts]\n{name} = "{package}.cli:main"\n'
+        f'dependencies = {json.dumps(dependencies)}\n[project.scripts]\n{name} = "{package}.cli:main"\n'
         f'{name}-tool = "{package}.cli:main"\n'
         '[tool.uv.sources]\nalpha-lib = {path = "libs/alpha"}\n'
         '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
         f'[tool.setuptools.data-files]\n"share/{name}" = ["ready.json"]\n'
-    ))
+    )
+
+
+def _add_plugin_application(candidate: Path, name: str = "agent-example") -> Path:
+    """A plugin application whose local libraries reference one another."""
+    plugin = candidate / "plugins" / name
+    package = name.replace("-", "_")
+    _write(plugin, "pyproject.toml", _plugin_manifest(name, ["alpha-lib"]))
     _write(plugin, "ready.json", '{"ready": true}\n')
     _write(plugin, f"src/{package}/__init__.py", "")
     _write(plugin, f"src/{package}/cli.py", "def main():\n    return 0\n")
@@ -540,15 +545,10 @@ def _plugin_sibling(candidate: Path, name: str = "agent-sibling", manifest: str 
 
 
 def _require(plugin: Path, *requirements: str) -> None:
-    """Add base requirements to a fixture application, checking the manifest parses to exactly that."""
-    manifest = plugin / "pyproject.toml"
-    text = manifest.read_text()
-    assert tomllib.loads(text)["project"]["dependencies"] == ["alpha-lib"]
+    """Add base requirements to a fixture application by regenerating its manifest."""
     wanted = ["alpha-lib", *requirements]
-    listed = ", ".join(json.dumps(item) for item in wanted)
-    updated = text.replace('dependencies = ["alpha-lib"]', f"dependencies = [{listed}]")
-    assert tomllib.loads(updated)["project"]["dependencies"] == wanted
-    manifest.write_text(updated)
+    _write(plugin, "pyproject.toml", _plugin_manifest(plugin.name, wanted))
+    assert tomllib.loads((plugin / "pyproject.toml").read_text())["project"]["dependencies"] == wanted
 
 
 def _emitted(candidate: Path, name: str = "agent-example") -> dict[str, Any]:
@@ -625,7 +625,7 @@ def test_a_carried_application_with_a_build_script_brings_the_build_helper(candi
     )
 
 
-def test_an_extra_a_carried_application_selects_carries_the_sibling_it_needs(candidate: Path) -> None:
+def test_an_extra_of_a_carried_application_selects_and_carries_the_sibling_it_needs(candidate: Path) -> None:
     plugin = _add_plugin_application(candidate)
     _plugin_sibling(candidate, manifest=(
         '[project.optional-dependencies]\nmore = ["agent-other", "requests"]\nunused = ["agent-unused"]\n'
@@ -648,6 +648,28 @@ def test_an_extra_a_carried_application_selects_carries_the_sibling_it_needs(can
     assert "carried sibling applications: agent-other, agent-sibling" in next(
         line for line in report if "agent-example" in line
     )
+
+
+def test_a_carried_application_gets_the_sources_for_the_projects_its_extras_and_groups_require(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate, manifest=(
+        '[project.optional-dependencies]\nmore = ["beta-lib"]\n'
+        '[dependency-groups]\ndev = ["alpha-lib", "pytest", {include-group = "extra"}]\nextra = ["pytest-cov"]\n'
+    ))
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    carried = _emitted(candidate)
+    assert carried["tool"]["uv"]["sources"] == {
+        "alpha-lib": {"path": "libs/alpha"}, "agent-sibling": {"path": "libs/agent-sibling"},
+    }
+    sibling = tomllib.loads((candidate / "apps/agent-example/libs/agent-sibling/pyproject.toml").read_text())
+    assert sibling["tool"]["uv"]["sources"] == {
+        "beta-lib": {"path": "../beta"}, "alpha-lib": {"path": "../alpha"},
+    }
+    assert sibling["dependency-groups"]["dev"] == ["alpha-lib", "pytest", {"include-group": "extra"}]
 
 
 def test_a_carried_application_follows_its_own_base_dependencies_to_other_applications(

@@ -489,7 +489,8 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
     """A carried project's manifest, its local sources pointing at the emitted layout.
 
     A project locks with the sources it declares itself, so each carried first-party requirement
-    it makes names its emitted copy, whether or not the source tree already declared one.
+    it makes, in its dependencies, extras or dependency groups, names its emitted copy, whether or
+    not the source tree already declared one.
     """
     from python_project_inventory import contained_path
 
@@ -510,7 +511,8 @@ def _placed_manifest(closure: _Closure, placed: _Placed, text: str) -> str:
     project = data.get("project")
     if isinstance(project, dict):
         requirements = _requirements(project.get("dependencies", []))
-        for items in _setting(project, "optional-dependencies").values():
+        tables = [_setting(project, "optional-dependencies"), _setting(data, "dependency-groups")]
+        for items in (items for table in tables for items in table.values()):
             requirements += _requirements(items)
         declared = {_normalized(key) for key in mappings}
         for requirement in requirements:
