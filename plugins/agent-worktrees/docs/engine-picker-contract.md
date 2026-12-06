@@ -907,6 +907,13 @@ advancing the input iterable. Reusing or clearing an iterator-owned dictionary,
 including its nested fact values, cannot alter earlier row identities or
 observations in the atomic wave.
 
+Current in-process reads reuse that producer validation, including the complete
+v1/v2 wire-byte checks, rather than re-encoding each selected row. They still
+decode fresh result objects and reconstruct current observation timestamps when
+an unchanged semantic slot is reused. Durable advisory reads retain full schema,
+type, nesting, identity and wire-byte validation; a response quality label does
+not grant the current-read fast path.
+
 ```json
 {
   "id": "tree",

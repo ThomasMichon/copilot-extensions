@@ -1,0 +1,9 @@
+{
+  "comment": "Reuse producer validation for immutable current projection reads while preserving strict durable validation.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
