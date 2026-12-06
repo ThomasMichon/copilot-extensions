@@ -114,17 +114,25 @@ and must name the configured anchor. Missing, unreadable or mismatched
 evidence still refuses. Ownership and platform checks are unchanged.
 
 The operation holds the finalize lock, then the lifecycle and launch-admission
-guards. It then runs `git worktree remove <path>` from the anchor **without
-`--force`**. With Git 2.56, plain removal deletes ignored files and refuses
-modified or untracked files, so the clean gate is enough and force is never
-needed. Removal is verified (path absent and not in `git worktree list`)
-before the stage becomes `dehydrated`. The catalog publication and the
+guards. It then runs `git worktree move <path> <trash>` from the anchor
+**without `--force`**, which keeps Git's refusals for a locked worktree or
+initialized submodules, and deletes that worktree's Git admin directory. The
+trash is `<checkout-parent>/.dehydrate-trash/<token>`, on the same filesystem,
+so the move is one rename. The clean gate replaces the modified/untracked
+refusal of `git worktree remove`; ignored files go with the trash.
+Unregistration is verified (path absent and not in `git worktree list`)
+before the stage becomes `dehydrated`. Only then are the locks released and
+the trash deleted, so a slow delete never blocks other releases on the host.
+A trash entry carries a `<token>.owner` liveness lock; the next dehydration
+deletes entries whose owner is gone, and rehydration first releases any Git
+registration a crash left on a trash entry, so the branch is free. `gc`
+ignores the `.dehydrate-trash` directory. The catalog publication and the
 removal run under a per-repository reservation lock in the Git common
 directory. Under that lock, after the final clean probe and immediately
 before removal, the retained-data hold is checked again, so an ignored
 `.effort-agenda` created while the lock was awaited refuses instead of being
-deleted. If removal fails, the entry is kept and reconcile decides: an
-intact clean checkout rolls back, a partly removed one is a hold.
+deleted. If the move or unregistration fails, the entry is kept and reconcile
+decides: an intact clean checkout rolls back, anything else is a hold.
 
 ## Rehydrate, reconcile and recover
 

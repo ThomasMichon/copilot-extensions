@@ -836,7 +836,7 @@ def _failing_remove(monkeypatch: pytest.MonkeyPatch, before: object = None) -> N
     real = hydration._git
 
     def fake(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        if args[:2] == ("worktree", "remove"):
+        if args[:2] in {("worktree", "remove"), ("worktree", "move")}:
             if callable(before):
                 before()
             return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated failure")
