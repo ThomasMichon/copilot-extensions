@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from typing import NoReturn
@@ -165,6 +166,11 @@ def test_bash_collection_settles_only_exited_finished_resident_record(
     from agent_procutil._daemon_instance_identity import birth_identity
 
     root, runtime = instance_store
+    interpreter = runtime.parent / "fixture-python"
+    interpreter.write_text(
+        f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8",
+    )
+    interpreter.chmod(0o700)
     exited = subprocess.Popen(["true"])
     exited.wait()
     finished, artifact = _finished_resident(runtime, pid=str(exited.pid), birth="exited")
@@ -176,6 +182,7 @@ def test_bash_collection_settles_only_exited_finished_resident_record(
     result = subprocess.run(
         ["bash", "-c", 'source "$1"; reconcile_daemon_instances 128 5 "$2"',
          "collection-test", str(helper), str(root)],
+        env={**os.environ, "COPILOT_EXTENSIONS_DAEMON_PYTHON": str(interpreter)},
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
