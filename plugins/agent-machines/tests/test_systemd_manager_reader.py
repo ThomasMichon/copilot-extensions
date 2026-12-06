@@ -115,6 +115,27 @@ def test_exact_lookup_binds_names_manager_account_and_literal_search_paths(bus: 
             assert call.body == ["org.freedesktop.systemd1.Manager", "UnitPath"]
 
 
+@pytest.mark.parametrize("path", [
+    "/example/owned~manager/bus",
+    "/example/spaces +commas,%percent;/bus",
+    "/example/\u00fc/bus",
+])
+def test_filesystem_address_is_accepted_by_the_actual_library_parser(
+    bus: Bus, monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    from dbus_fast.aio import MessageBus
+
+    constructed: list[MessageBus] = []
+
+    def new_bus(address: str) -> Bus:
+        constructed.append(MessageBus(bus_address=address, negotiate_unix_fd=False))
+        return bus
+
+    monkeypatch.setattr(reader, "_new_bus", new_bus)
+    result = query(bus_path=Path(path))
+    assert len(constructed) == 1 and result.bus_path == Path(path)
+
+
 @pytest.mark.parametrize("error_name", [
     "org.freedesktop.DBus.Error.AccessDenied",
     "org.freedesktop.DBus.Error.NoReply",

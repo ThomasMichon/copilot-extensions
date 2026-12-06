@@ -209,7 +209,7 @@ async def read_manager_units(
     deadline = loop.time() + timeout
     reserve = min(0.25, timeout / 5)
     try:
-        bus = _new_bus("unix:path=" + quote(str(bus_path), safe="/"))
+        bus = _new_bus("unix:path=" + quote(str(bus_path), safe="/").replace("~", "%7E"))
         connected = False
         try:
             await asyncio.wait_for(bus.connect(), timeout=deadline - loop.time() - reserve)
