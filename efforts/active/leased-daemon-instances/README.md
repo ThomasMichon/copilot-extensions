@@ -288,12 +288,12 @@ not completion credit for Phase 5 or the parent's ordinary foreground migration.
 
 - [x] NCB0: Review and merge the [bounded receiving proposal](#native-cold-foundation-receiving-proposal)
   before implementation (#15496).
-- [ ] NCB1: Extend the existing shared instance owner with an explicitly selected,
+- [x] NCB1: Extend the existing shared instance owner with an explicitly selected,
   finite pre-interpreter bootstrap receiver. Preserve the canonical reservation,
   process identity, lease, mutation, expiry and uncertain-outcome owners; leave
   the ordinary prepared-Python backend unchanged.
-  The receiving implementation and focused controls are complete; this checkbox
-  awaits their reviewed merge, not consumer adoption or cold-installation qualification.
+  The receiving implementation and focused controls merged in #15500. Consumer
+  adoption and complete cold-installation qualification remain NCB2/NCB3.
 - [ ] NCB2: Expand the paired prepared receiver before migrating the fixed
   foundation/first-use callers. Retain the same instance and process when
   transferring to the prepared Python guard before ordinary installation or
@@ -459,6 +459,12 @@ coordinator, maintenance enrollment or rollout is proposed.
 This index links the current inline proposal and the dated sidecars retaining
 original entries and qualification details, newest first:
 
+- 2026-12-06 - finite native receiving and focused controls merged in #15500.
+  The affected Windows packet passed 175 cases, Linux passed 171, and all
+  11,594 admitted units passed with coverage inside the unchanged 300-second
+  bound. This closes NCB1 only. Next is NCB2's fixed first-use/foundation
+  integration, then the original 24-cell portfolio; NCB3, NCB-V and the broader
+  compiler-free and parent lifetime gates remain open. No rollout is recorded.
 - [2026-12-05 - bounded cold foundation scope and receiving proposal](#native-cold-foundation-receiving-proposal)
   (proposal only; no source or native qualification credit).
 - [2026-11-14 - complete compiler-free tracking intake](../backlog-reconciliation/journal/2026/11.14-compiler-free-and-source-qualification.md)
