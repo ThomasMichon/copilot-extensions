@@ -335,6 +335,16 @@ def export(
     return destination
 
 
+def export_prepared(
+    snapshots: dict[str, str], output: Path, *, published_applications: bool, deadline: float,
+) -> Path:
+    """Export beside the snapshots; a published-application failure discards the whole output."""
+    import source_preparation_process as processes
+
+    with processes.discard_on_failure(output, enabled=published_applications):
+        return export({name: Path(path) for name, path in snapshots.items()}, output / "footprint", deadline=deadline)
+
+
 def source_line(repository: Path, commit: str, *, deadline: float) -> tuple[str, str]:
     """Classify an exact object against the fetched release and development tips."""
     import prepare_runtime_source as source
@@ -411,9 +421,8 @@ def main(argv: list[str] | None = None) -> int:
                 **({"source_descriptor": json.loads(args.source_descriptor)}
                    if args.source_descriptor is not None else {}),
             )
-        destination = export(
-            {name: Path(path) for name, path in snapshots.items()},
-            args.output / "footprint", deadline=deadline,
+        destination = export_prepared(
+            snapshots, args.output, published_applications=args.published_applications, deadline=deadline,
         )
     print(json.dumps({"footprint": str(destination)}, sort_keys=True))
     return 0

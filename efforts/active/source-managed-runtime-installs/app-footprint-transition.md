@@ -219,9 +219,12 @@ One promotion publishes both footprints; neither replaces the other.
   `--published-applications` to `tools/application_footprint.py` /
   `tools/bootstrap_manager_release.py`. A missing file or `legacy` keeps the
   command byte-for-byte unchanged; any other value is an explicit error naming
-  the file. A promoted tree without a valid `apps/<app>` for an opted-in app
-  fails closed (the producer discards its own output and the installed root is
-  untouched). The published bytes bind to the *promotion source* commit, so a
+  the file; harness onboarding reads it before its first effect, so a malformed
+  selector aborts before any registration, binding or producer run. A promoted
+  tree without a valid `apps/<app>` for an opted-in app
+  fails closed (the producer discards its own output, through footprint export
+  as well as preparation, and reports when that removal is incomplete; the
+  installed root is untouched). The published bytes bind to the *promotion source* commit, so a
   finalized Main checkout adopts them with the binding rewritten to Main's own
   commit/tree under an unchanged content digest (`adopt_published(...,
   bound=False)`), which is what lets the default Main channel self-update an
