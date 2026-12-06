@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
 import re
 import stat
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -171,6 +174,95 @@ class LinuxUnitProof:
             self.mutated = True
             self.files[path] = UnitFileSnapshot(None, None)
         self.verify()
+
+
+def _lock_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate lock field: {key}")
+        result[key] = value
+    return result
+
+
+def _lock_constant(value: str) -> NoReturn:
+    raise ValueError(f"non-JSON lock value: {value}")
+
+
+def _windows_recorded_pid_alive(pid: int) -> bool:
+    kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = ctypes.c_int
+    last_error = getattr(ctypes, "get_last_error")
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE, for a zero-time wait only.
+    if not handle:
+        error = last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: no process with this PID.
+            return False
+        raise RetirementRefused(f"legacy lock process query failed with Windows error {error}")
+    try:
+        status = kernel.WaitForSingleObject(handle, 0)
+        if status == 0:  # WAIT_OBJECT_0: the process has terminated.
+            return False
+        if status == 258:  # WAIT_TIMEOUT: the process is not signaled.
+            return True
+        error = last_error() if status == 0xFFFFFFFF else 0
+        raise RetirementRefused(
+            f"legacy lock process status failed: wait result {status}, Windows error {error}",
+        )
+    finally:
+        if not kernel.CloseHandle(handle):
+            error = last_error()
+            raise RetirementRefused(
+                f"legacy lock process handle close failed with Windows error {error}",
+            )
+
+
+def _recorded_pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        return _windows_recorded_pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def live_tier_lock_owner(kind: str, tier: str, home: Path | None) -> int | None:
+    """Observe a recorded live PID, not lock ownership or retirement permission.
+
+    Unknown file/process state refuses. The caller still owns lifecycle
+    serialization and mutation-time admission; PID reuse may report busy.
+    """
+    from . import fleet_update_state, self_update_state
+
+    if kind not in {"fleet", "self"}:
+        raise RetirementRefused(f"unknown update lock kind: {kind}")
+    state = fleet_update_state if kind == "fleet" else self_update_state
+    if tier not in state.TIER_SPECS:
+        raise RetirementRefused(f"unknown {kind} update lock tier: {tier}")
+    path = state.lock_path(tier, home)
+    try:
+        proof = LinuxUnitProof.capture((path,))
+        contents = proof.files[path].contents
+        if contents is None:
+            proof.verify()
+            return None
+        record = json.loads(
+            contents.decode("utf-8"), object_pairs_hook=_lock_object, parse_constant=_lock_constant,
+        )
+        pid = record.get("pid") if isinstance(record, dict) else None
+        if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+            raise RetirementRefused(f"legacy update lock owner cannot be verified: {path}")
+        alive = _recorded_pid_alive(pid)
+        proof.verify()
+        return pid if alive else None
+    except (OSError, ValueError, OverflowError, RecursionError) as exc:
+        raise RetirementRefused(f"legacy update lock cannot be observed: {path}: {exc}") from exc
 
 
 @dataclass(frozen=True)
