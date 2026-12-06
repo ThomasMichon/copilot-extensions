@@ -107,6 +107,34 @@ def test_query_reports_actual_trigger_kind_and_cadence(
     assert evidence["trigger_value"] == expected_value
 
 
+@pytest.mark.parametrize("user_id", [r"EXAMPLE\User", "S-1-5-21-1-2-3-1001", None])
+def test_query_retains_user_identity(
+    tmp_path: Path, powershell: str, user_id: str | None,
+) -> None:
+    provider = powershell_task_provider(self_update_tasks, tmp_path, user_id=user_id)
+    result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["user_id"] == (user_id or "")
+
+
+@pytest.mark.parametrize(("kind", "duration", "seconds"), [
+    ("daily", None, 0), ("time", "P3650D", 315360000),
+    ("time", "PT87600H", 315360000), ("time", "PT5M", 300),
+    ("time", None, None), ("time", "invalid", None), ("time", "PT0.5S", None),
+])
+def test_query_reports_repetition_duration(
+    tmp_path: Path, powershell: str, kind: str, duration: str | None, seconds: int | None,
+) -> None:
+    provider = powershell_task_provider(
+        self_update_tasks, tmp_path, trigger_type=kind,
+        repetition_interval="PT1H" if kind == "time" else None,
+        repetition_duration=duration,
+    )
+    result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["repetition_seconds"] == seconds
+
+
 @pytest.mark.parametrize("name", [
     "Example's task", "Example\u2018s task", "Example\u2019s task",
     "Example\u201as task", "Example\u201bs task", "Example\u2018's\u2019 task",

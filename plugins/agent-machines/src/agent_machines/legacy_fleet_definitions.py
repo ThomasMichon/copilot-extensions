@@ -65,7 +65,7 @@ def historical_linux_bodies(tasks: Any, *, home: Path | None) -> set[str]:
 def windows_action_key(action: str) -> tuple[str, ...]:
     """Fold only the executable path, preserving command and selector spelling."""
     match = re.fullmatch(
-        r'--headless (?i:cmd\.exe) /c ("[^"]+"|[^"\s]+)( .*)?',
+        r'--headless (?i:cmd\.exe) /c ("[^"]+"|[^" \t]+)( .*)?',
         action,
     )
     if match is None:

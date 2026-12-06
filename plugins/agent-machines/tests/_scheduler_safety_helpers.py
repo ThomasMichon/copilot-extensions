@@ -16,6 +16,8 @@ def powershell_task_provider(
     trigger_type: str = "daily",
     days_interval: int = 1,
     repetition_interval: str | None = None,
+    repetition_duration: str | None = None,
+    user_id: str | None = r"EXAMPLE\User",
 ) -> str:
     payload = {
         "execute": "conhost.exe",
@@ -30,6 +32,8 @@ def powershell_task_provider(
         "event": "MSFT_TaskEventTrigger",
     }[trigger_type]
     interval = "$null" if repetition_interval is None else tasks._ps_literal(repetition_interval)
+    duration = "$null" if repetition_duration is None else tasks._ps_literal(repetition_duration)
+    principal_user = "$null" if user_id is None else tasks._ps_literal(user_id)
     return f"""
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -59,7 +63,7 @@ function Get-ScheduledTask {{
   }}
   $trigger = [pscustomobject]@{{
     DaysInterval = {days_interval}
-    Repetition = [pscustomobject]@{{ Interval = {interval} }}
+    Repetition = [pscustomobject]@{{ Interval = {interval}; Duration = {duration} }}
   }}
   $trigger.PSObject.TypeNames.Insert(
     0, 'Microsoft.Management.Infrastructure.CimInstance#{trigger_name}')
@@ -76,7 +80,9 @@ function Get-ScheduledTask {{
     Actions = $actions
     Triggers = $triggers
     Settings = [pscustomobject]@{{ Enabled = $true }}
-    Principal = [pscustomobject]@{{ RunLevel = 'Limited'; LogonType = 'Interactive' }}
+    Principal = [pscustomobject]@{{
+      RunLevel = 'Limited'; LogonType = 'Interactive'; UserId = {principal_user}
+    }}
     State = 'Ready'
     Description = $fixture.description
   }}

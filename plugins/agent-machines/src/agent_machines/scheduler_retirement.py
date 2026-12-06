@@ -403,12 +403,12 @@ def windows_task_snapshot(
         name: payload.get(name) if isinstance(payload.get(name), str) else None
         for name in (
             "state", "logon_type", "description", "execute", "arguments",
-            "working_directory", "trigger_kind", "task_path", "run_level",
+            "working_directory", "trigger_kind", "task_path", "run_level", "user_id",
         )
     }
     numbers = {
         name: payload.get(name) if type(payload.get(name)) is int else None
-        for name in ("trigger_value", "action_count", "trigger_count")
+        for name in ("trigger_value", "action_count", "trigger_count", "repetition_seconds")
     }
     return snapshot_type(
         task_name=task_name,
@@ -455,6 +455,7 @@ def windows_definition_owned(
     *,
     home: Path | None,
     machine: str | None = None,
+    expected_user: str | None = None,
 ) -> bool:
     """Match complete query evidence, not inactivity or scheduler-mutation authority."""
     if snapshot.present is False:
@@ -475,6 +476,8 @@ def windows_definition_owned(
         and (snapshot.execute or "").casefold() == "conhost.exe"
         and snapshot.logon_type == "Interactive"
         and snapshot.run_level == "Limited"
+        and bool(expected_user)
+        and (snapshot.user_id or "").casefold() == (expected_user or "").casefold()
         and snapshot.description == tasks.task_description(tier)
         and arguments in {
             windows_action_key(item)
@@ -484,4 +487,5 @@ def windows_definition_owned(
         == tasks.task_working_directory(home).replace("/", "\\").casefold()
         and snapshot.trigger_kind == spec.schedule_kind
         and snapshot.trigger_value == spec.schedule_value
+        and snapshot.repetition_seconds == (315360000 if spec.schedule_kind == "hourly" else 0)
     )

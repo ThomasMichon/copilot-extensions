@@ -25,32 +25,37 @@ def windows_renderers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fleet_update_tasks, "sys", platform)
 
 
-def payload(kind: str, tier: str, *, machine: str | None = None) -> dict[str, Any]:
+def payload(
+    kind: str, tier: str, *, machine: str | None = None, home: Path = HOME,
+) -> dict[str, Any]:
     tasks = self_update_tasks if kind == "self" else fleet_update_tasks
     spec = (SELF_TIERS if kind == "self" else FLEET_TIERS)[tier]
     arguments = (
-        self_update_tasks.task_action_arguments(tier, home=HOME, machine=machine)
+        self_update_tasks.task_action_arguments(tier, home=home, machine=machine)
         if kind == "self"
-        else fleet_update_tasks.task_action_arguments(tier, home=HOME)
+        else fleet_update_tasks.task_action_arguments(tier, home=home)
     )
     return {
         "present": True, "enabled": True, "state": "Ready",
         "task_path": "\\", "action_count": 1, "trigger_count": 1,
         "run_level": "Limited", "logon_type": "Interactive",
         "description": tasks.task_description(tier), "execute": "conhost.exe",
-        "arguments": arguments, "working_directory": tasks.task_working_directory(HOME),
+        "arguments": arguments, "working_directory": tasks.task_working_directory(home),
         "trigger_kind": spec.schedule_kind, "trigger_value": spec.schedule_value,
+        "user_id": r"EXAMPLE\User",
+        "repetition_seconds": 315360000 if spec.schedule_kind == "hourly" else 0,
     }
 
 
 def owned(
-    kind: str, tier: str, evidence: dict[str, Any], *, machine: str | None = None,
+    kind: str, tier: str, evidence: dict[str, Any], *,
+    machine: str | None = None, home: Path = HOME,
 ) -> bool:
     tasks = self_update_tasks if kind == "self" else fleet_update_tasks
     spec = (SELF_TIERS if kind == "self" else FLEET_TIERS)[tier]
     snapshot = retirement.windows_task_snapshot(SimpleNamespace, spec.task_name, evidence)
     return retirement.windows_definition_owned(
-        kind, tasks, snapshot, tier, home=HOME, machine=machine,
+        kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=r"EXAMPLE\User",
     )
 
 
@@ -119,7 +124,7 @@ def test_absent_task_and_incomplete_present_evidence() -> None:
 def test_query_identity_must_match_the_addressed_tier() -> None:
     snapshot = retirement.windows_task_snapshot(SimpleNamespace, "foreign-task", payload("self", "sweep"))
     assert not retirement.windows_definition_owned(
-        "self", self_update_tasks, snapshot, "sweep", home=HOME,
+        "self", self_update_tasks, snapshot, "sweep", home=HOME, expected_user=r"EXAMPLE\User",
     )
 
 
@@ -131,7 +136,9 @@ def test_working_directory_does_not_ignore_surrounding_whitespace(padding: str) 
     assert not owned("self", "sweep", evidence)
 
 
-@pytest.mark.parametrize("field", ["action_count", "trigger_count", "run_level", "task_path"])
+@pytest.mark.parametrize(
+    "field", ["action_count", "trigger_count", "run_level", "task_path", "user_id", "repetition_seconds"],
+)
 def test_missing_definition_evidence_does_not_match(field: str) -> None:
     evidence = payload("fleet", "sweep")
     del evidence[field]
@@ -153,6 +160,47 @@ def test_inferred_and_explicit_machine_preserve_renderer_quoting(machine: str) -
 def test_explicit_machine_is_case_sensitive() -> None:
     evidence = payload("self", "sweep", machine="Example-Node")
     assert not owned("self", "sweep", evidence, machine="example-node")
+
+
+def test_nonbreaking_space_in_home_keeps_machine_inference() -> None:
+    home = Path("C:/Users/Example\u00a0User")
+    evidence = payload("self", "sweep", home=home, machine="Example-Node")
+    assert owned("self", "sweep", evidence, home=home)
+    evidence["arguments"] = evidence["arguments"].replace("Users", "USERS")
+    assert owned("self", "sweep", evidence, home=home, machine="Example-Node")
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("user_id", [r"EXAMPLE\User", r"example\user", r"OTHER\User", None, 1])
+def test_principal_evidence_must_match_expected_identity(kind: str, user_id: Any) -> None:
+    evidence = payload(kind, "sweep")
+    evidence["user_id"] = user_id
+    assert owned(kind, "sweep", evidence) is (
+        isinstance(user_id, str) and user_id.casefold() == r"example\user"
+    )
+
+
+@pytest.mark.parametrize("seconds", [None, 300, "315360000", True, 315360000])
+def test_watchdog_repetition_evidence_must_match_renderer(seconds: Any) -> None:
+    evidence = payload("self", "watchdog")
+    evidence["repetition_seconds"] = seconds
+    assert owned("self", "watchdog", evidence) is (type(seconds) is int and seconds == 315360000)
+
+
+@pytest.mark.parametrize("expected_user", [None, "", "S-1-5-21-1-2-3-1001"])
+def test_expected_principal_is_supplied_independently(expected_user: str | None) -> None:
+    evidence = payload("self", "sweep")
+    evidence["user_id"] = "S-1-5-21-1-2-3-1001"
+    snapshot = retirement.windows_task_snapshot(SimpleNamespace, SELF_TIERS["sweep"].task_name, evidence)
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep", home=HOME, expected_user=expected_user,
+    ) is (expected_user == evidence["user_id"])
+
+
+def test_daily_definition_does_not_accept_a_repetition_duration() -> None:
+    evidence = payload("fleet", "sweep")
+    evidence["repetition_seconds"] = 300
+    assert not owned("fleet", "sweep", evidence)
 
 
 @pytest.mark.parametrize(
@@ -198,4 +246,6 @@ def test_selector_like_home_is_not_a_machine_argument() -> None:
     snapshot = retirement.windows_task_snapshot(
         SimpleNamespace, SELF_TIERS["sweep"].task_name, evidence,
     )
-    assert retirement.windows_definition_owned("self", self_update_tasks, snapshot, "sweep", home=home)
+    assert retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep", home=home, expected_user=r"EXAMPLE\User",
+    )

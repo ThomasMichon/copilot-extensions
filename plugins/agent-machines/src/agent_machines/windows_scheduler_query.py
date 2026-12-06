@@ -38,6 +38,7 @@ def windows_trigger_definition_script() -> str:
     return """
 $triggerKind = $null
 $triggerValue = $null
+$repetitionSeconds = $null
 if (($trigger.PSObject.TypeNames -contains
      'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger') -and
     -not $trigger.Repetition.Interval) {
@@ -54,6 +55,18 @@ if (($trigger.PSObject.TypeNames -contains
   } catch {
     $triggerKind = $null
     $triggerValue = $null
+  }
+}
+if (-not $trigger.Repetition.Duration) {
+  if ($triggerKind -eq 'daily') { $repetitionSeconds = 0 }
+} else {
+  try {
+    $duration = [System.Xml.XmlConvert]::ToTimeSpan([string]$trigger.Repetition.Duration)
+    if ($duration.Ticks % [TimeSpan]::TicksPerSecond -eq 0) {
+      $repetitionSeconds = [long]$duration.TotalSeconds
+    }
+  } catch {
+    $repetitionSeconds = $null
   }
 }
 """.strip()
@@ -94,6 +107,7 @@ try {{
   action_count = $actions.Count
   trigger_count = $triggers.Count
   run_level = [string]$task.Principal.RunLevel
+  user_id = [string]$task.Principal.UserId
   enabled = $enabled
   state = [string]$task.State
   logon_type = [string]$task.Principal.LogonType
@@ -103,5 +117,6 @@ try {{
   working_directory = [string]$action.WorkingDirectory
   trigger_kind = $triggerKind
   trigger_value = $triggerValue
+  repetition_seconds = $repetitionSeconds
 }} | ConvertTo-Json -Compress
 """.strip()

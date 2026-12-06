@@ -197,7 +197,8 @@ activity, lock, serialization or mutation-time admission; no scheduler
 entrypoint calls it, and it performs no systemd command or retirement effect.
 
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
-snapshot shape that includes task path, run level and action/trigger counts.
+snapshot shape that includes task path, principal identity/run level,
+action/trigger counts and repetition duration in whole seconds.
 Presence must be a boolean; missing or malformed definition fields remain
 unknown rather than being coerced into matching evidence.
 `windows_definition_owned()` compares complete current or historical definitions,
@@ -207,6 +208,12 @@ case. Working-directory path spelling allows case/slash differences but not
 surrounding whitespace. An omitted
 self-update selector can be inferred from the current action's final argument,
 including the production renderer's Windows quoting and Unicode.
+Windows argument parsing uses space/tab separators, retaining non-breaking spaces
+inside unquoted paths. The caller must independently supply the expected
+principal name or SID in the same representation as the observed identity;
+missing or different identity refuses recognition, without account resolution
+or implicit adoption of the observed principal. Watchdog definitions require the
+rendered 3650-day repetition duration; daily definitions require no repetition.
 An absent task is reported as having no conflicting definition. A matching
 present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
