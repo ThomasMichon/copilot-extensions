@@ -36,6 +36,28 @@ def reap_worktree(
         return 1, [f"Cannot retire {rec.worktree_id}: {exc}"]
 
 
+def _retire_record_only(
+    rec: tracking.WorktreeRecord, tracking_path: Path, event: str,
+    *, defer_as_failure: bool = False,
+) -> tuple[int, list[str]]:
+    """Retire the tracking record without touching its path or branch."""
+    try:
+        retired = tracking.retire_record(rec, tracking_path)
+    except ValueError as exc:
+        return 1, [str(exc)]
+    if not retired:
+        return int(defer_as_failure), [
+            f"Tracking record for {rec.worktree_id} changed or is busy "
+            "-- retirement deferred to a later pass."
+        ]
+    if defer_as_failure:
+        permissions.remove_trusted_folder(rec.worktree_path)
+    disposition_history.remove(rec.worktree_id)
+    handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
+    activity.log_event(event, worktree_id=rec.worktree_id, path=rec.worktree_path)
+    return 0, []
+
+
 def _reap_locked(
     rec: tracking.WorktreeRecord,
     info: git_ops.WorktreeStateInfo,
@@ -61,24 +83,29 @@ def _reap_locked(
         return 1, [f"Cannot retire {rec.worktree_id}: {blocker.reason}"]
 
     if not rec.checkout_managed:
+        return _retire_record_only(rec, tracking_path, "external_worktree_tracking_retired")
+    if getattr(info, "retired_checkout", False) is True:
+        # Admission proved its checkout was already retired under a former
+        # root: whatever now exists at that path or under that branch is not
+        # this record's to reap, so only the ledger may be retired.
         try:
-            retired = tracking.retire_record(rec, tracking_path)
-        except ValueError as exc:
-            return 1, [str(exc)]
-        if not retired:
-            warnings.append(
-                f"Tracking record for {rec.worktree_id} changed or is busy "
-                "-- retirement deferred to a later pass."
-            )
-            return 0, warnings
-        disposition_history.remove(rec.worktree_id)
-        handoff_trace.remove_trace(cfg.active_project(), rec.worktree_id)
-        activity.log_event(
-            "external_worktree_tracking_retired",
-            worktree_id=rec.worktree_id,
-            path=rec.worktree_path,
+            Path(rec.worktree_path).lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return 1, [
+                f"Cannot retire {rec.worktree_id}: its retired path cannot be proven absent ({exc}); "
+                "retirement deferred"
+            ]
+        else:
+            return 1, [
+                f"Cannot retire {rec.worktree_id}: a checkout now exists at its retired path; "
+                "retirement deferred"
+            ]
+        # A refused tombstone is a deferral; trust is revoked only once retired.
+        return _retire_record_only(
+            rec, tracking_path, "retired_checkout_tracking_retired", defer_as_failure=True,
         )
-        return 0, warnings
 
     if rec.worktree_path and (reason := preservation_reason(rec.worktree_path)):
         return 1, [f"Cannot remove {rec.worktree_id}: {reason}"]

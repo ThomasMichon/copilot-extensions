@@ -23,6 +23,10 @@ from .legacy_fleet_definitions import (
 )
 
 _Snapshot = TypeVar("_Snapshot")
+_WINDOWS_INTEGER_FIELDS = (
+    "trigger_value", "action_count", "trigger_count", "repetition_seconds",
+    "execution_limit_seconds", "random_delay_seconds",
+)
 
 
 class CommandOutcome(Protocol):
@@ -502,10 +506,7 @@ def windows_task_snapshot(
     }
     numbers = {
         name: payload.get(name) if type(payload.get(name)) is int else None
-        for name in (
-            "trigger_value", "action_count", "trigger_count", "repetition_seconds",
-            "execution_limit_seconds", "random_delay_seconds",
-        )
+        for name in _WINDOWS_INTEGER_FIELDS
     }
     booleans = {
         name: payload.get(name) if type(payload.get(name)) is bool else None
@@ -589,6 +590,7 @@ def windows_definition_owned(
                 machine = _windows_selector(arguments[1][len(prefix):])
     return (
         snapshot.present is True
+        and all(type(getattr(snapshot, name, None)) is int for name in _WINDOWS_INTEGER_FIELDS)
         and snapshot.task_name == spec.task_name
         and snapshot.task_path == "\\"
         and snapshot.action_count == snapshot.trigger_count == 1
@@ -617,3 +619,42 @@ def windows_definition_owned(
         and snapshot.end_boundary == ""
         and snapshot.random_delay_seconds == 0
     )
+
+
+def require_windows_retirement(
+    kind: str,
+    tasks: Any,
+    snapshot: Any,
+    tier: str,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+    expected_user: str | None = None,
+) -> None:
+    """Check supplied definition/activity evidence and a recorded lock, without mutation.
+
+    The caller still owns lifecycle serialization, fresh scheduler observation
+    and mutation-time admission. This helper is not called by an entrypoint.
+    """
+    pid = live_tier_lock_owner(kind, tier, home)
+    if pid is not None:
+        raise RetirementBusy(f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation")
+    if getattr(snapshot, "unavailable", False) is not False:
+        raise RetirementRefused("legacy task availability cannot be verified")
+    if getattr(snapshot, "present", None) is False:
+        return
+    if getattr(snapshot, "present", None) is not True:
+        raise RetirementRefused("legacy task presence cannot be verified")
+    try:
+        owned = windows_definition_owned(
+            kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+        )
+    except AttributeError as exc:
+        raise RetirementRefused("legacy task definition evidence is incomplete") from exc
+    if not owned:
+        raise RetirementRefused("same-name task does not match an exact owned legacy definition")
+    state = getattr(snapshot, "state", None)
+    if state in ("Running", "Queued"):
+        raise RetirementBusy(f"legacy task is {state}; installer must finish")
+    if state not in ("Ready", "Disabled") or type(getattr(snapshot, "enabled", None)) is not bool:
+        raise RetirementRefused("legacy task inactivity cannot be verified")

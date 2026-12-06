@@ -558,7 +558,7 @@ def require_project_record_mutation(record: Any) -> None:
     require_record_mutation(record, project_record_config(record))
 
 
-def require_cleanup_identity(record: Any, anchor: str | Path) -> None:
+def require_cleanup_identity(record: Any, anchor: str | Path) -> bool:
     """Require tuple authority before considering legacy registry fallbacks.
 
     Resolves authority for ``record.repo`` (receiving-side), never ambient
@@ -566,6 +566,10 @@ def require_cleanup_identity(record: Any, anchor: str | Path) -> None:
     the record being cleaned, and an ambient config pointing at an
     unscoped/legacy registry would make ``require_record_mutation``
     silently no-op, letting a foreign record be reaped.
+
+    Returns whether the record is a verified retired checkout outside
+    today's root: cleanup may then retire only its ledger, never a path or
+    branch that now exists under that identity.
     """
     from . import config as cfg, record_machine_identity, retained_checkout
 
@@ -578,22 +582,27 @@ def require_cleanup_identity(record: Any, anchor: str | Path) -> None:
             checkout == root / record.worktree_id
             and checkout.resolve() == root.resolve() / record.worktree_id
         )
-        if (
-            record.worktree_id != "@anchor" and getattr(record, "checkout_managed", True) and not current_namespace
-            and retained_checkout.recorded_branch_matches(record, config) is not True
-        ):
+        outside = (
+            record.worktree_id != "@anchor" and getattr(record, "checkout_managed", True)
+            and not current_namespace
+        )
+        if outside and retained_checkout.recorded_branch_matches(record, config) is True:
+            return False
+        retired = outside and retained_checkout.retired_matches(record, config)
+        if outside and not retired:
             from .paired_cleanup_state import authorizes_retired_member
 
             if not authorizes_retired_member(record, config):
                 raise ExecutionSpaceError("retained checkout branch conflicts with its receiving incarnation")
-        return
+        return retired
 
     try:
         entries = cfg.load_machines_yaml(anchor)
     except FileNotFoundError:
-        return
+        return False
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
         raise ExecutionSpaceError(f"execution-space registry is invalid: {exc}") from exc
     if not any(entry.execution_platform for entry in entries.values()):
-        return
+        return False
     require_project_record_mutation(record)
+    return False
