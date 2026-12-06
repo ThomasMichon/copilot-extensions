@@ -269,9 +269,14 @@ def linux_unit_directories(tasks: Any, home: Path | None) -> tuple[Path, ...]:
 
 
 def definition_machine(text: str) -> str | None:
-    """Recover a possible self-update machine selector before full-body matching."""
-    match = re.search(r" --machine ([A-Za-z0-9][A-Za-z0-9_.:-]*)$", text, re.MULTILINE)
-    return match.group(1) if match else None
+    """Invert the Linux renderer's final selector token before full-body matching."""
+    match = re.search(
+        r""" --machine ("(?:[^"\\]|\\["\\])*"|[^\s"'\\]+)$""", text, re.MULTILINE,
+    )
+    if match is None:
+        return None
+    token = match.group(1)
+    return re.sub(r'\\(["\\])', r'\1', token[1:-1]) if token.startswith('"') else token
 
 
 def owned_linux_service_bodies(

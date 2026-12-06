@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_machines import scheduler_retirement as retirement
+from agent_machines import self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_linux_bodies
 
 
@@ -183,3 +184,32 @@ def test_definition_changes_during_rendering_refuse(
     monkeypatch.setattr(Tasks, "render_linux_service_unit", renderer)
     with pytest.raises(retirement.RetirementRefused, match="changed|XDG_CONFIG_HOME"):
         retirement.inspect_linux_definition("fleet", Tasks, "sweep", home=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "machine", ["_example-node", "n\u0153ud-1", "Example Node", 'Example "Node"',
+                "example\\node", "example'node"],
+)
+@pytest.mark.parametrize("environment", [True, False])
+def test_native_renderer_selector_inference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str, environment: bool,
+) -> None:
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="linux"))
+    body = self_update_tasks.render_linux_service_unit("sweep", home=tmp_path, machine=machine)
+    if not environment:
+        body = "".join(
+            line for line in body.splitlines(keepends=True) if not line.startswith("Environment=")
+        )
+    directory = self_update_tasks._linux_unit_dir(tmp_path)
+    directory.mkdir(parents=True)
+    self_update_tasks._linux_service_unit_path("sweep", tmp_path).write_bytes(body.encode("utf-8"))
+    self_update_tasks._linux_timer_unit_path("sweep", tmp_path).write_bytes(
+        self_update_tasks.render_linux_timer_unit("sweep").encode("utf-8"),
+    )
+    assert retirement.inspect_linux_definition(
+        "self", self_update_tasks, "sweep", home=tmp_path,
+    ) == (True, directory, body)
+    with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
+        retirement.inspect_linux_definition(
+            "self", self_update_tasks, "sweep", home=tmp_path, machine="other",
+        )
