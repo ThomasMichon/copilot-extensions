@@ -165,8 +165,8 @@ These are stale-input checks for a caller-serialized lifecycle operation, not
 an atomic filesystem transaction or a scheduler ownership/inactivity proof.
 Callers still own exclusive lifecycle serialization, admission, recovery and
 ordinary I/O failures. No existing scheduler calls this module; importing it
-does not query systemd, remove units or change update ownership. Full-definition
-and Windows retirement guards remain separate integration work.
+does not query systemd, remove units or change update ownership. Windows
+retirement guards remain separate integration work.
 
 `query_unit_activity()` is an unwired, explicit read-only helper for service and
 timer activity. Its caller supplies the runner; it issues one bounded
@@ -181,6 +181,20 @@ is accepted only with complete, consistent absence evidence.
 Fragment and drop-in paths are preserved for later definition checks, not
 treated as proof of ownership. No scheduler entrypoint calls this helper yet,
 and querying activity does not authorize retirement or change update ownership.
+
+`inspect_linux_definition()` is a separate unwired read-only helper. It captures
+both unit paths through `LinuxUnitProof`, decodes the captured UTF-8 bytes and
+requires exact complete service and timer bodies. Supported forms include
+current renderers, historical direct-Manager fleet services, and self-update
+services without their optional environment lines. A self-update machine
+selector can be inferred only from the single `ExecStart=` line's unquoted or
+double-quoted/escaped final token, including Unicode; an explicit selector must match.
+Absent or partially present definitions are reported without creating paths.
+Relative or distinct XDG unit roots refuse rather than guessing which
+registration is authoritative. Both file snapshots and directory selection are
+rechecked before returning. Recognition is not loaded-fragment, drop-in,
+activity, lock, serialization or mutation-time admission; no scheduler
+entrypoint calls it, and it performs no systemd command or retirement effect.
 
 ## Inert Manager selection recognition
 
