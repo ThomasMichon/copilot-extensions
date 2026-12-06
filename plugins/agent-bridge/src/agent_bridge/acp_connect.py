@@ -298,15 +298,17 @@ def resolve_token(args: Any) -> str | None:
     Precedence: an explicit ``--token``; otherwise nothing when ``--no-token``
     is set; otherwise the spawning bridge's ``AGENT_BRIDGE_ACP_CONNECT_TOKEN``;
     otherwise this machine's bridge token (same-host loopback relays).
-    ``--no-token`` disables both fallbacks. The environment variable is popped
-    whichever source wins, so the token never outlives process start-up.
+    ``--no-token`` disables both fallbacks. An explicit but empty ``--token``
+    (an expanded empty variable) also sends no credential and never falls back,
+    so it cannot disclose an unrelated token. The environment variable is
+    popped whichever source wins, so the token never outlives process start-up.
     """
     import os
 
     env_token = os.environ.pop(ACP_CONNECT_TOKEN_ENV, None) or None
-    explicit: str | None = getattr(args, "token", None) or None
+    explicit: str | None = getattr(args, "token", None)
     if explicit is not None:
-        return explicit
+        return explicit or None
     if getattr(args, "no_token", False):
         return None
     if env_token is not None:

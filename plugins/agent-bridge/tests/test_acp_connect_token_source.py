@@ -1,6 +1,6 @@
 """Bearer-token source precedence for ``agent-bridge acp-connect``.
 
-``--token`` wins; ``--no-token`` disables every fallback, including the
+``--token`` wins, even when explicitly empty; ``--no-token`` disables every fallback, including the
 spawning bridge's ``AGENT_BRIDGE_ACP_CONNECT_TOKEN``; the environment variable
 is consumed whichever source wins.
 """
@@ -31,6 +31,10 @@ def _machine_token(monkeypatch: pytest.MonkeyPatch) -> None:
         (None, True, None, None),
         (None, False, "env-token", "env-token"),
         (None, False, None, "machine-token"),
+        # An explicit empty --token (an expanded empty variable) sends nothing
+        # and must never fall back to an unrelated environment or machine token.
+        ("", False, "env-token", None),
+        ("", False, None, None),
     ],
 )
 def test_token_precedence_and_env_consumption(
