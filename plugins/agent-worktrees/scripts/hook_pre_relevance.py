@@ -50,7 +50,10 @@ def is_irrelevant(payload: dict[str, Any], contextual: bool, load_guard: Callabl
         if write_verbs is not None and write_verbs.search(command):
             return False
         close_attempts = getattr(guard, "_find_close_attempts", None)
-        found = close_attempts(command) if close_attempts is not None else None
+        try:
+            found = close_attempts(command, tool) if close_attempts is not None else None
+        except ValueError:
+            return False
         if found[0] if isinstance(found, tuple) else found:
             return False
     # No quoted text, substitutions, separators, redirection, or arbitrary programs.

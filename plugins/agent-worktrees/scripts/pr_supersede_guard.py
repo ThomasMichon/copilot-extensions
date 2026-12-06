@@ -284,20 +284,20 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
     Each result carries ``number`` and an optional ``repo`` (``None`` when the
     command relies on ambient ``gh`` repo resolution, e.g. run from within a
     checkout -- the caller resolves that case via ``gh repo view``).
+    The second value is ``incomplete``: other targets may be hidden behind
+    substitutions or an unfinished bounded parse.
     """
     attempts: list[CloseAttempt] = []
     pending = [(cmd, tool)]
-    has_substitutions = False
     scan_budget = [max(1024, len(cmd) * 8)]
     try:
         _scan_close_attempts(pending, attempts, scan_budget, substitutions := [False])
-        has_substitutions = substitutions[0]
     except ValueError:
-        # A bounded-parser failure keeps targets already found as incomplete.
         if not attempts:
             raise
         return attempts, True
-    return attempts, has_substitutions
+    incomplete = substitutions[0]
+    return attempts, incomplete
 
 
 def _scan_close_attempts(

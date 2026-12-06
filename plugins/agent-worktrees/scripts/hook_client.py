@@ -745,8 +745,11 @@ def _merge_pre_decisions(current: Payload, new: Payload) -> Payload:
     if callable(merge):
         return cast(Payload, merge(current, new))
     rank = {"allow": 0, "ask": 1, "deny": 2}
-    result = dict(new if rank.get(str(new.get("permissionDecision")), 0)
-                  > rank.get(str(current.get("permissionDecision")), 0) else current)
+    result = dict(current)
+    if rank.get(str(new.get("permissionDecision")), 0) > rank.get(str(current.get("permissionDecision")), 0):
+        result["permissionDecision"] = new["permissionDecision"]
+        if new.get("permissionDecisionReason"):
+            result["permissionDecisionReason"] = new["permissionDecisionReason"]
     contexts = [str(item["additionalContext"]) for item in (current, new) if item.get("additionalContext")]
     if contexts:
         result["additionalContext"] = "\n\n".join(contexts)
