@@ -59,8 +59,8 @@ def put_units(home: Path, kind: str = "self") -> tuple[Path, Path]:
     directory.mkdir(parents=True)
     stem = f"agent-machines-{kind}-update-sweep"
     service, timer = directory / f"{stem}.service", directory / f"{stem}.timer"
-    service.write_text(tasks.render_linux_service_unit("sweep", home=home), encoding="utf-8")
-    timer.write_text(tasks.render_linux_timer_unit("sweep"), encoding="utf-8")
+    service.write_bytes(tasks.render_linux_service_unit("sweep", home=home).encode("utf-8"))
+    timer.write_bytes(tasks.render_linux_timer_unit("sweep").encode("utf-8"))
     return service, timer
 
 
@@ -85,6 +85,19 @@ def test_owned_files_bind_the_actual_pair_and_preserve_bytes(
     assert result.definition_present and result.service_body.encode() == original[paths[0]]
     assert {path: path.read_bytes() for path in paths} == original
     assert set(result.files.files) == set(paths) and not result.files.mutated
+
+
+def test_owned_fixture_reaches_preflight_under_windows_text_translation(
+    tmp_path: Path, observation: ManagerObservation, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = Path.write_text
+
+    def windows_text(path: Path, text: str, **kwargs: Any) -> int:
+        return original(path, text.replace("\n", "\r\n"), newline="", **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", windows_text)
+    put_units(tmp_path)
+    assert inspect(tmp_path, observation, monkeypatch).definition_present
 
 
 @pytest.mark.parametrize("index", [0, 1])
