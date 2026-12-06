@@ -7,7 +7,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_maintenance_workflow_preserves_branch_scope_and_trusted_label_job():
+def test_maintenance_workflow_preserves_branch_scope_and_trusted_label_job() -> None:
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/stale-branch-sweep.yml").read_text(encoding="utf-8")
     )
