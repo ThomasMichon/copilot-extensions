@@ -548,6 +548,8 @@ def windows_task_snapshot(
     """Adapt read-only query evidence without guessing missing definition fields."""
     if type(payload.get("present")) is not bool:
         raise RetirementRefused("Scheduled Task query returned no boolean presence evidence")
+    if payload.get("unavailable", False) is not False:
+        raise RetirementRefused("Scheduled Task query availability cannot be verified")
     queried_name = payload.get("task_name")
     if not isinstance(queried_name, str) or not queried_name or queried_name != task_name:
         raise RetirementRefused("Scheduled Task query task name does not match the addressed identity")

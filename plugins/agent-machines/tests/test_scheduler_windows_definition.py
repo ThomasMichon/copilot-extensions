@@ -213,6 +213,20 @@ def test_unavailable_snapshot_cannot_admit_retirement(tmp_path: Path, present: b
         )
 
 
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("unavailable", [True, None, 0, "false", False])
+def test_query_adapter_cannot_discard_unavailable_evidence(
+    tmp_path: Path, present: bool, unavailable: Any,
+) -> None:
+    evidence = payload("self", "sweep", home=tmp_path)
+    evidence.update(present=present, unavailable=unavailable)
+    if unavailable is False:
+        admit("self", "sweep", evidence, tmp_path)
+    else:
+        with pytest.raises(retirement.RetirementRefused, match="availability"):
+            admit("self", "sweep", evidence, tmp_path)
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("action_count", True), ("action_count", 1.0),
     ("trigger_count", True), ("trigger_count", 1.0),

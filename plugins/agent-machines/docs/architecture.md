@@ -217,6 +217,8 @@ Every returned definition payload, including partial definitions, carries its
 literal queried task name. Any absence payload supplied to the adapter must
 also retain that name. The adapter requires the nonempty name to match
 the caller's expected identity; a separate argument cannot relabel evidence.
+An explicit unavailable or malformed availability marker refuses adaptation
+before either present or absent evidence can reach retirement admission.
 Presence must be a boolean; missing or malformed definition fields remain
 unknown rather than being coerced into matching evidence.
 Numeric definition fields must be actual integers, both through the adapter
