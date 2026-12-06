@@ -1,0 +1,397 @@
+"""Native predecessor retirement after a successor publishes its generation."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import os
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
+
+from fastapi import FastAPI
+from zdd import process_exit
+from zdd.routing import Endpoint
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
+    from .session_host.host_index import HostIndex
+
+log = logging.getLogger("agent-bridge")
+_SOURCE_RETIRE_DRAIN = "source-self-retire"
+
+
+def release_own_host_claims(manager: SessionManager) -> list[str]:
+    """Release only this frontend generation's claims as its transport exits."""
+    index: HostIndex | None = getattr(manager, "_host_index", None)
+    generation = getattr(manager, "_generation_id", None)
+    if index is None or not generation:
+        return []
+    try:
+        return index.release_all(generation)
+    except Exception:
+        log.warning("Own Session Host claim release failed during shutdown", exc_info=True)
+        return []
+
+
+def _source_successor_ready(endpoint: Endpoint) -> bool:
+    from .install_paths import install_dir
+    from .source_start import _check_selection, _core, _healthy_selected
+
+    if endpoint.version is None:
+        return False
+    _check_selection(install_dir(), endpoint.version)
+    return _healthy_selected(
+        _core(), endpoint.version, pid=endpoint.pid, port=endpoint.port,
+    )
+
+
+async def source_self_retire_ready(
+    app: FastAPI, generation: int, *,
+    ready_successor: Callable[[Endpoint], bool] | None = None,
+) -> bool | None:
+    """Use the outgoing owner's ordinary host-preserving drain for Source handoff."""
+    from .config import config_dir
+    from .source_build import is_source_build_version
+    from zdd import routing
+
+    manager = app.state.session_manager
+
+    def release_drain() -> None:
+        owned = getattr(app.state, "source_retire_drain", None)
+        if owned is None:
+            return
+        current = manager.drain_status()
+        if owned == (current["source"], current["since"]):
+            manager.set_draining(False, source="source-self-retire-aborted")
+        app.state.source_retire_drain = None
+
+    table = await asyncio.to_thread(routing.read_table, config_dir())
+    raw = table.get("active") if isinstance(table, dict) else None
+    successor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+    if (
+        successor is None or successor.pid == os.getpid()
+        or successor.generation <= generation or successor.version is None
+        or not is_source_build_version(successor.version)
+    ):
+        release_drain()
+        return None
+    observe = ready_successor or _source_successor_ready
+    try:
+        if not await asyncio.to_thread(observe, successor):
+            release_drain()
+            return False
+        current = manager.drain_status()
+        owned = getattr(app.state, "source_retire_drain", None)
+        if current["draining"] and owned != (current["source"], current["since"]):
+            return False
+        from .app import _governance_backoff
+
+        if await _governance_backoff(
+            getattr(app.state, "loop_governance", None),
+            "pre-mutation:self-retire", loop_name="Source self-retire handoff",
+        ):
+            return False
+        if not current["draining"]:
+            manager.set_draining(
+                True, source=_SOURCE_RETIRE_DRAIN,
+                reason="handoff to a ready selected Source frontend",
+            )
+            current = manager.drain_status()
+            app.state.source_retire_drain = (current["source"], current["since"])
+        result = await manager.drain(
+            timeout=0, force=False, source=_SOURCE_RETIRE_DRAIN,
+            reason="handoff to a ready selected Source frontend",
+        )
+        current = manager.drain_status()
+        if app.state.source_retire_drain != (current["source"], current["since"]):
+            app.state.source_retire_drain = None
+            return False
+        if not await asyncio.to_thread(observe, successor):
+            release_drain()
+            return False
+        return result.get("drained") is True
+    except Exception:
+        release_drain()
+        log.warning("Source self-retirement handoff deferred", exc_info=True)
+        return False
+
+
+async def retire_previous_daemon(
+    app: FastAPI,
+    previous: Endpoint,
+    successor: Endpoint,
+    *,
+    make_client: Any,
+    drain_timeout: float,
+    retirement_timeout: float,
+    initial_recovery_task: asyncio.Task[Any] | None,
+    recover_owned_cold: Callable[..., Awaitable[int]],
+    run_in_daemon_thread: Callable[..., Awaitable[Any]],
+    drain_poll: float,
+    owns_generation: Callable[[Any, Any], bool],
+    same_daemon: Callable[[Any, Any], bool],
+    self_retire_only: bool = False,
+) -> None:
+    """Retire a predecessor with native exit evidence before owned cold recovery."""
+    from zdd import process_exit
+
+    async def recover_after_exit() -> None:
+        if self_retire_only:
+            from .config import config_dir
+            from zdd import routing
+
+            table = await asyncio.to_thread(routing.read_table, config_dir())
+            raw = table.get("active") if isinstance(table, dict) else None
+            active = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+            server = getattr(app.state, "uvicorn_server", None)
+            if (
+                active != successor or not owns_generation(active, successor)
+                or getattr(app.state, "shutting_down", False)
+                or getattr(server, "should_exit", False)
+            ):
+                return
+            app.state.cold_recovery_ready = True
+            config = getattr(app.state, "config", None)
+            if (
+                getattr(app.state, "ready", False)
+                and getattr(config, "enable_credential_relay", False)
+                and not getattr(app.state, "credential_relay_ready", False)
+            ):
+                try:
+                    await app.state.adopt_relay()
+                except Exception:
+                    log.warning("Post-exit relay adoption deferred", exc_info=True)
+        await recover_owned_cold(
+            app, successor, initial_recovery_task=initial_recovery_task,
+            predecessor_exited=True,
+        )
+
+    reference = None
+    if previous.pid and previous.process_start_time:
+        try:
+            reference = process_exit.open_process(
+                previous.pid, previous.process_start_time, allow_exited=True,
+            )
+        except ProcessLookupError:
+            try:
+                exited = process_exit.observe_original_exit(previous.pid, previous.process_start_time)
+            except (OSError, ValueError, NotImplementedError):
+                log.warning("Predecessor original-exit evidence is unavailable; recovery fenced", exc_info=True)
+                return
+            if exited:
+                await recover_after_exit()
+            return
+        except (OSError, ValueError, NotImplementedError):
+            log.warning("Predecessor native identity could not be pinned; retirement refused", exc_info=True)
+            return
+    try:
+        if self_retire_only:
+            if reference is None:
+                log.warning("Predecessor native exit is unavailable; cold recovery remains fenced")
+                return
+            from .config import config_dir
+            from .app_lifecycle import settled_thread_call
+            from zdd import routing
+
+            if not getattr(app.state, "shutting_down", False):
+                table = await asyncio.to_thread(routing.read_table, config_dir())
+                raw = table.get("active") if isinstance(table, dict) else None
+                active = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+                if not owns_generation(active, successor):
+                    return
+                try:
+                    exited = await settled_thread_call(reference.wait, 1.0)
+                except (OSError, ValueError, NotImplementedError):
+                    log.warning("Predecessor native exit is unavailable; cold recovery remains fenced", exc_info=True)
+                    return
+                if exited:
+                    await recover_after_exit()
+                    return
+                from .central_retirement import retire_predecessor
+                from .client import BridgeClient
+
+                if make_client is None:
+                    make_client = lambda endpoint: BridgeClient(
+                        endpoint.base_url, app.state.auth_token,
+                        timeout=2, connect_grace=0,
+                    )
+                cleanup = await settled_thread_call(
+                    retire_predecessor, config_dir(), previous, successor,
+                    make_client=make_client,
+                )
+                app.state.predecessor_cleanup = cleanup
+                if cleanup.get("exit_confirmed") is True:
+                    await recover_after_exit()
+                else:
+                    log.warning("Central predecessor retirement remains unconfirmed: %s", cleanup)
+                    # The existing post-publication task retains native exit
+                    # observation, not another control attempt or readiness gate.
+                    while not getattr(app.state, "shutting_down", False):
+                        table = await asyncio.to_thread(routing.read_table, config_dir())
+                        raw = table.get("active") if isinstance(table, dict) else None
+                        active = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+                        if active != successor or not owns_generation(active, successor):
+                            return
+                        try:
+                            exited = await settled_thread_call(reference.wait, 1.0)
+                        except (OSError, ValueError, NotImplementedError):
+                            log.warning("Late predecessor exit observation unavailable", exc_info=True)
+                            return
+                        if exited:
+                            await recover_after_exit()
+                            return
+            return
+        if reference is not None and reference.wait(0):
+            await recover_owned_cold(
+                app, successor, initial_recovery_task=initial_recovery_task,
+                predecessor_exited=True,
+            )
+            return
+        await _retire_previous_daemon_control(
+            app, previous, successor, make_client=make_client, drain_timeout=drain_timeout,
+            retirement_timeout=retirement_timeout, previous_exit=reference,
+            initial_recovery_task=initial_recovery_task,
+            recover_owned_cold=recover_owned_cold,
+            run_in_daemon_thread=run_in_daemon_thread, drain_poll=drain_poll,
+            owns_generation=owns_generation, same_daemon=same_daemon,
+        )
+    finally:
+        if reference is not None:
+            reference.close()
+
+
+async def _retire_previous_daemon_control(
+    app: FastAPI, previous: Endpoint, successor: Endpoint, *, make_client: Any, drain_timeout: float,
+    retirement_timeout: float, previous_exit: process_exit.ProcessExitReference | None,
+    initial_recovery_task: asyncio.Task[Any] | None,
+    recover_owned_cold: Callable[..., Awaitable[int]],
+    run_in_daemon_thread: Callable[..., Awaitable[Any]], drain_poll: float,
+    owns_generation: Callable[[Any, Any], bool],
+    same_daemon: Callable[[Any, Any], bool],
+) -> None:
+    """Drain and gracefully retire the predecessor atomically demoted at start."""
+    from .client import BridgeClient, BridgeClientError, BridgeConnectionError
+    from .config import config_dir
+    from zdd import routing
+    from zdd.routing import Endpoint
+
+    def read_active() -> Endpoint | None:
+        table = routing.read_table(config_dir())
+        raw = table.get("active") if isinstance(table, dict) else None
+        return Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+
+    active = await asyncio.to_thread(read_active)
+    if not owns_generation(active, successor):
+        log.info(
+            "Skipping predecessor retirement because generation %d is no "
+            "longer active", successor.generation,
+        )
+        return
+
+    if make_client is None:
+        make_client = lambda endpoint: BridgeClient(
+            endpoint.base_url,
+            app.state.auth_token,
+            timeout=max(1, int(drain_timeout + 30)),
+            connect_grace=0,
+        )
+    client = make_client(previous)
+    drain = client.drain
+    if previous_exit is None:
+        # Legacy routing without birth evidence cannot authorize a cold
+        # transition whose predecessor exit we would be unable to confirm.
+        drain = getattr(client, "drain_gracefully", drain)
+
+    async def release_drain(message: str) -> None:
+        try:
+            await run_in_daemon_thread(client.undrain)
+        except (BridgeClientError, BridgeConnectionError, OSError):
+            log.warning(message, exc_info=True)
+
+    try:
+        result = await run_in_daemon_thread(
+            functools.partial(
+                drain,
+                timeout=drain_timeout,
+                poll=drain_poll,
+                force=False,
+                source="startup-supersession",
+                reason="superseded by a normal daemon start",
+            )
+        )
+    except (BridgeClientError, BridgeConnectionError, OSError):
+        log.warning(
+            "Could not drain superseded predecessor at %s; generation "
+            "self-retire remains the backstop",
+            previous.base_url,
+            exc_info=True,
+        )
+        await release_drain(
+            "Failed to release predecessor drain after drain request failure"
+        )
+        return
+
+    if not result.get("drained", False):
+        log.warning(
+            "Superseded predecessor at %s did not reach a safe drain boundary "
+            "within %.0fs; leaving it alive",
+            previous.base_url,
+            drain_timeout,
+        )
+        await release_drain(
+            "Failed to release predecessor drain after drain timeout"
+        )
+        return
+    cold = result.get("mode") == "incompatible-contract-cold"
+    if cold and previous_exit is None:
+        log.error("Cold predecessor exit cannot be verified; shutdown/recovery refused")
+        return
+    manager = getattr(app.state, "session_manager", None)
+    from . import cold_outages
+
+    pending = manager is not None and cold_outages.available(manager.db) and bool(
+        manager.db.execute_read("SELECT 1 FROM cold_outages LIMIT 1"),
+    )
+    if previous_exit is not None and (cold or pending):
+        app.state.cold_predecessor = previous
+
+    active = await asyncio.to_thread(read_active)
+    if same_daemon(active, previous):
+        log.warning(
+            "Superseded predecessor became active again while draining; "
+            "releasing its drain gate instead of shutting it down"
+        )
+        await release_drain("Failed to release restored predecessor drain")
+        return
+    if active is None or active.generation < successor.generation:
+        log.warning(
+            "Routing ownership became ambiguous while draining the predecessor; "
+            "releasing its drain gate instead of shutting it down"
+        )
+        await release_drain("Failed to release predecessor drain")
+        return
+
+    shutdown_failed = False
+    try:
+        reply = await run_in_daemon_thread(client.shutdown)
+        shutdown_failed = not isinstance(reply, dict) or reply.get("shutting_down") is not True
+    except (BridgeClientError, BridgeConnectionError, OSError):
+        log.warning(
+            "Could not request graceful shutdown of superseded predecessor at %s",
+            previous.base_url,
+            exc_info=True,
+        )
+        shutdown_failed = True
+    if previous_exit is not None and (cold or pending):
+        if not await asyncio.to_thread(previous_exit.wait, retirement_timeout):
+            log.error("Predecessor native exit is unconfirmed; owned cold recovery remains fenced")
+            if shutdown_failed:
+                await release_drain("Failed to release predecessor drain after unconfirmed shutdown")
+            return
+        await recover_owned_cold(
+            app, successor, initial_recovery_task=initial_recovery_task,
+            predecessor_exited=True,
+        )
+    elif shutdown_failed:
+        await release_drain("Failed to release predecessor drain after shutdown request failure")

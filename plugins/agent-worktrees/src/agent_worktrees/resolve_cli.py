@@ -876,7 +876,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
             record.worktree_path,
             profile=selection.profile,
             preflight=launch_preflight,
-            resume_session=last_session,
+            resume_session=native_resume or last_session,
         )
     with step("Preparing launch environment", worktree_id=worktree_id):
         env = _apply_assignment_env(

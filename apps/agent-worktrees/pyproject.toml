@@ -1,0 +1,165 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-worktrees"
+version = "1.32.8-dev1"
+description = "Worktree isolation system for concurrent Copilot CLI sessions"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-pr-filters",
+    "agent-configuration-layers",
+    "pyyaml>=6.0.3",
+    "packaging>=23",
+    "marko>=2.2.5,<3",
+    "tomli>=2 ; python_version < '3.11'",
+    "cryptography>=50.0.0 ; sys_platform != 'win32' or platform_machine != 'ARM64'",
+    "agent-config-migrate",
+    "agent-plugin-resolve",
+    "agent-procutil",
+    "agent-dropin-registry",
+    "agent-plugin-activation",
+    "agent-zdd",
+    "agent-single-instance-lease",
+    "agent-work-coalescing-singleton",
+    "agent-lazy-cli-dispatch",
+    "agent-remote-login-shell",
+    "agent-machine-transport",
+    "agent-worktree-identity",
+    "agent-update-telemetry",
+    "agent-process-telemetry",
+    "agent-update-driver",
+    "agent-repository-policy",
+    "agent-copilot-driver-core",
+]
+
+[tool.uv.sources]
+agent-pr-filters = { path = "libs/pr-filters" }
+agent-copilot-driver-core = { path = "libs/copilot-driver-core" }
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-repository-policy = { path = "libs/repository-policy" }
+agent-worktree-identity = { path = "libs/worktree-identity" }
+# Always resolve the vendored config-schema-migration lib from the local path,
+# never an index. Distribution name is namespaced (agent-config-migrate, not the
+# squattable "config-migrate") to prevent dependency-confusion; the import
+# module stays ``config_migrate``. This is a `uv`-editable canonical
+# reference (vendor-pointer-generalization effort, Phase 1): `path` escapes
+# this plugin's own root and resolves live to `libs/config-migrate`, so
+# every consumer shares one canonical copy.
+agent-config-migrate = { path = "libs/config-migrate" }
+# Copilot CLI + Claude plugin resolution -- marketplaces, plugins, repo settings
+# (module ``plugin_resolve``). Shared with agent-bridge / agent-codespaces.
+agent-plugin-resolve = { path = "libs/plugin-resolve" }
+# One canonical process dependency for the engine and its execution driver.
+# Release materialization supplies the self-contained local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# Resilient scan authority, entry decisions, and bounded warning tracking for
+# filesystem registries (module ``dropin_registry``).
+agent-dropin-registry = { path = "libs/dropin-registry" }
+# Effective global-or-adopted-project plugin eligibility and identity-verified
+# roots for attributed registry entries (module ``plugin_activation``).
+agent-plugin-activation = { path = "libs/plugin-activation" }
+# zero-downtime cutover primitives -- the routing table + cutover orchestrator
+# (module ``zdd``), vendored byte-identically per consumer.
+agent-zdd = { path = "libs/zdd" }
+# Single-instance lease (module ``single_instance_lease``). Guards "one active
+# classify pass per project per host" (plugin-process-hygiene Phase 4c,
+# #2315): a losing caller waits for the winner's pass to finish, then reads
+# its repaired session-render cache instead of racing it or falling back to a
+# wrong heuristic. This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/single-instance-lease`, so
+# every consumer shares one canonical copy.
+agent-single-instance-lease = { path = "libs/single-instance-lease" }
+# Work-coalescing-singleton daemon shape (module ``work_coalescing_singleton``):
+# coalesce/refcount/idle-exit wire protocol + client (plugin-process-hygiene
+# #744/#2323). This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/work-coalescing-singleton`,
+# so this `dev`-branch checkout has nothing to keep manually in sync -- only
+# a real `main`-branch release (tools/materialize_main.py) ever gets a real
+# local copy.
+agent-work-coalescing-singleton = { path = "libs/work-coalescing-singleton" }
+# Shared two-phase (argv-peek, lazy-import-by-table) fast-dispatch mechanism
+# (module `lazy_cli_dispatch`, agent-cli-lazy-dispatch effort Phase 2).
+# This is a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves live
+# to `libs/lazy-cli-dispatch`, so this `dev`-branch checkout has nothing to
+# keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-lazy-cli-dispatch = { path = "libs/lazy-cli-dispatch" }
+# Shared POSIX login-shell command wrapping for remote SSH exec (module
+# ``remote_login_shell``, copilot-extensions#5207). This is a `uv`-editable
+# canonical reference (vendor-pointer-generalization effort, Phase 1): `path`
+# escapes this plugin's own root and resolves live to
+# `libs/remote-login-shell`, so this `dev`-branch checkout has nothing to
+# keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-remote-login-shell = { path = "libs/remote-login-shell" }
+# Shared machines.yaml registry parsing, canonicalized local-machine
+# identity, and local-vs-SSH transport resolution (module
+# ``machine_transport``). This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/machine-transport`, so this
+# `dev`-branch checkout has nothing to keep manually in sync -- only a real
+# `main`-branch release (tools/materialize_main.py) ever gets a real local
+# copy.
+agent-machine-transport = { path = "libs/machine-transport" }
+# Shared update-run telemetry: JSONL events, folded status file, and the
+# update exit-code table (module ``update_telemetry``). This is a `uv`-editable
+# canonical reference (vendor-pointer-generalization effort, Phase 1): `path`
+# escapes this plugin's own root and resolves live to `libs/update-telemetry`,
+# so this `dev`-branch checkout has nothing to keep manually in sync -- only a
+# real `main`-branch release (tools/materialize_main.py) ever gets a real
+# local copy.
+agent-update-telemetry = { path = "libs/update-telemetry" }
+agent-update-driver = { path = "libs/update-driver" }
+# Optional, content-free consumer-telemetry command route for finite CLI
+# runs (module ``process_telemetry``); inert without the local admission file.
+agent-process-telemetry = { path = "libs/process-telemetry" }
+
+[project.scripts]
+agent-worktrees = "agent_worktrees.current_roster_entry:console_entry"
+
+[project.optional-dependencies]
+"fleet-ssh" = []
+"fleet-review" = []
+"dev" = ["pytest>=9.1.1", "pytest-xdist>=3.8,<4", "psutil>=6", "setuptools>=83.0.0", "wheel>=0.45.1", "tomli>=2"]
+
+[tool.copilot-extensions.application-sources]
+fleet-manager = "standalone:fleet-manager"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "native"]
+markers = [
+    "guard: fast structural/contract guard tests (marketplace + picker integrity); run explicitly or in CI",
+    "real_installer_processes: run installers as real process trees (no subprocess.run adapter)",
+    "installer_receipts: judge faked installers by their receipt, not exit 0 alone",
+    "contract(name): behavioral contract attribution",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "RUF"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_worktrees" = ["readiness-isolation.json"]
+
+[tool.setuptools.package-data]
+agent_worktrees = ["pre_push.sh", "repository-authentication-v1.json", "repos-gh-v1.json", "new-admission-v1.json", "sync-progress-v1.json", "metadata/*.json"]

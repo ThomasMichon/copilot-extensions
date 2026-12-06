@@ -1,0 +1,160 @@
+"""Current-row publication adapters, called only by the owning producer."""
+
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .tracking import WorktreeRecord
+
+from .worktrees_projection import MAX_TEXT_BYTES
+
+MAX_CURRENT_CLAIM_LINKS = 8
+
+
+def selection_row(record) -> dict:
+    """Canonical identity and filter facts shared by refresh and publication."""
+    path = Path(record.worktree_path) if record.worktree_path else None
+    row = {
+        "id": record.worktree_id, "path": record.worktree_path,
+        "status": record.status, **record.machine_fields,
+        "checkout_present": bool(path and path.exists() and (path / ".git").exists()),
+    }
+    for field in ("creation_nonce", "codename"):
+        if value := getattr(record, field):
+            row[field] = value
+    return row
+
+
+def populate_claims(
+    row: dict, record, active_pr, *, current_only: bool,
+    claim_records: dict[tuple[str, str, str], WorktreeRecord] | None = None,
+) -> None:
+    from . import claim_kinds_registry, claims_rank, claims_transitive_cli
+
+    resources = claims_rank.claims_with_pr_backfill(record.resources, active_pr)
+    unresolved = []
+    if any(claim.kind == "worktree" and claim.is_unsettled for claim in record.resources):
+        if record.execution_machine:
+            found, unresolved = claims_transitive_cli.transitive_obligations(
+                record.worktree_id, record.repo, machine=record.execution_machine,
+                _record=record, _records=claim_records,
+            )
+        else:
+            found, unresolved = [], [{"reason": "root machine identity unavailable"}]
+        refs = claims_rank.live_pr_claim_identities(resources)
+        inherited = []
+        for claim in found:
+            if claim["kind"] != "pr" or len(claim["path"]) <= 1:
+                continue
+            identity = claims_rank.claim_url("pr", claim["ref"]) or claim["ref"]
+            if identity not in refs:
+                refs.add(identity)
+                inherited.append(claim)
+        resources.extend(inherited)
+        row["claims_projection"] = {
+            "inherited_pr_count": len(inherited),
+            "unresolved_count": len(unresolved),
+            "complete": not unresolved,
+        }
+    try:
+        pecking_order = claim_kinds_registry.effective_pecking_order()
+        label_overrides = claim_kinds_registry.effective_label_overrides()
+    except Exception:
+        if current_only:
+            raise
+        pecking_order = None
+        label_overrides = None
+    try:
+        entries = claims_rank.claim_entries_for_worktree(
+            resources, own_repo=record.repo, limit=None if current_only else 2,
+            pecking_order=pecking_order, label_overrides=label_overrides,
+        )
+    except Exception:
+        if current_only:
+            raise
+        entries = []
+    add_claims(row, record, entries, current_only=current_only)
+    if current_only and unresolved:
+        row["claims_links_complete"] = False
+
+
+def add_claims(row: dict, record, entries: list[dict], *, current_only: bool) -> None:
+    if not current_only:
+        summary = " \u00b7 ".join(entry["label"] for entry in entries)
+        if summary:
+            row["claims_summary"] = summary
+            row["claims_links"] = entries
+        return
+    kinds: Counter[str] = Counter()
+    for claim in record.resources:
+        if (claim.state or "").strip() in {"", "active", "at-rest"}:
+            kinds[(claim.kind or "").strip() or "resource"] += 1
+    row["claims_assets"] = {
+        "held_count": sum(kinds.values()),
+        "by_kind": dict(kinds),
+        "details_available": bool(kinds),
+    }
+    links = []
+    size = 0
+    for entry in entries[:MAX_CURRENT_CLAIM_LINKS]:
+        label_size = len(entry["label"].encode("utf-8"))
+        if size + label_size + (5 if links else 0) > MAX_TEXT_BYTES:
+            break
+        links.append(entry)
+        size += label_size + (5 if len(links) > 1 else 0)
+    row["claims_links"] = links
+    row["claims_link_count"] = len(entries)
+    row["claims_links_complete"] = len(links) == len(entries)
+    if links:
+        row["claims_summary"] = " \u00b7 ".join(entry["label"] for entry in links)
+
+
+def materialize(
+    records, *, serialize, observed_at: float, state_map: dict,
+    mux_map: dict, session_ctx, bare_orphan_wts, bridge_live_wts,
+) -> list[dict]:
+    """Reuse engine semantics without admitting historical collections.
+
+    File, session, git and ledger work is owned by this publication path,
+    never by resident or advisory reads.
+    """
+    rows = []
+    records = list(records)
+    claim_records: dict[tuple[str, str, str], WorktreeRecord] = {
+        (record.execution_machine, record.repo, record.worktree_id): record
+        for record in records
+        if hasattr(record, "machine") and hasattr(record, "repo")
+    }
+    for record in records:
+        wid = record.worktree_id
+        row = serialize(
+            record, current_only=True, state_info=state_map.get(wid),
+            mux_info=mux_map.get(wid), session_ctx=session_ctx,
+            bare_orphan_wts=bare_orphan_wts, bridge_live_wts=bridge_live_wts,
+            claim_records=claim_records,
+        )
+        row.update(selection_row(record))
+        row["fact_provenance"] = {
+            "record": {"quality": "current", "observed_at": observed_at},
+            "git": {
+                "quality": "current" if wid in state_map else "unavailable",
+                "observed_at": observed_at if wid in state_map else None,
+            },
+            "mux": {
+                "quality": "current" if wid in mux_map else "unavailable",
+                "observed_at": observed_at if wid in mux_map else None,
+            },
+            "session": {
+                "quality": "current" if session_ctx is not None else "unavailable",
+                "observed_at": observed_at if session_ctx is not None else None,
+            },
+        }
+        if wid not in mux_map and getattr(record, "mux_live", None) is not None:
+            row["mux_last_known"] = {
+                "present": record.mux_live, "observed_at": record.mux_live_at,
+            }
+        rows.append(row)
+    return rows

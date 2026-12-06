@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -318,7 +319,7 @@ def _first_party(root: Path) -> set[str]:
     return names
 
 
-def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]]:
+def _close_manifest(text: str, source: Path, first_party: set[str]) -> tuple[str, list[str]]:
     """Keep first-party requirements inside the project's own source closure.
 
     A source-form install locks every extra and dependency group, and a sibling application
@@ -331,7 +332,6 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
     """
     data = tomllib.loads(text)
     project = data["project"]
-    first_party = _first_party(root)
     reached = list(_path_sources(source, _setting(data, "tool", "uv", "sources")))
     closure = {_normalized(str(project.get("name", "")))} | {_normalized(name) for name, _local in reached}
 
@@ -451,8 +451,11 @@ def _resources(source: Path, root: Path) -> dict[str, Path]:
     return {}
 
 
-def _emit(root: Path, source: Path, declaration: Path) -> str:
-    """Emit one declared application and return its report line."""
+def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[], set[str]]) -> str:
+    """Emit one declared application and return its report line.
+
+    ``first_party`` yields the repository's own project names, scanned at most once per run.
+    """
     problem = assets.derived_path_problem(declaration, root, required=True)
     if problem:
         raise ValueError(problem)
@@ -485,8 +488,9 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
     if not isinstance(tomllib.loads(manifest).get("project"), dict):
         raise ValueError("application source requires a [project] table")
     omitted: list[str] = []
-    if not _embedded(source):
-        manifest, omitted = _close_manifest(manifest, source, root)
+    embedded = bool(_embedded(source))
+    if not embedded:
+        manifest, omitted = _close_manifest(manifest, source, first_party())
     metadata = tomllib.loads(manifest)["project"]
     commands = metadata.get("scripts")
     python = metadata.get("requires-python")
@@ -585,7 +589,8 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
     if problems := materialized_local_source_problems(destination):
         raise ValueError("; ".join(problems))
     note = f"; omitted outside its source closure: {', '.join(omitted)}" if omitted else ""
-    return f"OK   {destination} <- {source} (embedded application source{note})"
+    kind = "embedded application source" if embedded else "application source"
+    return f"OK   {destination} <- {source} ({kind}{note})"
 
 
 def materialize(root: Path) -> list[str]:
@@ -594,12 +599,13 @@ def materialize(root: Path) -> list[str]:
     from governed_feed_trust import ArtifactBuildError
 
     lines: list[str] = []
+    first_party = functools.cache(lambda: _first_party(root))
     for source in _sources(root):
         declaration = source / _DECLARATION
         if not declaration.exists() and not declaration.is_symlink():
             continue
         try:
-            lines.append(_emit(root, source, declaration))
+            lines.append(_emit(root, source, declaration, first_party))
         except (OSError, ValueError, RuntimeError, ArtifactBuildError) as error:
             lines.append(f"SKIP {declaration}: {error}")
     return lines

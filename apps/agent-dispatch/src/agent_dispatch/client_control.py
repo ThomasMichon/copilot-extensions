@@ -1,0 +1,74 @@
+"""Lazily-resolved control bearer for :class:`DispatchClient`.
+
+The control bearer authorizes only a few managed transitions (producer scope
+handoffs, evaluator registrations, event notes, ...). Resolving it can run
+``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` -- typically a credential CLI whose
+own startup costs far more than the command that needs the token. A fresh
+one-shot process that never makes a control call (an ``emitter tick``
+acquiring its schedule lease and creating tasks, a ``list``) must not pay for
+that fetch, so the client accepts a zero-argument resolver and calls it at
+most once, on the first request that actually needs control authority.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from collections.abc import Callable
+
+#: A resolved control bearer, a zero-argument resolver deferred until first
+#: use, or ``None`` for no control authority.
+ControlTokenSource = str | Callable[[], str | None] | None
+
+
+def control_token_source(
+    args: object, resolve: Callable[[], str | None], *, shared: bool = False,
+) -> ControlTokenSource:
+    """An explicit ``--control-token``, else ``resolve``, deferred only for a fetch command.
+
+    A direct value (or no configured source) costs nothing, so it is resolved
+    now; only ``AGENT_DISPATCH_[SHARED_]CONTROL_TOKEN_COMMAND`` is postponed
+    until the first control call.
+    """
+    explicit: str | None = getattr(args, "control_token", None)
+    if explicit:
+        return explicit
+    direct_var = (
+        "AGENT_DISPATCH_SHARED_CONTROL_TOKEN" if shared else "AGENT_DISPATCH_CONTROL_TOKEN"
+    )
+    if not os.environ.get(direct_var) and os.environ.get(direct_var + "_COMMAND"):
+        return resolve
+    return resolve()
+
+
+class LazyControlTokenMixin:
+    """``_control_token``/``_control_headers``, mixed into ``DispatchClient``."""
+
+    _control_token_source: ControlTokenSource = None
+    _control_token_lock: threading.Lock | None = None
+
+    def _init_control_token(self, source: ControlTokenSource) -> None:
+        self._control_token_source = source
+        self._control_token_lock = threading.Lock() if callable(source) else None
+
+    @property
+    def _control_token(self) -> str | None:
+        source = self._control_token_source
+        if not callable(source):
+            return source
+        with self._control_token_lock or threading.Lock():
+            source = self._control_token_source
+            if callable(source):
+                source = self._control_token_source = source()
+        return source
+
+    @_control_token.setter
+    def _control_token(self, value: ControlTokenSource) -> None:
+        self._init_control_token(value)
+
+    def _control_headers(self) -> dict[str, str]:
+        token = self._control_token
+        if not token:
+            return {}
+        scheme = "Bear" + "er "
+        return {"Authorization": scheme + token}

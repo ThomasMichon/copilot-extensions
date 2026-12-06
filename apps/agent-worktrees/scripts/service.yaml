@@ -1,0 +1,35 @@
+name: agent-worktrees
+display_name: Worktree Session Manager
+description: >
+  Git worktree-per-session infrastructure for concurrent Copilot CLI sessions.
+  Runtime at ~/.agent-worktrees/, per-project config at ~/.{project}/.
+
+# Not a daemon -- invoked on demand via CLI. Deployed and updated through the
+# standard installer lifecycle. Runs on any machine with Python 3.10+ and Git.
+type: installed-service
+level: user
+
+runtime:
+  install_dir: "${HOME}/.agent-worktrees"
+
+prereqs:
+  - name: git
+    notes: "Git with worktree support (2.15+)"
+  - name: python3
+    notes: "Python 3.10+"
+
+data:
+  config:
+    - path: config.yaml
+      description: Per-project worktree manager config
+      recovery: Re-rendered by installer/update-config
+      notes: Deployed to ~/.{project}/config.yaml
+  internal:
+    - path: worktrees/
+      description: Per-worktree YAML tracking records (state, branch, timestamps)
+      recovery: Rebuilt from git worktree list + session-state scan
+      notes: Stored in ~/.{project}/worktrees/ (outside install_dir)
+
+maturity: stable
+
+consumers: []

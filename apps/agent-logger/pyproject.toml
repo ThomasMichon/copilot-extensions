@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-logger"
+version = "0.5.4-dev1"
+description = "Reusable Copilot CLI session logging -- segmenter, log writer, local/rescue session-sync, and orchestrator"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-configuration-layers",
+    "pyyaml>=6.0",
+    "agent-config-migrate",
+    "agent-procutil",
+    "agent-plugin-activation",
+    "agent-dropin-registry",
+    "agent-plugin-resolve",
+    "agent-update-driver",
+    "agent-single-instance-lease",
+]
+
+[tool.uv.sources]
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-update-driver = { path = "libs/update-driver" }
+agent-single-instance-lease = { path = "libs/single-instance-lease" }
+# config schema versioning + migration (module ``config_migrate``); resolved
+# from a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves live
+# to `libs/config-migrate`, so every consumer shares one canonical copy.
+agent-config-migrate = { path = "libs/config-migrate" }
+# `path` escapes this plugin's own root and resolves live to
+# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
+# manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# Canonical git-remote identity normalization (module ``plugin_activation``);
+# vendored per plugin; byte-identical src across copies.
+agent-plugin-activation = { path = "libs/plugin-activation" }
+# plugin_activation's own transitive dependencies -- required for its path
+# dependency to resolve; vendored per plugin; byte-identical src across
+# copies. Not imported directly by agent-logger.
+agent-dropin-registry = { path = "libs/dropin-registry" }
+agent-plugin-resolve = { path = "libs/plugin-resolve" }
+
+[project.scripts]
+agent-logger = "agent_logger.__main__:main"
+collate-session = "agent_logger.segmenter.collate:main"
+read-session-digest = "agent_logger.segmenter.read_digest:main"
+prepare-session-log = "agent_logger.segmenter.prepare_log:main"
+ramp-up-session = "agent_logger.segmenter.ramp_up:main"
+session-sync = "agent_logger.sync.engine:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+ignore = [
+    "S603",  # subprocess calls to git/copilot CLIs are intentional
+    "S607",  # ssh/rsync are resolved from PATH by design
+    "S310",  # notify URL is operator-configured, not attacker-controlled
+    "S108",  # /tmp fallback is an intentional cross-platform default
+    "S110",  # best-effort file reads intentionally swallow errors
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]  # asserts are expected in pytest
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "setuptools>=83.0.0",
+    "wheel",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "no_autotrust: opt out of the autouse repo-config trust-gate bypass (see conftest.py)",
+    "guard: fast structural/contract guard tests run automatically in the pre-push hook; the full suite runs in CI",
+    "contract(name): names the behavioral contract a test enforces, for traceability",
+]

@@ -52,6 +52,16 @@ def pick_free_local_port() -> int:
         s.close()
 
 
+_NO_CONTROL_MASTER = (
+    "-o", "ControlMaster=no",
+    "-o", "ControlPath=none",
+    "-o", "ControlPersist=no",
+)
+_FORWARD_DECIDED_OPTIONS = frozenset(
+    {"controlmaster", "controlpath", "controlpersist", "exitonforwardfailure"},
+)
+
+
 def build_forward_ssh_args(
     config: SSHConfig,
     local_port: int | None,
@@ -100,6 +110,15 @@ def build_forward_ssh_args(
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-o", "BatchMode=yes",
+        # Never multiplexed: a user's ``ControlMaster auto`` in ssh_config would
+        # otherwise make this process a master (or a client of someone else's)
+        # and tie the forward's lifetime to a shared socket. Per ssh_config(5),
+        # "for each parameter, the first obtained value will be used", and
+        # command-line ``-o`` options are obtained before any configuration
+        # file (``-F`` included), so these leading values win. Caller-supplied
+        # control/mux options (``config.extra_options`` and ``extra_options``)
+        # are filtered out below, so no later ``-o`` can contradict them.
+        *_NO_CONTROL_MASTER,
         "-T",  # no PTY
         "-N",  # no remote command -- forward only
     ]
@@ -114,18 +133,10 @@ def build_forward_ssh_args(
     if exit_on_forward_failure is None:
         exit_on_forward_failure = local_port is not None and not reverse_forwards
     args += ["-o", f"ExitOnForwardFailure={'yes' if exit_on_forward_failure else 'no'}"]
-    for key, val in config.extra_options.items():
-        # ControlMaster machinery must not leak in: a dedicated forward is not
-        # multiplexed over the shared master (that master may not exist on
-        # Windows, and reusing it would tie the forward's lifetime to it).
-        if key.lower() in ("controlmaster", "controlpath", "controlpersist"):
+    for key, val in [*config.extra_options.items(), *(extra_options or {}).items()]:
+        # Control and per-shape forward options are decided above.
+        if key.lower() in _FORWARD_DECIDED_OPTIONS:
             continue
-        if key.lower() == "exitonforwardfailure":
-            continue  # decided above, per forward shape
-        args += ["-o", f"{key}={val}"]
-    for key, val in (extra_options or {}).items():
-        if key.lower() == "exitonforwardfailure":
-            continue  # decided above, per forward shape
         args += ["-o", f"{key}={val}"]
     if local_port is not None:
         args += ["-L", f"127.0.0.1:{local_port}:{remote_host}:{remote_port}"]

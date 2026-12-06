@@ -1,0 +1,101 @@
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-mcp"
+version = "0.3.6-dev1"
+description = "MCP swiss-army bridge -- wrap an upstream MCP server and apply auth + a decorator stack (filter, rename, defer, code-mode, storage, transform, gate, input_gate)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-configuration-layers",
+    "agent-update-driver",
+    "pyyaml>=6.0.3",
+    "agent-credential-relay",
+    "agent-procutil[retirement-custody]",
+    "agent-single-instance-lease",
+    "agent-zdd",
+]
+
+[tool.uv.sources]
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-update-driver = { path = "libs/update-driver" }
+# credential-relay framework + host-credential sources (module ``credential_relay``).
+# The injectors reuse the az_login / gh_auth / git_credential token-acquisition
+# logic from this lib. This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/credential-relay`, so this
+# `dev`-branch checkout has nothing to keep manually in sync -- only a real
+# `main`-branch release (tools/materialize_main.py) ever gets a real local
+# copy.
+agent-credential-relay = { path = "libs/credential-relay" }
+# `path` escapes this plugin's own root and resolves live to
+# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
+# manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# single-instance lease (module ``single_instance_lease``). The serve
+# session-host acquires it so at most one warm multiplexer host runs per
+# AGENT_MCP_HOME, making it safe for the thin forwarders to race-spawn it on
+# demand (#744). This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/single-instance-lease`, so
+# every consumer shares one canonical copy.
+agent-single-instance-lease = { path = "libs/single-instance-lease" }
+# zero-downtime cutover primitive (module ``zdd``). Vendored per plugin;
+# byte-identical src across copies (see docs/patterns/graceful-daemon-cutover.md).
+# Drives the `serve --passive` / `cutover` control-plane handoff so a version
+# update never leaves callers with no live daemon to reach.
+agent-zdd = { path = "libs/zdd" }
+agent-copilot-driver-core = { path = "libs/copilot-driver-core" }
+
+[project.scripts]
+agent-mcp = "agent_mcp.__main__:console_entry"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_mcp" = ["readiness-isolation.json"]
+
+[tool.setuptools.package-data]
+"agent_mcp" = ["incoming-contract.json", "owner_section.cs"]
+# The code-mode decorator ships a Node harness alongside the Python package.
+"agent_mcp.decorators" = ["*.js"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[project.optional-dependencies]
+headed = ["agent-copilot-driver-core"]
+dev = [
+    "agent-copilot-driver-core",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.4.1.post1",
+    # tomllib is stdlib on 3.11+; tomli backports it for 3.10 (this plugin's
+    # requires-python floor). Only needed by
+    # tests/test_shutdown_exit.py's packaging-level console-script assertion.
+    "tomli>=2 ; python_version < '3.11'",
+]
+
+[tool.ruff.lint]
+# S603/S607: subprocess calls to az/gh/git and the wrapped stdio child are intentional.
+# S310: urllib.request targets the bridge's configured upstream URL via Request objects.
+ignore = ["S603", "S607", "S310"]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106"]  # asserts + fake tokens are expected in tests
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+markers = ["guard: bounded source and structural contract checks"]

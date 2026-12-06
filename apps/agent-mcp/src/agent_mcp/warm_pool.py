@@ -1,0 +1,204 @@
+"""Warm upstream session pool for the ``agent-mcp serve`` resident tier.
+
+:class:`WarmPool` keeps one :class:`~agent_mcp.client.OneShotSession` open per
+bridge config, reused across requests; :mod:`agent_mcp.serve` fronts it over
+local IPC and re-exports it for backward compatibility.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from typing import Any
+
+from .auth import AuthInjector
+from .auth import base as _auth_base
+from .client import OneShotSession, UpstreamError, filter_tools, tool_visible
+from .config import BridgeConfig
+
+log = logging.getLogger("agent-mcp.serve")
+
+_DEFAULT_IDLE_TIMEOUT = 300.0  # evict a warm session unused this long
+
+
+class _WarmEntry:
+    """One warm upstream session plus its serialization lock + idle clock."""
+
+    __slots__ = ("active", "idle", "last_used", "lock", "session")
+
+    def __init__(self, session: OneShotSession) -> None:
+        self.session = session
+        self.lock = asyncio.Lock()
+        self.last_used = time.monotonic()
+        self.active = 0
+        self.idle = asyncio.Event()
+        self.idle.set()
+
+
+class WarmPool:
+    """A pool of warm :class:`OneShotSession`s keyed by bridge config path.
+
+    Single-server calls are serialized. Routed calls lease a live entry while
+    the routing core isolates per-target execution; distinct targets can overlap.
+    Config replacement and eviction wait for active leases to drain.
+    """
+
+    def __init__(self, *, idle_timeout: float = _DEFAULT_IDLE_TIMEOUT) -> None:
+        self._entries: dict[str, _WarmEntry] = {}
+        self._key_locks: dict[str, asyncio.Lock] = {}
+        self._idle_timeout = idle_timeout
+        self._guard = asyncio.Lock()  # guards the open/evict of the entry map
+        self._opening = 0
+        self._closing = False
+        # Injector of the last failed open per key, so an immediate retry for
+        # the same config reuses its credential-failure cooldown instead of
+        # re-running a failing credential source on every pool admission.
+        self._failed_opens: dict[str, tuple[BridgeConfig, AuthInjector, float]] = {}
+
+    async def _key_lock(self, key: str) -> asyncio.Lock:
+        async with self._guard:
+            return self._key_locks.setdefault(key, asyncio.Lock())
+
+    async def _entry_for_locked(self, key: str, cfg: BridgeConfig) -> _WarmEntry:
+        """Select/open a config-matched entry while the key lock is held."""
+        async with self._guard:
+            if self._closing:
+                raise UpstreamError("warm pool is closing; no new work admitted")
+            entry = self._entries.get(key)
+        if entry is not None and entry.session.cfg != cfg:
+            await self._evict_locked(key, entry)
+            log.info("warm session replaced after config change: %s", key)
+            entry = None
+        if entry is None:
+            session = OneShotSession(cfg, injector=self._retry_injector(key, cfg))
+            self._opening += 1
+            try:
+                await session.__aenter__()
+                entry = _WarmEntry(session)
+                async with self._guard:
+                    self._entries[key] = entry
+            except BaseException:
+                injector = session.injector
+                if injector is not None and cfg.routing is None:
+                    self._failed_opens[key] = (cfg, injector, time.monotonic())
+                raise
+            finally:
+                self._opening -= 1
+            log.info("warm session opened: %s", key)
+        return entry
+
+    def _retry_injector(self, key: str, cfg: BridgeConfig) -> AuthInjector | None:
+        """The last failed open's injector for ``key``, if still in its cooldown.
+
+        Bounded to the injector's negative-cache window so a later open (e.g.
+        after idle eviction) still starts from fresh credentials.
+        """
+        held = self._failed_opens.pop(key, None)
+        if held is None:
+            return None
+        held_cfg, injector, failed_at = held
+        if held_cfg != cfg or time.monotonic() - failed_at >= _auth_base.NEGATIVE_CACHE_SECONDS:
+            return None
+        return injector
+
+    async def call(self, key: str, cfg: BridgeConfig, tool: str,
+                   arguments: dict[str, Any]) -> dict[str, Any]:
+        if not tool_visible(tool, cfg.tools):
+            raise UpstreamError(
+                f"tools/call '{tool}': blocked by bridge tools filter",
+                code=-32601,
+            )
+        key_lock = await self._key_lock(key)
+        if cfg.routing is not None:
+            async with key_lock:
+                entry = await self._entry_for_locked(key, cfg)
+                entry.active += 1
+                entry.idle.clear()
+                entry.last_used = time.monotonic()
+            failed = False
+            try:
+                return await entry.session.call_tool(tool, arguments)
+            except UpstreamError:
+                raise
+            except Exception:
+                failed = True
+                raise
+            finally:
+                entry.active -= 1
+                entry.last_used = time.monotonic()
+                if not entry.active:
+                    entry.idle.set()
+                if failed:
+                    async with key_lock:
+                        await self._evict_locked(key, entry)
+        async with key_lock:
+            entry = await self._entry_for_locked(key, cfg)
+            entry.last_used = time.monotonic()
+            try:
+                return await entry.session.call_tool(tool, arguments)
+            except UpstreamError:
+                # A protocol/tool-level error is a normal result path -- the
+                # session is still healthy, keep it warm.
+                raise
+            except Exception:
+                # A transport-level failure likely means the upstream died;
+                # evict so the next call reopens a fresh session.
+                await self._evict_locked(key, entry)
+                raise
+
+    async def list(self, key: str, cfg: BridgeConfig) -> list[dict[str, Any]]:
+        key_lock = await self._key_lock(key)
+        async with key_lock:
+            entry = await self._entry_for_locked(key, cfg)
+            entry.last_used = time.monotonic()
+            try:
+                return filter_tools(await entry.session.list_tools(), cfg.tools)
+            except UpstreamError:
+                raise
+            except Exception:
+                await self._evict_locked(key, entry)
+                raise
+
+    async def _evict_locked(self, key: str, expected: _WarmEntry | None = None) -> None:
+        """Evict the current entry while the per-key lock is held."""
+        async with self._guard:
+            entry = self._entries.get(key)
+            if expected is not None and entry is not expected:
+                return
+        if entry is not None:
+            await entry.idle.wait()
+            with contextlib.suppress(Exception):
+                await entry.session.__aexit__(None, None, None)
+            async with self._guard:
+                if self._entries.get(key) is entry:
+                    self._entries.pop(key)
+            log.info("warm session closed: %s", key)
+
+    async def _evict(self, key: str) -> None:
+        key_lock = await self._key_lock(key)
+        async with key_lock:
+            await self._evict_locked(key)
+
+    async def sweep_idle(self) -> None:
+        now = time.monotonic()
+        stale = [
+            key for key, e in list(self._entries.items())
+            if not e.active and now - e.last_used > self._idle_timeout
+        ]
+        for key in stale:
+            await self._evict(key)
+
+    async def close_all(self) -> None:
+        async with self._guard:
+            self._closing = True
+            # Keys precede upstream startup, so their locks also drain opens
+            # that have not yet registered an entry.
+            keys = list(self._key_locks)
+        for key in keys:
+            await self._evict(key)
+
+    @property
+    def size(self) -> int:
+        return len(self._entries) + self._opening

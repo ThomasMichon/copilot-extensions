@@ -1,0 +1,141 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-containers"
+version = "0.4.4-dev1"
+description = "Local Docker dev-container fleet management, lease broker, and agent-bridge container: namespace resolver"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-configuration-layers",
+    "agent-repository-policy",
+    "pyyaml>=6.0.3",
+    "agent-ssh-manager",
+    "agent-credential-relay",
+    "agent-config-migrate",
+    "agent-procutil",
+    "agent-venue-copilot",
+    "agent-zdd",
+    "agent-session-liveness-probe",
+    "agent-plugin-resolve",
+    "agent-plugin-activation",
+    "agent-dropin-registry",
+    "agent-single-instance-lease",
+    "agent-process-telemetry",
+]
+
+[tool.uv.sources]
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-repository-policy = { path = "libs/repository-policy" }
+agent-plugin-resolve = { path = "libs/plugin-resolve" }
+# Identity-verified active-plugin discovery (module ``plugin_activation``),
+# used to find plugin-shipped ``containersConfig`` fleet fragments -- the same
+# resolver agent-codespaces and agent-worktrees use for their plugin-shipped
+# config. dropin-registry and single-instance-lease are its own transitive
+# dependencies.
+agent-plugin-activation = { path = "libs/plugin-activation" }
+agent-dropin-registry = { path = "libs/dropin-registry" }
+agent-single-instance-lease = { path = "libs/single-instance-lease" }
+# Shared OpenSSH process/config primitives used by the trusted-fleet
+# transport. This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/ssh-manager`, so this
+# `dev`-branch checkout has nothing to keep manually in sync -- only a
+# real `main`-branch release (tools/materialize_main.py) ever gets a real
+# local copy.
+agent-ssh-manager = { path = "libs/ssh-manager" }
+# credential-relay framework + host-credential sources (module ``credential_relay``).
+# This is a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves live
+# to `libs/credential-relay`, so this `dev`-branch checkout has nothing to
+# keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-credential-relay = { path = "libs/credential-relay" }
+# config schema versioning + migration (module ``config_migrate``). This is
+# a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves
+# live to `libs/config-migrate`, so every consumer shares one canonical
+# copy.
+agent-config-migrate = { path = "libs/config-migrate" }
+# Windows-headless process-spawn helpers (module ``agent_procutil``). This
+# is a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1 -- converted early as a prerequisite for `ssh-manager`'s
+# own conversion, which depends on it): `path` escapes this plugin's own
+# root and resolves live to `libs/agent-procutil`, so this `dev`-branch
+# checkout has nothing to keep manually in sync -- only a real
+# `main`-branch release (tools/materialize_main.py) ever gets a real
+# local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# Provider-agnostic reserve/connect/release orchestration for the venue
+# `copilot` verb (module ``venue_copilot``). This is a `uv`-editable
+# canonical reference (vendor-pointer-generalization effort, Phase 1):
+# `path` escapes this plugin's own root and resolves live to
+# `libs/venue-copilot`, so this `dev`-branch checkout has nothing to keep
+# manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-venue-copilot = { path = "libs/venue-copilot" }
+# Routing-table reader (module ``zdd``) -- used read-only, without importing
+# agent_bridge, to resolve the host daemon's own live API port for the
+# `copilot` verb's daemon-port reverse forward. Shared with agent-bridge/
+# agent-codespaces.
+agent-zdd = { path = "libs/zdd" }
+# Transport-agnostic Copilot CLI session-liveness probe (inuse.*.lock +
+# /proc backstop, module ``session_liveness_probe``). This is a
+# `uv`-editable canonical reference (vendor-pointer-generalization effort,
+# Phase 1): `path` escapes this plugin's own root and resolves live to
+# `libs/session-liveness-probe`, so this `dev`-branch checkout has nothing
+# to keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-session-liveness-probe = { path = "libs/session-liveness-probe" }
+# Optional, content-free consumer-telemetry command route for finite CLI
+# runs (module ``process_telemetry``); inert without the local admission file.
+agent-process-telemetry = { path = "libs/process-telemetry" }
+
+[project.scripts]
+agent-containers = "agent_containers.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_containers = ["metadata/*.json"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_containers" = ["readiness-isolation.json"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[project.optional-dependencies]
+provider-exec = [
+    "paramiko>=4.0.0",
+]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "setuptools>=83.0.0",
+]
+
+[tool.ruff.lint]
+# S603/S607: subprocess calls to docker/gh CLI are intentional.
+# S310: urllib.request.urlopen targets the fixed localhost agent-bridge URL
+#       via constructed Request objects (no untrusted scheme).
+ignore = ["S603", "S607", "S310"]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]  # asserts are expected in tests
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+markers = ["guard: bounded launch and dependency contract smoke checks"]

@@ -1,0 +1,170 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-bridge"
+version = "0.11.8-dev1"
+description = "Persistent inter-agent communication service for Copilot CLI"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-copilot-driver-core",
+    "agent-configuration-layers",
+    "agent-update-driver",
+    "agent-repository-policy",
+    "agent-process-telemetry[command]",
+    "fastapi>=0.141.1",
+    # Plain uvicorn (not the [standard] extra) so the HTTP path stays pure
+    # Python (h11) on every platform. agent-bridge serves low-traffic localhost
+    # SSE -- it uses none of [standard]'s optional speedups (httptools, uvloop,
+    # websockets, watchfiles), and httptools in particular ships no win-arm64
+    # wheel and would build from source (MSVC) on headless ARM64 hosts. h11 is
+    # a core uvicorn dependency and uvicorn.run() falls back to it by default.
+    "uvicorn>=0.52.1",
+    # The incoming server face remains on wsproto/h11; the independent remote
+    # client uses the explicitly bounded HTTP/2 and WebSocket libraries below.
+    "wsproto>=1.2",
+    "httpx[http2]>=0.28.1,<1",
+    "websockets>=15,<16",
+    "pyyaml>=6.0",
+    "packaging>=25.0",
+    "pydantic>=2.0",
+    "typing-extensions>=4.12",
+    "agent-client-protocol>=0.12.0,<1",
+    "agent-ssh-manager",
+    "agent-credential-relay",
+    "agent-zdd",
+    "agent-update-driver",
+    "agent-single-instance-lease",
+    "agent-config-migrate",
+    "agent-plugin-resolve",
+    "agent-procutil[metrics]",
+    "agent-dropin-registry",
+    "agent-plugin-activation",
+    "agent-remote-login-shell",
+    "agent-machine-transport",
+    "agent-worktree-identity",
+    "agent-venue-copilot",
+]
+
+[tool.uv.sources]
+agent-copilot-driver-core = { path = "libs/copilot-driver-core" }
+agent-configuration-layers = { path = "libs/configuration-layers" }
+agent-repository-policy = { path = "libs/repository-policy" }
+agent-process-telemetry = { path = "libs/process-telemetry" }
+agent-worktree-identity = { path = "libs/worktree-identity" }
+agent-venue-copilot = { path = "libs/venue-copilot" }
+# Always resolve the vendored lib from the local path, never an index.
+# The distribution is named agent-ssh-manager (not the squatted PyPI name
+# "ssh-manager") to prevent dependency-confusion; the import module stays
+# ``ssh_manager``. This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1): `path` escapes this
+# plugin's own root and resolves live to `libs/ssh-manager`, so this
+# `dev`-branch checkout has nothing to keep manually in sync -- only a
+# real `main`-branch release (tools/materialize_main.py) ever gets a real
+# local copy.
+agent-ssh-manager = { path = "libs/ssh-manager" }
+# credential-relay framework + host-credential sources (module ``credential_relay``).
+# This is a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves live
+# to `libs/credential-relay`, so this `dev`-branch checkout has nothing to
+# keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-credential-relay = { path = "libs/credential-relay" }
+# zero-downtime cutover primitives -- the routing table + cutover orchestrator
+# (module ``zdd``), extracted from this plugin so other services reuse them.
+agent-zdd = { path = "libs/zdd" }
+agent-update-driver = { path = "libs/update-driver" }
+# single-instance lease + supersession self-retire + reconcile-set reaper
+# (module ``single_instance_lease``), extracted from this plugin's singleton /
+# self_retire so other services inherit one correct "one active per host" impl.
+# This is a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves live to
+# `libs/single-instance-lease`, so every consumer shares one canonical copy.
+agent-single-instance-lease = { path = "libs/single-instance-lease" }
+# config schema versioning + migration (module ``config_migrate``). This is
+# a `uv`-editable canonical reference (vendor-pointer-generalization
+# effort, Phase 1): `path` escapes this plugin's own root and resolves
+# live to `libs/config-migrate`, so every consumer shares one canonical
+# copy.
+agent-config-migrate = { path = "libs/config-migrate" }
+# Copilot CLI + Claude plugin resolution -- marketplaces, plugins, repo settings
+# (module ``plugin_resolve``). Shared with agent-codespaces.
+agent-plugin-resolve = { path = "libs/plugin-resolve" }
+# Shared Windows-headless / detached process-spawn kwargs (module
+# ``agent_procutil``). This is a `uv`-editable canonical reference
+# (vendor-pointer-generalization effort, Phase 1 -- converted early as a
+# prerequisite for `ssh-manager`'s own conversion, which depends on it):
+# `path` escapes this plugin's own root and resolves live to
+# `libs/agent-procutil`, so this `dev`-branch checkout has nothing to keep
+# manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-procutil = { path = "libs/agent-procutil" }
+# Resilient tri-state scans/findings for providers.d.
+agent-dropin-registry = { path = "libs/dropin-registry" }
+# Shared POSIX login-shell command wrapping for remote SSH exec (module
+# ``remote_login_shell``, copilot-extensions#5207). This is a `uv`-editable
+# canonical reference (vendor-pointer-generalization effort, Phase 1): `path`
+# escapes this plugin's own root and resolves live to
+# `libs/remote-login-shell`, so this `dev`-branch checkout has nothing to
+# keep manually in sync -- only a real `main`-branch release
+# (tools/materialize_main.py) ever gets a real local copy.
+agent-remote-login-shell = { path = "libs/remote-login-shell" }
+# Effective plugin enablement and identity-verified root resolution.
+agent-plugin-activation = { path = "libs/plugin-activation" }
+agent-machine-transport = { path = "libs/machine-transport" }
+
+[project.scripts]
+agent-bridge = "agent_bridge.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/copilot-extensions/agent_bridge" = ["readiness-isolation.json"]
+
+[tool.setuptools.package-data]
+# The /ui control surface's page, scripts, and stylesheet (routes/ui.py).
+agent_bridge = [
+    "metadata/*.json",
+    "ui_static/*.html", "ui_static/*.js", "ui_static/*.css",
+    "receiving_assets/mux/*.sh",
+    "receiving_assets/plugins/*/*.json",
+    "receiving_assets/plugins/*/bin/*.mjs",
+    "receiving_assets/plugins/*/extensions/*/*.mjs",
+    "receiving_assets/plugins/*/extensions/*/*.json",
+    "receiving_assets/plugins/*/extensions/*/*/*.mjs",
+    "receiving_assets/plugins/*/src/*/*.py",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[project.optional-dependencies]
+dev = [
+    "setuptools>=83.0.0",
+    "pytest>=9.1.1",
+    "pytest-xdist>=3.8,<4",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+    "hypercorn>=0.17.3,<1",
+    "cryptography>=44",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "guard: fast structural/contract guard tests run automatically in the pre-push hook",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+ignore = ["S104"]  # binding to 0.0.0.0 is intentional in some configs
