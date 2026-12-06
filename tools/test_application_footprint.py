@@ -490,6 +490,32 @@ def test_unconfirmed_native_cleanup_keeps_the_failed_output_and_its_original_err
     assert (output / "worker-output.txt").exists()
 
 
+def test_unconfirmed_cleanup_held_as_the_context_is_not_hidden_by_an_unrelated_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import source_preparation_process as processes
+
+    class Unsettled(Exception):
+        pass
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("an unsettled preparation output must not be removed")
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda _name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=forbidden),
+    )
+    with pytest.raises(RuntimeError):
+        with processes.discard_on_failure(output, enabled=True):
+            try:
+                raise Unsettled("cleanup unconfirmed")
+            except Unsettled:
+                raise RuntimeError("preparation failed") from ValueError("unrelated cause")
+    assert output.exists()
+
+
 @pytest.mark.parametrize("published", [False, True])
 def test_export_failure_discards_the_prepared_output_only_for_published_applications(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,

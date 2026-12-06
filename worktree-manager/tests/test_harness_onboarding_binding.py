@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType
 import unittest
@@ -117,6 +118,56 @@ class BindingTest(unittest.TestCase):
                 patch.object(onboarding, "bind_companion", side_effect=AssertionError("binding")):
             with self.assertRaisesRegex(ValueError, "install footprint selector"):
                 onboarding.main(argv)
+
+    def test_frozen_onboarding_publishes_applications_only_for_the_new_selector(self) -> None:
+        commit, main_seed, dev_seed = "a" * 40, "b" * 40, "c" * 40
+        origin = "https://github.com/example/control"
+        roster = {"agent-dispatch": ["control"], "worktree-manager": ["control"]}
+        for selector, published in ((b"new\n", True), (b"legacy\n", False), (None, False)):
+            with self.subTest(selector=selector), TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                root, selector_path = tmp / "footprint", tmp / "install-footprint"
+                slot = root / "apps/worktree-manager/versions/slot"
+                slot.mkdir(parents=True)
+                (slot / "runtime-source.json").write_text(json.dumps({"source_commit": commit}), encoding="utf-8")
+                producer = tmp / "_runtime_assets/scripts/runtime-source-tools/tools/bootstrap_manager_release.py"
+                producer.parent.mkdir(parents=True)
+                producer.write_text("", encoding="utf-8")
+                if selector is not None:
+                    selector_path.write_bytes(selector)
+                producers: list[list[str]] = []
+
+                def git(_checkout: Path, *args: str) -> str:
+                    return origin if args[:2] == ("remote", "get-url") else commit
+
+                def run(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    producers.append(argv)
+                    return subprocess.CompletedProcess(argv, 0)
+
+                with patch.object(sys, "prefix", str(tmp)), \
+                        patch.object(onboarding, "__file__", str(tmp / "harness_onboarding.py")), \
+                        patch.object(application_footprints, "_selector_path", return_value=selector_path), \
+                        patch.object(runtime_identity, "running_application_slot", return_value=slot), \
+                        patch.object(onboarding.boot, "_anchor", side_effect=lambda path: path), \
+                        patch.object(onboarding.boot, "_git", side_effect=git), \
+                        patch.object(onboarding, "_asset", return_value=ModuleType("writer")), \
+                        patch.object(onboarding.registered_suite, "registrations", return_value=("control", {})), \
+                        patch.object(onboarding.registered_suite, "required_applications", return_value=roster), \
+                        patch.object(onboarding.registered_suite, "registered_plan", return_value=[]), \
+                        patch.object(onboarding, "install_prepared", return_value=0), \
+                        patch.object(subprocess, "run", side_effect=run):
+                    code = onboarding.main([
+                        "--root", str(root), "--srcroot", str(tmp / "src"), "--source-checkout", str(tmp / "control"),
+                        "--source-commit", commit, "--stage", "--frozen-seeds", main_seed, dev_seed,
+                    ])
+                self.assertEqual(code, 0)
+                marketplace, suite = producers
+                self.assertEqual(marketplace[-1], "--marketplace")
+                options = suite[suite.index("--output") + 2:]
+                self.assertEqual(options, [
+                    "--component", "agent-dispatch", "--component", "worktree-manager",
+                    "--frozen-seeds", main_seed, dev_seed, *(["--published-applications"] if published else []),
+                ])
 
     def test_registered_checkout_readback(self) -> None:
         with TemporaryDirectory() as directory:

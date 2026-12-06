@@ -37,12 +37,16 @@ def discard_on_failure(output: Path, *, enabled: bool) -> Iterator[None]:
 def _cleanup_unconfirmed(failure: BaseException) -> bool:
     unconfirmed = procutil_module("owned_process").OwnedCleanupError
     seen: set[int] = set()
-    link: BaseException | None = failure
-    while link is not None and id(link) not in seen:
+    pending: list[BaseException] = [failure]
+    while pending:
+        link = pending.pop()
+        if id(link) in seen:
+            continue
         if isinstance(link, unconfirmed):
             return True
         seen.add(id(link))
-        link = link.__cause__ or link.__context__
+        # An explicit cause does not hide an unsettled-cleanup error held as the implicit context.
+        pending.extend(item for item in (link.__cause__, link.__context__) if item is not None)
     return False
 
 
