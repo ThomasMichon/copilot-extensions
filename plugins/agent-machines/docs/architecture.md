@@ -201,6 +201,8 @@ snapshot shape that includes task path, principal identity/run level,
 action/trigger counts and repetition duration in whole seconds.
 Presence must be a boolean; missing or malformed definition fields remain
 unknown rather than being coerced into matching evidence.
+Numeric definition fields must be actual integers, both through the adapter
+and for direct snapshots; equal-valued booleans and floats do not match.
 `windows_definition_owned()` compares complete current or historical definitions,
 not just the action. Within arguments it folds executable-path case only;
 subcommands, options, trigger markers and explicit machine selectors keep their
@@ -252,6 +254,18 @@ ownership, and PID reuse may conservatively report busy. Callers still need
 their lifecycle serialization and mutation-time admission. This helper remains
 unwired; inert process bindings and fixture files do not qualify native
 installed-host behavior.
+
+`require_windows_retirement()` combines the recorded-lock observer with supplied
+Windows definition/activity evidence. A live recorded owner refuses as busy,
+even for an absent task; unknown lock state refuses. Only explicit task absence
+without declared unavailability can bypass definition checks. Present tasks must
+match the complete definition and independently supplied expected principal,
+retain a known `Ready`/`Disabled`
+state and have observed boolean enablement. Running/queued tasks refuse as busy;
+unknown/incomplete observations refuse instead of becoming inactivity evidence.
+This additive helper performs no scheduler query or mutation and is not called
+by an entrypoint. Its caller still owns fresh observation, lifecycle
+serialization and mutation-time admission.
 
 ## Inert Manager selection recognition
 
