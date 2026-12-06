@@ -59,27 +59,65 @@ async def _command(manager: ConnectionManager, forwards: Sequence[str] = ()) -> 
     return argv
 
 
-@pytest.mark.parametrize("profile", [
-    "  RemoteForward 7001 127.0.0.1:7001\n",
-    "  LocalForward 7002 127.0.0.1:22\n",
-    "  DynamicForward 7003\n",
-    "Match all\n  RemoteForward 0 127.0.0.1:7004\n",
+@pytest.mark.parametrize(("profile", "key", "declared"), [
+    ("  RemoteForward 7001 127.0.0.1:7001\n", "remoteforward", "7001 [127.0.0.1]:7001"),
+    ("  LocalForward 7002 127.0.0.1:22\n", "localforward", "7002 [127.0.0.1]:22"),
+    ("  DynamicForward 7003\n", "dynamicforward", "7003"),
+    ("Match all\n  RemoteForward 0 127.0.0.1:7004\n", "remoteforward", "0 [127.0.0.1]:7004"),
+])
+@pytest.mark.parametrize("requested", [[], ["-R 20417:127.0.0.1:9857"]])
+@pytest.mark.asyncio
+async def test_file_only_profile_forwards_stay_best_effort(
+    tmp_path: Path, profile: str, key: str, declared: str, requested: list[str],
+) -> None:
+    """A forward only the configuration file declares runs as configured, unowned."""
+    manager = _manager(tmp_path, profile)
+    argv = await _command(manager, requested)
+    effective = _effective(argv)
+    assert "ExitOnForwardFailure=yes" not in argv
+    assert effective["exitonforwardfailure"] == ["no"]
+    assert effective["clearallforwardings"] == ["no"]
+    assert declared in effective[key]
+    if requested:
+        assert "20417 [127.0.0.1]:9857" in effective["remoteforward"]
+
+
+@pytest.mark.parametrize(("profile", "requested"), [
+    ("  RemoteForward 20417 127.0.0.1:1111\n", "-R 20417:127.0.0.1:9857"),
+    ("  LocalForward 7002 127.0.0.1:22\n", "-D 7002"),
+    ("  DynamicForward 7003\n", "-L 0.0.0.0:7003:127.0.0.1:22"),
+    ("Match all\n  RemoteForward [::1]:20418 127.0.0.1:1\n", "-R 20418:127.0.0.1:9857"),
 ])
 @pytest.mark.asyncio
-async def test_file_only_profile_forwards_are_refused(tmp_path: Path, profile: str) -> None:
-    """A forward only the configuration file declares is not visible in SSHConfig."""
+async def test_profile_forwards_cannot_contend_for_requested_listeners(
+    tmp_path: Path, profile: str, requested: str,
+) -> None:
     manager = _manager(tmp_path, profile)
-    with pytest.raises(ValueError, match="unrequested"):
-        await _command(manager, ["-R 20417:127.0.0.1:9857"])
+    with pytest.raises(ValueError, match="contends") as caught:
+        await _command(manager, [requested])
+    assert not any(port in str(caught.value) for port in ("7002", "7003", "20417", "20418"))
 
 
 @pytest.mark.asyncio
-async def test_profile_cannot_clear_the_requested_forwards(tmp_path: Path) -> None:
-    manager = _manager(tmp_path, "  ClearAllForwardings yes\n")
+async def test_identical_profile_and_requested_forward_is_owned(tmp_path: Path) -> None:
+    """OpenSSH binds a forward it is given twice once; nothing else is declared."""
+    manager = _manager(tmp_path, "  RemoteForward 20417 127.0.0.1:9857\n")
     argv = await _command(manager, ["-R 20417:127.0.0.1:9857"])
-    effective = _effective(argv)
-    assert effective["clearallforwardings"] == ["no"]
-    assert effective["remoteforward"] == ["20417 [127.0.0.1]:9857"]
+    assert "ExitOnForwardFailure=yes" in argv
+    assert _effective(argv)["remoteforward"] == ["20417 [127.0.0.1]:9857"]
+
+
+@pytest.mark.asyncio
+async def test_profile_that_clears_forwarding_is_kept_only_without_requests(
+    tmp_path: Path,
+) -> None:
+    """Clearing hides any forward the profile declares, so it cannot be overridden blind."""
+    manager = _manager(tmp_path, "  ClearAllForwardings yes\n  RemoteForward 7001 h:1\n")
+    effective = _effective(await _command(manager))
+    assert effective["clearallforwardings"] == ["yes"]
+    assert "remoteforward" not in effective
+    with pytest.raises(ValueError, match="clears all forwarding"):
+        await _command(manager, ["-R 20417:127.0.0.1:9857"])
 
 
 @pytest.mark.asyncio
@@ -88,9 +126,9 @@ async def test_profile_cannot_multiplex_or_skip_forward_failures(tmp_path: Path)
         tmp_path,
         "  ControlMaster auto\n  ControlPath /run/master.sock\n"
         "  ExitOnForwardFailure no\n",
-        extra_options={"ControlMaster": "yes", "ClearAllForwardings": "yes"},
+        extra_options={"ControlMaster": "yes", "ClearAllForwardings": "no"},
     )
-    effective = _effective(await _command(manager))
+    effective = _effective(await _command(manager, ["-R 20417:127.0.0.1:9857"]))
     assert effective["controlmaster"] == ["false"]
     assert "controlpath" not in effective
     assert effective["exitonforwardfailure"] == ["yes"]
@@ -120,21 +158,26 @@ async def test_invalid_configuration_fails_closed(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_windows_resolved_profile_forwards_are_refused(tmp_path: Path) -> None:
-    """A Windows client's profile forwards are caught the same way."""
+async def test_windows_resolved_profile_forwards_stay_best_effort(tmp_path: Path) -> None:
+    """A Windows client's profile forwards are planned and checked the same way."""
     manager = _manager(tmp_path, "  RemoteForward 7001 127.0.0.1:7001\n")
-    with (
-        patch("ssh_manager.proxy._is_windows", return_value=True),
-        pytest.raises(ValueError, match="unrequested -R 7001"),
-    ):
-        await manager.direct_stdio_command(
+    with patch("ssh_manager.proxy._is_windows", return_value=True):
+        argv, _ = await manager.direct_stdio_command(
             "peer", "copilot --acp", port_forwards=["-R 20417:127.0.0.1:9857"],
         )
+        with pytest.raises(ValueError, match="contends"):
+            await manager.direct_stdio_command(
+                "peer", "copilot --acp", port_forwards=["-R 7001:127.0.0.1:9857"],
+            )
+    assert "ExitOnForwardFailure=yes" not in argv
+    assert sorted(_effective(argv)["remoteforward"]) == [
+        "20417 [127.0.0.1]:9857", "7001 [127.0.0.1]:7001",
+    ]
 
 
 @pytest.mark.asyncio
 async def test_windows_resolved_profile_keeps_requested_forwards(tmp_path: Path) -> None:
-    manager = _manager(tmp_path, "  ClearAllForwardings yes\n  ControlMaster auto\n")
+    manager = _manager(tmp_path, "  ControlMaster auto\n")
     with patch("ssh_manager.proxy._is_windows", return_value=True):
         argv, _ = await manager.direct_stdio_command(
             "peer", "copilot --acp", port_forwards=["-R 20417:127.0.0.1:9857"],
@@ -142,8 +185,21 @@ async def test_windows_resolved_profile_keeps_requested_forwards(tmp_path: Path)
     effective = _effective(argv)
     assert not any(arg.startswith("ProxyCommand=") for arg in argv)
     assert effective["clearallforwardings"] == ["no"]
+    assert effective["exitonforwardfailure"] == ["yes"]
     assert effective["controlmaster"] == ["false"]
     assert effective["remoteforward"] == ["20417 [127.0.0.1]:9857"]
+
+
+@pytest.mark.asyncio
+async def test_windows_resolved_profile_cannot_clear_requested_forwards(tmp_path: Path) -> None:
+    manager = _manager(tmp_path, "  ClearAllForwardings yes\n")
+    with (
+        patch("ssh_manager.proxy._is_windows", return_value=True),
+        pytest.raises(ValueError, match="clears all forwarding"),
+    ):
+        await manager.direct_stdio_command(
+            "peer", "copilot --acp", port_forwards=["-R 20417:127.0.0.1:9857"],
+        )
 
 
 _MASTER = "  ControlMaster auto\n  ControlPath /run/jump-master.sock\n  ControlPersist yes\n"

@@ -32,7 +32,7 @@ from agent_procutil import no_window_kwargs
 
 from . import proxy as _proxy
 from .config_sources import SSHConfig, SSHProfileResolutionError, resolve_effective_config
-from .forward_ownership import check_effective_launch
+from .forward_ownership import check_effective_launch, plan_forwarding
 from .proxy_jump import _MAX_JUMPS, _parse_jump, expand_proxy_tokens
 from .proxy_route import POSIX, WINDOWS, Opaque, SshHop, classify, lex_windows, quote
 
@@ -67,18 +67,25 @@ async def self_contained_launch(
 ) -> tuple[list[str], dict[str, str] | None]:
     """Final argv and env for a self-contained client, verified by ``ssh -G``.
 
-    Raises ``ValueError`` -- without echoing configuration values -- when the
-    launch cannot be prepared, its route cannot be made independent, or the
-    effective configuration is not self-contained.
+    A first resolution of the launch shows the forwards and route its
+    configuration declares; the forwarding plan
+    (:func:`~ssh_manager.forward_ownership.plan_forwarding`) and the
+    independent route are then put on the command line, which is resolved
+    again and checked. Raises ``ValueError`` -- without echoing configuration
+    values -- when the launch cannot be prepared, its route cannot be made
+    independent, or the effective configuration is not self-contained.
     """
     try:
         argv, env = await _proxy.unbrokered_ssh_launch(args, config, environment)
         effective = await _resolve(argv, env)
+        plan = plan_forwarding(host, effective, requested)
         router = _Router(env, config.config_file)
         route = await router.route(effective, config.host_alias, argv[0])
+        options = list(plan.options)
         if route is not None and route.rewritten:
-            argv[1:1] = ["-o", "ProxyCommand=" + route.command, "-o", "ProxyUseFdpass=no"]
-            effective = await _resolve(argv, env)
+            options.extend(["-o", "ProxyCommand=" + route.command, "-o", "ProxyUseFdpass=no"])
+        argv[1:1] = options
+        effective = await _resolve(argv, env)
     except SSHProfileResolutionError:
         raise ValueError(
             f"Cannot verify the effective SSH configuration for {host}"
@@ -91,6 +98,7 @@ async def self_contained_launch(
         host, effective, requested,
         proxy=route.command if route else None,
         proxy_rewritten=route.rewritten if route else True,
+        plan=plan,
     )
     return argv, env
 

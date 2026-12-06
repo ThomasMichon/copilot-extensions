@@ -104,21 +104,42 @@ duplicate bind would fail and leave the client riding the manager's listener
 only until `disconnect_all`. Listeners are compared by namespace, whatever the
 bind address: `-L` and `-D` share the local namespace, `-R` uses the remote
 one. Forward specifications are tokenized losslessly; an incomplete or
-ambiguous one (for example `-D 1:`) is refused rather than guessed. The client also
-forces `ExitOnForwardFailure=yes` and `ClearAllForwardings=no` ahead of every
-profile option, so it ends when a forward cannot be established and a profile
-cannot clear the requested forwards.
+ambiguous one (for example `-D 1:`) is refused rather than guessed.
+
+Forwards the configuration itself declares (the profile file, an `Include` or
+a `Match` block) keep their usual best-effort semantics, as with a plain
+`ssh <alias>`: the client binds them as configured but neither owns nor
+guarantees them, and a listener already held elsewhere (for example by the
+manager's ControlMaster, which reads the same profile) only draws OpenSSH's
+usual warning. The command line is resolved once with `ssh -G` to see them,
+and the client's forwarding options follow from what it shows, ahead of every
+profile option:
+
+- No declared forwards: `ExitOnForwardFailure=yes` and `ClearAllForwardings=no`,
+  so the client ends when a requested forward cannot be established and the
+  profile cannot clear the requested forwards.
+- Declared forwards and no requested ones: `ClearAllForwardings=no`; the
+  forward-failure setting is left to the configuration.
+- Declared and requested forwards on distinct listeners: both are kept and the
+  forward-failure setting is left to the configuration. Requested forwards are
+  still owned and reserved, but a requested forward that fails to bind is not
+  detected at launch; it surfaces later, for example as a failed credential
+  request. A declared forward on a requested listener (port 0 never contends)
+  is refused with `ValueError`.
+- A configuration that clears all forwarding (`ClearAllForwardings yes`) is
+  kept as configured when nothing is requested, and refused otherwise:
+  clearing hides the forwards the profile declares, so overriding it could
+  silently re-enable them.
 
 The final command line (including any Windows profile resolution) is then
-checked against the configuration OpenSSH itself resolves for it (`ssh -G`,
-run locally without connecting). The client is refused with `ValueError`
-unless that effective configuration binds exactly the requested forwards --
-no forward added by the configuration file, an `Include` or a `Match` block,
-and none missing -- disables multiplexing, keeps forwards and forward-failure
-exits, and stays a foreground stdio session. A configuration OpenSSH cannot
-resolve is refused too. `ssh -G` evaluates `Match exec` commands, as the
-client itself would. Callers choose listeners that are free on the far side
-and tell the far side where they are.
+resolved again and checked against that configuration (`ssh -G`, run locally
+without connecting). The client is refused with `ValueError` unless it binds
+every requested forward and nothing beyond them but the declared forwards the
+plan kept, disables multiplexing, holds the planned forwarding options, and
+stays a foreground stdio session. A configuration OpenSSH cannot resolve is
+refused too. `ssh -G` evaluates `Match exec` commands, as the client itself
+would. Callers choose listeners that are free on the far side and tell the far
+side where they are.
 
 A route to the destination must be independent too, because a hop that rides
 another connection's ControlMaster ends when that master closes. Each

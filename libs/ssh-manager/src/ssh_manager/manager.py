@@ -23,7 +23,7 @@ from typing import Any, cast
 from .carrier import CarrierLease, CarrierUnavailable, PersistentCarrier
 from .carrier_protocol import _Process
 from .config_sources import ConfigSource, SSHConfig
-from .forward_ownership import SELF_CONTAINED_OPTIONS, owned_forward_args
+from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
 from .platform import (
     PlatformInfo,
     detect_platform,
@@ -700,12 +700,21 @@ class ConnectionManager:
         that cannot be forced raises ``ValueError``. A ``ProxyCommand`` that
         runs another program is kept verbatim. The final command line is then
         checked against the configuration OpenSSH resolves for it
-        (``ssh -G``): any forward the caller did not request (from the
-        profile, an ``Include`` or a ``Match``), cleared forwards,
-        multiplexing, a route other than the prepared one, or a launch that cannot be prepared or resolved raises
-        ``ValueError`` without echoing configuration values.
-        ``ExitOnForwardFailure`` then ends the client when any of its forwards
-        cannot be established, so it never runs without one.
+        (``ssh -G``): missing requested forwards, multiplexing, a route other
+        than the prepared one, or a launch that cannot be prepared or resolved
+        raises ``ValueError`` without echoing configuration values.
+
+        Forwards the configuration declares (profile, ``Include`` or
+        ``Match``) keep their usual best-effort semantics: the client neither
+        owns nor guarantees them, and they must not contend for a requested
+        listener. Without them, ``ExitOnForwardFailure`` ends the client when
+        any requested forward cannot be established, so it never runs without
+        one. With them, the forward-failure setting is left to the
+        configuration, so a requested forward that fails to bind surfaces
+        later (for example as a failed credential request), not at launch. A
+        configuration that clears all forwarding is kept for a client that
+        requests none and refused otherwise. See
+        :func:`~ssh_manager.forward_ownership.plan_forwarding`.
         """
         info = self._connections.get(host)
         if info is None:
@@ -714,7 +723,7 @@ class ConnectionManager:
             )
         forward_args = owned_forward_args(host, info.port_forwards, port_forwards)
         args = self._base_ssh_args(info.config)
-        args[1:1] = SELF_CONTAINED_OPTIONS
+        args[1:1] = MULTIPLEX_OFF_OPTIONS
         args.extend(forward_args)
         args.append(info.config.ssh_target)
         args.append(remote_cmd)

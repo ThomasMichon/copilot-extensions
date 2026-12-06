@@ -211,6 +211,52 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
 
 
 @pytest.mark.asyncio
+async def test_profile_forward_held_by_the_master_is_best_effort(tmp_path: Path) -> None:
+    """A profile forward the master already binds does not end the client."""
+    sshd, keygen, _ = _tools()
+    async with contextlib.AsyncExitStack() as cleanup:
+        port = await _start_server(tmp_path, sshd, keygen, cleanup)
+        profile_target, profile_port = await _serve(b"profile\n")
+        cleanup.push_async_callback(_close_listener, profile_target)
+        own_target, own_port = await _serve(b"client\n")
+        cleanup.push_async_callback(_close_listener, own_target)
+        profile_listener, own_listener = _free_port(), _free_port()
+        (tmp_path / "ssh_config").write_text(
+            _profile(
+                tmp_path, "target", port,
+                f"  RemoteForward {profile_listener} 127.0.0.1:{profile_port}\n",
+            ),
+            encoding="ascii",
+        )
+        platform = PlatformInfo(
+            mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
+        )
+        manager = ConnectionManager(platform=platform)
+        cleanup.push_async_callback(manager.disconnect_all)
+        clients: list[asyncio.subprocess.Process] = []
+        cleanup.push_async_callback(_reap_clients, clients)
+        source = _Source(SSHConfig(host_alias="target", config_file=str(tmp_path / "ssh_config")))
+        await manager.ensure_connected("target", source)
+        await _until(lambda: _equal(_banner(profile_listener), b"profile\n"))
+
+        argv, env = await manager.direct_stdio_command(
+            "target", "cat", port_forwards=[f"-R {own_listener}:127.0.0.1:{own_port}"],
+        )
+        client = await asyncio.create_subprocess_exec(
+            *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=env,
+        )
+        clients.append(client)
+        await _echo(client, b"ready\n")
+        await _until(lambda: _equal(_banner(own_listener), b"client\n"))
+
+        await manager.disconnect_all()
+        assert client.returncode is None
+        assert await _banner(own_listener) == b"client\n"
+        await _echo(client, b"still here\n")
+
+
+@pytest.mark.asyncio
 async def test_routed_client_survives_its_jump_hosts_master(tmp_path: Path) -> None:
     """A ProxyJump hop never rides a ControlMaster that can close under it."""
     sshd, keygen, ssh = _tools()

@@ -14,9 +14,12 @@ import pytest
 
 from ssh_manager.config_sources import SSHConfig, SSHProfileResolutionError
 from ssh_manager.forward_ownership import (
+    STRICT,
+    ForwardingPlan,
     check_effective_launch,
     forward_listener,
     owned_forward_args,
+    plan_forwarding,
 )
 from ssh_manager.manager import ConnectionInfo, ConnectionManager
 from ssh_manager.platform import MultiplexMode, PlatformInfo
@@ -183,9 +186,13 @@ async def test_direct_command_verifies_its_final_command_line(
         argv, env = await manager.direct_stdio_command(
             "peer", "true", port_forwards=["-R 20417:127.0.0.1:9857"],
         )
-    assert resolver.calls == [(argv, env)]
+    # The plan comes from a first resolution without forwarding overrides.
+    (planned, planned_env), final = resolver.calls
+    assert "ExitOnForwardFailure=yes" not in planned and planned_env == env
+    assert final == (argv, env)
     assert env == {"PINNED": "1"}
     assert argv.index("ClearAllForwardings=no") < argv.index("-R")
+    assert argv.index("ExitOnForwardFailure=yes") < argv.index("-R")
 
 
 @pytest.mark.parametrize("extra", [
@@ -195,21 +202,61 @@ async def test_direct_command_verifies_its_final_command_line(
     ("dynamicforward", "1080"),
     ("remoteforward", "/run/far.sock /run/near.sock"),
 ])
+@pytest.mark.parametrize("requested", [[], ["-R 20417:127.0.0.1:9857", "-R 0:127.0.0.1:1"]])
 @pytest.mark.asyncio
-async def test_direct_command_refuses_unrequested_effective_forwards(
-    tmp_path: Path, resolver: _Resolver, extra: tuple[str, str],
+async def test_profile_forwards_stay_best_effort_beside_requested_ones(
+    tmp_path: Path, resolver: _Resolver, extra: tuple[str, str], requested: list[str],
 ) -> None:
-    """A profile file, Include or Match can add forwards no SSHConfig field shows."""
+    """A profile file, Include or Match can add forwards no SSHConfig field shows.
+
+    They run as configured, unowned; the client does not end when one fails.
+    """
     manager = _manager(tmp_path, config_file=str(tmp_path / "profile"))
     resolver.extra = (extra,)
-    with _posix(), pytest.raises(ValueError, match="unrequested"):
-        await manager.direct_stdio_command(
-            "peer", "true", port_forwards=["-R 20417:127.0.0.1:9857"],
-        )
+    with _posix():
+        argv, _ = await manager.direct_stdio_command("peer", "true", port_forwards=requested)
+    assert "ExitOnForwardFailure=yes" not in argv
+    assert argv.index("ClearAllForwardings=no") < argv.index("peer")
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "-R"] == [
+        spec.split()[1] for spec in requested
+    ]
+
+
+@pytest.mark.parametrize(("extra", "requested"), [
+    (("remoteforward", "20417 [127.0.0.1]:1111"), "-R 20417:127.0.0.1:9857"),
+    (("remoteforward", "[localhost]:20417 [127.0.0.1]:1111"), "-R 20417:127.0.0.1:9857"),
+    (("localforward", "7002 [h]:22"), "-D 7002"),
+    (("dynamicforward", "[::1]:7003"), "-L 7003:h:22"),
+    (("localforward", "/run/a.sock /run/b.sock"), "-L /run/a.sock:/run/c.sock"),
+])
+@pytest.mark.asyncio
+async def test_profile_forwards_cannot_contend_for_a_requested_listener(
+    tmp_path: Path, resolver: _Resolver, extra: tuple[str, str], requested: str,
+) -> None:
+    manager = _manager(tmp_path)
+    resolver.extra = (extra,)
+    with _posix(), pytest.raises(ValueError, match="contends") as caught:
+        await manager.direct_stdio_command("peer", "true", port_forwards=[requested])
+    assert not any(value in str(caught.value) for value in ("7002", "7003", "20417", "/run"))
+
+
+@pytest.mark.asyncio
+async def test_configuration_that_clears_forwarding_is_kept_only_without_requests(
+    tmp_path: Path, resolver: _Resolver,
+) -> None:
+    manager = _manager(tmp_path)
+    resolver.values = {"clearallforwardings": "yes"}
+    with _posix():
+        argv, _ = await manager.direct_stdio_command("peer", "true")
+        assert "ClearAllForwardings=no" not in argv
+        assert "ExitOnForwardFailure=yes" in argv
+        with pytest.raises(ValueError, match="clears all forwarding"):
+            await manager.direct_stdio_command(
+                "peer", "true", port_forwards=["-R 20417:127.0.0.1:9857"],
+            )
 
 
 @pytest.mark.parametrize(("key", "value"), [
-    ("clearallforwardings", "yes"),
     ("controlmaster", "auto"),
     ("controlmaster", "true"),
     ("controlpath", "/run/master.sock"),
@@ -230,10 +277,58 @@ async def test_direct_command_refuses_effective_options_that_break_ownership(
 
 
 @pytest.mark.parametrize("key", ["controlmaster", "clearallforwardings", "exitonforwardfailure"])
-def test_effective_check_fails_closed_on_missing_keys(key: str) -> None:
+@pytest.mark.parametrize("plan", [STRICT, ForwardingPlan((), profile_forwards=True)])
+def test_effective_check_fails_closed_on_missing_keys(key: str, plan: ForwardingPlan) -> None:
     effective = [line for line in _SELF_CONTAINED if line[0] != key]
     with pytest.raises(ValueError, match="unset"):
-        check_effective_launch("peer", effective, [])
+        check_effective_launch("peer", effective, [], plan=plan)
+
+
+def test_effective_check_holds_the_planned_forwarding() -> None:
+    declared = ("remoteforward", "7001 [127.0.0.1]:1")
+    requested = ("remoteforward", "20417 [127.0.0.1]:1")
+    kept = ForwardingPlan((), profile_forwards=True)
+    lenient = (("controlmaster", "false"), ("clearallforwardings", "no"),
+               ("exitonforwardfailure", "no"))
+    check_effective_launch("peer", (*lenient, declared, requested), ["-R 20417:h:2"], plan=kept)
+    with pytest.raises(ValueError, match="exitonforwardfailure"):
+        check_effective_launch("peer", (*lenient, declared, requested), ["-R 20417:h:2"])
+    with pytest.raises(ValueError, match="missing -R 20417"):
+        check_effective_launch("peer", (*lenient, declared), ["-R 20417:h:2"], plan=kept)
+    with pytest.raises(ValueError, match="inconsistently"):
+        check_effective_launch("peer", (*lenient, requested), ["-R 20417:h:2"], plan=kept)
+    with pytest.raises(ValueError, match="contends"):
+        check_effective_launch(
+            "peer", (*lenient, requested, requested), ["-R 20417:h:2"], plan=kept,
+        )
+    with pytest.raises(ValueError, match="clearallforwardings"):
+        check_effective_launch(
+            "peer", (*lenient[:1], ("clearallforwardings", "yes"), lenient[2], declared), [],
+            plan=kept,
+        )
+    clears = ForwardingPlan((), clears=True)
+    check_effective_launch("peer", (*_SELF_CONTAINED[:1], ("clearallforwardings", "yes"),
+                                    _SELF_CONTAINED[2]), [], plan=clears)
+    with pytest.raises(ValueError, match="clearallforwardings"):
+        check_effective_launch("peer", _SELF_CONTAINED, [], plan=clears)
+
+
+@pytest.mark.parametrize(("effective", "requested", "expected"), [
+    ((), [], STRICT),
+    ((("remoteforward", "20417 [127.0.0.1]:1"),), ["-R 20417:h:2"], STRICT),
+    ((("remoteforward", "7001 [127.0.0.1]:1"),), [], ForwardingPlan(
+        ("-o", "ClearAllForwardings=no"), profile_forwards=True,
+    )),
+    ((("remoteforward", "0 [127.0.0.1]:1"), ("remoteforward", "0 [127.0.0.1]:2")),
+     ["-R 0:h:2"], ForwardingPlan(("-o", "ClearAllForwardings=no"), profile_forwards=True)),
+    ((("clearallforwardings", "yes"),), [], ForwardingPlan(
+        ("-o", "ExitOnForwardFailure=yes"), clears=True,
+    )),
+])
+def test_forwarding_plan(
+    effective: tuple[tuple[str, str], ...], requested: list[str], expected: ForwardingPlan,
+) -> None:
+    assert plan_forwarding("peer", effective, requested) == expected
 
 
 def test_effective_check_reports_cleared_forwards() -> None:
@@ -377,17 +472,20 @@ async def test_effective_route_must_be_the_forced_one(
 async def test_windows_profile_forwards_are_checked(
     tmp_path: Path, resolver: _Resolver,
 ) -> None:
-    """A Windows client is verified against the profile file it will read."""
+    """A Windows client is planned and verified against the profile file it will read."""
     profile = str(tmp_path / "selected-profile")
     manager = _manager(tmp_path, config_file=profile)
     resolver.extra = (("remoteforward", "7001 [127.0.0.1]:7001"),)
-    with (
-        patch("ssh_manager.proxy._is_windows", return_value=True),
-        pytest.raises(ValueError, match="unrequested -R 7001"),
-    ):
-        await manager.direct_stdio_command("peer", "true")
-    argv = resolver.calls[-1][0]
-    assert argv[argv.index("-F") + 1] == profile
+    with patch("ssh_manager.proxy._is_windows", return_value=True):
+        argv, _ = await manager.direct_stdio_command(
+            "peer", "true", port_forwards=["-R 20417:127.0.0.1:9857"],
+        )
+        assert "ExitOnForwardFailure=yes" not in argv
+        with pytest.raises(ValueError, match="contends"):
+            await manager.direct_stdio_command(
+                "peer", "true", port_forwards=["-R 7001:127.0.0.1:9857"],
+            )
+    assert all(call[0][call[0].index("-F") + 1] == profile for call in resolver.calls)
 
 
 @pytest.mark.parametrize(("forward", "listener"), [
@@ -485,7 +583,8 @@ async def test_windows_programmatic_proxy_command_is_passed_to_openssh(
         _client_shells({}),
     ):
         argv, _ = await manager.direct_stdio_command("peer", "true")
-    assert argv[1:3] == ["-o", "ProxyCommand=relay %h %p"]
+    proxy = argv.index("ProxyCommand=relay %h %p")
+    assert argv[proxy - 1] == "-o" and proxy < argv.index("peer")
     assert argv.count("ProxyCommand=relay %h %p") == 1
 
 
