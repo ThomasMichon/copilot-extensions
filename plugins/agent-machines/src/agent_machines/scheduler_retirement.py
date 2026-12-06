@@ -173,13 +173,17 @@ class UnitActivity:
     main_pid: int
     fragment_path: str
     drop_ins: str
+    control_pid: int
+    control_group: str
 
     @property
     def in_flight(self) -> bool:
-        """Report a job, process or active lifecycle rather than infer inactivity."""
+        """Report possible activity; a retained cgroup cannot prove inactivity."""
         return (
             self.job != 0
             or self.main_pid != 0
+            or self.control_pid != 0
+            or bool(self.control_group)
             or self.active_state in {"active", "activating", "reloading", "deactivating"}
         )
 
@@ -191,7 +195,7 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
     properties = ["LoadState", "ActiveState", "SubState", "Job", "FragmentPath", "DropInPaths"]
     service = unit.endswith(".service")
     if service:
-        properties.append("MainPID")
+        properties.extend(["MainPID", "ControlPID", "ControlGroup"])
     result = runner(
         [
             "systemctl", "--user", "show", unit,
@@ -207,6 +211,8 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         values[key] = value
     if set(values) != set(properties):
         raise RetirementRefused(f"incomplete unit activity output for {unit}")
+    if values["Job"] == "":
+        values["Job"] = "0"
     load, active, sub = values["LoadState"], values["ActiveState"], values["SubState"]
     if load not in {"loaded", "not-found"} or active not in {
         "active", "inactive", "failed", "activating", "reloading", "deactivating",
@@ -214,7 +220,7 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         raise RetirementRefused(f"unknown unit activity for {unit}: {load}/{active}/{sub}")
     if result.returncode != 0 and load != "not-found":
         raise RetirementRefused(result.output or f"unit activity query failed for {unit}")
-    for name in ("Job", "MainPID") if service else ("Job",):
+    for name in ("Job", "MainPID", "ControlPID") if service else ("Job",):
         value = values[name]
         if (
             not value.isascii() or not value.isdecimal()
@@ -225,12 +231,16 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         load, active, sub, int(values["Job"]),
         int(values["MainPID"]) if service else 0,
         values["FragmentPath"], values["DropInPaths"],
+        int(values["ControlPID"]) if service else 0,
+        values["ControlGroup"] if service else "",
     )
     if load == "not-found" and (
         active != "inactive"
         or sub != "dead"
         or activity.job
         or activity.main_pid
+        or activity.control_pid
+        or activity.control_group
         or activity.fragment_path
         or activity.drop_ins
     ):

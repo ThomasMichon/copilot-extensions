@@ -31,7 +31,7 @@ def properties(*, timer: bool = False, **overrides: str) -> dict[str, str]:
         "DropInPaths": "",
     }
     if not timer:
-        result["MainPID"] = "0"
+        result.update(MainPID="0", ControlPID="0", ControlGroup="")
     return result | overrides
 
 
@@ -101,6 +101,8 @@ def test_complete_not_found_evidence_can_prove_absence(timer: bool, returncode: 
         {"SubState": "waiting"},
         {"Job": "1"},
         {"MainPID": "1"},
+        {"ControlPID": "1"},
+        {"ControlGroup": "/user.slice/update.service"},
         {"FragmentPath": "/fixture/update.service"},
         {"DropInPaths": "/fixture/override.conf"},
     ],
@@ -125,6 +127,8 @@ def test_not_found_with_contradictory_evidence_refuses(changes: dict[str, str]) 
         {"MainPID": "4294967296"},
         {"MainPID": "\u0661"},
         {"MainPID": ""},
+        {"ControlPID": ""},
+        {"ControlPID": "4294967296"},
     ],
 )
 def test_unknown_states_and_unverifiable_numbers_refuse(changes: dict[str, str]) -> None:
@@ -143,7 +147,7 @@ def test_duplicate_unexpected_and_malformed_properties_refuse(suffix: str) -> No
         query_unit_activity("update.service", runner=runner)
 
 
-@pytest.mark.parametrize("missing", ["MainPID", "LoadState", "Job"])
+@pytest.mark.parametrize("missing", ["MainPID", "ControlPID", "ControlGroup", "LoadState", "Job"])
 def test_missing_required_property_refuses(missing: str) -> None:
     values = properties()
     del values[missing]
@@ -169,3 +173,35 @@ def test_unsupported_unit_type_is_not_queried_without_process_evidence() -> None
     with pytest.raises(RetirementRefused, match="unsupported"):
         query_unit_activity("update.socket", runner=runner)
     assert runner.calls == []
+
+
+@pytest.mark.parametrize("timer", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_empty_job_is_valid_idle_evidence(timer: bool, missing: bool) -> None:
+    values = properties(timer=timer, Job="")
+    if missing:
+        values.update(LoadState="not-found", ActiveState="inactive", SubState="dead", FragmentPath="")
+    activity = query_unit_activity(
+        "update.timer" if timer else "update.service", runner=Runner(values),
+    )
+    assert activity.job == 0
+    assert activity.in_flight is (timer and not missing)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ControlPID": "42", "ControlGroup": ""},
+        {"ControlPID": "0", "ControlGroup": "/user.slice/update.service"},
+        {
+            "ControlPID": "0", "ControlGroup": "/user.slice/update.service",
+            "ActiveState": "failed", "SubState": "failed",
+        },
+    ],
+)
+def test_surviving_process_evidence_cannot_be_classified_as_inactive(
+    changes: dict[str, str],
+) -> None:
+    activity = query_unit_activity("update.service", runner=Runner(properties() | changes))
+    assert activity.main_pid == 0
+    assert activity.in_flight
