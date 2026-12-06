@@ -50,6 +50,10 @@ on:
       - worktree-manager/tests/native/test_update_bootstrap_python_native.py
       - worktree-manager/tests/test_recovery_source.py
 
+concurrency:
+  group: bootstrap-update-native-acceptance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

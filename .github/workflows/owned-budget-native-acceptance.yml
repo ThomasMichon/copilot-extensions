@@ -9,6 +9,10 @@ on:
       - "libs/agent-procutil/tests/test_owned_budget_native.py"
       - "plugins/agent-machines/src/agent_machines/installation_repair_process.py"
 
+concurrency:
+  group: owned-budget-native-acceptance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 permissions:
   contents: read
 

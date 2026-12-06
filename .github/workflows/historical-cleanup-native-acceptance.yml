@@ -19,6 +19,10 @@ on:
       - "worktree-manager/tests/test_native_path_retirement.py"
       - "worktree-manager/tests/native/test_historical_index_registration_native.py"
 
+concurrency:
+  group: historical-cleanup-native-acceptance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 permissions:
   contents: read
 

@@ -71,6 +71,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: installation-context-full-${{ github.event_name == 'schedule' && 'schedule' || github.run_id }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -987,6 +991,9 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+          enable-cache: true
+      - name: Prepare managed interpreter for installation-context tests
+        run: uv python install --no-bin --no-registry cpython@3.11.18
       - run: python tools/seasoned_uv.py --uv uv -- --system pytest pytest-xdist==3.8.0
       - name: Run exhaustive installation-context portfolio
         env:
@@ -3315,6 +3322,9 @@ jobs:
         uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+          enable-cache: true
+      - name: Prepare managed interpreter for installation-context tests
+        run: uv python install --no-bin --no-registry cpython@3.11.18
       - run: python tools/seasoned_uv.py --uv uv -- --system pytest pytest-xdist==3.8.0
       - name: Run exhaustive installation-context portfolio
         env:

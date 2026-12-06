@@ -162,6 +162,30 @@ def test_packed_ref_names_are_matched_exactly(
 
 @pytest.mark.portfolio_tier("T1")
 @pytest.mark.effect("filesystem")
+def test_packed_refs_object_id_validation(tmp_path: Path) -> None:
+    expected = {
+        "refs/heads/sha1": "0123456789abcdef" * 2 + "01234567",
+        "refs/heads/sha256\u00a0": "0123456789abcdef" * 4,
+    }
+    malformed = [
+        *("a" * length for length in (39, 41, 63, 65)),
+        "A" * 40,
+        "a" * 39 + "g",
+        "a" * 39 + "\uff10",
+        "a" * 40 + "\t",
+        "a" * 40 + "x",
+        "a" * 64 + "x",
+    ]
+    lines = ["# pack-refs with: peeled", f"^{_BASE}"]
+    lines.extend(f"{oid} {name}" for name, oid in expected.items())
+    lines.extend(f"{oid} refs/heads/invalid-{index}" for index, oid in enumerate(malformed))
+    (tmp_path / "packed-refs").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    assert git_classification_memo._packed_refs(tmp_path) == expected
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
 def test_dirty_count_is_current_on_a_memo_hit(
     monkeypatch: pytest.MonkeyPatch, layout: tuple[Path, Path, Path],
 ) -> None:
