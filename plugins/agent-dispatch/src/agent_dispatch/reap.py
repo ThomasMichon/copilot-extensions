@@ -47,6 +47,7 @@ import logging
 import ntpath
 import os
 import posixpath
+import re
 import shlex
 import signal
 import subprocess
@@ -155,27 +156,53 @@ def _leased_launch_rest(toks: list[str], start: int) -> list[str] | None:
     leased launch is wrapped. The bootstrap must be the exact procutil program
     followed by an absolute root; anything else is ``None``.
 
-    A quoted or exact argument vector carries the bootstrap as one token, so the
-    next token is the whole root. An unquoted process listing joins the vector
-    with spaces, which splits the bootstrap into words and leaves the root's
-    extent unknowable (``/tmp/site packages``, or a root that ends in words that
-    read like the launch). Only a root that really is a procutil import root
-    resolves it, and only when exactly one extent does.
+    Only an exact argument vector (the Windows command line, or a quoted
+    rendering of ``/proc/<pid>/cmdline``) qualifies: it carries the bootstrap
+    and the whole root as one token each. A ``ps`` listing never reaches here
+    unquoted; :func:`_listing_vector` first rebuilds its vector or refuses it.
     """
-    if toks[start:start + 1] == [_LEASED_BOOTSTRAP]:
-        end = start + 1
-        if end < len(toks) and _is_absolute(toks[end]):
-            return toks[end + 1:]
+    if toks[start:start + 1] != [_LEASED_BOOTSTRAP]:
         return None
-    words = _LEASED_BOOTSTRAP.split()
-    end = start + len(words)
-    if toks[start:end] != words:
-        return None
-    candidates = [
-        toks[stop:] for stop in range(end + 1, len(toks) + 1)
-        if _is_procutil_root(" ".join(toks[end:stop]))
-    ]
-    return candidates[0] if len(candidates) == 1 else None
+    end = start + 1
+    if end < len(toks) and _is_absolute(toks[end]):
+        return toks[end + 1:]
+    return None
+
+
+def _render_vector(vector: list[str]) -> str:
+    """Render an argument vector so :func:`_split_cmdline` splits it back exactly."""
+    return subprocess.list2cmdline(vector) if os.name == "nt" else shlex.join(vector)
+
+
+def _listing_vector(args: str) -> list[str] | None:
+    """The argument vector behind one ``ps`` listing line, else ``None``.
+
+    ``ps`` joins the arguments with single spaces and adds no quoting, so the
+    words are the only literal fact and quotes are ordinary characters. A leased
+    launch's root can itself contain spaces; it is recovered from the original
+    text (whitespace runs intact) and only when exactly one extent is a procutil
+    import root. Several extents, or none, mean the listing cannot say where the
+    root ends and it is refused.
+    """
+    words = [(m.group(), m.start(), m.end()) for m in re.finditer(r"\S+", args)]
+    toks = [word for word, _, _ in words]
+    bootstrap = _LEASED_BOOTSTRAP.split()
+    for i in range(1, len(toks) - len(bootstrap) + 1):
+        if toks[i - 1] != "-c" or toks[i:i + len(bootstrap)] != bootstrap:
+            continue
+        first = i + len(bootstrap)
+        if first >= len(words):
+            return None
+        extents = [
+            stop for stop in range(first + 1, len(words) + 1)
+            if _is_procutil_root(args[words[first][1]:words[stop - 1][2]])
+        ]
+        if len(extents) != 1:
+            return None
+        stop = extents[0]
+        root = args[words[first][1]:words[stop - 1][2]]
+        return [*toks[:i], _LEASED_BOOTSTRAP, root, *toks[stop:]]
+    return toks
 
 
 def _parse_coordinator(cmdline: str) -> _CoordinatorLaunch | None:
@@ -308,7 +335,12 @@ def is_foreign_home_coordinator(cmdline: str, home: Path) -> bool:
 
 
 def parse_ps_output(text: str) -> list[CoordProc]:
-    """Parse ``ps -eo pid=,args=`` output into coordinator procs (pure)."""
+    """Parse ``ps -eo pid=,args=`` output into coordinator procs (pure).
+
+    Each match keeps the exact vector :func:`_listing_vector` rebuilt, rendered
+    so later parsing of :attr:`CoordProc.cmdline` cannot re-read the lossy
+    listing differently; a line whose vector cannot be rebuilt is dropped.
+    """
     procs: list[CoordProc] = []
     for line in text.splitlines():
         line = line.strip()
@@ -322,8 +354,12 @@ def parse_ps_output(text: str) -> list[CoordProc]:
             pid = int(pid_s)
         except ValueError:
             continue
-        if is_coordinator_cmdline(args):
-            procs.append(CoordProc(pid=pid, cmdline=args))
+        vector = _listing_vector(args)
+        if vector is None:
+            continue
+        cmdline = _render_vector(vector)
+        if is_coordinator_cmdline(cmdline):
+            procs.append(CoordProc(pid=pid, cmdline=cmdline))
     return procs
 
 
@@ -435,6 +471,25 @@ def is_live_coordinator_pid(
     return any(p.pid == pid for p in procs)
 
 
+def _cmdline_unreadable(pid: int, proc_root: Path = Path("/proc")) -> bool:
+    """True when ``pid`` still has a procfs entry whose command line cannot be read.
+
+    :func:`_iter_proc` skips such a process, so its absence from a census does
+    not show it is gone or reused. Only a missing entry, or a readable command
+    line the census judged not to be ours, does. Without procfs the census
+    itself is the only evidence and this reports ``False``.
+    """
+    if not proc_root.is_dir():
+        return False
+    try:
+        (proc_root / str(pid) / "cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return False
+
+
 def _confirmed_gone_or_reused(
     pid: int,
     *,
@@ -443,11 +498,13 @@ def _confirmed_gone_or_reused(
     """True only when enumeration *succeeded* and confirms ``pid`` is no
     longer our coordinator (already gone, or the OS recycled the number to
     an unrelated process). ``False`` -- meaning "do not skip escalation" --
-    covers both "it's still our coordinator" and an indeterminate outcome
-    (enumeration itself failed, e.g. a transient ``ps``/CIM error): a failed
-    probe must never be read as proof of a safe-to-skip pid reuse, or a
-    flaky enumeration call would silently spare a genuine straggler and
-    recreate the very false-"reaped" result this module exists to prevent.
+    covers "it's still our coordinator" and every indeterminate outcome:
+    enumeration itself failed (e.g. a transient ``ps``/CIM error), or the
+    census omitted ``pid`` only because its command line could not be read
+    (:func:`_cmdline_unreadable`). A failed probe must never be read as proof
+    of a safe-to-skip pid reuse, or a flaky enumeration call would silently
+    spare a genuine straggler and recreate the very false-"reaped" result this
+    module exists to prevent.
     The default ``list_procs`` is deliberately the *strict* (non-fail-soft)
     enumerator -- the fail-soft ``iter_coordinator_processes`` would collapse
     a real probe failure to ``[]``, which is indistinguishable here from "it
@@ -459,7 +516,9 @@ def _confirmed_gone_or_reused(
     except Exception:  # best-effort; indeterminate, not a confirmed mismatch
         log.debug("coordinator enumeration failed", exc_info=True)
         return False
-    return not any(p.pid == pid for p in procs)
+    if any(p.pid == pid for p in procs):
+        return False
+    return not _cmdline_unreadable(pid)
 
 
 def select_superseded_pids(

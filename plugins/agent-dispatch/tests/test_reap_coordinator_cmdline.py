@@ -4,22 +4,45 @@ from __future__ import annotations
 
 import os
 import shlex
+import signal
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+import agent_dispatch.reap as reap_mod
 from agent_dispatch.reap import (
     CoordProc,
+    _cmdline_unreadable,
+    _confirmed_gone_or_reused,
     _iter_proc,
+    _split_cmdline,
     coordinator_install_dir,
     is_coordinator_cmdline,
+    parse_ps_output,
     reap_superseded_coordinators,
 )
 
 _MARKER = "agent_dispatch_install_dir="
+
+# An argument vector rendered so it splits back exactly: the Windows command
+# line, or what /proc/<pid>/cmdline is turned into on POSIX.
+_EXACT = subprocess.list2cmdline if os.name == "nt" else shlex.join
+_FORMS = ["exact", "listing"]
+
+
+def _kept(argv: list[str], form: str) -> str | None:
+    """The command line the census keeps for ``argv``, else ``None``.
+
+    ``exact`` is a faithfully quoted vector; ``listing`` is what ``ps`` prints,
+    the arguments joined by single spaces with no quoting.
+    """
+    if form == "exact":
+        cmdline = _EXACT(argv)
+        return cmdline if is_coordinator_cmdline(cmdline) else None
+    procs = parse_ps_output(f"1 {' '.join(argv)}")
+    return procs[0].cmdline if procs else None
 
 
 def test_matches_when_install_option_names_agent_dispatch_directory() -> None:
@@ -79,12 +102,9 @@ def test_leased_bootstrap_text_is_pinned_to_procutil() -> None:
     assert _LEASED_BOOTSTRAP == _BOOTSTRAP
 
 
-@pytest.mark.parametrize("render", [
-    subprocess.list2cmdline,  # the quoted Windows command line
-    " ".join,  # a process listing that joins an argument vector unquoted
-])
+@pytest.mark.parametrize("form", _FORMS)
 def test_recognizes_the_coordinator_behind_a_leased_bootstrap(
-    tmp_path: Path, render: Callable[[list[str]], str],
+    tmp_path: Path, form: str,
 ) -> None:
     root = tmp_path / "site-packages"
     (root / "agent_procutil").mkdir(parents=True)
@@ -94,13 +114,13 @@ def test_recognizes_the_coordinator_behind_a_leased_bootstrap(
         "-m", "agent_dispatch", "serve", "--port", "7", root=root,
     )
     assert "-c" in argv
-    cmdline = render(argv)
-    assert is_coordinator_cmdline(cmdline)
+    cmdline = _kept(argv, form)
+    assert cmdline is not None
     assert coordinator_install_dir(cmdline) == str(tmp_path / "apps")
-    unrelated = render(_leased(sys.executable, "-m", "agent_dispatch", "supervise", "serve", root=root))
-    assert not is_coordinator_cmdline(unrelated)
-    other = render(_leased(sys.executable, "-m", "unrelated", "agent_dispatch", "serve", root=root))
-    assert not is_coordinator_cmdline(other)
+    unrelated = _leased(sys.executable, "-m", "agent_dispatch", "supervise", "serve", root=root)
+    assert _kept(unrelated, form) is None
+    other = _leased(sys.executable, "-m", "unrelated", "agent_dispatch", "serve", root=root)
+    assert _kept(other, form) is None
 
 
 def _procutil_root(parent: Path, name: str) -> Path:
@@ -110,28 +130,21 @@ def _procutil_root(parent: Path, name: str) -> Path:
     return root
 
 
-# An argument vector rendered so it splits back exactly: the Windows command
-# line, or what /proc/<pid>/cmdline is turned into on POSIX.
-_EXACT = subprocess.list2cmdline if os.name == "nt" else shlex.join
-
-
-@pytest.mark.parametrize("render", [_EXACT, " ".join], ids=["exact", "listing"])
-def test_a_leased_root_containing_a_space_is_one_root(
-    tmp_path: Path, render: Callable[[list[str]], str],
-) -> None:
+@pytest.mark.parametrize("form", _FORMS)
+def test_a_leased_root_containing_a_space_is_one_root(tmp_path: Path, form: str) -> None:
     root = _procutil_root(tmp_path, "site packages")
     argv = _leased(sys.executable, "-m", "agent_dispatch", "serve", "--port", "7", root=root)
-    assert is_coordinator_cmdline(render(argv))
+    assert _kept(argv, form) is not None
 
 
-@pytest.mark.parametrize("render", [_EXACT, " ".join], ids=["exact", "listing"])
+@pytest.mark.parametrize("form", _FORMS)
 def test_a_leased_root_that_reads_like_a_launch_does_not_make_a_coordinator(
-    tmp_path: Path, render: Callable[[list[str]], str],
+    tmp_path: Path, form: str,
 ) -> None:
     # The wrapped command is another module; only the root spells out a launch.
     root = _procutil_root(tmp_path, "site-packages agent-dispatch serve")
     argv = _leased(sys.executable, "-m", "unrelated", "serve", root=root)
-    assert not is_coordinator_cmdline(render(argv))
+    assert _kept(argv, form) is None
 
 
 def test_an_ambiguous_listing_of_a_leased_root_is_refused(tmp_path: Path) -> None:
@@ -140,8 +153,24 @@ def test_an_ambiguous_listing_of_a_leased_root_is_refused(tmp_path: Path) -> Non
     argv = _leased(sys.executable, "-m", "agent_dispatch", "serve", root=root)
     # ``<tmp>/site packages -m agent_dispatch serve`` could be either root, and a
     # listing cannot say which; the exact vector still can.
-    assert not is_coordinator_cmdline(" ".join(argv))
-    assert is_coordinator_cmdline(_EXACT(argv))
+    assert _kept(argv, "listing") is None
+    assert _kept(argv, "exact") is not None
+
+
+def test_a_listing_keeps_a_leased_root_whitespace_literally(tmp_path: Path) -> None:
+    # Roots ``site`` and ``site  agent-dispatch serve`` (two spaces) both exist, so
+    # collapsing whitespace would read an unrelated wrapped launch as a coordinator.
+    _procutil_root(tmp_path, "site")
+    spaced = _procutil_root(tmp_path, "site  agent-dispatch serve")
+    unrelated = _leased(sys.executable, "-m", "unrelated", "serve", root=spaced)
+    assert _kept(unrelated, "listing") is None
+    assert _kept(unrelated, "exact") is None
+    # Alone, the double-space root is one root and the real coordinator is kept.
+    only = _procutil_root(tmp_path / "only", "site  packages")
+    argv = _leased(sys.executable, "-m", "agent_dispatch", "serve", root=only)
+    cmdline = _kept(argv, "listing")
+    assert cmdline is not None
+    assert str(only) in _split_cmdline(cmdline)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="procfs is POSIX-only")
@@ -284,3 +313,100 @@ def test_scoped_home_never_reaps_an_unmarked_coordinator_from_another_home(
         keep_pids={10}, list_procs=lambda: procs, terminate=terminate, home=legacy,
     )
     assert killed == [11]
+
+
+def test_cmdline_unreadable_flags_only_a_live_entry_that_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = tmp_path / "proc"
+    (proc / "10").mkdir(parents=True)
+    (proc / "10" / "cmdline").write_bytes(b"python\0")
+    assert _cmdline_unreadable(10, proc) is False  # readable
+    assert _cmdline_unreadable(11, proc) is False  # no entry: gone
+    assert _cmdline_unreadable(10, tmp_path / "missing") is False  # no procfs
+
+    real_read_bytes = Path.read_bytes
+
+    def denied(self: Path) -> bytes:
+        if self.parent.name == "10":
+            raise PermissionError("hidepid")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    assert _cmdline_unreadable(10, proc) is True
+
+
+def _record_signals(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record real signals; the liveness probe (signal 0) sees a dead pid once signalled."""
+    sent: list[int] = []
+
+    def kill(pid: int, sig: int) -> None:
+        if sig == 0:
+            if sent:
+                raise ProcessLookupError()
+            return
+        sent.append(sig)
+
+    monkeypatch.setattr("os.kill", kill)
+    return sent
+
+
+def _empty_census() -> list[CoordProc]:
+    return []
+
+
+def test_a_coordinator_whose_cmdline_became_unreadable_is_still_signalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The strict census omits a process whose cmdline it cannot read; that
+    omission is not proof the pid is gone, so termination must still signal it."""
+    sent = _record_signals(monkeypatch)
+    monkeypatch.setattr(reap_mod, "_cmdline_unreadable", lambda pid: True)
+
+    ok = reap_mod.terminate_pid(
+        123,
+        grace_seconds=1.0,
+        poll_seconds=0.0,
+        sleep=lambda _s: None,
+        confirmed_gone_or_reused=lambda pid: _confirmed_gone_or_reused(
+            pid, list_procs=_empty_census,
+        ),
+        is_windows=False,
+    )
+    assert ok is True
+    assert sent == [signal.SIGTERM]
+
+
+def test_a_pid_the_census_confirms_gone_is_never_signalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _record_signals(monkeypatch)
+    monkeypatch.setattr(reap_mod, "_cmdline_unreadable", lambda pid: False)
+
+    ok = reap_mod.terminate_pid(
+        123,
+        confirmed_gone_or_reused=lambda pid: _confirmed_gone_or_reused(
+            pid, list_procs=_empty_census,
+        ),
+        is_windows=False,
+    )
+    assert ok is True
+    assert sent == []
+
+
+def test_the_home_scoped_reap_signals_a_selected_coordinator_that_turned_unreadable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    home = tmp_path / "agent-dispatch"
+    cmdline = f'"{tmp_path / "py"}" -X "{_MARKER}{home}" -m agent_dispatch serve'
+    sent = _record_signals(monkeypatch)
+    monkeypatch.setattr(reap_mod, "_iter_coordinator_processes_strict", _empty_census)
+    monkeypatch.setattr(reap_mod, "_cmdline_unreadable", lambda pid: True)
+
+    result = reap_superseded_coordinators(
+        keep_pids={1},
+        list_procs=lambda: [CoordProc(1, cmdline), CoordProc(2, cmdline)],
+        home=home,
+    )
+    assert sent == [signal.SIGTERM]
+    assert result.reaped == [2]
