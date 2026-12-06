@@ -1,0 +1,9 @@
+{
+  "comment": "Treat all untracked Git-ignored files and directories inside a worktree as expendable during finalize, cleanup, and dehydrate, pre-removing them with long-path/read-only handling while keeping explicitly preserved homes such as .effort-agenda protected.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

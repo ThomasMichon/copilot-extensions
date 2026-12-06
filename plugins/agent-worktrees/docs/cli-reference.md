@@ -1923,45 +1923,36 @@ on a cadence at two natural lifecycle boundaries -- **picker launch** and
   only the number collected, not an unbounded list of worktree IDs. Disable entirely with
   `AGENT_WORKTREES_NO_AUTO_CLEAN=1`.
 
-### Checkout-local test venvs
+### Expendable Git-ignored content
 
-Test runners may build per-plugin Python environments under a checkout's
-`.test-venvs` or `.test-runs` directory. A root is a **recognized test venv
-root** only when every entry is a complete Python venv (a directory with
-`pyvenv.cfg` whose whole tree holds only the standard venv layout: `bin`,
-`Scripts`, `Lib`/`lib`, `include`, `share` and the venv's own files), a group
-directory holding only venvs, or runner metadata (`.gitignore`, `CACHEDIR.TAG`,
-`.lock`, `scratch-owner.json`). Reports, logs, captures, loose files, links and
-evidence nested anywhere inside a venv make the whole root unrecognized.
+Everything matched by `.gitignore` (and repository exclude rules) inside a
+managed worktree checkout -- including `.test-venvs`, `.test-runs`, nested
+`tools/.test-runs`, build outputs, and caches -- is treated as **expendable**
+during whole-checkout disposal in `cleanup`, `finalize`, and `dehydrate`.
+Do not rely on `.gitignore`d directories inside a worktree to retain durable
+outputs; store transient staging/raw dumps in machine-local scratch and lasting
+outputs in the knowledge repo, OneDrive, or a designated durable artifact home.
 
-Whole-checkout disposal in `cleanup` and `finalize` treats these roots as
-follows. Nothing else changes, and no command removes test venvs on its own:
+Whole-checkout disposal handles expendable ignored content as follows:
 
-- The test roots are inspected only after the existing data and checkout
-  process gates pass, so a checkout that a process still uses is never walked.
-  Each inspection is bounded (500,000 entries or 30 seconds). Entries count
-  as they are listed, and the time limit is checked again during metadata
-  checks, after the Git checks and before any result that allows removal. An
-  inspection that exceeds the bound fails closed: disposal is deferred and
-  nothing is removed.
-- A recognized root that Git does not track and does ignore is deleted as
-  part of the disposal, immediately before `git worktree remove`. The Git
-  probes ignore inherited `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`, so
-  they use the checkout's own index and ignore rules. The roots are
-  inspected again first: if any root is no longer recognized (content
-  appeared after the first check), disposal stops before anything is
-  removed. Removal clears read-only bits,
-  uses long paths on Windows, never follows links and removes each venv's
-  `pyvenv.cfg` last. If a venv cannot be removed (for example a running
-  interpreter holds a file), disposal is deferred while the checkout's Git
-  root is still intact, so a later `cleanup` can retry.
-- A test root that is not recognized (for example
-  `.test-runs/reports/result.json`) holds the whole checkout in `cleanup` and
-  `finalize`. Review it with `tools/reclaim_legacy_test_dirs.py`; its data is
-  never deleted automatically.
-- A recognized root that Git tracks or does not ignore keeps the normal rules
-  for checkout content.
-- `gc` orphan handling, retained checkouts and session end are unchanged.
+- Immediately before `git worktree remove` (after data, clean-tree, and process
+  gates pass), `predelete_blocker` enumerates untracked Git-ignored roots with
+  `git -c core.fsmonitor=false status --porcelain=v1 -z --ignored=matching`
+  (stopping at ignored directory roots without walking millions of nested files)
+  and verifies with size-batched `git ls-files` calls that no selected path
+  contains a tracked file. The Git probes ignore inherited `GIT_DIR`,
+  `GIT_WORK_TREE`, and `GIT_INDEX_FILE`.
+- Removal clears read-only bits, uses Win32 `\\?\` long paths on Windows, never
+  follows links, and removes each venv's `pyvenv.cfg` last. If Git/filesystem
+  inspection fails (for example on a permission error) or an ignored path
+  cannot be removed (for example a running process holds a handle), disposal
+  defers fail-closed while the checkout's `.git` root remains intact.
+- Explicitly preserved homes (such as `.effort-agenda`, guarded by
+  `checkout_data`) remain protected even when listed in `.gitignore`.
+- Tracked files (including force-added files inside ignored directories),
+  tracked submodules, and non-ignored untracked files keep their normal
+  preservation rules.
+- `gc` orphan handling, retained checkouts, and session end are unchanged.
 
 ### Python bytecode caches (`python-cache prune`)
 

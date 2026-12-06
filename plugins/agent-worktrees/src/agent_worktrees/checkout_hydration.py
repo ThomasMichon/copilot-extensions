@@ -531,6 +531,10 @@ def dehydrate(
                 if exc.code == "checkout-in-use":
                     catalog.delete_entry(entry_path)
                 raise
+            from . import venv_reclaim
+
+            if ignored_blocker := venv_reclaim.predelete_blocker(checkout):
+                _abandon_removal(worktree_id, record, anchor, entry_path, entry, ignored_blocker, ledger=ledger)
             removed = _git(anchor, "worktree", "remove", str(checkout), check=False)
             if removed.returncode != 0:
                 _abandon_removal(worktree_id, record, anchor, entry_path, entry, removed.stderr, ledger=ledger)
