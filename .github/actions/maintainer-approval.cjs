@@ -295,8 +295,12 @@ async function staleHeads({ github, context, now = Date.now() }) {
 // Resolves the heads to (re-)evaluate. A push to the base branch can only be
 // a reviewed CODEOWNERS (roster) change and a scoped rollout dispatch can
 // affect every open base PR, and a scheduled run catches up reviews whose own
-// signal was held. Other events use the shared PR-signal selection.
-async function resolveHeads({ github, context }) {
+// signal was held. Other events use the shared PR-signal selection. GitHub
+// delays scheduled runs by up to hours under load, or drops them, so every
+// signal run also catches up stale heads, concurrently with its own
+// selection. That part is best-effort: the signal's own heads are still
+// evaluated if it fails.
+async function resolveHeads({ github, context, core }) {
   const inputs = context.payload.inputs;
   const allOpen = context.eventName === "workflow_dispatch" &&
     [true, "true"].includes(inputs?.all_open);
@@ -304,6 +308,10 @@ async function resolveHeads({ github, context }) {
     throw new Error("An all-open refresh requires main and cannot select a PR number.");
   }
   if (context.eventName === "schedule") return staleHeads({ github, context });
+  const stale = context.eventName !== "workflow_run" ? [] : staleHeads({ github, context }).catch((error) => {
+    core?.warning?.(`Could not catch up heads with unread reviews: ${error.message}`);
+    return [];
+  });
   let pulls;
   if (context.eventName === "push" || allOpen) {
     if (!allOpen && context.ref !== `refs/heads/${BASE}`) throw new Error(`Unexpected push ref: ${context.ref}`);
@@ -313,7 +321,9 @@ async function resolveHeads({ github, context }) {
   } else {
     ({ pulls } = await require("./pr-signal.cjs").resolvePulls({ github, context, base: BASE }));
   }
-  return [...new Set(pulls.map((pr) => pr.head_sha).filter((sha) => SHA.test(String(sha))))].sort();
+  const heads = new Set(pulls.map((pr) => pr.head_sha).filter((sha) => SHA.test(String(sha))));
+  for (const head of await stale) heads.add(head);
+  return [...heads].sort();
 }
 
 module.exports = { CONTEXT, parseRoster, decide, publishHead, resolveHeads, staleHeads };

@@ -277,8 +277,9 @@ Maintainer rights. Contributor PRs retain their separate human-acceptance gate.
 The `maintainer-approval` check states that policy for the current head: it
 passes for a Contributor PR only after a Maintainer approves the exact current
 head, and for a Maintainer's PR once Copilot has reviewed the current head.
-It re-evaluates itself after Copilot's review within about five minutes plus
-Actions queue time; do not re-run it by hand. Once it is a required check (see [docs/pipelines.md § Author-aware
+It re-evaluates itself after Copilot's review, normally within minutes plus
+Actions queue time; re-run it by hand only if it is still stale after about
+an hour. Once it is a required check (see [docs/pipelines.md § Author-aware
 `maintainer-approval` check](docs/pipelines.md#author-aware-maintainer-approval-check)),
 read it rather than `reviewDecision`/`REVIEW_REQUIRED`.
 
