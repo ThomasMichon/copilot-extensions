@@ -97,14 +97,19 @@ the callback does not create another transport, retry policy or process owner.
 environment for a stdio SSH client that another owner (for example a Session
 Host) spawns and keeps. Nothing is spawned or tracked by the manager: the
 client disables the ControlMaster (`ControlMaster=no`, `ControlPath=none`), so
-it survives `disconnect_all`, and owns exactly the `port_forwards` it is given,
-never the connection's own. A forward whose listener the connection or an
-earlier requested forward already binds raises `ValueError`, because the
+it survives `disconnect_all`. `remote_cmd` follows the destination after `--`,
+so OpenSSH never reads it as client options.
+
+`port_forwards` is deliberately restricted to what a hosted session needs:
+loopback TCP remote forwards, `-R [bind:]port:host:port` with an optional
+`127.0.0.1` or `[::1]` bind address, a `127.0.0.1` or `[::1]` host and explicit
+ports 1..65535. Local (`-L`) and dynamic (`-D`) forwards, Unix-socket paths,
+wildcard or non-loopback binds, port 0 and any other form raise `ValueError`.
+The client owns exactly these forwards, never the connection's own: a far-side
+port that the connection's configured remote forwards name, or an earlier
+request, is reserved, and requesting it again raises `ValueError`, because the
 duplicate bind would fail and leave the client riding the manager's listener
-only until `disconnect_all`. Listeners are compared by namespace, whatever the
-bind address: `-L` and `-D` share the local namespace, `-R` uses the remote
-one. Forward specifications are tokenized losslessly; an incomplete or
-ambiguous one (for example `-D 1:`) is refused rather than guessed.
+only until `disconnect_all`.
 
 Forwards the configuration itself declares (the profile file, an `Include` or
 a `Match` block) keep their usual best-effort semantics, as with a plain
@@ -120,12 +125,13 @@ profile option:
   profile cannot clear the requested forwards.
 - Declared forwards and no requested ones: `ClearAllForwardings=no`; the
   forward-failure setting is left to the configuration.
-- Declared and requested forwards on distinct listeners: both are kept and the
-  forward-failure setting is left to the configuration. Requested forwards are
-  still owned and reserved, but a requested forward that fails to bind is not
-  detected at launch; it surfaces later, for example as a failed credential
-  request. A declared forward on a requested listener (port 0 never contends)
-  is refused with `ValueError`.
+- Declared and requested forwards on distinct far-side ports: both are kept
+  and the forward-failure setting is left to the configuration. Requested
+  forwards are still owned and reserved, but a requested forward that fails to
+  bind is not detected at launch; it surfaces later, for example as a failed
+  credential request. A declared TCP remote forward on a requested far-side
+  port is refused with `ValueError`; declared local, dynamic and socket-path
+  forwards cannot contend with a requested TCP remote port.
 - A configuration that clears all forwarding (`ClearAllForwardings yes`) is
   kept as configured when nothing is requested, and refused otherwise:
   clearing hides the forwards the profile declares, so overriding it could
@@ -160,14 +166,21 @@ requires a configuration that deliberately points into the manager's private
 directory.
 
 Windows clients get the same policy. Their proxy routes are left to OpenSSH
-as configured; a programmatic `proxy_command` is passed to OpenSSH, because an
-externally owned client cannot reach the in-process proxy broker. Preparation and verification failures (an unresolvable profile,
-an `ssh` that cannot run or does not answer in time) raise `ValueError`
-without echoing configuration values on every platform.
-`ssh_manager.forward_ownership.forward_listener(spec)` returns the `(flag, port
-or socket)` a forward binds, or `None` for a form it cannot read.
+as configured, because an externally owned client cannot reach the in-process
+proxy broker. On every platform an explicit programmatic `proxy_command` is
+passed to OpenSSH ahead of the configuration, unless `extra_options` selects a
+`ProxyCommand` or `ProxyJump`; `none` therefore disables a route the profile
+selects, as it does for Windows launches the manager spawns. Preparation and
+verification failures (an unresolvable profile, an `ssh` that cannot run or
+does not answer in time) raise `ValueError` without echoing configuration
+values on every platform.
+`ssh_manager.forward_ownership.owned_forward_port(spec)` returns the far-side
+port of an accepted forward, or `None` for any other form.
 `ssh_manager.config_sources.resolve_effective_config(argv, env=..., timeout=...)`
-returns the `ssh -G` key/value pairs for an exact command line.
+returns the `ssh -G` key/value pairs for an exact command line. It raises
+`SSHProfileResolutionError` for a command line that already requests `-G`,
+read as OpenSSH reads it: options count after the destination too, up to the
+first remote-command word, unless `--` precedes the destination.
 
 `SSHProfileSource` raises the public `SSHProfileResolutionError` when OpenSSH
 is absent, rejects the selected profile, or returns no effective configuration.

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass, field
-from typing import Mapping, Protocol, Sequence, runtime_checkable
+from typing import Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
 from .process import redirected_ssh_env
 
@@ -136,25 +136,42 @@ def _no_window_flags() -> int:
 _SSH_VALUE_OPTIONS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
 
 
-def _requests_config_dump(options: Sequence[str]) -> bool:
-    """Whether the client options before the destination already include ``-G``.
+def client_options(args: Sequence[str]) -> Iterator[tuple[str, str | None]]:
+    """Each option flag of an ``ssh`` command line, with its value if it takes one.
 
-    Words after the destination belong to the remote command and are ignored,
-    as are option values (``-o``, ``-l`` and the like), so only an actual
-    ``-G`` flag, alone or combined (``-NG``), counts.
+    ``args`` follows the executable. Like OpenSSH, options are read before the
+    destination and again after it, up to the first remote-command word,
+    unless ``--`` preceded the destination; a ``--`` after the destination also
+    ends them. An option taking a value consumes the rest of its word or the
+    next word (``None`` when the command line ends first), so a value is never
+    read as a flag.
     """
-    words = iter(options)
-    for word in words:
-        if word == "--" or not word.startswith("-") or word == "-":
-            return False
-        for index, flag in enumerate(word[1:], start=1):
-            if flag == "G":
-                return True
-            if flag in _SSH_VALUE_OPTIONS:
-                if index == len(word) - 1:
-                    next(words, None)
-                break
-    return False
+    index, destination_seen = 0, False
+    while index < len(args):
+        word = args[index]
+        index += 1
+        if word == "--":
+            return
+        if not word.startswith("-") or word == "-":
+            if destination_seen:
+                return
+            destination_seen = True
+            continue
+        for offset, flag in enumerate(word[1:], start=1):
+            if flag not in _SSH_VALUE_OPTIONS:
+                yield flag, None
+                continue
+            value: str | None = word[offset + 1:]
+            if not value:
+                value = args[index] if index < len(args) else None
+                index += 1
+            yield flag, value
+            break
+
+
+def _requests_config_dump(options: Sequence[str]) -> bool:
+    """Whether the client options already include ``-G``, alone or combined."""
+    return any(flag == "G" for flag, _value in client_options(options))
 
 
 def resolve_effective_config(

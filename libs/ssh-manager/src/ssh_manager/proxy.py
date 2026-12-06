@@ -458,17 +458,17 @@ async def unbrokered_ssh_launch(
 
     The argv and env mirror :func:`create_ssh_subprocess`, except that a
     Windows ProxyCommand/ProxyJump is left to OpenSSH itself rather than to an
-    in-process broker that an externally owned client could not reach. A
-    programmatic Windows ``proxy_command`` the broker would have honoured is
-    passed to OpenSSH explicitly; the caller still verifies its jump hosts.
+    in-process broker that an externally owned client could not reach. An
+    explicit programmatic ``proxy_command`` -- ``none`` included, which
+    disables any ProxyCommand or ProxyJump the profile selects -- is passed to
+    OpenSSH ahead of the configuration on every platform, unless
+    ``extra_options`` already selects a ProxyCommand or ProxyJump; the caller
+    still verifies its jump hosts.
     """
     env = _redirected_environment(config, environment)
     argv = list(args)
     proxy = config.proxy_command
     explicit = {key.casefold() for key in config.extra_options}
-    if (
-        _is_windows() and proxy and proxy.casefold() != "none"
-        and not explicit & {"proxycommand", "proxyjump"}
-    ):
+    if proxy and not explicit & {"proxycommand", "proxyjump"}:
         argv[1:1] = ["-o", f"ProxyCommand={proxy}"]
     return argv, dict(env) if env is not None else None

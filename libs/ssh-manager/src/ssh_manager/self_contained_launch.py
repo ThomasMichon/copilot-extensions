@@ -31,9 +31,9 @@ from collections.abc import Mapping, Sequence
 
 from . import proxy as _proxy
 from .config_sources import (
-    _SSH_VALUE_OPTIONS,
     SSHConfig,
     SSHProfileResolutionError,
+    client_options,
     resolve_effective_config,
 )
 from .forward_ownership import check_effective_launch, plan_forwarding
@@ -107,16 +107,9 @@ def _config_file(argv: Sequence[str]) -> str | None:
     OpenSSH passes it on to each implicit ``ProxyJump`` hop command.
     """
     selected = None
-    words = iter(argv[1:])
-    for word in words:
-        if word == "--" or not word.startswith("-") or word == "-":
-            break
-        for index, flag in enumerate(word[1:], start=1):
-            if flag in _SSH_VALUE_OPTIONS:
-                value = word[index + 1:] or next(words, None)
-                if flag == "F" and value is not None:
-                    selected = value
-                break
+    for flag, value in client_options(argv[1:]):
+        if flag == "F" and value is not None:
+            selected = value
     return selected
 
 
@@ -137,22 +130,24 @@ def _real(path: str) -> str:
 def _inside(control_path: str | None, socket_dir: str) -> bool:
     """Whether ``control_path`` names a socket in ``socket_dir``.
 
-    ``ssh -G`` prints the path with its tokens expanded; should one remain,
-    only the directory before it is known, and that directory is checked.
+    ``ssh -G`` prints the path with its tokens expanded. The complete path is
+    resolved first, so a literal ``%`` or a symlinked directory cannot hide
+    it, then each parent directory. An unexpanded token can only sit below one
+    of those parents, so its directory is covered too.
     """
     if control_path is None or control_path.casefold() == "none":
         return False
     path = os.path.expanduser(control_path)
-    head, token, _ = path.partition("%")
-    if token:
-        path = head if head.endswith(("/", os.sep)) else os.path.dirname(head)
-        if not path:
+    while True:
+        try:
+            if os.path.commonpath([_real(path), socket_dir]) == socket_dir:
+                return True
+        except ValueError:
+            pass
+        parent = os.path.dirname(path)
+        if not parent or parent == path:
             return False
-    candidate = _real(path)
-    try:
-        return os.path.commonpath([candidate, socket_dir]) == socket_dir
-    except ValueError:
-        return False
+        path = parent
 
 
 async def _check_jump_hosts(

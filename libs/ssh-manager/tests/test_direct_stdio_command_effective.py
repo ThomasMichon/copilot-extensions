@@ -82,18 +82,33 @@ async def test_file_only_profile_forwards_stay_best_effort(
 
 @pytest.mark.parametrize(("profile", "requested"), [
     ("  RemoteForward 20417 127.0.0.1:1111\n", "-R 20417:127.0.0.1:9857"),
-    ("  LocalForward 7002 127.0.0.1:22\n", "-D 7002"),
-    ("  DynamicForward 7003\n", "-L 0.0.0.0:7003:127.0.0.1:22"),
+    ("  RemoteForward localhost:20417 127.0.0.1:1111\n", "-R 127.0.0.1:20417:127.0.0.1:9857"),
     ("Match all\n  RemoteForward [::1]:20418 127.0.0.1:1\n", "-R 20418:127.0.0.1:9857"),
 ])
 @pytest.mark.asyncio
-async def test_profile_forwards_cannot_contend_for_requested_listeners(
+async def test_profile_forwards_cannot_contend_for_requested_ports(
     tmp_path: Path, profile: str, requested: str,
 ) -> None:
     manager = _manager(tmp_path, profile)
     with pytest.raises(ValueError, match="contends") as caught:
         await _command(manager, [requested])
-    assert not any(port in str(caught.value) for port in ("7002", "7003", "20417", "20418"))
+    assert not any(port in str(caught.value) for port in ("1111", "20417", "20418"))
+
+
+@pytest.mark.parametrize("profile", [
+    "  LocalForward 20417 127.0.0.1:22\n",
+    "  DynamicForward 20417\n",
+    "  RemoteForward /run/20417.sock 127.0.0.1:22\n",
+])
+@pytest.mark.asyncio
+async def test_other_profile_forwards_never_contend_for_a_requested_port(
+    tmp_path: Path, profile: str,
+) -> None:
+    """Local, dynamic and far-side socket listeners cannot hold a far-side TCP port."""
+    manager = _manager(tmp_path, profile)
+    argv = await _command(manager, ["-R 20417:127.0.0.1:9857"])
+    assert "ExitOnForwardFailure=yes" not in argv
+    assert "20417 [127.0.0.1]:9857" in _effective(argv)["remoteforward"]
 
 
 @pytest.mark.asyncio
@@ -134,18 +149,40 @@ async def test_profile_cannot_multiplex_or_skip_forward_failures(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_socket_forwards_survive_the_effective_check(tmp_path: Path) -> None:
-    """``ssh -G`` also lists a local forward to a socket path as dynamic."""
+async def test_every_accepted_forward_form_resolves_as_owned(tmp_path: Path) -> None:
     manager = _manager(tmp_path, "")
     forwards = [
-        "-L 7005:/run/local.sock",
-        "-L /run/a.sock:/run/b.sock",
-        "-R /run/far.sock:127.0.0.1:9857",
-        "-R 0:127.0.0.1:9858",
-        "-D [::1]:7006",
+        "-R 20417:127.0.0.1:9857",
+        "-R 127.0.0.1:20418:127.0.0.1:9858",
+        "-R [::1]:20419:[::1]:9859",
     ]
     argv = await _command(manager, forwards)
-    assert argv[-2:] == ["peer", "copilot --acp"]
+    assert argv[-3:] == ["--", "peer", "copilot --acp"]
+    effective = _effective(argv)
+    assert effective["exitonforwardfailure"] == ["yes"]
+    assert sorted(effective["remoteforward"]) == [
+        "20417 [127.0.0.1]:9857", "[127.0.0.1]:20418 [127.0.0.1]:9858",
+        "[::1]:20419 [::1]:9859",
+    ]
+
+
+@pytest.mark.parametrize("forward", [
+    "-L 7005:/run/local.sock",
+    "-R /run/far.sock:127.0.0.1:9857",
+    "-R 0:127.0.0.1:9858",
+    "-D [::1]:7006",
+])
+@pytest.mark.asyncio
+async def test_unsupported_forwards_are_refused_before_resolving(
+    tmp_path: Path, forward: str,
+) -> None:
+    manager = _manager(tmp_path, "")
+    with (
+        patch("ssh_manager.self_contained_launch.resolve_effective_config") as resolve,
+        pytest.raises(ValueError, match="^Unsupported SSH forward specification"),
+    ):
+        await _command(manager, [forward])
+    resolve.assert_not_called()
 
 
 @pytest.mark.asyncio

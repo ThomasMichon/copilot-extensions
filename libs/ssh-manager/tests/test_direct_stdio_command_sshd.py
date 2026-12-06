@@ -165,7 +165,7 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         )
         await _until(lambda: _equal(_banner(master_listener), b"master\n"))
 
-        with pytest.raises(ValueError, match="reuses a listener reserved"):
+        with pytest.raises(ValueError, match="reuses a far-side port reserved"):
             await manager.direct_stdio_command(
                 "target", "cat", port_forwards=[f"-R {master_listener}:127.0.0.1:{own_port}"],
             )

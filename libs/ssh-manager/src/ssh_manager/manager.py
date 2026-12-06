@@ -686,14 +686,18 @@ class ConnectionManager:
         Unlike :meth:`open_stdio_channel`, nothing is spawned or tracked here:
         the command never rides this manager's ControlMaster, so a separate
         owner such as a session host keeps it alive across
-        :meth:`disconnect_all`. It owns exactly ``port_forwards`` and must not
-        reuse a listener reserved by the connection's configured forwards
-        (``info.port_forwards``): ssh invocations this manager spawns -- its
-        ControlMaster, or each command in direct mode -- may bind those at any
-        time, so a shared listener would fail to bind on one side or leave the
-        far side riding a listener this client does not own. ``-L`` and ``-D``
-        share one local listener namespace. A requested listener that overlaps
-        a reserved one, or repeats an earlier request, raises ``ValueError``.
+        :meth:`disconnect_all`. ``remote_cmd`` follows the destination after
+        ``--``, so OpenSSH never reads it as client options.
+
+        ``port_forwards`` is deliberately narrow: each must be a loopback TCP
+        remote forward, ``-R [bind:]port:host:port`` with an optional
+        ``127.0.0.1``/``[::1]`` bind, a ``127.0.0.1``/``[::1]`` host and
+        explicit ports 1..65535. Local, dynamic, socket-path, wildcard or
+        non-loopback forwards and port 0 raise ``ValueError``. The client owns
+        exactly these forwards; a far-side port named by the connection's
+        configured remote forwards (``info.port_forwards``) is reserved for ssh
+        invocations this manager spawns, so a request for it, or a repeated
+        request, raises ``ValueError``.
 
         Proxy routes are kept exactly as configured, on POSIX and Windows.
         Each ``ProxyJump`` hop, nested ones included, is resolved with
@@ -708,9 +712,9 @@ class ConnectionManager:
 
         Forwards the configuration declares (profile, ``Include`` or
         ``Match``) keep their usual best-effort semantics: the client neither
-        owns nor guarantees them, and they must not contend for a requested
-        listener. Without them, ``ExitOnForwardFailure`` ends the client when
-        any requested forward cannot be established, so it never runs without
+        owns nor guarantees them, and none may bind a requested far-side port.
+        Without them, ``ExitOnForwardFailure`` ends the client when any
+        requested forward cannot be established, so it never runs without
         one. With them, the forward-failure setting is left to the
         configuration, so a requested forward that fails to bind surfaces
         later (for example as a failed credential request), not at launch. A
@@ -727,8 +731,7 @@ class ConnectionManager:
         args = self._base_ssh_args(info.config)
         args[1:1] = MULTIPLEX_OFF_OPTIONS
         args.extend(forward_args)
-        args.append(info.config.ssh_target)
-        args.append(remote_cmd)
+        args.extend(["--", info.config.ssh_target, remote_cmd])
         return await self_contained_launch(
             host, args, info.config, info.env, port_forwards,
             socket_dir=self._platform.socket_dir,

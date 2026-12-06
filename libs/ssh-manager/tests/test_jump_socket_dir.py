@@ -207,12 +207,46 @@ def test_control_path_inside_the_socket_directory(
     assert not _inside(None, real)
 
 
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError):
+        pytest.skip("creating a symlink is not permitted here")
+
+
+def test_containment_resolves_the_complete_path_first(tmp_path: Path) -> None:
+    sockets = tmp_path / "sockets"
+    sockets.mkdir()
+    (sockets / "m").touch()
+    real = str(sockets.resolve())
+    # A literal ``%`` names a real directory; its resolved path decides.
+    literal = tmp_path / "route%C"
+    _symlink(literal, sockets)
+    assert _inside(f"{literal}/m", real)
+    assert _inside(str(literal), real)
+    outside = tmp_path / "outside%h"
+    outside.mkdir()
+    assert not _inside(f"{outside}/m", real)
+    # A symlinked parent and a symlinked socket name are both followed.
+    linked_parent = tmp_path / "linked"
+    _symlink(linked_parent, tmp_path)
+    assert _inside(f"{linked_parent}/sockets/m", real)
+    _symlink(tmp_path / "alias", sockets / "m")
+    assert _inside(str(tmp_path / "alias"), real)
+    assert not _inside(str(tmp_path / "missing" / "m"), real)
+    # An unexpanded token can only sit below a directory that is checked.
+    assert _inside(f"{linked_parent}/sockets/%C/m", real)
+    assert not _inside(f"{outside}/%C", real)
+
+
 @pytest.mark.parametrize(("argv", "expected"), [
     (["ssh", "-F", "a", "peer"], "a"),
     (["ssh", "-Fa", "-F", "b", "peer"], "b"),
     (["ssh", "-TF", "a", "peer"], "a"),
-    (["ssh", "-o", "-F x", "peer", "-F", "late"], None),
+    (["ssh", "-o", "-F x", "peer", "-F", "late"], "late"),
     (["ssh", "-l", "-F", "peer"], None),
+    (["ssh", "-F", "a", "--", "peer", "-F", "late"], "a"),
+    (["ssh", "-F", "a", "peer", "cmd", "-F", "late"], "a"),
     (["ssh", "peer"], None),
 ])
 def test_config_file_selection(argv: list[str], expected: str | None) -> None:

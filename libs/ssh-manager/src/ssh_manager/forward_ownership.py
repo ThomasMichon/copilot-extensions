@@ -1,14 +1,19 @@
 """Forward ownership for an SSH client that runs beside a ControlMaster.
 
 A self-contained client (see ``ConnectionManager.direct_stdio_command``) must
-own every listener it relies on. Listeners named by the connection's configured
-forwards are reserved for ssh invocations the manager spawns (its ControlMaster,
-or each command in direct mode); a client sharing one would either fail to bind
-it or ride a listener that disappears with the manager's connection. Profiles,
-``Include`` and ``Match`` blocks can add forwards or multiplexing that no
-partial reading of the configuration reveals, so the client's final command
-line is checked against the effective configuration OpenSSH itself resolves
-for it (``ssh -G``); see :mod:`ssh_manager.self_contained_launch`.
+own every listener it relies on. Its forwards are deliberately restricted to
+one form -- a loopback TCP remote forward, ``-R [bind:]port:host:port`` with a
+loopback ``bind`` (optional) and ``host`` and explicit ports 1..65535 -- the
+only form its consumer needs; local, dynamic, socket-path, wildcard or
+non-loopback forwards and port 0 are refused. Ports named by the connection's
+configured remote forwards are reserved for ssh invocations the manager spawns
+(its ControlMaster, or each command in direct mode); a client sharing one would
+either fail to bind it or ride a listener that disappears with the manager's
+connection. Profiles, ``Include`` and ``Match`` blocks can add forwards or
+multiplexing that no partial reading of the configuration reveals, so the
+client's final command line is checked against the effective configuration
+OpenSSH itself resolves for it (``ssh -G``); see
+:mod:`ssh_manager.self_contained_launch`.
 
 Forwards the configuration itself declares keep their usual best-effort
 semantics, as with a plain ``ssh <alias>``: the client neither owns nor
@@ -20,14 +25,14 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
+import re
 
-_FORWARD_FLAGS = frozenset({"-L", "-R", "-D"})
-# -L and -D both bind a listener on this side; -R binds one on the far side.
-_NAMESPACES = {"-L": "local", "-D": "local", "-R": "remote"}
-_LABELS = {"local": "-L/-D", "remote": "-R"}
-_EFFECTIVE_NAMESPACES = {
-    "localforward": "local", "dynamicforward": "local", "remoteforward": "remote",
-}
+_FORWARD_KEYS = frozenset({"localforward", "remoteforward", "dynamicforward"})
+_LOOPBACK = r"(?:127\.0\.0\.1|\[::1\])"
+_PORT = r"[1-9][0-9]{0,4}"
+# ``[bind:]port:host:port`` -- the one forward form a self-contained client owns.
+_OWNED_SPEC = re.compile(rf"(?:{_LOOPBACK}:)?({_PORT}):{_LOOPBACK}:({_PORT})")
+_RESERVED_PORT = re.compile(r"[0-9]{1,5}")
 
 # ssh keeps the first value it obtains for each option and command-line
 # options precede every configuration file, Include and Match block, so these
@@ -55,96 +60,44 @@ _IF_PRESENT = {
 }
 
 
-def _fields(spec: str) -> list[tuple[str, bool]] | None:
-    """Split ``spec`` on colons without losing empty fields.
+def owned_forward_port(forward: str) -> int | None:
+    """The far-side TCP port a forward a self-contained client may own binds.
 
-    Each field is ``(text, bracketed)``; a bracketed field (``[::1]``) keeps its
-    colons and must end the spec or precede a colon. ``None`` for a malformed
-    spec, including backslash escapes, which OpenSSH would unescape.
+    ``forward`` is ``"-R <spec>"``, for example ``"-R 20417:127.0.0.1:9857"``,
+    with ``spec`` in the form ``[bind:]port:host:port``: ``bind`` (optional)
+    and ``host`` are ``127.0.0.1`` or ``[::1]`` and both ports are decimal
+    1..65535 without leading zeros. ``None`` for anything else.
     """
-    if "\\" in spec:
+    words = forward.split()
+    if len(words) != 2 or words[0] != "-R":
         return None
-    fields: list[tuple[str, bool]] = []
-    index = 0
-    while True:
-        if spec.startswith("[", index):
-            close = spec.find("]", index)
-            if close < 0:
-                return None
-            field, bracketed, index = spec[index + 1:close], True, close + 1
-            if index < len(spec) and spec[index] != ":":
-                return None
-        else:
-            colon = spec.find(":", index)
-            end = len(spec) if colon < 0 else colon
-            field, bracketed, index = spec[index:end], False, end
-            if "[" in field or "]" in field:
-                return None
-        fields.append((field, bracketed))
-        if index >= len(spec):
-            return fields
-        index += 1
-
-
-def _is_path(field: tuple[str, bool]) -> bool:
-    # OpenSSH reads any unbracketed field containing a slash as a socket path.
-    return not field[1] and "/" in field[0]
-
-
-def _port(field: tuple[str, bool]) -> str | None:
-    text = field[0]
-    if field[1] or not text.isascii() or not text.isdigit() or int(text) > 65535:
+    match = _OWNED_SPEC.fullmatch(words[1])
+    if match is None or max(int(match[1]), int(match[2])) > 65535:
         return None
-    return str(int(text))
+    return int(match[1])
 
 
-def _listen(field: tuple[str, bool]) -> str | None:
-    if _is_path(field):
-        return field[0]
-    return _port(field)
+def reserved_remote_ports(forwards: Iterable[str]) -> set[int]:
+    """Far-side TCP ports the connection's configured forwards may bind.
 
-
-def forward_listener(forward: str) -> tuple[str, str] | None:
-    """The ownership key -- ``(namespace, port or socket)`` -- a forward binds.
-
-    ``forward`` is ``"<flag> <spec>"``, for example ``"-R 9857:127.0.0.1:9857"``.
-    ``-L`` and ``-D`` share the ``"local"`` listener namespace and ``-R`` uses
-    ``"remote"``. The bind address is ignored, so every spelling of an address
-    (default, empty, ``localhost``, ``*``, ``0.0.0.0``, ``[::1]``) contends for
-    the same port. Every field is checked: ``None`` for any spec with an empty
-    or malformed required field.
+    Read conservatively for every ``-R`` form OpenSSH accepts: a decimal port
+    among the first two colon fields of the spec, after a leading bracketed
+    bind address, counts as reserved. Over-reading only refuses a request;
+    local (``-L``/``-D``) and far-side socket listeners never contend with a
+    far-side TCP port.
     """
-    flag, _, spec = forward.strip().partition(" ")
-    spec = spec.strip()
-    if flag not in _FORWARD_FLAGS or not spec or " " in spec:
-        return None
-    fields = _fields(spec)
-    if fields is None:
-        return None
-    dynamic = flag == "-D" or (
-        flag == "-R" and len(fields) <= 2 and not _is_path(fields[-1])
-    )
-    if dynamic:
-        # A dynamic (SOCKS) forward: ``[bind_address:]port``.
-        if len(fields) > 2:
-            return None
-        listen_fields = len(fields)
-    else:
-        connect = 1 if _is_path(fields[-1]) else 2
-        listen_fields = len(fields) - connect
-        if listen_fields not in (1, 2):
-            return None
-        if connect == 2 and (not fields[-2][0] or _port(fields[-1]) is None):
-            return None
-    listen_field = fields[listen_fields - 1]
-    if listen_fields == 2 and _is_path(listen_field):
-        return None
-    if listen_fields == 2 and _is_path(fields[0]):
-        return None
-    listen = _listen(listen_field)
-    if listen is None:
-        return None
-    return _NAMESPACES[flag], listen
+    reserved: set[int] = set()
+    for forward in forwards:
+        text = forward.strip()
+        if not text.startswith("-R"):
+            continue
+        spec = text[2:].strip()
+        if spec.startswith("["):
+            spec = spec.partition("]")[2]
+        for field in spec.split(":")[:2]:
+            if _RESERVED_PORT.fullmatch(field) and 0 < int(field) <= 65535:
+                reserved.add(int(field))
+    return reserved
 
 
 def owned_forward_args(
@@ -154,42 +107,28 @@ def owned_forward_args(
 ) -> list[str]:
     """Argv for ``requested`` forwards that a self-contained client owns alone.
 
-    Raises ``ValueError`` when a requested listener is reserved by the
-    connection's configured forwards or repeats an earlier request (``-L`` and
-    ``-D`` share one local listener namespace), or when a forward cannot be
-    parsed. Port 0 asks for a freshly allocated listener, so it never contends.
+    Raises ``ValueError`` for a forward outside the one supported form (see
+    :func:`owned_forward_port`), or when its far-side port is reserved by the
+    connection's configured forwards or repeats an earlier request.
     """
-    held = {
-        listener for listener in map(forward_listener, connection_forwards)
-        if listener is not None and listener[1] != "0"
-    }
+    held = reserved_remote_ports(connection_forwards)
     args: list[str] = []
     for fwd in requested:
-        listener = forward_listener(fwd)
-        if listener is None:
-            raise ValueError("Unsupported SSH forward specification")
-        if listener[1] != "0":
-            if listener in held:
-                raise ValueError(
-                    f"An SSH {_LABELS[listener[0]]} forward reuses a listener reserved "
-                    f"by the connection to {host} or an earlier request; a "
-                    "self-contained client needs its own"
-                )
-            held.add(listener)
-        args.extend(fwd.split(None, 1))
+        port = owned_forward_port(fwd)
+        if port is None:
+            raise ValueError(
+                "Unsupported SSH forward specification; a self-contained client "
+                "owns only loopback TCP remote forwards with explicit ports"
+            )
+        if port in held:
+            raise ValueError(
+                f"An SSH -R forward reuses a far-side port reserved by the "
+                f"connection to {host} or an earlier request; a self-contained "
+                "client needs its own"
+            )
+        held.add(port)
+        args.extend(fwd.split())
     return args
-
-
-def _effective_listen(value: str) -> str | None:
-    words = value.split()
-    if not words:
-        return None
-    fields = _fields(words[0])
-    if fields is None or len(fields) > 2:
-        return None
-    if len(fields) == 2 and _is_path(fields[1]):
-        return None
-    return _listen(fields[-1])
 
 
 @dataclass(frozen=True)
@@ -219,60 +158,75 @@ def _forward_settings(effective: Iterable[tuple[str, str]]) -> tuple[tuple[str, 
     """Every forward setting in ``ssh -G`` output, as a sorted multiset."""
     return tuple(sorted(
         (key, " ".join(value.split()))
-        for key, value in effective if key in _EFFECTIVE_NAMESPACES
+        for key, value in effective if key in _FORWARD_KEYS
     ))
 
 
-def _read(
-    host: str, effective: Iterable[tuple[str, str]],
-) -> tuple[dict[str, str], Counter[tuple[str, str]]]:
-    """``ssh -G`` output as folded values and bound listeners."""
+def _remote_tcp_port(host: str, value: str) -> int | None:
+    """The far-side TCP port an effective ``remoteforward`` binds, if any.
+
+    ``ssh -G`` prints its listener as ``port``, ``[bind]:port`` or a socket
+    path; ``None`` for a socket path.
+    """
+    words = value.split()
+    listen = words[0] if words else ""
+    if "/" in listen:
+        return None
+    port = listen.rpartition(":")[2]
+    if not _RESERVED_PORT.fullmatch(port) or int(port) > 65535:
+        raise ValueError(f"Unrecognised effective SSH remoteforward for {host}")
+    return int(port)
+
+
+@dataclass(frozen=True)
+class _Effective:
+    values: dict[str, str]
+    # Far-side TCP ports bound by effective remote forwards.
+    remote_ports: Counter[int]
+    # Every other effective forward: local, dynamic or to a far-side socket.
+    other_forwards: int
+
+
+def _read(host: str, effective: Iterable[tuple[str, str]]) -> _Effective:
+    """``ssh -G`` output as folded values and bound forwards."""
     values: dict[str, str] = {}
-    listeners: Counter[tuple[str, str]] = Counter()
-    dynamic: Counter[str] = Counter()
-    to_socket: Counter[str] = Counter()
+    remote_ports: Counter[int] = Counter()
+    other = 0
     for key, value in effective:
-        namespace = _EFFECTIVE_NAMESPACES.get(key)
-        if namespace is None:
+        if key not in _FORWARD_KEYS:
             values.setdefault(key, value.strip().casefold())
             continue
-        listen = _effective_listen(value)
-        if listen is None:
-            raise ValueError(f"Unrecognised effective SSH {key} for {host}")
-        listeners[(namespace, listen)] += 1
-        words = value.split()
-        if key == "dynamicforward":
-            dynamic[listen] += 1
-        elif key == "localforward" and len(words) > 1 and "/" in words[1]:
-            to_socket[listen] += 1
-    # ``ssh -G`` also prints each local forward to a socket path as a dynamic
-    # forward on the same listener; discount only those echoes.
-    for listen, count in to_socket.items():
-        listeners[("local", listen)] -= min(count, dynamic[listen])
-    return values, +listeners
+        port = _remote_tcp_port(host, value) if key == "remoteforward" else None
+        if port is None:
+            other += 1
+        else:
+            remote_ports[port] += 1
+    return _Effective(values, remote_ports, other)
 
 
-def _wanted(requested: Sequence[str]) -> Counter[tuple[str, str]]:
-    wanted: Counter[tuple[str, str]] = Counter()
+def _wanted(requested: Sequence[str]) -> Counter[int]:
+    wanted: Counter[int] = Counter()
     for fwd in requested:
-        listener = forward_listener(fwd)
-        if listener is None:
+        port = owned_forward_port(fwd)
+        if port is None:
             raise ValueError("Unsupported SSH forward specification")
-        wanted[listener] += 1
+        wanted[port] += 1
     return wanted
 
 
-def _refuse_contention(
-    host: str, declared: Counter[tuple[str, str]], wanted: Counter[tuple[str, str]],
-) -> None:
-    """Refuse a declared forward on a requested listener (port 0 never contends)."""
-    for namespace, listen in declared:
-        if listen != "0" and (namespace, listen) in wanted:
+def _declared(host: str, read: _Effective, wanted: Counter[int]) -> bool:
+    """Whether the configuration declares forwards beside ``wanted``.
+
+    Refuses a declared forward on a requested far-side port.
+    """
+    for port, count in read.remote_ports.items():
+        if port in wanted and count > wanted[port]:
             raise ValueError(
                 f"A forward the SSH configuration for {host} declares contends for "
-                f"a requested {_LABELS[namespace]} listener; a self-contained client "
-                "must own every listener it relies on"
+                "a requested -R port; a self-contained client must own every "
+                "listener it relies on"
             )
+    return bool(read.other_forwards or read.remote_ports - wanted)
 
 
 def plan_forwarding(
@@ -290,13 +244,13 @@ def plan_forwarding(
     - Declared, none requested: the declared forwards run exactly as
       configured, best-effort and unowned, as with a plain ``ssh <alias>``;
       the client does not end when one fails.
-    - Declared and requested on distinct listeners (``-L``/``-D`` share the
-      local namespace, ``-R`` uses the remote one, port 0 never contends):
-      both are kept, and ``ExitOnForwardFailure`` is left to the configuration,
-      so a requested forward that fails to bind surfaces later (for example as
-      a failed credential request), not at launch. Requested forwards remain
-      owned and reserved. A declared forward on a requested listener is
-      refused.
+    - Declared and requested, with no declared remote forward on a requested
+      far-side TCP port (declared local, dynamic and far-side socket forwards
+      never contend): both are kept, and ``ExitOnForwardFailure`` is left to
+      the configuration, so a requested forward that fails to bind surfaces
+      later (for example as a failed credential request), not at launch.
+      Requested forwards remain owned and reserved. A declared forward on a
+      requested port is refused.
     - ``ClearAllForwardings=yes``: kept as configured when nothing is
       requested; refused otherwise, because the client could not keep the
       forwards it needs.
@@ -304,20 +258,18 @@ def plan_forwarding(
     Raises ``ValueError`` without echoing configuration values.
     """
     effective = tuple(effective)
-    values, listeners = _read(host, effective)
+    read = _read(host, effective)
     forwards = _forward_settings(effective)
     wanted = _wanted(requested)
-    if values.get("clearallforwardings") == "yes":
+    if read.values.get("clearallforwardings") == "yes":
         if wanted:
             raise ValueError(
                 f"The SSH configuration for {host} clears all forwarding; a "
                 "self-contained client cannot keep the forwards it needs"
             )
         return ForwardingPlan(_FAIL_LOUD, clears=True, forwards=forwards)
-    declared = listeners - wanted
-    if not declared:
+    if not _declared(host, read, wanted):
         return replace(STRICT, forwards=forwards)
-    _refuse_contention(host, declared, wanted)
     return ForwardingPlan(_KEEP_FORWARDS, profile_forwards=True, forwards=forwards)
 
 
@@ -332,56 +284,52 @@ def check_effective_launch(
 
     ``effective`` is ``ssh -G`` output for the client's final command line.
     The client must not multiplex, must stay a foreground stdio session and
-    must bind every ``requested`` listener. Under ``plan`` (from
+    must bind every ``requested`` far-side port. Under ``plan`` (from
     :func:`plan_forwarding`) it must also keep its forwards and exit when one
-    fails, and bind no other listener -- unless the plan keeps the
+    fails, and bind no other forward -- unless the plan keeps the
     configuration's own forwards, which must then still be present and must
-    not contend for a requested listener, or keeps the configuration's
-    clearing of all forwarding. A plan made from a resolution must see exactly
-    the same forward settings again. Raises ``ValueError`` without echoing
+    not contend for a requested port, or keeps the configuration's clearing
+    of all forwarding. A plan made from a resolution must see exactly the same
+    forward settings again. Raises ``ValueError`` without echoing
     configuration values.
     """
     effective = tuple(effective)
-    values, listeners = _read(host, effective)
+    read = _read(host, effective)
     required = dict(_REQUIRED)
     if plan.profile_forwards:
         required["exitonforwardfailure"] = _ANY
     if plan.clears:
         required["clearallforwardings"] = frozenset({"yes"})
     for key, allowed in required.items():
-        if key not in values:
+        if key not in read.values:
             raise ValueError(
                 f"The effective SSH configuration for {host} leaves {key} unset; "
                 f"a self-contained client needs {' or '.join(sorted(allowed))}"
             )
     for key, allowed in (*required.items(), *_IF_PRESENT.items()):
-        if key in values and values[key] not in allowed:
+        if key in read.values and read.values[key] not in allowed:
             raise ValueError(
                 f"The effective SSH configuration for {host} sets {key} to a value "
                 f"a self-contained client cannot use; it needs "
                 f"{' or '.join(sorted(allowed))}"
             )
     wanted = _wanted(requested)
-    extra, missing = listeners - wanted, wanted - listeners
-    if plan.profile_forwards and not missing:
-        if not extra:
-            # The forwards that relaxed the plan are gone on a second resolution.
-            raise ValueError(
-                f"The effective SSH configuration for {host} resolved its own "
-                "forwards inconsistently; a self-contained client cannot rely on it"
-            )
-        _refuse_contention(host, extra, wanted)
-    elif extra or missing:
-        detail = "; ".join(
-            f"{label} {_LABELS[namespace]} "
-            f"{'socket' if '/' in listen else listen}"
-            for label, found in (("unrequested", extra), ("missing", missing))
-            for namespace, listen in sorted(found.elements())
-        )
+    missing = wanted - read.remote_ports
+    if missing:
+        # Requested ports are the caller's own values, never configuration.
+        detail = ", ".join(f"-R {port}" for port in sorted(missing.elements()))
         raise ValueError(
-            f"The effective SSH configuration for {host} does not bind exactly "
-            f"the requested forwards ({detail}); a self-contained client must "
-            "own every listener it binds"
+            f"The effective SSH configuration for {host} does not bind every "
+            f"requested forward (missing {detail}); a self-contained client must "
+            "own every listener it relies on"
+        )
+    declared = _declared(host, read, wanted)
+    if declared != plan.profile_forwards:
+        raise ValueError(
+            f"The effective SSH configuration for {host} "
+            + ("binds forwards that were not requested"
+               if declared else "resolved its own forwards inconsistently")
+            + "; a self-contained client cannot rely on it"
         )
     if plan.forwards is not None and _forward_settings(effective) != plan.forwards:
         raise ValueError(
