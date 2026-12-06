@@ -78,6 +78,15 @@ function fakeGithub(state) {
         return { data: { content: Buffer.from("* @alice @bob\n").toString("base64"), encoding: "base64" } };
       },
       createCommitStatus: async (args) => { calls.statuses.push(args); return { data: { id: calls.statuses.length } }; },
+      // Like GitHub, the latest status per context, newest first and paged;
+      // `state.statuses` holds statuses from earlier runs, newest first.
+      getCombinedStatusForRef: async ({ ref, per_page, page }) => {
+        const latest = new Map();
+        for (const status of [...calls.statuses].reverse().concat(state.statuses || [])) {
+          if ((status.sha || ref) === ref && !latest.has(status.context)) latest.set(status.context, status);
+        }
+        return { data: { statuses: [...latest.values()].slice((page - 1) * per_page, page * per_page) } };
+      },
     },
     checks: {
       listForRef: async ({ ref, check_name }) => ({ data: { check_runs: (state.legacy || [])
@@ -103,9 +112,60 @@ test("publishHead publishes a pending status, then the decision, on the head com
   for (const status of calls.statuses) {
     assert.equal(status.sha, HEAD);
     assert.equal(status.context, gate.CONTEXT);
-    assert.equal(status.target_url, "https://github.com/o/r/actions/runs/1");
+    assert.match(status.target_url, /^https:\/\/github\.com\/o\/r\/actions\/runs\/1#/);
     assert.ok(status.description.length <= 140);
   }
+});
+
+const RUN = "https://github.com/o/r/actions/runs/1";
+const urls = (calls) => calls.statuses.map((status) => status.target_url);
+const submitted = (login, state, at, id) => ({ ...review(login, state), submitted_at: at, id });
+
+test("statuses record the newest review read, or which incomplete attempt they are", async () => {
+  const reviews = [submitted("alice", "COMMENTED", "2026-12-06T05:30:00Z", 21),
+    submitted("Copilot", "COMMENTED", "2026-12-06T05:40:00Z", 23), review("bob", "PENDING"),
+    submitted("alice", "APPROVED", "2026-12-06T05:40:00Z", 22)];
+  const approved = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD, reviews }] });
+  await gate.publishHead({ github: approved.github, context, core, headSha: HEAD });
+  assert.deepEqual(urls(approved.calls),
+    [`${RUN}#incomplete=1`, `${RUN}#reviews-through=2026-12-06T05:40:00.000Z&read=22,23`]);
+
+  const unreviewed = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
+  await gate.publishHead({ github: unreviewed.github, context, core, headSha: HEAD });
+  assert.equal(final(unreviewed.calls).target_url, `${RUN}#reviews-through=none`);
+
+  // Consecutive incomplete attempts count up; a completed decision resets them.
+  const failing = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
+    statuses: [{ context: "other", target_url: `${RUN}#incomplete=4` },
+      { context: gate.CONTEXT, target_url: `${RUN}#incomplete=2` }],
+    onRead: () => { throw new Error("API unavailable"); } });
+  await assert.rejects(gate.publishHead({ github: failing.github, context, core, headSha: HEAD }), /API unavailable/);
+  assert.deepEqual(urls(failing.calls), [`${RUN}#incomplete=3`, `${RUN}#incomplete=3`]);
+  await assert.rejects(gate.publishHead({ github: failing.github, context, core, headSha: HEAD }), /API unavailable/);
+  assert.equal(final(failing.calls).target_url, `${RUN}#incomplete=4`);
+
+  // The count survives other contexts pushing this one onto a later page.
+  const others = Array.from({ length: 100 }, (_, i) => ({ context: `other-${i}`, target_url: RUN }));
+  const paged = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
+    statuses: [...others, { context: gate.CONTEXT, target_url: `${RUN}#incomplete=5` }] });
+  await gate.publishHead({ github: paged.github, context, core, headSha: HEAD });
+  assert.equal(paged.calls.statuses[0].target_url, `${RUN}#incomplete=6`);
+
+  const reset = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
+    statuses: [{ context: gate.CONTEXT, target_url: `${RUN}#reviews-through=none` }] });
+  await gate.publishHead({ github: reset.github, context, core, headSha: HEAD });
+  assert.equal(reset.calls.statuses[0].target_url, `${RUN}#incomplete=1`);
+});
+
+test("an unreadable attempt count still fails closed as a first incomplete attempt", async () => {
+  const unreadable = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
+  unreadable.github.rest.repos.getCombinedStatusForRef = async () => { throw new Error("statuses unreadable"); };
+  const warnings = [];
+  await gate.publishHead({ github: unreadable.github, context, core: { info() {}, warning: (m) => warnings.push(m) },
+    headSha: HEAD });
+  assert.deepEqual(states(unreadable.calls), ["pending", "failure"]);
+  assert.equal(unreadable.calls.statuses[0].target_url, `${RUN}#incomplete=1`);
+  assert.match(warnings[0], /statuses unreadable/);
 });
 
 test("publishHead succeeds on a current-head Maintainer approval and ignores other heads", async () => {
@@ -181,6 +241,7 @@ test("a final write whose response is lost is superseded by a failure before ret
   await assert.rejects(gate.publishHead({ github, context, core, headSha: HEAD }), /response lost/);
   assert.deepEqual(states(calls), ["pending", "success", "failure"]);
   assert.match(final(calls).description, /could not be confirmed/);
+  assert.equal(final(calls).target_url, `${RUN}#incomplete=1`);
 });
 
 const legacyRun = (id, overrides = {}) => ({
@@ -257,6 +318,7 @@ test("a head no open PR uses any more fails rather than keeping an earlier succe
   assert.equal(await gate.publishHead({ github, context, core, headSha: HEAD }), null);
   assert.deepEqual(states(calls), ["pending", "failure"]);
   assert.match(final(calls).description, /No open dev pull request/);
+  assert.equal(final(calls).target_url, `${RUN}#reviews-through=none`);
   await assert.rejects(gate.publishHead({ github, context, core, headSha: "not-a-sha" }), /Invalid head/);
 });
 
@@ -280,4 +342,88 @@ test("legacy check-run repair reads every page of check runs", async () => {
   assert.deepEqual(updated, [230]);
   assert.equal(repaired, 1);
   assert.equal(invoked, 4);
+});
+
+test("a scheduled run catches up only collaborator heads with a review newer than their status", async () => {
+  const OTHER = "c".repeat(40);
+  const NEW = "d".repeat(40);
+  const node = (head, reviews, statusAt, oid = head, authorAssociation = "COLLABORATOR") => ({
+    headRefOid: head,
+    authorAssociation,
+    reviews: { nodes: reviews.map((submittedAt) => ({ submittedAt })) },
+    commits: { nodes: [{ commit: { oid, status: statusAt === undefined ? null :
+      { context: statusAt && { createdAt: statusAt } } } }] },
+  });
+  const pages = [
+    { pageInfo: { hasNextPage: true, endCursor: "p2" }, nodes: [
+      // Copilot reviewed after the last evaluation (its own signal was held).
+      node(HEAD, ["2026-12-06T05:00:00Z", "2026-12-06T05:56:17Z"], "2026-12-06T05:40:00Z", HEAD, "OWNER"),
+      // An outsider's PR is never caught up, even when stale.
+      node("f".repeat(40), ["2026-12-06T07:00:00Z"], "2026-12-06T05:00:00Z", "f".repeat(40), "NONE"),
+      node("0".repeat(40), [], undefined, "0".repeat(40), "CONTRIBUTOR"),
+      // Already evaluated after its newest review; an unsubmitted review is ignored.
+      node(OLD, ["2026-12-06T05:00:00Z", null], "2026-12-06T05:10:00Z"),
+    ] },
+    { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [
+      node(OTHER, [], undefined),                     // never evaluated
+      node(NEW, [], null),                            // no maintainer-approval status yet
+      node(HEAD, [], "2026-12-06T06:00:00Z"),         // shares a selected head
+      node("e".repeat(40), ["2026-12-06T07:00:00Z"], "2026-12-06T05:00:00Z", OLD), // head moved
+    ] },
+  ];
+  const queries = [];
+  const github = { graphql: async (query, vars) => {
+    queries.push(vars);
+    assert.match(query, /context\(name: "maintainer-approval"\)/);
+    return { repository: { pullRequests: pages[queries.length - 1] } };
+  } };
+  const schedule = { ...context, eventName: "schedule", payload: {} };
+  assert.deepEqual(await gate.resolveHeads({ github, context: schedule }), [HEAD, OTHER, NEW].sort());
+  assert.deepEqual(queries, [
+    { owner: "o", repo: "r", base: "dev", cursor: null },
+    { owner: "o", repo: "r", base: "dev", cursor: "p2" },
+  ]);
+});
+
+test("catch-up re-reads reviews missed by the last read and retries incomplete statuses with backoff", async () => {
+  const now = Date.parse("2026-12-06T12:00:00Z");
+  const minutesAgo = (m) => new Date(now - m * 60000).toISOString();
+  const sha = (n) => n.toString(16).repeat(40);
+  const node = (head, reviews, createdAt, fragment) => ({
+    headRefOid: head, authorAssociation: "COLLABORATOR",
+    reviews: { nodes: reviews.map((review) => Array.isArray(review) ?
+      { submittedAt: review[0], databaseId: review[1] } : { submittedAt: review, databaseId: 1 }) },
+    commits: { nodes: [{ commit: { oid: head, status: { context: { createdAt,
+      targetUrl: `${RUN}${fragment === undefined ? "" : "#" + fragment}` } } } }] },
+  });
+  const nodes = [
+    // Landed after the final read but before the final write.
+    node(sha(1), [minutesAgo(31)], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=1`),
+    node(sha(2), [minutesAgo(32)], minutesAgo(30), `reviews-through=${minutesAgo(32)}&read=1`),
+    node(sha(3), [minutesAgo(32)], minutesAgo(30), "reviews-through=none"),
+    // Submitted in the same second as a review that was read, but not read itself.
+    // Review IDs exceed 32 bits; GraphQL returns fullDatabaseId as a string.
+    node(sha(12), [[minutesAgo(32), "6209732912"], [minutesAgo(32), "6209732913"]], minutesAgo(30),
+      `reviews-through=${minutesAgo(32)}&read=6209732912`),
+    node(sha(13), [[minutesAgo(32), "6209732912"], [minutesAgo(32), "6209732913"]], minutesAgo(30),
+      `reviews-through=${minutesAgo(32)}&read=6209732912,6209732913`),
+    // A killed job's pending status, or an error's failure: 10, 20, 40... minutes apart.
+    node(sha(4), [], minutesAgo(10), "incomplete=1"),
+    node(sha(5), [], minutesAgo(9), "incomplete=1"),
+    node(sha(6), [], minutesAgo(39), "incomplete=3"),
+    node(sha(7), [], minutesAgo(40), "incomplete=3"),
+    // Retries stop after the sixth attempt, but a newer review still selects.
+    node(sha(8), [], minutesAgo(1000), "incomplete=6"),
+    node(sha(9), [minutesAgo(5)], minutesAgo(1000), "incomplete=6"),
+    // Statuses published before the markers fall back to their own time.
+    node(sha(10), [minutesAgo(31)], minutesAgo(30)),
+    node(sha(11), [minutesAgo(29)], minutesAgo(30)),
+  ];
+  const github = { graphql: async (query) => {
+    assert.match(query, /createdAt targetUrl/);
+    assert.match(query, /databaseId: fullDatabaseId/);
+    return { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes } } };
+  } };
+  assert.deepEqual(await gate.staleHeads({ github, context, now }),
+    [sha(1), sha(3), sha(4), sha(7), sha(9), sha(11), sha(12)].sort());
 });

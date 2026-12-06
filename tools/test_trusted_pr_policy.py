@@ -94,25 +94,34 @@ def step(job: dict[str, Any], name: str) -> dict[str, Any]:
     return next(s for s in job["steps"] if s.get("name") == name)
 
 
-def assert_coalesces_only_identical_signals(workflow: dict[Any, Any]) -> None:
+def assert_coalesces_only_identical_signals(
+    workflow: dict[Any, Any], schedule: bool = False,
+) -> None:
     # Queued runs coalesce only when the signal's head, PR numbers and run-name
-    # hint (its whole selection) match; running jobs and other triggers never do.
+    # hint (its whole selection) match, or when both are scheduled catch-ups;
+    # running jobs and other triggers never coalesce.
     group = " ".join(workflow["concurrency"]["group"].split())
     assert workflow["concurrency"]["cancel-in-progress"] is False
+    scheduled = (
+        "github.event_name == 'schedule' && format('{0}-schedule', github.workflow) || "
+        if schedule else ""
+    )
     assert group == (
         "${{ github.event_name == 'workflow_run' && format('{0}-signal-{1}-{2}-{3}', "
         "github.workflow, github.event.workflow_run.head_sha, "
         "join(github.event.workflow_run.pull_requests.*.number, ','), "
-        "github.event.workflow_run.display_title) || format('{0}-run-{1}', "
+        "github.event.workflow_run.display_title) || " + scheduled + "format('{0}-run-{1}', "
         "github.workflow, github.run_id) }}"
     )
 
 
-def test_maintainer_approval_coalesces_only_identical_signals() -> None:
+def test_maintainer_approval_coalesces_signals_and_catches_up_on_a_schedule() -> None:
     approval = yaml.safe_load(
         (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
     )
-    assert_coalesces_only_identical_signals(approval)
+    assert_coalesces_only_identical_signals(approval, schedule=True)
+    triggers = approval["on"] if "on" in approval else approval[True]
+    assert triggers["schedule"] == [{"cron": "*/5 * * * *"}]
     job_groups = [
         job["concurrency"]["group"] for job in approval["jobs"].values() if "concurrency" in job
     ]
@@ -135,7 +144,7 @@ def test_signal_coalescing_keys_cover_every_selection_input() -> None:
 
 
 GUARD_STEP = "Check protected-path changes are submitted by the repo owner"
-STATUS_STEP = "Determine collaborator / Maintainer status"
+STATUS_STEP = "Determine collaborator status"
 REQUEST_STEP = "Request Copilot review as a licensed Maintainer account"
 
 
@@ -162,7 +171,7 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
         "cancel-in-progress": False,
     }
     review = jobs["request-review"]
-    assert review["name"] == "request-review-if-maintainer (#${{ matrix.pr.number }})"
+    assert review["name"] == "request-review-if-collaborator (#${{ matrix.pr.number }})"
     assert review["needs"] == "resolve"
     assert review["if"] == (
         "github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'"
@@ -180,7 +189,7 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
                 assert item["with"]["persist-credentials"] is False
     assert all("checkout" not in item.get("uses", "") for item in review["steps"])
     request = step(review, REQUEST_STEP)
-    assert request["if"] == "steps.status.outputs.is_maintainer == 'true'"
+    assert request["if"] == "steps.status.outputs.is_collaborator == 'true'"
     assert request["with"]["github-token"] == "${{ secrets.MAINTAINER_REVIEW_PAT }}"
 
 
@@ -206,15 +215,15 @@ def test_ordinary_contribution_and_file_cap_preserve_admission(workflow: dict[st
 
 
 @pytest.mark.parametrize("author,collaborator,expected", [
-    ("owner", True, "true"), ("outsider", False, "false"),
-    ("contributor", True, "false"),
+    ("owner", True, "true"), ("contributor", True, "true"),
+    ("outsider", False, "false"),
 ])
-def test_review_billing_stays_limited_to_invited_maintainers(
+def test_automatic_review_reaches_collaborators_but_never_outsiders(
     workflow: dict[str, Any], author: str, collaborator: bool, expected: str,
 ) -> None:
     script = step(workflow["jobs"]["request-review"], STATUS_STEP)["with"]["script"]
     result = execute_script(script, author=author, collaborator=collaborator)
-    assert result["outputs"]["is_maintainer"] == expected
+    assert result["outputs"]["is_collaborator"] == expected
 
 
 def test_review_request_failure_reports_backoff_and_fails_the_step(workflow: dict[str, Any]) -> None:
