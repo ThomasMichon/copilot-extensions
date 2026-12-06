@@ -1,0 +1,9 @@
+{
+  "comment": "Reuse bounded packed-ref parsing by exact freshly read content while preserving read errors and caller isolation.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
