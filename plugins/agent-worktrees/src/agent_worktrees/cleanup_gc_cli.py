@@ -186,22 +186,6 @@ class RevalidationResult:
     reaped: bool = False
 
 
-def _prepare_retired_checks(yaml_path: Path, repo: cfg.RepoConfig) -> None:
-    """Warm the retired-checkout namespace and Git inventories outside the
-    record lock, only for a record outside today's root; the checks under the
-    lock still verify each fingerprint before relying on the warm copy."""
-    try:
-        record = tracking.load_record(yaml_path)
-        if Path(record.worktree_path).parent == Path(repo.worktree_root).expanduser():
-            return
-        from . import retained_checkout
-        from .execution_spaces import project_record_config
-
-        retained_checkout.prepare(project_record_config(record))
-    except Exception:
-        return
-
-
 def _revalidate_cleanup_safety(
     wt_id: str,
     *,
@@ -277,25 +261,13 @@ def _revalidate_cleanup_safety(
     def _fresh_liveness(latest: tracking.WorktreeRecord) -> tuple[
         git_ops.WorktreeStateInfo, set[str], sessions.SessionContext
     ]:
-        from .execution_spaces import require_cleanup_identity
-        # Paired members stay on the receipt-backed joint cleanup path.
-        retired = require_cleanup_identity(latest, repo.anchor) and not (
-            any((latest.pair_id, latest.pair_role, latest.pair_ref, latest.pair_kind))
-            and not (latest.pair_kind == "anchor" and latest.pair_role == "harness")
-        )
+        from .retained_checkout import record_only_state
+
+        retired_info = record_only_state(latest, repo.anchor)
         session_ctx = sessions.scan_sessions_fast([latest])
         active_paths = _build_active_paths([latest], session_ctx, copilot_only=False)
-        if retired:
-            # Admission proved the original checkout retired: anything that
-            # appears at the path afterwards is a replacement, which the
-            # reaper's record-only path defers on rather than deleting.
-            fresh_info = git_ops.WorktreeStateInfo(
-                state=(
-                    git_ops.WorktreeState.COMPLETED if latest.status == "finalized"
-                    else git_ops.WorktreeState.GONE
-                ),
-                retired_checkout=True,
-            )
+        if retired_info is not None:
+            fresh_info = retired_info
         elif latest.worktree_path and Path(latest.worktree_path).exists():
             fresh_info = git_ops.classify_worktree(
                 latest.worktree_path,
@@ -307,13 +279,9 @@ def _revalidate_cleanup_safety(
             )
             fresh_info = _apply_tracking_override(latest, fresh_info)
         elif latest.status == "finalized":
-            fresh_info = git_ops.WorktreeStateInfo(
-                state=git_ops.WorktreeState.COMPLETED, retired_checkout=retired,
-            )
+            fresh_info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
         else:
-            fresh_info = git_ops.WorktreeStateInfo(
-                state=git_ops.WorktreeState.GONE, retired_checkout=retired,
-            )
+            fresh_info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.GONE)
         return fresh_info, active_paths, session_ctx
 
     def _do_reap(
@@ -329,7 +297,9 @@ def _revalidate_cleanup_safety(
             latest, fresh_info, failures=failures, warnings=warnings, reaped=reap is not None,
         )
 
-    _prepare_retired_checks(yaml_path, repo)
+    from .retained_checkout import prepare_record
+
+    prepare_record(yaml_path, repo)
     try:
         from . import worktree_lifecycle
 
