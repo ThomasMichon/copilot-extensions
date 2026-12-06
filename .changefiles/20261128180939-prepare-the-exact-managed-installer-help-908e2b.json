@@ -1,9 +1,0 @@
-{
-  "comment": "Prepare the exact managed installer helper before early source reads without ambient Python fallback",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}
