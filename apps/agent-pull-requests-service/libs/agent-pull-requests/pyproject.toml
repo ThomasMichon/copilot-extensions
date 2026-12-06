@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+exclude-newer = "7 days"
+
+[project]
+name = "agent-pull-requests"
+version = "0.5.8-dev1"
+description = "Cross-repository pull-request CLI with agent-worktrees-mediated GitHub auth."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Thomas Michon" }
+]
+dependencies = [
+    "agent-pr-filters",
+    "agent-update-driver",
+    "agent-work-coalescing-singleton",
+    "agent-procutil",
+    "agent-single-instance-lease",
+    "agent-zdd",
+    "agent-update-driver",
+]
+
+[tool.uv.sources]
+"agent-pr-filters" = { "path" = "../pr-filters" }
+"agent-update-driver" = { "path" = "../update-driver" }
+"agent-work-coalescing-singleton" = { "path" = "../work-coalescing-singleton" }
+"agent-procutil" = { "path" = "../agent-procutil" }
+"agent-single-instance-lease" = { "path" = "../single-instance-lease" }
+"agent-zdd" = { "path" = "../zdd" }
+"fleet-manager" = { "path" = "../fleet-manager" }
+
+[project.optional-dependencies]
+fleet = ["fleet-manager[service-gateway]>=0.1.0.dev1"]
+dev = [
+    "pytest>=9.1.1",
+    "agent-pull-requests[fleet]",
+    "pyyaml>=6.0.3",
+]
+
+[project.scripts]
+agent-pull-requests = "agent_pull_requests.__main__:main"
+
+[tool.copilot-extensions.application]
+setup = []
+start = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "S", "B", "A", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "guard: fast structural and contract checks",
+]

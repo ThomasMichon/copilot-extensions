@@ -1,0 +1,3 @@
+include _standalone_runtime_build.py
+include _build_runtime_resource.py
+recursive-include src *

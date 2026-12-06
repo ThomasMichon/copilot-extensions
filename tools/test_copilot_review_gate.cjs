@@ -267,8 +267,8 @@ test("invalid or future timeline state fails before write", async () => {
 
 test("workflow preserves author trust and per-PR serialization", () => {
   assert.match(workflow, /repos\.checkCollaborator/);
-  assert.match(workflow, /CODEOWNERS/);
-  assert.match(workflow, /steps\.status\.outputs\.is_maintainer == 'true'/);
+  assert.match(workflow, /steps\.status\.outputs\.is_collaborator == 'true'/);
+  assert.doesNotMatch(workflow, /is_maintainer/);
   assert.match(workflow, /cancel-in-progress: false/);
   assert.match(workflow, /group: copilot-review-request-.*matrix\.pr\.number/);
   assert.match(workflow, /REVIEW_READ_TOKEN: \$\{\{ github\.token \}\}/);

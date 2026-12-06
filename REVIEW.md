@@ -3,9 +3,8 @@
 This file is read by GitHub Copilot code review specifically (this repo's
 The review job in `.github/workflows/workflow-lockdown-guard.yml` requests it,
 non-blocking, on
-every PR targeting `dev` authored by a Maintainer (see CONTRIBUTING.md's
-"Contribution flow" for why the automatic request is Maintainer-only, not
-"any invited collaborator") — see CONTRIBUTING.md's "Contribution flow" for
+every PR targeting `dev` authored by an invited collaborator (a Maintainer or
+Contributor; outsiders get no automatic request) — see CONTRIBUTING.md's "Contribution flow" for
 why the ruleset-native `copilot_code_review` auto-review rule was removed
 instead of used;
 `main`'s ruleset never requests Copilot review at all, since only the
