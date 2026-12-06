@@ -195,7 +195,7 @@ def test_predelete_fails_closed_when_git_ignored_enumeration_fails(
     repo = _repo(tmp_path / "repo")
     env = _venv(repo / ".test-venvs" / "env")
     monkeypatch.setattr(
-        venv_reclaim.git_ops, "git",
+        git_ops, "git",
         lambda *a, **k: SimpleNamespace(returncode=128, stdout="", stderr="fatal"),
     )
     blocker = venv_reclaim.predelete_blocker(repo)
