@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
+import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -96,27 +99,39 @@ class AdmissionRunner:
         timer: dict[str, str] | None = None,
         after_query: Callable[[str], None] | None = None,
         manager_output: str | None = None,
+        loaded: bool = True,
     ) -> None:
         self.home = home
         self.service = service or {}
         self.timer = timer or {}
         self.after_query = after_query
         self.manager_output = manager_output
+        self.loaded = loaded
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: list[str], *, timeout: int = 300) -> AdmissionOutcome:
-        assert argv[:3] == ["systemctl", "--user", "show"] and timeout == 30
-        if argv[3:] == ["--property=UnitPath", "--value"]:
+        assert timeout == 30
+        if argv[0] == "busctl":
+            assert argv == [
+                "busctl", "--user", "--json=short", "--no-pager", "--timeout=25",
+                "--auto-start=no", "--allow-interactive-authorization=no", "call",
+                "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                "org.freedesktop.DBus.Properties", "Get", "ss",
+                "org.freedesktop.systemd1.Manager", "UnitPath",
+            ]
             self.calls.append(argv)
             output = (
-                str(Tasks._linux_unit_dir(self.home))
+                json.dumps({"type": "v", "data": [
+                    {"type": "as", "data": [str(Tasks._linux_unit_dir(self.home))]},
+                ]})
                 if self.manager_output is None else self.manager_output
             )
             return AdmissionOutcome(argv, 0, output)
+        assert argv[:3] == ["systemctl", "--user", "show"]
         unit = argv[3]
         timer = unit.endswith(".timer")
         path = Tasks._linux_unit_dir(self.home) / unit
-        present = path.exists()
+        present = path.exists() and self.loaded
         values = {
             "LoadState": "loaded" if present else "not-found",
             "ActiveState": "active" if present and timer else "inactive",
@@ -136,7 +151,7 @@ class AdmissionRunner:
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize("present", ["neither", "service", "timer", "both"])
-def test_retirement_admits_idle_exact_or_absent_definitions(
+def test_retirement_admits_unloaded_exact_or_absent_definitions(
     tmp_path: Path, kind: str, present: str,
 ) -> None:
     body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
@@ -145,7 +160,7 @@ def test_retirement_admits_idle_exact_or_absent_definitions(
         service.unlink()
     if present in {"neither", "service"}:
         timer.unlink()
-    runner = AdmissionRunner(tmp_path)
+    runner = AdmissionRunner(tmp_path, loaded=False)
     proof = retirement.require_linux_retirement(kind, "sweep", home=tmp_path, runner=runner)
     proof.verify()
     assert not proof.mutated
@@ -181,14 +196,14 @@ def test_retirement_recognizes_definitions_before_scheduler_queries(
     assert runner.calls == []
 
 
-def test_failed_units_without_inflight_work_can_be_admitted(tmp_path: Path) -> None:
+def test_failed_loaded_units_still_need_effective_definition_ownership(tmp_path: Path) -> None:
     put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
     failed = {"ActiveState": "failed", "SubState": "failed"}
-    proof = retirement.require_linux_retirement(
-        "self", "sweep", home=tmp_path,
-        runner=AdmissionRunner(tmp_path, service=failed, timer=failed),
-    )
-    assert not proof.mutated
+    with pytest.raises(retirement.RetirementRefused, match="effective loaded"):
+        retirement.require_linux_retirement(
+            "self", "sweep", home=tmp_path,
+            runner=AdmissionRunner(tmp_path, service=failed, timer=failed),
+        )
 
 
 @pytest.mark.parametrize("changes", [
@@ -267,8 +282,74 @@ def test_retirement_requires_the_manager_to_search_the_selected_directory(
     put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
     with pytest.raises(retirement.RetirementRefused, match="manager.*scope"):
         retirement.require_linux_retirement(
-            "self", "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path, manager_output=paths),
+            "self", "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path, manager_output=json.dumps({
+                "type": "v", "data": [{"type": "as", "data": [paths] if paths else []}],
+            })),
         )
+
+
+@pytest.mark.parametrize("suffix", ["service", "timer"])
+def test_retirement_refuses_unproven_effective_loaded_definitions(
+    tmp_path: Path, suffix: str,
+) -> None:
+    paths = put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+    os.utime(paths[1 if suffix == "timer" else 0], (1, 1))
+    with pytest.raises(retirement.RetirementRefused, match="effective loaded"):
+        retirement.require_linux_retirement(
+            "self", "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path),
+        )
+
+
+def test_manager_search_scope_keeps_spaces_in_unrelated_entries(tmp_path: Path) -> None:
+    output = json.dumps({
+        "type": "v", "data": [{
+            "type": "as",
+            "data": ["/fixture/other directory", str(Tasks._linux_unit_dir(tmp_path))],
+        }],
+    })
+    proof = retirement.require_linux_retirement(
+        "self", "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path, manager_output=output),
+    )
+    assert not proof.mutated
+
+
+def test_manager_search_scope_preserves_the_selected_directory_with_spaces(tmp_path: Path) -> None:
+    home = tmp_path / "home with spaces"
+    home.mkdir()
+    proof = retirement.require_linux_retirement(
+        "self", "sweep", home=home, runner=AdmissionRunner(home),
+    )
+    assert not proof.mutated
+    assert list(home.iterdir()) == []
+
+
+@pytest.mark.parametrize("reply", [
+    {"type": "s", "data": "/fixture/units"},
+    {"type": "v", "data": [{"type": "s", "data": ["/fixture/units"]}]},
+    {"type": "v", "data": [{"type": "as", "data": [1]}]},
+])
+def test_manager_search_scope_requires_a_typed_string_array(
+    tmp_path: Path, reply: dict[str, Any],
+) -> None:
+    with pytest.raises(retirement.RetirementRefused, match="manager.*scope"):
+        retirement.require_linux_retirement(
+            "self", "sweep", home=tmp_path,
+            runner=AdmissionRunner(tmp_path, manager_output=json.dumps(reply)),
+        )
+
+
+@pytest.mark.parametrize("error", [
+    FileNotFoundError("fixture busctl unavailable"), subprocess.TimeoutExpired("busctl", 1),
+])
+def test_unavailable_typed_scope_reader_refuses_without_a_fallback(
+    tmp_path: Path, error: Exception,
+) -> None:
+    def unavailable(argv: list[str], *, timeout: int = 300) -> AdmissionOutcome:
+        assert argv[0] == "busctl" and timeout == 30
+        raise error
+
+    with pytest.raises(retirement.RetirementRefused, match="manager.*scope.*unavailable"):
+        retirement.require_linux_retirement("self", "sweep", home=tmp_path, runner=unavailable)
 
 
 @pytest.mark.parametrize("case", ["ok", "effective", "owner", "runtime", "bus", "unit_path", "platform"])
@@ -350,7 +431,7 @@ def test_retirement_live_lock_prevents_scheduler_queries(
 def test_retirement_returns_proof_that_still_detects_later_changes(tmp_path: Path) -> None:
     service, _ = put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
     proof = retirement.require_linux_retirement(
-        "self", "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path),
+        "self", "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path, loaded=False),
     )
     service.write_bytes(b"later foreign service")
     with pytest.raises(retirement.RetirementRefused, match="changed"):

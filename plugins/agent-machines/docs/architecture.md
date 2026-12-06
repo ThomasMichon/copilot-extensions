@@ -282,15 +282,24 @@ scope/activity queries. Before unit queries, the target home must belong to the
 caller's real/effective Linux account, runtime/bus selection must retain that
 account's ordinary user-manager transport without a `SYSTEMD_UNIT_PATH`
 override, and an observed manager `UnitPath` must include the selected unit
-directory. Unavailable or ambiguous scope refuses rather than becoming
+directory. A typed D-Bus string array preserves spaces in all search entries;
+the bounded `busctl` property read disables service activation and interactive
+authorization. Unavailable or ambiguous scope refuses rather than becoming
 `not-found` evidence from another manager.
 Exact-body recognition uses the same captured bytes as the returned
 proof, not an independent second snapshot. Loaded units must use the exact
 captured fragment, have no drop-ins and explicitly need no daemon reload;
 the helper never reloads systemd.
+Those metadata checks do not prove the effective loaded definition: systemd's
+reload flag can stay false after an older-timestamp file restoration.
+This helper therefore refuses every loaded service/timer, even when idle.
+Only observed unloaded/absent units can be admitted by this slice; effective
+loaded-definition binding remains a separate prerequisite before Linux loaded
+handover is enabled.
 Service jobs, main/control processes, retained cgroups and active lifecycle
-states refuse as busy. An active waiting timer is allowed, but queued or
-transitioning dispatch is not. File identity/bytes remain checked around the
+states refuse as busy. An active waiting timer is not a pending dispatch, but
+still faces the loaded-definition refusal; queued/transitioning dispatch is
+busy. File identity/bytes remain checked around the
 scope/activity queries, and directory selection is rechecked before returning the original
 `LinuxUnitProof`. That proof detects stale files, not scheduler ownership or an
 atomic inactivity guarantee. This helper remains unwired and performs no

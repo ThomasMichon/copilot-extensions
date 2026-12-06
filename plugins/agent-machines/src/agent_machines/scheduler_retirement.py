@@ -537,15 +537,34 @@ def _require_linux_manager_scope(
     directory: Path, *, home: Path | None, runner: SchedulerRunner,
 ) -> None:
     _require_linux_account(home if home is not None else Path.home())
-    result = runner(
-        ["systemctl", "--user", "show", "--property=UnitPath", "--value"], timeout=30,
-    )
+    try:
+        result = runner(
+            [
+                "busctl", "--user", "--json=short", "--no-pager", "--timeout=25",
+                "--auto-start=no", "--allow-interactive-authorization=no", "call",
+                "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                "org.freedesktop.DBus.Properties", "Get", "ss",
+                "org.freedesktop.systemd1.Manager", "UnitPath",
+            ],
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RetirementRefused("Linux user manager search scope is unavailable") from exc
     if result.returncode != 0 or len(result.stdout) > 65536:
         raise RetirementRefused("Linux user manager search scope cannot be verified")
-    directories = [Path(value) for value in result.stdout.split()]
+    try:
+        reply = json.loads(
+            result.stdout, object_pairs_hook=_lock_object, parse_constant=_lock_constant,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise RetirementRefused("Linux user manager search scope is not typed JSON") from exc
+    arguments = reply.get("data") if isinstance(reply, dict) and reply.get("type") == "v" else None
+    variant = arguments[0] if isinstance(arguments, list) and len(arguments) == 1 else None
+    paths = variant.get("data") if isinstance(variant, dict) and variant.get("type") == "as" else None
     if (
-        not directories or len(directories) > 128
-        or any(not path.is_absolute() for path in directories) or directory not in directories
+        not isinstance(paths, list) or not paths or len(paths) > 128
+        or any(not isinstance(value, str) or "\0" in value or not Path(value).is_absolute() for value in paths)
+        or directory not in [Path(value) for value in paths]
     ):
         raise RetirementRefused("Linux user manager does not search the selected unit scope")
 
@@ -558,7 +577,7 @@ def require_linux_retirement(
     home: Path | None,
     machine: str | None = None,
 ) -> LinuxUnitProof:
-    """Read definition/activity evidence and return stale-input checks, not mutation authority."""
+    """Admit only unloaded unit inputs; loaded-definition ownership remains unknown."""
     tasks = _retirement_tasks(kind)
     _require_idle_tier_lock(kind, tier, home)
     directory = _single_linux_unit_directory(tasks, home)
@@ -571,10 +590,12 @@ def require_linux_retirement(
     )
     _require_linux_manager_scope(directory, home=home, runner=runner)
     proof.verify()
+    loaded = False
     for suffix in ("service", "timer"):
         activity = query_unit_activity(f"{unit}.{suffix}", runner=runner)
         proof.verify()
         if activity.load_state == "loaded":
+            loaded = True
             expected = directory / f"{unit}.{suffix}"
             if (
                 activity.need_daemon_reload
@@ -595,6 +616,10 @@ def require_linux_retirement(
         raise RetirementRefused("legacy unit directory changed during inspection")
     _require_idle_tier_lock(kind, tier, home)
     proof.verify()
+    if loaded:
+        raise RetirementRefused(
+            "effective loaded unit definition cannot be verified; no scheduler mutation",
+        )
     return proof
 
 
