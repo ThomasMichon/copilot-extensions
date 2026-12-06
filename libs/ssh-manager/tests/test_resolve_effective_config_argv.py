@@ -1,0 +1,48 @@
+"""``resolve_effective_config`` adds ``-G`` itself and refuses a second one."""
+
+from __future__ import annotations
+
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from ssh_manager.config_sources import SSHProfileResolutionError, resolve_effective_config
+
+
+@pytest.mark.parametrize("argv", [
+    ["ssh", "-G", "host"],
+    ["ssh", "-NG", "host"],
+    ["ssh", "-o", "BatchMode=yes", "-G", "host"],
+    ["ssh", "-lalice", "-G", "host"],
+])
+def test_refuses_a_config_dump_option(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str],
+) -> None:
+    def spawn(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise AssertionError("ssh must not run")
+
+    monkeypatch.setattr(subprocess, "run", spawn)
+    with pytest.raises(SSHProfileResolutionError, match="already requests -G"):
+        resolve_effective_config(argv, env=None, timeout=1)
+
+
+@pytest.mark.parametrize("argv", [
+    ["ssh", "host", "grep", "-G", "x"],
+    ["ssh", "-o", "-G", "host"],
+    ["ssh", "-l", "-G", "host"],
+    ["ssh", "-p22", "host", "-G"],
+    ["ssh", "--", "-G"],
+])
+def test_ignores_option_values_and_the_remote_command(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str],
+) -> None:
+    seen: list[list[str]] = []
+
+    def spawn(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        seen.append(command)
+        return SimpleNamespace(returncode=0, stdout="hostname h\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", spawn)
+    assert resolve_effective_config(argv, env=None, timeout=1)
+    assert seen == [[argv[0], "-G", *argv[1:]]]

@@ -132,6 +132,31 @@ def _no_window_flags() -> int:
     return 0
 
 
+# ssh(1) options that take a value, either attached or as the next word.
+_SSH_VALUE_OPTIONS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
+
+
+def _requests_config_dump(options: Sequence[str]) -> bool:
+    """Whether the client options before the destination already include ``-G``.
+
+    Words after the destination belong to the remote command and are ignored,
+    as are option values (``-o``, ``-l`` and the like), so only an actual
+    ``-G`` flag, alone or combined (``-NG``), counts.
+    """
+    words = iter(options)
+    for word in words:
+        if word == "--" or not word.startswith("-") or word == "-":
+            return False
+        for index, flag in enumerate(word[1:], start=1):
+            if flag == "G":
+                return True
+            if flag in _SSH_VALUE_OPTIONS:
+                if index == len(word) - 1:
+                    next(words, None)
+                break
+    return False
+
+
 def resolve_effective_config(
     argv: Sequence[str],
     *,
@@ -148,6 +173,10 @@ def resolve_effective_config(
     """
     if not argv:
         raise SSHProfileResolutionError("No SSH client command line to resolve")
+    if _requests_config_dump(argv[1:]):
+        raise SSHProfileResolutionError(
+            "The SSH client command line to resolve already requests -G"
+        )
     proc = subprocess.run(
         [argv[0], "-G", *argv[1:]],
         stdin=subprocess.DEVNULL,

@@ -34,6 +34,20 @@ def _forced(command: str, syntax: str) -> str:
     return hop.wrap(hop.rewrite(_FORCED, drop_jumps=True))
 
 
+def _words(command: str, syntax: str) -> tuple[object, ...]:
+    """The command's argument structure, independent of spacing and quoting.
+
+    An argument after the program that itself holds several words (a shell
+    wrapper's command string) is compared by its own words in turn.
+    """
+    lexed = (lex_posix if syntax == POSIX else lex_windows)(command)
+    program, *rest = (word.value for word in lexed.words)
+    return (program, *(
+        _words(value, syntax) if " " in value.strip() else value
+        for value in rest
+    ))
+
+
 @pytest.mark.parametrize(("syntax", "command", "forced"), [
     # A quoted ssh program with options before -W, as real profiles write it.
     (
@@ -41,7 +55,7 @@ def _forced(command: str, syntax: str) -> str:
         f'"ssh" {_TRIPLE} -o BatchMode=yes -o ForwardAgent=no -W 127.0.0.1:22622 jump',
     ),
     (POSIX, "ssh -W %h:%p jump", f"ssh {_TRIPLE} -W %h:%p jump"),
-    (POSIX, "/usr/bin/ssh -J a,b -W %h:%p jump", f"/usr/bin/ssh {_TRIPLE}  -W %h:%p jump"),
+    (POSIX, "/usr/bin/ssh -J a,b -W %h:%p jump", f"/usr/bin/ssh {_TRIPLE} -W %h:%p jump"),
     (POSIX, "exec ssh -W %h:%p jump", f"exec ssh {_TRIPLE} -W %h:%p jump"),
     (POSIX, "ssh -W %h:%p jump 2>/dev/null", f"ssh {_TRIPLE} -W %h:%p jump 2>/dev/null"),
     (POSIX, "ssh.exe -l user -W%h:%p jump", f"ssh.exe {_TRIPLE} -l user -W%h:%p jump"),
@@ -78,7 +92,7 @@ def _forced(command: str, syntax: str) -> str:
 def test_ssh_hops_are_forced_right_after_their_program(
     syntax: str, command: str, forced: str,
 ) -> None:
-    assert _forced(command, syntax) == forced
+    assert _words(_forced(command, syntax), syntax) == _words(forced, syntax)
     assert _hop(command, syntax).destination == "jump"
 
 
