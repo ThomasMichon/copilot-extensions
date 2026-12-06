@@ -17,4 +17,4 @@ uv="$(ensure_uv "$bootstrap")"
 new_signed_venv "$uv" "$bootstrap/venv" 3.11
 # Paths are fixed by the owner; this is data, never an acquisition argv recipe.
 printf '%s\0' "$uv" >"$bootstrap/uv-path"
-sync -f -- "$bootstrap/uv-path"
+sync -- "$bootstrap/uv-path" "$bootstrap"

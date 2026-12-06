@@ -175,12 +175,15 @@ _native_foundation_write() {
         { _native_foundation_error 'encoded progress exceeds size bound'; return 1; }
     _native_foundation_validate || { _native_foundation_error 'invalid progress mutation'; return 1; }
     temporary="$(umask 077; mktemp -- "$root/.foundation-operation-XXXXXXXX.tmp")" || return 1
+    # Durability needs the new file and its directory entry, not every dirty page on the
+    # filesystem: sync FILE fsyncs only the named paths, while sync -f flushes the whole
+    # filesystem and can take minutes on a large busy volume while this lock is held.
     if ! printf '%s\n' "$__foundation_document" >"$temporary" ||
-        ! sync -f -- "$temporary" ||
+        ! sync -- "$temporary" ||
         ! assert_native_operation_lock "$root/execution.lock" ||
         ! _native_foundation_plain "$root" directory ||
         ! mv -T -- "$temporary" "$root/foundation-operation.json" ||
-        ! sync -f -- "$root"; then code=1; fi
+        ! sync -- "$root"; then code=1; fi
     if [[ -e "$temporary" ]]; then rm -- "$temporary" || return 1; fi
     [[ "$code" == 0 ]] || { _native_foundation_error 'progress persistence failed'; return 1; }
     __foundation_present=1
