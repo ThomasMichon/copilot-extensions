@@ -44,6 +44,9 @@ linux_only = pytest.mark.skipif(
     reason="the far-side stop reads Linux /proc identity",
 )
 
+# POSIX signal for fixture cleanup; the stop tests are Linux-only.
+_SIGKILL = int(getattr(signal, "SIGKILL", 9))
+
 NONCE = "this-launch"
 
 # A stand-in Session Host. argv: authority path, events path, nonce, lifetime,
@@ -200,8 +203,9 @@ class _Host:
 
     def kill(self) -> None:
         # Test cleanup only: the fixture owns this process group.
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(self.process.pid, signal.SIGKILL)
+        if sys.platform != "win32":
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.process.pid, signal.SIGKILL)
         self.process.wait(timeout=10)
         _wait_dead(self.child)
 
@@ -258,7 +262,7 @@ def test_a_session_member_outliving_the_host_stays_pending_on_every_retry(
         again = launch.stop()
         assert _alive(orphan), "the stop signals nothing itself"
     finally:
-        os.kill(orphan, signal.SIGKILL)
+        os.kill(orphan, _SIGKILL)
     _wait_dead(orphan)
 
     assert (first.gone, first.reason) == (False, "session members outlived the host")
