@@ -470,7 +470,7 @@ async def unbrokered_ssh_launch(
     env = _redirected_environment(config, environment)
     argv = list(args)
     proxy = config.proxy_command
-    explicit = {key.casefold() for key in config.extra_options}
+    explicit = {str(key).casefold() for key in config.extra_options}
     if proxy and not explicit & {"proxycommand", "proxyjump"}:
         argv[1:1] = ["-o", f"ProxyCommand={proxy}"]
     return argv, dict(env) if env is not None else None

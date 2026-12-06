@@ -66,7 +66,7 @@ def _token_label(token: str | None) -> str:
         return "(trailing '%')"
     if token.isascii() and token.isprintable() and not token.isspace():
         return f"'%{token}'"
-    return "(non-printable character after '%')"
+    return "(character after '%' not shown)"
 
 
 def expand_proxy_tokens(value: str, config: SSHConfig) -> str:

@@ -32,6 +32,7 @@ refused with :class:`ProxiedRouteUnsupportedError`; an explicit
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -47,6 +48,33 @@ from .forward_ownership import check_effective_launch, plan_forwarding
 from .proxy_jump import _MAX_JUMPS, _parse_jump, expand_proxy_tokens
 
 _RESOLVE_TIMEOUT_SECONDS = 15.0
+
+
+def cwd_independent(config: SSHConfig) -> SSHConfig:
+    """``config`` with relative ``-F`` and ``-i`` paths made absolute.
+
+    A self-contained command line is run later by another process, possibly
+    from another directory, so a relative path would name a different file
+    there than the one ``ssh -G`` verified. ``none`` is kept, as is an
+    identity file starting with ``~``, which OpenSSH expands itself; OpenSSH
+    reads a ``-F`` path literally, so a leading ``~`` there is relative.
+    """
+
+    def anchor(path: str | None, *, tilde: bool) -> str | None:
+        if path is None:
+            return None
+        text = os.fspath(path)
+        if text.casefold() == "none" or os.path.isabs(text):
+            return text
+        if tilde and text.startswith("~"):
+            return text
+        return os.path.abspath(text)
+
+    return dataclasses.replace(
+        config,
+        config_file=anchor(config.config_file, tilde=False),
+        identity_file=anchor(config.identity_file, tilde=True),
+    )
 
 
 class ProxiedRouteUnsupportedError(ValueError):

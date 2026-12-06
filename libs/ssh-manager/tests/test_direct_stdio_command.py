@@ -502,3 +502,39 @@ async def test_windows_programmatic_proxy_command_is_refused(
         await manager.direct_stdio_command("peer", "true")
     assert "relay" not in str(caught.value)
     assert isinstance(caught.value, ValueError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config_file", "identity_file", "expected"), [
+    ("conf/ssh_config", "keys/id", ("conf/ssh_config", "keys/id")),
+    ("~/ssh_config", "~/.ssh/id", ("~/ssh_config", None)),
+    ("none", None, (None, None)),
+])
+async def test_direct_command_anchors_relative_paths_to_the_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolver: _Resolver,
+    config_file: str, identity_file: str | None, expected: tuple[str | None, str | None],
+) -> None:
+    """The verified command line names the same files wherever it later runs."""
+    monkeypatch.chdir(tmp_path)
+    here = Path.cwd()
+    manager = _manager(tmp_path, config_file=config_file, identity_file=identity_file)
+    with _posix():
+        argv, _env = await manager.direct_stdio_command("peer", "copilot --acp")
+
+    want_f = str(here / expected[0]) if expected[0] else config_file
+    assert argv[argv.index("-F") + 1] == want_f
+    if identity_file is None:
+        assert "-i" not in argv
+    else:
+        want_i = str(here / expected[1]) if expected[1] else identity_file
+        assert argv[argv.index("-i") + 1] == want_i
+    # Every ``ssh -G`` check resolved the same files the returned argv names.
+    assert all(call[call.index("-F") + 1] == want_f for call, _env in resolver.calls)
+
+
+@pytest.mark.asyncio
+async def test_direct_command_tolerates_non_string_option_keys(tmp_path: Path) -> None:
+    manager = _manager(tmp_path, proxy_command="none", extra_options={42: "x"})
+    with _posix():
+        argv, _env = await manager.direct_stdio_command("peer", "copilot --acp")
+    assert "ProxyCommand=none" in argv and "42=x" in argv

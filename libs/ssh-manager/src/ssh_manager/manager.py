@@ -32,7 +32,7 @@ from .platform import (
 )
 from .process import PROCESS_CLEANUP_TIMEOUT, TERMINATE_GRACE, terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess
-from .self_contained_launch import self_contained_launch
+from .self_contained_launch import cwd_independent, self_contained_launch
 
 log = logging.getLogger("ssh-manager")
 
@@ -687,7 +687,9 @@ class ConnectionManager:
         the command never rides this manager's ControlMaster, so a separate
         owner such as a session host keeps it alive across
         :meth:`disconnect_all`. ``remote_cmd`` follows the destination after
-        ``--``, so OpenSSH never reads it as client options.
+        ``--``, so OpenSSH never reads it as client options. Relative ``-F``
+        and ``-i`` paths are made absolute (see
+        :func:`~ssh_manager.self_contained_launch.cwd_independent`).
 
         ``port_forwards`` is deliberately narrow: each must be a loopback TCP
         remote forward, ``-R [bind:]port:host:port`` with an optional
@@ -738,11 +740,12 @@ class ConnectionManager:
         # Checks the requests against the connection's reserved ports; the
         # launch adds them only after resolving the profile's own forwards.
         owned_forward_args(host, info.port_forwards, port_forwards)
-        args = self._base_ssh_args(info.config)
+        config = cwd_independent(info.config)
+        args = self._base_ssh_args(config)
         args[1:1] = MULTIPLEX_OFF_OPTIONS
-        args.extend(["--", info.config.ssh_target, remote_cmd])
+        args.extend(["--", config.ssh_target, remote_cmd])
         return await self_contained_launch(
-            host, args, info.config, info.env, port_forwards,
+            host, args, config, info.env, port_forwards,
             socket_dir=self._platform.socket_dir,
         )
 
