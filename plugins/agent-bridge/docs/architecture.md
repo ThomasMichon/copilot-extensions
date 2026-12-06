@@ -1301,6 +1301,11 @@ consecutive complete scans of `/proc` that find no live member of the Host's
 launch session and the same exited members, within a bounded number of quick
 scans. A process that vanishes between a scan's listing and its read makes
 that scan partial, because it may have forked a member the listing missed.
+So does a pid read back as a process that started no earlier than the
+listing: its start time (clock ticks since boot) is not below the
+`CLOCK_BOOTTIME` tick taken just before the listing, so the listed process may
+have exited and its pid been reused. A missing boot clock is unreadable
+evidence.
 A zombie counts as exited only when its `/proc/<pid>/task` lists no other
 thread: a thread-group leader that called `pthread_exit()` is a zombie while
 its other threads still run. An unreadable task list is unreadable evidence.

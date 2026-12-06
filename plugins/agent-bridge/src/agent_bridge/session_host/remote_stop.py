@@ -98,10 +98,14 @@ _AUTHORITY_OUTCOMES = frozenset({"kept", "retired", "superseded", "absent", "fai
 #: the same dead (zombie) members. A scan is complete only when the listing was
 #: read and every listed pid was then observed; a pid that vanished between the
 #: listing and its read may have forked a member the listing missed, so that
-#: scan proves nothing. A member forked after one scan's listing descends from
-#: a process that scan listed: that process was seen live (caught), seen dead
-#: (so a second scan finds the child it left, or the child dies and changes the
-#: dead set), or vanished (incomplete). Anything else is "members",
+#: scan proves nothing. A pid read back as a process that started no earlier
+#: than the listing (its start time, in clock ticks since boot, is not below
+#: the ``CLOCK_BOOTTIME`` tick taken just before ``listdir()``) is not provably
+#: the process listed: the listed one may have exited and its pid been reused,
+#: so that scan is incomplete too. A member forked after one scan's listing
+#: descends from a process that scan listed: that process was seen live
+#: (caught), seen dead (so a second scan finds the child it left, or the child
+#: dies and changes the dead set), or vanished or was replaced (incomplete). Anything else is "members",
 #: "unreadable" or, after the bounded attempts, "unsettled". The script never
 #: signals, so nothing is killed between scans. An unrelated process exiting
 #: mid-scan also makes that scan partial, so the budget is many quick scans.
@@ -109,12 +113,26 @@ CENSUS_SCANS = 40
 
 _CENSUS = "CENSUS_SCANS = %d\n" % CENSUS_SCANS + """
 
+def listing_mark():
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+        now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError, ValueError):
+        return None
+    if hz <= 0:
+        return None
+    return now * hz // 1000000000
+
+
 def census(leader):
     me = os.getpid()
     previous = None
     for attempt in range(CENSUS_SCANS):
         if attempt:
             time.sleep(0.02)
+        mark = listing_mark()
+        if mark is None:
+            return "unreadable"
         try:
             names = os.listdir("/proc")
         except OSError:
@@ -128,6 +146,11 @@ def census(leader):
             if seen == UNREADABLE:
                 return "unreadable"
             if seen is None:
+                complete = False
+                continue
+            if not seen[2][0].isdigit():
+                return "unreadable"
+            if int(seen[2][0]) >= mark:
                 complete = False
                 continue
             if seen[1] != str(leader):

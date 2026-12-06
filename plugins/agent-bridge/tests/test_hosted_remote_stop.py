@@ -523,14 +523,27 @@ _MEMBER = ("S", str(_LEADER), ("5", "5"))
 _ZOMBIE = ("Z", str(_LEADER), ("6", "6"))
 _STRANGER = ("S", "1", ("7", "7"))
 _VANISHED = None
+# Unrelated processes that took a listed pid: one started after the listing's
+# tick, one within it. Neither is provably the process the listing saw.
+_REUSED_PID = ("S", "1", ("150", "150"))
+_SAME_TICK_PID = ("S", "1", ("100", "100"))
 
 
-def _census(scans: list[dict[int, Any] | None]) -> tuple[str, int]:
+# The boot clock reads tick 100 before every listing (HZ 100, one second).
+_MARK = 100
+_HZ = 100
+
+
+def _census(
+    scans: list[dict[int, Any] | None], *, clock: Any = None, hz: Any = _HZ,
+) -> tuple[str, int]:
     """Run the far-side census over scripted scans of /proc.
 
     Each scan is the pids its listing shows, mapped to what reading each one
     then finds (``None``: it vanished first), or ``None`` for an unreadable
     listing. The last scan repeats. The namespace has no way to signal.
+    ``clock`` replaces ``time.clock_gettime_ns`` and ``hz`` what
+    ``os.sysconf("SC_CLK_TCK")`` returns (either may be an exception).
     """
     from agent_bridge.session_host import remote_stop
 
@@ -547,9 +560,24 @@ def _census(scans: list[dict[int, Any] | None]) -> tuple[str, int]:
     def observe(pid: int) -> Any:
         return taken[-1][pid]
 
+    def raising(value: Any) -> Any:
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def clock_gettime_ns(clock_id: int) -> int:
+        assert clock_id == 7
+        if clock is not None:
+            return int(raising(clock))
+        return _MARK * 1_000_000_000 // _HZ
+
     namespace: dict[str, Any] = {
-        "os": SimpleNamespace(listdir=listdir, getpid=lambda: 1),
-        "time": SimpleNamespace(sleep=lambda _seconds: None),
+        "os": SimpleNamespace(
+            listdir=listdir, getpid=lambda: 1, sysconf=lambda _name: raising(hz),
+        ),
+        "time": SimpleNamespace(
+            sleep=lambda _seconds: None, clock_gettime_ns=clock_gettime_ns, CLOCK_BOOTTIME=7,
+        ),
         "observe": observe, "UNREADABLE": "unreadable", "DEAD": ("Z", "X"),
     }
     exec(remote_stop._CENSUS, namespace)
@@ -577,6 +605,17 @@ def _census(scans: list[dict[int, Any] | None]) -> tuple[str, int]:
     pytest.param([None], ("unreadable", 1), id="listing-unreadable"),
     pytest.param([{}, None], ("unreadable", 2), id="listing-unreadable-on-rescan"),
     pytest.param([{10: "unreadable"}], ("unreadable", 1), id="pid-unreadable"),
+    pytest.param([{10: ("S", "1", ("bad", "bad"))}], ("unreadable", 1),
+                 id="start-time-unreadable"),
+    # A listed member exits and its pid is reused before it is read: the
+    # replacement started no earlier than the listing, so the scan proves
+    # nothing. Twice in a row (the member, then its child) must not settle.
+    pytest.param([{10: _REUSED_PID}, {11: _REUSED_PID}, {12: _MEMBER}], ("members", 3),
+                 id="pid-reused-mid-census-twice"),
+    pytest.param([{10: _REUSED_PID}], ("unsettled", CENSUS_SCANS), id="pid-reused-every-scan"),
+    pytest.param([{10: _SAME_TICK_PID}, {12: _MEMBER}], ("members", 2),
+                 id="replacement-in-the-listing-tick"),
+    pytest.param([{10: _REUSED_PID}, {20: _STRANGER}], ("empty", 3), id="reuse-then-settles"),
 ])
 def test_the_session_census_is_empty_only_after_two_agreeing_complete_scans(
     scans: list[dict[int, Any] | None], expected: tuple[str, int],
@@ -806,6 +845,16 @@ def test_every_gone_verdict_requires_the_observers_own_complete_proc(
 @pytest.mark.parametrize("view", ["full", "filtered", "unreadable"])
 def test_a_live_host_is_still_asked_to_stop_whatever_the_view(view: str) -> None:
     assert _decide("assess", view, **_LIVE) == ("live", "")
+
+
+@pytest.mark.parametrize(("clock", "hz"), [
+    pytest.param(AttributeError("no CLOCK_BOOTTIME"), _HZ, id="no-boot-clock"),
+    pytest.param(OSError("clock"), _HZ, id="clock-error"),
+    pytest.param(None, ValueError("no SC_CLK_TCK"), id="no-tick-rate"),
+    pytest.param(None, 0, id="zero-tick-rate"),
+])
+def test_a_census_without_a_boot_clock_is_unreadable(clock: Any, hz: Any) -> None:
+    assert _census([{20: _STRANGER}], clock=clock, hz=hz) == ("unreadable", 0)
 
 
 # /proc/42/stat: the session is field 3 and the start time field 19 past the name.
