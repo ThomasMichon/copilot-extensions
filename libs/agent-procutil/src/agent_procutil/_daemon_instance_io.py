@@ -10,8 +10,12 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import BinaryIO, Literal
 import uuid
+
+_ERROR_SHARING_VIOLATION = 32
+_STAGING_SHARING_WAIT_SECONDS = 2.0
 
 
 def _fdopen(
@@ -177,9 +181,18 @@ def _replace_snapshot(staging: Path, path: Path) -> None:
     kernel.SetFileInformationByHandle.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.CreateFileW(str(staging), 0x10000, 0, None, 3, 0x00200080, None)
-    if handle is None or handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+    # Antivirus and indexing services open a just-closed file briefly. Share
+    # read/delete so their handles do not block the rename, and wait out a
+    # holder that denies delete instead of failing the publication.
+    deadline = time.monotonic() + _STAGING_SHARING_WAIT_SECONDS
+    while True:
+        handle = kernel.CreateFileW(str(staging), 0x10000, 0x5, None, 3, 0x00200080, None)
+        if handle is not None and handle != ctypes.c_void_p(-1).value:
+            break
+        code = ctypes.get_last_error()
+        if code != _ERROR_SHARING_VIOLATION or time.monotonic() >= deadline:
+            raise ctypes.WinError(code)
+        time.sleep(.01)
     try:
         information = RenameInformation()
         # FileRenameInfoEx: atomic replacement while old read snapshots remain

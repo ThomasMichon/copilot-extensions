@@ -6,8 +6,8 @@ import threading
 
 import pytest
 
-from agent_procutil import _daemon_instance_store as store
-from agent_procutil._daemon_instance_io import _open_snapshot
+from agent_procutil import _daemon_instance_io as record_io, _daemon_instance_store as store
+from agent_procutil._daemon_instance_io import _open_snapshot, _replace_snapshot
 from agent_procutil._daemon_instance_owner import mkdir_private
 
 
@@ -105,3 +105,40 @@ def test_record_replacement_does_not_override_a_reader_denying_delete(tmp_path: 
             store._write(path, {**record, "state": "running"})
     assert store._read(path) == record
     assert not list(tmp_path.glob("*.pending"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="actual Windows staging sharing")
+def test_record_replacement_tolerates_a_scanner_reading_the_staging_file(tmp_path: Path) -> None:
+    staging, path = tmp_path / "record.pending", tmp_path / "record"
+    staging.write_bytes(b"new")
+    with _open_snapshot(staging):
+        _replace_snapshot(staging, path)
+    assert path.read_bytes() == b"new"
+    assert not staging.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="actual Windows staging sharing")
+def test_record_replacement_waits_out_a_transient_staging_holder(tmp_path: Path) -> None:
+    staging, path = tmp_path / "record.pending", tmp_path / "record"
+    staging.write_bytes(b"new")
+    holder = staging.open("rb")
+    timer = threading.Timer(.2, holder.close)
+    timer.start()
+    try:
+        _replace_snapshot(staging, path)
+    finally:
+        timer.cancel()
+        holder.close()
+    assert path.read_bytes() == b"new"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="actual Windows staging sharing")
+def test_record_replacement_stops_waiting_for_a_persistent_staging_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(record_io, "_STAGING_SHARING_WAIT_SECONDS", .1)
+    staging, path = tmp_path / "record.pending", tmp_path / "record"
+    staging.write_bytes(b"new")
+    with staging.open("rb"), pytest.raises(PermissionError):
+        _replace_snapshot(staging, path)
+    assert not path.exists()
