@@ -541,6 +541,39 @@ def test_finalized_main_still_refuses_an_application_that_is_not_self_consistent
     assert _tree(plugin) == before
 
 
+def test_finalized_main_rebinding_recomputes_the_published_digest(candidate: Path) -> None:
+    import published_application as published
+
+    plugin, emitted = _published(candidate)
+    promoted = json.loads((emitted / "runtime-source.json").read_text(encoding="utf-8"))["assembly_hash"]
+    applications.adopt_published(
+        candidate, plugin, source_commit="c" * 40, source_tree="d" * 40, bound=False,
+    )
+    owner, fingerprints = published._identity_owner()
+    assert owner.assembly_hash(
+        plugin, native_path=fingerprints.native_path, fingerprint=fingerprints.fingerprint_source,
+    ) == promoted
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["promotion", "finalized-main"])
+@pytest.mark.parametrize("planted", [
+    "__pycache__/module.txt", "module.pyc", "agent_example.egg-info/PKG-INFO",
+    "build/lib/module.txt", "snapshot-provenance.json",
+])
+def test_a_published_application_carrying_content_its_digest_skips_is_refused(
+    candidate: Path, planted: str, bound: bool,
+) -> None:
+    plugin, emitted = _published(candidate)
+    _write(emitted, planted, "outside the digest\n")
+    before = _tree(plugin)
+    with pytest.raises(ValueError, match="carries content outside its source identity"):
+        applications.adopt_published(
+            candidate, plugin, source_commit="a" * 40 if bound else "c" * 40,
+            source_tree="b" * 40 if bound else "d" * 40, bound=bound,
+        )
+    assert _tree(plugin) == before
+
+
 def test_a_published_application_carrying_a_link_is_refused(candidate: Path) -> None:
     plugin, emitted = _published(candidate)
     try:
