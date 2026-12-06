@@ -147,6 +147,27 @@ definition, active-job/process and race-safe retirement proofs remain separate
 integration work. Existing schedulers do not call this module; it registers,
 updates and removes nothing.
 
+## Unwired Linux unit-file proofs
+
+`agent_machines.scheduler_retirement.LinuxUnitProof` captures regular unit-file
+contents and filesystem identities, including explicit absence. Capture and
+verification do not create files. Explicit `write()` and `remove()` calls first
+verify the complete captured set; writes check the opened descriptor before
+truncation, and creation is exclusive. Opens are nonblocking where supported,
+and opened files must still be regular with the expected identity before reads.
+Writes encode text before opening; successful creation immediately records a
+mutation, and descriptors close even if stream setup fails.
+Successful mutations update the proof.
+A later verification refusal reports `RetirementPartialMutation` once file
+mutation has begun, rather than claiming no earlier effects.
+
+These are stale-input checks for a caller-serialized lifecycle operation, not
+an atomic filesystem transaction or a scheduler ownership/inactivity proof.
+Callers still own exclusive lifecycle serialization, admission, recovery and
+ordinary I/O failures. No existing scheduler calls this module; importing it
+does not query systemd, remove units or change update ownership. Full-definition,
+activity and Windows retirement guards remain separate integration work.
+
 ## Inert Manager selection recognition
 
 `agent_machines.manager_selection` observes a standard user-local

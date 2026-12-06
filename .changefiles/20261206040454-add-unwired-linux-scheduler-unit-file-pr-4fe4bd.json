@@ -1,0 +1,9 @@
+{
+  "comment": "Add unwired Linux scheduler unit-file proofs with guarded explicit mutations",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
