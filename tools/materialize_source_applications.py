@@ -1037,7 +1037,9 @@ def adopt_published(root: Path, project: Path, *, source_commit: str, source_tre
     application = root / "apps" / name
     if not application.is_dir():
         raise ValueError(f"declared application {name} is not published")
-    for current in (application, *application.rglob("*")):
+    parts = project.absolute().relative_to(root).parts
+    chain = (root.joinpath(*parts[:count]) for count in range(1, len(parts) + 1))
+    for current in (application, *application.rglob("*"), *chain):
         info = current.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise ValueError(f"published application {name} must not contain links: {current}")

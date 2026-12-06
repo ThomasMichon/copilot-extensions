@@ -150,6 +150,8 @@ def compose(
         if preparation._git(repository, "rev-parse", f"{value}^{{commit}}", deadline=deadline) != value:
             raise ValueError(f"{name} does not name the requested Git commit")
     project_paths = selected_project_paths(repository, commit, projects, deadline)
+    if project_paths is not None and len(project_paths) != len(projects or ()):
+        raise ValueError("selected project paths do not match the selected projects")
     if output.exists() or output.is_symlink():
         raise ValueError("install-source output already exists; retain previous attempts")
     if finalized_main:

@@ -535,14 +535,11 @@ def _embedded_procutil(
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                 raise ProfileError("process-ownership source must not contain links")
-            if path.is_file():
+            if path.is_file() and not path.name.upper().startswith("LICENSE"):
                 found[path.relative_to(directory).as_posix()] = path.read_bytes()
         return found
 
-    shipped = {
-        name: content for name, content in files(embedded).items()
-        if not name.upper().startswith("LICENSE")
-    }
+    shipped = files(embedded)
     if shipped != files(library):
         raise ProfileError("embedded process-ownership source differs from the selected source closure")
     root = Path(owner.enter_context(tempfile.TemporaryDirectory(prefix="ce-procutil-"))).resolve(strict=True)

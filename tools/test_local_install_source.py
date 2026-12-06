@@ -614,6 +614,19 @@ def test_published_applications_replace_each_selected_project_of_the_composed_so
     ]
 
 
+def test_selected_project_paths_must_pair_with_the_selected_projects(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, main = repository
+    monkeypatch.setattr(local, "selected_project_paths", lambda *_args, **_kwargs: ("plugins/first",))
+    with pytest.raises(ValueError, match="do not match the selected projects"):
+        local.compose(
+            repo, main, main, tmp_path / "refused", projects=("first", "second"),
+            published_applications=True,
+        )
+    assert not (tmp_path / "refused").exists()
+
+
 @pytest.fixture
 def repository(tmp_path: Path) -> tuple[Path, str]:
     repository = tmp_path / "repository"
@@ -3533,6 +3546,9 @@ def test_embedded_procutil_root_is_built_from_the_shipped_copy_only_when_it_matc
         (root,) = native._embedded_procutil(owner, source.snapshot, selected, roots)
         assert frozen_procutil(cast("FrozenInputs", SimpleNamespace(packages=(root,)))).VALUE == 1
         assert not (root / "src" / "agent_procutil" / "LICENSE").exists()
+        (source.library / "src" / "agent_procutil" / "LICENSE.txt").write_text("another\n", encoding="utf-8")
+        assert len(native._embedded_procutil(owner, source.snapshot, selected, roots)) == 1
+        (source.library / "src" / "agent_procutil" / "LICENSE.txt").unlink()
         assert native._embedded_procutil(owner, source.snapshot, selected, {source.payload, source.declared}) == ()
         (source.payload / "src" / "agent_procutil" / "__init__.py").write_text("VALUE = 2\n", encoding="utf-8")
         with pytest.raises(native.ProfileError, match="differs from the selected source closure"):

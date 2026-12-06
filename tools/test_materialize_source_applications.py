@@ -514,6 +514,26 @@ def test_a_published_application_carrying_a_link_is_refused(candidate: Path) -> 
     assert _tree(plugin) == before
 
 
+@pytest.mark.parametrize("linked", ["project", "ancestor"])
+def test_a_project_reached_through_a_link_is_never_replaced(
+    candidate: Path, tmp_path: Path, linked: str,
+) -> None:
+    plugin, _emitted = _published(candidate)
+    target = plugin if linked == "project" else plugin.parent
+    outside = tmp_path / "outside"
+    shutil.move(target, outside)
+    try:
+        target.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not permitted here")
+    before = _tree(outside)
+    with pytest.raises(ValueError, match="must not contain links"):
+        applications.adopt_published(
+            candidate, plugin, source_commit="a" * 40, source_tree="b" * 40,
+        )
+    assert _tree(outside) == before
+
+
 def test_the_repository_projects_are_scanned_once_for_all_declared_applications(
     candidate: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
