@@ -87,8 +87,13 @@ def bind(root: Path, source: Path, name: str, source_commit: str, source_tree: s
     return f"OK   {target} (source-qualified application identity)"
 
 
-def adopt(root: Path, project: Path, name: str, *, source_commit: str, source_tree: str) -> None:
-    """Replace ``project`` with the published ``apps/<name>`` after proving its identity."""
+def adopt(
+    root: Path, project: Path, name: str, *, source_commit: str, source_tree: str, bound: bool = True,
+) -> None:
+    """Replace ``project`` with the published ``apps/<name>`` after proving its identity.
+
+    ``bound=False`` skips only the check that it is bound to this composed source.
+    """
     application = root / "apps" / name
     if not application.is_dir():
         raise ValueError(f"declared application {name} is not published")
@@ -108,7 +113,7 @@ def adopt(root: Path, project: Path, name: str, *, source_commit: str, source_tr
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"published application {name} has no valid source identity: {error}") from error
-    if (identity.source_commit, identity.source_tree) != (source_commit, source_tree):
+    if bound and (identity.source_commit, identity.source_tree) != (source_commit, source_tree):
         raise ValueError(f"published application {name} is bound to another source")
     if digest != identity.assembly_hash:
         raise ValueError(f"published application {name} does not match its source identity")

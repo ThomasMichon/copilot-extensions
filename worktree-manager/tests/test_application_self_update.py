@@ -28,6 +28,15 @@ from worktree_manager.runtime_source import ResolvedSource, SourceAcquisitionErr
 from worktree_manager.runtime_source_config import RuntimeSource
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "selector-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
+
+
 def _application_declaration(
     commit: str, tree: str, *, profile: str = "fixture",
 ) -> dict[str, Any]:
@@ -495,6 +504,42 @@ def test_footprint_preparation_uses_packaged_producer_and_one_budget(
             preparation.prepare_footprint(
                 provider.parent / "prepare_runtime_source.py", resolved, output, deadline=deadline,
             )
+
+
+@pytest.mark.parametrize("selector", [None, "legacy", "legacy\n", "new", "new\r\n", "unknown", "new extra", ""])
+def test_footprint_preparation_takes_published_applications_only_when_opted_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_home: Path, selector: str | None,
+) -> None:
+    if selector is not None:
+        (isolated_home / ".copilot-extensions").mkdir()
+        (isolated_home / ".copilot-extensions" / "install-footprint").write_bytes(selector.encode())
+    provider = tmp_path / "trusted" / "application_footprint.py"
+    provider.parent.mkdir()
+    provider.write_text("# fixture")
+    output = tmp_path / "prepared"
+    resolved = ResolvedSource(RuntimeSource("main"), tmp_path / "checkout", "a" * 40, "b" * 40, "a" * 40, "a" * 40)
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **options: Any) -> SimpleNamespace:
+        commands.append(command)
+        return SimpleNamespace(stdout=json.dumps({"footprint": str(output / "footprint")}))
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        run_owned=run, _native_retained_path=lambda path: str(path),
+    )))
+    deadline = time.monotonic() + 30
+    if selector in ("unknown", "new extra", ""):
+        with pytest.raises(ValueError, match="invalid install footprint selector"):
+            preparation.prepare_footprint(
+                provider.parent / "prepare_runtime_source.py", resolved, output, deadline=deadline,
+            )
+        assert commands == [] and not output.exists()
+        return
+    assert preparation.prepare_footprint(
+        provider.parent / "prepare_runtime_source.py", resolved, output, deadline=deadline,
+    ) == output / "footprint"
+    (command,) = commands
+    assert ("--published-applications" in command) == (selector is not None and selector.startswith("new"))
 
 
 def test_preparer_prefers_complete_packaged_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

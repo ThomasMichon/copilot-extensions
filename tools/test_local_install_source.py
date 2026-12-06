@@ -554,7 +554,7 @@ def test_source_materializes_declared_project_assets_and_libraries(repository: t
     assert cast('Callable[[Path], list[str]]', getattr(getattr(materialization, 'uer'), 'materialized_local_source_problems'))(payload) == []
 
 
-@pytest.mark.parametrize("option", ["no-projects", "no-main", "finalized-main"])
+@pytest.mark.parametrize("option", ["no-projects", "no-main"])
 def test_published_applications_require_one_composed_selected_source(
     repository: tuple[Path, str], tmp_path: Path, option: str,
 ) -> None:
@@ -562,7 +562,6 @@ def test_published_applications_require_one_composed_selected_source(
     options: dict[str, dict[str, Any]] = {
         "no-projects": {"projects": None},
         "no-main": {"projects": ("example",)},
-        "finalized-main": {"projects": ("example",), "finalized_main": True},
     }
     arguments = options[option]
     with pytest.raises(ValueError, match="published applications require explicit projects"):
@@ -571,6 +570,40 @@ def test_published_applications_require_one_composed_selected_source(
             published_applications=True, **arguments,
         )
     assert not (tmp_path / "refused").exists()
+
+
+def test_finalized_main_adopts_its_own_published_applications_without_a_promotion_binding(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_runtime_promotion as promotion_owner
+    import materialize_source_applications as applications
+
+    repo, _seed = repository
+    project = repo / "plugins" / "first"
+    project.mkdir(parents=True)
+    (project / "pyproject.toml").write_text('[project]\nname = "first"\nversion = "1.0"\n')
+    preparation._git(repo, "add", ".")
+    preparation._git(
+        repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "-m", "Finalized Main",
+    )
+    main = preparation._git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(
+        promotion_owner, "compose", lambda *_a, **_k: pytest.fail("Main is not recomposed"),
+    )
+    bindings: list[bool] = []
+
+    def adopt(root: Path, project: Path, *, source_commit: str, source_tree: str, bound: bool) -> str:
+        assert source_commit == main
+        bindings.append(bound)
+        return project.name
+
+    monkeypatch.setattr(applications, "adopt_published", adopt)
+    local.compose(
+        repo, main, main, tmp_path / "prepared", projects=("first",),
+        finalized_main=True, published_applications=True,
+    )
+    assert bindings == [False]
 
 
 def test_published_applications_replace_each_selected_project_of_the_composed_source(
@@ -597,10 +630,12 @@ def test_published_applications_replace_each_selected_project_of_the_composed_so
         promotion_owner, "compose",
         lambda *_args, **_kwargs: SimpleNamespace(tree=commit, export_paths=None),
     )
-    adopted: list[tuple[Path, str, str]] = []
+    adopted: list[tuple[Path, str, str, bool]] = []
 
-    def adopt(root: Path, project: Path, *, source_commit: str, source_tree: str) -> str | None:
-        adopted.append((project.relative_to(root), source_commit, source_tree))
+    def adopt(
+        root: Path, project: Path, *, source_commit: str, source_tree: str, bound: bool,
+    ) -> str | None:
+        adopted.append((project.relative_to(root), source_commit, source_tree, bound))
         return None if project.name == "second" else project.name
 
     monkeypatch.setattr(applications, "adopt_published", adopt)
@@ -610,7 +645,7 @@ def test_published_applications_replace_each_selected_project_of_the_composed_so
             published_applications=True,
         )
     assert adopted == [
-        (Path("plugins/first"), commit, tree), (Path("plugins/second"), commit, tree),
+        (Path("plugins/first"), commit, tree, True), (Path("plugins/second"), commit, tree, True),
     ]
 
 

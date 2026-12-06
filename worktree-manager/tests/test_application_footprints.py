@@ -124,7 +124,7 @@ def opt_in(value: str | None) -> None:
         selector.unlink(missing_ok=True)
         return
     selector.parent.mkdir(parents=True, exist_ok=True)
-    selector.write_text(value, encoding="utf-8")
+    selector.write_bytes(value.encode("utf-8"))
 
 
 def test_plan_selects_dependency_closure_without_touching_installation(tmp_path: Path) -> None:
@@ -790,6 +790,23 @@ def test_source_install_requires_the_new_footprint_opt_in(
     opt_in("new\n")
     assert footprints.main([str(tree), "--source", "--apps-root", str(target)]) == 0
     assert json.loads(capsys.readouterr().out)["applications"] == ["example"]
+
+
+@pytest.mark.parametrize(("selector", "expected"), [
+    (None, "legacy"), ("legacy", "legacy"), ("legacy\r\n", "legacy"), ("new", "new"), ("new\n", "new"),
+])
+def test_install_footprint_reads_the_selector_with_legacy_as_the_default(
+    selector: str | None, expected: str,
+) -> None:
+    opt_in(selector)
+    assert footprints.install_footprint() == expected
+
+
+@pytest.mark.parametrize("selector", ["", "NEW", "new ", "newer", "legacy extra", "0123456789"])
+def test_install_footprint_refuses_a_malformed_selector(selector: str) -> None:
+    opt_in(selector)
+    with pytest.raises(ValueError, match="install footprint selector"):
+        footprints.install_footprint()
 
 
 def test_source_install_is_stage_only(tmp_path: Path) -> None:

@@ -514,6 +514,33 @@ def test_a_published_application_that_is_not_exact_is_refused(
     assert _tree(plugin) == before
 
 
+def test_finalized_main_adopts_an_application_bound_to_its_promotion_source(candidate: Path) -> None:
+    plugin, emitted = _published(candidate)
+    published = _tree(emitted)
+    assert applications.adopt_published(
+        candidate, plugin, source_commit="c" * 40, source_tree="d" * 40, bound=False,
+    ) == "agent-example"
+    assert _tree(plugin) == published
+
+
+@pytest.mark.parametrize(("damage", "problem"), [
+    (_tamper_published, "does not match its source identity"),
+    (_unbind_published, "has no valid source identity"),
+    (_unpublish, "is not published"),
+])
+def test_finalized_main_still_refuses_an_application_that_is_not_self_consistent(
+    candidate: Path, damage: Callable[[Path], None], problem: str,
+) -> None:
+    plugin, emitted = _published(candidate)
+    damage(emitted)
+    before = _tree(plugin)
+    with pytest.raises(ValueError, match=problem):
+        applications.adopt_published(
+            candidate, plugin, source_commit="c" * 40, source_tree="d" * 40, bound=False,
+        )
+    assert _tree(plugin) == before
+
+
 def test_a_published_application_carrying_a_link_is_refused(candidate: Path) -> None:
     plugin, emitted = _published(candidate)
     try:
