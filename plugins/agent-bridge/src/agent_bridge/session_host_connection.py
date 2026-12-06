@@ -838,7 +838,7 @@ class _SessionHostConnectionMixin(
                 log.warning("Session %s targets stay held after its far-side reap: %s", sid, exc)
 
     async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
-        """Kill the far-side Host; whether its exit was confirmed.
+        """Ask the far-side Host to stop (Host-owned); whether its exit was confirmed.
 
         Awaited only by an operation holding the session's launch lock. It
         releases nothing: the caller's admitted retirement settles the
