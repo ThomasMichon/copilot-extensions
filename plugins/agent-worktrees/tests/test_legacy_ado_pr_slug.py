@@ -397,3 +397,39 @@ def test_a_native_snapshot_holds_its_own_response_to_strict_target_parsing(
         with pytest.raises(ProviderError, match=error):
             provider.get_configured_snapshot("7/repo", 7, api_base=_ORG)
     assert reads == ["pr"]
+
+
+def test_legacy_ado_pr_status_command_heals_and_reports_in_bounded_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_worktrees.providers as prov
+
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(tracking, "_owning_tracking_dir", lambda worktree_id, repo=None: tmp_path)
+    monkeypatch.setattr(prov, "account_token_for_slug", lambda slug, prcfg: "t")
+    calls = _counting_az_show(monkeypatch, {"name": "repo", "project": {"name": "Proj"}})
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-cmd", branch="worktree/wt-cmd", worktree_path=str(tmp_path / "wt-cmd"),
+        repo="ext", machine="m", platform="linux", started_at="2026-06-01T10:00:00",
+        last_resumed_at="2026-06-01T10:00:00", resume_count=0, title=None, status="active",
+        completed_at=None, sessions=None,
+        prs=[tracking.PRRecord(state="open", number=7, provider="", repo="repo", url=_VS)],
+    )
+    tracking.save_record(rec)
+    prcfg = cfg.PRConfig(
+        enabled=True, provider="azure-devops", api_base=_ORG, observation=ObservationConfig(enabled=False),
+    )
+    config = cfg.Config(
+        srcroot="/s", machine="m", platform="linux", repo_name="ext",
+        repos={"ext": cfg.RepoConfig(anchor="/a", worktree_root="/w", pr=prcfg)},
+    )
+    result = pr_ops.pr_status("wt-cmd", config=config, prcfg=prcfg)
+    assert result["state"] == "merged"
+    assert "live_error" not in result
+    # One reconciliation read and one plain snapshot read; no duplicate target read.
+    assert len(calls) == 2, calls
+    assert tracking.load_record(rec.yaml_path).prs[0].state == "merged"
+    calls.clear()
+    assert pr_ops.pr_status("wt-cmd", config=config, prcfg=prcfg)["state"] == "merged"
+    # A merged PR without a live claim is no longer reconciled.
+    assert len(calls) == 1, calls
