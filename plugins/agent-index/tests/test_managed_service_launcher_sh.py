@@ -16,6 +16,8 @@ import venv
 
 import pytest
 
+from _engine_port_cases import ENGINE_PORT_CASES
+
 PLUGIN = Path(__file__).resolve().parents[1]
 REPO = PLUGIN.parents[1]
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd ingress")
@@ -26,6 +28,12 @@ def _function(name: str) -> str:
     text = (PLUGIN / "scripts/install.sh").read_text(encoding="utf-8")
     start = text.index(f"{name}() {{")
     return text[start:text.index("\n}\n", start) + 2]
+
+
+def _json_output(stdout: str) -> dict[str, object]:
+    lines = [line for line in stdout.splitlines() if line.lstrip().startswith("{")]
+    assert lines, "launcher did not emit a JSON object"
+    return json.loads(lines[-1])
 
 
 @pytest.fixture
@@ -208,20 +216,7 @@ def test_native_launch_qualifies_selected_runtime_and_preserves_exec(
 
 
 @pytest.mark.parametrize(
-    ("engine_env", "expected_port"),
-    [
-        ("AGENT_INDEX_PORT=19422\n", "19422"),
-        ("AGENT_INDEX_ENGINE_PORT=19421\nAGENT_INDEX_PORT=19422\n", "19421"),
-        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=19422\n", "19422"),
-        ("AGENT_INDEX_ENGINE_PORT=not-an-integer\nAGENT_INDEX_PORT=19422\n", "8421"),
-        ("AGENT_INDEX_ENGINE_PORT=0\nAGENT_INDEX_PORT=19422\n", "8421"),
-        ("AGENT_INDEX_ENGINE_PORT=65536\nAGENT_INDEX_PORT=19422\n", "8421"),
-        ("AGENT_INDEX_ENGINE_PORT=00080\n", "80"),
-        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=not-an-integer\n", "8421"),
-        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=-1\n", "8421"),
-        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=0\n", "8421"),
-        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=65536\n", "8421"),
-    ],
+    ("engine_env", "expected_port"), ENGINE_PORT_CASES,
 )
 def test_engine_launch_exports_resolved_legacy_port(
     ingress: Ingress, engine_env: str, expected_port: str,
@@ -232,7 +227,7 @@ def test_engine_launch_exports_resolved_legacy_port(
     result = _launch(engine, "engine", environment)
 
     assert result.returncode == 23, result.stdout + result.stderr
-    observed = json.loads(result.stdout.splitlines()[1])
+    observed = _json_output(result.stdout)
     assert observed["engine_port"] == expected_port
     assert observed["port"] == expected_port
 
@@ -280,7 +275,7 @@ def test_real_prepared_uv_runs_offline_without_ambient_python(
         result = _launch(root, mode, environment)
         samples.append(time.monotonic() - started)
         assert result.returncode == 23, result.stdout + result.stderr
-        assert json.loads(result.stdout.splitlines()[1])["runtime"] == str(python.parent.parent)
+        assert _json_output(result.stdout)["runtime"] == str(python.parent.parent)
         assert result.stderr == "application stderr\n"
     record_property("index_service_ingress", json.dumps({
         "mode": mode, "cycles": 2, "samples_seconds": samples,
@@ -348,7 +343,7 @@ def test_publication_finds_private_uv_without_path_uv(ingress: Ingress, mode: st
     (root / "current-version").write_text("1.0.0\n")
     result = _launch(root, mode, environment)
     assert result.returncode == 23, result.stdout + result.stderr
-    assert json.loads(result.stdout.splitlines()[1])["args"][0] == (
+    assert _json_output(result.stdout)["args"][0] == (
         "start" if mode == "service" else "engine"
     )
     assert result.stderr == "application stderr\n"
@@ -434,4 +429,4 @@ def test_existing_engine_update_publishes_admission_before_restart(
     assert launcher.read_bytes() != legacy
     result = _launch(engine, "engine", environment)
     assert result.returncode == 23, result.stdout + result.stderr
-    assert json.loads(result.stdout.splitlines()[1])["runtime"] == str(engine / "versions/2.0.0")
+    assert _json_output(result.stdout)["runtime"] == str(engine / "versions/2.0.0")

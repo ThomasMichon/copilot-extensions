@@ -1987,7 +1987,9 @@ elif [[ -n "${legacy_port//[[:space:]]/}" ]]; then
 else
     AGENT_INDEX_ENGINE_PORT=8421
 fi
-export AGENT_INDEX_ENGINE_PORT AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
+export AGENT_INDEX_ENGINE_PORT
+AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
+export AGENT_INDEX_PORT
 for support in resolve-runtime.sh bootstrap-uv.sh native_capture.sh; do
     [[ -f "$root/bin/$support" ]] || {
         printf '%s\n' 'Engine admission support unavailable; use explicit installation management.' >&2

@@ -7,6 +7,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .env_resolvers import default_engine_host, default_engine_port
+
 # -- Model profiles ----------------------------------------------------------
 
 def _int_env(name: str, default: int) -> int:
@@ -52,7 +54,7 @@ class ModelProfile:
     # AGENT_INDEX_ENGINE_HOST=host.docker.internal when the service runs in a
     # container and the embedding engine stays on the host.
     engine_host: str = field(
-        default_factory=lambda: _default_engine_host()
+        default_factory=default_engine_host
     )
     table_name: str = "vectors_code"
     query_prefix: str = ""
@@ -112,7 +114,7 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
         "AGENT_INDEX_MODEL", "jinaai/jina-embeddings-v2-base-code"
     )
     batch_size = _int_env("AGENT_INDEX_BATCH_SIZE", 16)
-    engine_host = _default_engine_host()
+    engine_host = default_engine_host()
 
     return {
         "code": ModelProfile(
@@ -120,7 +122,7 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
             model_name=code_model,
             dim=768,
             engine_host=engine_host,
-            engine_port=_default_engine_port(),
+            engine_port=default_engine_port(),
             table_name="vectors_code",
             content_types=CODE_CONTENT_TYPES,
             batch_size=batch_size,
@@ -128,32 +130,6 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
             systemd_unit=os.environ.get("AGENT_INDEX_ENGINE_UNIT") or None,
         ),
     }
-
-
-def _default_engine_port() -> int:
-    """Resolve a decimal TCP port, preferring the engine-specific setting."""
-    current = os.environ.get("AGENT_INDEX_ENGINE_PORT", "")
-    if current.strip():
-        return _parse_engine_port(current) or 8421
-    legacy = _parse_engine_port(os.environ.get("AGENT_INDEX_PORT", ""))
-    return legacy or 8421
-
-
-def _parse_engine_port(value: str) -> int | None:
-    """Accept one to five ASCII decimal digits in the TCP port range."""
-    value = value.strip()
-    if not value.isascii() or not value.isdigit() or not 1 <= len(value) <= 5:
-        return None
-    port = int(value)
-    return port if 1 <= port <= 65535 else None
-
-
-def _default_engine_host() -> str:
-    """Keep the former AGENT_INDEX_HOST setting as a legacy fallback."""
-    current = os.environ.get("AGENT_INDEX_ENGINE_HOST", "")
-    if current.strip():
-        return current.strip()
-    return os.environ.get("AGENT_INDEX_HOST", "").strip() or "127.0.0.1"
 
 
 def _default_device() -> str:
@@ -379,8 +355,8 @@ class IndexConfig:
     engine_nice: int = field(default_factory=_default_engine_nice)
 
     # Engine subprocess defaults.
-    host: str = field(default_factory=_default_engine_host)
-    port: int = field(default_factory=_default_engine_port)
+    host: str = field(default_factory=default_engine_host)
+    port: int = field(default_factory=default_engine_port)
 
     # Optional backup target for fast recovery snapshots.
     backup_dir: Path = field(

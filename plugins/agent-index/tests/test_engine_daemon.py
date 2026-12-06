@@ -63,6 +63,30 @@ def test_engine_endpoint_prefers_engine_port_over_legacy_service_port(
     assert daemon.engine_endpoint() == ("127.0.0.1", 19421)
 
 
+def test_engine_daemon_import_does_not_evaluate_search_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_INDEX_SEARCH_TIMEOUT_S", "")
+    source = Path(__file__).resolve().parents[1] / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(source)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from agent_index.engine.daemon import engine_endpoint; "
+            "assert engine_endpoint() == ('127.0.0.1', 8421)",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.skipif(os.name != "nt", reason="actual Windows foreground re-exec contract")
 @pytest.mark.parametrize("linked", (False, True))
 def test_foreground_parent_home_reaches_real_reservation_before_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: bool) -> None:
