@@ -80,13 +80,14 @@ starts for an hour of unchanged 30-second sweeps per tier and check that each
 stamp change, the dirty backstop and point refreshes observe Git again.
 
 Within each display scope (a publication enters one to classify and one to
-materialize rows), the stamp checks that validate stored answers share one
-read of each common directory's `packed-refs` while the file's inode,
+materialize rows), the stamp checks that validate stored answers, and the
+file-only HEAD probe that keeps a finalized checkout latched at its recorded
+HEAD, share one read of each common directory's `packed-refs` while the file's inode,
 device, size and modification and change times are unchanged. Every check
 re-stats the file; a read is shared only when that identity matched before and
 after it, and missing or unreadable files are never shared. Git replaces the
-file by renaming a lock file, which changes the identity. Recomputation and the
-stamps around it read the file directly, and the shared reads end with the
+file by renaming a lock file, which changes the identity. Recomputation, the
+stamps around it and point-refreshed records read the file directly, and the shared reads end with the
 scope. Outside that sharing, packed refs are read on every file-only
 observation. Their pure parsing is reused, keyed by the complete freshly read
 text, with at most two entries of at most 2,000,000 characters each. Larger inputs parse without

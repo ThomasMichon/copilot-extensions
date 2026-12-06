@@ -1,0 +1,9 @@
+{
+  "comment": "Share the roster publication's stat-validated packed-refs read with finalized-checkout HEAD probes.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
