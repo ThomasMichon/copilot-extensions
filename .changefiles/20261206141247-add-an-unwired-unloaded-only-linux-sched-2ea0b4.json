@@ -1,0 +1,9 @@
+{
+  "comment": "Add an unwired unloaded-only Linux scheduler definition preflight",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
