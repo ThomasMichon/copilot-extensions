@@ -16,7 +16,9 @@ agent, while we proxy the frames to the remote bridge.
 
 Auth mirrors ``routes/acp_ws.py``: the bearer token is carried both as a
 ``bearer.<token>`` WebSocket subprotocol (browser-compatible convention) and as
-an ``Authorization: Bearer <token>`` header.
+an ``Authorization: Bearer <token>`` header. A spawning bridge passes the token
+in ``AGENT_BRIDGE_ACP_CONNECT_TOKEN`` rather than ``--token``, keeping it out of
+process listings.
 
 Transport is built on **wsproto** (sans-I/O, already an agent-bridge dependency)
 over an asyncio stream, deliberately avoiding the ``websockets`` library to keep
@@ -36,6 +38,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .sessions_loading import SESSIONS_LOADING_WINDOW_S, error_detail
+
+ACP_CONNECT_TOKEN_ENV = "AGENT_BRIDGE_ACP_CONNECT_TOKEN"
 
 log = logging.getLogger("agent-bridge")
 
@@ -288,18 +292,38 @@ async def _relay(url: str, token: str | None) -> int:
     return 0
 
 
+def resolve_token(args: Any) -> str | None:
+    """Pick the relay's bearer token.
+
+    Precedence: an explicit ``--token``; otherwise nothing when ``--no-token``
+    is set; otherwise the spawning bridge's ``AGENT_BRIDGE_ACP_CONNECT_TOKEN``;
+    otherwise this machine's bridge token (same-host loopback relays).
+    ``--no-token`` disables both fallbacks. An explicit but empty ``--token``
+    (an expanded empty variable) also sends no credential and never falls back,
+    so it cannot disclose an unrelated token. The environment variable is
+    popped whichever source wins, so the token never outlives process start-up.
+    """
+    import os
+
+    env_token = os.environ.pop(ACP_CONNECT_TOKEN_ENV, None) or None
+    explicit: str | None = getattr(args, "token", None)
+    if explicit is not None:
+        return explicit or None
+    if getattr(args, "no_token", False):
+        return None
+    if env_token is not None:
+        return env_token
+    from .config import load_or_create_auth_token
+
+    try:
+        return load_or_create_auth_token()
+    except Exception:
+        return None
+
+
 def cmd_acp_connect(args: Any) -> None:
     """CLI entry: ``agent-bridge acp-connect <ws-url> [--token T] [--stdio]``."""
-    token = getattr(args, "token", None)
-    if token is None and not getattr(args, "no_token", False):
-        # Default to this machine's bridge token (same-host loopback relays).
-        from .config import load_or_create_auth_token
-
-        try:
-            token = load_or_create_auth_token()
-        except Exception:
-            token = None
-
+    token = resolve_token(args)
     try:
         rc = asyncio.run(_relay(args.url, token))
     except KeyboardInterrupt:
