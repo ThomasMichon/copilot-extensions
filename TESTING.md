@@ -10027,11 +10027,6 @@ listing, including no-call files and invalid inputs.
 
 `tools/run-promotion-unit-tests.py` executes only the exact nodes declared by
 `tools/promotion-unit-manifest.json`, in one Python process with coverage.
-The packed-ref work-count control substitutes file text at the read boundary.
-It proves every call reads, identical text avoids reparsing, changed text is
-parsed, and caller mutations do not leak into retained maps. Real file errors,
-same-metadata replacements, eviction, oversized inputs and concurrent misses
-remain in Worktrees' separate `tests/test_packed_refs_memo.py` packet.
 The Driver connector-selection packet substitutes storage and native execution.
 It exercises explicit launch binding, old/new capability selection, unchanged
 defaults, provider rollback, immutable retained choice and actual child

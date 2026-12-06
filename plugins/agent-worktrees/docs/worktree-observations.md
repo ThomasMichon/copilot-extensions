@@ -86,6 +86,12 @@ retention. The thread-safe memo returns a new dictionary per caller and never
 substitutes a prior success for a missing file or read/decode error; simultaneous
 misses may parse more than once. This does not extend any freshness window.
 
+The actor-free `tools/promotion_unit_tests/test_packed_refs_work_counts.py`
+control substitutes file text to count reads and parses and check caller
+isolation. Real file errors, same-metadata replacement, eviction, oversized
+inputs and concurrent misses are covered separately by this plugin's
+`tests/test_packed_refs_memo.py`.
+
 Native cold/warm cost of that observation stage is an explicit diagnostic, not
 a CI gate. Prepare the isolated environment with
 `python tools/run-plugin-tests.py agent-worktrees --prepare-only`, select its
