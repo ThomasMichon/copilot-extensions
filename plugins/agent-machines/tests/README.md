@@ -49,6 +49,25 @@ resource collection, scheduling, service, network or credential operation.
 They do not qualify first-use installation, installed maintenance or daemon
 lifetime.
 
+## Non-loading systemd manager observations
+
+Run `tools/run-tests agent-machines --test-file tests/test_systemd_manager_reader.py
+--test-file tests/test_systemd_manager_transport.py` on Linux. The first packet
+uses in-process replies to check exact named absence, denial/error distinctions,
+manager/account/search-path binding, unchanged search order, shared deadlines
+and disconnect settlement. The transport packet exercises the real `dbus-fast`
+library against private random abstract UNIX sockets: stalled authentication
+and Hello must time out and close the peer; canceled connection establishment
+must close the created socket. Neither packet touches the host's message bus,
+systemd manager or unit files, and non-Linux skips are not Linux qualification.
+
+These are reply/lifecycle and library-transport controls, not native systemd
+qualification. Before retirement integration, an isolated user-manager flow
+must prove an owned on-disk unit stays unloaded throughout lookup/admission.
+Effective loaded-definition, process/activity, serialization and mutation-time
+checks remain independent obligations; an empty filtered enumeration is not
+an absence control. Required unit-only CI selection is unchanged.
+
 ## Native POSIX bootstrap manifests
 
 `test_bootstrap_manifest_native.py` (also exposed by the lightweight

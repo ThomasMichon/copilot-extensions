@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-machines"
-version = "0.4.16-dev1"
+version = "0.4.17-dev1"
 description = "Portable machine setup and restore for Copilot CLI."
 readme = "README.md"
 license = "MIT"
@@ -16,6 +16,7 @@ authors = [
     { name = "Thomas Michon" }
 ]
 dependencies = [
+    "dbus-fast>=5.2.0,<6; sys_platform == 'linux'",
     "agent-configuration-layers",
     "pyyaml>=6.0.3",
     "agent-dropin-registry",
