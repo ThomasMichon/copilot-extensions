@@ -358,7 +358,13 @@ def needs_observations(payload: dict[str, Any]) -> bool:
         return False
     args = _as_args(payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input"))
     command = _pick(args, CMD_ARG_KEYS)
-    return bool(command and "close" in command.lower() and _find_close_attempts(command, tool)[0])
+    if not command or "close" not in command.lower():
+        return False
+    try:
+        return bool(_find_close_attempts(command, tool)[0])
+    except ValueError:
+        # Parser exhaustion must not abort batch recovery; let decide() resolve it.
+        return True
 
 
 def owned_cleanup_failure(error: BaseException) -> bool:

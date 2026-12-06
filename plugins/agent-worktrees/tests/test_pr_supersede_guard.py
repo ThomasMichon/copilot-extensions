@@ -760,6 +760,36 @@ def test_observation_error_preserves_pending_closure_denial(
     assert ("cleanup requires enclosing settlement" if owned else "evaluation failed") in pending["additionalContext"]
 
 
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_policy_entrypoint_recovers_unparseable_batch_event(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, reverse: bool,
+) -> None:
+    client, policy, load = _policy_fixture(monkeypatch)
+    monkeypatch.setenv("PR_SUPERSEDE_GUARD_MODE", mode)
+    literal_invocation = guard._literal_invocation
+
+    def bounded(segment: str, shell: str, scan_budget: list[int]) -> list[str]:
+        if "204" in segment:
+            raise ValueError("shell substitution scan budget exhausted")
+        tokens: list[str] = literal_invocation(segment, shell, scan_budget)
+        return tokens
+
+    monkeypatch.setattr(guard, "_literal_invocation", bounded)
+    monkeypatch.setattr(guard, "_default_pr_lookup", lambda *a, **k: {"login": "alice", "state": "OPEN"})
+    monkeypatch.setattr(guard, "_default_current_login", lambda *a, **k: "bot")
+    commands = ["gh pr close 203 --repo example/project", "gh pr close 204 --repo example/other"]
+    if reverse:
+        commands.reverse()
+    assert guard.needs_observations(_shell("gh pr close 204 --repo example/other"))
+    result = policy.decide({
+        "cwd": str(tmp_path),
+        "toolCalls": [{"name": "bash", "args": {"command": command}} for command in commands],
+    }, home=tmp_path, load_sibling=load, merge_decisions=client._merge_pre_decisions, budget_seconds=25)
+    assert result["permissionDecision"] == "deny"
+    assert "#203 in example/project" in result["permissionDecisionReason"]
+
+
 def test_oversized_closure_confirmation_refuses_instead_of_truncating() -> None:
     command = "; ".join(f"gh pr close {number} --repo example/project" for number in range(100, 140))
     d = guard.decide(
