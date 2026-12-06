@@ -427,3 +427,31 @@ test("catch-up re-reads reviews missed by the last read and retries incomplete s
   assert.deepEqual(await gate.staleHeads({ github, context, now }),
     [sha(1), sha(3), sha(4), sha(7), sha(9), sha(11), sha(12)].sort());
 });
+
+test("a signal run also catches up heads with unread reviews, and survives a failed catch-up", async () => {
+  const STALE = "c".repeat(40);
+  const { github } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
+  const signal = { ...context, eventName: "workflow_run", payload: { workflow_run: {
+    path: require("./pr-signal.cjs").SIGNAL_PATH, head_sha: HEAD, pull_requests: [{ number: 7 }],
+  } } };
+  github.graphql = async () => ({ repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{
+    headRefOid: STALE, authorAssociation: "COLLABORATOR",
+    reviews: { nodes: [{ submittedAt: "2026-12-06T12:00:00Z", databaseId: "6210500205" }] },
+    commits: { nodes: [{ commit: { oid: STALE, status: { context: { createdAt: "2026-12-06T11:50:00Z",
+      targetUrl: `${RUN}#reviews-through=2026-12-06T11:40:00.000Z&read=6210400000` } } } }] },
+  }] } } });
+  assert.deepEqual(await gate.resolveHeads({ github, context: signal, core }), [HEAD, STALE]);
+
+  github.graphql = async () => { throw new Error("GraphQL rate limited"); };
+  const warnings = [];
+  assert.deepEqual(await gate.resolveHeads({ github, context: signal,
+    core: { info() {}, warning: (m) => warnings.push(m) } }), [HEAD]);
+  assert.match(warnings[0], /GraphQL rate limited/);
+
+  // An explicit dispatch keeps its single-PR selection.
+  const dispatch = { ...context, eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "7" } } };
+  let queried = false;
+  github.graphql = async () => { queried = true; return {}; };
+  assert.deepEqual(await gate.resolveHeads({ github, context: dispatch, core }), [HEAD]);
+  assert.equal(queried, false);
+});
