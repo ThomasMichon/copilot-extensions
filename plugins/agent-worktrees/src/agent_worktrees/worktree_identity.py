@@ -25,6 +25,8 @@ from agent_procutil import no_window_kwargs
 from . import config as cfg
 from . import git_ops, output, tracking
 from .creation_identity import IdentityMode, new_tracking_identity, validate_mode
+from .codename_attribution import matches_codename
+from .tracking_lifecycle import create_new_record_if_absent
 
 
 def _worktree_id_from_git(cwd: Path, *, isolated_repository: bool = False) -> str | None:
@@ -44,7 +46,7 @@ def _worktree_id_from_git(cwd: Path, *, isolated_repository: bool = False) -> st
     try:
         result = git_ops.git(
             "rev-parse", "--git-dir", cwd=str(cwd), check=False, timeout=10,
-            **({"isolated_repository": True} if isolated_repository else {}),
+            isolated_repository=isolated_repository,
         )
     except Exception:
         return None
@@ -173,7 +175,7 @@ def _adopt_linked_worktree(
         if not branch:
             return None
         tracking_path = cfg.tracking_dir()
-        record, _created = tracking.create_new_record_if_absent(
+        record, _created = create_new_record_if_absent(
             worktree_id=worktree_id,
             branch=branch,
             worktree_path=str(root),
@@ -407,7 +409,7 @@ def resolve_worktree_id_by_codename(codename: str) -> str | None:
     matches = [
         rec.worktree_id
         for rec in tracking.list_records(tdir)
-        if rec.codename == codename
+        if matches_codename(codename, rec.codename, rec.worktree_id)
     ]
     if len(matches) > 1:
         output.err(

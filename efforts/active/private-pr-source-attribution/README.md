@@ -252,8 +252,8 @@ Agent-recommended maintenance of that existing required-context contract.
 
 ### Phase 7 - Public short-ID disambiguation (#15534)
 
-- [ ] Review the [bounded design and compatibility plan](short-identifiers.md) before implementation; retain existing independent parent gates.
-- [ ] Pair producer/root codenames with their validated short IDs at initial preparation and later managed updates, without publishing private identifier components or changing assigned tracking-store codenames.
+- [x] Review the [bounded design and compatibility plan](short-identifiers.md) before implementation; retain existing independent parent gates. Proposal #15536 merged after current-head approval and passing checks.
+- [x] Pair producer/root codenames with their validated short IDs at initial preparation and later managed updates, without publishing private identifier components or changing assigned tracking-store codenames. Source implementation and focused validation complete; review, release and installed acceptance remain below.
 - [ ] Preserve bare-codename and old-token compatibility in normal lookup paths, qualify ambiguous/colliding names, and deliver through review, required CI and promotion.
 
 ## Validation Plan
@@ -310,6 +310,43 @@ obligations, not a preselected encryption implementation or a deployment action.
 No production secret is read or written by the planning slice.
 
 ## Journal
+
+### 2026-12-06 - Short-ID source implementation and validation
+
+The source now emits a validated four-character allocation suffix with producer
+and originating-root codenames. Root formatting uses the same validated or frozen
+chain snapshot as the root identity, and omits ancestry that cannot be revalidated.
+Assigned tracking-store codenames and encrypted payload schemas are unchanged.
+Normal lookup accepts both bare and compound handles, preserves legacy remote
+queries, and rejects ambiguity or incomplete compound-handle discovery rather
+than silently selecting a different worktree.
+
+The focused six-file Python packet passed all 265 tests. After the final
+root-chain revalidation correction, all 58 root tests passed again. Whole-file
+strict typing passed for the 11 changed Python files on Linux and Windows
+targets, and all 44 admitted projects passed their existing type gates. The
+source-marker Node packet passed 51 tests. Python lint, install-contract,
+documentation-consistency and effort-structure checks passed.
+
+A separate broader packet exposed six unchanged fixture failures:
+`test_attribution_prepare.py` has two records missing the required machine tuple,
+and `test_codename_cli.py` has four patches of a removed `state_root` alias.
+These fixtures were not rewritten in this bounded change. Their failures remain
+visible limitations of that packet, not passing validation or a waiver of required
+CI. The changed publication/preparation path is exercised through the focused
+root-chain consumer tests. No unrelated fixture modernization is claimed.
+
+Review, required CI, promotion, ordinary installed publication/lookup and the
+existing shared-key configured-consumer/adoption gates remain open. No key was
+generated, rotated or exported by this implementation.
+
+### 2026-12-06 - Short-ID proposal reviewed
+
+Proposal #15536 merged after Copilot approved its current head with no open
+findings and the required checks passed. Phase 7 implementation now proceeds
+through the existing marker and lookup boundaries. This clears only the
+proposal gate; compatibility, release, installed-path and the parent's
+independent adoption/workflow acceptance remain open.
 
 ### 2026-12-06 - Proposed short-ID disambiguation
 

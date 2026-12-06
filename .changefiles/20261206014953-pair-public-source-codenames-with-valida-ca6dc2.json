@@ -1,0 +1,9 @@
+{
+  "comment": "Pair public source codenames with validated short IDs and preserve compatible lookup",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

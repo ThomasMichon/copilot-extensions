@@ -42,11 +42,15 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from dataclasses import dataclass
+
+from agent_procutil import no_window_kwargs
 
 from . import claimant
 from . import config as cfg
 from . import machine_identity
+from .codename_attribution import split_codename_selector, worktree_short_id
 
 #: Escape hatch: set truthy to disable the cross-machine SSH scan entirely
 #: (mirrors ``claimant.py``'s ``AGENT_WORKTREES_NO_REMOTE_CLAIMANT``), so a
@@ -81,21 +85,26 @@ class AmbiguousCodenameError(ValueError):
         self.matches = matches
         machines = ", ".join(sorted(m.machine for m in matches))
         super().__init__(
-            f"Codename '{codename}' matches worktrees on more than one "
-            f"machine: {machines}. This is a genuine cross-machine "
-            f"collision (codenames are only collision-checked locally, per "
-            f"the accepted Phase 3 design tradeoff) -- resolve manually."
+            f"Codename '{codename}' matches more than one worktree on "
+            f"machine(s): {machines}. Public handles are not globally unique "
+            f"-- resolve manually."
         )
 
 
-def _known_machine_keys(*, exclude: str | None) -> list[str]:
+class IncompleteCodenameLookupError(ValueError):
+    """A compound selector cannot be declared unique across unavailable stores."""
+
+
+def _known_machine_keys(*, exclude: str | None, strict: bool = False) -> list[str]:
     """Every Copilot-enabled, ssh-ready machine key from ``machines.yaml``,
-    excluding *exclude* (typically the local machine). Empty when the
-    registry is unavailable -- never raises."""
+    excluding *exclude* (typically the local machine). An unavailable
+    registry yields no keys unless strict compound lookup requires completeness."""
     try:
         config = cfg.load_config()
         entries = cfg.load_machines_yaml(config.default_repo.anchor)
     except Exception:
+        if strict:
+            raise IncompleteCodenameLookupError("Codename lookup machine registry is unavailable")
         return []
     keys = []
     for key, entry in entries.items():
@@ -127,20 +136,26 @@ def _remote_probe_cmd(shell: str, project: str, codename: str) -> str:
     return f"bash -lc '{inner}'"
 
 
-def _parse_lookup(stdout: str) -> str | None:
+def _parse_lookup(stdout: str, *, strict: bool = False) -> str | None:
     """Extract the matched ``worktree_id`` from a ``codename-lookup`` JSON
     envelope (or None on any parse failure/no-match). Tolerates surrounding
     shell/banner noise by scanning for the JSON object, exactly like
     ``claimant.py``'s ``_parse_alive``."""
-    if not stdout:
-        return None
     start = stdout.find("{")
     end = stdout.rfind("}")
-    if start < 0 or end <= start:
-        return None
     try:
+        if start < 0 or end <= start:
+            raise ValueError("missing lookup response")
         data = json.loads(stdout[start:end + 1])
+        if not isinstance(data, dict) or type(data.get("found")) is not bool:
+            raise ValueError("invalid lookup response")
+        if data["found"] and not (
+            isinstance(data.get("worktree_id"), str) and data["worktree_id"]
+        ):
+            raise ValueError("missing matched identity")
     except (ValueError, TypeError):
+        if strict:
+            raise IncompleteCodenameLookupError("Codename lookup returned an invalid response")
         return None
     if not data.get("found"):
         return None
@@ -149,13 +164,12 @@ def _parse_lookup(stdout: str) -> str | None:
 
 
 def _probe_machine(
-    machine_key: str, project: str, codename: str, *, timeout: float,
+    machine_key: str, project: str, codename: str, *, timeout: float, strict: bool = False,
 ) -> str | None:
     """SSH to *machine_key* and ask its local ``codename-lookup`` endpoint.
 
-    Every failure mode -- unresolvable machine, ssh error, timeout,
-    unparseable/negative response -- degrades to ``None`` (no match), never
-    raises. Mirrors ``claimant.py``'s ``_remote_claimant_alive`` shape.
+    Legacy lookup failures degrade to ``None``. Strict compound lookup raises
+    on unavailable or invalid responses instead of treating them as no match.
 
     Defense in depth: refuses to SSH when *machine_key* actually resolves to
     THIS machine (canonicalized via :func:`machine_identity.is_local_machine`,
@@ -171,6 +185,8 @@ def _probe_machine(
         return None
     resolved = claimant.resolve_machine_ssh(machine_key)
     if resolved is None:
+        if strict:
+            raise IncompleteCodenameLookupError(f"Codename lookup is unavailable on '{machine_key}'")
         return None
     alias, shell = resolved
     remote_cmd = _remote_probe_cmd(shell, project, codename)
@@ -179,13 +195,39 @@ def _probe_machine(
             ["ssh", "-o", "BatchMode=yes",
              "-o", f"ConnectTimeout={max(1, int(timeout))}",
              alias, remote_cmd],
-            capture_output=True, text=True, timeout=timeout + 4,
+            capture_output=True, text=True, timeout=timeout if strict else timeout + 4,
+            **no_window_kwargs(),
         )
     except (subprocess.SubprocessError, OSError):
+        if strict:
+            raise IncompleteCodenameLookupError(f"Codename lookup failed on '{machine_key}'")
         return None
     if proc.returncode != 0:
+        if strict:
+            raise IncompleteCodenameLookupError(
+                f"Codename lookup on '{machine_key}' failed or reported an ambiguous selector"
+            )
         return None
-    return _parse_lookup(proc.stdout)
+    return _parse_lookup(proc.stdout, strict=strict)
+
+
+def _probe_compound_machine(
+    machine_key: str, project: str, selector: str, base: str, suffix: str, *, timeout: float,
+) -> list[RemoteCodenameMatch]:
+    """Use old endpoint syntax for both literal and compound interpretations."""
+    deadline = time.monotonic() + timeout + 4
+    identities: set[str] = set()
+    for query in (selector, base):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise IncompleteCodenameLookupError(f"Codename lookup timed out on '{machine_key}'")
+        identity = _probe_machine(machine_key, project, query, timeout=remaining, strict=True)
+        if identity and (query == selector or worktree_short_id(identity) == suffix):
+            identities.add(identity)
+    return [
+        RemoteCodenameMatch(machine=machine_key, worktree_id=identity)
+        for identity in sorted(identities)
+    ]
 
 
 def resolve_codename_cross_machine(
@@ -234,19 +276,33 @@ def resolve_codename_cross_machine(
     from . import codename as codename_mod
     if not codename_mod.is_valid_handle(codename):
         return []
+    compound = split_codename_selector(codename)
     if project is None:
         try:
             project = cfg.project_name()
         except Exception:
+            if compound:
+                raise IncompleteCodenameLookupError("Codename lookup project is unavailable")
             return []
     elif not isinstance(project, str) or not cfg._PROJECT_NAME_RE.fullmatch(project):
         return []
     try:
         self_machine = cfg.load_config().machine
     except Exception:
+        if compound:
+            raise IncompleteCodenameLookupError("Codename lookup local machine is unavailable")
         self_machine = None
     matches: list[RemoteCodenameMatch] = []
-    for machine_key in _known_machine_keys(exclude=self_machine):
+    keys = (
+        _known_machine_keys(exclude=self_machine, strict=True)
+        if compound else _known_machine_keys(exclude=self_machine)
+    )
+    for machine_key in keys:
+        if compound:
+            matches.extend(_probe_compound_machine(
+                machine_key, project, codename, *compound, timeout=timeout,
+            ))
+            continue
         worktree_id = _probe_machine(machine_key, project, codename, timeout=timeout)
         if worktree_id:
             matches.append(RemoteCodenameMatch(machine=machine_key, worktree_id=worktree_id))

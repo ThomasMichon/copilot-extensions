@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import socket
+import subprocess
+from typing import Any, cast
 
 import pytest
 import yaml
 
 from agent_worktrees import config as cfg, creation_identity, execution_spaces
 from agent_worktrees import git_ops, tracking, worktree_identity
+from agent_worktrees import tracking_lifecycle
+from agent_worktrees.tracking_controller_relations import set_controller_relation
 from agent_worktrees.worktree_machine_identity import WorktreeMachineIdentity
 
 
@@ -38,7 +43,7 @@ def adoption_config(
     monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: config)
     monkeypatch.setattr(cfg, "active_project", lambda: "project")
     monkeypatch.setattr(cfg, "detect_platform", lambda: platform)
-    monkeypatch.setattr(cfg.socket, "gethostname", lambda: "desk-wsl")
+    monkeypatch.setattr(socket, "gethostname", lambda: "desk-wsl")
     monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / (name or "project"))
     cfg.project_dir().mkdir()
     (cfg.project_dir() / "config.yaml").write_text(yaml.safe_dump({
@@ -91,7 +96,7 @@ def test_tuple_adoption_producer_tracking_json_and_relationships(
         else Path(adoption_config.srcroot) / "external" / record.worktree_id
     )
     controller_ref = f"{record.execution_machine}/project/controller#controller-session"
-    relation = tracking.set_controller_relation(record, controller_ref=controller_ref)
+    relation = set_controller_relation(record, controller_ref=controller_ref)
     record = tracking.load_record(record.yaml_path)
     assert record.active_controllers[0].controller_ref == controller_ref
     assert record.active_controllers[0].relation_revision == relation.relation_revision
@@ -119,7 +124,7 @@ def test_actual_tuple_adoption_without_map_enrollment(
     map_kind: str, physical_name: str,
 ) -> None:
     config = adoption_config
-    monkeypatch.setattr(cfg.socket, "gethostname", lambda: "Observed-Host-win")
+    monkeypatch.setattr(socket, "gethostname", lambda: "Observed-Host-win")
     topology = Path(config.default_repo.anchor) / "machines.yaml"
     maps = {
         "empty": {},
@@ -205,10 +210,10 @@ def test_tuple_adoption_existing_record_refreshes_reporter_and_preserves_history
 def test_tuple_adoption_competing_if_absent_winner_is_not_upgraded(
     adoption_config: cfg.Config, monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
-    real_create = tracking.create_new_record_if_absent
+    real_create = tracking_lifecycle.create_new_record_if_absent
     winner_bytes: list[bytes] = []
 
-    def competing_create(*args, **kwargs):
+    def competing_create(*args: Any, **kwargs: Any) -> tuple[tracking.WorktreeRecord, bool]:
         winner_kwargs = dict(kwargs)
         winner_kwargs.pop("machine_identity_factory")
         winner, created = real_create(*args, **winner_kwargs)
@@ -217,6 +222,7 @@ def test_tuple_adoption_competing_if_absent_winner_is_not_upgraded(
         return real_create(*args, **kwargs)
 
     monkeypatch.setattr(tracking, "create_new_record_if_absent", competing_create)
+    monkeypatch.setattr(worktree_identity, "create_new_record_if_absent", competing_create)
     monkeypatch.setattr(
         creation_identity, "new_machine_identity",
         lambda *_a: pytest.fail("the losing creation must not derive a tuple"),
@@ -260,7 +266,7 @@ def test_new_tuple_adoption_refuses_without_creating_a_record(
 def test_tuple_anchor_rejects_caller_namespace_not_receiving_config(
     adoption_config: cfg.Config, defect: str,
 ) -> None:
-    arguments = {
+    arguments: dict[str, Any] = {
         "anchor_path": adoption_config.default_repo.anchor,
         "repo": adoption_config.repo_name, "machine": adoption_config.machine,
         "platform_name": adoption_config.platform, "tracking_path": cfg.tracking_dir(),
@@ -303,7 +309,7 @@ def test_unknown_adoption_mode_refuses_explicitly(
     adoption_config: cfg.Config, kind: str,
 ) -> None:
     with pytest.raises(ValueError, match="Unsupported creation identity mode"):
-        _produce(adoption_config, kind, mode="unsupported")
+        _produce(adoption_config, kind, mode=cast(creation_identity.IdentityMode, "unsupported"))
     assert not list(cfg.tracking_dir().glob("*.yaml"))
 
 
@@ -323,7 +329,7 @@ def test_new_adoption_record_retains_supplied_destination_for_later_save(
             WorktreeMachineIdentity("desk", "wsl", "custom-space")
             if producer == "if-absent-tuple" else None
         )
-        record, created = tracking.create_new_record_if_absent(
+        record, created = tracking_lifecycle.create_new_record_if_absent(
             "external", "retained", str(tmp_path / "external"), "project",
             identity.machine if identity is not None else "custom-space", "wsl", supplied,
             machine_identity=identity,
@@ -351,13 +357,13 @@ def test_repo_discovery_git_probe_uses_shared_headless_kwargs(
         worktree_identity, "no_window_kwargs", lambda: {"creationflags": 123}, raising=False,
     )
     monkeypatch.chdir(tmp_path)
-    calls = []
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
-    def probe(command, **kwargs):
+    def probe(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((command, kwargs))
-        return worktree_identity.subprocess.CompletedProcess(command, 0, str(anchor), "")
+        return subprocess.CompletedProcess(command, 0, str(anchor), "")
 
-    monkeypatch.setattr(worktree_identity.subprocess, "run", probe)
+    monkeypatch.setattr(subprocess, "run", probe)
     assert worktree_identity._find_repo_dir() == anchor
     assert len(calls) == 1
     assert calls[0][1]["creationflags"] == 123
