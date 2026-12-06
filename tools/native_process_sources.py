@@ -24,6 +24,7 @@ TOOLS = (
     "native_qualification_receiver.py", "native_qualification_contract.py",
     "plugin_test_containment.py", "plugin_test_cleanup.py",
     "plugin_test_lifecycle.py", "plugin_test_environment.py",
+    "plugin_test_resources.py", "cache_directory_paths.py",
     "plugin_test_containment_posix.py", "plugin_test_containment_observation.py",
     "plugin_test_containment_darwin.py",
     "native_test_paths.py", LAUNCHER,

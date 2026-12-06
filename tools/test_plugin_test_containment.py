@@ -286,7 +286,7 @@ def test_native_application_default_sandbox_is_owner_scoped(
         sandbox = tmp_path / "outside"
     elif case == "nested":
         sandbox = default / "unrelated" / "c-fixture"
-    monkeypatch.setattr(plugin_test_lifecycle.sys, "platform", "linux" if case == "non-windows" else "win32")
+    monkeypatch.setattr(sys, "platform", "linux" if case == "non-windows" else "win32")
     monkeypatch.delenv("AGENT_SCRATCH_ROOT", raising=False)
     if case == "configured":
         monkeypatch.setenv("AGENT_SCRATCH_ROOT", str(default))
@@ -390,7 +390,7 @@ def test_native_application_retains_runner_lease_limits_and_cleanup(
     assert environment[plugin_test_containment.CONTAINED_ENV] == "1"
     if cleanup == "settled" and not controller_failure:
         events.clear()
-        monkeypatch.setattr(plugin_test_lifecycle.sys, "platform", "win32")
+        monkeypatch.setattr(sys, "platform", "win32")
         monkeypatch.setattr(plugin_test_lifecycle, "scratch_root", lambda *_args, **_kwargs: tmp_path.parent)
         monkeypatch.delenv("AGENT_SCRATCH_ROOT", raising=False)
         monkeypatch.setenv("RUNNER_TEMP", str(tmp_path / "separate-hosted-temp"))

@@ -467,8 +467,9 @@ original entries and qualification details, newest first:
   original Windows packet correctly refused its default scratch sandbox under
   the old runner-temp-only native venue check. That same hosted test owner now
   recognizes its canonical default Windows sandbox without accepting arbitrary
-  configured roots, local/self-hosted venues or nested containment. Nineteen
-  focused admission/lifecycle controls pass; full qualification and merge remain.
+  configured roots, local/self-hosted venues or nested containment. Forty focused
+  admission/lifecycle/prepared-source controls pass after retaining the canonical
+  scratch helper's complete source closure; full qualification and merge remain.
 - 2026-12-06 - the current native portfolio completed 22/24 cells, including all
   twelve Linux cells. The Windows caller-loss packet now uses its native test
   owner's ordinary OS-temp selection rather than a Network Service-owned drive;

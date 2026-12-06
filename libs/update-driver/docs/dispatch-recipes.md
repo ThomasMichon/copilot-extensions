@@ -13,9 +13,13 @@ private-path ancestor policy. Its packet now retains the test owner's ordinary
 OS-temp scratch selection instead of forcing the runner's shared temporary
 drive. That moved the packet past the ancestor mismatch to the native test
 owner's runner-temp-only venue check. The
-[existing native test owner](../../../TESTING.md) now recognizes its canonical
-default Windows scratch sandbox too, while retaining hosted-only admission,
-leases, bounds and cleanup. Ownership checks and filesystem ACLs are unchanged.
+[existing native test owner](../../../tools/plugin_test_lifecycle.py) now
+recognizes an immediate sandbox child of its canonical default Windows test
+scratch root when no scratch override is configured. Arbitrary configured roots,
+unrelated or nested directories outside runner temp do not gain admission.
+GitHub-hosted admission, contained-caller refusal, leases, bounds and cleanup
+remain unchanged. Runner metadata, ownership checks and filesystem ACLs are
+unchanged.
 
 The canonical pinned UV catalog now includes the declared CPython 3.11.18 helper;
 the former catalog stopped at 3.11.16. Qualification copies its foundation from
