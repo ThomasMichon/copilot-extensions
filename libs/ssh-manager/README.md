@@ -71,6 +71,20 @@ Children without a confirmed exit remain registered to their connection.
   eligible subscription restoration, reconnect backoff and automatic recovery.
   Existing reconnect/idle-retirement ownership is established before cancellable
   process cleanup so interruption cannot orphan live owners.
+- **Opt-in value-free diagnostics** -- `LocalForward`, `SupervisedRelayForward`
+  and `create_ssh_subprocess` accept `redact_diagnostics=True` (default off;
+  with it off, diagnostics are unchanged). Under the policy their log records,
+  their background tasks' outcomes and every exception leaving their public
+  operations carry no ssh argv, destination, profile, stderr or exception
+  text. A failure leaves as `ssh_manager.redaction.RedactedSSHConnectionError`
+  (`RedactedSSHLaunchError` for a launch), naming only the stage and the
+  original exception type, with no cause, context or traceback chain from the
+  original. Timeouts and the other control-flow types callers match on keep
+  their type as fresh, argument-free instances; `CancelledError` propagates
+  unchanged. While a launch runs, asyncio's debug record of the program it
+  starts shows `<redacted>`, and an agent-procutil Job-helper failure record
+  carries only a fresh, argument-free instance of its exception type. Use it
+  when the destination or its ssh configuration must stay out of logs.
 
 ## Usage
 

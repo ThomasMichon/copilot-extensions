@@ -1,0 +1,25 @@
+{
+  "comment": "Add an opt-in diagnostics redaction policy to ssh-manager forwards and relays. LocalForward and SupervisedRelayForward accept redact_diagnostics, which withholds raw ssh stderr, destinations, argv and tracebacks from their logs and errors and is threaded through create_ssh_subprocess into the Windows proxy broker (nested ProxyJump hops included) and its process and job watchers; with it set, every exception leaving an ssh-manager boundary (forward and relay establish, settle, teardown, refresh, cancel, start and stop; proxy close; launch; registered process cleanup) is re-raised as a value-free RedactedSSHConnectionError (RedactedSSHLaunchError for a launch) naming only its stage and exception type with its chain cut, and every background task's failure (proxy connections and their cleanup, relay cleanup and monitor tasks, abandoned process cleanups) is retrieved and logged value-free; cancellation passes through unchanged and a failed teardown still surfaces. The default is off, so every existing caller keeps its current diagnostics.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
