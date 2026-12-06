@@ -103,7 +103,8 @@ class _Census(list[CoordProc]):
 
     A process whose command line could not be read, or whose ``ps`` listing was
     refused, is neither a coordinator nor shown to be something else. Its pid is
-    ``unclassified``: a later check must treat it as possibly still ours, never
+    ``unclassified``: its identity is unknown, so a later check must neither
+    signal it (the number may now belong to an unrelated process) nor report it
     as confirmed gone.
     """
 
@@ -495,18 +496,23 @@ def _confirmed_gone_or_reused(
     pid: int,
     *,
     list_procs: Callable[[], list[CoordProc]] = _iter_coordinator_processes_strict,
-) -> bool:
+) -> bool | None:
     """True only when enumeration *succeeded* and confirms ``pid`` is no
     longer our coordinator (already gone, or the OS recycled the number to
     an unrelated process). ``False`` -- meaning "do not skip escalation" --
-    covers "it's still our coordinator" and every indeterminate outcome:
-    enumeration itself failed (e.g. a transient ``ps``/CIM error), or the
-    census could not classify ``pid`` (an unreadable command line, a refused
-    listing). The census's own verdict is the only evidence: there is no second
-    read to recover a skipped pid with. A failed probe must never be read as
-    proof of a safe-to-skip pid reuse, or a flaky enumeration call would
-    silently spare a genuine straggler and recreate the very false-"reaped"
-    result this module exists to prevent.
+    covers "it's still our coordinator" and a failed enumeration (e.g. a
+    transient ``ps``/CIM error). A failed probe must never be read as proof of
+    a safe-to-skip pid reuse, or a flaky enumeration call would silently spare
+    a genuine straggler and recreate the very false-"reaped" result this module
+    exists to prevent.
+
+    ``None`` means the census saw ``pid`` but could not classify it (an
+    unreadable command line, a refused ``ps`` listing): its identity is
+    unknown. The number may have been recycled to an unrelated process (for
+    example a leased launch that a ``ps`` listing cannot parse), so the caller
+    must not signal it, and must not report it gone either. The census's own
+    verdict is the only evidence: there is no second read to recover a skipped
+    pid with.
     The default ``list_procs`` is deliberately the *strict* (non-fail-soft)
     enumerator -- the fail-soft ``iter_coordinator_processes`` would collapse
     a real probe failure to ``[]``, which is indistinguishable here from "it
@@ -520,7 +526,9 @@ def _confirmed_gone_or_reused(
         return False
     if any(p.pid == pid for p in procs):
         return False
-    return pid not in _unclassified(procs)
+    if pid in _unclassified(procs):
+        return None
+    return True
 
 
 def select_superseded_pids(
@@ -549,7 +557,7 @@ def terminate_pid(
     kill_grace_seconds: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
     pid_alive: Callable[[int], bool] = _pid_alive,
-    confirmed_gone_or_reused: Callable[[int], bool] | None = _confirmed_gone_or_reused,
+    confirmed_gone_or_reused: Callable[[int], bool | None] | None = _confirmed_gone_or_reused,
     is_windows: bool = os.name == "nt",
 ) -> bool:
     """Terminate ``pid`` and confirm it is actually gone before reporting so.
@@ -576,13 +584,26 @@ def terminate_pid(
     pid-based TOCTOU race (a truly airtight guard needs an OS-bound process
     handle/birth-time check that neither this module nor any of this
     codebase's other pid-based termination paths currently use).
+
+    When ``confirmed_gone_or_reused`` returns ``None`` (the census could not
+    classify the pid, so its identity is unknown), at either check, nothing
+    further is signalled and the termination is reported unverified
+    (``False``): the pid is neither shown to be ours nor shown to be gone.
     """
-    if confirmed_gone_or_reused is not None and confirmed_gone_or_reused(pid):
-        log.debug(
-            "pid=%s already confirmed gone or reused before the first signal "
-            "-- skipping rather than signalling a stale candidate", pid,
-        )
-        return True
+    if confirmed_gone_or_reused is not None:
+        verdict = confirmed_gone_or_reused(pid)
+        if verdict is None:
+            log.warning(
+                "pid=%s could not be identified before the first signal -- not "
+                "signalling a possibly reused pid; termination unverified", pid,
+            )
+            return False
+        if verdict:
+            log.debug(
+                "pid=%s already confirmed gone or reused before the first signal "
+                "-- skipping rather than signalling a stale candidate", pid,
+            )
+            return True
 
     if is_windows:
         try:
@@ -610,17 +631,26 @@ def terminate_pid(
     if not pid_alive(pid):
         return True
 
-    if confirmed_gone_or_reused is not None and confirmed_gone_or_reused(pid):
-        # pid_alive found *something* alive at that number, but enumeration
-        # positively confirms it is no longer our coordinator -- the OS
-        # already recycled it to an unrelated process in the tiny window
-        # since our last check. Escalating here would SIGKILL a stranger;
-        # the process we actually meant to terminate is already gone.
-        log.debug(
-            "pid=%s confirmed no longer our coordinator -- treating as "
-            "already gone rather than escalating against a reused pid", pid,
-        )
-        return True
+    if confirmed_gone_or_reused is not None:
+        verdict = confirmed_gone_or_reused(pid)
+        if verdict is None:
+            log.warning(
+                "pid=%s survived SIGTERM but could not be identified -- not "
+                "escalating against a possibly reused pid; termination unverified",
+                pid,
+            )
+            return False
+        if verdict:
+            # pid_alive found *something* alive at that number, but enumeration
+            # positively confirms it is no longer our coordinator -- the OS
+            # already recycled it to an unrelated process in the tiny window
+            # since our last check. Escalating here would SIGKILL a stranger;
+            # the process we actually meant to terminate is already gone.
+            log.debug(
+                "pid=%s confirmed no longer our coordinator -- treating as "
+                "already gone rather than escalating against a reused pid", pid,
+            )
+            return True
 
     log.warning(
         "pid=%s did not exit within %.1fs of SIGTERM -- escalating to SIGKILL "

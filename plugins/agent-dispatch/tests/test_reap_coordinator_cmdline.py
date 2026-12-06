@@ -7,6 +7,7 @@ import shlex
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -359,15 +360,20 @@ def _empty_census() -> list[CoordProc]:
     return []
 
 
-def _census_missing_pid_123() -> list[CoordProc]:
-    return _Census(unclassified=[123])
+_REUSED_BY_A_LEASED_LAUNCH = f"123 python -c {_LEASED_BOOTSTRAP} /tmp/site -m unrelated serve\n"
 
 
-def test_a_pid_the_census_could_not_classify_is_still_signalled(
+def _ps_census(*listings: str) -> Callable[[], list[CoordProc]]:
+    remaining = iter(listings)
+    return lambda: _Census(*_scan_ps(next(remaining)))
+
+
+def test_a_coordinator_pid_reused_by_a_leased_launch_is_never_signalled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The census skipped a process whose cmdline it could not read; that is not
-    proof the pid is gone, so termination must still signal it."""
+    """``ps`` fallback: the selected coordinator exited and its number now
+    belongs to an unrelated leased launch the listing cannot parse. Its identity
+    is unknown, so it is neither signalled nor reported gone."""
     sent = _record_signals(monkeypatch)
 
     ok = reap_mod.terminate_pid(
@@ -376,20 +382,42 @@ def test_a_pid_the_census_could_not_classify_is_still_signalled(
         poll_seconds=0.0,
         sleep=lambda _s: None,
         confirmed_gone_or_reused=lambda pid: _confirmed_gone_or_reused(
-            pid, list_procs=_census_missing_pid_123,
+            pid, list_procs=_ps_census(_REUSED_BY_A_LEASED_LAUNCH),
         ),
         is_windows=False,
     )
-    assert ok is True
+    assert ok is False
+    assert sent == []
+
+
+def test_a_coordinator_pid_reused_while_awaiting_sigterm_is_not_escalated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _record_signals(monkeypatch)
+    census = _ps_census("123 python -m agent_dispatch serve\n", _REUSED_BY_A_LEASED_LAUNCH)
+
+    ok = reap_mod.terminate_pid(
+        123,
+        grace_seconds=0.0,
+        poll_seconds=0.0,
+        sleep=lambda _s: None,
+        pid_alive=lambda _pid: True,
+        confirmed_gone_or_reused=lambda pid: _confirmed_gone_or_reused(
+            pid, list_procs=census,
+        ),
+        is_windows=False,
+    )
+    assert ok is False
     assert sent == [signal.SIGTERM]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="procfs is POSIX-only")
-def test_a_pid_skipped_once_and_readable_afterwards_is_still_signalled(
+def test_a_transiently_unreadable_pid_is_left_unverified_without_a_second_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A transient read error skips a live coordinator; reading it again later
-    must not turn that skip into a confirmed absence (no second-read shortcut)."""
+    """A transient read error skips a live coordinator; the census verdict is
+    "unknown", so it is not signalled and not reported gone, and nothing reads it
+    again to turn that skip into a confirmed absence."""
     proc = tmp_path / "proc"
     (proc / "123").mkdir(parents=True)
     (proc / "123" / "cmdline").write_bytes(b"python\0-m\0agent_dispatch\0serve\0")
@@ -422,8 +450,8 @@ def test_a_pid_skipped_once_and_readable_afterwards_is_still_signalled(
         ),
         is_windows=False,
     )
-    assert ok is True
-    assert sent == [signal.SIGTERM]
+    assert ok is False
+    assert sent == []
     assert len(reads) == 1  # the verdict came from the census alone
 
 
@@ -443,7 +471,7 @@ def test_a_pid_the_census_confirms_gone_is_never_signalled(
     assert sent == []
 
 
-def test_the_home_scoped_reap_signals_a_selected_coordinator_the_census_skipped(
+def test_the_home_scoped_reap_never_signals_a_selected_pid_the_census_could_not_classify(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     home = tmp_path / "agent-dispatch"
@@ -458,5 +486,6 @@ def test_the_home_scoped_reap_signals_a_selected_coordinator_the_census_skipped(
         list_procs=lambda: [CoordProc(1, cmdline), CoordProc(2, cmdline)],
         home=home,
     )
-    assert sent == [signal.SIGTERM]
-    assert result.reaped == [2]
+    assert sent == []
+    assert result.reaped == []
+    assert result.errors == ["terminate pid=2 failed"]
