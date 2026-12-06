@@ -1,5 +1,5 @@
 {
-  "comment": "SSH auth-hook planning moves into its own module and can give a client that does not use the shared SSH connection its own auth-hook forwards on per-session remote ports, advertised through the hook environment. Existing launches keep their current forwards.",
+  "comment": "SSH auth-hook planning moves into its own module. A Session-Host-hosted SSH launch reuses the classic auth-hook forwards over the shared SSH connection, with the credential relay's remote port pinned per session, and refuses a hosted environment that would leave a forward unadvertised. Existing launches are unchanged.",
   "changes": [
     {
       "plugin": "agent-bridge",

@@ -38,7 +38,7 @@ from .session_lifecycle_cli import (
     _agent_worktrees_launch_prefix,
 )
 from .spawn_target import PluginRef as PluginRef, SpawnTarget as SpawnTarget
-from .ssh_auth_hooks import plan_auth_hooks
+from .ssh_auth_hooks import RELAY_HOOK_NAME as RELAY_HOOK_NAME, Hosted, plan_auth_hooks
 from .windows_ssh_launch import (
     _WINDOWS_INLINE_COMMAND_LIMIT as _WINDOWS_INLINE_COMMAND_LIMIT,
     _WINDOWS_SSH_SHELLS,
@@ -49,12 +49,6 @@ from .windows_ssh_launch import (
 from .stale_launcher import _reresolve_stale_interpreter as _reresolve_stale_interpreter
 
 log = logging.getLogger("agent-bridge")
-
-# Auth hook that reverse-forwards the credential relay over SSH. Its port is
-# sourced from the daemon's *live* relay (get_live_relay_port) rather than a
-# static machines.yaml value, so the relay's actually-bound port is honored and
-# machines.yaml need not hardcode the port per machine.
-RELAY_HOOK_NAME = "git-credential-relay"
 
 # Max bytes for a single newline-delimited ACP JSON-RPC frame read from an agent
 # subprocess's stdout. asyncio's StreamReader defaults to 64 KiB per line, which
@@ -892,7 +886,8 @@ async def prepare_ssh_launch(
     tracker: ConnectTracker | None = None,
     connect_timeout: float | None = None,
     session_id: str = "",
-    own_forwards: bool = False,
+    hosted: bool = False,
+    relay_remote_port: int | None = None,
 ) -> tuple[Any, str, list[str]]:
     """Prepare a remote Copilot ACP launch over SSH without opening its channel.
 
@@ -900,12 +895,11 @@ async def prepare_ssh_launch(
     ConnectionManager, the remote launch command and the live auth-hook ``-R``
     forwards. Auth hooks are applied (forwards to the master connection, env
     into the remote command, local liveness checked first); ssh-manager's base
-    args carry the SSH hardening. With ``own_forwards`` the returned forwards
-    are session-owned ones on ports of their own, for a client that must not
-    depend on the master's listeners: the remote command's hook env names those
-    ports where it still advertised a declared one, explicit target env is never
-    redirected, and ``target.env`` is left as given (see
-    :func:`~agent_bridge.ssh_auth_hooks.plan_auth_hooks`). With ``connect_timeout`` the SSH connect
+    args carry the SSH hardening. ``hosted`` plans a Session-Host-owned launch
+    (see :mod:`agent_bridge.ssh_auth_hooks`): the credential relay's remote
+    port is ``relay_remote_port`` (the session's pin; default: the live port)
+    and the env is computed for the remote command without being merged into
+    ``target.env``. With ``connect_timeout`` the SSH connect
     (stage SSH_TO_TARGET) retries with backoff until the deadline; without it,
     one fast attempt is made. ``tracker`` records per-stage checkpoints.
     """
@@ -925,13 +919,15 @@ async def prepare_ssh_launch(
         host=target.host,
         tracker=tracker,
         port_alive=_check_port_alive,
-        own_forwards=own_forwards,
-        explicit_env=target.env,
+        hosted=Hosted(
+            dict(target.env), _is_windows_ssh_shell(target), relay_remote_port,
+        ) if hosted else None,
     )
     port_forwards = hooks.forwards
-    # Auth env has the lowest precedence. A hosted launch keeps it off the
-    # persisted target, so a later launch's explicit env holds no stale ports.
-    if not own_forwards:
+
+    # Merge auth env into target env (auth hooks have lowest precedence). A
+    # hosted launch keeps its complete env in the plan instead.
+    if not hosted and hooks.env:
         target.env = {**hooks.env, **target.env}
 
     manager = get_default_manager()
@@ -1053,12 +1049,13 @@ async def prepare_ssh_launch(
             ) from exc
 
     await require_target_hosting(target)
-    launch_target = target
+    from dataclasses import replace
+
+    launch_target = replace(target, env=hooks.env) if hosted else target
     if target.static_plugin_args is not None and not target.elevated:
-        from dataclasses import replace
         from .ssh_plugin_preparation import prepare_ssh_plugins
 
-        environment = {**hooks.env, **target.env, **plan_environment}
+        environment = {**launch_target.env, **plan_environment}
         if target.copilot_path and (
             not target.project or (target.explicit_cwd and not target.native_resume_id)
         ):
@@ -1066,15 +1063,9 @@ async def prepare_ssh_launch(
         with tracker.stage(ConnectStage.TARGET_BINSTUB, "prepare receiver repository plugins"):
             replacement = await prepare_ssh_plugins(target, manager, environment=environment)
         if replacement is not None:
-            launch_target = replace(target, copilot_args=_prepared_plugin_args(target, replacement))
-
-    if own_forwards:
-        # Session ports replace only advertisements still naming a declared
-        # port; the connection-side prep above keeps the declared ones.
-        from dataclasses import replace as _with
-        launch_target = _with(
-            launch_target, env=hooks.hosted_env({**hooks.env, **launch_target.env}),
-        )
+            launch_target = replace(
+                launch_target, copilot_args=_prepared_plugin_args(target, replacement),
+            )
 
     # Stages 5-7 happen remotely inside the binstub; the device breadcrumb
     # (in the remote command) is the on-device proof of arrival.
@@ -1086,7 +1077,7 @@ async def prepare_ssh_launch(
                 _guarded_windows_script(launch_target, session_id),
             )
     log.info("Prepared SSH agent launch on %s: %s", target.host, remote_cmd)
-    return manager, remote_cmd, hooks.owned_forwards if own_forwards else port_forwards
+    return manager, remote_cmd, port_forwards
 
 
 async def spawn_ssh(
