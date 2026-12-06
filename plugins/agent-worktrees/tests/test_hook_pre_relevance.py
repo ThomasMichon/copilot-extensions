@@ -258,21 +258,21 @@ def test_safe_reads_are_irrelevant_when_no_closure_is_found(client: ModuleType, 
     assert relevance.is_irrelevant(event, False, client._load_sibling)
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_relevance_parses_with_the_actual_shell(client: ModuleType, monkeypatch: pytest.MonkeyPatch, fails: bool) -> None:
+@pytest.mark.parametrize("failure", [None, ValueError, TypeError])
+def test_relevance_parses_with_the_actual_shell(client: ModuleType, monkeypatch: pytest.MonkeyPatch, failure: type[Exception] | None) -> None:
     relevance = client._load_sibling("hook_pre_relevance.py")
     guard = client._load_sibling("pr_supersede_guard.py")
     shells: list[str] = []
 
     def close_attempts(command: str, tool: str) -> tuple[list[Any], bool]:
         shells.append(tool)
-        if fails:
-            raise ValueError("shell substitution scan budget exhausted")
+        if failure is not None:
+            raise failure("parser unavailable")
         return [], False
 
     monkeypatch.setattr(guard, "_find_close_attempts", close_attempts)
     load = lambda name: guard if name == "pr_supersede_guard.py" else client._load_sibling(name)
-    assert relevance.is_irrelevant(payload("powershell", "Get-Date"), False, load) is not fails
+    assert relevance.is_irrelevant(payload("powershell", "Get-Date"), False, load) is (failure is None)
     assert shells == ["powershell"]
 
 

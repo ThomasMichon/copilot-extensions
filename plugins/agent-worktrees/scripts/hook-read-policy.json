@@ -41,6 +41,6 @@
     ]
   },
   "nativeShellReadDependencies": {
-    "hook_pre_relevance.py": "b6683b42f55989319ef5689f77a4d0a68c5d1624c22bb41880b63ed0da61790a"
+    "hook_pre_relevance.py": "a07f72f44ddf7981b31620247b195cd52a271a5cdb2ebce12653b5c8fd08b550"
   }
 }

@@ -52,7 +52,7 @@ def is_irrelevant(payload: dict[str, Any], contextual: bool, load_guard: Callabl
         close_attempts = getattr(guard, "_find_close_attempts", None)
         try:
             found = close_attempts(command, tool) if close_attempts is not None else None
-        except ValueError:
+        except (TypeError, ValueError):
             return False
         if found[0] if isinstance(found, tuple) else found:
             return False
