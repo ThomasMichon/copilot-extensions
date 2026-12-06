@@ -36,6 +36,7 @@ import contextlib
 import contextvars
 import dataclasses
 import os
+import re
 import subprocess
 import threading
 import time
@@ -66,6 +67,7 @@ _PER_WORKTREE = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
 _UNSAFE = ("@{", "..", "^", "~", ":", "?", "*", "[", "\\", " ", "\t")
 #: Git trims only ASCII whitespace; ref names may contain Unicode whitespace.
 _WS = " \t\r\n"
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _CONFIG_ENV = frozenset({
     "GIT_ATTR_NOSYSTEM", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
@@ -360,4 +362,4 @@ def _stamp(target: Path) -> tuple[int, int] | None:
 
 
 def _is_object_id(value: str) -> bool:
-    return len(value) in (40, 64) and all(c in "0123456789abcdef" for c in value)
+    return _OBJECT_ID.fullmatch(value) is not None
