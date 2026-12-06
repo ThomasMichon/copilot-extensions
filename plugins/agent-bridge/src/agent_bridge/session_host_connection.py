@@ -32,6 +32,14 @@ class _HostLaunchOptions(TypedDict, total=False):
     recovery_operation: RetainedRecovery
 
 
+def _launch_identity(rec: Any) -> tuple[Any, ...]:
+    """The fields that tell one Host launch of a session from another."""
+    return tuple(
+        getattr(rec, name, None)
+        for name in ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
+    )
+
+
 def _core() -> Any:
     from . import session_manager as core
 
@@ -456,10 +464,19 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
 
         existing = self._forwards.get(rec.session_id)
         try:
+            # The index stores endpoints unvalidated: a malformed mesh endpoint
+            # fails this attach as inconclusive (SshEndpointError) before any
+            # ssh runs. The checked copy feeds the forward and relays; the
+            # record's own endpoint keeps the local_port bookkeeping below.
+            source = endpoint
+            if boundary == "ssh":
+                from .session_host.ssh_endpoint import validate_mesh_endpoint
+
+                source = validate_mesh_endpoint(endpoint)
             if existing is not None:
                 local_port = await existing.refresh()
             else:
-                fwd = forward_from_endpoint(endpoint)
+                fwd = forward_from_endpoint(source)
                 try:
                     local_port = await fwd.establish()
                 except asyncio.CancelledError:
@@ -480,16 +497,20 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 rec.endpoint = endpoint
                 if self._host_index is not None and is_dataclass(rec):
                     self._host_index.register(rec)
+            if boundary == "ssh":
+                source = {**source, "local_port": local_port}
+            else:
+                source = endpoint
             if refresh_relays:
                 await self._replace_relays_from_endpoint(
                     rec.session_id,
-                    endpoint,
+                    source,
                     require_ready=require_relay_ready,
                 )
             else:
                 await self._ensure_relays_from_endpoint(
                     rec.session_id,
-                    endpoint,
+                    source,
                 )
         except asyncio.CancelledError:
             raise
@@ -639,6 +660,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
     def _reap_host_record(self, rec: Any, reason: str, *, remove_index: bool = True) -> None:
         """Reap a Session Host + its child and drop the durable index record.
 
+        A mesh SSH record is the exception: it stays indexed and owned until
+        its far-side stop is confirmed (see :meth:`_retire_mesh_record`).
+
         Kills the **child first** -- a POSIX SIGTERM to the host does not run its
         cleanup, so the child could otherwise orphan -- then the host, then
         removes the record. Cross-platform via ``osutil.kill_pid`` (on Windows
@@ -671,6 +695,12 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 release_container_lock=False,
             )
             self._schedule_remote_reap(rec, reason)
+        if boundary == "ssh":
+            # A mesh Host's record and lattice lock are retired only once its
+            # stop is confirmed (see _retire_mesh_record); until then they
+            # keep the target owned and block a relaunch.
+            self._disconnected_reattach_failures.pop(rec.session_id, None)
+            return
         if remove_index:
             with contextlib.suppress(Exception):
                 self._host_index.remove(rec.session_id)
@@ -726,12 +756,15 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     proc.kill()
 
     def _schedule_remote_reap(self, rec: Any, reason: str) -> None:
-        """Fire-and-forget a remote ``kill`` of a detached far-side Host.
+        """Fire-and-forget the stop of a detached far-side Host.
 
-        Uses the durable endpoint's SSH config (no live Spawner needed) to run a
-        one-shot ``kill`` over the tunnel. Best-effort: if there is no running
-        loop or the exec fails, the detached Host lingers until the CodeSpace
-        stops -- never fatal, and never touches a local process.
+        Uses the durable endpoint's SSH config (no live Spawner needed). A mesh
+        SSH Host is asked to terminate itself and its record is retired only
+        once exit is confirmed (see :meth:`_retire_mesh_record`); a CodeSpace or
+        container Host gets a one-shot ``kill`` over the tunnel. With no running
+        loop or no endpoint nothing is scheduled: a mesh record stays indexed
+        and owned, and a CodeSpace Host lingers until the CodeSpace stops --
+        never fatal, and never touches a local process.
         """
         self = cast("SessionManager", self)
         endpoint = getattr(rec, "endpoint", None) or {}
@@ -741,12 +774,96 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(self._remote_reap(rec, endpoint))
+        task: asyncio.Task[Any]
+        if getattr(rec, "boundary", None) == "ssh":
+            task = loop.create_task(self._retire_mesh_record(rec, endpoint, reason))
+        else:
+            task = loop.create_task(self._remote_reap(rec, endpoint))
         self._remote_reap_tasks.add(task)
         task.add_done_callback(self._remote_reap_tasks.discard)
 
+    async def _retire_mesh_record(
+        self, rec: Any, endpoint: dict[str, Any], reason: str,
+    ) -> None:
+        """Stop a mesh Host, then retire exactly that record if it is confirmed.
+
+        An inconclusive stop keeps the record, its target ownership and the
+        lattice lock, and marks the session so reattach and relaunch wait for
+        an authoritative answer. A later explicit stop retries the stop, and
+        startup recovery re-inspects the Host from the retained record.
+
+        Both outcomes are fenced to this exact launch: if the index retired
+        the record or replaced it with a newer launch while the stop was in
+        flight, a late failure marks nothing, so it can never hold back a
+        healthy replacement.
+        """
+        self = cast("SessionManager", self)
+        try:
+            confirmed = await self._remote_reap(rec, endpoint)
+        except Exception as exc:
+            log.warning(
+                "Mesh Session Host stop failed for %s (%s)", rec.session_id, type(exc).__name__,
+            )
+            log.debug("Mesh Session Host stop failure detail", exc_info=True)
+            confirmed = False
+        if not confirmed:
+            if not self._indexes_inspected_launch(rec.session_id, rec):
+                log.info(
+                    "Mesh Session Host stop for %s ended unconfirmed after its record "
+                    "was retired or replaced; leaving the current record alone",
+                    rec.session_id,
+                )
+                return
+            log.warning(
+                "Mesh Session Host stop for %s is inconclusive (%s); retaining its record",
+                rec.session_id, reason,
+            )
+            self._remote_recovery_inconclusive.add(rec.session_id)
+            return
+        index = self._host_index
+        if index is None:
+            return
+        with index.retiring_current(rec) as admitted:
+            if not admitted:
+                # Retired elsewhere or replaced by a newer launch; that owner
+                # settles the session's marks and lock.
+                return
+        self._remote_recovery_inconclusive.discard(rec.session_id)
+        with contextlib.suppress(Exception):
+            from . import bridge_lock
+            bridge_lock.remove_sync(rec.session_id)
+
+    def _indexes_inspected_launch(self, session_id: str, inspected: Any) -> bool:
+        """Whether the index still holds the launch an awaited answer is about.
+
+        ``inspected`` is the record (or ``None`` for no record) observed before
+        the await. Without an index nothing could have replaced the launch.
+        """
+        self = cast("SessionManager", self)
+        index = self._host_index
+        if index is None:
+            return True
+        current = index.get(session_id)
+        if current is None or inspected is None:
+            return current is None and inspected is None
+        return _launch_identity(current) == _launch_identity(inspected)
+
     async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         self = cast("SessionManager", self)
+        if getattr(rec, "boundary", None) == "ssh" or (
+            isinstance(endpoint, dict) and endpoint.get("kind") == "ssh"
+        ):
+            # Mesh machines are persistent, so their PIDs are never signalled:
+            # the Host is asked to terminate its own child and exit is verified
+            # read-only. Anything uncertain stays inconclusive.
+            from .session_host.ssh_spawner import stop_mesh_host_record
+
+            confirmed = await stop_mesh_host_record(rec, endpoint)
+            if confirmed:
+                self._set_container_launch_pending(rec.session_id, False)
+                self._release_container_lock(rec.session_id)
+                self._release_unprotected_codespace_lock(rec.session_id)
+            return confirmed
         from ssh_manager import ConnectionManager, SSHConfig
 
         from .session_host.endpoints import ssh_config_from_endpoint

@@ -1227,6 +1227,165 @@ frontend cannot speak a surviving host's protocol, version-mux leaves that host
 running until its child stops (or until an opt-in stale-host reap bound fires)
 rather than killing the child mid-turn.
 
+### Mesh SSH far-side Session Host
+
+`session_host/ssh_transport.py`, `ssh_destination.py` and `ssh_probe.py`
+provide the effect-free building blocks for hosting a machine-mesh SSH
+session's Session Host on the far side, the same way CodeSpace and container
+Hosts run beside their child; `session_host/ssh_spawner.py` builds the spawner
+(`build_ssh_spawner`) and the restart-time helpers (`ssh_spawner_from_endpoint`,
+`ssh_recovery_group_key`, `stop_mesh_host_record`) on top of them, and
+`session_host/ssh_endpoint.py` validates recorded endpoints
+(`validate_mesh_endpoint`) before any restart-time use. Session
+start does not select this boundary yet; mesh SSH sessions keep their existing
+launch path until it is wired in. Startup recovery already understands its
+index records.
+
+- **Eligibility** (`far_side_ssh_supported`): an unelevated `ssh` target with
+  a host alias, no CodeSpace or container, a POSIX login shell (`bash`, `sh`,
+  `zsh`, ...), and no auth hook that forwards a port other than the credential
+  relay. Windows shells, elevated targets and other port-forwarding hooks stay
+  on local hosting.
+- **Transport** (`MeshSshTransport`, boundary `ssh`): resolves the alias with
+  the same `SSHProfileSource` used by the mesh path, but uses its own
+  ssh-manager key (`session-host-ssh:<target>:<connection>`) and therefore its
+  own ControlMaster. The connection part covers the full connection identity
+  plus the raw port selection, so transports for different machines behind one
+  alias (another port or config file, or an unset port that lets the SSH
+  profile choose versus an explicit port 22) never replace each other's
+  master. It never requests forwards on that connection, so it cannot replace
+  the launch connection's reverse forwards. Bundle copies stream over
+  stdin into a private temporary file that is moved into place with mode
+  `0600` only after the far side confirms its size and SHA-256
+  (`sha256sum`, `shasum -a 256` or `python3`) match the local payload; a
+  short or altered copy is removed and the copy fails without a retry. A
+  cached bundle is reused only after the same check and is replaced on a
+  mismatch, so a far side without a SHA-256 tool can neither install nor
+  reuse one. A directory or symlink at the destination is refused before the
+  rename (a rename would move the file into it and still succeed) and the
+  temporary file is removed, so a directory at the bundle path fails the
+  launch instead of being reused or written into.
+- **Per-user state**: the bundle and Host logs live under
+  `$HOME/.cache/agent-bridge/session-host` (mode `0700`), because mesh machines
+  can be shared by several users. CodeSpaces and containers keep their
+  single-user `/tmp/agent-bridge` directory. The Host authority record lives
+  under `$HOME/.agent-bridge/session-hosts/`.
+- **Restart independence**: the Host is launched with `setsid nohup` and its
+  stdio redirected, so it does not depend on the launching channel. The `-L`
+  forward and every credential-relay supervisor are dedicated `ssh -N`
+  processes started with `ControlMaster=no`, `ControlPath=none` and
+  `ControlPersist=no`, so neither ssh-manager's sockets nor a user's own
+  `ControlMaster auto` in `~/.ssh/config` can make them a master or a client of
+  a shared socket. Closing the transport's master or restarting the bridge
+  therefore leaves the Host and its child running.
+- **Credential relay**: each live relay hook becomes a
+  `SupervisedRelayForward` recorded in the endpoint descriptor. A restarted
+  bridge rebuilds the supervisors from the endpoint alone, using the relay's
+  current live port.
+- **Recovery and liveness**: a version-2 `ssh` index record (endpoint kind
+  `ssh`, carrying the host alias, remote directory and pinned destination) is
+  grouped by the same connection part, remote directory and destination, so
+  each Host is inspected on its own machine, through the read-only probe
+  described below. An unreachable machine is inconclusive: the record is kept
+  and no replacement is spawned.
+- **Destination pinning**: at launch the transport records the destination
+  `ssh -G` resolved for the alias (host name, port and login user) and the far
+  side's `/etc/machine-id` in the endpoint. Every connection, `-L` forward and
+  relay of that transport is pinned to it (`HostName`, `Port` and the login
+  user, plus `HostKeyAlias` when the profile sets one), so a changed alias
+  cannot silently reach another machine and its host key is still checked
+  against the original name. Every command after the first home read also
+  carries an identity guard in the same remote invocation: it runs only where
+  the machine id and `$HOME` still equal the verified ones, so a replacement
+  ControlMaster (or a fresh connection per command where ssh-manager cannot
+  multiplex) that reaches another machine behind the same name is refused
+  before the command runs. The `-L` forward and relay supervisors carry no
+  command and rely on the pins and host-key checking. A transport rebuilt from
+  an endpoint re-resolves the alias and re-reads the remote home and machine
+  id before any probe. A changed host name, port or user, a removed
+  or unresolvable alias, a different or unreadable machine id or home, and a
+  missing or invalid recorded destination all raise `SshDestinationError`
+  (a `ConnectionError`): the record stays, its Host is reported inconclusive,
+  and nothing is pruned or relaunched until the profile is restored or an
+  operator clears the record. A forced option replaces every spelling of
+  its keyword, because OpenSSH matches keywords case-insensitively and keeps
+  the first value; additive keywords (`IdentityFile`, `CertificateFile`,
+  `LocalForward`, `RemoteForward`, `DynamicForward`, `SendEnv`) keep every
+  spelling in order. The transport's own master also forces
+  `ClearAllForwardings=yes`.
+- **Supported profile surface**: the transport supports exactly what the mesh
+  path's `SSHProfileSource` produces: the alias, login user, port and config
+  file, with every other setting (identity, proxy, options) read by each ssh
+  process from the SSH profile itself. A profile source that returns anything
+  else (another alias, a host name, identity file, proxy command or extra
+  options) is refused without naming its values, rather than carried to some
+  connections and not others. A recorded endpoint must likewise carry its
+  destination, a login user and port that match it, no host name, identity
+  file or proxy command, and options holding exactly the pinned values with
+  no second spelling and no other keyword; otherwise it is malformed and
+  inconclusive before any reattach forward or stop.
+
+### Mesh Session Host lifecycle without signals
+
+A mesh machine is persistent: its authority file survives reboots and its
+PIDs can later belong to unrelated processes of the same account. The bridge
+therefore never sends a signal to a far-side mesh process and never deletes
+the authority file (`session_host/ssh_spawner.py`, `session_host/ssh_probe.py`):
+
+- **Read-only probe**: one `python3 -I -S` command reads the authority file,
+  the boot id and `/proc/<pid>/stat` for each recorded process. Start ticks are
+  parsed after the last `)` of the command name, so a name containing spaces or
+  parentheses cannot shift the fields. A process is *gone* only when it is
+  absent or a zombie, or the boot id changed; a process whose start ticks
+  match is the recorded one; anything else (unreadable state, a mismatched
+  start time, no procfs) is *unknown*. Output that does not match the probe's
+  schema exactly (a non-canonical PID key, an unknown status, non-digit start
+  ticks, an authority state that disagrees with its record) and authority
+  fields of the wrong type are inconclusive, never coerced into *gone*.
+- **Classification**: an authority record names one launch (version 2, session
+  id, nonce, boot id and both start ticks). The Host is *dead* when both
+  recorded processes are gone, *live* when the Host matches and the child
+  either matches (state `running`) or is gone (state `child_exited`), and
+  *inconclusive* otherwise. The Host publishes `child_exited` only after it
+  has waited on its child, so in that state the child counts as gone and a
+  process that later took its PID is ignored.
+- **Stop**: `stop_mesh_host` requires the authority to carry the stopping
+  launch's nonce and its first probe to classify the Host *live*; a dead Host
+  is already stopped, and an inconclusive one (a lone survivor, a start-time
+  mismatch, no boot id) ends the stop unconfirmed without opening a forward or
+  sending anything. For a live Host it opens its own `-L` forward, attaches
+  with that nonce and sends `TERMINATE`. The Host tree-kills its own child and exits. The bridge
+  then polls the probe until every recorded process it still owns has exited
+  (a boot change counts) or a 20-second bound passes. Each probe and
+  `TERMINATE` attempt takes its timeout from the budget that remains, so a
+  stalled probe ends the stop as inconclusive within that bound. Only a confirmed exit releases the
+  session's launch and target locks; a missing or foreign authority, an
+  unreachable machine or a survivor is inconclusive and keeps them.
+- **Launch guard**: `MeshSshSpawner.spawn` refuses to launch while the
+  session's existing authority is not provably dead (live, inconclusive,
+  malformed or unreadable), so a second Host can never replace a live one. A
+  dead authority is replaced by the normal launch. When the earlier state
+  cannot be inspected at all (unreachable machine, probe timeout, malformed
+  output, destination drift), the refusal is the same
+  `RemoteSpawnCleanupPendingError`, so callers keep the session's ownership
+  instead of treating it as an ordinary, retryable launch failure.
+- **Record retention**: a mesh Host's index record and lattice lock outlive
+  every reap request, including a child exit seen by the liveness path. They
+  are retired only after the Host-owned stop below is confirmed, and only if
+  the index still holds that exact record; an inconclusive stop keeps both and
+  marks the session inconclusive, so reattach and relaunch wait for startup
+  recovery or a later stop to decide.
+- **Failed launch**: rollback after a launch started uses the same Host-owned
+  stop, bound to the failed launch's nonce.
+- **Recovery**: a live Host is adopted, a dead one reported dead, and every
+  other state is inconclusive. A missing authority file counts as missing only
+  when the indexed record's PIDs are provably gone; without indexed PIDs it
+  stays inconclusive.
+- **Limits**: a Host that crashed and left its child running, a start-time
+  mismatch, or a far side without Linux procfs stays inconclusive until an
+  operator resolves it or the machine reboots. CodeSpace and container Hosts
+  keep their existing stop path.
+
 ### CodeSpace launch gate
 
 Before a Session Host spawns on a CodeSpace (a fresh start, or a respawn on

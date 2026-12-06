@@ -43,7 +43,14 @@ class _HostLivenessMixin:
                 await client.shutdown()
             if not still_current():
                 return
-            with self._host_index.retiring_current(rec) as admitted:
+            # A mesh Host outlives its child until stopped, so its record is
+            # retired only once that stop is confirmed (_retire_mesh_record).
+            retire = (
+                contextlib.nullcontext(True)
+                if getattr(rec, "boundary", "local") == "ssh"
+                else self._host_index.retiring_current(rec)
+            )
+            with retire as admitted:
                 if not admitted:
                     return
                 self._reap_host_record(
@@ -69,9 +76,9 @@ class _HostLivenessMixin:
         A **remote** host's ``host_pid`` is a *far-side* pid -- checking it
         against local processes is meaningless (and would randomly match an
         unrelated local pid). A remote host is instead treated as *presumed
-        alive* here and **verified** by the actual forward + ATTACH probe in
-        ``_reattach_one`` (which prunes on failure), so a truly-dead remote host
-        is dropped when the reattach fails rather than by a bogus local pid check.
+        alive* here and **verified** by the forward + ATTACH in ``_reattach_one``.
+        A failed attach prunes only a legacy record; a far-side authoritative
+        (v2 or mesh) record is kept until a far-side probe proves the Host dead.
         """
         from agent_remote_driver.session_host.osutil import pid_alive
         if getattr(rec, "boundary", "local") == "local":
