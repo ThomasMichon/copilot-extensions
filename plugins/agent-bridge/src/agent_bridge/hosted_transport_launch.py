@@ -197,19 +197,63 @@ def _host_cwd() -> str:
     return host_cwd
 
 
-def _process_gone(pid: int) -> bool:
-    from agent_remote_driver.session_host.osutil import pid_alive
+def exit_evidence(pid: int) -> bool | None:
+    """Whether ``pid`` has exited: ``True`` confirmed, ``False`` running, ``None`` unknown.
 
-    if not pid_alive(pid):
+    Only positive evidence confirms an exit -- the kernel reports no such
+    process, or a zombie awaiting its reap. A process this frontend cannot
+    inspect (another user's, a hidden ``/proc`` entry, an access-denied
+    handle) is unknown, never exited: cleanup custody fails closed.
+    """
+    if sys.platform == "win32":
+        return _windows_exit_evidence(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return True
-    if sys.platform.startswith("linux"):
-        try:
-            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
-                stat = handle.read()
-        except OSError:
-            return True
-        return stat.rpartition(")")[2].split()[:1] == ["Z"]
-    return False
+    except PermissionError:
+        pass  # It exists, as another user.
+    except OSError:
+        return None
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
+            stat = handle.read()
+    except OSError:
+        # The pid exists but its entry is unreadable or hidden (hidepid).
+        return None
+    state = stat.rpartition(")")[2].split()[:1]
+    return state == ["Z"] if state else None
+
+
+def _windows_exit_evidence(pid: int) -> bool | None:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        # ERROR_INVALID_PARAMETER: no such process. Access denied is unknown.
+        return True if ctypes.get_last_error() == 87 else None
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return None
+        return code.value != 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _process_gone(pid: int) -> bool:
+    """Whether ``pid`` is confirmed to have exited (unknown is not gone)."""
+    return exit_evidence(pid) is True
 
 
 # A sudo-wrapped elevated child runs as another user, so the bridge may not be
@@ -325,11 +369,19 @@ def terminate_hosted_tree(
     return signalled, denied, refused
 
 
-def wait_gone(pids: list[int], timeout: float) -> bool:
-    """Block until every pid in ``pids`` has exited, at most ``timeout`` s."""
+def wait_gone(pids: list[int], timeout: float, starts: Mapping[int, str | None] | None = None) -> bool:
+    """Block until every pid in ``pids`` is confirmed gone, at most ``timeout`` s.
+
+    With ``starts``, a pid also counts as gone once it positively carries a
+    different identity than its recorded one; evidence that cannot be read
+    keeps waiting.
+    """
+    from .hosted_cleanup_pending import exited
+
+    known = starts or {}
     deadline = time.monotonic() + timeout
     while True:
-        if all(_process_gone(pid) for pid in pids if pid):
+        if all(exited(pid, known.get(pid)) for pid in pids if pid):
             return True
         if time.monotonic() >= deadline:
             return False
@@ -440,7 +492,7 @@ class HostedLaunchCustody(LocalSpawner):
                 )
             except OSError:
                 log.warning("Could not record session %s's pending exit", session_id, exc_info=True)
-                return wait_gone(signalled + denied, grace), denied, refused
+                return wait_gone(signalled + denied + refused, grace, self._starts), denied, refused
             return hosted_cleanup_pending.settled(session_id, grace), denied, refused
 
         log.info(

@@ -9,7 +9,8 @@ conversation. Each reap therefore records what it signalled in a small
 durable ledger, which outlives the Host record and a bridge restart, and every
 hosted launch first requires the session's entry to settle. Settling only
 observes: a process counts as exited once its recorded start-time identity is
-gone (a reused pid included); nothing here signals or elevates.
+positively gone (a reused pid included), and evidence that cannot be read
+keeps it pending; nothing here signals or elevates.
 """
 
 from __future__ import annotations
@@ -76,8 +77,14 @@ def _write(path: Path, entry: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-def _exited(pid: int, start: str | None) -> bool:
-    """Whether the process recorded as ``(pid, start)`` is confirmed gone."""
+def exited(pid: int, start: str | None) -> bool:
+    """Whether the process recorded as ``(pid, start)`` is confirmed gone.
+
+    Only positive evidence counts: the pid no longer exists or is a zombie,
+    or it now carries a different start-time identity than ``start``. A
+    process whose state or identity cannot be read stays pending, and one
+    recorded without an identity stays pending until its pid is gone.
+    """
     from zdd.diagnostics import process_start_time
 
     from .hosted_transport_launch import _process_gone
@@ -113,7 +120,7 @@ def record(
         held = {(item["pid"], item["start"]) for item in entry["processes"]}
         for pid in dict.fromkeys(pid for pid in pids if pid):
             start = starts.get(pid) or process_start_time(pid)
-            if (pid, start) not in held and not _exited(pid, start):
+            if (pid, start) not in held and not exited(pid, start):
                 entry["processes"].append({"pid": pid, "start": start})
         entry["elevated"] = bool(entry.get("elevated")) or elevated
         if entry["processes"]:
@@ -139,7 +146,7 @@ def settled(session_id: str, grace: float | None = None) -> bool:
                 return False
             if entry is None:
                 return True
-            if all(_exited(item["pid"], item["start"]) for item in entry["processes"]):
+            if all(exited(item["pid"], item["start"]) for item in entry["processes"]):
                 with contextlib.suppress(FileNotFoundError):
                     path.unlink()
                 return True
@@ -162,7 +169,7 @@ def _sweep(keep: Path) -> None:
             with _LOCK, contextlib.suppress(OSError, ValueError):
                 entry = _read(other)
                 if entry is not None and all(
-                    _exited(item["pid"], item["start"]) for item in entry["processes"]
+                    exited(item["pid"], item["start"]) for item in entry["processes"]
                 ):
                     other.unlink()
 
