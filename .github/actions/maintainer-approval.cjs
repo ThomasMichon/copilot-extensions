@@ -179,9 +179,52 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
   return { head: headSha, numbers: evaluated.numbers, conclusion: state };
 }
 
+// Every run Copilot's review triggers -- the signal and any workflow_run it
+// would wake -- is held for Actions approval, so Copilot's review never wakes
+// this check. A schedule instead re-evaluates each open base head authored by a
+// collaborator (Contributor or Maintainer) whose newest submitted review is
+// newer than its latest status, or that has none yet. Each evaluation
+// publishes a newer status, so a head is caught up once per review.
+const COLLABORATOR_AUTHORS = new Set(["OWNER", "COLLABORATOR"]);
+const STALE_QUERY = `query($owner: String!, $repo: String!, $base: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: OPEN, baseRefName: $base, first: 50, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        headRefOid
+        authorAssociation
+        reviews(last: 10, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
+          nodes { submittedAt }
+        }
+        commits(last: 1) { nodes { commit { oid status { context(name: "${CONTEXT}") { createdAt } } } } }
+      }
+    }
+  }
+}`;
+
+async function staleHeads({ github, context }) {
+  const heads = new Set();
+  let cursor = null;
+  do {
+    const { repository } = await github.graphql(STALE_QUERY, { ...context.repo, base: BASE, cursor });
+    const page = repository.pullRequests;
+    for (const pr of page.nodes) {
+      const commit = pr.commits.nodes[0]?.commit;
+      if (!COLLABORATOR_AUTHORS.has(pr.authorAssociation)) continue;
+      if (!SHA.test(String(pr.headRefOid || "")) || commit?.oid !== pr.headRefOid) continue;
+      const reviewedAt = Math.max(0, ...pr.reviews.nodes.map((r) => Date.parse(r.submittedAt || "") || 0));
+      const statusAt = Date.parse(commit.status?.context?.createdAt || "");
+      if (!Number.isFinite(statusAt) || reviewedAt > statusAt) heads.add(pr.headRefOid);
+    }
+    cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+  } while (cursor);
+  return [...heads].sort();
+}
+
 // Resolves the heads to (re-)evaluate. A push to the base branch can only be
 // a reviewed CODEOWNERS (roster) change and a scoped rollout dispatch can
-// affect every open base PR. Other events use the shared PR-signal selection.
+// affect every open base PR, and a scheduled run catches up reviews whose own
+// signal was held. Other events use the shared PR-signal selection.
 async function resolveHeads({ github, context }) {
   const inputs = context.payload.inputs;
   const allOpen = context.eventName === "workflow_dispatch" &&
@@ -189,6 +232,7 @@ async function resolveHeads({ github, context }) {
   if (allOpen && (context.ref !== "refs/heads/main" || String(inputs?.pull_request_number || "").trim())) {
     throw new Error("An all-open refresh requires main and cannot select a PR number.");
   }
+  if (context.eventName === "schedule") return staleHeads({ github, context });
   let pulls;
   if (context.eventName === "push" || allOpen) {
     if (!allOpen && context.ref !== `refs/heads/${BASE}`) throw new Error(`Unexpected push ref: ${context.ref}`);
@@ -201,4 +245,4 @@ async function resolveHeads({ github, context }) {
   return [...new Set(pulls.map((pr) => pr.head_sha).filter((sha) => SHA.test(String(sha))))].sort();
 }
 
-module.exports = { CONTEXT, parseRoster, decide, publishHead, resolveHeads };
+module.exports = { CONTEXT, parseRoster, decide, publishHead, resolveHeads, staleHeads };

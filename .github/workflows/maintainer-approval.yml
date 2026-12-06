@@ -22,6 +22,12 @@
 # If a first-time contributor's signal run is waiting for approval, dispatch
 # this workflow manually with the PR number.
 #
+# GitHub holds every run that Copilot's own review triggers for Actions
+# approval (the signal, and any workflow_run it would wake), so Copilot's
+# review never reaches this workflow as an event. A five-minute schedule
+# re-evaluates only heads with a review newer than their latest status; an
+# idle run is one short job.
+#
 # A merged change to `dev`'s CODEOWNERS changes the Maintainer roster for every
 # open PR, so that push re-evaluates every open dev head. A push run uses the
 # reviewed definition on `dev` (`github.workflow_sha` is the pushed dev
@@ -49,6 +55,8 @@ on:
   push:
     branches: [dev]
     paths: [".github/CODEOWNERS"]
+  schedule:
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       pull_request_number:
@@ -73,11 +81,13 @@ permissions:
 # workflow. A signal's run only selects PRs from its head, its PR numbers and
 # its run-name hint, so queued runs with an identical selection coalesce to the
 # newest, which re-reads every fact. Running jobs are never cancelled, and every other
-# trigger (promotion verification, dispatch, push) keeps its own group.
+# trigger (promotion verification, dispatch, push) keeps its own group. Queued
+# scheduled catch-ups coalesce the same way.
 concurrency:
   group: >-
     ${{ github.event_name == 'workflow_run'
     && format('{0}-signal-{1}-{2}-{3}', github.workflow, github.event.workflow_run.head_sha, join(github.event.workflow_run.pull_requests.*.number, ','), github.event.workflow_run.display_title)
+    || github.event_name == 'schedule' && format('{0}-schedule', github.workflow)
     || format('{0}-run-{1}', github.workflow, github.run_id) }}
   cancel-in-progress: false
 

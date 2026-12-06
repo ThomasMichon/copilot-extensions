@@ -281,3 +281,44 @@ test("legacy check-run repair reads every page of check runs", async () => {
   assert.equal(repaired, 1);
   assert.equal(invoked, 4);
 });
+
+test("a scheduled run catches up only collaborator heads with a review newer than their status", async () => {
+  const OTHER = "c".repeat(40);
+  const NEW = "d".repeat(40);
+  const node = (head, reviews, statusAt, oid = head, authorAssociation = "COLLABORATOR") => ({
+    headRefOid: head,
+    authorAssociation,
+    reviews: { nodes: reviews.map((submittedAt) => ({ submittedAt })) },
+    commits: { nodes: [{ commit: { oid, status: statusAt === undefined ? null :
+      { context: statusAt && { createdAt: statusAt } } } }] },
+  });
+  const pages = [
+    { pageInfo: { hasNextPage: true, endCursor: "p2" }, nodes: [
+      // Copilot reviewed after the last evaluation (its own signal was held).
+      node(HEAD, ["2026-12-06T05:00:00Z", "2026-12-06T05:56:17Z"], "2026-12-06T05:40:00Z", HEAD, "OWNER"),
+      // An outsider's PR is never caught up, even when stale.
+      node("f".repeat(40), ["2026-12-06T07:00:00Z"], "2026-12-06T05:00:00Z", "f".repeat(40), "NONE"),
+      node("0".repeat(40), [], undefined, "0".repeat(40), "CONTRIBUTOR"),
+      // Already evaluated after its newest review; an unsubmitted review is ignored.
+      node(OLD, ["2026-12-06T05:00:00Z", null], "2026-12-06T05:10:00Z"),
+    ] },
+    { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [
+      node(OTHER, [], undefined),                     // never evaluated
+      node(NEW, [], null),                            // no maintainer-approval status yet
+      node(HEAD, [], "2026-12-06T06:00:00Z"),         // shares a selected head
+      node("e".repeat(40), ["2026-12-06T07:00:00Z"], "2026-12-06T05:00:00Z", OLD), // head moved
+    ] },
+  ];
+  const queries = [];
+  const github = { graphql: async (query, vars) => {
+    queries.push(vars);
+    assert.match(query, /context\(name: "maintainer-approval"\)/);
+    return { repository: { pullRequests: pages[queries.length - 1] } };
+  } };
+  const schedule = { ...context, eventName: "schedule", payload: {} };
+  assert.deepEqual(await gate.resolveHeads({ github, context: schedule }), [HEAD, OTHER, NEW].sort());
+  assert.deepEqual(queries, [
+    { owner: "o", repo: "r", base: "dev", cursor: null },
+    { owner: "o", repo: "r", base: "dev", cursor: "p2" },
+  ]);
+});
