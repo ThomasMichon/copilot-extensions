@@ -19,6 +19,8 @@ def powershell_task_provider(
     repetition_duration: str | None = None,
     user_id: str | None = r"EXAMPLE\User",
     start_boundary: str | None = None,
+    end_boundary: str | None = None,
+    random_delay: str | None = None,
     execution_time_limit: str | None = "PT0S",
     disallow_start_if_on_batteries: bool | None = False,
     stop_if_going_on_batteries: bool | None = False,
@@ -44,6 +46,8 @@ def powershell_task_provider(
     duration = "$null" if repetition_duration is None else tasks._ps_literal(repetition_duration)
     principal_user = "$null" if user_id is None else tasks._ps_literal(user_id)
     boundary = "$null" if start_boundary is None else tasks._ps_literal(start_boundary)
+    expiry = "$null" if end_boundary is None else tasks._ps_literal(end_boundary)
+    delay = "$null" if random_delay is None else tasks._ps_literal(random_delay)
     return f"""
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -74,10 +78,13 @@ function Get-ScheduledTask {{
   $trigger = [pscustomobject]@{{
     DaysInterval = {days_interval}
     StartBoundary = {boundary}
+    EndBoundary = {expiry}
+    RandomDelay = {delay}
     Repetition = [pscustomobject]@{{ Interval = {interval}; Duration = {duration} }}
   }}
   $trigger.PSObject.TypeNames.Insert(
     0, 'Microsoft.Management.Infrastructure.CimInstance#{trigger_name}')
+  if ($scenario -eq 'missing_delay') {{ $trigger.PSObject.Properties.Remove('RandomDelay') }}
   $actions, $triggers = @($action), @($trigger)
   if ($scenario -eq 'empty_actions') {{ $actions = @() }}
   if ($scenario -eq 'empty_triggers') {{ $triggers = @() }}

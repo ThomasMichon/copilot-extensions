@@ -39,6 +39,7 @@ def windows_trigger_definition_script() -> str:
 $triggerKind = $null
 $triggerValue = $null
 $repetitionSeconds = $null
+$randomDelaySeconds = $null
 if (($trigger.PSObject.TypeNames -contains
      'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger') -and
     -not $trigger.Repetition.Interval) {
@@ -68,6 +69,18 @@ if (-not $trigger.Repetition.Duration) {
   } catch {
     $repetitionSeconds = $null
   }
+}
+try {
+  if ([string]$trigger.RandomDelay -eq '') {
+    $randomDelaySeconds = 0
+  } else {
+    $delay = [System.Xml.XmlConvert]::ToTimeSpan([string]$trigger.RandomDelay)
+    if ($delay.Ticks % [TimeSpan]::TicksPerSecond -eq 0) {
+      $randomDelaySeconds = [long]$delay.TotalSeconds
+    }
+  }
+} catch {
+  $randomDelaySeconds = $null
 }
 """.strip()
 
@@ -132,5 +145,7 @@ try {{
   trigger_value = $triggerValue
   repetition_seconds = $repetitionSeconds
   start_boundary = [string]$trigger.StartBoundary
+  end_boundary = [string]$trigger.EndBoundary
+  random_delay_seconds = $randomDelaySeconds
 }} | ConvertTo-Json -Compress
 """.strip()

@@ -166,6 +166,32 @@ def test_query_retains_execution_settings(
     assert evidence["start_when_available"] is False
 
 
+@pytest.mark.parametrize("end_boundary", [None, "", "2020-01-02T03:00:00"])
+def test_query_retains_trigger_expiry(
+    tmp_path: Path, powershell: str, end_boundary: str | None,
+) -> None:
+    provider = powershell_task_provider(self_update_tasks, tmp_path, end_boundary=end_boundary)
+    result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["end_boundary"] == (end_boundary or "")
+
+
+@pytest.mark.parametrize(
+    ("case", "delay", "seconds"),
+    [
+        ("valid", None, 0), ("valid", "PT0S", 0), ("valid", "PT1M", 60),
+        ("valid", "invalid", None), ("valid", "PT0.5S", None), ("missing_delay", None, None),
+    ],
+)
+def test_query_reports_actual_random_delay(
+    tmp_path: Path, powershell: str, case: str, delay: str | None, seconds: int | None,
+) -> None:
+    provider = powershell_task_provider(self_update_tasks, tmp_path, random_delay=delay, case=case)
+    result = run_query(powershell, provider, TIER_SPECS["sweep"].task_name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["random_delay_seconds"] == seconds
+
+
 @pytest.mark.parametrize("name", [
     "Example's task", "Example\u2018s task", "Example\u2019s task",
     "Example\u201as task", "Example\u201bs task", "Example\u2018's\u2019 task",

@@ -221,6 +221,10 @@ boundaries do not match. The renderer-owned execution settings must allow
 starting/continuing on batteries, have no execution time limit, and start when
 available. Those settings remain distinct from task enablement and activity;
 unobserved or malformed settings are not coerced into matching defaults.
+Triggers must have the renderer's unbounded end boundary and zero random
+delay. An observed empty native delay means its default of zero, while a
+missing/malformed delay observation remains unknown. Expired, randomly delayed
+or unobserved end-boundary definitions do not match.
 An absent task is reported as having no conflicting definition. A matching
 present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers

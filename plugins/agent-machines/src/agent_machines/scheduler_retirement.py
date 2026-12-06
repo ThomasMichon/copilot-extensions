@@ -405,14 +405,14 @@ def windows_task_snapshot(
         for name in (
             "state", "logon_type", "description", "execute", "arguments",
             "working_directory", "trigger_kind", "task_path", "run_level", "user_id",
-            "start_boundary",
+            "start_boundary", "end_boundary",
         )
     }
     numbers = {
         name: payload.get(name) if type(payload.get(name)) is int else None
         for name in (
             "trigger_value", "action_count", "trigger_count", "repetition_seconds",
-            "execution_limit_seconds",
+            "execution_limit_seconds", "random_delay_seconds",
         )
     }
     booleans = {
@@ -522,4 +522,6 @@ def windows_definition_owned(
         and snapshot.disallow_start_if_on_batteries is False
         and snapshot.stop_if_going_on_batteries is False
         and snapshot.start_when_available is True
+        and snapshot.end_boundary == ""
+        and snapshot.random_delay_seconds == 0
     )

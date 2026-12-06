@@ -52,6 +52,8 @@ def payload(
         "disallow_start_if_on_batteries": False,
         "stop_if_going_on_batteries": False,
         "start_when_available": True,
+        "end_boundary": "",
+        "random_delay_seconds": 0,
     }
 
 
@@ -249,6 +251,26 @@ def test_renderer_execution_settings_are_required(kind: str, field: str, value: 
     else:
         evidence[field] = value
     assert not owned(kind, "sweep", evidence)
+
+
+@pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("fleet", "sweep"), ("self", "watchdog")])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("end_boundary", None), ("end_boundary", "2020-01-02T03:00:00"),
+        ("end_boundary", "invalid"), ("random_delay_seconds", None),
+        ("random_delay_seconds", 1), ("random_delay_seconds", 60), ("random_delay_seconds", False),
+    ],
+)
+def test_trigger_expiry_and_random_delay_must_be_observed_defaults(
+    kind: str, tier: str, field: str, value: Any,
+) -> None:
+    evidence = payload(kind, tier)
+    if value is None:
+        evidence.pop(field)
+    else:
+        evidence[field] = value
+    assert not owned(kind, tier, evidence)
 
 
 @pytest.mark.parametrize(
