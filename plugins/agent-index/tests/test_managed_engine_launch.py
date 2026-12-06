@@ -435,6 +435,10 @@ def test_native_engine_management_retains_admitted_uv(
     engine.mkdir(parents=True)
     for package in (index, engine):
         (package / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copyfile(
+        ROOT / "plugins/agent-index/src/agent_index/env_resolvers.py",
+        index / "env_resolvers.py",
+    )
     for name in ("daemon.py", "generation.py"):
         shutil.copyfile(ROOT / "plugins/agent-index/src/agent_index/engine" / name, engine / name)
     calls = tmp_path / "management-calls"
