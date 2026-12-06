@@ -78,7 +78,9 @@ def _reopened_past_finalized_head(
     if not isinstance(recorded, str) or not recorded:
         return False
     try:
-        head, ref = _read_head_ref(record.worktree_path)
+        head, ref = _read_head_ref(
+            record.worktree_path, display_observation_memo.shared_packed_refs(record.worktree_id),
+        )
     except Exception:
         return True
     if not head:
@@ -97,8 +99,14 @@ def _read_head(worktree_path: str | None) -> str | None:
     return _read_head_ref(worktree_path)[0]
 
 
-def _read_head_ref(worktree_path: str | None) -> tuple[str | None, str | None]:
-    """HEAD object id and symbolic ref (``None`` when detached) from files alone."""
+def _read_head_ref(
+    worktree_path: str | None,
+    packed_refs: Callable[[Path], dict[str, str] | None] | None = None,
+) -> tuple[str | None, str | None]:
+    """HEAD object id and symbolic ref (``None`` when detached) from files alone.
+
+    ``packed_refs`` is a display scope's shared, validated ``packed-refs`` lookup.
+    """
     if not worktree_path:
         return None, None
     root = Path(worktree_path)
@@ -141,6 +149,10 @@ def _read_head_ref(worktree_path: str | None) -> tuple[str | None, str | None]:
         except (OSError, UnicodeDecodeError):
             return None, None
         return (value if _is_object_id(value) else None), ref
+    if packed_refs is not None:
+        # The shared parse keeps only valid object ids; a miss leaves HEAD unknown either way.
+        oid = (packed_refs(common) or {}).get(ref)
+        return (oid, ref) if oid is not None else (None, None)
     try:
         packed = (common / "packed-refs").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
