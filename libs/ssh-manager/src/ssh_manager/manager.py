@@ -717,7 +717,10 @@ class ConnectionManager:
 
         Forwards the configuration declares (profile, ``Include`` or
         ``Match``) keep their usual best-effort semantics: the client neither
-        owns nor guarantees them, and none may bind a requested far-side port.
+        owns nor guarantees them. They are resolved without the requested
+        forwards, and a declared remote forward on a requested far-side port
+        -- identical to the request or not, whatever its bind address or
+        spelling -- raises ``ValueError``.
         Without them, ``ExitOnForwardFailure`` ends the client when any
         requested forward cannot be established, so it never runs without
         one. With them, the forward-failure setting is left to the
@@ -732,10 +735,11 @@ class ConnectionManager:
             raise RuntimeError(
                 f"No connection to {host}. Call ensure_connected() first."
             )
-        forward_args = owned_forward_args(host, info.port_forwards, port_forwards)
+        # Checks the requests against the connection's reserved ports; the
+        # launch adds them only after resolving the profile's own forwards.
+        owned_forward_args(host, info.port_forwards, port_forwards)
         args = self._base_ssh_args(info.config)
         args[1:1] = MULTIPLEX_OFF_OPTIONS
-        args.extend(forward_args)
         args.extend(["--", info.config.ssh_target, remote_cmd])
         return await self_contained_launch(
             host, args, info.config, info.env, port_forwards,

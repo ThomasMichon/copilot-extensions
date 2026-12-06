@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -181,9 +180,11 @@ async def test_direct_command_verifies_its_final_command_line(
         argv, env = await manager.direct_stdio_command(
             "peer", "true", port_forwards=["-R 20417:127.0.0.1:9857"],
         )
-    # The plan comes from a first resolution without forwarding overrides.
+    # The plan comes from a first resolution without forwarding overrides or
+    # the requested forwards, so it shows only what the configuration declares.
     (planned, planned_env), final = resolver.calls
     assert "ExitOnForwardFailure=yes" not in planned and planned_env == env
+    assert "-R" not in planned
     assert final == (argv, env)
     assert env == {"PINNED": "1"}
     assert argv.index("ClearAllForwardings=no") < argv.index("-R")
@@ -294,7 +295,9 @@ async def test_direct_command_refuses_effective_options_that_break_ownership(
 
 
 @pytest.mark.parametrize("key", ["controlmaster", "clearallforwardings", "exitonforwardfailure"])
-@pytest.mark.parametrize("plan", [STRICT, ForwardingPlan((), profile_forwards=True)])
+@pytest.mark.parametrize("plan", [
+    STRICT, ForwardingPlan((), forwards=(("remoteforward", "7001 [127.0.0.1]:1"),)),
+])
 def test_effective_check_fails_closed_on_missing_keys(key: str, plan: ForwardingPlan) -> None:
     effective = [line for line in _SELF_CONTAINED if line[0] != key]
     with pytest.raises(ValueError, match="unset"):
@@ -304,7 +307,7 @@ def test_effective_check_fails_closed_on_missing_keys(key: str, plan: Forwarding
 def test_effective_check_holds_the_planned_forwarding() -> None:
     declared = ("remoteforward", "7001 [127.0.0.1]:1")
     requested = ("remoteforward", "20417 [127.0.0.1]:1")
-    kept = ForwardingPlan((), profile_forwards=True)
+    kept = ForwardingPlan((), forwards=(declared,))
     lenient = (("controlmaster", "false"), ("clearallforwardings", "no"),
                ("exitonforwardfailure", "no"))
     asked = ["-R 20417:127.0.0.1:2"]
@@ -316,7 +319,14 @@ def test_effective_check_holds_the_planned_forwarding() -> None:
     with pytest.raises(ValueError, match="inconsistently"):
         check_effective_launch("peer", (*lenient, requested), asked, plan=kept)
     with pytest.raises(ValueError, match="contends"):
-        check_effective_launch("peer", (*lenient, requested, requested), asked, plan=kept)
+        check_effective_launch(
+            "peer", (*lenient, declared, requested, requested), asked, plan=kept,
+        )
+    overlapping = ForwardingPlan((), forwards=(declared, requested))
+    with pytest.raises(ValueError, match="contends"):
+        check_effective_launch(
+            "peer", (*lenient, declared, requested), asked, plan=overlapping,
+        )
     with pytest.raises(ValueError, match="clearallforwardings"):
         check_effective_launch(
             "peer", (*lenient[:1], ("clearallforwardings", "yes"), lenient[2], declared), [],
@@ -329,26 +339,42 @@ def test_effective_check_holds_the_planned_forwarding() -> None:
         check_effective_launch("peer", _SELF_CONTAINED, [], plan=clears)
 
 
-@pytest.mark.parametrize(("effective", "requested", "expected"), [
+_KEEP = ("-o", "ClearAllForwardings=no")
+
+
+@pytest.mark.parametrize(("declared", "requested", "expected"), [
     ((), [], STRICT),
-    ((("remoteforward", "20417 [127.0.0.1]:1"),), ["-R 20417:127.0.0.1:2"], STRICT),
-    ((("remoteforward", "7001 [127.0.0.1]:1"),), [], ForwardingPlan(
-        ("-o", "ClearAllForwardings=no"), profile_forwards=True,
-    )),
-    ((("remoteforward", "0 [127.0.0.1]:1"), ("remoteforward", "20417 [127.0.0.1]:1")),
+    ((), ["-R 20417:127.0.0.1:2"], STRICT),
+    ((("remoteforward", "7001 [127.0.0.1]:1"),), [],
+     ForwardingPlan(_KEEP, forwards=(("remoteforward", "7001 [127.0.0.1]:1"),))),
+    ((("remoteforward", "0 [127.0.0.1]:1"),), ["-R 20417:127.0.0.1:2"],
+     ForwardingPlan(_KEEP, forwards=(("remoteforward", "0 [127.0.0.1]:1"),))),
+    ((("dynamicforward", "20417"), ("localforward", "20417 [h]:22")),
      ["-R 20417:127.0.0.1:2"],
-     ForwardingPlan(("-o", "ClearAllForwardings=no"), profile_forwards=True)),
-    ((("dynamicforward", "20417"), ("remoteforward", "20417 [127.0.0.1]:1")),
-     ["-R 20417:127.0.0.1:2"],
-     ForwardingPlan(("-o", "ClearAllForwardings=no"), profile_forwards=True)),
-    ((("clearallforwardings", "yes"),), [], ForwardingPlan(
-        ("-o", "ExitOnForwardFailure=yes"), clears=True,
-    )),
+     ForwardingPlan(_KEEP, forwards=(
+         ("dynamicforward", "20417"), ("localforward", "20417 [h]:22"),
+     ))),
+    ((("clearallforwardings", "yes"),), [],
+     ForwardingPlan(("-o", "ExitOnForwardFailure=yes"), clears=True)),
 ])
 def test_forwarding_plan(
-    effective: tuple[tuple[str, str], ...], requested: list[str], expected: ForwardingPlan,
+    declared: tuple[tuple[str, str], ...], requested: list[str], expected: ForwardingPlan,
 ) -> None:
-    assert replace(plan_forwarding("peer", effective, requested), forwards=None) == expected
+    assert plan_forwarding("peer", declared, requested) == expected
+
+
+@pytest.mark.parametrize("declared", [
+    (("remoteforward", "20417 [127.0.0.1]:2"),),
+    (("remoteforward", "20417 [127.0.0.1]:2"), ("remoteforward", "7001 [127.0.0.1]:1")),
+    (("remoteforward", "[::1]:20417 /run/near.sock"),),
+])
+def test_forwarding_plan_refuses_declared_forwards_on_requested_ports(
+    declared: tuple[tuple[str, str], ...],
+) -> None:
+    """Identical or not, a declared remote forward on a requested port contends."""
+    with pytest.raises(ValueError, match="contends") as caught:
+        plan_forwarding("peer", declared, ["-R 20417:127.0.0.1:2"])
+    assert not any(value in str(caught.value) for value in ("20417", "7001", "/run"))
 
 
 def test_effective_check_reports_cleared_forwards() -> None:

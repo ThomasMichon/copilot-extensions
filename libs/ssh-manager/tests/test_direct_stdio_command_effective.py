@@ -112,12 +112,12 @@ async def test_other_profile_forwards_never_contend_for_a_requested_port(
 
 
 @pytest.mark.asyncio
-async def test_identical_profile_and_requested_forward_is_owned(tmp_path: Path) -> None:
-    """OpenSSH binds a forward it is given twice once; nothing else is declared."""
+async def test_identical_profile_and_requested_forward_is_refused(tmp_path: Path) -> None:
+    """``ssh -G`` folds the two into one entry, so the profile is read on its own."""
     manager = _manager(tmp_path, "  RemoteForward 20417 127.0.0.1:9857\n")
-    argv = await _command(manager, ["-R 20417:127.0.0.1:9857"])
-    assert "ExitOnForwardFailure=yes" in argv
-    assert _effective(argv)["remoteforward"] == ["20417 [127.0.0.1]:9857"]
+    with pytest.raises(ValueError, match="contends") as caught:
+        await _command(manager, ["-R 20417:127.0.0.1:9857"])
+    assert "20417" not in str(caught.value)
 
 
 @pytest.mark.asyncio

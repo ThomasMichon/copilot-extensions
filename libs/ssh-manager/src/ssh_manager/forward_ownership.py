@@ -19,7 +19,10 @@ OpenSSH itself resolves for it (``ssh -G``); see
 
 Forwards the configuration itself declares keep their usual best-effort
 semantics, as with a plain ``ssh <alias>``: the client neither owns nor
-guarantees them (see :func:`plan_forwarding`).
+guarantees them (see :func:`plan_forwarding`). They are read from a resolution
+without the requested forwards, because ``ssh -G`` folds a declared forward
+identical to a requested one into a single entry; a declared remote forward on
+a requested far-side port, whatever its bind address or spelling, is refused.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from __future__ import annotations
 from collections import Counter
 import contextlib
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import re
 import socket
 
@@ -239,21 +242,25 @@ class ForwardingPlan:
     """How a self-contained client treats forwards; see :func:`plan_forwarding`.
 
     ``options`` go on the client's command line ahead of every profile option.
-    ``profile_forwards`` marks forwards the configuration declares beside the
-    requested ones: they stay best-effort and unowned, so forward failures do
-    not end the client. ``clears`` marks a configuration that clears all
-    forwarding, kept as configured for a client that requests none.
-    ``forwards`` is the multiset of forward settings (key and value) the plan
-    was made from; the final configuration must resolve exactly these again.
+    ``forwards`` is the multiset of forward settings (key and value) the
+    configuration declares on its own, resolved without the requested
+    forwards; the final configuration must resolve exactly these plus the
+    requested ones. Declared forwards stay best-effort and unowned, so forward
+    failures do not end the client. ``clears`` marks a configuration that
+    clears all forwarding, kept as configured for a client that requests none.
     """
 
     options: tuple[str, ...]
-    profile_forwards: bool = False
+    forwards: tuple[tuple[str, str], ...] = ()
     clears: bool = False
-    forwards: tuple[tuple[str, str], ...] | None = None
+
+    @property
+    def profile_forwards(self) -> bool:
+        """Whether the configuration declares forwards of its own."""
+        return bool(self.forwards)
 
 
-# Requested forwards only: the client owns them all and ends if one fails.
+# No declared forwards: the client owns them all and ends if one fails.
 STRICT = ForwardingPlan(_FAIL_LOUD + _KEEP_FORWARDS)
 
 
@@ -286,25 +293,20 @@ class _Effective:
     values: dict[str, str]
     # Far-side TCP ports bound by effective remote forwards.
     remote_ports: Counter[int]
-    # Every other effective forward: local, dynamic or to a far-side socket.
-    other_forwards: int
 
 
 def _read(host: str, effective: Iterable[tuple[str, str]]) -> _Effective:
-    """``ssh -G`` output as folded values and bound forwards."""
+    """``ssh -G`` output as folded values and far-side TCP ports bound."""
     values: dict[str, str] = {}
     remote_ports: Counter[int] = Counter()
-    other = 0
     for key, value in effective:
         if key not in _FORWARD_KEYS:
             values.setdefault(key, value.strip().casefold())
             continue
         port = _remote_tcp_port(host, value) if key == "remoteforward" else None
-        if port is None:
-            other += 1
-        else:
+        if port is not None:
             remote_ports[port] += 1
-    return _Effective(values, remote_ports, other)
+    return _Effective(values, remote_ports)
 
 
 def _wanted(requested: Sequence[str]) -> Counter[int]:
@@ -317,29 +319,33 @@ def _wanted(requested: Sequence[str]) -> Counter[int]:
     return wanted
 
 
-def _declared(host: str, read: _Effective, wanted: Counter[int]) -> bool:
-    """Whether the configuration declares forwards beside ``wanted``.
+def _refuse_overlap(host: str, declared: Counter[int], wanted: Counter[int]) -> None:
+    """Refuse a declared remote forward on a requested far-side TCP port.
 
-    Refuses a declared forward on a requested far-side port.
+    Ports are compared as ``ssh -G`` prints them (numeric, whatever the
+    configuration's spelling) and regardless of bind address: ``sshd`` binds
+    each forward separately, so a declared forward on a requested port either
+    takes the listener or fails beside it.
     """
-    for port, count in read.remote_ports.items():
-        if port in wanted and count > wanted[port]:
-            raise ValueError(
-                f"A forward the SSH configuration for {host} declares contends for "
-                "a requested -R port; a self-contained client must own every "
-                "listener it relies on"
-            )
-    return bool(read.other_forwards or read.remote_ports - wanted)
+    if any(port in wanted for port in declared):
+        raise ValueError(
+            f"A forward the SSH configuration for {host} declares contends for "
+            "a requested -R port; a self-contained client must own every "
+            "listener it relies on"
+        )
 
 
 def plan_forwarding(
-    host: str, effective: Iterable[tuple[str, str]], requested: Sequence[str],
+    host: str, declared: Iterable[tuple[str, str]], requested: Sequence[str],
 ) -> ForwardingPlan:
     """Choose how the client treats forwards from its configuration.
 
-    ``effective`` is ``ssh -G`` output for the client's command line *without*
-    forwarding overrides, so forwards the profile, an ``Include`` or a
-    ``Match`` declares are visible beside the ``requested`` ones:
+    ``declared`` is ``ssh -G`` output for the client's command line without
+    the ``requested`` forwards and without forwarding overrides, so it shows
+    exactly the forwards the profile, an ``Include`` or a ``Match`` declares.
+    (A resolution that already carried the requested forwards could not tell
+    them apart: ``ssh -G`` folds a declared forward identical to a requested
+    one into a single entry.)
 
     - None declared: the client owns exactly the requested forwards, keeps them
       (``ClearAllForwardings=no``) and ends when one cannot be established
@@ -352,17 +358,17 @@ def plan_forwarding(
       never contend): both are kept, and ``ExitOnForwardFailure`` is left to
       the configuration, so a requested forward that fails to bind surfaces
       later (for example as a failed credential request), not at launch.
-      Requested forwards remain owned and reserved. A declared forward on a
-      requested port is refused.
+      Requested forwards remain owned and reserved.
+    - A declared remote forward on a requested far-side TCP port, identical to
+      the request or not, is refused whichever plan would apply.
     - ``ClearAllForwardings=yes``: kept as configured when nothing is
       requested; refused otherwise, because the client could not keep the
       forwards it needs.
 
     Raises ``ValueError`` without echoing configuration values.
     """
-    effective = tuple(effective)
-    read = _read(host, effective)
-    forwards = _forward_settings(effective)
+    declared = tuple(declared)
+    read = _read(host, declared)
     wanted = _wanted(requested)
     if read.values.get("clearallforwardings") == "yes":
         if wanted:
@@ -370,10 +376,12 @@ def plan_forwarding(
                 f"The SSH configuration for {host} clears all forwarding; a "
                 "self-contained client cannot keep the forwards it needs"
             )
-        return ForwardingPlan(_FAIL_LOUD, clears=True, forwards=forwards)
-    if not _declared(host, read, wanted):
-        return replace(STRICT, forwards=forwards)
-    return ForwardingPlan(_KEEP_FORWARDS, profile_forwards=True, forwards=forwards)
+        return ForwardingPlan(_FAIL_LOUD, forwards=_forward_settings(declared), clears=True)
+    _refuse_overlap(host, read.remote_ports, wanted)
+    forwards = _forward_settings(declared)
+    if not forwards:
+        return STRICT
+    return ForwardingPlan(_KEEP_FORWARDS, forwards=forwards)
 
 
 def check_effective_launch(
@@ -388,13 +396,12 @@ def check_effective_launch(
     ``effective`` is ``ssh -G`` output for the client's final command line.
     The client must not multiplex, must stay a foreground stdio session and
     must bind every ``requested`` far-side port. Under ``plan`` (from
-    :func:`plan_forwarding`) it must also keep its forwards and exit when one
-    fails, and bind no other forward -- unless the plan keeps the
-    configuration's own forwards, which must then still be present and must
-    not contend for a requested port, or keeps the configuration's clearing
-    of all forwarding. A plan made from a resolution must see exactly the same
-    forward settings again. Raises ``ValueError`` without echoing
-    configuration values.
+    :func:`plan_forwarding`) its forward settings must be exactly the plan's
+    declared forwards plus one remote forward per requested port: no declared
+    forward may be lost or sit on a requested port, and nothing else may be
+    bound. Without declared forwards it must also keep its forwards and exit
+    when one fails, unless the plan keeps the configuration's clearing of all
+    forwarding. Raises ``ValueError`` without echoing configuration values.
     """
     effective = tuple(effective)
     read = _read(host, effective)
@@ -417,6 +424,7 @@ def check_effective_launch(
                 f"{' or '.join(sorted(allowed))}"
             )
     wanted = _wanted(requested)
+    _refuse_overlap(host, _read(host, plan.forwards).remote_ports, wanted)
     missing = wanted - read.remote_ports
     if missing:
         # Requested ports are the caller's own values, never configuration.
@@ -426,16 +434,25 @@ def check_effective_launch(
             f"requested forward (missing {detail}); a self-contained client must "
             "own every listener it relies on"
         )
-    declared = _declared(host, read, wanted)
-    if declared != plan.profile_forwards:
-        raise ValueError(
-            f"The effective SSH configuration for {host} "
-            + ("binds forwards that were not requested"
-               if declared else "resolved its own forwards inconsistently")
-            + "; a self-contained client cannot rely on it"
-        )
-    if plan.forwards is not None and _forward_settings(effective) != plan.forwards:
+    final = Counter(_forward_settings(effective))
+    declared = Counter(_forward_settings(plan.forwards))
+    if declared - final:
         raise ValueError(
             f"The effective SSH configuration for {host} resolved its forwards "
             "inconsistently; a self-contained client cannot rely on it"
+        )
+    bound: Counter[int] = Counter()
+    for key, value in (final - declared).elements():
+        port = _remote_tcp_port(host, value) if key == "remoteforward" else None
+        if port is None or port not in wanted:
+            raise ValueError(
+                f"The effective SSH configuration for {host} binds forwards that "
+                "were not requested; a self-contained client cannot rely on it"
+            )
+        bound[port] += 1
+    if bound != wanted:
+        raise ValueError(
+            f"A forward the effective SSH configuration for {host} binds contends "
+            "for a requested -R port; a self-contained client must own every "
+            "listener it relies on"
         )

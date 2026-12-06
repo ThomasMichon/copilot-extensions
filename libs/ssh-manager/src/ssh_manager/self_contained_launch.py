@@ -64,21 +64,25 @@ async def self_contained_launch(
 ) -> tuple[list[str], dict[str, str] | None]:
     """Final argv and env for a self-contained client, verified by ``ssh -G``.
 
-    A first resolution of the launch shows the forwards its configuration
-    declares; the forwarding plan
-    (:func:`~ssh_manager.forward_ownership.plan_forwarding`) is then put on the
-    command line, which is resolved again and checked, together with every
+    ``args`` is the client command line without the ``requested`` forwards
+    (each ``"-R <spec>"``). A first resolution of it shows the forwards its
+    configuration declares on their own -- ``ssh -G`` would fold a declared
+    forward identical to a requested one into a single entry -- and yields the
+    forwarding plan (:func:`~ssh_manager.forward_ownership.plan_forwarding`).
+    The plan's options and the requested forwards are then put on the command
+    line, which is resolved again and checked, together with every
     ``ProxyJump`` hop, against ``socket_dir`` (the manager's private socket
     directory). Raises ``ValueError`` -- without echoing configuration values
-    -- when the launch cannot be prepared or verified, a jump hop would
-    multiplex over a socket in ``socket_dir``, or the effective configuration
-    is not self-contained; on Windows, a route through a ``ProxyCommand`` or
-    ``ProxyJump`` raises :class:`ProxiedRouteUnsupportedError`.
+    -- when the launch cannot be prepared or verified, a declared forward
+    contends for a requested port, a jump hop would multiplex over a socket in
+    ``socket_dir``, or the effective configuration is not self-contained; on
+    Windows, a route through a ``ProxyCommand`` or ``ProxyJump`` raises
+    :class:`ProxiedRouteUnsupportedError`.
     """
     try:
         argv, env = await _proxy.unbrokered_ssh_launch(args, config, environment)
         plan = plan_forwarding(host, await _resolve(argv, env), requested)
-        argv[1:1] = plan.options
+        argv[1:1] = [*plan.options, *(word for fwd in requested for word in fwd.split())]
         effective = await _resolve(argv, env)
         _check_windows_route(host, effective)
         await _check_jump_hosts(host, effective, argv, env, config.host_alias, socket_dir)

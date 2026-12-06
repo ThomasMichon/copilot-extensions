@@ -119,9 +119,11 @@ a `Match` block) keep their usual best-effort semantics, as with a plain
 `ssh <alias>`: the client binds them as configured but neither owns nor
 guarantees them, and a listener already held elsewhere (for example by the
 manager's ControlMaster, which reads the same profile) only draws OpenSSH's
-usual warning. The command line is resolved once with `ssh -G` to see them,
-and the client's forwarding options follow from what it shows, ahead of every
-profile option:
+usual warning. The command line is resolved once with `ssh -G` without the
+requested forwards to see them (`ssh -G` folds a declared forward identical to
+a requested one into a single entry, so a resolution that carried the requests
+could hide one), and the client's forwarding options follow from what it
+shows, ahead of every profile option:
 
 - No declared forwards: `ExitOnForwardFailure=yes` and `ClearAllForwardings=no`,
   so the client ends when a requested forward cannot be established and the
@@ -132,9 +134,11 @@ profile option:
   and the forward-failure setting is left to the configuration. Requested
   forwards are still owned and reserved, but a requested forward that fails to
   bind is not detected at launch; it surfaces later, for example as a failed
-  credential request. A declared TCP remote forward on a requested far-side
-  port is refused with `ValueError`; declared local, dynamic and socket-path
-  forwards cannot contend with a requested TCP remote port.
+  credential request. Declared local, dynamic and socket-path forwards cannot
+  contend with a requested TCP remote port.
+- A declared TCP remote forward on a requested far-side port -- identical to
+  the request or not, whatever its bind address or spelling (`ssh -G` prints
+  the port numerically) -- is refused with `ValueError` under either plan.
 - A configuration that clears all forwarding (`ClearAllForwardings yes`) is
   kept as configured when nothing is requested, and refused otherwise:
   clearing hides the forwards the profile declares, so overriding it could
@@ -142,9 +146,10 @@ profile option:
 
 The final command line (including any Windows profile resolution) is then
 resolved again and checked against that configuration (`ssh -G`, run locally
-without connecting). The client is refused with `ValueError` unless it binds
-every requested forward and nothing beyond them but the declared forwards the
-plan kept, disables multiplexing, holds the planned forwarding options, and
+without connecting). The client is refused with `ValueError` unless its
+forwards are exactly the declared forwards the plan kept plus one remote
+forward per requested port, it disables multiplexing, holds the planned
+forwarding options, and
 stays a foreground stdio session. A configuration OpenSSH cannot resolve is
 refused too. `ssh -G` evaluates `Match exec` commands, as the client itself
 would. Callers choose listeners that are free on the far side and tell the far

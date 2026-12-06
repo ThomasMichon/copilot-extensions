@@ -17,7 +17,6 @@ import pytest
 from ssh_manager.config_sources import SSHConfig, resolve_effective_config
 from ssh_manager.forward_ownership import (
     STRICT,
-    ForwardingPlan,
     check_effective_launch,
     plan_forwarding,
 )
@@ -275,17 +274,24 @@ def test_profile_forwards_must_resolve_identically_twice(
     assert "700" not in str(caught.value)
 
 
-def test_requested_forwards_must_resolve_identically_twice() -> None:
+@pytest.mark.parametrize(("final", "error"), [
+    # A declared forward that only the final resolution shows.
+    ((("remoteforward", "7001 [127.0.0.1]:1"),), "binds forwards that were not requested"),
+    ((("remoteforward", "[::1]:20417 [::1]:1"),), "contends"),
+])
+def test_requested_forwards_are_all_the_final_resolution_adds(
+    final: tuple[tuple[str, str], ...], error: str,
+) -> None:
     strict = (*_CLIENT, ("exitonforwardfailure", "yes"))
-    planned = ("remoteforward", "20417 [127.0.0.1]:9857")
-    plan = plan_forwarding("peer", (*strict, planned), ["-R 20417:127.0.0.1:9857"])
-    assert plan.options == STRICT.options
-    check_effective_launch("peer", (*strict, planned), ["-R 20417:127.0.0.1:9857"], plan=plan)
-    with pytest.raises(ValueError, match="inconsistently"):
+    requested = ("remoteforward", "20417 [127.0.0.1]:9857")
+    plan = plan_forwarding("peer", strict, ["-R 20417:127.0.0.1:9857"])
+    assert plan == STRICT
+    check_effective_launch("peer", (*strict, requested), ["-R 20417:127.0.0.1:9857"], plan=plan)
+    with pytest.raises(ValueError, match=error) as caught:
         check_effective_launch(
-            "peer", (*strict, ("remoteforward", "20417 [127.0.0.1]:9999")),
-            ["-R 20417:127.0.0.1:9857"], plan=plan,
+            "peer", (*strict, requested, *final), ["-R 20417:127.0.0.1:9857"], plan=plan,
         )
+    assert "7001" not in str(caught.value)
 
 
 def test_the_same_forward_multiset_in_another_order_is_accepted() -> None:
@@ -295,9 +301,3 @@ def test_the_same_forward_multiset_in_another_order_is_accepted() -> None:
     check_effective_launch("peer", (*lenient, *reversed(forwards)), [], plan=plan)
     spaced = (("remoteforward", "7001  [127.0.0.1]:1"), ("dynamicforward", "7002"))
     check_effective_launch("peer", (*lenient, *spaced), [], plan=plan)
-
-
-def test_a_plan_without_recorded_forwards_skips_the_comparison() -> None:
-    plan = ForwardingPlan((), profile_forwards=True)
-    lenient = (*_CLIENT, ("exitonforwardfailure", "no"))
-    check_effective_launch("peer", (*lenient, ("remoteforward", "7001 [h]:1")), [], plan=plan)
