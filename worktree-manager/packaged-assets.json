@@ -38,7 +38,8 @@
         "installer_engine_ref.py", "materialize_launch_wrapper_assets.py",
         "launch_wrapper_assets_ref.py", "uv_editable_ref.py", "nested_uv_editable_ref.py",
         "standalone_consumers.py", "application_sources.py", "python_project_inventory.py",
-        "standalone_python_artifacts.py"
+        "standalone_python_artifacts.py", "promotion_complete_source.py", "promotion_release_scope.py",
+        "promotion_unit_contract.py"
       ]
     },
     {
@@ -66,7 +67,8 @@
         "promotion_bundle_members.py", "standalone_python_artifacts.py",
         "plugin_runtime_resources.py", "artifact_attestation.py", "runtime_wheel_inspection.py",
         "bootstrap_manager_release.py", "artifact_release_discovery.py",
-        "promotion_source_history.py", "promotion_unit_contract.py",
+        "promotion_source_history.py", "promotion_unit_contract.py", "promotion_complete_source.py",
+        "promotion_release_scope.py",
         "runtime_profile.py", "runtime_profile_errors.py", "runtime_profile_policy.py", "runtime_profile_release.py",
         "runtime_profile_wheels.py", "runtime_source_lock.py", "runtime_feed_configuration.py"
       ]

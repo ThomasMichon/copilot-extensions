@@ -9,6 +9,38 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MATERIALIZER = "materialize_source_applications.py"
+
+
+def _materializer_groups() -> list[tuple[str, str]]:
+    """Every packaged tool group that ships the application materializer."""
+    return [
+        (manifest, group["payloadDir"])
+        for manifest in ("worktree-manager/packaged-assets.json", "plugins/agent-worktrees/packaged-assets.json")
+        for group in json.loads((ROOT / manifest).read_bytes())["groups"]
+        if MATERIALIZER in group["files"]
+    ]
+
+
+@pytest.mark.parametrize(("manifest", "payload"), _materializer_groups())
+def test_packaged_materializer_imports_from_its_own_group(manifest: str, payload: str, tmp_path: Path) -> None:
+    group, = (g for g in json.loads((ROOT / manifest).read_bytes())["groups"] if g["payloadDir"] == payload)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in group["files"]:
+        if name.endswith(".py"):
+            shutil.copyfile(ROOT / group["canonicalDir"] / name, tools / name)
+    probe = f"""
+import sys
+sys.path.insert(0, {str(ROOT / "libs/installer-engine")!r})
+sys.path.insert(0, {str(tools)!r})
+import materialize_source_applications
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe], cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
 
 
 @pytest.mark.parametrize("provider", ["runtime-input-provider", "runtime-source-tools"])
