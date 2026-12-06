@@ -122,7 +122,7 @@ ClientFactory = Callable[[int], Awaitable[_Client]]
 def _default_forward(config: SSHConfig, remote_port: int) -> _Forward:
     from ssh_manager import LocalForward
 
-    return LocalForward(config, remote_port, ready_timeout=15.0)
+    return LocalForward(config, remote_port, ready_timeout=15.0, redact_diagnostics=True)
 
 
 async def _default_client(port: int) -> _Client:
@@ -444,6 +444,10 @@ def _ready_state(out: object, session_id: str, nonce: str) -> dict[str, Any] | N
 
 class MeshSshSpawner(CodeSpaceSpawner):
     """:class:`CodeSpaceSpawner` for mesh SSH hosts; never signals far-side PIDs."""
+
+    #: Its forward and credential relays log and raise value-free (no ssh
+    #: argv, destination or stderr), and a relay failure is logged by stage.
+    redact_ssh_diagnostics = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)

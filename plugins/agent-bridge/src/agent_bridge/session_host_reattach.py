@@ -151,9 +151,12 @@ class _SessionHostReattachMixin:
                 session.client = client
                 _settle_dead_child(child_exit_code)
                 return False
+            # A mesh SSH failure logs only its type: no far-side or ssh text.
+            mesh = getattr(rec, "boundary", "local") == "ssh"
             log.warning(
-                "Failed to reattach session %s to host pid=%s%s", rec.session_id, rec.host_pid,
-                "; pruning" if prune_on_fail else "", exc_info=True,
+                "Failed to reattach session %s to host pid=%s (%s)%s", rec.session_id,
+                rec.host_pid, type(exc).__name__, "; pruning" if prune_on_fail else "",
+                exc_info=not mesh,
             )
             if prune_on_fail and self._host_index is not None:
                 await self._prune_failed_reattach(rec)

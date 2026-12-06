@@ -91,6 +91,12 @@ class SupervisedRelayForward:
     venue is stopped) retires the supervisor instead of reconnecting; a gate
     that raises is inconclusive and the attempt is skipped (no connect) and
     retried after backoff. The initial ``start()`` is never gated.
+
+    ``redact_diagnostics`` (default off) keeps every log record and raised
+    error value-free: no ssh argv, destination, stderr or exception text, only
+    the stage, attempt counts, local ports and exception type names. Use it
+    when the far side or its ssh configuration is not trusted to stay out of
+    logs; the default keeps full diagnostics.
     """
 
     def __init__(
@@ -106,8 +112,10 @@ class SupervisedRelayForward:
         host_port_resolver: Callable[[], int] | None = None,
         on_pid_change: Callable[[], None] | None = None,
         reconnect_gate: Callable[[], Awaitable[bool]] | None = None,
+        redact_diagnostics: bool = False,
     ) -> None:
         self._config = config
+        self._redact = bool(redact_diagnostics)
         self._relay_port = int(relay_port)
         self._host_port_resolver = host_port_resolver
         self._established_host_port: int | None = None
@@ -150,6 +158,15 @@ class SupervisedRelayForward:
         pid = self.process_pid
         return process_identity(pid) if isinstance(pid, int) and pid > 0 else None
 
+    def _target(self) -> str:
+        return "<redacted>" if self._redact else self._config.ssh_target
+
+    def _detail(self, value: object) -> str:
+        """``value`` as text, or only an exception's type name when redacting."""
+        if not self._redact:
+            return str(value)
+        return type(value).__name__ if isinstance(value, BaseException) else "<redacted>"
+
     def _notify_pid_change(self) -> None:
         callback = self._on_pid_change
         if callback is None:
@@ -157,7 +174,7 @@ class SupervisedRelayForward:
         try:
             callback()
         except Exception as exc:  # noqa: BLE001 - best-effort state refresh
-            log.warning("Credential relay pid-change callback failed: %s", exc)
+            log.warning("Credential relay pid-change callback failed: %s", self._detail(exc))
 
     def _resolve_host_port(self) -> int:
         """Resolve the host-side ``-R`` target port.
@@ -204,7 +221,7 @@ class SupervisedRelayForward:
                 if allowed is not True:
                     raise (_VenueStopped if allowed is False else ConnectionError)(
                         "credential relay reconnect to "
-                        f"{self._config.ssh_target} declined by its reconnect gate"
+                        f"{self._target()} declined by its reconnect gate"
                     )
             args = build_forward_ssh_args(
                 self._config,
@@ -218,7 +235,7 @@ class SupervisedRelayForward:
                 "(attempt %d/%d): %s",
                 attempt,
                 _ESTABLISH_ATTEMPTS,
-                " ".join(args),
+                "<redacted>" if self._redact else " ".join(args),
             )
             proc = await create_ssh_subprocess(
                 *args,
@@ -243,7 +260,7 @@ class SupervisedRelayForward:
                 log.info(
                     "Credential relay reverse-forward up on %s "
                     "(-R %d:127.0.0.1:%d)",
-                    self._config.ssh_target,
+                    self._target(),
                     self._relay_port,
                     host_port,
                 )
@@ -251,6 +268,13 @@ class SupervisedRelayForward:
 
             stderr = settled.stderr or await self._drain_stderr(proc)
             last_err = stderr or last_err or "ssh exited"
+            if self._redact:
+                # Only which way it failed, never what ssh or the far side said.
+                stderr = last_err = (
+                    "remote port forwarding failed" if settled.remote_forward_failed
+                    else "ssh exited" if proc.returncode is not None
+                    else "not ready"
+                )
             exited_early = proc.returncode is not None
             await self._terminate(proc)
             if self._proc is proc:
@@ -268,7 +292,7 @@ class SupervisedRelayForward:
                 log.warning(
                     "Credential relay remote -R bind failed on %s "
                     "(attempt %d/%d); retrying in %.1fs: %s",
-                    self._config.ssh_target,
+                    self._target(),
                     attempt,
                     _ESTABLISH_ATTEMPTS,
                     delay,
@@ -280,7 +304,7 @@ class SupervisedRelayForward:
 
         raise ConnectionError(
             "credential relay reverse-forward to "
-            f"{self._config.ssh_target} did not come up: {last_err}"
+            f"{self._target()} did not come up: {last_err}"
         )
 
     async def start(self) -> None:
@@ -394,7 +418,7 @@ class SupervisedRelayForward:
         try:
             self._kill_owned_descendants()
         except Exception as exc:  # noqa: BLE001 - best-effort sync teardown
-            log.warning("Credential relay descendant sweep failed: %s", exc)
+            log.warning("Credential relay descendant sweep failed: %s", self._detail(exc))
 
     async def _terminate(self, proc: asyncio.subprocess.Process) -> None:
         """Kill ``proc`` and any owned descendants that outlived the root."""
@@ -402,7 +426,7 @@ class SupervisedRelayForward:
         try:
             self._kill_owned_descendants()
         except Exception as exc:  # noqa: BLE001 - never skip the owner release
-            log.warning("Credential relay descendant sweep failed: %s", exc)
+            log.warning("Credential relay descendant sweep failed: %s", self._detail(exc))
         # Releases a Windows ProxyCommand owner even when the root had already
         # exited (``terminate_ssh_process_tree`` only runs for a live root).
         await run_process_cleanup(proc)
@@ -419,7 +443,9 @@ class SupervisedRelayForward:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    log.warning("Credential relay monitor iteration failed: %s", exc)
+                    log.warning(
+                        "Credential relay monitor iteration failed: %s", self._detail(exc),
+                    )
         except asyncio.CancelledError:
             raise
 
@@ -430,7 +456,7 @@ class SupervisedRelayForward:
             log.info(
                 "Credential relay to %s retired (%s): the remote venue "
                 "is stopped, so reconnecting would restart it",
-                self._config.ssh_target,
+                self._target(),
                 reason,
             )
         return False
@@ -450,7 +476,7 @@ class SupervisedRelayForward:
             log.warning(
                 "Credential relay reconnect gate for %s was inconclusive; "
                 "not reconnecting this attempt",
-                self._config.ssh_target,
+                self._target(),
             )
             return None
 
@@ -473,7 +499,7 @@ class SupervisedRelayForward:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.warning("Credential relay serving probe failed: %s", exc)
+            log.warning("Credential relay serving probe failed: %s", self._detail(exc))
             return "serving probe raised"
 
     async def _restart_with_backoff(self, reason: str) -> bool:
@@ -510,7 +536,7 @@ class SupervisedRelayForward:
                 return self._retire(reason)
             except Exception as exc:
                 if not self._retry_establish_failure(exc):
-                    log.warning("Credential relay reconnect held: %s", exc)
+                    log.warning("Credential relay reconnect held: %s", self._detail(exc))
                     return False
                 failures += 1
                 delay = min(
@@ -521,7 +547,7 @@ class SupervisedRelayForward:
                     "Credential relay reverse-forward re-establish failed "
                     "(attempt %d): %s; retrying in %.1fs",
                     failures,
-                    exc,
+                    self._detail(exc),
                     delay,
                 )
                 await self._sleep(delay)

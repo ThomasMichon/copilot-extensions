@@ -506,10 +506,10 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:  # A mesh failure logs only its stage and type.
             log.warning(
-                "Failed to (re-)establish forward for session %s (boundary=%s)",
-                rec.session_id, boundary, exc_info=True,
+                "Failed to (re-)establish forward for session %s (boundary=%s, %s)",
+                rec.session_id, boundary, type(exc).__name__, exc_info=boundary != "ssh",
             )
             raise
 
@@ -610,9 +610,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                         f"session {session_id} could resume"
                     ) from exc
                 log.warning(
-                    "Failed to start credential relay supervisor for session %s; "
-                    "continuing without relay",
-                    session_id, exc_info=True,
+                    "Failed to start credential relay supervisor for session %s "
+                    "(stage=start, %s); continuing without relay", session_id,
+                    type(exc).__name__, exc_info=endpoint.get("kind") != "ssh",
                 )
                 continue
             started.append(relay)

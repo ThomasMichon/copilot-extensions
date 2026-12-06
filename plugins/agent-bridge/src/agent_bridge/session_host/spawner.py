@@ -308,6 +308,9 @@ class CodeSpaceSpawner:
     ssh-manager-backed transport.
     """
 
+    #: Opt-in for boundaries whose ssh diagnostics must stay out of logs.
+    redact_ssh_diagnostics: bool = False
+
     def __init__(
         self,
         transport: RemoteTransport,
@@ -478,6 +481,7 @@ class CodeSpaceSpawner:
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
             host_port_resolver=cast("Callable[[], int]", get_live_relay_port),
             reconnect_gate=getattr(self._transport, "reconnect_allowed", None),
+            redact_diagnostics=self.redact_ssh_diagnostics,
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse)
         if self.prepare_child is not None or hooks:
@@ -526,7 +530,11 @@ class CodeSpaceSpawner:
 
         # Transport reverse-forwards (the credential relay) get dedicated supervisors so a
         # detached Host keeps a relay; a CodeSpace one never reconnects to a stopped box.
-        forward = LocalForward(config, remote_port)
+        forward = (
+            LocalForward(config, remote_port, redact_diagnostics=True)
+            if self.redact_ssh_diagnostics
+            else LocalForward(config, remote_port)
+        )
         try:
             local_port = await forward.establish()
         except BaseException as exc:
@@ -570,9 +578,10 @@ class CodeSpaceSpawner:
                         f"startup for session {session_id}"
                     ) from exc
                 log.warning(
-                    "Credential relay supervisor failed to start for "
-                    "session %s (boundary=%s); continuing auth-light",
-                    session_id, self.boundary, exc_info=True,
+                    "Credential relay supervisor failed to start for session %s "
+                    "(boundary=%s, stage=start, %s); continuing auth-light",
+                    session_id, self.boundary, type(exc).__name__,
+                    exc_info=not self.redact_ssh_diagnostics,
                 )
                 continue
             started_relays.append(relay)
