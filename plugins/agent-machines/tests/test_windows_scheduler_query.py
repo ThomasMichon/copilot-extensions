@@ -57,18 +57,18 @@ def test_query_retains_named_lookup_and_definition_evidence(
         powershell, powershell_task_provider(tasks, tmp_path, case=case), name,
     )
     assert result.stderr.startswith(f"queried={name}\n")
-    if case in {"denied", "unrelated_not_found", "ambiguous"}:
+    if case in {"absent", "denied", "unrelated_not_found", "ambiguous"}:
         assert result.returncode != 0
-        assert "multiple same-name" in result.stderr if case == "ambiguous" else (
-            "controlled task-query failure" in result.stderr
+        expected = (
+            "absence cannot be verified" if case == "absent"
+            else "multiple same-name" if case == "ambiguous"
+            else "controlled task-query failure"
         )
+        assert expected in result.stderr
         return
     assert result.returncode == 0, result.stderr
     evidence = json.loads(result.stdout)
     assert evidence["task_name"] == name
-    if case == "absent":
-        assert evidence == {"present": False, "task_name": name, "task_path": "\\"}
-        return
     assert evidence["present"] is True
     assert evidence["task_path"] == ("\\Foreign\\" if case == "foreign_path" else "\\")
     if case.startswith(("empty_", "null_", "multiple_")):
@@ -83,18 +83,21 @@ def test_query_retains_named_lookup_and_definition_evidence(
         assert evidence["trigger_value"] == 1
 
 
-def test_absent_query_cannot_be_relabelled_as_another_task(
-    tmp_path: Path, powershell: str,
+@pytest.mark.parametrize("provider_error", [False, True])
+def test_not_found_query_cannot_supply_absence_evidence(
+    tmp_path: Path, powershell: str, provider_error: bool,
 ) -> None:
-    result = run_query(
-        powershell, powershell_task_provider(self_update_tasks, tmp_path, case="absent"),
-        TIER_SPECS["sweep"].task_name,
+    provider = (
+        powershell_task_provider(self_update_tasks, tmp_path, case="absent")
+        if provider_error else
+        "function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) }\n"
     )
-    assert result.returncode == 0, result.stderr
-    with pytest.raises(retirement.RetirementRefused, match="task name"):
-        retirement.windows_task_snapshot(
-            SimpleNamespace, FLEET_TIERS["sweep"].task_name, json.loads(result.stdout),
-        )
+    result = run_query(
+        powershell, provider, TIER_SPECS["sweep"].task_name,
+    )
+    assert result.returncode != 0
+    assert "absence cannot be verified" in result.stderr
+    assert not result.stdout.strip()
 
 
 @pytest.mark.parametrize("kind,days,interval,expected_kind,expected_value", [

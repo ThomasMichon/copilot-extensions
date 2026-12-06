@@ -213,8 +213,9 @@ were absent.
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
 snapshot shape that includes task path, principal identity/run level,
 action/trigger counts and repetition duration in whole seconds.
-Every query result, including absence and partial definitions, carries its
-literal queried task name. The adapter requires that nonempty name to match
+Every returned definition payload, including partial definitions, carries its
+literal queried task name. Any absence payload supplied to the adapter must
+also retain that name. The adapter requires the nonempty name to match
 the caller's expected identity; a separate argument cannot relabel evidence.
 Presence must be a boolean; missing or malformed definition fields remain
 unknown rather than being coerced into matching evidence.
@@ -249,9 +250,11 @@ Missing repetition/interval/duration observations also stay unknown; an observed
 null repetition object is the native no-repetition default, not a missing field.
 Only absence for the addressed task name and root task path is reported as
 having no conflicting definition. A different or unknown name/folder scope
-cannot prove that tier absent. An empty global exact-name lookup covers root
-absence and explicitly emits that root path; a present task in another folder
-remains foreign.
+cannot prove that tier absent. The current cmdlet query refuses an empty or
+not-found lookup instead of emitting absence: it cannot establish that an
+unreadable task is not present. Direct absence snapshots require independently
+qualified evidence; permission-aware native absence remains a prerequisite
+before wiring Windows retirement. A present task in another folder remains foreign.
 A matching present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
 are unwired, execute no scheduler query and change no registration or ownership.

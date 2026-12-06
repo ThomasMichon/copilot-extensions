@@ -390,9 +390,13 @@ def test_absent_task_and_incomplete_present_evidence() -> None:
     assert not owned("self", "sweep", {"present": True, "task_name": SELF_TIERS["sweep"].task_name})
 
 
-def test_query_identity_must_match_the_addressed_tier() -> None:
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("expected_name", ["foreign-task", FLEET_TIERS["sweep"].task_name])
+def test_query_identity_must_match_the_addressed_tier(present: bool, expected_name: str) -> None:
+    evidence = payload("self", "sweep")
+    evidence["present"] = present
     with pytest.raises(retirement.RetirementRefused, match="task name"):
-        retirement.windows_task_snapshot(SimpleNamespace, "foreign-task", payload("self", "sweep"))
+        retirement.windows_task_snapshot(SimpleNamespace, expected_name, evidence)
 
 
 @pytest.mark.parametrize("present", [False, True])

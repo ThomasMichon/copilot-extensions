@@ -124,12 +124,7 @@ def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
     return f"""
 {windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
 if ($matches.Count -eq 0) {{
-  [ordered]@{{
-    present = $false
-    task_name = {_ps_literal(task_name)}
-    task_path = '\\'
-  }} | ConvertTo-Json -Compress
-  exit 0
+  throw 'Scheduled Task absence cannot be verified by this lookup'
 }}
 $task = $matches[0]
 $actions = @($task.Actions | Where-Object {{ $null -ne $_ }})
