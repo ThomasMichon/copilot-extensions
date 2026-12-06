@@ -175,6 +175,13 @@ unknown state evidence. A present-but-empty native `Job=` means no queued job;
 missing `Job` and empty process identifiers still refuse. Service observations
 include `MainPID`, `ControlPID` and `ControlGroup`; jobs, processes, retained
 cgroups and active lifecycle states are never classified as inactive.
+Both service and timer queries require an observed `NeedDaemonReload=yes/no`;
+unknown/missing hints refuse, and the flag is retained independently of absence
+and process activity. The reload hint can reflect timestamps or manager-wide
+unit-file changes; it is not proof of the effective loaded definition.
+`systemctl show` can load a named unit while
+querying it, so this helper cannot establish non-loading absence or authorize
+Linux retirement.
 This helper does not inspect cgroup population, so even an empty retained
 cgroup conservatively prevents inactivity proof. A nonzero not-found result
 is accepted only with complete, consistent absence evidence.
@@ -195,16 +202,35 @@ registration is authoritative. Both file snapshots and directory selection are
 rechecked before returning. Recognition is not loaded-fragment, drop-in,
 activity, lock, serialization or mutation-time admission; no scheduler
 entrypoint calls it, and it performs no systemd command or retirement effect.
+The internal recognizer can consume an existing captured `LinuxUnitProof`
+without taking a second snapshot; it recognizes those exact captured bytes,
+not another directory generation that temporarily occupies the same path.
+That proof must capture exactly the addressed service and timer, including
+their explicit absence. Unsupported tiers refuse explicitly. Refusals preserve a prior mutation as
+`RetirementPartialMutation` rather than claiming that earlier file effects
+were absent.
 
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
 snapshot shape that includes task path, principal identity/run level,
 action/trigger counts and repetition duration in whole seconds.
+Every returned definition payload, including partial definitions, carries its
+literal queried task name. Any absence payload supplied to the adapter must
+also retain that name. The adapter requires the nonempty name to match
+the caller's expected identity; a separate argument cannot relabel evidence.
+Before emitting a definition, the literal lookup requires the returned object's
+actual string task name to match the request with ordinal case-insensitive
+comparison. Missing, malformed and different returned names refuse; matching
+case variations retain the request's literal spelling in the payload.
+An explicit unavailable or malformed availability marker refuses adaptation
+before either present or absent evidence can reach retirement admission.
 Presence must be a boolean; missing or malformed definition fields remain
 unknown rather than being coerced into matching evidence.
 Numeric definition fields must be actual integers, both through the adapter
 and for direct snapshots; equal-valued booleans and floats do not match.
 `windows_definition_owned()` compares complete current or historical definitions,
-not just the action. Within arguments it folds executable-path case only;
+not just the action. Unsupported tiers do not match, even for an absent snapshot;
+retirement admission separately refuses unsupported tiers explicitly.
+Within arguments it folds executable-path case only;
 subcommands, options, trigger markers and explicit machine selectors keep their
 case. Working-directory path spelling allows case/slash differences but not
 surrounding whitespace. An omitted
@@ -230,8 +256,14 @@ or unobserved end-boundary definitions do not match.
 Property existence is checked explicitly, without relying on caller StrictMode.
 Missing repetition/interval/duration observations also stay unknown; an observed
 null repetition object is the native no-repetition default, not a missing field.
-An absent task is reported as having no conflicting definition. A matching
-present task may still be running, queued or unavailable for mutation: activity,
+Only absence for the addressed task name and root task path is reported as
+having no conflicting definition. A different or unknown name/folder scope
+cannot prove that tier absent. The current cmdlet query refuses an empty or
+not-found lookup instead of emitting absence: it cannot establish that an
+unreadable task is not present. Direct absence snapshots require independently
+qualified evidence; permission-aware native absence remains a prerequisite
+before wiring Windows retirement. A present task in another folder remains foreign.
+A matching present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
 are unwired, execute no scheduler query and change no registration or ownership.
 
@@ -256,16 +288,25 @@ unwired; inert process bindings and fixture files do not qualify native
 installed-host behavior.
 
 `require_windows_retirement()` combines the recorded-lock observer with supplied
-Windows definition/activity evidence. A live recorded owner refuses as busy,
-even for an absent task; unknown lock state refuses. Only explicit task absence
-without declared unavailability can bypass definition checks. Present tasks must
+Windows definition/activity evidence. It selects the canonical task provider
+from the update kind, so a caller cannot mix one updater's lock with the other's
+task. A live recorded owner refuses as busy,
+even for an absent task; unknown lock state refuses. Only explicit addressed-root-task
+absence without declared unavailability can bypass definition checks. Present tasks must
 match the complete definition and independently supplied expected principal,
 retain a known `Ready`/`Disabled`
 state and have observed boolean enablement. Running/queued tasks refuse as busy;
 unknown/incomplete observations refuse instead of becoming inactivity evidence.
 This additive helper performs no scheduler query or mutation and is not called
 by an entrypoint. Its caller still owns fresh observation, lifecycle
-serialization and mutation-time admission.
+serialization and mutation-time admission. The recorded lock is re-observed
+before returning, including for addressed absence; those bounded reads do not
+replace lifecycle serialization.
+
+Linux retirement admission is not provided by these observation primitives.
+A non-loading user-manager lookup with explicit absence/error distinctions,
+effective loaded-definition binding and isolated native qualification remain
+separate prerequisites before Linux handover is enabled.
 
 ## Inert Manager selection recognition
 

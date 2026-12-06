@@ -29,6 +29,7 @@ def properties(*, timer: bool = False, **overrides: str) -> dict[str, str]:
         "Job": "0",
         "FragmentPath": "/fixture/update.timer" if timer else "/fixture/update.service",
         "DropInPaths": "",
+        "NeedDaemonReload": "no",
     }
     if not timer:
         result.update(MainPID="0", ControlPID="0", ControlGroup="")
@@ -49,7 +50,7 @@ class Runner:
 
 @pytest.mark.parametrize("timer", [False, True])
 def test_query_is_bounded_read_only_and_preserves_definition_evidence(timer: bool) -> None:
-    values = properties(timer=timer, DropInPaths="/fixture/drop in.conf")
+    values = properties(timer=timer, DropInPaths="/fixture/drop in.conf", NeedDaemonReload="yes")
     runner = Runner(values)
     unit = "update.timer" if timer else "update.service"
     activity = query_unit_activity(unit, runner=runner)
@@ -59,6 +60,7 @@ def test_query_is_bounded_read_only_and_preserves_definition_evidence(timer: boo
     ]]
     assert activity.fragment_path == values["FragmentPath"]
     assert activity.drop_ins == values["DropInPaths"]
+    assert activity.need_daemon_reload
     assert activity.in_flight is timer
 
 
@@ -84,14 +86,18 @@ def test_activity_never_mistakes_a_job_process_or_lifecycle_for_inactive(
 
 @pytest.mark.parametrize("timer", [False, True])
 @pytest.mark.parametrize("returncode", [0, 1])
-def test_complete_not_found_evidence_can_prove_absence(timer: bool, returncode: int) -> None:
+@pytest.mark.parametrize("reload", ["yes", "no"])
+def test_complete_not_found_evidence_retains_reload_hint(
+    timer: bool, returncode: int, reload: str,
+) -> None:
     runner = Runner(properties(
         timer=timer, LoadState="not-found", ActiveState="inactive",
-        SubState="dead", FragmentPath="",
+        SubState="dead", FragmentPath="", NeedDaemonReload=reload,
     ), returncode=returncode)
     activity = query_unit_activity("update.timer" if timer else "update.service", runner=runner)
     assert activity.load_state == "not-found"
     assert not activity.in_flight
+    assert activity.need_daemon_reload is (reload == "yes")
 
 
 @pytest.mark.parametrize(
@@ -117,6 +123,8 @@ def test_not_found_with_contradictory_evidence_refuses(changes: dict[str, str]) 
     "changes",
     [
         {"LoadState": "error"},
+        {"NeedDaemonReload": ""},
+        {"NeedDaemonReload": "unknown"},
         {"ActiveState": "unknown"},
         {"ActiveState": "inactive", "SubState": "waiting"},
         {"ActiveState": "failed", "SubState": "dead"},
@@ -147,7 +155,9 @@ def test_duplicate_unexpected_and_malformed_properties_refuse(suffix: str) -> No
         query_unit_activity("update.service", runner=runner)
 
 
-@pytest.mark.parametrize("missing", ["MainPID", "ControlPID", "ControlGroup", "LoadState", "Job"])
+@pytest.mark.parametrize(
+    "missing", ["MainPID", "ControlPID", "ControlGroup", "LoadState", "Job", "NeedDaemonReload"],
+)
 def test_missing_required_property_refuses(missing: str) -> None:
     values = properties()
     del values[missing]

@@ -61,6 +61,99 @@ def put_units(home: Path, body: str) -> tuple[Path, Path]:
     return service, timer
 
 
+@pytest.mark.parametrize("foreign", ["service", "timer"])
+def test_existing_proof_recognition_uses_captured_bytes_not_a_later_generation(
+    tmp_path: Path, foreign: str,
+) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
+    service, timer = put_units(tmp_path, body)
+    path = service if foreign == "service" else timer
+    expected = path.read_bytes()
+    path.write_bytes(b"foreign captured definition")
+    proof = retirement.LinuxUnitProof.capture((service, timer))
+    path.write_bytes(expected)
+    with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
+        retirement._inspect_linux_definition_proof(
+            "self", Tasks, "sweep", proof, directory=service.parent, home=tmp_path,
+        )
+    assert path.read_bytes() == expected
+
+
+def test_existing_proof_recognition_does_not_capture_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
+    service, timer = put_units(tmp_path, body)
+    proof = retirement.LinuxUnitProof.capture((service, timer))
+
+    def forbidden(*args: object) -> retirement.LinuxUnitProof:
+        raise AssertionError("existing proof must not be recaptured")
+
+    monkeypatch.setattr(retirement.LinuxUnitProof, "capture", forbidden)
+    assert retirement._inspect_linux_definition_proof(
+        "self", Tasks, "sweep", proof, directory=service.parent, home=tmp_path,
+    ) == (True, service.parent, body)
+    assert not proof.mutated
+
+
+@pytest.mark.parametrize("shape", ["missing_service", "missing_timer", "extra"])
+def test_existing_proof_must_address_exactly_the_tier_pair(tmp_path: Path, shape: str) -> None:
+    directory = Tasks._linux_unit_dir(tmp_path)
+    paths: tuple[Path, ...] = (directory / "example-update.service", directory / "example-update.timer")
+    if shape == "missing_service":
+        paths = paths[1:]
+    elif shape == "missing_timer":
+        paths = paths[:1]
+    else:
+        unrelated = tmp_path / "unrelated"
+        unrelated.write_bytes(b"not a tier file")
+        paths = (*paths, unrelated)
+    proof = retirement.LinuxUnitProof.capture(paths)
+    with pytest.raises(retirement.RetirementRefused, match="exactly.*service.*timer"):
+        retirement._inspect_linux_definition_proof(
+            "self", Tasks, "sweep", proof, directory=directory, home=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("refusal", ["body", "scope"])
+def test_existing_proof_refusal_preserves_prior_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str,
+) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
+    service, timer = put_units(tmp_path, body)
+    proof = retirement.LinuxUnitProof.capture((service, timer))
+    replacement = "foreign replacement" if refusal == "body" else body
+    proof.write(service, replacement)
+    if refusal == "scope":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "different"))
+    with pytest.raises(retirement.RetirementPartialMutation) as caught:
+        retirement._inspect_linux_definition_proof(
+            "self", Tasks, "sweep", proof, directory=service.parent, home=tmp_path,
+        )
+    assert caught.value.changed
+    assert service.read_bytes() == replacement.encode()
+
+
+@pytest.mark.parametrize("mutated", [False, True])
+def test_unsupported_tier_retains_existing_proof_effect_status(tmp_path: Path, mutated: bool) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
+    service, timer = put_units(tmp_path, body)
+    proof = retirement.LinuxUnitProof.capture((service, timer))
+    if mutated:
+        proof.write(service, body)
+    error = retirement.RetirementPartialMutation if mutated else retirement.RetirementRefused
+    with pytest.raises(error, match="unsupported.*tier"):
+        retirement._inspect_linux_definition_proof(
+            "self", Tasks, "unsupported", proof, directory=service.parent, home=tmp_path,
+        )
+
+
+def test_standalone_inspection_refuses_an_unsupported_tier_without_creating_state(tmp_path: Path) -> None:
+    with pytest.raises(retirement.RetirementRefused, match="unsupported.*tier"):
+        retirement.inspect_linux_definition("self", Tasks, "unsupported", home=tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize("present", ["neither", "service", "timer", "both"])
 def test_current_and_partial_definitions(

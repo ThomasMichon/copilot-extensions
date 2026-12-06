@@ -269,6 +269,22 @@ def live_tier_lock_owner(kind: str, tier: str, home: Path | None) -> int | None:
         raise RetirementRefused(f"legacy update lock cannot be observed: {path}: {exc}") from exc
 
 
+def _retirement_tasks(kind: str) -> Any:
+    from . import fleet_update_tasks, self_update_tasks
+
+    if kind == "self":
+        return self_update_tasks
+    if kind == "fleet":
+        return fleet_update_tasks
+    raise RetirementRefused(f"unknown update lock kind: {kind}")
+
+
+def _require_idle_tier_lock(kind: str, tier: str, home: Path | None) -> None:
+    pid = live_tier_lock_owner(kind, tier, home)
+    if pid is not None:
+        raise RetirementBusy(f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation")
+
+
 @dataclass(frozen=True)
 class UnitActivity:
     """Validated systemd observations, not ownership or mutation permission."""
@@ -282,6 +298,7 @@ class UnitActivity:
     drop_ins: str
     control_pid: int
     control_group: str
+    need_daemon_reload: bool
 
     @property
     def in_flight(self) -> bool:
@@ -299,7 +316,10 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
     """Read one service/timer through the supplied runner; refuse ambiguous output."""
     if not unit.endswith((".service", ".timer")):
         raise RetirementRefused(f"unsupported unit type: {unit}")
-    properties = ["LoadState", "ActiveState", "SubState", "Job", "FragmentPath", "DropInPaths"]
+    properties = [
+        "LoadState", "ActiveState", "SubState", "Job", "FragmentPath", "DropInPaths",
+        "NeedDaemonReload",
+    ]
     service = unit.endswith(".service")
     if service:
         properties.extend(["MainPID", "ControlPID", "ControlGroup"])
@@ -327,6 +347,8 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         raise RetirementRefused(f"unknown unit activity for {unit}: {load}/{active}/{sub}")
     if result.returncode != 0 and load != "not-found":
         raise RetirementRefused(result.output or f"unit activity query failed for {unit}")
+    if values["NeedDaemonReload"] not in {"yes", "no"}:
+        raise RetirementRefused(f"unverifiable loaded unit freshness for {unit}")
     for name in ("Job", "MainPID", "ControlPID") if service else ("Job",):
         value = values[name]
         if (
@@ -340,6 +362,7 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         values["FragmentPath"], values["DropInPaths"],
         int(values["ControlPID"]) if service else 0,
         values["ControlGroup"] if service else "",
+        values["NeedDaemonReload"] == "yes",
     )
     if load == "not-found" and (
         active != "inactive"
@@ -426,19 +449,23 @@ def _single_linux_unit_directory(tasks: Any, home: Path | None) -> Path:
     return directories[0]
 
 
-def inspect_linux_definition(
+def _inspect_linux_definition_proof(
     kind: str,
     tasks: Any,
     tier: str,
+    proof: LinuxUnitProof,
     *,
+    directory: Path,
     home: Path | None,
     machine: str | None = None,
 ) -> tuple[bool, Path, str]:
     """Recognize captured service/timer definitions; grant no inactivity proof."""
-    directory = _single_linux_unit_directory(tasks, home)
+    if tier not in tasks.TIER_SPECS:
+        proof._refuse(f"unsupported scheduler tier: {tier}")
     unit = tasks.TIER_SPECS[tier].task_name
     service, timer = directory / f"{unit}.service", directory / f"{unit}.timer"
-    proof = LinuxUnitProof.capture((service, timer))
+    if set(proof.files) != {service, timer}:
+        proof._refuse("captured proof must address exactly the service and timer for this tier")
     body = ""
     for path in (service, timer):
         contents = proof.files[path].contents
@@ -446,8 +473,8 @@ def inspect_linux_definition(
             continue
         try:
             text = contents.decode("utf-8")
-        except UnicodeError as exc:
-            raise RetirementRefused(f"legacy unit is not UTF-8: {path}") from exc
+        except UnicodeError:
+            proof._refuse(f"legacy unit is not UTF-8: {path}")
         expected = (
             owned_linux_service_bodies(
                 kind, tasks, tier, home=home,
@@ -460,13 +487,38 @@ def inspect_linux_definition(
             else {tasks.render_linux_timer_unit(tier)}
         )
         if text not in expected:
-            raise RetirementRefused(f"same-name unit does not match an exact owned body: {path}")
+            proof._refuse(f"same-name unit does not match an exact owned body: {path}")
         if path == service:
             body = text
-    if _single_linux_unit_directory(tasks, home) != directory:
-        raise RetirementRefused("legacy unit directory changed during inspection")
+    try:
+        selected = _single_linux_unit_directory(tasks, home)
+    except RetirementRefused as exc:
+        proof._refuse(str(exc))
+    if selected != directory:
+        proof._refuse("legacy unit directory changed during inspection")
     proof.verify()
-    return any(item.contents is not None for item in proof.files.values()), directory, body
+    return any(proof.files[path].contents is not None for path in (service, timer)), directory, body
+
+
+def inspect_linux_definition(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> tuple[bool, Path, str]:
+    """Recognize captured service/timer definitions; grant no inactivity proof."""
+    if tier not in tasks.TIER_SPECS:
+        raise RetirementRefused(f"unsupported scheduler tier: {tier}")
+    directory = _single_linux_unit_directory(tasks, home)
+    unit = tasks.TIER_SPECS[tier].task_name
+    proof = LinuxUnitProof.capture(tuple(
+        directory / f"{unit}.{suffix}" for suffix in ("service", "timer")
+    ))
+    return _inspect_linux_definition_proof(
+        kind, tasks, tier, proof, directory=directory, home=home, machine=machine,
+    )
 
 
 def owned_windows_arguments(
@@ -496,6 +548,11 @@ def windows_task_snapshot(
     """Adapt read-only query evidence without guessing missing definition fields."""
     if type(payload.get("present")) is not bool:
         raise RetirementRefused("Scheduled Task query returned no boolean presence evidence")
+    if payload.get("unavailable", False) is not False:
+        raise RetirementRefused("Scheduled Task query availability cannot be verified")
+    queried_name = payload.get("task_name")
+    if not isinstance(queried_name, str) or not queried_name or queried_name != task_name:
+        raise RetirementRefused("Scheduled Task query task name does not match the addressed identity")
     strings = {
         name: payload.get(name) if isinstance(payload.get(name), str) else None
         for name in (
@@ -516,7 +573,7 @@ def windows_task_snapshot(
         )
     }
     return snapshot_type(
-        task_name=task_name,
+        task_name=queried_name,
         present=payload["present"],
         **strings,
         **numbers,
@@ -578,9 +635,16 @@ def windows_definition_owned(
     expected_user: str | None = None,
 ) -> bool:
     """Match complete query evidence, not inactivity or scheduler-mutation authority."""
+    if tier not in tasks.TIER_SPECS:
+        return False
+    spec = tasks.TIER_SPECS[tier]
+    if (
+        getattr(snapshot, "task_name", None) != spec.task_name
+        or getattr(snapshot, "task_path", None) != "\\"
+    ):
+        return False
     if snapshot.present is False:
         return True
-    spec = tasks.TIER_SPECS[tier]
     arguments = windows_action_key(snapshot.arguments or "")
     if kind == "self" and machine is None:
         base = windows_action_key(tasks.task_action_arguments(tier, home=home))
@@ -591,8 +655,6 @@ def windows_definition_owned(
     return (
         snapshot.present is True
         and all(type(getattr(snapshot, name, None)) is int for name in _WINDOWS_INTEGER_FIELDS)
-        and snapshot.task_name == spec.task_name
-        and snapshot.task_path == "\\"
         and snapshot.action_count == snapshot.trigger_count == 1
         and (snapshot.execute or "").casefold() == "conhost.exe"
         and snapshot.logon_type == "Interactive"
@@ -623,7 +685,6 @@ def windows_definition_owned(
 
 def require_windows_retirement(
     kind: str,
-    tasks: Any,
     snapshot: Any,
     tier: str,
     *,
@@ -636,15 +697,20 @@ def require_windows_retirement(
     The caller still owns lifecycle serialization, fresh scheduler observation
     and mutation-time admission. This helper is not called by an entrypoint.
     """
-    pid = live_tier_lock_owner(kind, tier, home)
-    if pid is not None:
-        raise RetirementBusy(f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation")
+    tasks = _retirement_tasks(kind)
+    _require_idle_tier_lock(kind, tier, home)
     if getattr(snapshot, "unavailable", False) is not False:
         raise RetirementRefused("legacy task availability cannot be verified")
-    if getattr(snapshot, "present", None) is False:
-        return
-    if getattr(snapshot, "present", None) is not True:
+    presence = getattr(snapshot, "present", None)
+    if type(presence) is not bool:
         raise RetirementRefused("legacy task presence cannot be verified")
+    if getattr(snapshot, "task_name", None) != tasks.TIER_SPECS[tier].task_name:
+        raise RetirementRefused("legacy task snapshot does not match the addressed tier")
+    if getattr(snapshot, "task_path", None) != "\\":
+        raise RetirementRefused("legacy task snapshot does not match the addressed root task path")
+    if presence is False:
+        _require_idle_tier_lock(kind, tier, home)
+        return
     try:
         owned = windows_definition_owned(
             kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
@@ -658,3 +724,4 @@ def require_windows_retirement(
         raise RetirementBusy(f"legacy task is {state}; installer must finish")
     if state not in ("Ready", "Disabled") or type(getattr(snapshot, "enabled", None)) is not bool:
         raise RetirementRefused("legacy task inactivity cannot be verified")
+    _require_idle_tier_lock(kind, tier, home)

@@ -31,6 +31,14 @@ try {{
   $matches = @()
 }}
 if ($matches.Count -gt 1) {{ throw {_ps_literal(ambiguity_error)} }}
+if ($matches.Count -eq 1) {{
+  $returnedName = $matches[0].PSObject.Properties['TaskName']
+  if ($null -eq $returnedName -or $returnedName.Value -isnot [string] -or
+      -not [string]::Equals($returnedName.Value, {_ps_literal(task_name)},
+                           [StringComparison]::OrdinalIgnoreCase)) {{
+    throw 'Scheduled Task query returned a different or unknown task name'
+  }}
+}}
 """.strip()
 
 
@@ -124,8 +132,7 @@ def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
     return f"""
 {windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
 if ($matches.Count -eq 0) {{
-  [ordered]@{{ present = $false }} | ConvertTo-Json -Compress
-  exit 0
+  throw 'Scheduled Task absence cannot be verified by this lookup'
 }}
 $task = $matches[0]
 $actions = @($task.Actions | Where-Object {{ $null -ne $_ }})
@@ -133,6 +140,7 @@ $triggers = @($task.Triggers | Where-Object {{ $null -ne $_ }})
 if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
   [ordered]@{{
     present = $true
+    task_name = {_ps_literal(task_name)}
     task_path = [string]$task.TaskPath
     state = [string]$task.State
     action_count = $actions.Count
@@ -160,6 +168,7 @@ try {{
 {windows_trigger_definition_script()}
 [ordered]@{{
   present = $true
+  task_name = {_ps_literal(task_name)}
   task_path = [string]$task.TaskPath
   action_count = $actions.Count
   trigger_count = $triggers.Count
