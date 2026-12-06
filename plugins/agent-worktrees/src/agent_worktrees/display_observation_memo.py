@@ -287,6 +287,17 @@ def active() -> bool:
     return _SCOPE.get() is not None
 
 
+def shared_packed_refs(worktree_id: str) -> Callable[[Path], dict[str, str] | None] | None:
+    """The scope's shared ``packed-refs`` lookup for a reusable record, else ``None``.
+
+    Point refreshes and records outside a scope or its tiers read directly.
+    """
+    scope = _SCOPE.get()
+    if scope is None or worktree_id in scope.fresh or worktree_id not in scope.tiers:
+        return None
+    return scope.packed.get
+
+
 def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateInfo]:
     """``git_ops.classify_worktree`` or, inside a scope, a memoizing equivalent."""
     scope = _SCOPE.get()

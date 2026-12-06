@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import os
 import subprocess
 from pathlib import Path
 from typing import NoReturn
@@ -9,7 +11,9 @@ from typing import NoReturn
 import pytest
 
 import agent_worktrees.__main__ as m
-from agent_worktrees import git_ops, prune, tracking, tracking_claims, worktree_git_facts
+from agent_worktrees import (
+    display_observation_memo, git_ops, prune, tracking, tracking_claims, worktree_git_facts,
+)
 
 
 def _finalized(path: str = "/tmp/wt1") -> tracking.WorktreeRecord:
@@ -178,3 +182,69 @@ def test_linked_worktree_head_resolves_through_common_packed_refs(tmp_path: Path
     assert worktree_git_facts._read_head(str(checkout)) == "d" * 40
     (loose / "wt1").write_text("", encoding="utf-8")
     assert worktree_git_facts._read_head(str(checkout)) is None
+
+
+def test_display_scope_shares_packed_head_reads_across_finalized_records(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    common = tmp_path / "anchor.git"
+    packed = common / "packed-refs"
+    ids = ("wt1", "wt2", "wt3")
+
+    def pack(tips: dict[str, str]) -> None:
+        staged = common / "packed-refs.lock"
+        staged.write_text(
+            "".join(f"{tip} refs/heads/worktree/{wid}\n" for wid, tip in tips.items()),
+            encoding="utf-8",
+        )
+        os.replace(staged, packed)
+
+    records = []
+    for wid in ids:
+        private = common / "worktrees" / wid
+        private.mkdir(parents=True)
+        (private / "HEAD").write_text(f"ref: refs/heads/worktree/{wid}\n", encoding="utf-8")
+        (private / "commondir").write_text("../..\n", encoding="utf-8")
+        checkout = tmp_path / wid
+        checkout.mkdir()
+        (checkout / ".git").write_text(f"gitdir: {private}\n", encoding="utf-8")
+        rec = dataclasses.replace(
+            _finalized(str(checkout)), worktree_id=wid, branch=f"worktree/{wid}")
+        rec.finalized_checkout = {"head": "a" * 40, "branch": rec.branch}
+        records.append(rec)
+    pack(dict.fromkeys(ids, "a" * 40))
+    reads: list[Path] = []
+    real_read_text = Path.read_text
+
+    def counting(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        if self.name == "packed-refs":
+            reads.append(self)
+        return real_read_text(self, encoding=encoding, errors=errors)
+
+    def _no_child(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("finalize latch probe must not start a Git child")
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    monkeypatch.setattr(git_ops, "git", _no_child)
+    monkeypatch.setattr(git_ops, "_windows_observation", lambda: False)
+
+    def states() -> list[git_ops.WorktreeState]:
+        return [
+            worktree_git_facts.apply_tracking_override(
+                rec, _info(git_ops.WorktreeState.WIP, ahead=2, branch=rec.branch)).state
+            for rec in records
+        ]
+
+    S = git_ops.WorktreeState
+    tiers = dict.fromkeys(ids, display_observation_memo.DORMANT)
+    assert states() == [S.COMPLETED] * 3 and len(reads) == 3
+    reads.clear()
+    with display_observation_memo.display_scope(tiers):
+        assert states() == [S.COMPLETED] * 3 and len(reads) == 1
+        # A rewritten packed-refs is re-read within the same scope.
+        pack({"wt1": "b" * 40, "wt2": "a" * 40, "wt3": "a" * 40})
+        assert states() == [S.WIP, S.COMPLETED, S.COMPLETED] and len(reads) == 2
+    reads.clear()
+    # A point refresh reads directly; the rest of the roster still shares one read.
+    with display_observation_memo.display_scope(tiers, fresh=("wt1",)):
+        assert states() == [S.WIP, S.COMPLETED, S.COMPLETED] and len(reads) == 2
