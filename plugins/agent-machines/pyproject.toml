@@ -16,6 +16,7 @@ authors = [
     { name = "Thomas Michon" }
 ]
 dependencies = [
+    "dbus-fast>=5.2.0,<6; sys_platform == 'linux'",
     "agent-configuration-layers",
     "pyyaml>=6.0.3",
     "agent-dropin-registry",

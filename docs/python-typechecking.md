@@ -192,6 +192,10 @@ build-bearing service projects, so standalone build helpers and their shipped
 copies retain checked third-party command-class contracts.
 The existing TOML fallback is installed in checker environments regardless of
 the host Python version, because analysis still targets Python 3.10.
+Machines uses `tools/typecheck-machines-requirements.txt`, a flat extension of
+the YAML checker lock with its seasoned `dbus-fast` dependency. The runtime
+dependency remains Linux-only; this checker profile supplies the actual typed
+library without changing the project's analysis targets or admission level.
 Repository tooling uses a separate flat lock with YAML support and Coverage's
 typed plugin API. Its declared `tools` and Versioned Runtime import roots bind
 the actual first-party source rather than treating local helpers as missing
