@@ -141,14 +141,19 @@ def _forward_fields(spec: str) -> list[tuple[str, bool]] | None:
     return fields
 
 
+class _UnreadableListener(ValueError):
+    """An ``-R`` specification whose far-side listener cannot be read."""
+
+
 def _remote_listener(spec: str) -> int | None:
     """The far-side TCP port an ``-R`` spec binds, as OpenSSH reads it.
 
-    ``None`` for a far-side socket path; -1 when the listener cannot be read.
+    ``None`` for a far-side socket path and 0 for a port OpenSSH allocates.
+    Raises :class:`_UnreadableListener` when the listener cannot be read.
     """
     fields = None if "${" in spec else _forward_fields(spec)
     if not fields:
-        return -1
+        raise _UnreadableListener
     paths = [is_path for _, is_path in fields]
     if len(fields) == 1:
         listen = None if paths[0] else 0
@@ -158,7 +163,12 @@ def _remote_listener(spec: str) -> int | None:
         listen = None if paths[0] else 1 if paths[2] else 0
     else:
         listen = 1
-    return None if listen is None else _a2port(fields[listen][0])
+    if listen is None:
+        return None
+    port = _a2port(fields[listen][0])
+    if port < 0:
+        raise _UnreadableListener
+    return port
 
 
 def _reserved(forwards: Iterable[str]) -> tuple[set[int], bool]:
@@ -173,11 +183,13 @@ def _reserved(forwards: Iterable[str]) -> tuple[set[int], bool]:
             # the specification could start another option.
             unread = True
         elif flag == "-R":
-            port = _remote_listener(spec)
-            if port is not None and port < 0:
+            try:
+                port = _remote_listener(spec)
+            except _UnreadableListener:
                 unread = True
-            elif port:
-                reserved.add(port)
+            else:
+                if port:
+                    reserved.add(port)
     return reserved, unread
 
 

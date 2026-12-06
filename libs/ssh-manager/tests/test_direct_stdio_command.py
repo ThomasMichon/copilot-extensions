@@ -34,8 +34,8 @@ def _effective(
     """What ``ssh -G`` prints for ``argv``'s forwards, plus profile lines."""
     lines = [(key, values.pop(key, value)) for key, value in _SELF_CONTAINED]
     lines.extend(values.items())
-    for flag, spec in zip(argv, argv[1:]):
-        port = owned_forward_port(f"{flag} {spec}")
+    for index, word in enumerate(argv[:-1]):
+        port = owned_forward_port(f"-R {argv[index + 1]}") if word == "-R" else None
         if port is not None:
             lines.append(("remoteforward", f"{port} [127.0.0.1]:1"))
     return (*lines, *extra)

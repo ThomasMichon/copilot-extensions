@@ -87,31 +87,44 @@ _PIECES = (
 )
 
 
+# Plain forms every OpenSSH accepts, so the comparison always runs.
+_KNOWN_VALID = (
+    "9857:localhost:22", "127.0.0.1:9857:localhost:22", "0022:localhost:22",
+    "9857", "/far.sock:localhost:22",
+)
+
+
+def _matches_openssh(spec: str) -> bool:
+    """Compare the listener read for ``spec`` with ``ssh -G``; False if refused."""
+    result = subprocess.run(
+        ["ssh", "-F", "none", "-G", "-R", spec, "peer.invalid"],
+        capture_output=True, text=True, timeout=10, check=False,
+        **no_window_kwargs(),
+    )
+    if result.returncode != 0:
+        return False
+    listeners = [
+        line.split()[1] for line in result.stdout.splitlines()
+        if line.startswith("remoteforward ")
+    ]
+    assert len(listeners) == 1, spec
+    listener = listeners[0]
+    port = listener.rpartition(":")[2]
+    expected = (
+        set() if "/" in listener or not port.isdigit() or int(port) == 0
+        else {int(port)}
+    )
+    assert reserved_remote_ports([f"-R{spec}"]) == expected, spec
+    return True
+
+
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="needs an OpenSSH client")
 def test_listener_matches_openssh() -> None:
     """Whenever OpenSSH accepts a ``-R`` spec, its listener is the one read."""
+    for spec in _KNOWN_VALID:
+        assert _matches_openssh(spec), spec
     rng = random.Random(20261206)
-    accepted = 0
     for _ in range(300):
-        spec = "".join(rng.choice(_PIECES) for _ in range(rng.randrange(1, 8)))
-        result = subprocess.run(
-            ["ssh", "-F", "none", "-G", "-R", spec, "peer.invalid"],
-            capture_output=True, text=True, timeout=10, check=False,
-            **no_window_kwargs(),
+        _matches_openssh(
+            "".join(rng.choice(_PIECES) for _ in range(rng.randrange(1, 8))),
         )
-        if result.returncode != 0:
-            continue
-        accepted += 1
-        listeners = [
-            line.split()[1] for line in result.stdout.splitlines()
-            if line.startswith("remoteforward ")
-        ]
-        assert len(listeners) == 1, spec
-        listener = listeners[0]
-        port = listener.rpartition(":")[2]
-        expected = (
-            set() if "/" in listener or not port.isdigit() or int(port) == 0
-            else {int(port)}
-        )
-        assert reserved_remote_ports([f"-R{spec}"]) == expected, spec
-    assert accepted >= 30
