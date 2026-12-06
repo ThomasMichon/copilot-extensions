@@ -1,0 +1,25 @@
+{
+  "comment": "The Session Host bundle again ships every agent-procutil module its daemon-instance store imports, including the new lease-bootstrap modules, so a copied Host no longer fails to import them.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
