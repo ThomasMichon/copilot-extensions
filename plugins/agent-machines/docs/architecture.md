@@ -177,7 +177,10 @@ include `MainPID`, `ControlPID` and `ControlGroup`; jobs, processes, retained
 cgroups and active lifecycle states are never classified as inactive.
 Both service and timer queries require an observed `NeedDaemonReload=yes/no`;
 unknown/missing freshness refuses, and the observation is retained separately
-from process activity.
+from process activity. Reload freshness is timestamp-based, not proof of the
+effective loaded definition. `systemctl show` can load a named unit while
+querying it, so this helper cannot establish non-loading absence or authorize
+Linux retirement.
 This helper does not inspect cgroup population, so even an empty retained
 cgroup conservatively prevents inactivity proof. A nonzero not-found result
 is accepted only with complete, consistent absence evidence.
@@ -198,6 +201,9 @@ registration is authoritative. Both file snapshots and directory selection are
 rechecked before returning. Recognition is not loaded-fragment, drop-in,
 activity, lock, serialization or mutation-time admission; no scheduler
 entrypoint calls it, and it performs no systemd command or retirement effect.
+The internal recognizer can consume an existing captured `LinuxUnitProof`
+without taking a second snapshot; it recognizes those exact captured bytes,
+not another directory generation that temporarily occupies the same path.
 
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
 snapshot shape that includes task path, principal identity/run level,
@@ -259,13 +265,10 @@ their lifecycle serialization and mutation-time admission. This helper remains
 unwired; inert process bindings and fixture files do not qualify native
 installed-host behavior.
 
-Both retirement-admission helpers select the canonical task provider from the
-update kind, so a caller cannot mix one updater's lock with the other's units.
-They retain an early lock refusal and re-observe the recorded lock before
-returning; these bounded reads still do not replace lifecycle serialization.
-
 `require_windows_retirement()` combines the recorded-lock observer with supplied
-Windows definition/activity evidence. A live recorded owner refuses as busy,
+Windows definition/activity evidence. It selects the canonical task provider
+from the update kind, so a caller cannot mix one updater's lock with the other's
+task. A live recorded owner refuses as busy,
 even for an absent task; unknown lock state refuses. Only explicit addressed-task
 absence without declared unavailability can bypass definition checks. Present tasks must
 match the complete definition and independently supplied expected principal,
@@ -274,36 +277,14 @@ state and have observed boolean enablement. Running/queued tasks refuse as busy;
 unknown/incomplete observations refuse instead of becoming inactivity evidence.
 This additive helper performs no scheduler query or mutation and is not called
 by an entrypoint. Its caller still owns fresh observation, lifecycle
-serialization and mutation-time admission.
+serialization and mutation-time admission. The recorded lock is re-observed
+before returning, including for addressed absence; those bounded reads do not
+replace lifecycle serialization.
 
-`require_linux_retirement()` separately combines the canonical recorded lock,
-guarded service/timer definition capture and bounded caller-supplied manager
-scope/activity queries. Before unit queries, the target home must belong to the
-caller's real/effective Linux account, runtime/bus selection must retain that
-account's ordinary user-manager transport without a `SYSTEMD_UNIT_PATH`
-override, and an observed manager `UnitPath` must include the selected unit
-directory. A typed D-Bus string array preserves spaces in all search entries;
-the bounded `busctl` property read disables service activation and interactive
-authorization. Unavailable or ambiguous scope refuses rather than becoming
-`not-found` evidence from another manager.
-Exact-body recognition uses the same captured bytes as the returned
-proof, not an independent second snapshot. Loaded units must use the exact
-captured fragment, have no drop-ins and explicitly need no daemon reload;
-the helper never reloads systemd.
-Those metadata checks do not prove the effective loaded definition: systemd's
-reload flag can stay false after an older-timestamp file restoration.
-This helper therefore refuses every loaded service/timer, even when idle.
-Only observed unloaded/absent units can be admitted by this slice; effective
-loaded-definition binding remains a separate prerequisite before Linux loaded
-handover is enabled.
-Service jobs, main/control processes, retained cgroups and active lifecycle
-states refuse as busy. An active waiting timer is not a pending dispatch, but
-still faces the loaded-definition refusal; queued/transitioning dispatch is
-busy. File identity/bytes remain checked around the
-scope/activity queries, and directory selection is rechecked before returning the original
-`LinuxUnitProof`. That proof detects stale files, not scheduler ownership or an
-atomic inactivity guarantee. This helper remains unwired and performs no
-mutation; its caller retains serialization and fresh mutation-time admission.
+Linux retirement admission is not provided by these observation primitives.
+A non-loading user-manager lookup with explicit absence/error distinctions,
+effective loaded-definition binding and isolated native qualification remain
+separate prerequisites before Linux handover is enabled.
 
 ## Inert Manager selection recognition
 

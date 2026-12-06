@@ -50,7 +50,7 @@ class Runner:
 
 @pytest.mark.parametrize("timer", [False, True])
 def test_query_is_bounded_read_only_and_preserves_definition_evidence(timer: bool) -> None:
-    values = properties(timer=timer, DropInPaths="/fixture/drop in.conf")
+    values = properties(timer=timer, DropInPaths="/fixture/drop in.conf", NeedDaemonReload="yes")
     runner = Runner(values)
     unit = "update.timer" if timer else "update.service"
     activity = query_unit_activity(unit, runner=runner)
@@ -60,6 +60,7 @@ def test_query_is_bounded_read_only_and_preserves_definition_evidence(timer: boo
     ]]
     assert activity.fragment_path == values["FragmentPath"]
     assert activity.drop_ins == values["DropInPaths"]
+    assert activity.need_daemon_reload
     assert activity.in_flight is timer
 
 
