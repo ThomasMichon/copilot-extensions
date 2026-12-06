@@ -144,38 +144,56 @@ def census(leader):
 
 #: How a census outcome becomes a verdict, kept separate so the /proc view
 #: check can be exercised directly. An empty census proves the session empty
-#: only when this observer sees every process: a ``proc`` mount with
-#: ``hidepid`` (other than ``0``/``off``) omits other users' pids from the
-#: listing, so a member that changed its uid would be missed. Any such view
-#: leaves the verdict pending. The far side does not try to prove an
-#: exemption: the kernel's group and ptrace checks depend on capabilities and
-#: on user-namespace id mappings that the observer cannot verify. The mount at
-#: ``/proc`` listed last in ``/proc/self/mountinfo`` is the one in effect; an
-#: unreadable table, or none at ``/proc``, is unreadable evidence.
+#: only when ``/proc`` is this observer's own, complete process view; any doubt
+#: is pending. A ``proc`` mount with ``hidepid`` (other than ``0``/``off``)
+#: omits other users' pids, so a member that changed its uid would be missed.
+#: The far side does not try to prove an exemption: the kernel's group and
+#: ptrace checks depend on capabilities and on user-namespace id mappings that
+#: it cannot verify. ``/proc/self/mountinfo`` lists mounts in creation order,
+#: not stacking order, so any such mount at ``/proc`` filters the view. A
+#: non-``proc`` mount at ``/proc`` or one over a ``/proc/<pid>`` path may mask
+#: processes, and a ``/proc`` whose ``NSpid`` for this observer is not just its
+#: own pid belongs to another pid namespace; both are unreadable evidence, as
+#: is an unreadable or malformed table or no mount at ``/proc``.
 _VERDICT = """
 
 def procfs_view():
     try:
         with open("/proc/self/mountinfo", encoding="utf-8") as handle:
             lines = handle.read().splitlines()
+        with open("/proc/self/status", encoding="utf-8") as handle:
+            status = handle.read().splitlines()
     except OSError:
         return UNREADABLE
-    options = None
+    nspid = [line.split()[1:] for line in status if line.startswith("NSpid:")]
+    if nspid != [[str(os.getpid())]]:
+        return UNREADABLE
+    found = False
+    filtered = False
     for line in lines:
         head, separator, tail = line.partition(" - ")
         mount = head.split()
         source = tail.split()
-        if separator and len(mount) > 4 and len(source) > 2:
-            if mount[4] == "/proc" and source[0] == "proc":
-                options = source[2]
-    if options is None:
+        if not separator or len(mount) < 5 or len(source) < 3:
+            return UNREADABLE
+        point = mount[4]
+        if point.startswith("/proc/") and point[6:].split("/")[0].isdigit():
+            return UNREADABLE
+        if point != "/proc":
+            continue
+        if source[0] != "proc":
+            return UNREADABLE
+        found = True
+        values = dict(
+            option.partition("=")[::2] for option in source[2].split(",")
+        )
+        if values.get("hidepid", "off") not in ("0", "off"):
+            filtered = True
+    if not found:
         return UNREADABLE
-    values = dict(
-        option.partition("=")[::2] for option in options.split(",")
-    )
-    if values.get("hidepid", "off") in ("0", "off"):
-        return "full"
-    return "filtered"
+    if filtered:
+        return "filtered"
+    return "full"
 
 
 def settled(outcome):

@@ -591,25 +591,35 @@ def _proc_line(options: str, mount_point: str = "/proc", fstype: str = "proc") -
 _SYSFS = "24 1 0:21 / /sys rw shared:7 - sysfs sysfs rw"
 
 
+_OWN_PID = 4242
+_OWN_STATUS = ["Name:\tpython3", f"NSpid:\t{_OWN_PID}"]
+
+
 def _settled(
     outcome: str, mountinfo: Any, *, euid: int = 1000, egid: int = 1000,
-    groups: tuple[int, ...] = (1000,),
+    groups: tuple[int, ...] = (1000,), status: Any = None,
 ) -> tuple[str, str]:
     """Turn a census outcome into a verdict through the far-side ``settled``.
 
-    ``mountinfo`` is the lines ``/proc/self/mountinfo`` shows, or the
-    exception reading it raises.
+    ``mountinfo`` and ``status`` are the lines ``/proc/self/mountinfo`` and
+    ``/proc/self/status`` show (``status`` defaults to a single-namespace
+    ``NSpid`` for this pid), or the exception reading each raises.
     """
     from agent_bridge.session_host import remote_stop
 
+    files = {
+        "/proc/self/mountinfo": mountinfo,
+        "/proc/self/status": _OWN_STATUS if status is None else status,
+    }
+
     class _Handle:
         def __init__(self, path: str) -> None:
-            assert path == "/proc/self/mountinfo"
-            if isinstance(mountinfo, BaseException):
-                raise mountinfo
+            self.content = files[path]
+            if isinstance(self.content, BaseException):
+                raise self.content
 
         def __enter__(self) -> Any:
-            return SimpleNamespace(read=lambda: "\n".join(mountinfo) + "\n")
+            return SimpleNamespace(read=lambda: "\n".join(self.content) + "\n")
 
         def __exit__(self, *_exc: object) -> None:
             return None
@@ -617,7 +627,8 @@ def _settled(
     namespace: dict[str, Any] = {
         "open": lambda path, encoding: _Handle(path),
         "os": SimpleNamespace(
-            geteuid=lambda: euid, getegid=lambda: egid, getgroups=lambda: list(groups),
+            getpid=lambda: _OWN_PID, geteuid=lambda: euid, getegid=lambda: egid,
+            getgroups=lambda: list(groups),
         ),
         "UNREADABLE": "unreadable",
     }
@@ -632,10 +643,11 @@ _UNREADABLE_VIEW = ("pending", "process evidence unreadable")
 
 
 _ROOT: dict[str, Any] = {"euid": 0, "egid": 0, "groups": (0,)}
+_BINFMT = _proc_line("rw", mount_point="/proc/sys/fs/binfmt_misc", fstype="binfmt_misc")
 
 
 @pytest.mark.parametrize(("mountinfo", "identity", "expected"), [
-    pytest.param([_SYSFS, _proc_line("rw")], {}, _GONE, id="no-hidepid"),
+    pytest.param([_SYSFS, _proc_line("rw"), _BINFMT], {}, _GONE, id="no-hidepid"),
     pytest.param([_proc_line("rw,hidepid=0")], {}, _GONE, id="hidepid-0"),
     pytest.param([_proc_line("rw,hidepid=off")], {}, _GONE, id="hidepid-off"),
     pytest.param([_proc_line("rw,hidepid=2")], {}, _FILTERED, id="hidepid-2"),
@@ -654,15 +666,35 @@ _ROOT: dict[str, Any] = {"euid": 0, "egid": 0, "groups": (0,)}
                  _FILTERED, id="gid-member"),
     pytest.param([_proc_line("rw,hidepid=ptraceable,gid=27")], {"groups": (27,)},
                  _FILTERED, id="ptraceable-gid-member"),
+    # mountinfo lists mounts by creation, not stacking: any filtered mount at
+    # /proc filters the view, whichever is listed first.
     pytest.param([_proc_line("rw"), _proc_line("rw,hidepid=2")], {}, _FILTERED,
-                 id="last-proc-mount-wins"),
-    pytest.param([_proc_line("rw,hidepid=2"), _proc_line("rw")], {}, _GONE,
-                 id="later-full-mount-wins"),
-    pytest.param([_proc_line("rw,hidepid=2", mount_point="/mnt/proc")], {}, _UNREADABLE_VIEW,
-                 id="no-mount-at-proc"),
+                 id="filtered-mount-listed-last"),
+    pytest.param([_proc_line("rw,hidepid=2"), _proc_line("rw")], {}, _FILTERED,
+                 id="top-filtered-mount-listed-first"),
+    # Anything that can mask the listing or a pid is unreadable evidence.
+    pytest.param([_proc_line("rw"), _proc_line("rw", fstype="tmpfs")], {}, _UNREADABLE_VIEW,
+                 id="tmpfs-stacked-at-proc"),
     pytest.param([_proc_line("rw", fstype="tmpfs")], {}, _UNREADABLE_VIEW,
                  id="non-proc-at-proc"),
+    pytest.param([_proc_line("rw"), _proc_line("rw", mount_point="/proc/77", fstype="tmpfs")],
+                 {}, _UNREADABLE_VIEW, id="mount-over-a-pid"),
+    pytest.param([_proc_line("rw"), _proc_line("rw", mount_point="/proc/77/stat",
+                                               fstype="tmpfs")],
+                 {}, _UNREADABLE_VIEW, id="mount-over-a-pid-file"),
+    pytest.param([_proc_line("rw"), "garbled line"], {}, _UNREADABLE_VIEW, id="malformed-line"),
+    pytest.param([_proc_line("rw,hidepid=2", mount_point="/mnt/proc")], {}, _UNREADABLE_VIEW,
+                 id="no-mount-at-proc"),
     pytest.param(PermissionError("mountinfo"), {}, _UNREADABLE_VIEW, id="mountinfo-unreadable"),
+    # /proc must be this observer's pid namespace: NSpid is just its own pid.
+    pytest.param([_proc_line("rw")], {"status": ["NSpid:\t9\t4242"]}, _UNREADABLE_VIEW,
+                 id="proc-of-an-ancestor-pid-namespace"),
+    pytest.param([_proc_line("rw")], {"status": ["NSpid:\t9"]}, _UNREADABLE_VIEW,
+                 id="proc-of-another-pid-namespace"),
+    pytest.param([_proc_line("rw")], {"status": ["Name:\tpython3"]}, _UNREADABLE_VIEW,
+                 id="no-nspid"),
+    pytest.param([_proc_line("rw")], {"status": PermissionError("status")}, _UNREADABLE_VIEW,
+                 id="status-unreadable"),
 ])
 def test_an_empty_census_is_gone_only_when_the_proc_view_hides_nothing(
     mountinfo: Any, identity: dict[str, Any], expected: tuple[str, str],

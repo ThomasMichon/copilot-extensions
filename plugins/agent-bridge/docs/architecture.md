@@ -1304,11 +1304,15 @@ that scan partial, because it may have forked a member the listing missed.
 A zombie counts as exited only when its `/proc/<pid>/task` lists no other
 thread: a thread-group leader that called `pthread_exit()` is a zombie while
 its other threads still run. An unreadable task list is unreadable evidence.
-An empty census counts only when the observer sees every process: a `/proc`
-mount with `hidepid` (other than `0`/`off`) omits other users' processes, so
-a member that changed its uid would be missed. Any such view keeps the stop
-pending, whoever observes it: the kernel's exemptions depend on capabilities
-and on user-namespace id mappings that the far side cannot verify.
+An empty census counts only when `/proc` is the observer's own, complete
+process view. A `/proc` mount with `hidepid` (other than `0`/`off`) omits
+other users' processes, so a member that changed its uid would be missed. Any
+such mount at `/proc` keeps the stop pending, whoever observes it: the
+kernel's exemptions depend on capabilities and on user-namespace id mappings
+that the far side cannot verify, and `/proc/self/mountinfo` lists mounts in
+creation order rather than stacking order. A non-`proc` mount at `/proc`, a
+mount over a `/proc/<pid>` path, or a `/proc` from another pid namespace
+(`NSpid` is not just the observer's own pid) is unreadable evidence.
 Only a confirmed-empty launch reports `gone`, which lets the bridge drop that
 exact record or abort the launch. Every other outcome is unconfirmed: a
 refused attach, a Host that does not exit, a survivor, a census that does not
