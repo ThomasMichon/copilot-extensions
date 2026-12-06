@@ -317,3 +317,83 @@ def test_a_verified_read_never_reuses_an_unverified_cached_read(monkeypatch: pyt
     with one_read_per_pr():
         assert pull_for(_pr(repo="Proj/repo", url=_VS), repo)
         assert pull_for(_pr(repo="repo", url=_VS), repo) is None
+
+def test_an_oversized_or_slash_bearing_url_is_unresolvable() -> None:
+    huge = f"{_ORG}/Proj/_git/repo/pullrequest/{'9' * 5000}"
+    assert tracked_pr_slug(_pr(url=huge), "repo") is None
+    for url in (
+        f"{_ORG}/Pro%2Fj/_git/repo/pullrequest/7",
+        f"{_ORG}/Proj/_git/re%2fpo/pullrequest/7",
+    ):
+        assert tracked_pr_slug(_pr(url=url), "repo") is None, url
+
+
+@pytest.mark.parametrize(("endpoint", "trusted"), [
+    ("https://org.visualstudio.com/DefaultCollection", True),
+    ("https://dev.azure.com/org/extra", False),
+    ("https://dev.azure.com/org/..", False),
+    ("https://dev.azure.com/org/./x", False),
+    ("https://org.visualstudio.com/other", False),
+    ("https://org.visualstudio.com/?x=1", False),
+    ("http://dev.azure.com/org", False),
+])
+def test_a_configured_ado_endpoint_must_be_an_organization_root(endpoint: str, trusted: bool) -> None:
+    assert bool(trusted_target(_pr(repo="repo", url=_VS), _prcfg(endpoint))) is trusted
+
+
+def test_only_a_url_derived_slug_matches_across_ado_host_forms() -> None:
+    alias = _prcfg("https://dev.azure.com/org")
+    assert trusted_target(_pr(repo="repo", url=_VS), alias)
+    # A stored ``project/repo`` is read without target proof: strict origin.
+    assert trusted_target(_pr(repo="Proj/repo", url=_VS), alias) is None
+    assert trusted_target(_pr(repo="Proj/repo", url=_VS), _prcfg())
+
+
+_NUMERIC_URL = f"{_ORG}/7/_git/repo/pullrequest/7"
+_NUMERIC_TARGET = {"name": "repo", "project": {"name": "Proj", "id": 7}}
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_a_plain_snapshot_rejects_a_numeric_target_field(
+    monkeypatch: pytest.MonkeyPatch, configured: bool,
+) -> None:
+    provider = require_verified_target(azure_devops.AzureDevOpsProvider(), _pr(repo="repo", url=_NUMERIC_URL))
+    calls = _counting_az_show(monkeypatch, _NUMERIC_TARGET)
+    with pytest.raises(ProviderError, match="must be a string"):
+        if configured:
+            provider.get_configured_snapshot(
+                "7/repo", 7, api_base=_ORG, observation=ObservationConfig(enabled=False),
+            )
+        else:
+            provider.get_snapshot("7/repo", 7, api_base=_ORG)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("target", "error"), [
+    (_NUMERIC_TARGET, "must be a string"),
+    ({"name": "repo", "project": {"name": "Other"}}, "project"),
+    ({"name": "repo", "project": {"name": "Proj", "id": "7"}}, None),
+])
+def test_a_native_snapshot_holds_its_own_response_to_strict_target_parsing(
+    monkeypatch: pytest.MonkeyPatch, target: dict[str, Any], error: str | None,
+) -> None:
+    from agent_worktrees.providers import azure_observation_reads
+
+    reads: list[str] = []
+
+    class Reader:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def pr(self) -> dict[str, Any]:
+            reads.append("pr")
+            return {"status": "completed", "repository": target}
+
+    monkeypatch.setattr(azure_observation_reads, "AdoReader", Reader)
+    provider = require_verified_target(azure_devops.AzureDevOpsProvider(), _pr(repo="repo", url=_NUMERIC_URL))
+    if error is None:
+        assert provider.get_configured_snapshot("7/repo", 7, api_base=_ORG).merged is True
+    else:
+        with pytest.raises(ProviderError, match=error):
+            provider.get_configured_snapshot("7/repo", 7, api_base=_ORG)
+    assert reads == ["pr"]

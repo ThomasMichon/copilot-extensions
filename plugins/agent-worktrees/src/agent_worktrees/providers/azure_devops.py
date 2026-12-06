@@ -414,11 +414,11 @@ class AzureDevOpsProvider:
         except json.JSONDecodeError as exc:
             raise ProviderError(f"az returned non-JSON PR payload: {exc}") from exc
         if verify_target:
-            from .azure_observation import validate_target
+            from .azure_target import require_target
 
             # ``az repos pr show`` reads by organization and number alone: a
             # URL-derived slug is proven by this same response.
-            validate_target(data, self, repo)  # type: ignore[no-untyped-call]
+            require_target(data, *self._split_repo(repo))
 
         status = str(data.get("status", "active")).lower()
         merged = status == "completed"
@@ -476,9 +476,16 @@ class AzureDevOpsProvider:
             if credential_source is not None:
                 raise ProviderError("Renewable credentials require native ADO observation to be enabled")
             return self.get_snapshot(repo, number, api_base=api_base, token=token, verify_target=True)
+        options: dict[str, Any] = {}
+        if verify_target:
+            from .azure_target import strict_reader_factory
+
+            # The native read's own response, held to the same strict target
+            # parsing as the plain snapshot; no extra request.
+            options["reader_factory"] = strict_reader_factory(*self._split_repo(repo))
         snapshot: PRSnapshot = get_snapshot(
             self, repo, number, api_base=api_base, token=token, observation=observation,
-            credential_source=credential_source,
+            credential_source=credential_source, **options,
         )
         return snapshot
 

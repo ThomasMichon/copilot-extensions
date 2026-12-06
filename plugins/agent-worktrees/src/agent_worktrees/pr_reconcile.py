@@ -72,7 +72,13 @@ def tracked_pr_slug(
     marker = {"azure-devops": "pullrequest", "": "pulls?|pullrequest"}.get(kind, "pulls?")
     url_number = re.search(rf"/(?:{marker})/(\d+)$", path, re.IGNORECASE)
     number = getattr(pr, "number", None)
-    if url_number is None or (number and int(url_number.group(1)) != int(number)):
+    if url_number is None:
+        return None
+    try:
+        # An oversized digit run exceeds int()'s conversion limit: unresolvable.
+        if number and int(url_number.group(1)) != int(number):
+            return None
+    except ValueError:
         return None
     # Azure DevOps addresses a repository as ``<project>/_git/<repo>`` under
     # either ``dev.azure.com/<org>`` or ``<org>.visualstudio.com`` (optionally
@@ -96,7 +102,11 @@ def tracked_pr_slug(
         )
         if ado is None:
             return None
-        return f"{unquote(ado.group(1))}/{unquote(ado.group(2))}"
+        project, name = unquote(ado.group(1)), unquote(ado.group(2))
+        # An encoded slash would add a separator to the ``project/repo`` slug.
+        if "/" in project or "/" in name:
+            return None
+        return f"{project}/{name}"
     if kind == "azure-devops":
         return None
     bare = urlunsplit((parts.scheme, parts.netloc, path, "", ""))

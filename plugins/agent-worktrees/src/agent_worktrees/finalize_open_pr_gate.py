@@ -258,10 +258,15 @@ def pr_merge_status(record: tracking.WorktreeRecord, repo: Any) -> bool | None:
     return _pr_entry_merge_status(pr, repo)
 
 
-def _ado_organization(url: str) -> str | None:
+def _ado_organization(url: str, *, root: bool = False) -> str | None:
     """The Azure DevOps organization *url* names (``dev.azure.com/<org>`` or
     ``<org>.visualstudio.com``, https on the default port), casefolded; ``None``
-    when it names none -- a host-only ``https://dev.azure.com`` included."""
+    when it names none -- a host-only ``https://dev.azure.com`` included.
+
+    With *root* (a configured endpoint, which provider reads use whole), *url*
+    must be exactly the organization root: ``https://dev.azure.com/<org>`` or
+    ``https://<org>.visualstudio.com`` (optionally ``/DefaultCollection``), with
+    no other path, dot segment, query, fragment or credentials."""
     try:
         parts = urlsplit(url.strip())
         port = parts.port
@@ -270,19 +275,28 @@ def _ado_organization(url: str) -> str | None:
     host = (parts.hostname or "").casefold()
     if parts.scheme.casefold() != "https" or port not in (None, 443):
         return None
+    segments = parts.path.split("/")[1:]
+    if segments and segments[-1] == "":
+        segments.pop()  # one optional trailing slash
     if host == "dev.azure.com":
-        org = next((seg for seg in parts.path.split("/") if seg), "")
+        org = segments[0] if root and segments else next((seg for seg in segments if seg), "")
+        extra = segments[1:]
     elif host.endswith(".visualstudio.com"):
         org = host.removesuffix(".visualstudio.com")
+        extra = [] if [s.casefold() for s in segments] == ["defaultcollection"] else segments
     else:
+        return None
+    if root and (extra or parts.query or parts.fragment or parts.username is not None
+                 or parts.password is not None):
         return None
     org = unquote(org).casefold()
     return org if org and org not in (".", "..") and "/" not in org else None
 
 
 def _ado_authority_matches(tracked_url: str, endpoint: str) -> bool:
-    """Same organization on either ADO host form; both sides must name one."""
-    tracked, configured = _ado_organization(tracked_url), _ado_organization(endpoint)
+    """Same organization on either ADO host form; both sides must name one, and
+    the configured endpoint must be exactly an organization root."""
+    tracked, configured = _ado_organization(tracked_url), _ado_organization(endpoint, root=True)
     return tracked is not None and tracked == configured
 
 
@@ -318,8 +332,13 @@ def trusted_target(pr: Any, prcfg: Any, fallback: str = "") -> tuple[Any, str] |
         provider = providers.get_provider(prcfg.provider)
         tracked_url = (getattr(pr, "url", "") or "").strip()
         # Azure DevOps names one organization as ``dev.azure.com/<org>`` or
-        # ``<org>.visualstudio.com``; a host-only endpoint names none.
-        matches = _ado_authority_matches if prcfg.provider == "azure-devops" else _authority_matches
+        # ``<org>.visualstudio.com``; a host-only endpoint names none. Only a
+        # URL-derived slug, whose read is target-verified, may match across
+        # those host forms; a stored ``project/repo`` keeps the strict origin
+        # and path check.
+        recorded = (getattr(pr, "repo", "") or fallback or "").strip()
+        alias = prcfg.provider == "azure-devops" and "/" not in recorded
+        matches = _ado_authority_matches if alias else _authority_matches
         if tracked_url and not matches(
                 tracked_url, provider.authority_endpoint(getattr(prcfg, "api_base", "") or "")):
             # Same provider kind, but the configured authority has since
