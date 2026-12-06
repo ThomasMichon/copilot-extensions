@@ -902,8 +902,10 @@ async def prepare_ssh_launch(
     into the remote command, local liveness checked first); ssh-manager's base
     args carry the SSH hardening. With ``own_forwards`` the returned forwards
     are session-owned ones on ports of their own, for a client that must not
-    depend on the master's listeners, and the remote command's hook env names
-    those ports (see :func:`~agent_bridge.ssh_auth_hooks.plan_auth_hooks`). With ``connect_timeout`` the SSH connect
+    depend on the master's listeners: the remote command's hook env names those
+    ports where it still advertised a declared one, explicit target env is never
+    redirected, and ``target.env`` is left as given (see
+    :func:`~agent_bridge.ssh_auth_hooks.plan_auth_hooks`). With ``connect_timeout`` the SSH connect
     (stage SSH_TO_TARGET) retries with backoff until the deadline; without it,
     one fast attempt is made. ``tracker`` records per-stage checkpoints.
     """
@@ -924,14 +926,13 @@ async def prepare_ssh_launch(
         tracker=tracker,
         port_alive=_check_port_alive,
         own_forwards=own_forwards,
+        explicit_env=target.env,
     )
-    port_forwards, auth_env = hooks.forwards, hooks.env
-
-    # Merge auth env into target env (auth hooks have lowest precedence)
-    if auth_env:
-        merged = dict(auth_env)
-        merged.update(target.env)
-        target.env = merged
+    port_forwards = hooks.forwards
+    # Auth env has the lowest precedence. A hosted launch keeps it off the
+    # persisted target, so a later launch's explicit env holds no stale ports.
+    if not own_forwards:
+        target.env = {**hooks.env, **target.env}
 
     manager = get_default_manager()
     source = SSHProfileSource(host_alias=target.host)
@@ -1057,7 +1058,7 @@ async def prepare_ssh_launch(
         from dataclasses import replace
         from .ssh_plugin_preparation import prepare_ssh_plugins
 
-        environment = {**target.env, **plan_environment}
+        environment = {**hooks.env, **target.env, **plan_environment}
         if target.copilot_path and (
             not target.project or (target.explicit_cwd and not target.native_resume_id)
         ):
@@ -1067,12 +1068,13 @@ async def prepare_ssh_launch(
         if replacement is not None:
             launch_target = replace(target, copilot_args=_prepared_plugin_args(target, replacement))
 
-    if hooks.owned_env:
-        # The hosted client's own forward ports win over any declared port the
-        # target's env carries (persisted from an earlier launch); they are not
-        # persisted, and the connection-side prep above keeps the declared ones.
+    if own_forwards:
+        # Session ports replace only advertisements still naming a declared
+        # port; the connection-side prep above keeps the declared ones.
         from dataclasses import replace as _with
-        launch_target = _with(launch_target, env={**launch_target.env, **hooks.owned_env})
+        launch_target = _with(
+            launch_target, env=hooks.hosted_env({**hooks.env, **launch_target.env}),
+        )
 
     # Stages 5-7 happen remotely inside the binstub; the device breadcrumb
     # (in the remote command) is the on-device proof of arrival.
