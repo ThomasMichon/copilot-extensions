@@ -397,6 +397,29 @@ def test_a_creation_token_is_pinned_only_for_an_unreaped_child() -> None:
     assert created_start_token(SimpleNamespace(pid=os.getppid())) is None
 
 
+def test_macos_confirms_the_created_child_through_the_native_observer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # macOS Pythons before 3.13 lack os.waitid; the token must not be dropped.
+    from agent_procutil import _darwin_caller_owned as darwin
+    from agent_remote_driver.session_host import host_custody
+
+    observed: list[int] = []
+
+    def observe(child: Any) -> None:
+        observed.append(child.pid)
+        if child.pid != 40:
+            raise RuntimeError("native child custody is unconfirmed")
+
+    monkeypatch.setattr(darwin, "observe_unreaped", observe)
+    monkeypatch.setattr(host_custody, "process_start_time", lambda pid: f"born-{pid}")
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    assert host_custody.created_start_token(SimpleNamespace(pid=40)) == "born-40"
+    assert host_custody.created_start_token(SimpleNamespace(pid=41)) is None
+    assert observed == [40, 41]
+
+
 class _WinHandle(int):
     closed = False
 

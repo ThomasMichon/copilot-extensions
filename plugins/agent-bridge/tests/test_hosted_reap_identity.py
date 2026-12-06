@@ -19,6 +19,28 @@ from agent_bridge import hosted_transport_launch as launch
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX zombie reaping")
 
 
+def _has_exited(child: subprocess.Popen[bytes]) -> bool:
+    """Whether ``child`` has exited, without reaping it."""
+    if sys.platform == "win32":
+        raise AssertionError("POSIX only")
+    if sys.platform == "darwin":
+        # macOS Pythons before 3.13 lack os.waitid.
+        from agent_procutil._darwin_caller_owned import observe_unreaped
+
+        return observe_unreaped(child) is not None
+    return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def _is_reaped(pid: int) -> bool:
+    if sys.platform == "win32":
+        raise AssertionError("POSIX only")
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return True
+    return False
+
+
 def _exited_child(code: int) -> tuple[subprocess.Popen[bytes], str]:
     from zdd.diagnostics import process_start_time
 
@@ -31,7 +53,7 @@ def _exited_child(code: int) -> tuple[subprocess.Popen[bytes], str]:
     assert child.stdin is not None
     child.stdin.close()
     deadline = time.monotonic() + 10
-    while os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+    while not _has_exited(child):
         assert time.monotonic() < deadline, "child did not exit"
         time.sleep(0.01)
     return child, start
@@ -52,8 +74,7 @@ def test_the_original_hosts_zombie_is_reaped() -> None:
 
     launch._reap_original_host(host.pid, start)
 
-    with pytest.raises(ChildProcessError):
-        os.waitpid(host.pid, os.WNOHANG)
+    assert _is_reaped(host.pid)
     host.returncode = 0
 
 

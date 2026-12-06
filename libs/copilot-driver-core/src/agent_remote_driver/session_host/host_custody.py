@@ -110,16 +110,41 @@ def created_start_token(process: Any) -> str | None:
     if sys.platform == "win32":
         return _windows_created_token(process)
     token = process_start_time(pid)
-    if token is None:
+    if token is None or not _is_unreaped_child(pid):
         return None
+    return token
+
+
+class _Child:
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+
+def _is_unreaped_child(pid: int) -> bool:
+    """Whether ``pid`` is still this process's own child, running or a zombie.
+
+    Either way its pid cannot have been reused. The kernel's ``waitid`` is
+    asked without reaping; on macOS, whose Pythons before 3.13 lack
+    ``os.waitid``, through the native call.
+    """
+    if sys.platform == "win32":
+        return False
+    if sys.platform == "darwin":
+        from agent_procutil._darwin_caller_owned import observe_unreaped
+
+        try:
+            observe_unreaped(_Child(pid))
+        except (RuntimeError, OSError):
+            return False
+        return True
     waitid = getattr(os, "waitid", None)
     if waitid is None:
-        return None
+        return False
     try:
         waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     except (OSError, AttributeError):
-        return None
-    return token
+        return False
+    return True
 
 
 def pinned_identity(data: dict[str, Any], pid: int, created: str | None) -> dict[str, Any]:
