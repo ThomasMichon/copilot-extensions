@@ -21,6 +21,7 @@ from ssh_manager.forward_ownership import (
 )
 from ssh_manager.manager import ConnectionInfo, ConnectionManager
 from ssh_manager.platform import MultiplexMode, PlatformInfo
+from ssh_manager.self_contained_launch import ProxiedRouteUnsupportedError
 
 _SELF_CONTAINED = (
     ("controlmaster", "false"), ("clearallforwardings", "no"),
@@ -401,15 +402,15 @@ _FAILURES = [
 ]
 
 
-@pytest.mark.parametrize("stage", [0, 1, 2])
+@pytest.mark.parametrize("stage", [0, 1])
 @pytest.mark.parametrize("error", _FAILURES)
 @pytest.mark.asyncio
 async def test_windows_preparation_failures_raise_value_free_value_errors(
     tmp_path: Path, resolver: _Resolver, stage: int, error: Exception,
 ) -> None:
-    """Planning, verifying or resolving a jump host may fail on Windows too."""
+    """Planning or verifying may fail on Windows too."""
     manager = _manager(tmp_path)
-    resolver.values = {"proxyjump": "secret-value"}
+    resolver.values = {"hostname": "secret-value"}
     resolver.error = error
     resolver.error_from = stage
     with (
@@ -462,14 +463,16 @@ async def test_direct_command_requires_connection(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_windows_programmatic_proxy_command_is_passed_to_openssh(
+async def test_windows_programmatic_proxy_command_is_refused(
     tmp_path: Path, resolver: _Resolver,
 ) -> None:
-    """No in-process broker: OpenSSH runs the ProxyCommand the caller configured."""
+    """No broker can serve an externally owned client, so its route is refused."""
     manager = _manager(tmp_path, proxy_command="relay %h %p")
     resolver.values = {"proxycommand": "relay %h %p"}
-    with patch("ssh_manager.proxy._is_windows", return_value=True):
-        argv, _ = await manager.direct_stdio_command("peer", "true")
-    proxy = argv.index("ProxyCommand=relay %h %p")
-    assert argv[proxy - 1] == "-o" and proxy < argv.index("peer")
-    assert argv.count("ProxyCommand=relay %h %p") == 1
+    with (
+        patch("ssh_manager.proxy._is_windows", return_value=True),
+        pytest.raises(ProxiedRouteUnsupportedError, match="route to peer") as caught,
+    ):
+        await manager.direct_stdio_command("peer", "true")
+    assert "relay" not in str(caught.value)
+    assert isinstance(caught.value, ValueError)

@@ -109,7 +109,10 @@ The client owns exactly these forwards, never the connection's own: a far-side
 port that the connection's configured remote forwards name, or an earlier
 request, is reserved, and requesting it again raises `ValueError`, because the
 duplicate bind would fail and leave the client riding the manager's listener
-only until `disconnect_all`.
+only until `disconnect_all`. Configured ports are read as OpenSSH reads them
+(leading zeros and TCP service names included), and a configured forward whose
+listener cannot be read (an unknown service, an out-of-range port, a `${VAR}`
+expansion or an unrecognised entry) makes every request raise `ValueError`.
 
 Forwards the configuration itself declares (the profile file, an `Include` or
 a `Match` block) keep their usual best-effort semantics, as with a plain
@@ -152,8 +155,8 @@ one of this manager's ControlMasters ends when
 `ConnectionManager.disconnect_all()` closes it. The manager creates its
 sockets only in its private socket directory (`~/.ssh-manager/sockets`), so a
 hop can depend on one only if its own effective `ControlPath` points there.
-Proxy routes are therefore kept exactly as configured. Each hop of the
-destination's `ProxyJump` chain, nested jumps included, is resolved with
+On POSIX, proxy routes are therefore kept exactly as configured. Each hop of
+the destination's `ProxyJump` chain, nested jumps included, is resolved with
 `ssh -G` the way OpenSSH's implicit `ssh -W` hop command runs it, and the
 launch is refused with `ValueError` when a hop's `ControlPath` lies inside
 that directory (a symlink to it included) or the chain is longer than eight
@@ -165,12 +168,16 @@ a `ControlPath` inside the manager's socket directory is not detected. That
 requires a configuration that deliberately points into the manager's private
 directory.
 
-Windows clients get the same policy. Their proxy routes are left to OpenSSH
-as configured, because an externally owned client cannot reach the in-process
-proxy broker. On every platform an explicit programmatic `proxy_command` is
+On Windows, a `ProxyCommand` or `ProxyJump` must run behind a loopback proxy
+broker owned by the process that launches the SSH client, never as a program
+OpenSSH starts itself (see `create_ssh_subprocess`). A self-contained client is
+spawned by another owner that hosts no such broker, so a Windows route whose
+effective configuration selects a `ProxyCommand` or `ProxyJump` raises
+`ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError` (a
+`ValueError`). On every platform an explicit programmatic `proxy_command` is
 passed to OpenSSH ahead of the configuration, unless `extra_options` selects a
 `ProxyCommand` or `ProxyJump`; `none` therefore disables a route the profile
-selects, as it does for Windows launches the manager spawns. Preparation and
+selects, and such a Windows launch is accepted. Preparation and
 verification failures (an unresolvable profile, an `ssh` that cannot run or
 does not answer in time) raise `ValueError` without echoing configuration
 values on every platform.

@@ -69,23 +69,21 @@ async def test_explicit_none_disables_a_profile_proxy(
     assert await _proxy_settings(manager, windows) == {}
 
 
-@pytest.mark.parametrize("windows", [False, True])
 @pytest.mark.parametrize("profile", _PROFILES)
 @pytest.mark.asyncio
 async def test_an_explicit_proxy_command_replaces_the_profile_route(
-    tmp_path: Path, profile: str, windows: bool,
+    tmp_path: Path, profile: str,
 ) -> None:
     manager = _manager(tmp_path, profile, "tunnel %h %p")
-    assert await _proxy_settings(manager, windows) == {"proxycommand": "tunnel %h %p"}
+    assert await _proxy_settings(manager, False) == {"proxycommand": "tunnel %h %p"}
 
 
-@pytest.mark.parametrize("windows", [False, True])
 @pytest.mark.asyncio
-async def test_explicit_extra_options_keep_precedence(tmp_path: Path, windows: bool) -> None:
+async def test_explicit_extra_options_keep_precedence(tmp_path: Path) -> None:
     manager = _manager(
         tmp_path, "  ProxyJump hop\n", "none", {"ProxyCommand": "tunnel %h %p"},
     )
-    with patch("ssh_manager.proxy._is_windows", return_value=windows):
+    with patch("ssh_manager.proxy._is_windows", return_value=False):
         argv, _ = await manager.direct_stdio_command("peer", "copilot --acp")
     assert "ProxyCommand=none" not in argv
-    assert await _proxy_settings(manager, windows) == {"proxycommand": "tunnel %h %p"}
+    assert await _proxy_settings(manager, False) == {"proxycommand": "tunnel %h %p"}

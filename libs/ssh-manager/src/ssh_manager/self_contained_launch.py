@@ -7,9 +7,9 @@ only: each ``ProxyJump`` hop reads its own configuration and could ride one of
 this manager's ControlMaster sockets, which
 :meth:`ConnectionManager.disconnect_all` closes.
 
-Proxy routes are kept exactly as configured, on POSIX and Windows. The manager
-creates its sockets only in its private socket directory, so a hop can depend
-on one only if its own effective ``ControlPath`` points there. Each hop of the
+On POSIX, proxy routes are kept exactly as configured. The manager creates
+its sockets only in its private socket directory, so a hop can depend on one
+only if its own effective ``ControlPath`` points there. Each hop of the
 destination's ``ProxyJump`` chain, nested jumps included, is resolved with
 ``ssh -G`` exactly as OpenSSH's implicit ``ssh -W`` hop command would run it,
 and the launch is refused when any hop's ``ControlPath`` lies inside that
@@ -18,8 +18,15 @@ directory.
 A ``ProxyCommand`` body is not parsed: an ``ssh`` that a ProxyCommand runs
 with a ``ControlPath`` inside the manager's socket directory is not detected,
 which needs a configuration that deliberately points into that private
-directory. The owner must launch the client without a console window (the
-Session Host does); OpenSSH starts any proxy program inside it.
+directory.
+
+On Windows a proxy route needs a loopback broker owned by the process that
+launches the SSH client, so that OpenSSH never starts the proxy program itself
+(see :func:`ssh_manager.proxy.create_ssh_subprocess`). A self-contained client
+is launched by another owner that hosts no such broker, so a Windows route
+whose effective configuration selects a ``ProxyCommand`` or ``ProxyJump`` is
+refused with :class:`ProxiedRouteUnsupportedError`; an explicit
+``proxy_command="none"`` disables the profile's route and is accepted.
 """
 
 from __future__ import annotations
@@ -42,6 +49,10 @@ from .proxy_jump import _MAX_JUMPS, _parse_jump, expand_proxy_tokens
 _RESOLVE_TIMEOUT_SECONDS = 15.0
 
 
+class ProxiedRouteUnsupportedError(ValueError):
+    """A Windows route needs a proxy broker that a self-contained client lacks."""
+
+
 async def self_contained_launch(
     host: str,
     args: Sequence[str],
@@ -61,13 +72,15 @@ async def self_contained_launch(
     directory). Raises ``ValueError`` -- without echoing configuration values
     -- when the launch cannot be prepared or verified, a jump hop would
     multiplex over a socket in ``socket_dir``, or the effective configuration
-    is not self-contained.
+    is not self-contained; on Windows, a route through a ``ProxyCommand`` or
+    ``ProxyJump`` raises :class:`ProxiedRouteUnsupportedError`.
     """
     try:
         argv, env = await _proxy.unbrokered_ssh_launch(args, config, environment)
         plan = plan_forwarding(host, await _resolve(argv, env), requested)
         argv[1:1] = plan.options
         effective = await _resolve(argv, env)
+        _check_windows_route(host, effective)
         await _check_jump_hosts(host, effective, argv, env, config.host_alias, socket_dir)
     except SSHProfileResolutionError:
         raise ValueError(
@@ -99,6 +112,18 @@ def _first(effective: Sequence[tuple[str, str]]) -> dict[str, str]:
 def _set(values: Mapping[str, str], key: str) -> str | None:
     value = values.get(key)
     return None if value is None or value.casefold() == "none" else value
+
+
+def _check_windows_route(host: str, effective: Sequence[tuple[str, str]]) -> None:
+    values = _first(effective)
+    if _proxy._is_windows() and (
+        _set(values, "proxycommand") is not None or _set(values, "proxyjump") is not None
+    ):
+        raise ProxiedRouteUnsupportedError(
+            f"The SSH route to {host} goes through a ProxyCommand or ProxyJump; "
+            "on Windows a self-contained client cannot own the proxy broker "
+            "that route needs"
+        )
 
 
 def _config_file(argv: Sequence[str]) -> str | None:

@@ -456,10 +456,12 @@ async def unbrokered_ssh_launch(
 ) -> tuple[list[str], dict[str, str] | None]:
     """Argv and environment for an SSH client another process owns and spawns.
 
-    The argv and env mirror :func:`create_ssh_subprocess`, except that a
-    Windows ProxyCommand/ProxyJump is left to OpenSSH itself rather than to an
-    in-process broker that an externally owned client could not reach. An
-    explicit programmatic ``proxy_command`` -- ``none`` included, which
+    The argv and env mirror :func:`create_ssh_subprocess` without its Windows
+    proxy broker, which lives in the launching process and so cannot serve a
+    client another process spawns. A route that still selects a
+    ProxyCommand/ProxyJump must therefore be refused on Windows by the caller
+    (as :func:`ssh_manager.self_contained_launch.self_contained_launch` does).
+    An explicit programmatic ``proxy_command`` -- ``none`` included, which
     disables any ProxyCommand or ProxyJump the profile selects -- is passed to
     OpenSSH ahead of the configuration on every platform, unless
     ``extra_options`` already selects a ProxyCommand or ProxyJump; the caller

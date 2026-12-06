@@ -699,12 +699,17 @@ class ConnectionManager:
         invocations this manager spawns, so a request for it, or a repeated
         request, raises ``ValueError``.
 
-        Proxy routes are kept exactly as configured, on POSIX and Windows.
-        Each ``ProxyJump`` hop, nested ones included, is resolved with
+        On POSIX, proxy routes are kept exactly as configured. Each
+        ``ProxyJump`` hop, nested ones included, is resolved with
         ``ssh -G``, and a hop whose ``ControlPath`` lies in this manager's
         private socket directory raises ``ValueError``: it would ride a
         ControlMaster that :meth:`disconnect_all` closes. A ``ProxyCommand``
-        body is not parsed (see :mod:`ssh_manager.self_contained_launch`).
+        body is not parsed (see :mod:`ssh_manager.self_contained_launch`). On
+        Windows a route through a ``ProxyCommand`` or ``ProxyJump`` needs a
+        proxy broker owned by the launching process, which this command
+        cannot provide, so it raises
+        :class:`~ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError`
+        (a ``ValueError``); ``proxy_command="none"`` disables a profile route.
         The final command line is checked against the configuration OpenSSH
         resolves for it (``ssh -G``): missing requested forwards,
         multiplexing, or a launch that cannot be prepared or resolved raises

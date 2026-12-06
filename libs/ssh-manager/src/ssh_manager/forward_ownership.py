@@ -9,7 +9,9 @@ non-loopback forwards and port 0 are refused. Ports named by the connection's
 configured remote forwards are reserved for ssh invocations the manager spawns
 (its ControlMaster, or each command in direct mode); a client sharing one would
 either fail to bind it or ride a listener that disappears with the manager's
-connection. Profiles, ``Include`` and ``Match`` blocks can add forwards or
+connection. Those ports are read as OpenSSH reads them (leading zeros and TCP
+service names included); a configured forward whose listener cannot be read
+blocks every requested forward rather than being skipped. Profiles, ``Include`` and ``Match`` blocks can add forwards or
 multiplexing that no partial reading of the configuration reveals, so the
 client's final command line is checked against the effective configuration
 OpenSSH itself resolves for it (``ssh -G``); see
@@ -23,9 +25,11 @@ guarantees them (see :func:`plan_forwarding`).
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 import re
+import socket
 
 _FORWARD_KEYS = frozenset({"localforward", "remoteforward", "dynamicforward"})
 _LOOPBACK = r"(?:127\.0\.0\.1|\[::1\])"
@@ -33,6 +37,8 @@ _PORT = r"[1-9][0-9]{0,4}"
 # ``[bind:]port:host:port`` -- the one forward form a self-contained client owns.
 _OWNED_SPEC = re.compile(rf"(?:{_LOOPBACK}:)?({_PORT}):{_LOOPBACK}:({_PORT})")
 _RESERVED_PORT = re.compile(r"[0-9]{1,5}")
+# ``strtoll`` base-10 syntax, as OpenSSH's ``a2port`` accepts a decimal port.
+_DECIMAL = re.compile(r"[ \t\n\v\f\r]*[+-]?[0-9]+")
 
 # ssh keeps the first value it obtains for each option and command-line
 # options precede every configuration file, Include and Match block, so these
@@ -77,27 +83,114 @@ def owned_forward_port(forward: str) -> int | None:
     return int(match[1])
 
 
-def reserved_remote_ports(forwards: Iterable[str]) -> set[int]:
-    """Far-side TCP ports the connection's configured forwards may bind.
+def _a2port(text: str) -> int:
+    """A port field read as OpenSSH's ``a2port`` reads it; -1 when invalid.
 
-    Read conservatively for every ``-R`` form OpenSSH accepts: a decimal port
-    among the first two colon fields of the spec, after a leading bracketed
-    bind address, counts as reserved. Over-reading only refuses a request;
-    local (``-L``/``-D``) and far-side socket listeners never contend with a
-    far-side TCP port.
+    A decimal number (``strtoll`` syntax: leading blanks, a sign and leading
+    zeros allowed) in 0..65535, else a TCP service name.
     """
-    reserved: set[int] = set()
-    for forward in forwards:
-        text = forward.strip()
-        if not text.startswith("-R"):
+    if _DECIMAL.fullmatch(text):
+        with contextlib.suppress(ValueError):
+            value = int(text)
+            if 0 <= value <= 65535:
+                return value
+    try:
+        return socket.getservbyname(text, "tcp")
+    except (OSError, ValueError):
+        return -1
+
+
+def _forward_fields(spec: str) -> list[tuple[str, bool]] | None:
+    """``spec`` split into fields as OpenSSH's ``parse_fwd_field`` splits it.
+
+    Each field is ``(text, is_path)``. ``None`` when OpenSSH would reject the
+    split: an unmatched or misplaced ``[...]`` field, a trailing backslash, or
+    more than four fields.
+    """
+    fields: list[tuple[str, bool]] = []
+    pos = 0
+    while pos < len(spec):
+        if len(fields) == 4:
+            return None
+        if spec[pos] == "[":
+            end = spec.find("]", pos + 1)
+            if end < 0 or spec[end + 1:end + 2] not in ("", ":"):
+                return None
+            text = spec[pos + 1:end]
+            fields.append((text, "/" in text))
+            pos = end + 2
             continue
-        spec = text[2:].strip()
-        if spec.startswith("["):
-            spec = spec.partition("]")[2]
-        for field in spec.split(":")[:2]:
-            if _RESERVED_PORT.fullmatch(field) and 0 < int(field) <= 65535:
-                reserved.add(int(field))
-    return reserved
+        chars: list[str] = []
+        is_path = False
+        while pos < len(spec) and spec[pos] != ":":
+            char = spec[pos]
+            if char == "\\":
+                pos += 1
+                if pos == len(spec):
+                    return None
+                char = spec[pos]
+            elif char == "/":
+                is_path = True
+            chars.append(char)
+            pos += 1
+        fields.append(("".join(chars), is_path))
+        pos += 1
+    return fields
+
+
+def _remote_listener(spec: str) -> int | None:
+    """The far-side TCP port an ``-R`` spec binds, as OpenSSH reads it.
+
+    ``None`` for a far-side socket path; -1 when the listener cannot be read.
+    """
+    fields = None if "${" in spec else _forward_fields(spec)
+    if not fields:
+        return -1
+    paths = [is_path for _, is_path in fields]
+    if len(fields) == 1:
+        listen = None if paths[0] else 0
+    elif len(fields) == 2:
+        listen = None if all(paths) else 0 if paths[1] else 1
+    elif len(fields) == 3:
+        listen = None if paths[0] else 1 if paths[2] else 0
+    else:
+        listen = 1
+    return None if listen is None else _a2port(fields[listen][0])
+
+
+def _reserved(forwards: Iterable[str]) -> tuple[set[int], bool]:
+    """Far-side TCP ports ``forwards`` bind, and whether any could not be read."""
+    reserved: set[int] = set()
+    unread = False
+    for forward in forwards:
+        text = forward.lstrip()
+        flag, spec = text[:2], text[2:].strip()
+        if flag not in ("-R", "-L", "-D") or any(char.isspace() for char in spec):
+            # Direct mode splits an entry at its first blank, so a blank inside
+            # the specification could start another option.
+            unread = True
+        elif flag == "-R":
+            port = _remote_listener(spec)
+            if port is not None and port < 0:
+                unread = True
+            elif port:
+                reserved.add(port)
+    return reserved, unread
+
+
+def reserved_remote_ports(forwards: Iterable[str]) -> set[int]:
+    """Far-side TCP ports the connection's configured forwards bind.
+
+    Each ``-R`` specification is read as OpenSSH reads it: its listener
+    field is chosen by field count and socket paths, and a port is decimal
+    (leading zeros allowed) or a TCP service name, so ``-R 000009857:...`` and
+    ``-R ssh:...`` reserve 9857 and 22. Port 0 (allocated by the server) and
+    far-side socket listeners reserve nothing; local (``-L``/``-D``)
+    listeners never contend with a far-side TCP port. An entry whose listener
+    cannot be read is left out here; :func:`owned_forward_args` refuses any
+    request beside one.
+    """
+    return _reserved(forwards)[0]
 
 
 def owned_forward_args(
@@ -108,10 +201,20 @@ def owned_forward_args(
     """Argv for ``requested`` forwards that a self-contained client owns alone.
 
     Raises ``ValueError`` for a forward outside the one supported form (see
-    :func:`owned_forward_port`), or when its far-side port is reserved by the
-    connection's configured forwards or repeats an earlier request.
+    :func:`owned_forward_port`), when its far-side port is reserved by the
+    connection's configured forwards (see :func:`reserved_remote_ports`) or
+    repeats an earlier request, or when any forward is requested beside a
+    configured forward whose listener cannot be read (an unknown service
+    name, an out-of-range port, a ``${VAR}`` expansion or an unrecognised
+    entry), which could hold any port.
     """
-    held = reserved_remote_ports(connection_forwards)
+    held, unread = _reserved(connection_forwards)
+    if unread and requested:
+        raise ValueError(
+            f"A forward configured for the connection to {host} cannot be read, "
+            "so the far-side ports it reserves are unknown; a self-contained "
+            "client cannot request forwards beside it"
+        )
     args: list[str] = []
     for fwd in requested:
         port = owned_forward_port(fwd)
