@@ -6,9 +6,29 @@ from a bridge-owned process to the child of a **local** Session Host, so that a
 bridge restart, cutover or drain detaches and reattaches them like any other
 hosted session. This module holds the custody pieces such a launch needs,
 before any launch path uses them: the child environment overlay, positive exit
-evidence, identity-bound termination and retirement of a hosted process tree,
-the launch custody that records start tokens at spawn, and hosted stderr log
-retention.
+evidence, retirement of a hosted launch, the launch custody and hosted stderr
+log retention.
+
+Custody model (see ``docs/architecture.md``, "Hosted transport custody"):
+
+* **One identity source.** The Host and its child are identified only by the
+  start tokens captured when each was created (by the launcher and by the
+  Host, carried through ``SpawnedHost`` and the Host record), never re-read
+  from ``/proc`` later and treated as authoritative.
+* **The owner stops the tree.** The bridge sends one SIGTERM, bound to the
+  pinned Host (a pidfd or verified handle), and the Host stops its own child
+  tree -- its process group, or its kill-on-close job on Windows. The bridge
+  never enumerates or signals the child, a descendant or a group.
+* **Tri-state outcomes.** Each member is confirmed gone, awaiting its signalled
+  Host, or pending (unknown, failed, refused, unreadable). Only confirmed-gone
+  retires anything.
+* **Write-ahead obligation.** A launch's members are held in the durable
+  cleanup ledger before the signal; the Host's index record is retired only
+  once the whole launch is gone, matched by launch nonce plus pinned token,
+  off the event loop. A launch that cannot be confirmed stays held and its
+  session's relaunch is refused.
+* **Shielded launch.** A launch completes and is retained even when its caller
+  is cancelled, so a cancelled start never orphans a Host.
 """
 
 from __future__ import annotations
@@ -168,172 +188,181 @@ def is_hosted_transport(rec: Any) -> bool:
     )
 
 
-def _signal_denied(pid: int) -> bool:
-    """Whether ``pid`` runs as another user, so this process may not signal it.
+def signal_pinned(pid: int, start: str | None) -> str:
+    """SIGTERM ``pid`` only while it is the process its creation token pins.
 
-    Always ``False`` on Windows, where an elevated session runs through the
-    user-level relay rather than a sudo-wrapped child.
-    """
-    if sys.platform == "win32":
-        return False
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return False
-
-
-def terminate_retained(pid: int, expected_start: str | None) -> str:
-    """Terminate ``pid`` only while it is still the process that was retained.
-
-    The signal is bound to the recorded start-time token through
-    ``zdd.diagnostics.terminate_pid_if_identity``: a stale or reused pid, or
-    one whose identity was never recorded, is refused. Only where the platform
-    has no identity-bound primitive at all (no pidfd, e.g. macOS) does a
-    start-time-checked plain kill stand in. Returns the outcome method.
+    The signal is bound to ``start`` through
+    ``zdd.diagnostics.terminate_pid_if_identity`` (a pidfd on Linux, the
+    verified process handle on Windows); where the platform has no such
+    primitive (macOS) a single SIGTERM follows a fresh token check. Never a
+    group, a descendant or SIGKILL. Returns ``"signalled"``, ``"refused"``
+    (no pinned identity, or the pid now names another process) or
+    ``"failed"`` (the handle or signal could not be used; its member stays
+    pending).
     """
     from zdd.diagnostics import process_start_time, terminate_pid_if_identity
 
-    method = str(terminate_pid_if_identity(pid, expected_start).get("method") or "")
+    if not pid or not start:
+        return "refused"
+    outcome = terminate_pid_if_identity(pid, start)
+    method = str(outcome.get("method") or "")
+    if method in {"pidfd", "windows-verified-handle"}:
+        return "signalled" if outcome.get("killed") else "failed"
+    if method in {"identity-unavailable", "pidfd-identity-mismatch", "windows-handle-identity-mismatch"}:
+        return "refused"
     if method != "pidfd-unavailable":
-        return method
-    if not expected_start or process_start_time(pid) != expected_start:
-        return "start-time-mismatch"
-    from agent_remote_driver.session_host.osutil import kill_pid
+        return "failed"
+    if process_start_time(pid) != start:
+        return "refused"
+    import signal
 
-    kill_pid(pid, force=True)
-    return "start-time-checked-kill"
-
-
-# Outcomes of :func:`terminate_retained` where the pid was no longer (or could
-# not be proven to be) the retained process, so it was left alone.
-_IDENTITY_REFUSALS = frozenset({
-    "identity-unavailable", "pidfd-identity-mismatch", "start-time-mismatch",
-    "windows-handle-identity-mismatch", "windows-handle-start-time-unavailable",
-})
-
-
-def _tree_census(pid: int, expected_start: str | None) -> list[tuple[int, str | None, bool]]:
-    """One snapshot of ``pid``'s tree: ``(pid, start token, signal denied)``.
-
-    The descendants are taken only while ``pid`` is still the retained
-    process; otherwise ``pid`` alone is returned, for its signal to be
-    refused. Each member's start token comes from the same ``/proc`` read that
-    made it a member (:mod:`.hosted_process_census`), so a descendant that
-    exits and whose pid is reused before its turn is refused rather than
-    signalled. Blocking ``/proc`` work: run it off the event loop.
-    """
-    from . import hosted_process_census as census
-
-    processes = census.snapshot()
-    if processes:
-        root = processes.get(pid)
-        current = root.start if root is not None else None
-    else:
-        from zdd.diagnostics import process_start_time
-
-        current = process_start_time(pid)
-    if not expected_start or current != expected_start:
-        return [(pid, expected_start, False)]
-    tree = [(pid, expected_start), *census.descendants(pid, processes)]
-    return [(member, start, _signal_denied(member)) for member, start in tree]
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "refused"
+    except OSError:
+        return "failed"
+    return "signalled"
 
 
 @dataclass(frozen=True)
 class HostedRetirement:
-    """What retiring a hosted transport's tree signalled or left alone.
+    """The outcome of retiring one hosted launch.
 
-    ``starts`` holds the identity each of those pids carried when the census
-    enumerated it (the launch-time tokens for the child and Host); custody and
-    exit confirmation use exactly these, never a token read later.
+    ``members`` maps each member (``host``, ``child`` and, when the Host led
+    one, its process ``group``) to ``"gone"`` (confirmed), ``"awaiting"``
+    (its Host was signalled; exit not yet seen) or ``"pending"`` (unknown,
+    unsignalled or unreadable). ``signalled``/``failed``/``refused`` report
+    what happened to the one signal the bridge may send, to the pinned Host.
+    Only :attr:`gone` permits retiring the launch's records.
     """
 
-    signalled: list[int]
-    denied: list[int]
-    refused: list[int]
-    starts: Mapping[int, str | None] = field(default_factory=dict, compare=False)
+    members: Mapping[str, str]
+    pids: Mapping[str, int] = field(default_factory=dict)
+    signalled: list[int] = field(default_factory=list)
+    failed: list[int] = field(default_factory=list)
+    refused: list[int] = field(default_factory=list)
+    held_durably: bool = False
+
+    @property
+    def gone(self) -> bool:
+        return all(status == "gone" for status in self.members.values())
 
     @property
     def held(self) -> list[int]:
-        """Every pid that may still run against the session."""
-        return self.signalled + self.denied + self.refused
+        """The pids of every member that may still run against the session."""
+        return [self.pids[name] for name, status in self.members.items() if status != "gone"]
 
 
-def terminate_hosted_tree(
-    child_pid: int | None, child_start: str | None,
-    host_pid: int | None, host_start: str | None,
+def retire_launch(
+    session_id: str, nonce: str, *, host: tuple[int, str | None],
+    child: tuple[int, str | None], group_leader: bool = False, elevated: bool = False,
 ) -> HostedRetirement:
-    """Terminate a hosted transport child's tree, then its Host, by identity.
+    """Stop one hosted launch through its Host and confirm what is gone.
 
-    Each signal is bound to the start-time token recorded when the Host was
-    launched, or for a descendant to the token the census read with it.
-    Returns the pids signalled, those in the child's tree that run as another
-    user (a sudo-wrapped elevated launch; they exit on the stdin EOF their
-    Host's death delivers), and those left alone because they are no longer
-    the processes the launch started, with every one's census token. The
-    child's tree is read from a single census; this blocks, so callers on the
-    event loop run it in a worker thread.
-    """
-    census = _tree_census(child_pid, child_start) if child_pid and not _process_gone(child_pid) else []
-    starts: dict[int, str | None] = {pid: start for pid, start, _ in census}
-    denied = [pid for pid, _, unsignalable in census if unsignalable]
-    targets = [(pid, start) for pid, start, unsignalable in census if not unsignalable]
-    if host_pid and not _process_gone(host_pid):
-        targets.append((host_pid, host_start))
-        starts[host_pid] = host_start
-    refused = [pid for pid, expected in targets if terminate_retained(pid, expected) in _IDENTITY_REFUSALS]
-    signalled = [pid for pid, _ in targets if pid not in refused]
-    return HostedRetirement(signalled, denied, refused, starts)
-
-
-def retire_hosted_record(rec: Any) -> HostedRetirement:
-    """Terminate a hosted transport record's tree and Host, holding survivors.
-
-    Signals are bound to the start tokens the record retained at launch; what
-    may still run is held in :mod:`.hosted_cleanup_pending` until it is seen
-    to exit. Blocking (``/proc`` census, signals, ledger write): call it off
-    the event loop where one is running. The index record itself is left to
-    the caller.
+    The launch's members are held durably first (write-ahead); then the
+    pinned Host alone is sent SIGTERM, on which it stops its own child tree
+    (its process group, its child) before exiting. The bridge never signals
+    the child, a descendant or the group. Each member is then confirmed by
+    positive evidence within the exit grace. Only a launch whose every member
+    is confirmed gone releases its hold; a failed hold leaves the caller's
+    index record as the obligation. Blocking: run it off the event loop.
     """
     from agent_remote_driver.session_host.osutil import reap_zombie
 
-    extra = getattr(rec, "extra", None) or {}
-    retired = terminate_hosted_tree(
-        rec.child_pid, extra.get("child_process_start"),
-        rec.host_pid, extra.get("host_process_start"),
+    (host_pid, host_start), (child_pid, child_start) = host, child
+    group = host_pid if group_leader and host_start else 0
+    pids = {"host": host_pid, "child": child_pid, **({"group": group} if group else {})}
+    try:
+        hosted_cleanup_pending.hold(
+            session_id, nonce, [(host_pid, host_start), (child_pid, child_start)],
+            [(group, str(host_start))] if group else [], elevated=elevated,
+        )
+        held_durably = True
+    except OSError:
+        held_durably = False
+        log.warning(
+            "Session %s: could not record its hosted launch before stopping it; "
+            "its Host record stays until every member is confirmed gone",
+            session_id, exc_info=True,
+        )
+
+    def statuses() -> dict[str, str]:
+        found = {"host": hosted_cleanup_pending.exited(host_pid, host_start)}
+        if found["host"]:
+            # Clear the zombie a Host we parented leaves behind: until it is
+            # reaped it keeps its process group alive.
+            reap_zombie(host_pid)
+        found["child"] = hosted_cleanup_pending.exited(child_pid, child_start)
+        if group:
+            found["group"] = hosted_cleanup_pending.group_gone(group, str(host_start))
+        return {name: "gone" if gone else "pending" for name, gone in found.items()}
+
+    outcome = "gone" if hosted_cleanup_pending.exited(host_pid, host_start) else signal_pinned(
+        host_pid, host_start,
     )
-    denied, refused = retired.denied, retired.refused
-    if denied:
+    grace = ELEVATED_EXIT_GRACE_S if elevated else _REAP_GRACE_S
+    deadline = time.monotonic() + grace
+    members = statuses()
+    while "pending" in members.values() and time.monotonic() < deadline:
+        time.sleep(0.05)
+        members = statuses()
+    if outcome == "signalled" and members["host"] != "gone":
+        # The Host may still be stopping its tree; nothing is gone until seen.
+        members = {name: "awaiting" if status != "gone" else status for name, status in members.items()}
+    retired = HostedRetirement(
+        members, pids,
+        signalled=[host_pid] if outcome == "signalled" else [],
+        failed=[host_pid] if outcome == "failed" else [],
+        refused=[host_pid] if outcome == "refused" else [],
+        held_durably=held_durably,
+    )
+    if retired.gone:
+        if held_durably:
+            hosted_cleanup_pending.release(session_id, nonce)
+    else:
         log.warning(
-            "Session %s: hosted transport process(es) %s run as another user and "
-            "cannot be signalled; stopping their Host closes their stdin so they "
-            "exit on EOF", rec.session_id, denied,
+            "Session %s: hosted launch not confirmed gone (%s; Host signal %s); "
+            "it stays held and a relaunch is refused until it exits",
+            session_id, members, outcome,
         )
-    if refused:
-        log.warning(
-            "Session %s: left pid(s) %s alone; they are no longer the processes "
-            "its hosted transport launched", rec.session_id, refused,
-        )
-    # Clear the zombie a Host we parented leaves behind (no-op for a
-    # reattached Host that init reaps, or on Windows).
-    for pid in (rec.child_pid, rec.host_pid):
-        if pid not in refused:
-            reap_zombie(pid)
-    if retired.held:
-        # Hold what may still run against the session until it is seen to
-        # exit, so no relaunch starts a second agent beside it.
-        try:
-            hosted_cleanup_pending.record(
-                rec.session_id, retired.held, retired.starts, elevated=bool(denied),
-            )
-        except Exception:  # teardown must finish; the gap is logged
-            log.warning(
-                "Session %s: could not record its hosted transport's pending exit",
-                rec.session_id, exc_info=True,
-            )
     return retired
+
+
+def _record_identity(rec: Any) -> tuple[tuple[int, str | None], tuple[int, str | None], bool]:
+    extra = getattr(rec, "extra", None) or {}
+    host_start, child_start = extra.get("host_process_start"), extra.get("child_process_start")
+    return (
+        (rec.host_pid, host_start if isinstance(host_start, str) else None),
+        (rec.child_pid, child_start if isinstance(child_start, str) else None),
+        extra.get("host_group_leader") is True,
+    )
+
+
+def retire_hosted_record(rec: Any) -> HostedRetirement:
+    """Retire a hosted transport record's launch by its retained identities.
+
+    Uses the creation-pinned tokens and launch nonce the record carries. The
+    index record itself is the caller's, and may be retired only when the
+    result is :attr:`HostedRetirement.gone` (see :func:`retire_index_record`
+    and :func:`same_launch`). Blocking: call it off the event loop.
+    """
+    host, child, group_leader = _record_identity(rec)
+    extra = getattr(rec, "extra", None) or {}
+    return retire_launch(
+        rec.session_id, str(getattr(rec, "nonce", "") or ""), host=host, child=child,
+        group_leader=group_leader, elevated=extra.get("elevated") is True,
+    )
+
+
+def same_launch(record: Any, nonce: str, host_pid: int, host_start: str | None) -> bool:
+    """Whether an index record still names exactly this launch's Host."""
+    extra = getattr(record, "extra", None) or {}
+    return (
+        getattr(record, "boundary", "local") == "local"
+        and str(getattr(record, "nonce", "") or "") == nonce
+        and record.host_pid == host_pid and extra.get("host_process_start") == host_start
+    )
 
 
 def wait_gone(pids: list[int], timeout: float, starts: Mapping[int, str | None] | None = None) -> bool:
@@ -355,35 +384,20 @@ def wait_gone(pids: list[int], timeout: float, starts: Mapping[int, str | None] 
         time.sleep(0.05)
 
 
-def _warn_survivors(session_id: str, denied: list[int], reason: str) -> None:
-    log.warning(
-        "Hosted transport for session %s (%s): process(es) %s run as another "
-        "user and could not be signalled; their Host was stopped to close "
-        "their stdin, but they had not exited after %.0fs",
-        session_id, reason, denied, ELEVATED_EXIT_GRACE_S,
-    )
-
-
 def retire_index_record(index: Any, session_id: str, matches: Callable[[Any], bool]) -> bool | None:
     """Remove a session's Host record only while it is still the matched one.
 
-    The match and the removal happen under the index's cross-process lock, so
-    a Host another bridge generation registered for the session meanwhile
-    keeps its record. Returns ``None`` when no record exists, ``True`` once
-    the matched record is removed, and ``False`` when the slot now holds
-    another Host or the index could not be read.
+    The strict read, the match and the removal share the index's
+    cross-process lock, so a Host another bridge generation registered for
+    the session meanwhile keeps its record. Returns ``None`` when no record
+    exists, ``True`` once the matched record is removed, and ``False`` when
+    the slot holds another Host or the index could not be read (unreadable is
+    never absent). Blocking (index lock, disk): run it off the event loop.
     """
     if index is None:
         return None
     try:
-        index.refresh()
-        current = index.get(session_id)
-        if current is None:
-            return None
-        if not matches(current):
-            return False
-        with index.retiring_current(current) as admitted:
-            return bool(admitted)
+        return index.retire_matching(session_id, matches)
     except Exception:
         log.warning("Could not settle session %s's Host index record", session_id, exc_info=True)
         return False
@@ -394,7 +408,9 @@ class HostedLaunchCustody(LocalSpawner):
 
     A failed or cancelled start must not orphan the Host and its transport
     child, including a Host whose launch finished after the caller was
-    cancelled; :meth:`reap` retires exactly the Host this spawner started.
+    cancelled (the launch is shielded until its result is retained);
+    :meth:`reap` retires exactly the launch this spawner started, by the
+    identities pinned when it was created.
     """
 
     def __init__(self, *, index_path: str | None = None, **kwargs: Any) -> None:
@@ -402,8 +418,10 @@ class HostedLaunchCustody(LocalSpawner):
         # The Host index whose live records name the stderr logs pruning keeps.
         self.index_path = index_path
         self.spawned: SpawnedHost | None = None
-        self._starts: dict[int, str | None] = {}
         self.reaped: dict[str, Any] | None = None
+        # A sudo-wrapped child runs as another user and exits on its stdin
+        # EOF once its Host is gone; its retirement waits the longer grace.
+        self.elevated = False
         # Transport children (ssh clients, provider commands) keep a bounded
         # private stderr log; a local copilot child's stderr stays discarded.
         self.capture_stderr = False
@@ -428,93 +446,67 @@ class HostedLaunchCustody(LocalSpawner):
             kwargs["cwd"] = os.path.abspath(kwargs["cwd"])
         kwargs["env"] = env
         launch = asyncio.ensure_future(super().spawn(child_argv, **kwargs))
-        try:
-            spawned = await asyncio.shield(launch)
-        except asyncio.CancelledError:
-            with contextlib.suppress(BaseException):
-                self._retain(await launch)
-            raise
-        self._retain(spawned)
+        cancelled = False
+        while not launch.done():
+            try:
+                await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                # Ours unless the launch itself was cancelled: keep waiting
+                # (through any number of cancellations) until it is retained.
+                cancelled = cancelled or not launch.cancelled()
+            except BaseException:
+                pass  # The launch's own failure, raised below.
+        spawned = launch.result()
+        self.spawned = spawned
+        if cancelled:
+            raise asyncio.CancelledError
         return spawned
 
-    def _retain(self, spawned: SpawnedHost) -> None:
-        from zdd.diagnostics import process_start_time
-
-        self.spawned = spawned
-        for pid in (spawned.child_pid, spawned.host_pid):
-            if pid:
-                self._starts[pid] = process_start_time(pid)
-
-    def launch_identity(self, spawned: Any) -> dict[str, str | None]:
-        """The start tokens retained when ``spawned`` was launched, if ours."""
+    def launch_identity(self, spawned: Any) -> dict[str, Any]:
+        """The identities pinned when ``spawned`` was created, if ours."""
         if spawned is None or spawned is not self.spawned:
             return {}
         return {
-            "host_process_start": self._starts.get(spawned.host_pid),
-            "child_process_start": self._starts.get(spawned.child_pid),
+            "host_process_start": spawned.host_start,
+            "child_process_start": spawned.child_start,
+            "host_group_leader": spawned.host_group_leader,
+            **({"elevated": True} if self.elevated else {}),
         }
 
     async def reap(self, manager: SessionManager, session_id: str, reason: str) -> dict[str, Any] | None:
-        """Terminate the transport child, then its Host, and drop their record."""
+        """Stop this launch through its Host; retire its records only once gone."""
         spawned = self.spawned
         if spawned is None:
             return None
         if self.reaped is not None:
             return self.reaped
-        from agent_remote_driver.session_host.osutil import reap_zombie
-
-        def retire() -> tuple[bool, list[int], list[int]]:
-            # Only the Host and child this custody spawned are candidates, and
-            # each signal is bound to the identity recorded at spawn time.
-            retired = terminate_hosted_tree(
-                spawned.child_pid, self._starts.get(spawned.child_pid),
-                spawned.host_pid, self._starts.get(spawned.host_pid),
-            )
-            denied, refused = retired.denied, retired.refused
-            for pid in (spawned.child_pid, spawned.host_pid):
-                if pid and pid not in refused:
-                    reap_zombie(pid)
-            # Whatever may still run stays held against this session, by the
-            # identity the census read it with, until it is seen to exit, so
-            # no relaunch starts a second agent beside it.
-            grace = ELEVATED_EXIT_GRACE_S if denied else _REAP_GRACE_S
-            try:
-                hosted_cleanup_pending.record(
-                    session_id, retired.held, retired.starts, elevated=bool(denied),
-                )
-            except OSError:
-                log.warning("Could not record session %s's pending exit", session_id, exc_info=True)
-                return wait_gone(retired.held, grace, retired.starts), denied, refused
-            return hosted_cleanup_pending.settled(session_id, grace), denied, refused
-
         log.info(
             "Reaping hosted transport for session %s (host pid=%s, child pid=%s): %s",
             session_id, spawned.host_pid, spawned.child_pid, reason,
         )
-        gone, denied, refused = await asyncio.to_thread(retire)
-        if denied and not gone:
-            _warn_survivors(session_id, denied, reason)
-        if refused:
-            log.warning(
-                "Hosted transport for session %s (%s): left pid(s) %s alone; they "
-                "are no longer the processes this launch started", session_id, reason, refused,
-            )
-        settled = retire_index_record(
-            getattr(manager, "_host_index", None), session_id,
-            lambda record: record.host_pid == spawned.host_pid,
+        retired = await asyncio.to_thread(
+            retire_launch, session_id, spawned.nonce,
+            host=(spawned.host_pid, spawned.host_start),
+            child=(spawned.child_pid, spawned.child_start),
+            group_leader=spawned.host_group_leader, elevated=self.elevated,
         )
-        if gone and settled is not False:
-            from . import bridge_lock
+        if retired.gone:
+            settled = await asyncio.to_thread(
+                retire_index_record, getattr(manager, "_host_index", None), session_id,
+                lambda record: same_launch(record, spawned.nonce, spawned.host_pid, spawned.host_start),
+            )
+            if settled is not False:
+                from . import bridge_lock
 
-            with contextlib.suppress(Exception):
-                bridge_lock.remove_sync(session_id)
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(bridge_lock.remove_sync, session_id)
         with contextlib.suppress(Exception):
             await spawned.aclose()
         self.reaped = {
-            "pid": spawned.child_pid, "host_pid": spawned.host_pid, "reaped": gone,
-            **({} if gone else {"cleanup_pending": True}),
-            **({"signal_denied": denied} if denied else {}),
-            **({"identity_refused": refused} if refused else {}),
+            "pid": spawned.child_pid, "host_pid": spawned.host_pid, "reaped": retired.gone,
+            **({} if retired.gone else {"cleanup_pending": True, "members": dict(retired.members)}),
+            **({"signal_failed": retired.failed} if retired.failed else {}),
+            **({"identity_refused": retired.refused} if retired.refused else {}),
         }
         return self.reaped
 

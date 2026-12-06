@@ -129,6 +129,11 @@ class SpawnedHost:
     forward: Any = None
     relay: Any = None
     _refresh: Callable[[], Awaitable[None]] | None = None
+    # Creation-pinned start tokens (``None`` when unavailable) and whether the
+    # Host leads its own process group; never re-derived from a pid later.
+    host_start: str | None = None
+    child_start: str | None = None
+    host_group_leader: bool = False
 
     async def refresh_endpoint(self) -> None:
         """Re-point ``local_port`` at the Host before a reattach redial.

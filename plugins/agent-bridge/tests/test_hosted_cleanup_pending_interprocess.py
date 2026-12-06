@@ -49,7 +49,7 @@ def exited(pid, start):
 
 ledger.exited = exited
 if args["reader"] == "sweep":
-    ledger._sweep(ledger._path("another-session"))
+    ledger._sweep("another-session")
 else:
     ledger.settled(args["session"], 0.0)
 """
@@ -67,7 +67,7 @@ while not read_marker.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
 started_marker.touch()
 pid = args["pid"]
-ledger.record(args["session"], [pid], {pid: process_start_time(pid)})
+ledger.hold(args["session"], args["nonce"], [(pid, process_start_time(pid))], elevated=False)
 """
 
 
@@ -83,15 +83,17 @@ def survivor() -> Iterator[subprocess.Popen[bytes]]:
             proc.wait(5)
 
 
-def _exited_entry() -> None:
+def _exited_entry(nonce: str) -> None:
     gone = subprocess.Popen([sys.executable, "-c", "pass"])
     gone.wait(30)
     hosted_cleanup_pending._write(
-        hosted_cleanup_pending._path(_SESSION),
+        hosted_cleanup_pending._path(_SESSION, nonce),
         {
             "session_id": _SESSION,
+            "nonce": nonce,
             "elevated": False,
             "processes": [{"pid": gone.pid, "start": "superseded-launch"}],
+            "groups": [],
         },
     )
 
@@ -101,24 +103,28 @@ def _run(script: str, args: dict[str, object]) -> subprocess.Popen[bytes]:
 
 
 @pytest.mark.parametrize("reader", ["sweep", "settled"])
+@pytest.mark.parametrize("nonce", ["same-launch", "next-launch"])
 def test_a_generation_keeps_the_survivor_another_recorded(
     reader: str,
+    nonce: str,
     tmp_path: Path,
     survivor: subprocess.Popen[bytes],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("agent_bridge.hosted_transport_launch._REAP_GRACE_S", 0.3)
-    _exited_entry()
+    _exited_entry("same-launch")
     markers = {"read": str(tmp_path / "read"), "started": str(tmp_path / "started")}
 
     sweeper = _run(_SWEEPER, {**markers, "reader": reader, "session": _SESSION})
-    replacer = _run(_REPLACER, {**markers, "session": _SESSION, "pid": survivor.pid})
+    replacer = _run(
+        _REPLACER, {**markers, "session": _SESSION, "nonce": nonce, "pid": survivor.pid},
+    )
     assert sweeper.wait(60) == 0
     assert replacer.wait(60) == 0
 
-    entry = hosted_cleanup_pending._read(hosted_cleanup_pending._path(_SESSION))
+    entry = hosted_cleanup_pending._read(hosted_cleanup_pending._path(_SESSION, nonce))
     assert entry is not None
-    assert [item["pid"] for item in entry["processes"]] == [survivor.pid]
+    assert survivor.pid in [item["pid"] for item in entry["processes"]]
     with pytest.raises(HostedCleanupPendingError):
         hosted_cleanup_pending.require_settled(_SESSION)
 

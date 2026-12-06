@@ -85,18 +85,18 @@ def test_a_survivor_with_unreadable_evidence_stays_pending_until_it_exits(
     start = process_start_time(sleeper.pid)
     unreadable.append(sleeper.pid)
 
-    assert hosted_cleanup_pending.record("sid-hidden", [sleeper.pid], {sleeper.pid: start})
+    hosted_cleanup_pending.hold("sid-hidden", "n1", [(sleeper.pid, start)], elevated=False)
     assert not hosted_cleanup_pending.settled("sid-hidden", 0.1)
     with pytest.raises(HostedCleanupPendingError):
         hosted_cleanup_pending.require_settled("sid-hidden")
-    assert hosted_cleanup_pending._path("sid-hidden").exists()
+    assert hosted_cleanup_pending._path("sid-hidden", "n1").exists()
 
     sleeper.kill()
     sleeper.wait(5)
     # A pid the kernel no longer knows is a confirmed exit, readable or not.
     assert hosted_transport_launch.exit_evidence(sleeper.pid) is True
     hosted_cleanup_pending.require_settled("sid-hidden")
-    assert not hosted_cleanup_pending._path("sid-hidden").exists()
+    assert not hosted_cleanup_pending._path("sid-hidden", "n1").exists()
 
 
 def test_a_positively_different_identity_clears_the_entry(
@@ -125,20 +125,25 @@ def test_a_zombie_is_a_confirmed_exit() -> None:
         proc.wait(5)
 
 
-def test_terminating_a_tree_with_unreadable_evidence_still_binds_identity(
+def test_a_host_with_unreadable_identity_is_held_never_signalled(
     sleeper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(hosted_transport_launch, "exit_evidence", lambda _pid: None)
-    seen: list[tuple[int, str | None]] = []
+    monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 0.1)
+    signalled: list[tuple[int, str]] = []
 
-    def refuse(pid: int, expected: str | None) -> str:
-        seen.append((pid, expected))
-        return "identity-unavailable"
+    def record(pid: int, expected: str) -> dict[str, Any]:
+        signalled.append((pid, expected))
+        return {"method": "pidfd", "killed": True}
 
-    monkeypatch.setattr(hosted_transport_launch, "terminate_retained", refuse)
-    retired = hosted_transport_launch.terminate_hosted_tree(sleeper.pid, None, None, None)
-    signalled, denied, refused = retired.signalled, retired.denied, retired.refused
-    # Unknown state is a candidate, not skipped as exited; the identity-bound
-    # primitive then decides, and what it refuses stays held.
-    assert seen == [(sleeper.pid, None)]
-    assert (signalled, denied, refused) == ([], [], [sleeper.pid])
+    monkeypatch.setattr("zdd.diagnostics.terminate_pid_if_identity", record)
+    retired = hosted_transport_launch.retire_launch(
+        "sid-unpinned", "n1", host=(sleeper.pid, None), child=(sleeper.pid, None),
+    )
+    # No creation-pinned token: the Host is refused, not signalled, and the
+    # launch stays held against its session.
+    assert signalled == []
+    assert retired.refused == [sleeper.pid] and not retired.gone
+    assert set(retired.members.values()) == {"pending"}
+    with pytest.raises(HostedCleanupPendingError):
+        hosted_cleanup_pending.require_settled("sid-unpinned")

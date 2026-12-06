@@ -51,6 +51,8 @@ from ..session_preferences import execution_receipt
 from . import protocol as proto
 from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
 from .host import SessionHost
+from .host_custody import boot_id, created_start_token, install_owner_stop, is_group_leader
+from .host_custody import pinned_identity, process_start_ticks
 from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
 from .startup_admission import CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient, StartupAdmissionServer
@@ -221,6 +223,11 @@ class HostHandle:
     proc: subprocess.Popen[bytes] | WindowsDaemonProcess
     protocol_version: int = proto.PROTOCOL_VERSION
     nonce: str = field(default="", repr=False)
+    # Pinned at creation (``None`` when unavailable): the only identities a
+    # frontend may signal the Host by or confirm its child's exit with.
+    host_start: str | None = None
+    child_start: str | None = None
+    host_group_leader: bool = False
 
 
 def launch_session_host(
@@ -412,12 +419,12 @@ def _launch_in(
         if startup is not None:
             startup.close()
         raise
+    # Pinned at the creation boundary, before any reaping could occur: the
+    # baseline a ready-timeout kill and every later signal verify against.
+    created_token = created_start_token(proc)
     expected_identity: str | None = None
     if sys.platform != "win32" and not contained_test_mode():
-        # Captured immediately after spawn, before any reaping could occur
-        # -- the baseline _kill_host_process_tree verifies against if a
-        # ready-timeout later needs to kill this process's group.
-        expected_identity = process_start_time(proc.pid)
+        expected_identity = created_token
 
     deadline = time.time() + ready_timeout
     while True:
@@ -453,6 +460,7 @@ def _launch_in(
                     protocol_version=int(data.get("protocol_version",
                                                   proto.PROTOCOL_VERSION)),
                     nonce=data.get("nonce", nonce),
+                    **pinned_identity(data, proc.pid, created_token),
                 )
         if time.time() >= deadline:
             # Recheck exit/readiness one more time right at the boundary
@@ -616,6 +624,7 @@ async def run_host(
     lifetime_policy: str = "acp",
     ws_port: int | None = None,
     backend: str = "native-acp",
+    terminate_on_sigterm: bool = False,
 ) -> None:
     """Spawn the child, serve the reattachable endpoint, run until closed.
 
@@ -690,6 +699,7 @@ async def run_host(
         if startup is not None:
             startup.close()
     native_child = child
+    child_start = created_start_token(native_child)
     sdk_child = None
     if backend == "sdk":
         try:
@@ -722,6 +732,7 @@ async def run_host(
                        lifetime_policy=lifetime_policy)
     websocket = None
     tasks: list[asyncio.Task[Any]] = []
+    uninstall_stop = install_owner_stop(host) if terminate_on_sigterm else None
     try:
         bound_port = await host.serve(port=port)
         if ws_port is not None:
@@ -732,7 +743,9 @@ async def run_host(
         if local_birth_evidence:
             birth_evidence = {
                 "host_process_start_time": process_start_time(os.getpid()),
-                "child_process_start_time": process_start_time(child.pid),
+                "child_process_start_time": (
+                    child_start if child.pid == native_child.pid else None
+                ),
             }
 
         state.update({
@@ -759,9 +772,10 @@ async def run_host(
             ),
             "cwd": cwd or "",
             "reverse_forwards": list(reverse_forwards or []),
-            "boot_id": _boot_id(),
-            "host_start_ticks": _process_start_ticks(os.getpid()),
-            "child_start_ticks": _process_start_ticks(child.pid),
+            "boot_id": boot_id(),
+            "host_start_ticks": process_start_ticks(os.getpid()),
+            "child_start_ticks": process_start_ticks(child.pid),
+            "process_group_leader": is_group_leader(),
             **birth_evidence,
         })
         if websocket is not None:
@@ -807,6 +821,8 @@ async def run_host(
             for task in done:
                 await task
     finally:
+        if uninstall_stop is not None:
+            uninstall_stop()
         for task in tasks:
             task.cancel()
         try:
@@ -833,28 +849,6 @@ async def run_host(
                                     await native_child.wait()
                         finally:
                             await finish_stderr_capture(native_child)
-
-
-def _boot_id() -> str:
-    if sys.platform == "win32":
-        from .boot_identity import windows_boot_id
-
-        return windows_boot_id()
-    if sys.platform.startswith("linux"):
-        try:
-            return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        except OSError:
-            pass
-    return ""
-
-
-def _process_start_ticks(pid: int) -> str:
-    if sys.platform.startswith("linux") and pid > 1:
-        try:
-            return Path(f"/proc/{pid}/stat").read_text().split()[21]
-        except (OSError, IndexError):
-            pass
-    return ""
 
 
 def _require_receiving_policy(cwd: str | None, context: str | None) -> None:
@@ -986,6 +980,7 @@ def main(
             policy_context=args.repository_policy_context,
             lifetime_policy=lifetime_policy,
             ws_port=args.ws_port,
+            terminate_on_sigterm=True,
             **({"backend": args.backend} if args.backend != "native-acp" else {}),
         ))
     except KeyboardInterrupt:

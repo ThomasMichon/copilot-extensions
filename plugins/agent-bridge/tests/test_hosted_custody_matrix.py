@@ -1,0 +1,389 @@
+"""The hosted-launch custody model, case by case.
+
+A hosted SSH/command launch is stopped only through its Session Host: the
+bridge may send one SIGTERM, to the Host, bound to the start token pinned when
+the Host was created. It never signals the child, a descendant or a process
+group, and never re-derives an identity from a pid later. Every member's
+outcome is gone (confirmed), awaiting (its Host was signalled) or pending;
+only a launch whose every member is confirmed gone releases its durable hold
+or retires its Host index record.
+
+Each row below drives :func:`retire_launch` (and, for the record-level rows,
+:class:`HostedLaunchCustody`) with fake process evidence and asserts the two
+invariants: nothing unpinned is signalled, and nothing is retired without
+confirmation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_bridge import hosted_cleanup_pending, hosted_transport_launch
+from agent_bridge.hosted_transport_launch import HostedLaunchCustody, retire_launch, same_launch
+from agent_bridge.session_host.local_spawner import LocalSpawner
+
+_HOST, _CHILD = 41001, 41002
+_HOST_START, _CHILD_START = "host-born", "child-born"
+
+
+@dataclass
+class _World:
+    """Fake process evidence and a record of every signal attempt."""
+
+    signal_method: str = "pidfd"
+    signal_killed: bool = True
+    # Whether each member exits once the Host is signalled (or already has).
+    host_exits: bool = True
+    child_exits: bool = True
+    host_gone_before: bool = False
+    readable: bool = True
+    current_host_token: str | None = _HOST_START
+    gated: list[tuple[int, str]] = field(default_factory=list)
+    raw_kills: list[tuple[int, int]] = field(default_factory=list)
+    stopped: bool = False
+
+    def exited(self, pid: int, start: str | None) -> bool:
+        if not self.readable:
+            return False
+        if pid == _HOST:
+            return self.host_gone_before or (self.stopped and self.host_exits)
+        if pid == _CHILD:
+            return (self.host_gone_before or self.stopped) and self.child_exits
+        raise AssertionError(f"evidence read for an unknown pid {pid}")
+
+    def terminate(self, pid: int, expected: str) -> dict[str, Any]:
+        self.gated.append((pid, expected))
+        killed = self.signal_method in {"pidfd", "windows-verified-handle"} and self.signal_killed
+        if killed and pid == _HOST:
+            self.stopped = True
+        return {"method": self.signal_method, "killed": killed}
+
+    def kill(self, pid: int, signum: int) -> None:
+        self.raw_kills.append((pid, signum))
+        if pid == _HOST and signum == signal.SIGTERM:
+            self.stopped = True
+
+
+@pytest.fixture
+def world(monkeypatch: pytest.MonkeyPatch) -> _World:
+    import zdd.diagnostics
+
+    w = _World()
+    monkeypatch.setattr(hosted_cleanup_pending, "exited", w.exited)
+    monkeypatch.setattr(hosted_cleanup_pending, "group_gone", lambda pgid, start: w.exited(_HOST, start))
+    monkeypatch.setattr(zdd.diagnostics, "terminate_pid_if_identity", w.terminate)
+    monkeypatch.setattr(zdd.diagnostics, "process_start_time", lambda pid: w.current_host_token)
+    monkeypatch.setattr(os, "kill", w.kill)
+    monkeypatch.setattr("agent_remote_driver.session_host.osutil.reap_zombie", lambda pid: None)
+    monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 0.1)
+    monkeypatch.setattr(hosted_transport_launch, "ELEVATED_EXIT_GRACE_S", 0.1)
+    return w
+
+
+# name, world settings, host token, expected Host outcome, launch gone
+_ROWS: list[tuple[str, dict[str, Any], str | None, str, bool]] = [
+    ("pinned Host stops its tree", {}, _HOST_START, "signalled", True),
+    ("pid reused before creation was pinned", {}, None, "refused", False),
+    ("pid reused after creation (readiness or later)",
+     {"signal_method": "pidfd-identity-mismatch"}, _HOST_START, "refused", False),
+    ("handle could not be opened", {"signal_method": "pidfd-open-failed"}, _HOST_START, "failed", False),
+    ("signal failed", {"signal_method": "pidfd-signal-failed"}, _HOST_START, "failed", False),
+    ("signal denied (Windows handle)",
+     {"signal_method": "windows-handle-unavailable"}, _HOST_START, "failed", False),
+    ("verified handle but no signal delivered", {"signal_killed": False}, _HOST_START, "failed", False),
+    ("no pidfd: token still pinned", {"signal_method": "pidfd-unavailable"}, _HOST_START, "signalled", True),
+    ("no pidfd: pid reused", {"signal_method": "pidfd-unavailable", "current_host_token": "other"},
+     _HOST_START, "refused", False),
+    ("Host gone, child survives", {"host_gone_before": True, "child_exits": False},
+     _HOST_START, "gone", False),
+    ("Host ignores its stop", {"host_exits": False, "child_exits": False}, _HOST_START, "signalled", False),
+    ("exit evidence unreadable", {"readable": False}, _HOST_START, "signalled", False),
+]
+
+
+@pytest.mark.parametrize(
+    ("settings", "host_start", "outcome", "gone"),
+    [row[1:] for row in _ROWS], ids=[row[0] for row in _ROWS],
+)
+def test_only_the_pinned_host_is_signalled_and_only_confirmed_exits_release(
+    world: _World, settings: dict[str, Any], host_start: str | None, outcome: str, gone: bool,
+) -> None:
+    for name, value in settings.items():
+        setattr(world, name, value)
+
+    retired = retire_launch(
+        "sid-matrix", "launch-1", host=(_HOST, host_start), child=(_CHILD, _CHILD_START),
+    )
+
+    # Nothing but the creation-pinned Host is ever a signal target.
+    assert all(pid == _HOST and start == host_start and start for pid, start in world.gated)
+    assert all(pid == _HOST for pid, _ in world.raw_kills)
+    if world.raw_kills:
+        assert world.signal_method == "pidfd-unavailable" and world.current_host_token == host_start
+    reported = {"signalled": retired.signalled, "failed": retired.failed, "refused": retired.refused}
+    assert reported == {name: [_HOST] if name == outcome else [] for name in reported}
+    assert retired.gone is gone
+    assert retired.held_durably
+    entry = hosted_cleanup_pending._path("sid-matrix", "launch-1")
+    if gone:
+        assert retired.held == [] and not entry.exists()
+    else:
+        assert retired.held and entry.exists()
+        with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+            hosted_cleanup_pending.require_settled("sid-matrix")
+
+
+def test_a_signalled_host_not_yet_seen_to_exit_is_awaiting(world: _World) -> None:
+    world.host_exits = world.child_exits = False
+
+    retired = retire_launch("sid-a", "n", host=(_HOST, _HOST_START), child=(_CHILD, _CHILD_START))
+
+    assert retired.members == {"host": "awaiting", "child": "awaiting"}
+    assert sorted(retired.held) == [_HOST, _CHILD]
+
+
+def test_a_failed_hold_leaves_the_index_record_as_the_obligation(
+    world: _World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_write(path: Any, entry: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(hosted_cleanup_pending, "_write", no_write)
+    world.host_exits = world.child_exits = False
+
+    retired = retire_launch("sid-w", "n", host=(_HOST, _HOST_START), child=(_CHILD, _CHILD_START))
+
+    assert not retired.held_durably and not retired.gone
+
+
+def test_a_busy_ledger_is_never_settled(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from single_instance_lease import AlreadyRunningError
+
+    def busy(self: Any) -> None:
+        raise AlreadyRunningError(Path("held-elsewhere.lock"), 4242)
+
+    monkeypatch.setattr("single_instance_lease.SingleInstance.acquire", busy)
+    monkeypatch.setattr(hosted_cleanup_pending, "_LEASE_TIMEOUT_S", 0.05)
+
+    retired = retire_launch("sid-b", "n", host=(_HOST, _HOST_START), child=(_CHILD, _CHILD_START))
+
+    assert not retired.held_durably
+    assert hosted_cleanup_pending.settled("sid-b", grace=0) is False
+
+
+def test_an_unreadable_ledger_entry_refuses_every_relaunch(world: _World) -> None:
+    path = hosted_cleanup_pending._path("sid-u", "n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{garbage", encoding="utf-8")
+
+    retired = retire_launch("sid-u", "n", host=(_HOST, _HOST_START), child=(_CHILD, _CHILD_START))
+
+    assert not retired.held_durably
+    assert path.read_text(encoding="utf-8") == "{garbage"
+    with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+        hosted_cleanup_pending.require_settled("sid-u")
+
+
+# -- record level: the index is retired only for a confirmed, matching launch --
+
+
+class _Index:
+    def __init__(self, record: Any, *, readable: bool = True) -> None:
+        self.record, self.readable = record, readable
+        self.calls: list[bool] = []
+        self.threads: list[threading.Thread] = []
+
+    def retire_matching(self, session_id: str, matches: Any) -> bool | None:
+        self.threads.append(threading.current_thread())
+        if not self.readable:
+            from agent_bridge.session_host.host_inventory import HostInventoryError
+
+            raise HostInventoryError("unreadable index")
+        matched = bool(matches(self.record))
+        self.calls.append(matched)
+        return matched
+
+
+def _record(nonce: str = "launch-1", host_pid: int = _HOST, start: str | None = _HOST_START) -> Any:
+    return SimpleNamespace(
+        session_id="sid-r", boundary="local", nonce=nonce, host_pid=host_pid, child_pid=_CHILD,
+        extra={"hosted_transport": "ssh", "host_process_start": start},
+    )
+
+
+def _custody() -> HostedLaunchCustody:
+    custody = HostedLaunchCustody()
+    custody.spawned = SimpleNamespace(  # type: ignore[assignment]
+        host_pid=_HOST, child_pid=_CHILD, nonce="launch-1", host_start=_HOST_START,
+        child_start=_CHILD_START, host_group_leader=False, aclose=_noop,
+    )
+    return custody
+
+
+async def _noop() -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("record", "readable", "gone", "retired"),
+    [
+        (_record(), True, True, True),
+        (_record(nonce="launch-2"), True, True, False),
+        (_record(start="other-born"), True, True, False),
+        (_record(), False, True, False),
+        (_record(), True, False, None),
+    ],
+    ids=["same launch", "replacement reusing the Host pid", "Host pid reused",
+         "unreadable index", "launch not confirmed gone"],
+)
+async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
+    world: _World, monkeypatch: pytest.MonkeyPatch, record: Any, readable: bool, gone: bool,
+    retired: bool | None,
+) -> None:
+    from agent_bridge import bridge_lock
+
+    removed: list[str] = []
+    monkeypatch.setattr(bridge_lock, "remove_sync", removed.append)
+    world.host_exits = world.child_exits = gone
+    index = _Index(record, readable=readable)
+
+    result = await _custody().reap(SimpleNamespace(_host_index=index), "sid-r", "test")
+
+    assert result is not None and result["reaped"] is gone
+    if retired is None:
+        assert index.threads == [] and result["cleanup_pending"] is True
+    else:
+        assert index.calls == ([retired] if readable else [])
+        assert all(thread is not threading.main_thread() for thread in index.threads)
+    assert removed == (["sid-r"] if retired else [])
+
+
+def test_same_launch_needs_the_nonce_and_the_pinned_host_token() -> None:
+    assert same_launch(_record(), "launch-1", _HOST, _HOST_START)
+    assert not same_launch(_record(nonce="launch-2"), "launch-1", _HOST, _HOST_START)
+    assert not same_launch(_record(start="other-born"), "launch-1", _HOST, _HOST_START)
+    assert not same_launch(_record(host_pid=_HOST + 1), "launch-1", _HOST, _HOST_START)
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_still_retains_the_launched_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = asyncio.Event()
+    started = asyncio.Event()
+    launched = SimpleNamespace(host_pid=_HOST)
+
+    async def slow_spawn(self: Any, child_argv: list[str], **kwargs: Any) -> Any:
+        started.set()
+        await release.wait()
+        return launched
+
+    monkeypatch.setattr(LocalSpawner, "spawn", slow_spawn)
+    custody = HostedLaunchCustody()
+    task = asyncio.ensure_future(custody.spawn(["transport"], session_id="sid-c"))
+    await started.wait()
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0)
+    assert not task.done() and custody.spawned is None
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert custody.spawned is launched
+
+
+# -- creation pinning ---------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX creation pinning")
+def test_a_creation_token_is_pinned_only_for_an_unreaped_child() -> None:
+    from agent_remote_driver.session_host.host_custody import created_start_token
+    from agent_remote_driver.session_host.osutil import process_start_time
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert created_start_token(proc) == process_start_time(proc.pid)
+    finally:
+        proc.kill()
+        proc.wait()
+    # Reaped: the pid may name anything now.
+    assert created_start_token(proc) is None
+    # Not this process's child: never pinned.
+    assert created_start_token(SimpleNamespace(pid=os.getppid())) is None
+
+
+@pytest.mark.parametrize(
+    ("reported_pid", "reported", "created", "pinned"),
+    [
+        (100, None, "born", "born"),
+        (100, "born", "born", "born"),
+        (100, "reused", "born", None),
+        (100, "self", None, "self"),
+        (200, "self", "born", "self"),
+    ],
+    ids=["Host reports none", "Host agrees", "Host disagrees", "no creation token",
+         "Host re-forked"],
+)
+def test_the_creation_token_is_authoritative_for_a_host_the_launcher_created(
+    reported_pid: int, reported: str | None, created: str | None, pinned: str | None,
+) -> None:
+    from agent_remote_driver.session_host.host_custody import pinned_identity
+
+    data = {"pid": reported_pid, "host_process_start_time": reported, "process_group_leader": True}
+    assert pinned_identity(data, 100, created)["host_start"] == pinned
+
+
+# -- the real Host stops its own tree -------------------------------------------
+
+
+@pytest.fixture
+def hosted_workspace(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+    config = workspace / ".copilot-extensions" / "agent-worktrees" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("expose_agent: true\n", encoding="utf-8")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
+    return workspace
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Windows job ends the tree with the Host")
+def test_a_real_host_stops_its_child_when_its_pinned_identity_is_signalled(
+    tmp_path: Any, hosted_workspace: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host.launcher import launch_session_host
+
+    monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 15.0)
+    handle = launch_session_host(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        state_dir=str(tmp_path / "hosts"), cwd=str(hosted_workspace), ready_timeout=15,
+    )
+    try:
+        assert handle.host_start and handle.child_start
+
+        retired = retire_launch(
+            "sid-real", handle.nonce, host=(handle.host_pid, handle.host_start),
+            child=(handle.child_pid, handle.child_start), group_leader=handle.host_group_leader,
+        )
+
+        assert retired.signalled == [handle.host_pid]
+        assert retired.gone, retired.members
+        assert not hosted_cleanup_pending._path("sid-real", handle.nonce).exists()
+    finally:
+        if handle.proc.poll() is None:
+            handle.proc.kill()
+        handle.proc.wait(timeout=10)

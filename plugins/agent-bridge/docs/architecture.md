@@ -1232,6 +1232,43 @@ frontend cannot speak a surviving host's protocol, version-mux leaves that host
 running until its child stops (or until an opt-in stale-host reap bound fires)
 rather than killing the child mid-turn.
 
+### Hosted transport custody
+
+`hosted_transport_launch.py` retires a locally hosted transport (an SSH
+client, a command target or an elevated relay) under one model:
+
+- **One identity source.** The launcher pins the Host's and the direct child's
+  start tokens at the process-creation boundary and carries them through
+  `SpawnedHost`, the index record and the cleanup ledger. A later `/proc` read
+  never becomes authoritative. A token that could not be pinned is `None`, and
+  that process is never signalled.
+- **The owner stops its tree.** The frontend sends one `SIGTERM` to the pinned
+  Host only, through a pidfd or verified Windows handle (or, when a pidfd is
+  unavailable, a token recheck and a single-PID signal). It never signals the
+  child, descendants or a numeric process group, and never escalates to
+  `SIGKILL`. The Host's own `SIGTERM` handler stops its process group and
+  child within a bounded wait; on Windows the kill-on-close job ends the tree.
+- **Tri-state outcomes.** Each member is confirmed gone, awaiting confirmation
+  after a signal, or pending (refused, failed, denied or unreadable). Only
+  confirmed-gone releases anything.
+- **Write-ahead obligation.** A per-launch cleanup-pending entry, keyed by
+  session and launch nonce, is written under an inter-process lease before any
+  signal. Relaunch is refused while an entry is unsettled; an unreadable or
+  busy ledger counts as unsettled.
+- **Conditional retirement.** Only a confirmed-gone launch retires its index
+  record, off the event loop, and only when the record still holds the same
+  launch nonce, Host PID and pinned token. An unreadable index retires nothing.
+- **Cancellation.** A cancelled spawn keeps awaiting the launch until its result
+  is retained, so a retained Host can always be reaped.
+
+Residual limits: a descendant that leaves the Host's process group, or breaks
+away from the Windows job, is invisible to the owner stop; a Host built before
+the owner stop dies by the default `SIGTERM` action and its child follows
+through parent-death signalling or stdin EOF; an orphaned descendant that
+ignores the group `SIGTERM` can outlive the Host's stop, because the frontend
+confirms only the pinned Host and child; on macOS the token recheck and signal
+are not atomic.
+
 ### CodeSpace launch gate
 
 Before a Session Host spawns on a CodeSpace (a fresh start, or a respawn on

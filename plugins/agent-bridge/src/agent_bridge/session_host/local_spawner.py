@@ -48,6 +48,9 @@ class LocalSpawner:
                 local_port=handle.port, host_pid=handle.host_pid, child_pid=handle.child_pid,
                 protocol_version=handle.protocol_version, boundary=self.boundary,
                 nonce=nonce, state_file=handle.state_file, proc=handle.proc, _refresh=None,
+                host_start=getattr(handle, "host_start", None),
+                child_start=getattr(handle, "child_start", None),
+                host_group_leader=getattr(handle, "host_group_leader", False) is True,
             )
             if acquisition_launch is not None:
                 acquisition_launch.retain_host(spawned)

@@ -99,3 +99,13 @@ def test_the_matched_record_is_removed(manager: SessionManager) -> None:
     assert retire_index_record(index, "s1", lambda rec: True) is None
     assert _on_disk(index) is None
 
+
+
+def test_an_unreadable_index_retires_nothing(manager: SessionManager) -> None:
+    index = _index(manager)
+    index.register(_record(1001))
+    # Another generation's cache still names the record; the file does not parse.
+    Path(index._path).write_text("{not json", encoding="utf-8")
+
+    assert retire_index_record(index, "s1", lambda rec: True) is False
+    assert Path(index._path).read_text(encoding="utf-8") == "{not json"
