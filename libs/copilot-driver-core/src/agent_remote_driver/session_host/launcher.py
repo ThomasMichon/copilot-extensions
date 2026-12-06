@@ -732,7 +732,7 @@ async def run_host(
                        lifetime_policy=lifetime_policy)
     websocket = None
     tasks: list[asyncio.Task[Any]] = []
-    uninstall_stop = install_owner_stop(host) if terminate_on_sigterm else None
+    uninstall_stop = install_owner_stop(host, native_child) if terminate_on_sigterm else None
     try:
         bound_port = await host.serve(port=port)
         if ws_port is not None:

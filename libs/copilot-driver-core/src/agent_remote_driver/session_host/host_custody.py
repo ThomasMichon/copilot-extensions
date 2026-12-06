@@ -10,9 +10,10 @@ still held).
 
 The Host owns its child tree. :func:`install_owner_stop` makes a SIGTERM to the
 Host stop that tree through the Host itself -- its process group (it is a
-session leader outside contained test mode) and its own child-termination
-path -- so a frontend never enumerates or signals descendants it cannot pin.
-On Windows the Host's kill-on-close job ends the tree when the Host exits.
+session leader outside contained test mode) and its direct child through the
+retained process object -- so nothing on that path enumerates descendants or
+signals a numeric pid it cannot pin, the Host included. On Windows the Host's
+kill-on-close job ends the tree when the Host exits.
 """
 
 from __future__ import annotations
@@ -51,20 +52,66 @@ def process_start_ticks(pid: int) -> str:
     return ""
 
 
+def _creation_handle(process: Any) -> Any:
+    """The still-open Windows handle ``process`` was created with, or ``None``.
+
+    An ``asyncio`` process reaches it through its transport's ``Popen``,
+    which the transport drops once closed; a closing transport counts as
+    unavailable. ``subprocess.Popen`` and ``WindowsDaemonProcess`` hold it
+    as ``_handle`` until closed.
+    """
+    transport = getattr(process, "_transport", None)
+    if transport is not None:
+        is_closing = getattr(transport, "is_closing", None)
+        if not callable(is_closing) or is_closing():
+            return None
+        process = getattr(transport, "_proc", None)
+    handle = getattr(process, "_handle", None)
+    if not handle or getattr(handle, "closed", False):
+        return None
+    return handle
+
+
+def _handle_birth(handle: Any) -> str:
+    from agent_procutil._daemon_instance_identity import _windows_birth
+
+    return _windows_birth(int(handle))
+
+
+def _windows_created_token(process: Any) -> str | None:
+    """The creation time read through ``process``'s own creation handle.
+
+    The handle keeps the process object alive, so the token cannot name a
+    later process that reused the pid -- unlike a fresh lookup by pid.
+    """
+    handle = _creation_handle(process)
+    if handle is None:
+        return None
+    try:
+        birth = _handle_birth(handle)
+    except (OSError, ValueError, TypeError):
+        return None
+    platform, _, token = birth.partition(":")
+    return token if platform == "windows" and token else None
+
+
 def created_start_token(process: Any) -> str | None:
     """The start token of a process this one just created, or ``None``.
 
-    The token is read first and then confirmed to belong to the created
-    process: on POSIX the pid must still be this process's unreaped child (so
-    it cannot have been reused in between); on Windows the process object
-    holds the creation handle, which keeps the pid from being reused.
+    On Windows the token is read through the creation handle the process
+    object still holds, never by pid; without that handle there is no
+    token. On POSIX the token is read first and then confirmed to belong to
+    the created process: the pid must still be this process's unreaped child
+    (so it cannot have been reused in between).
     """
     pid = getattr(process, "pid", None)
     if type(pid) is not int or pid <= 0:
         return None
+    if sys.platform == "win32":
+        return _windows_created_token(process)
     token = process_start_time(pid)
-    if token is None or sys.platform == "win32":
-        return token
+    if token is None:
+        return None
     waitid = getattr(os, "waitid", None)
     if waitid is None:
         return None
@@ -109,26 +156,42 @@ def is_group_leader() -> bool:
 _OWNER_STOP_BOUND_S = 30.0
 
 
-async def _owner_stop(host: Any) -> None:
+def _kill_retained_child(child: Any) -> None:
+    """Kill the Host's direct child through its retained process object.
+
+    Its unreaped process object pins the pid (``Popen`` skips the signal once
+    the child is reaped), unlike a numeric pid read now.
+    """
+    if child is None or getattr(child, "returncode", None) is not None:
+        return
+    kill = getattr(child, "kill", None)
+    if callable(kill):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            kill()
+
+
+async def _owner_stop(host: Any, child: Any) -> None:
+    # Never the Host's census-based child reap (its descendant walk signals
+    # numeric pids that may have been reused): the group and the retained
+    # child object are the whole tree this stop may reach.
     if sys.platform != "win32" and is_group_leader():
         # The whole tree the Host started, including descendants its child
         # orphaned; the Host's own handler ignores the copy it receives.
         with contextlib.suppress(OSError):
             os.killpg(0, signal.SIGTERM)
+    _kill_retained_child(child)
     try:
-        await asyncio.wait_for(
-            asyncio.shield(host._self_reap("stop requested by the Host's owner")),
-            _OWNER_STOP_BOUND_S,
-        )
+        await asyncio.wait_for(asyncio.shield(host.close()), _OWNER_STOP_BOUND_S)
     except Exception:
         os._exit(128 + signal.SIGTERM)
 
 
-def install_owner_stop(host: Any) -> Callable[[], None]:
+def install_owner_stop(host: Any, child: Any) -> Callable[[], None]:
     """Stop ``host``'s child tree, then the Host, when it receives SIGTERM.
 
-    Returns the function that removes the handler. A no-op on Windows, where
-    the Host's kill-on-close job already ends the tree with the Host.
+    ``child`` is the process object the Host created its child with. Returns
+    the function that removes the handler. A no-op on Windows, where the
+    Host's kill-on-close job already ends the tree with the Host.
     """
     if sys.platform == "win32":
         return lambda: None
@@ -137,7 +200,7 @@ def install_owner_stop(host: Any) -> Callable[[], None]:
 
     def on_sigterm() -> None:
         if not stopping:
-            stopping.append(loop.create_task(_owner_stop(host)))
+            stopping.append(loop.create_task(_owner_stop(host, child)))
 
     try:
         loop.add_signal_handler(signal.SIGTERM, on_sigterm)
