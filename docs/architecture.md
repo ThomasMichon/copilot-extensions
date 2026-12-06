@@ -7,7 +7,7 @@ harness or a future-feature catalog. New adopters can start with
 path. Exact commands and schemas remain owned by the linked components.
 
 Command routing is currently mixed. For the source-backed inventory of owner
-calls, client-side writes and pass-throughs see the [command ownership audit](../efforts/active/agent-worktrees-authoritative-daemon/command-ownership-audit.md).
+calls, client-side writes and pass-throughs see the [command ownership audit](https://github.com/ThomasMichon/copilot-extensions/blob/dev/efforts/active/agent-worktrees-authoritative-daemon/command-ownership-audit.md).
 The [binding command pattern](patterns/runtime-agent-plugin.md#command-transaction-ownership)
 is the migration target, not a claim that every installed CLI already follows it.
 

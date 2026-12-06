@@ -431,26 +431,24 @@ head-scheme/publication-flow and refusal matrix on Linux and Windows. Use this
 exhaustive mode when changing replay authorization or its publication adapters;
 unrelated PRs and ordinary promotion runs do not pay the matrix cost.
 
-The Worktrees step scopes the unchanged selector through `PYTEST_ADDOPTS`.
-This lets the contained runner keep its ordinary 25-file sequential groups,
-rather than expanding the whole filtered test inventory into one Windows
-command. Every original file and pytest keyword remains in scope. The
+On Windows, the contained runner applies its ordinary file-group limits to
+keyword and guard filters. Other platforms keep their single filtered collection,
+and exact-node selections retain their complete admission cohort on every platform.
+The Worktrees step keeps its explicit keyword selector and 25-file Windows groups,
+rather than expanding the whole inventory into one Windows command.
+Every original file and pytest keyword remains in scope. The
 1,800-second sub-suite and plugin budgets and 35-minute job limit do not grow.
-The selector is step-local, so the subsequent native frontend packet remains
-unfiltered.
+The subsequent native frontend packet remains unfiltered.
 
 From a PowerShell repository-root shell:
 
 ```powershell
 $priorExhaustive = $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE
-$priorOptions = $env:PYTEST_ADDOPTS
 try {
     $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE = '1'
-    $env:PYTEST_ADDOPTS = '-k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation"'
-    .\tools\run-tests.ps1 agent-worktrees --allow-explicit-tiers --max-files-per-sub-suite 25 --subsuite-timeout 1800 --plugin-timeout 1800
+    .\tools\run-tests.ps1 agent-worktrees -k "owned_pr_rebase or pr_recovery or pr_break_glass or pr_rewrite or pr_publication_state or pr_publish_stale_tip or pr_partial_publish_guard or pr_source_binding or pr_fork_source or pr_review_reconciliation or pr_creation_review or pr_review_destination or pr_review_receipts or pr_creation_reconcile or pr_legacy_admission or github_head_reconciliation" --allow-explicit-tiers --max-files-per-sub-suite 25 --subsuite-timeout 1800 --plugin-timeout 1800
 } finally {
     $env:AGENT_WORKTREES_PR_REBASE_EXHAUSTIVE = $priorExhaustive
-    $env:PYTEST_ADDOPTS = $priorOptions
 }
 .\tools\run-tests.ps1 agent-pull-requests --test-file tests/test_native_cli.py --test-file tests/test_native_foreign_source.py --allow-explicit-tiers --timeout 300 --plugin-timeout 900 --max-files-per-sub-suite 1
 ```

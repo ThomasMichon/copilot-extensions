@@ -573,8 +573,10 @@ def run_plugin(
             )
     if test_files and prepare_only:
         raise ValueError("--test-file cannot be combined with --prepare-only")
+    # Keep exact cohorts atomic and avoid extra filtered process starts on POSIX.
     groups = _test_file_groups(
-        name, max_files_per_subsuite, filtered=bool(guards or kexpr or selection),
+        name, max_files_per_subsuite,
+        filtered=selection is not None or (sys.platform != "win32" and bool(guards or kexpr)),
         test_files=test_files,
     )
     plan = (
