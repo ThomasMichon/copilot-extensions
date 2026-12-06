@@ -22,7 +22,7 @@ from typing import Any, Literal
 
 __all__ = [
     "SessionLaunchLock", "deadline_scope", "detached_context", "end_lock_scope",
-    "launch_lock_held", "launch_lock_scope",
+    "launch_lock_epoch", "launch_lock_held", "launch_lock_scope",
 ]
 
 _HELD: contextvars.ContextVar[frozenset[object]] = contextvars.ContextVar(
@@ -36,9 +36,11 @@ class SessionLaunchLock(asyncio.Lock):
     def __init__(self) -> None:
         super().__init__()
         self._token: object | None = None
+        self.generation = 0
 
     async def acquire(self) -> Literal[True]:
         await super().acquire()
+        self.generation += 1
         token = self._token = object()
         _HELD.set(_HELD.get() | {token})
         return True
@@ -74,6 +76,23 @@ def detached_context() -> contextvars.Context:
     ctx = contextvars.copy_context()
     ctx.run(_HELD.set, frozenset())
     return ctx
+
+
+def launch_lock_epoch(session: Any) -> int | None:
+    """How many operations have held ``session``'s launch lock, if that is settled.
+
+    ``None`` while another operation holds it (that holder's later effects
+    would not show in the count) or when the lock does not count holders.
+    A later reading of exactly one more is proof that only one operation --
+    the reader's own -- has held the lock in between.
+    """
+    lock = getattr(session, "_lifecycle_lock", None)
+    generation = getattr(lock, "generation", None)
+    if lock is None or not isinstance(generation, int):
+        return None
+    if lock.locked() and not launch_lock_held(session):
+        return None
+    return generation
 
 
 def launch_lock_held(session: Any) -> bool:

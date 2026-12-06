@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from .session_host_launch_fence import LaunchFencePendingError
 from .session_manager import SessionBusyError, log
 from .session_status import SessionStatus
 
@@ -86,10 +87,18 @@ class _SessionMonitoringMixin:
             # already holds the lock.
             if session._lifecycle_lock.locked():
                 continue
-            if await self._reattach_or_note_failure(
-                rec, session, keep=keep,
-                codespace_availability=codespace_availability, now=now,
-            ):
+            try:
+                reattached = await self._reattach_or_note_failure(
+                    rec, session, keep=keep,
+                    codespace_availability=codespace_availability, now=now,
+                )
+            except LaunchFencePendingError as exc:
+                # A refused reap of a child found dead is no failed attach: the
+                # launch keeps its record for a later pass, uncounted toward
+                # dormancy or backoff.
+                log.warning("Session %s Host reap is pending: %s", rec.session_id, exc)
+                continue
+            if reattached:
                 recovered += 1
         if recovered:
             log.info("Recovered %d disconnected host-backed session(s)", recovered)

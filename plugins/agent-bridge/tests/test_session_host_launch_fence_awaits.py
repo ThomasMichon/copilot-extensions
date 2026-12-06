@@ -1111,7 +1111,10 @@ async def test_unconfirmed_exit_keeps_the_retiring_record(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("outcome", "released"),
-    [("confirmed", True), ("replaced", False), ("reacquired", False), ("unconfirmed", False)],
+    [
+        ("confirmed", True), ("replaced", False), ("relocked", False),
+        ("new-session", False), ("marked", False), ("busy", False), ("unconfirmed", False),
+    ],
 )
 async def test_a_background_reap_settles_only_the_retired_launch(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, outcome: str, released: bool,
@@ -1119,11 +1122,14 @@ async def test_a_background_reap_settles_only_the_retired_launch(
     """4819015270: a confirmed far-side exit releases the retired launch's targets.
 
     The release runs under the session lock and one launch fence after the far
-    side confirms exit, so a launch indexed meanwhile, or targets re-acquired
-    for a new launch, keep their ownership; an unconfirmed exit keeps them held.
+    side confirms exit. A launch indexed meanwhile, another operation holding
+    the session lock (one that may have taken the targets), a new session
+    object, a launch-pending marker set since, or a retirement decided while
+    another operation held the lock all keep the targets held, as does an
+    unconfirmed exit.
     """
     manager = session_manager
-    session = _session(manager, SpawnTarget(type="codespace", project="p", cwd="/w"))
+    session = _session(manager, SpawnTarget(type="codespace", project="p", cwd="/w", container={}))
     old = _record(boundary="codespace")
     manager._host_index.register(old)
     releases: list[str] = []
@@ -1133,13 +1139,34 @@ async def test_a_background_reap_settles_only_the_retired_launch(
     async def far_side(*_args: object) -> bool:
         if outcome == "replaced":
             manager._host_index.register(_record("replacement", boundary="codespace"))
-        elif outcome == "reacquired":
+        elif outcome == "relocked":
+            async with session._lifecycle_lock:
+                pass
+        elif outcome == "new-session":
+            from agent_bridge.session_manager import Session
+
+            manager._sessions["s1"] = Session("s1", "one", session.target, "codespace:p")
+        elif outcome == "marked":
             manager._set_container_launch_pending("s1", True)
         return outcome != "unconfirmed"
 
     monkeypatch.setattr(manager, "_remote_reap_far_side", far_side)
-    async with launch_lock_scope(session):
+    if outcome == "busy":
+        held, done = asyncio.Event(), asyncio.Event()
+
+        async def other_operation() -> None:
+            async with session._lifecycle_lock:
+                held.set()
+                await done.wait()
+
+        other = asyncio.create_task(other_operation())
+        await held.wait()
         manager._reap_host_record(old, "test")
+        done.set()
+        await other
+    else:
+        async with launch_lock_scope(session):
+            manager._reap_host_record(old, "test")
     tasks = list(manager._remote_reap_tasks)
     assert tasks
     await asyncio.gather(*tasks)
@@ -1173,6 +1200,34 @@ async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
     with pytest.raises(LaunchFencePendingError):
         await manager.resume_session("s1")
     fire.check()
+    assert calls.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reap_is_no_failed_liveness_reattach(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """4819015371: the liveness pass keeps a refused reap out of failure accounting.
+
+    The refusal is pending, not a failed attach: it is neither counted toward
+    dormancy (which can stop the session, landing on the replacement) nor
+    allowed to abort the pass for the remaining sessions.
+    """
+    manager = session_manager
+    target = SpawnTarget(type="local", project="p", cwd=str(tmp_path))
+    session, old, fire, calls = _setup(manager, monkeypatch, "superseded", "local", target=target)
+    manager._host_index.register(replace(old, created_at=time.time()))
+    session.status = SessionStatus.IDLE
+    session.background_recovery_enabled = True
+    session.event_log = MagicMock()
+    monkeypatch.setattr(manager, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(manager, "_rec_child_alive", lambda _rec: True)
+    _reattach_mocks(monkeypatch, fire, raise_after=False)
+    noted = AsyncMock()
+    monkeypatch.setattr(manager, "_note_disconnected_reattach_failure", noted)
+    assert await manager.recover_disconnected_hosts() == 0
+    fire.check()
+    noted.assert_not_awaited()
     assert calls.calls == []
 
 

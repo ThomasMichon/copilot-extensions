@@ -1309,9 +1309,12 @@ with five rules:
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
    session id alone. A background far-side reap settles them after confirmed
-   exit under the session lock and a fresh fence, and only while the retirement
-   token it was scheduled with is still current, so a replacement that
-   acquired them meanwhile keeps them.
+   exit under the session lock and a fresh fence. It is admitted only while
+   nothing can have taken them since the retirement: the same session object,
+   no other operation has held the session lock (the lock counts acquisitions,
+   and the settle's own hold must be the only one since), no launch-pending
+   marker set since, and no launch indexed. Otherwise the targets stay held
+   until the session's stop or end, so a replacement keeps them.
 5. **Durable intent before irreversible effects.** A local reap first commits a
    `retiring` marker on the record, then signals, and retires the record only
    once exit is confirmed. A record already marked `retiring` (a retry) is
@@ -1325,7 +1328,9 @@ A lock timeout, an unreadable index, a failed flush or a different launch raises
 record, its handles and its target ownership are left as they are, and the
 launch indexed now is never adopted. A refusal is never an ordinary failed
 attach: reattach re-raises it, so resume fails instead of starting another
-child beside the retained record, and startup recovery holds the record. Under the fence, handles are only detached
+child beside the retained record, startup recovery holds the record, and the
+liveness pass leaves it pending without counting it toward dormancy. Under the
+fence, handles are only detached
 (a pure in-memory swap); process and relay teardown, including relay cleanup's
 `/proc` scans, runs after the index lock is released.
 

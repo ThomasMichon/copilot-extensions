@@ -45,7 +45,9 @@ makes that interleaving impossible:
    recovery pass. A launch's target locks and launch-pending marker are
    released only by the fenced retirement of a confirmed-exited launch (for
    a background remote reap: once the far side confirms exit, under the
-   session lock and only while no newer launch took those targets).
+   session lock, and only while the session object, its lock's acquisition
+   count and its launch-pending marker show no operation since the
+   retirement could have taken those targets).
 
 Anything that cannot complete the fence raises
 :class:`LaunchFencePendingError`, which never adopts the launch indexed now and

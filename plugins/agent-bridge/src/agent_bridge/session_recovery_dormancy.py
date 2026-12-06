@@ -179,17 +179,10 @@ class _RecoveryDormancyMixin:
                 retry_at = self._disconnected_reattach_retry_at.get(rec.session_id)
                 if retry_at is not None and now < retry_at:
                     return False
-                from .session_host_launch_fence import LaunchFencePendingError
-
-                try:
-                    reattach_ok = await self._reattach_one(
-                        rec, session, new_status=keep,
-                        send_resume=getattr(rec, "resume_on_reattach", False),
-                    )
-                except LaunchFencePendingError as exc:
-                    # A refused reap of a dead child: retained, retried later.
-                    log.warning("Session %s reattach pending: %s", rec.session_id, exc)
-                    reattach_ok = False
+                reattach_ok = await self._reattach_one(
+                    rec, session, new_status=keep,
+                    send_resume=getattr(rec, "resume_on_reattach", False),
+                )
         if reattach_ok:
             self._remote_recovery_inconclusive.discard(rec.session_id)
             self._remote_recovery_skipped.discard(rec.session_id)
