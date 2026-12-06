@@ -102,9 +102,10 @@ fails. It never guesses machine scoping from package gates.
 
 ## Inert automatic-update ownership primitive
 
-`automatic_update_ownership.py` provides an optional policy reader and an
-unacquired shared `zdd.cutover_lock.CutoverLock`; existing update and scheduler entrypoints
-do not use them yet. Reading a policy never enrolls, retires or updates anything.
+`agent_machines.automatic_update_ownership` provides an optional policy reader
+and an unacquired shared `zdd.cutover_lock.CutoverLock`; existing update and
+scheduler entrypoints do not use them yet. Reading a policy never enrolls,
+retires or updates anything.
 There is no dependency on an installed or running Manager.
 
 The policy is `automatic-updates.json` under `WORKTREE_MANAGER_ROOT`, or
@@ -120,6 +121,8 @@ duplicate, malformed or unreadable fields/files are refused, not treated as an
 absent policy. A dangling policy link or ancestor is also refused; absence
 beneath a valid linked root preserves standalone interpretation. A disabled policy's
 refusal applies only to automatic requests, not explicit updates.
+The `hands_off_suite` observation describes legacy dispatch ownership, not
+permission for an individual manual request; `refusal(automatic=...)` owns that decision.
 
 Consumers can acquire the transaction guard beneath that same policy root at
 `automatic-updates/update-transaction/zdd-cutover.lock`. Constructing it performs

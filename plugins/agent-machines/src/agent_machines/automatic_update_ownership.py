@@ -41,6 +41,10 @@ class UpdateOwnership:
 
     @property
     def hands_off_suite(self) -> bool:
+        """Leave legacy suite dispatch to the declared policy, not manual admission.
+
+        Use refusal(automatic=...) to decide whether an individual request is allowed.
+        """
         return self.state in {"manager", "external", "disabled"}
 
     def refusal(self, *, automatic: bool = False) -> str | None:
