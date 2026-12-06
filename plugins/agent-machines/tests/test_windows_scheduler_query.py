@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
@@ -13,7 +14,10 @@ from agent_procutil import no_window_kwargs
 
 from agent_machines import fleet_update_tasks, self_update_tasks
 from agent_machines.self_update_state import TIER_SPECS
-from agent_machines.windows_scheduler_query import windows_task_query_script
+from agent_machines.windows_scheduler_query import (
+    windows_task_lookup_script,
+    windows_task_query_script,
+)
 
 from ._scheduler_safety_helpers import powershell_task_provider
 
@@ -26,10 +30,11 @@ def powershell() -> str:
     return host
 
 
-def run_query(host: str, provider: str, task_name: str) -> subprocess.CompletedProcess[str]:
-    script = windows_task_query_script(
-        task_name, ambiguity_error="multiple same-name tasks aren't supported",
-    )
+def run_query(
+    host: str, provider: str, task_name: str, *,
+    ambiguity_error: str = "multiple same-name tasks aren't supported",
+) -> subprocess.CompletedProcess[str]:
+    script = windows_task_query_script(task_name, ambiguity_error=ambiguity_error)
     return subprocess.run(
         [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", provider + script],
         capture_output=True, text=True, timeout=10, **no_window_kwargs(),
@@ -102,12 +107,39 @@ def test_query_reports_actual_trigger_kind_and_cadence(
     assert evidence["trigger_value"] == expected_value
 
 
+@pytest.mark.parametrize("name", [
+    "Example's task", "Example\u2018s task", "Example\u2019s task",
+    "Example\u201as task", "Example\u201bs task", "Example\u2018's\u2019 task",
+])
 def test_query_quotes_the_named_identity_without_enumeration(
-    tmp_path: Path, powershell: str,
+    tmp_path: Path, powershell: str, name: str,
 ) -> None:
     result = run_query(
-        powershell, powershell_task_provider(fleet_update_tasks, tmp_path), "Example's task",
+        powershell, powershell_task_provider(fleet_update_tasks, tmp_path), name,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stderr == "queried=Example's task\n"
+    assert result.stderr == f"queried={name}\n"
     assert json.loads(result.stdout)["present"] is True
+
+
+@pytest.mark.parametrize("compiler", [windows_task_lookup_script, windows_task_query_script])
+@pytest.mark.parametrize("name", [
+    "", "Example*", "Example?", "Example[0]", "Example]", "Example`Other",
+])
+def test_query_refuses_empty_or_wildcard_identities(
+    name: str, compiler: Callable[..., str],
+) -> None:
+    with pytest.raises(ValueError, match="nonempty literal without wildcard syntax"):
+        compiler(name, ambiguity_error="multiple same-name tasks")
+
+
+def test_query_preserves_typographic_quotes_in_ambiguity_errors(
+    tmp_path: Path, powershell: str,
+) -> None:
+    message = "multiple same-name tasks aren\u2019t supported"
+    result = run_query(
+        powershell, powershell_task_provider(fleet_update_tasks, tmp_path, case="ambiguous"),
+        "Example task", ambiguity_error=message,
+    )
+    assert result.returncode != 0
+    assert message in result.stderr

@@ -1,13 +1,22 @@
-"""Read-only Scheduled Task evidence shared by the independent scheduler owners."""
+"""Compile read-only Scheduled Task evidence for literal named identities.
+
+Empty names and PowerShell wildcard syntax are rejected before execution.
+"""
 
 from __future__ import annotations
 
+from base64 import b64encode
+
 
 def _ps_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    # PowerShell also recognizes typographic apostrophes as string delimiters.
+    encoded = b64encode(value.encode("utf-8")).decode("ascii")
+    return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"
 
 
 def windows_task_lookup_script(task_name: str, *, ambiguity_error: str) -> str:
+    if not task_name or any(character in task_name for character in "*?[]`"):
+        raise ValueError("Scheduled Task name must be a nonempty literal without wildcard syntax")
     return f"""
 if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{
   throw 'ScheduledTasks cmdlets are unavailable'
