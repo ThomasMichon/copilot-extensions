@@ -38,7 +38,7 @@ from .session_lifecycle_cli import (
     _agent_worktrees_launch_prefix,
 )
 from .spawn_target import PluginRef as PluginRef, SpawnTarget as SpawnTarget
-from .ssh_auth_hooks import RELAY_HOOK_NAME as RELAY_HOOK_NAME, Hosted, plan_auth_hooks
+from .ssh_auth_hooks import RELAY_HOOK_NAME as RELAY_HOOK_NAME, plan_auth_hooks
 from .windows_ssh_launch import (
     _WINDOWS_INLINE_COMMAND_LIMIT as _WINDOWS_INLINE_COMMAND_LIMIT,
     _WINDOWS_SSH_SHELLS,
@@ -886,8 +886,6 @@ async def prepare_ssh_launch(
     tracker: ConnectTracker | None = None,
     connect_timeout: float | None = None,
     session_id: str = "",
-    hosted: bool = False,
-    relay_remote_port: int | None = None,
 ) -> tuple[Any, str, list[str]]:
     """Prepare a remote Copilot ACP launch over SSH without opening its channel.
 
@@ -895,11 +893,7 @@ async def prepare_ssh_launch(
     ConnectionManager, the remote launch command and the live auth-hook ``-R``
     forwards. Auth hooks are applied (forwards to the master connection, env
     into the remote command, local liveness checked first); ssh-manager's base
-    args carry the SSH hardening. ``hosted`` plans a Session-Host-owned launch
-    (see :mod:`agent_bridge.ssh_auth_hooks`): the credential relay's remote
-    port is ``relay_remote_port`` (the session's pin; default: the live port)
-    and the env is computed for the remote command without being merged into
-    ``target.env``. With ``connect_timeout`` the SSH connect
+    args carry the SSH hardening. With ``connect_timeout`` the SSH connect
     (stage SSH_TO_TARGET) retries with backoff until the deadline; without it,
     one fast attempt is made. ``tracker`` records per-stage checkpoints.
     """
@@ -919,16 +913,15 @@ async def prepare_ssh_launch(
         host=target.host,
         tracker=tracker,
         port_alive=_check_port_alive,
-        hosted=Hosted(
-            dict(target.env), _is_windows_ssh_shell(target), relay_remote_port,
-        ) if hosted else None,
     )
     port_forwards = hooks.forwards
+    auth_env = hooks.env
 
-    # Merge auth env into target env (auth hooks have lowest precedence). A
-    # hosted launch keeps its complete env in the plan instead.
-    if not hosted and hooks.env:
-        target.env = {**hooks.env, **target.env}
+    # Merge auth env into target env (auth hooks have lowest precedence)
+    if auth_env:
+        merged = dict(auth_env)
+        merged.update(target.env)
+        target.env = merged
 
     manager = get_default_manager()
     source = SSHProfileSource(host_alias=target.host)
@@ -1049,13 +1042,12 @@ async def prepare_ssh_launch(
             ) from exc
 
     await require_target_hosting(target)
-    from dataclasses import replace
-
-    launch_target = replace(target, env=hooks.env) if hosted else target
+    launch_target = target
     if target.static_plugin_args is not None and not target.elevated:
+        from dataclasses import replace
         from .ssh_plugin_preparation import prepare_ssh_plugins
 
-        environment = {**launch_target.env, **plan_environment}
+        environment = {**target.env, **plan_environment}
         if target.copilot_path and (
             not target.project or (target.explicit_cwd and not target.native_resume_id)
         ):
@@ -1063,9 +1055,7 @@ async def prepare_ssh_launch(
         with tracker.stage(ConnectStage.TARGET_BINSTUB, "prepare receiver repository plugins"):
             replacement = await prepare_ssh_plugins(target, manager, environment=environment)
         if replacement is not None:
-            launch_target = replace(
-                launch_target, copilot_args=_prepared_plugin_args(target, replacement),
-            )
+            launch_target = replace(target, copilot_args=_prepared_plugin_args(target, replacement))
 
     # Stages 5-7 happen remotely inside the binstub; the device breadcrumb
     # (in the remote command) is the on-device proof of arrival.
