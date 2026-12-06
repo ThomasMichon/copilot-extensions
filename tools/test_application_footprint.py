@@ -448,6 +448,49 @@ def test_frozen_preparation_discards_its_output_only_when_published_applications
 
 
 @pytest.mark.parametrize("published", [False, True])
+def test_frozen_roster_refusal_discards_the_created_output_for_published_applications(
+    tmp_path: Path, frozen_repo: tuple[Path, str, str], published: bool,
+) -> None:
+    repository, dev, commit = frozen_repo
+    output = tmp_path / "prepared"
+    with pytest.raises(ValueError, match="Invalid frozen application roster"):
+        footprint.prepare_frozen(
+            repository, commit, dev, dev, output, uv="fixture-uv", deadline=time.monotonic() + 60,
+            components=("worktree-manager", "worktree-manager"), published_applications=published,
+        )
+    assert output.exists() is not published
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_unconfirmed_native_cleanup_keeps_the_failed_output_and_its_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chained: bool,
+) -> None:
+    import source_preparation_process as processes
+
+    class Unsettled(Exception):
+        pass
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("an unsettled preparation output must not be removed")
+
+    output = tmp_path / "prepared"
+    output.mkdir()
+    (output / "worker-output.txt").write_text("may still be written")
+    monkeypatch.setattr(
+        processes, "procutil_module",
+        lambda _name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=forbidden),
+    )
+    cleanup = Unsettled("cleanup unconfirmed")
+    with pytest.raises(Exception) as caught:
+        with processes.discard_on_failure(output, enabled=True):
+            if chained:
+                raise ValueError("preparation failed") from cleanup
+            raise cleanup
+    assert caught.value is cleanup or caught.value.__cause__ is cleanup
+    assert (output / "worker-output.txt").exists()
+
+
+@pytest.mark.parametrize("published", [False, True])
 def test_export_failure_discards_the_prepared_output_only_for_published_applications(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
 ) -> None:
@@ -475,8 +518,13 @@ def test_incomplete_discard_of_a_failed_output_is_reported_with_its_cause(
 
     output = tmp_path / "prepared"
     output.mkdir()
+
+    class Unsettled(Exception):
+        pass
+
     monkeypatch.setattr(
-        processes, "procutil_module", lambda name: SimpleNamespace(remove_scratch=lambda *a, **k: False),
+        processes, "procutil_module",
+        lambda name: SimpleNamespace(OwnedCleanupError=Unsettled, remove_scratch=lambda *a, **k: False),
     )
     with pytest.raises(OSError, match="remains at") as error:
         with processes.discard_on_failure(output, enabled=True):
