@@ -10,7 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from worktree_manager import harness_onboarding as onboarding
-from worktree_manager import application_footprints, bootstrap_harness, harness_state, runtime_identity
+from worktree_manager import (
+    application_footprints, bootstrap_harness, harness_state, registered_suite, runtime_identity,
+)
 
 
 class NonpersistingWriter(ModuleType):
@@ -148,12 +150,12 @@ class BindingTest(unittest.TestCase):
                         patch.object(onboarding, "__file__", str(tmp / "harness_onboarding.py")), \
                         patch.object(application_footprints, "_selector_path", return_value=selector_path), \
                         patch.object(runtime_identity, "running_application_slot", return_value=slot), \
-                        patch.object(onboarding.boot, "_anchor", side_effect=lambda path: path), \
-                        patch.object(onboarding.boot, "_git", side_effect=git), \
+                        patch.object(bootstrap_harness, "_anchor", side_effect=lambda path: path), \
+                        patch.object(bootstrap_harness, "_git", side_effect=git), \
                         patch.object(onboarding, "_asset", return_value=ModuleType("writer")), \
-                        patch.object(onboarding.registered_suite, "registrations", return_value=("control", {})), \
-                        patch.object(onboarding.registered_suite, "required_applications", return_value=roster), \
-                        patch.object(onboarding.registered_suite, "registered_plan", return_value=[]), \
+                        patch.object(registered_suite, "registrations", return_value=("control", {})), \
+                        patch.object(registered_suite, "required_applications", return_value=roster), \
+                        patch.object(registered_suite, "registered_plan", return_value=[]), \
                         patch.object(onboarding, "install_prepared", return_value=0), \
                         patch.object(subprocess, "run", side_effect=run):
                     code = onboarding.main([
