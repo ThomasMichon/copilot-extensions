@@ -64,7 +64,8 @@ def tracked_pr_slug(
         parts = urlsplit(url)
     except ValueError:
         return None
-    path = parts.path.rstrip("/")
+    # One optional trailing slash; any other empty segment is refused below.
+    path = parts.path[:-1] if parts.path.endswith("/") else parts.path
     # The effective provider picks the one URL grammar it accepts: an Azure
     # DevOps path never names a GitHub/Gitea PR, nor the reverse.
     kind = (getattr(pr, "provider", "") or provider or "").strip()
@@ -118,34 +119,24 @@ class _VerifiedTargetProvider:
     def get_pull(self, repo: str, number: int, **kwargs: Any) -> Any:
         pull = self._provider.get_pull(repo, number, **kwargs)
         project, _, name = repo.partition("/")
-        observed = (
-            str(getattr(pull, "target_project", "") or ""),
-            str(getattr(pull, "target_repository", "") or ""),
+        # A URL addresses the project and repository by name or by ID, as
+        # native observation's ``validate_target`` accepts.
+        projects, repositories = (
+            {str(getattr(pull, f"target_{field}{suffix}", "") or "").casefold() for suffix in ("", "_id")} - {""}
+            for field in ("project", "repository")
         )
-        if not all(observed) or (observed[0].casefold(), observed[1].casefold()) != (
-            project.casefold(), name.casefold(),
-        ):
+        if project.casefold() not in projects or name.casefold() not in repositories:
             raise RuntimeError("provider response does not name the tracked PR's repository")
         return pull
 
-    def _verify(self, repo: str, number: int, kwargs: dict[str, Any]) -> None:
-        self.get_pull(repo, number, api_base=kwargs.get("api_base", ""), token=kwargs.get("token"))
-
+    # Native observation validates the target in its own response; the plain
+    # ``az repos pr show`` snapshot does so on request, from the same response
+    # it builds the snapshot from -- one provider read either way.
     def get_snapshot(self, repo: str, number: int, **kwargs: Any) -> Any:
-        # A plain snapshot carries no repository: prove the target first.
-        self._verify(repo, number, kwargs)
-        return self._provider.get_snapshot(repo, number, **kwargs)
+        return self._provider.get_snapshot(repo, number, verify_target=True, **kwargs)
 
-    def get_configured_snapshot(
-        self, repo: str, number: int, *, observation: Any = None, **kwargs: Any,
-    ) -> Any:
-        # Native observation (the default) validates the target in its own
-        # response; with it disabled the provider returns a bare snapshot.
-        if observation is not None and not getattr(observation, "enabled", True):
-            self._verify(repo, number, kwargs)
-        return self._provider.get_configured_snapshot(
-            repo, number, observation=observation, **kwargs,
-        )
+    def get_configured_snapshot(self, repo: str, number: int, **kwargs: Any) -> Any:
+        return self._provider.get_configured_snapshot(repo, number, verify_target=True, **kwargs)
 
 
 def require_verified_target(provider: Any, pr: tracking.PRRecord, fallback: str = "") -> Any:

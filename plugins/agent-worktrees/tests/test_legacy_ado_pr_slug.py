@@ -10,7 +10,9 @@ from typing import Any
 import pytest
 
 from agent_worktrees import config as cfg, obligations, pr_ops, tracking
-from agent_worktrees.finalize_open_pr_gate import assert_no_live_pr, one_read_per_pr, pull_for
+from agent_worktrees.finalize_open_pr_gate import (
+    assert_no_live_pr, one_read_per_pr, pull_for, trusted_target,
+)
 from agent_worktrees.pr_reconcile import (
     UNTRUSTED_LIVE_TARGET, live_target_repo, require_verified_target, tracked_pr_slug,
 )
@@ -85,6 +87,7 @@ def test_the_effective_provider_selects_the_url_grammar() -> None:
 def test_only_the_url_path_names_the_pr() -> None:
     assert tracked_pr_slug(_pr(url=f"{_VS}?_a=files&id=9#/pullrequest/9"), "repo") == "Proj/repo"
     assert tracked_pr_slug(_pr(url=f"{_VS}/"), "repo") == "Proj/repo"
+    assert tracked_pr_slug(_pr(url=f"{_VS}//"), "repo") is None
     hidden = f"{_ORG}/Proj/_git/repo/pullrequest/9?next=/pullrequest/7"
     assert tracked_pr_slug(_pr(url=hidden), "repo") is None
 
@@ -109,6 +112,20 @@ def test_untrusted_url_reports_no_live_evidence_without_a_provider_read(
     assert result == {"live_error": UNTRUSTED_LIVE_TARGET}
 
 
+@pytest.mark.parametrize(("tracked", "endpoint", "trusted"), [
+    (_VS, "https://dev.azure.com/org", True),
+    ("https://dev.azure.com/ORG/Proj/_git/repo/pullrequest/7", _ORG, True),
+    (_VS, "https://dev.azure.com/other", False),
+    ("https://dev.azure.com/org/Proj/_git/repo/pullrequest/7", "https://other.visualstudio.com", False),
+    (_VS, "https://dev.azure.com", False),  # a host-only endpoint names no organization
+    (_VS, "https://dev.azure.com/", False),
+])
+def test_ado_trust_compares_organizations_across_host_forms(
+    tracked: str, endpoint: str, trusted: bool,
+) -> None:
+    assert bool(trusted_target(_pr(repo="repo", url=tracked), _prcfg(endpoint))) is trusted
+
+
 def _az_show(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> None:
     def run_cli(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
@@ -122,29 +139,42 @@ def test_ado_get_pull_reports_the_response_repository(monkeypatch: pytest.Monkey
     _az_show(monkeypatch, {"status": "completed", "repository": target})
     pull = provider.get_pull("Proj/repo", 7, api_base=_ORG)
     assert (pull.target_project, pull.target_repository) == ("Proj", "repo")
+    by_id = {"name": "repo", "id": "R1", "project": {"name": "Proj", "id": "P1"}}
+    _az_show(monkeypatch, {"status": "completed", "repository": by_id})
+    pull = provider.get_pull("P1/R1", 7, api_base=_ORG)
+    assert (pull.target_project_id, pull.target_repository_id) == ("P1", "R1")
     _az_show(monkeypatch, {"status": "completed", "repository": {"name": 3}})
     with pytest.raises(ProviderError):
         provider.get_pull("Proj/repo", 7, api_base=_ORG)
 
 
-@pytest.mark.parametrize(("project", "name", "trusted"), [
-    ("proj", "REPO", True), ("Proj", "other", False), ("Other", "repo", False), ("", "", False),
+@pytest.mark.parametrize(("url", "project", "name", "trusted"), [
+    (_VS, "proj", "REPO", True), (_VS, "Proj", "other", False), (_VS, "Other", "repo", False),
+    (_VS, "", "", False),
+    # A URL can name the project and repository by ID, as live status accepts.
+    (f"{_ORG}/P1/_git/R1/pullrequest/7", "Proj", "repo", True),
+    (f"{_ORG}/P2/_git/R1/pullrequest/7", "Proj", "repo", False),
 ])
 def test_a_url_derived_read_requires_the_response_to_name_its_repository(
-    project: str, name: str, trusted: bool,
+    url: str, project: str, name: str, trusted: bool,
 ) -> None:
     class Provider:
         name = "azure-devops"
 
         def get_pull(self, repo: str, number: int, **kwargs: Any) -> PullResult:
-            return PullResult(number=number, target_project=project, target_repository=name)
+            return PullResult(
+                number=number, target_project=project, target_repository=name,
+                target_project_id="P1" if project else "", target_repository_id="R1" if name else "",
+            )
 
-    guarded = require_verified_target(Provider(), _pr(repo="repo", url=_VS))
+    slug = tracked_pr_slug(_pr(url=url), "repo")
+    assert slug is not None
+    guarded = require_verified_target(Provider(), _pr(repo="repo", url=url))
     if trusted:
-        assert guarded.get_pull("Proj/repo", 7).number == 7
+        assert guarded.get_pull(slug, 7).number == 7
     else:
         with pytest.raises(RuntimeError):
-            guarded.get_pull("Proj/repo", 7)
+            guarded.get_pull(slug, 7)
     assert require_verified_target(Provider(), _pr(repo="Proj/repo", url=_VS)).__class__ is Provider
 
 
@@ -227,33 +257,54 @@ class _SnapshotProvider:
         return _ORG
 
 
-def test_a_bare_snapshot_of_a_url_derived_slug_requires_target_proof() -> None:
-    legacy = _pr(repo="repo", url=_VS)
+def _counting_az_show(monkeypatch: pytest.MonkeyPatch, target: dict[str, Any]) -> list[list[str]]:
+    calls: list[list[str]] = []
+    payload = json.dumps({"status": "completed", "repository": target})
+
+    def run_cli(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, payload, "")
+
+    monkeypatch.setattr(azure_devops, "run_cli", run_cli)
+    return calls
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_a_plain_snapshot_validates_its_own_response_in_one_read(
+    monkeypatch: pytest.MonkeyPatch, configured: bool,
+) -> None:
+    provider = require_verified_target(azure_devops.AzureDevOpsProvider(), _pr(repo="repo", url=_VS))
     disabled = ObservationConfig(enabled=False)
-    wrong = require_verified_target(_SnapshotProvider(("Other", "repo")), legacy)
-    with pytest.raises(RuntimeError):
-        wrong.get_configured_snapshot("Proj/repo", 7, observation=disabled, api_base=_ORG)
-    with pytest.raises(RuntimeError):
-        wrong.get_snapshot("Proj/repo", 7, api_base=_ORG)
-    right = _SnapshotProvider(("Proj", "repo"))
-    guarded = require_verified_target(right, legacy)
-    assert guarded.get_configured_snapshot("Proj/repo", 7, observation=disabled) == "snapshot"
-    # Native observation validates the target in its own response.
-    assert guarded.get_configured_snapshot("Proj/repo", 7, observation=ObservationConfig()) == "snapshot"
-    assert right.pulls == 1
+
+    def read() -> Any:
+        if configured:
+            return provider.get_configured_snapshot("Proj/repo", 7, api_base=_ORG, observation=disabled)
+        return provider.get_snapshot("Proj/repo", 7, api_base=_ORG)
+
+    calls = _counting_az_show(monkeypatch, {"name": "repo", "project": {"name": "Other"}})
+    with pytest.raises(ProviderError, match="project"):
+        read()
+    assert len(calls) == 1
+    calls = _counting_az_show(monkeypatch, {"name": "R1", "id": "x", "project": {"name": "Proj"}})
+    with pytest.raises(ProviderError, match="repository"):
+        read()
+    calls = _counting_az_show(monkeypatch, {"name": "repo", "project": {"name": "Proj"}})
+    assert read().merged is True
+    assert len(calls) == 1
 
 
 def test_disabled_observation_status_refuses_an_unproven_target(monkeypatch: pytest.MonkeyPatch) -> None:
     import agent_worktrees.providers as prov
 
-    monkeypatch.setattr(prov, "get_provider", lambda name: _SnapshotProvider(("Other", "repo")))
     monkeypatch.setattr(prov, "account_token_for_slug", lambda slug, prcfg: "t")
+    calls = _counting_az_show(monkeypatch, {"name": "repo", "project": {"name": "Other"}})
     config = cfg.Config(srcroot="/s", machine="m", platform="linux", repo_name="ext", repos={})
     prcfg = cfg.PRConfig(
         enabled=True, provider="azure-devops", api_base=_ORG, observation=ObservationConfig(enabled=False),
     )
     result = pr_ops._live_pr_state(None, _pr(repo="repo", url=_VS), config, prcfg=prcfg)
-    assert result is not None and "repository" in str(result.get("live_error"))
+    assert result is not None and "project" in str(result.get("live_error"))
+    assert len(calls) == 1
 
 
 def test_a_verified_read_never_reuses_an_unverified_cached_read(monkeypatch: pytest.MonkeyPatch) -> None:

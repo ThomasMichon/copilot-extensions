@@ -109,5 +109,7 @@ def azure_source(data: dict[str, Any]) -> dict[str, str]:
         # ``az repos pr show`` reads a PR by organization and number alone:
         # report the repository the response actually names.
         "target_project": source_text(source_object(target, "project"), "name"),
+        "target_project_id": source_text(source_object(target, "project"), "id"),
         "target_repository": source_text(target, "name"),
+        "target_repository_id": source_text(target, "id"),
     }

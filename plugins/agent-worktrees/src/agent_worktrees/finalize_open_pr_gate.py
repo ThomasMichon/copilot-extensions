@@ -35,7 +35,7 @@ import contextvars
 import re
 from collections.abc import Callable, Iterator
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from . import output, tracking
 from .config import Config
@@ -258,6 +258,34 @@ def pr_merge_status(record: tracking.WorktreeRecord, repo: Any) -> bool | None:
     return _pr_entry_merge_status(pr, repo)
 
 
+def _ado_organization(url: str) -> str | None:
+    """The Azure DevOps organization *url* names (``dev.azure.com/<org>`` or
+    ``<org>.visualstudio.com``, https on the default port), casefolded; ``None``
+    when it names none -- a host-only ``https://dev.azure.com`` included."""
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").casefold()
+    if parts.scheme.casefold() != "https" or port not in (None, 443):
+        return None
+    if host == "dev.azure.com":
+        org = next((seg for seg in parts.path.split("/") if seg), "")
+    elif host.endswith(".visualstudio.com"):
+        org = host.removesuffix(".visualstudio.com")
+    else:
+        return None
+    org = unquote(org).casefold()
+    return org if org and org not in (".", "..") and "/" not in org else None
+
+
+def _ado_authority_matches(tracked_url: str, endpoint: str) -> bool:
+    """Same organization on either ADO host form; both sides must name one."""
+    tracked, configured = _ado_organization(tracked_url), _ado_organization(endpoint)
+    return tracked is not None and tracked == configured
+
+
 def trusted_target(pr: Any, prcfg: Any, fallback: str = "") -> tuple[Any, str] | Literal[False] | None:
     """``(provider, slug)`` to read tracked *pr* from, only when the record can be
     trusted to name exactly this PR at the configured authority; ``False`` when no
@@ -289,7 +317,10 @@ def trusted_target(pr: Any, prcfg: Any, fallback: str = "") -> tuple[Any, str] |
         from . import providers
         provider = providers.get_provider(prcfg.provider)
         tracked_url = (getattr(pr, "url", "") or "").strip()
-        if tracked_url and not _authority_matches(
+        # Azure DevOps names one organization as ``dev.azure.com/<org>`` or
+        # ``<org>.visualstudio.com``; a host-only endpoint names none.
+        matches = _ado_authority_matches if prcfg.provider == "azure-devops" else _authority_matches
+        if tracked_url and not matches(
                 tracked_url, provider.authority_endpoint(getattr(prcfg, "api_base", "") or "")):
             # Same provider kind, but the configured authority has since
             # changed -- a different GitHub Enterprise host, a different Azure
