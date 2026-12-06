@@ -25,7 +25,7 @@ _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 def prepare_frozen(
     repository: Path, commit: str, main_head: str, dev_head: str, output: Path, *,
     uv: str, deadline: float, components: tuple[str, ...] = ("worktree-manager",),
-    extras: dict[str, tuple[str, ...]] | None = None,
+    extras: dict[str, tuple[str, ...]] | None = None, published_applications: bool = False,
 ) -> dict[str, str]:
     """Prepare an explicitly frozen WIP commit, never mutable working files."""
     import local_install_source as preparation
@@ -66,8 +66,10 @@ def prepare_frozen(
         raise ValueError("Invalid frozen application roster")
     from standalone_python_artifacts import COMPONENTS
     projects = tuple("standalone:" + n if n in COMPONENTS else n for n in components)
+    published: dict[str, Any] = {"published_applications": True} if published_applications else {}
     record = preparation.compose(
         repository, commit, main_head, built, projects=projects, deadline=deadline,
+        **published,
     )
     with preparation._built_projects(
         built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,

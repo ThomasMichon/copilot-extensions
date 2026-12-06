@@ -1,12 +1,17 @@
-"""Data-only prefetch for the canonical closed-wheel application export."""
+"""Data-only prefetch for the canonical closed-wheel application export.
+
+Also holds the source commit's project-declaration checks that gate the selection.
+"""
 from __future__ import annotations
 
+import hashlib
 import os
+import sys
 import tarfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, cast
+from typing import BinaryIO, TYPE_CHECKING, cast
 
 import prepare_runtime_source as preparation
 from local_install_hash import Digest, sha256
@@ -122,6 +127,84 @@ def _prefetch_paths(
                     raise ValueError("prefetch dependency is outside the source")
                 pending.append(target.relative_to(root).as_posix())
     return tuple(sorted(roots))
+
+
+def verify_project_declaration(
+    repository: Path, commit: str, source: Path, deadline: float,
+) -> None:
+    entry = preparation._git(
+        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
+    )
+    declaration = source / "pyproject.toml"
+    if not entry:
+        if declaration.exists() or declaration.is_symlink():
+            raise ValueError("repository project declaration differs from the source commit")
+        return
+    fields = entry.split()
+    if (
+        fields[0] not in {"100644", "100755"}
+        or declaration.is_symlink() or not declaration.is_file()
+    ):
+        raise ValueError("repository project declaration differs from the source commit")
+    content = declaration.read_bytes()
+    digest = hashlib.new("sha1" if len(fields[2]) == 40 else "sha256")
+    digest.update(f"blob {len(content)}\0".encode("ascii"))
+    digest.update(content)
+    if digest.hexdigest() != fields[2]:
+        raise ValueError("repository project declaration differs from the source commit")
+    preparation._remaining(deadline)
+    from application_sources import declared_projects
+
+    declared_projects(source)
+
+
+def selected_project_paths(
+    repository: Path, commit: str, projects: tuple[str, ...] | None, deadline: float,
+) -> tuple[str, ...] | None:
+    if projects is None:
+        return None
+    from promotion_python_artifacts import _PLUGIN
+    from standalone_python_artifacts import COMPONENTS
+    from application_sources import project_locations
+    if TYPE_CHECKING:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:
+            import tomli as tomllib
+    else:
+        from application_sources import tomllib
+
+    if (
+        not isinstance(projects, tuple) or not projects
+        or any(not isinstance(key, str) for key in projects)
+        or len(set(projects)) != len(projects)
+    ):
+        raise ValueError("source selection requires unique declared Python project keys")
+    root_manifest = preparation._git(
+        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
+    )
+    locations = {}
+    if root_manifest:
+        if root_manifest.split()[0] not in {"100644", "100755"}:
+            raise ValueError("repository project declaration is not ordinary at the source commit")
+        locations = project_locations(tomllib.loads(preparation._git(
+            repository, "show", f"{commit}:pyproject.toml", deadline=deadline,
+        )))
+    paths = []
+    for key in projects:
+        if key.startswith("standalone:") and key[11:] in COMPONENTS:
+            relative = COMPONENTS[key[11:]]
+        elif _PLUGIN.fullmatch(key):
+            relative = locations.get(key, "plugins/" + key)
+        else:
+            raise ValueError("unsupported selected source project")
+        entry = preparation._git(
+            repository, "ls-tree", commit, "--", relative + "/pyproject.toml", deadline=deadline,
+        )
+        if not entry or entry.split()[0] not in {"100644", "100755"}:
+            raise ValueError("selected Python project is absent or not ordinary at the source commit")
+        paths.append(relative)
+    return tuple(paths)
 
 
 def extract_application(
