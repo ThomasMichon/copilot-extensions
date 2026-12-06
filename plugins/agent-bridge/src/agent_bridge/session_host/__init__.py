@@ -2,10 +2,10 @@
 lifetime from the agent-bridge frontend.
 
 Background: a ``copilot --acp --stdio`` child dies when the process holding its
-stdin/stdout pipes exits. Today agent-bridge owns those pipes directly
-(``transport.spawn_local``), so an agent-bridge restart (for an update) closes
-the pipes and kills the child -- and killing it mid-turn corrupts its
-resumability. The Session Host breaks that coupling: it is the child's *real*
+stdin/stdout pipes exits. If agent-bridge owned those pipes directly, an
+agent-bridge restart (for an update) would close the pipes and kill the child --
+and killing it mid-turn corrupts its resumability. Every ACP session therefore
+runs under a Session Host, which breaks that coupling: it is the child's *real*
 parent, owns the pipes, and exposes a **reattachable** local endpoint so any
 frontend generation can attach/detach without the child noticing ("tmux for the
 Copilot process").
@@ -26,7 +26,7 @@ spawn path (that is Phase 2's reattach work). It ships tested and dormant.
 
 from __future__ import annotations
 
-from .protocol import (
+from agent_remote_driver.session_host.protocol import (
     MsgType,
     ProtocolError,
     pack_frame,

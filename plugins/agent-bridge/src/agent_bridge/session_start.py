@@ -13,23 +13,19 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from repository_policy import AgentHostingError
 
-from .acp_call_log import acp_call, launch_stall_details
 from .caller_session import normalize_caller_session_id
-from .connect import ConnectError, ConnectStage, ConnectTracker
+from .connect import ConnectError, ConnectTracker
 from .events import EventLog
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
-from .owned_workspace import acquire_start, prepare_session
+from .owned_workspace import acquire_start
 from .session_manager import (
     _ACTIVE_STATES,
-    _AcpLaunchTiming,
     _append_plugin_dirs,
     _container_claim_key,
     _container_remote_child_argv,
-    _default_cwd,
     _failed_acp_handshake_command,
     _generate_name,
-    _venue_workspace_cwd,
     _workspace_key,
     CodespaceClaimConflictError,
     CodespaceCoordinationRejectedError,
@@ -39,18 +35,15 @@ from .session_manager import (
     SessionConflictError,
     log,
 )
-from .transport import AgentProcess, SpawnTarget
-from agent_remote_driver.session_preferences import client_preferences
+from .transport import SpawnTarget
 from .venue_launch_policy import LaunchRefusedError
-from .privileged_plugins import relay_agent, start_client
+from .privileged_plugins import relay_agent
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
     from .acp_client import AcpClient
     from .local_launch_owner import LocalLaunchOwner
     from .local_launch_preparation import PreparedLocalLaunch
-
-_CFG = ".agent-bridge/config.yaml"  # marketplace-isolation: allow deployed-runtime-diagnostics
 
 
 class _StartHostOptions(TypedDict, total=False):
@@ -362,35 +355,29 @@ class _SessionStartMixin:
             else self._timeouts.ssh_connect
         )
         client: AcpClient | None = None
-        agent_proc: AgentProcess | None = None
         acp_sid: str | None = None
+        hosted = self._hosted_launch_custody()
 
-        async def _cleanup_failed_process_launch() -> None:
-            """Reap a process-owned launch before recording terminal failure."""
-            if agent_proc is None:
+        async def _cleanup_failed_hosted_launch() -> None:
+            """Reap a failed start's hosted transport before recording failure.
+
+            Only an SSH/command transport Host is reaped here; local, CodeSpace
+            and container Hosts keep their own rollback custody.
+            """
+            if hosted.spawned is None:
                 return
-            pid = agent_proc.pid
             if client is not None:
                 with contextlib.suppress(Exception):
                     await client.shutdown()
-            # AcpClient.shutdown owns this same process, but retain the
-            # AgentProcess whole-tree kill as a fallback if shutdown failed or
-            # returned before a wrapper/SSH descendant exited.
-            if agent_proc.alive:
-                with contextlib.suppress(Exception):
-                    await agent_proc.kill()
+            result = await hosted.reap(self, session_id, "session start failed")
             session.client = None
+            if result is None:
+                return
             assert session.event_log is not None
             session.event_log.append("failed_launch_cleanup", {
-                "pid": pid,
-                "reaped": not agent_proc.alive,
+                "pid": result["pid"], "reaped": result["reaped"],
+                **{key: result[key] for key in ("signal_denied", "identity_refused") if key in result},
             })
-            log.info(
-                "Reaped failed process-owned launch for session %s (pid=%s, alive=%s)",
-                session_id,
-                pid,
-                agent_proc.alive,
-            )
 
         owned_start = None
         try:
@@ -640,7 +627,7 @@ class _SessionStartMixin:
                 async with codespace_launch_ownership(
                     self, session_id, cs_target, claim_owner or "", core,
                     holder_ref=getattr(target, "caller_owner_ref", None),
-                    replace_session_id=replace_session_id, retain_on_error=parity_fault,
+                    replace_session_id=replace_session_id, retain_on_error=bool(parity_fault),
                     claim_metadata=target.venue[_REQUEST_OVERRIDES_KEY],
                     persist_claim_metadata=lambda: self._db.update_session_target(
                         session_id, target.to_json(), target.cwd,
@@ -697,125 +684,42 @@ class _SessionStartMixin:
                         parity_fault_result=session.parity_fault_result,
                     )
             elif self._is_codespace_target(target):
-                # A CodeSpace target MUST run under a Session Host: only then does
-                # copilot's stdio belong to a survivable host on the far side, so
-                # a transport drop (tunnel flap, daemon restart, credential-relay
-                # TTL) merely detaches the front instead of closing the child's
-                # stdio and self-cancelling its in-flight turn ("Operation
-                # cancelled by user"). Session Hosts are always on (dotfiles#1478),
-                # so reaching this branch means the codespace target could not be
-                # resolved to a spawner -- fail loud rather than silently degrade
-                # to a non-survivable process-owned session that loses in-flight
-                # work on any hiccup.
+                # A CodeSpace target MUST run under its far-side Session Host:
+                # only then does copilot's stdio belong to a survivable host on
+                # the CodeSpace, so a transport drop (tunnel flap, daemon
+                # restart, credential-relay TTL) merely detaches the front
+                # instead of closing the child's stdio and self-cancelling its
+                # in-flight turn ("Operation cancelled by user"). Reaching this
+                # branch means the codespace target could not be resolved to a
+                # spawner -- fail loud rather than host its spawn command
+                # locally, which would not survive a CodeSpace-side drop.
                 raise RuntimeError(
                     f"CodeSpace target {getattr(target, 'agent_name', None)!r} "
                     f"was detected but could not be resolved to a CodeSpace "
                     f"spawner/transport (cs_target=unresolved). Session Hosts are "
                     f"always on, so this is a resolution/configuration failure, "
-                    f"not a disabled mode. Refusing to fall back to the "
-                    f"process-owned (non-survivable) path."
+                    f"not a disabled mode. Refusing to launch it without its "
+                    f"CodeSpace Session Host."
                 )
             else:
-                # Process-owned (front-owns-stdio) transport for ssh/command
-                # targets (mesh, elevated, spawn_command providers). Local +
-                # CodeSpace always run under a survivable Session Host above;
-                # ssh/command have no host-boundary spawner yet (SshSpawner /
-                # ElevatedSpawner are the remaining gap -- see
-                # ThomasMichon/copilot-extensions#566), so this is their only
-                # path. It is NOT reachable for a local target. Emits per-stage
-                # checkpoints (auth-env, ssh-connect, worktree) into the event log.
-                await prepare_session(session, self._db)
-                core = _core()
-                agent_proc = await core.spawn(
-                    target,
+                # SSH and command targets (mesh agents, elevated launches,
+                # spawn_command providers) run their transport process -- a
+                # self-contained ssh client or the provider command -- as the
+                # child of a local Session Host, so a bridge restart or cutover
+                # detaches and reattaches instead of cancelling the turn. Their
+                # pre-launch checkpoints (auth-env, ssh-connect, worktree) still
+                # land in the event log; any other target shape fails loud.
+                client, acp_sid = await self._connect_owned_host(
+                    session,
                     tracker=tracker,
                     connect_timeout=connect_timeout,
-                    session_id=session_id,
+                    on_acp_event=on_acp_event,
+                    permission_callback=permission_callback,
+                    mcp_servers=mcp_servers,
+                    model=model,
+                    effort=effort,
+                    custody=hosted,
                 )
-
-                # Stage 7: launch + initialize Copilot in ACP mode. Should be
-                # fast; bound it so a hung launch fails fast.
-                with tracker.stage(ConnectStage.LAUNCH_ACP):
-                    timing = _AcpLaunchTiming(
-                        session_id=session_id,
-                        mode="process",
-                        boundary=getattr(target, "type", "unknown"),
-                    )
-                    client = core.AcpClient(
-                        on_event=on_acp_event,
-                        on_permission=permission_callback,
-                        model_override=model,
-                        effort_override=effort,
-                        **client_preferences(target),
-                    )
-                    if permission_callback:
-                        client.auto_approve = False
-                    try:
-                        step_started = time.monotonic()
-                        launch_pid = getattr(agent_proc.proc, "pid", None)
-                        with acp_call("initialize", pid=launch_pid):
-                            await asyncio.wait_for(
-                                start_client(client, agent_proc.proc, session),
-                                timeout=self._timeouts.session_start,
-                            )
-                        timing.add("acp_initialize", time.monotonic() - step_started)
-                        # Create ACP session -- binstub agents resolve CWD
-                        # remotely, so target.cwd may be None.  The ACP spec
-                        # requires an absolute path.  Prefer the venue's concrete
-                        # workspace folder (container fleets surface it) so the
-                        # agent runs from the repo checkout, not the home default;
-                        # else derive a home-dir default.
-                        session_cwd = (
-                            _venue_workspace_cwd(target)
-                            or target.cwd
-                            or _default_cwd(target)
-                        )
-                        step_started = time.monotonic()
-                        with acp_call("session/new", cwd=session_cwd, pid=launch_pid):
-                            acp_sid = await asyncio.wait_for(
-                                client.new_session(
-                                    cwd=session_cwd,
-                                    mcp_servers=mcp_servers,
-                                    timing_callback=timing.add,
-                                ),
-                                timeout=self._timeouts.session_new,
-                            )
-                        timing.add("session_new_total", time.monotonic() - step_started)
-                        log.info("ACP launch timing: result=ok %s", timing.summary())
-                    except (TimeoutError, asyncio.TimeoutError) as exc:
-                        # Leave a queryable marker so a stalled launch is not a
-                        # silent [starting]->[stopped] (#1468). The process-owned
-                        # client captured the child's startup stderr -- include
-                        # the tail.
-                        with contextlib.suppress(Exception):
-                            on_acp_event("acp_launch_timeout", {
-                                "stage": "LAUNCH_ACP",
-                                "mode": "process",
-                                "handshake_timeout_s": self._timeouts.session_start,
-                                "session_new_timeout_s": self._timeouts.session_new,
-                                "stderr_tail": client.stderr_tail(),
-                                "timing_ms": timing.step_map_ms(),
-                                **launch_stall_details(client, list(target.copilot_args)),
-                            })
-                        log.warning("ACP launch timing: result=timeout %s", timing.summary())
-                        raise ConnectError(
-                            ConnectStage.LAUNCH_ACP,
-                            f"Copilot ACP launch timed out "
-                            f"(handshake {self._timeouts.session_start}s / "
-                            f"session/new {self._timeouts.session_new}s). A cold "
-                            f"session/new on a large workspace may need a larger "
-                            f"budget -- raise timeouts.session_new in "
-                            f"~/{_CFG} and restart the daemon.",
-                            retryable=False,
-                            cause=exc,
-                        ) from exc
-                    except Exception as exc:
-                        log.warning(
-                            "ACP launch timing: result=error error=%s %s",
-                            type(exc).__name__,
-                            timing.summary(),
-                        )
-                        raise
 
             session.client = client
             session.acp_session_id = acp_sid
@@ -825,7 +729,7 @@ class _SessionStartMixin:
                     acp_session_id=acp_sid,
                     worktree_id=target.worktree_id,
                 )
-            self._db.update_session_acp_id(session_id, cast(str, acp_sid))
+            self._db.update_session_acp_id(session_id, acp_sid)
             # Persist target with resolved values (worktree_id, cwd from plan)
             self._db.update_session_target(
                 session_id, target.to_json(), target.cwd
@@ -862,9 +766,10 @@ class _SessionStartMixin:
                     self._set_background_recovery_enabled(session, True)
         except asyncio.CancelledError:
             self._mark_session_failed(session, trigger="start_cancelled")
-            await _cleanup_failed_process_launch()
+            await _cleanup_failed_hosted_launch()
             raise
         except AgentHostingError as exc:
+            await _cleanup_failed_hosted_launch()
             session.status = SessionStatus.STOPPED
             self._db.update_session_status(session_id, SessionStatus.STOPPED.value, time.time())
             session.event_log.append("launch_refused", {"code": exc.code, "reason": str(exc)})
@@ -876,7 +781,7 @@ class _SessionStartMixin:
         except ConnectError as exc:
             # Structured failure: we know exactly which stage failed and
             # whether a retry could help -- never an opaque "agent died".
-            await _cleanup_failed_process_launch()
+            await _cleanup_failed_hosted_launch()
             self._mark_session_failed(session, trigger="connect_failed")
             session.event_log.append("connect_failed", {
                 "stage": int(exc.stage),
@@ -898,7 +803,7 @@ class _SessionStartMixin:
             # from an infra failure, and re-dispatch elsewhere or take over with
             # --force-claim. No claim was acquired, so there is nothing to
             # release here.
-            await _cleanup_failed_process_launch()
+            await _cleanup_failed_hosted_launch()
             self._mark_session_failed(
                 session, trigger="codespace_claim_conflict"
             )
@@ -914,7 +819,7 @@ class _SessionStartMixin:
                 session_id, exc.codespace, exc.owner,
             )
         except CodespaceCoordinationRejectedError as exc:
-            await _cleanup_failed_process_launch()
+            await _cleanup_failed_hosted_launch()
             self._mark_session_failed(
                 session, trigger="codespace_coordination_rejected"
             )
@@ -932,7 +837,7 @@ class _SessionStartMixin:
         except LaunchRefusedError as exc:
             # The host's launch policy refused this worker on the CodeSpace
             # (e.g. an operator pause): a deliberate refusal, not a failure.
-            await _cleanup_failed_process_launch()
+            await _cleanup_failed_hosted_launch()
             self._mark_session_failed(session, trigger="launch_refused")
             session.event_log.append("launch_refused", {
                 "codespace": exc.codespace, "reason": exc.reason,
@@ -940,7 +845,7 @@ class _SessionStartMixin:
             session.event_log.append("error", {"message": str(exc)})
             log.warning("Session %s not launched: %s", session_id, exc)
         except Exception as exc:
-            await _cleanup_failed_process_launch()
+            await _cleanup_failed_hosted_launch()
             if current() is not None and session.acp_session_id:
                 from .acquisition_worktree_writer import registration_pending
 

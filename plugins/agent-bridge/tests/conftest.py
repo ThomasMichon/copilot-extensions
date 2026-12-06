@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import os
@@ -29,8 +30,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 @pytest.fixture
-def native_file_symlink():
-    def create(path, target, *, target_is_directory=False):
+def native_file_symlink() -> Callable[..., None]:
+    def create(path: Path, target: Path | str, *, target_is_directory: bool = False) -> None:
         try:
             path.symlink_to(target, target_is_directory=target_is_directory)
         except OSError as error:
@@ -42,7 +43,7 @@ def native_file_symlink():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_runtime_dirs(tmp_path, monkeypatch):
+def _isolate_runtime_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate every test from the machine's live agent-bridge runtime.
 
     Agent enumeration + namespace resolution discover venue providers
@@ -108,7 +109,7 @@ def spawn_target(tmp_path: Path) -> SpawnTarget:
 
 
 @pytest.fixture
-def mock_acp_client():
+def mock_acp_client() -> MagicMock:
     """Create a mock AcpClient."""
     client = MagicMock()
     client.is_running = True
@@ -132,6 +133,33 @@ def mock_acp_client():
     client.has_active_background_tasks = False
     client.active_background_tasks = []
     return client
+
+
+@pytest.fixture
+def hosted_acp_open() -> Callable[[Any, dict[str, Any]], Awaitable[tuple[Any, str]]]:
+    """Emulate the ACP session open a real hosted connect performs.
+
+    Every owned launch (SSH and command transports, and any resume, recreate
+    or resync relaunch, which pass their own custody ``spawner``) runs under a
+    Session Host whose connect loads or creates the native session itself. A
+    test that replaces ``_connect_via_session_host`` with a fake returning
+    ``(client, sid)`` calls this so the mock client still sees that load/new;
+    direct local start/acquisition connects keep the fake's plain result.
+    """
+
+    async def open_session(client: Any, kwargs: dict[str, Any]) -> tuple[Any, str]:
+        if kwargs.get("hosted_launch") is None and kwargs.get("spawner") is None:
+            return client, client.acp_session_id
+        cwd = kwargs.get("session_cwd")
+        mcp_servers = kwargs.get("mcp_servers")
+        load_id = kwargs.get("load_session_id")
+        if load_id:
+            replay = {} if kwargs.get("suppress_replay", True) else {"suppress_replay": False}
+            await client.load_session(cwd=cwd, session_id=load_id, mcp_servers=mcp_servers, **replay)
+            return client, load_id
+        return client, await client.new_session(cwd=cwd, mcp_servers=mcp_servers)
+
+    return open_session
 
 
 @pytest.fixture

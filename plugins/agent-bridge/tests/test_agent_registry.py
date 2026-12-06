@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from collections.abc import Sequence
+from typing import Any, cast
 
 import pytest
 
@@ -14,6 +16,7 @@ from agent_bridge.agent_registry import (
     AgentResolver,
     CliNamespaceResolver,
     NamespaceAgentInfo,
+    NamespaceResolver,
     build_resolver,
     discover_local_agents,
     load_agent_registry,
@@ -112,22 +115,22 @@ SAMPLE_MACHINES_DATA = {
 
 class TestParseAgentRegistry:
 
-    def test_parse_all_agents(self):
+    def test_parse_all_agents(self) -> None:
         registry = parse_agent_registry(SAMPLE_AGENTS)
         assert len(registry) == 6
 
-    def test_worktree_discovery_defaults_true(self):
+    def test_worktree_discovery_defaults_true(self) -> None:
         registry = parse_agent_registry(SAMPLE_AGENTS)
         assert registry["local-agent"].worktree_discovery is True
 
-    def test_worktree_discovery_opt_out(self):
+    def test_worktree_discovery_opt_out(self) -> None:
         registry = parse_agent_registry(SAMPLE_AGENTS)
         assert registry["pool-body-agent"].worktree_discovery is False
         # a spawn body keeps its project (load-bearing for spawn-time worktree resolve)
         assert registry["pool-body-agent"].project == "my-project"
         assert registry["pool-body-agent"].spawnable_as_target is False
 
-    def test_local_agent_fields(self):
+    def test_local_agent_fields(self) -> None:
         registry = parse_agent_registry(SAMPLE_AGENTS)
         agent = registry["local-agent"]
         assert agent.host is None
@@ -140,17 +143,17 @@ class TestParseAgentRegistry:
              "args": ["bridge", "--config", "agents/gitea.mcp.yaml"]},
         ]
 
-    def test_mcp_servers_defaults_empty(self):
+    def test_mcp_servers_defaults_empty(self) -> None:
         registry = parse_agent_registry(SAMPLE_AGENTS)
         assert registry["remote-agent"].mcp_servers == []
 
-    def test_mcp_servers_must_be_list_of_objects(self):
+    def test_mcp_servers_must_be_list_of_objects(self) -> None:
         with pytest.raises(ValueError, match="mcp_servers must be a list of objects"):
             parse_agent_registry(
                 {"bad-agent": {"mcp_servers": ["not-an-object"]}}
             )
 
-    def test_ssh_agent_fields(self):
+    def test_ssh_agent_fields(self) -> None:
         registry = parse_agent_registry(SAMPLE_AGENTS)
         agent = registry["remote-agent"]
         assert agent.host == "server-a"
@@ -158,23 +161,23 @@ class TestParseAgentRegistry:
         assert agent.env == {"MY_VAR": "hello"}
         assert agent.project == "my-project"
 
-    def test_managed_agent(self):
+    def test_managed_agent(self) -> None:
         registry = parse_agent_registry(SAMPLE_AGENTS)
         agent = registry["managed-agent"]
         assert agent.managed is True
 
-    def test_empty_registry(self):
+    def test_empty_registry(self) -> None:
         assert parse_agent_registry({}) == {}
 
 
 class TestAgentResolver:
 
-    def setup_method(self):
+    def setup_method(self) -> None:
         self.agents = parse_agent_registry(SAMPLE_AGENTS)
         self.machines = parse_machines_yaml(SAMPLE_MACHINES_DATA)
         self.resolver = AgentResolver(self.agents, self.machines)
 
-    def test_resolve_local_agent(self):
+    def test_resolve_local_agent(self) -> None:
         target = self.resolver.resolve("local-agent")
         assert target.type == "local"
         assert target.cwd is None
@@ -185,7 +188,7 @@ class TestAgentResolver:
              "args": ["bridge", "--config", "agents/gitea.mcp.yaml"]},
         ]
 
-    def test_resolve_ssh_agent(self):
+    def test_resolve_ssh_agent(self) -> None:
         target = self.resolver.resolve("remote-agent")
         assert target.type == "ssh"
         assert target.host == "server-a"
@@ -195,26 +198,26 @@ class TestAgentResolver:
         assert target.project == "my-project"
         assert target.mcp_servers == []
 
-    def test_resolve_ssh_agent_explicit_environment(self):
+    def test_resolve_ssh_agent_explicit_environment(self) -> None:
         target = self.resolver.resolve("lambda-agent")
         assert target.type == "ssh"
         assert target.host == "workstation-wsl"
         assert target.user == "dev"
 
-    def test_resolve_managed_agent_raises(self):
+    def test_resolve_managed_agent_raises(self) -> None:
         with pytest.raises(ValueError, match="managed"):
             self.resolver.resolve("managed-agent")
 
-    def test_resolve_unknown_agent_raises(self):
+    def test_resolve_unknown_agent_raises(self) -> None:
         with pytest.raises(KeyError, match="not found"):
             self.resolver.resolve("nonexistent")
 
-    def test_resolve_agent_on_not_ready_machine(self):
+    def test_resolve_agent_on_not_ready_machine(self) -> None:
         """Agent targeting a machine that isn't SSH-ready should fail."""
         with pytest.raises(ValueError, match="not marked as SSH-ready"):
             self.resolver.resolve("windows-only-agent")
 
-    def test_resolve_agent_no_posix_shell(self):
+    def test_resolve_agent_no_posix_shell(self) -> None:
         """Non-binstub agent on a machine with only pwsh should fail."""
         # Make the machine ready but keep only pwsh shells
         self.machines["laptop"].ssh_ready = True
@@ -222,7 +225,7 @@ class TestAgentResolver:
         with pytest.raises(ValueError, match="POSIX"):
             resolver.resolve("windows-only-agent")
 
-    def test_resolve_binstub_agent_windows_env(self):
+    def test_resolve_binstub_agent_windows_env(self) -> None:
         """Binstub agent with explicit windows env should resolve via pwsh."""
         agents = parse_agent_registry({
             "win-binstub": {
@@ -239,7 +242,7 @@ class TestAgentResolver:
         assert target.user == "dev"
         assert target.project == "my-project"
 
-    def test_resolve_binstub_agent_auto_selects_wsl(self):
+    def test_resolve_binstub_agent_auto_selects_wsl(self) -> None:
         """Binstub agent with no ssh_environment prefers wsl on dual-env machines."""
         agents = parse_agent_registry({
             "auto-binstub": {
@@ -253,7 +256,7 @@ class TestAgentResolver:
         assert target.type == "ssh"
         assert target.host == "workstation-wsl"  # wsl preferred by default
 
-    def test_resolve_binstub_pwsh_only_machine(self):
+    def test_resolve_binstub_pwsh_only_machine(self) -> None:
         """Binstub agent on pwsh-only machine should succeed (unlike non-binstub)."""
         self.machines["laptop"].ssh_ready = True
         agents = parse_agent_registry({
@@ -269,7 +272,7 @@ class TestAgentResolver:
         assert target.host == "laptop"
         assert target.project == "my-project"
 
-    def test_resolve_agent_missing_machine(self):
+    def test_resolve_agent_missing_machine(self) -> None:
         """Agent targeting a machine not in topology should fail."""
         agents = parse_agent_registry({
             "ghost": {"host": "nonexistent-machine", "cwd": "."},
@@ -280,7 +283,7 @@ class TestAgentResolver:
 
     # -- Alias-based resolution (#10) ----------------------------------------
 
-    def test_resolve_via_ssh_alias(self):
+    def test_resolve_via_ssh_alias(self) -> None:
         """host matching an SSH alias should resolve to that machine+env."""
         agents = parse_agent_registry({
             "wsl-via-alias": {
@@ -296,7 +299,7 @@ class TestAgentResolver:
         assert target.project == "my-project"
         assert target.ssh_shell == "bash"
 
-    def test_resolve_alias_non_binstub_posix(self):
+    def test_resolve_alias_non_binstub_posix(self) -> None:
         """Non-binstub agent via alias to POSIX shell should succeed."""
         agents = parse_agent_registry({
             "raw-wsl": {
@@ -311,7 +314,7 @@ class TestAgentResolver:
         assert target.host == "workstation-wsl"
         assert target.ssh_shell == "bash"
 
-    def test_resolve_alias_non_binstub_pwsh_fails(self):
+    def test_resolve_alias_non_binstub_pwsh_fails(self) -> None:
         """Non-binstub agent via alias to pwsh should fail."""
         self.machines["laptop"].ssh_ready = True
         agents = parse_agent_registry({
@@ -325,7 +328,7 @@ class TestAgentResolver:
         with pytest.raises(ValueError, match="POSIX-compatible shell"):
             resolver.resolve("raw-laptop")
 
-    def test_resolve_alias_binstub_pwsh_succeeds(self):
+    def test_resolve_alias_binstub_pwsh_succeeds(self) -> None:
         """Binstub agent via alias to pwsh should succeed."""
         self.machines["laptop"].ssh_ready = True
         agents = parse_agent_registry({
@@ -341,7 +344,7 @@ class TestAgentResolver:
         assert target.host == "laptop"
         assert target.project == "my-project"
 
-    def test_resolve_alias_conflicting_ssh_environment(self):
+    def test_resolve_alias_conflicting_ssh_environment(self) -> None:
         """Alias match + conflicting ssh_environment should raise."""
         agents = parse_agent_registry({
             "conflict": {
@@ -354,7 +357,7 @@ class TestAgentResolver:
         with pytest.raises(ValueError, match="conflict"):
             resolver.resolve("conflict")
 
-    def test_resolve_alias_matching_ssh_environment(self):
+    def test_resolve_alias_matching_ssh_environment(self) -> None:
         """Alias match + matching ssh_environment should succeed."""
         agents = parse_agent_registry({
             "matching": {
@@ -368,7 +371,7 @@ class TestAgentResolver:
         assert target.type == "ssh"
         assert target.host == "workstation-wsl"
 
-    def test_list_agents(self):
+    def test_list_agents(self) -> None:
         agents = self.resolver.list_agents()
         assert len(agents) == 5
         names = {a["name"] for a in agents}
@@ -380,7 +383,7 @@ class TestAgentResolver:
         assert managed["spawnable"] is False
         assert managed["managed"] is True
 
-    def test_static_aliases_are_case_insensitive(self):
+    def test_static_aliases_are_case_insensitive(self) -> None:
         agents = {
             "Pretty Name": AgentConfig(
                 name="Pretty Name",
@@ -394,7 +397,7 @@ class TestAgentResolver:
         listing = resolver.list_agents()
         assert listing[0]["aliases"] == ["stable-name"]
 
-    def test_alias_collision_is_warning_not_topology_error(self):
+    def test_alias_collision_is_warning_not_topology_error(self) -> None:
         agents = {
             "short": AgentConfig(name="short", aliases=["stable"]),
             "stable": AgentConfig(name="stable"),
@@ -405,7 +408,7 @@ class TestAgentResolver:
         assert resolver.canonical_agent_name("stable") == "stable"
 
 
-    def test_resolve_loopback_returns_local(self):
+    def test_resolve_loopback_returns_local(self) -> None:
         """SSH agent targeting the local machine should resolve as local."""
         agents = parse_agent_registry({
             "loopback-agent": {
@@ -427,7 +430,7 @@ class TestAgentResolver:
         assert target.host is None
         assert target.project == "my-project"
 
-    def test_resolve_loopback_different_platform_stays_ssh(self):
+    def test_resolve_loopback_different_platform_stays_ssh(self) -> None:
         """SSH agent targeting local machine but different platform stays SSH."""
         agents = parse_agent_registry({
             "cross-env-agent": {
@@ -448,7 +451,7 @@ class TestAgentResolver:
         assert target.type == "ssh"
         assert target.host == "workstation"
 
-    def test_resolve_loopback_on_not_ready_machine(self):
+    def test_resolve_loopback_on_not_ready_machine(self) -> None:
         """Loopback dispatch works even when the machine is ssh_ready=false.
 
         The inter-machine SSH mesh being retired (ssh_ready=false everywhere,
@@ -475,7 +478,7 @@ class TestAgentResolver:
         assert target.host is None
         assert target.project == "my-project"
 
-    def test_agent_dict_loopback_reports_local(self):
+    def test_agent_dict_loopback_reports_local(self) -> None:
         """A local-loopback control-plane agent must report target_type=local.
 
         Even though it carries host+ssh_environment and the machine is
@@ -501,7 +504,7 @@ class TestAgentResolver:
         assert d["target_type"] == "local"
         assert d["host"] == "laptop"  # host preserved for provenance
 
-    def test_agent_dict_remote_reports_ssh(self):
+    def test_agent_dict_remote_reports_ssh(self) -> None:
         """A control-plane agent on a *different* machine still reports ssh."""
         from unittest.mock import patch
         local_machine = self.machines["laptop"]
@@ -515,7 +518,7 @@ class TestAgentResolver:
             d = resolver._agent_to_dict(cfg)
         assert d["target_type"] == "ssh"
 
-    def test_agent_dict_local_cross_platform_reports_ssh(self):
+    def test_agent_dict_local_cross_platform_reports_ssh(self) -> None:
         """Local machine but a *different* platform env is a real SSH hop."""
         agents = parse_agent_registry({
             "cross-env": {
@@ -537,29 +540,29 @@ class TestAgentResolver:
 
 class TestLoadAgentRegistry:
 
-    def test_load_valid_file(self, tmp_path: Path):
+    def test_load_valid_file(self, tmp_path: Path) -> None:
         reg_path = tmp_path / "agents.json"
         reg_path.write_text(json.dumps(SAMPLE_AGENTS))
         registry = load_agent_registry(reg_path)
         assert len(registry) == 6
 
-    def test_load_missing_file(self, tmp_path: Path):
+    def test_load_missing_file(self, tmp_path: Path) -> None:
         registry = load_agent_registry(tmp_path / "nonexistent.json")
         assert registry == {}
 
-    def test_load_invalid_json(self, tmp_path: Path):
+    def test_load_invalid_json(self, tmp_path: Path) -> None:
         reg_path = tmp_path / "agents.json"
         reg_path.write_text("{invalid json")
         registry = load_agent_registry(reg_path)
         assert isinstance(registry, dict)
 
-    def test_strict_invalid_json_raises(self, tmp_path: Path):
+    def test_strict_invalid_json_raises(self, tmp_path: Path) -> None:
         reg_path = tmp_path / "agents.json"
         reg_path.write_text("{invalid json")
         with pytest.raises(AgentRegistryLoadError, match="failed to parse"):
             load_agent_registry(reg_path, strict=True)
 
-    def test_aliases_must_be_list_of_strings(self, tmp_path: Path):
+    def test_aliases_must_be_list_of_strings(self, tmp_path: Path) -> None:
         reg_path = tmp_path / "agents.json"
         reg_path.write_text(json.dumps({
             "target": {"aliases": "stable-name"},
@@ -570,7 +573,7 @@ class TestLoadAgentRegistry:
 
 class TestDiscoverLocalAgents:
 
-    def test_discovers_projects(self, tmp_path: Path, monkeypatch):
+    def test_discovers_projects(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         projects_yaml = tmp_path / "projects.yaml"
         projects_yaml.write_text(
             "projects:\n"
@@ -590,7 +593,7 @@ class TestDiscoverLocalAgents:
         assert agents["my-app"].auto_discovered is True
         assert agents["my-app"].cwd == "/home/user/src/my-app"
 
-    def test_reference_only_project_exposes_no_agent(self, tmp_path: Path, monkeypatch):
+    def test_reference_only_project_exposes_no_agent(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         # expose_agent defaults ON; an explicit false (reference-only adoption,
         # e.g. agent-worktrees `register --no-agent`) suppresses the agent while
         # the project stays worktree-managed.
@@ -611,7 +614,7 @@ class TestDiscoverLocalAgents:
         assert set(agents) == {"multi-machine system", "legacy"}
         assert "plugin-src" not in agents
 
-    def test_missing_projects_yaml(self, tmp_path: Path, monkeypatch):
+    def test_missing_projects_yaml(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(
             "AGENT_WORKTREES_PROJECTS_YAML",
             str(tmp_path / "nonexistent.yaml"),
@@ -619,14 +622,14 @@ class TestDiscoverLocalAgents:
         agents = discover_local_agents()
         assert agents == {}
 
-    def test_malformed_yaml(self, tmp_path: Path, monkeypatch):
+    def test_malformed_yaml(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         projects_yaml = tmp_path / "projects.yaml"
         projects_yaml.write_text("{{{not valid yaml")
         monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(projects_yaml))
         agents = discover_local_agents()
         assert agents == {}
 
-    def test_empty_projects(self, tmp_path: Path, monkeypatch):
+    def test_empty_projects(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         projects_yaml = tmp_path / "projects.yaml"
         projects_yaml.write_text("projects: {}\n")
         monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(projects_yaml))
@@ -640,14 +643,14 @@ class TestDiscoverLocalAgents:
 class TestAutoDiscoveryMerge:
     """Auto-discovered vs explicit agent merge + listing."""
 
-    def test_no_projects_key(self, tmp_path: Path, monkeypatch):
+    def test_no_projects_key(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         projects_yaml = tmp_path / "projects.yaml"
         projects_yaml.write_text("other_key: value\n")
         monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(projects_yaml))
         agents = discover_local_agents()
         assert agents == {}
 
-    def test_explicit_agents_win_over_discovered(self):
+    def test_explicit_agents_win_over_discovered(self) -> None:
         """Verify that explicit registry entries take precedence."""
         explicit = parse_agent_registry({
             "my-app": {
@@ -677,7 +680,7 @@ class TestAutoDiscoveryMerge:
         assert merged["my-app"].auto_discovered is False
         assert merged["other-project"].auto_discovered is True
 
-    def test_list_agents_shows_auto_discovered(self):
+    def test_list_agents_shows_auto_discovered(self) -> None:
         agents = {
             "explicit": AgentConfig(name="explicit", description="Explicit"),
             "discovered": AgentConfig(
@@ -698,7 +701,7 @@ class TestAutoDiscoveryMerge:
 
 
 @pytest.fixture
-def registry_receiver(tmp_path, monkeypatch):
+def registry_receiver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """Supply actual isolated policy through the receiver/owner query seams."""
     from repository_policy import require_agent_hosting
 
@@ -706,10 +709,10 @@ def registry_receiver(tmp_path, monkeypatch):
     guest.mkdir()
     (guest / ".git").mkdir()
 
-    async def query(target, *, operation):
+    async def query(target: Any, *, operation: Any) -> Any:
         return {**require_agent_hosting(guest, operation=operation).to_dict(), "allowed": True}
 
-    async def owner_cwd(target):
+    async def owner_cwd(target: Any) -> Any:
         return str(guest)
 
     monkeypatch.setattr("agent_bridge.provider_hosting.query_provider_policy", query)
@@ -720,20 +723,19 @@ def registry_receiver(tmp_path, monkeypatch):
 class _MockResolver(CliNamespaceResolver):
     """A test namespace resolver (implements NamespaceResolver protocol)."""
 
-    def __init__(self, prefix_val: str = "mock"):
+    def __init__(self, prefix_val: str = "mock") -> None:
         super().__init__(prefix_val, "isolated-fixture-provider")
 
     @property
     def prefix(self) -> str:
         return self._prefix
 
-    async def resolve(self, name: str) -> SpawnTarget:
+    async def resolve(self, name: str) -> SpawnTarget:  # type: ignore[override]
         if name == "missing":
             raise KeyError(f"Agent '{name}' not found")
         return SpawnTarget(type="command", spawn_command=["echo", name])
 
-    async def list(self):
-        from agent_bridge.agent_registry import NamespaceAgentInfo
+    async def list(self, *, timeout: float | None = None) -> list[NamespaceAgentInfo]:
         return [
             NamespaceAgentInfo(name="test-agent", display_name="Test Agent",
                                description="A mock agent", state="available"),
@@ -748,7 +750,7 @@ class _MockResolver(CliNamespaceResolver):
 class TestNamespaceResolvers:
     """Namespace resolver registration and dispatch."""
 
-    def test_register_and_parse(self):
+    def test_register_and_parse(self) -> None:
         resolver = AgentResolver({}, {})
         mock = _MockResolver()
         resolver.register_namespace_resolver(mock)
@@ -756,28 +758,28 @@ class TestNamespaceResolvers:
         parsed = resolver._parse_namespaced_agent("mock:my-agent")
         assert parsed == ("mock", "my-agent")
 
-    def test_parse_unknown_prefix_returns_none(self):
+    def test_parse_unknown_prefix_returns_none(self) -> None:
         resolver = AgentResolver({}, {})
         assert resolver._parse_namespaced_agent("unknown:agent") is None
 
-    def test_parse_no_colon_returns_none(self):
+    def test_parse_no_colon_returns_none(self) -> None:
         resolver = AgentResolver({}, {})
         assert resolver._parse_namespaced_agent("plain-agent") is None
 
-    def test_duplicate_prefix_raises(self):
+    def test_duplicate_prefix_raises(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver("dup"))
         with pytest.raises(ValueError, match="already registered"):
             resolver.register_namespace_resolver(_MockResolver("dup"))
 
-    def test_unregister(self):
+    def test_unregister(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver())
         assert resolver.unregister_namespace_resolver("mock") is True
         assert resolver.unregister_namespace_resolver("mock") is False
 
     @pytest.mark.asyncio
-    async def test_resolve_async_namespace(self):
+    async def test_resolve_async_namespace(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver())
         target = await resolver.resolve_async("mock:my-agent")
@@ -785,27 +787,27 @@ class TestNamespaceResolvers:
         assert target.spawn_command == ["echo", "my-agent"]
 
     @pytest.mark.asyncio
-    async def test_resolve_async_not_found(self):
+    async def test_resolve_async_not_found(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver())
         with pytest.raises(KeyError, match="not found"):
             await resolver.resolve_async("mock:missing")
 
     @pytest.mark.asyncio
-    async def test_resolve_async_ensure_ready_fails(self):
+    async def test_resolve_async_ensure_ready_fails(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver())
         with pytest.raises(RuntimeError, match="not ready"):
             await resolver.resolve_async("mock:unready")
 
-    def test_sync_resolve_rejects_namespace(self):
+    def test_sync_resolve_rejects_namespace(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver())
         with pytest.raises(ValueError, match="resolve_async"):
             resolver.resolve("mock:my-agent")
 
     @pytest.mark.asyncio
-    async def test_list_agents_async_includes_namespace(self):
+    async def test_list_agents_async_includes_namespace(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver())
         agents = await resolver.list_agents_async()
@@ -815,7 +817,7 @@ class TestNamespaceResolvers:
         assert ns_agents[0]["provider"] == "mock"
         assert ns_agents[0]["state"] == "available"
 
-    def test_list_agents_sync_excludes_namespace(self):
+    def test_list_agents_sync_excludes_namespace(self) -> None:
         resolver = AgentResolver({}, {})
         resolver.register_namespace_resolver(_MockResolver())
         agents = resolver.list_agents()
@@ -823,7 +825,7 @@ class TestNamespaceResolvers:
         assert len(ns_agents) == 0
 
     @pytest.mark.asyncio
-    async def test_list_agents_async_queries_namespaces_concurrently(self):
+    async def test_list_agents_async_queries_namespaces_concurrently(self) -> None:
         # Perf hardening: two slow namespace resolvers (e.g. codespace +
         # container) must be awaited concurrently, not sequentially -- their
         # ``list()`` calls can each be a multi-second, network-bound subprocess
@@ -840,19 +842,19 @@ class TestNamespaceResolvers:
             def prefix(self) -> str:
                 return self._prefix
 
-            async def list(self):
+            async def list(self) -> Any:
                 await asyncio.sleep(self._delay)
                 return [NamespaceAgentInfo(name=f"{self._prefix}-agent")]
 
-            async def resolve(self, name):  # pragma: no cover - unused here
+            async def resolve(self, name: Any) -> None:  # pragma: no cover - unused here
                 raise NotImplementedError
 
-            async def ensure_ready(self, name):  # pragma: no cover - unused
+            async def ensure_ready(self, name: Any) -> None:  # pragma: no cover - unused
                 raise NotImplementedError
 
         resolver = AgentResolver({}, {})
-        resolver.register_namespace_resolver(_SlowResolver("slow-a", 0.2))
-        resolver.register_namespace_resolver(_SlowResolver("slow-b", 0.2))
+        resolver.register_namespace_resolver(cast(NamespaceResolver, _SlowResolver("slow-a", 0.2)))
+        resolver.register_namespace_resolver(cast(NamespaceResolver, _SlowResolver("slow-b", 0.2)))
 
         start = asyncio.get_event_loop().time()
         agents = await resolver.list_agents_async()
@@ -865,7 +867,7 @@ class TestNamespaceResolvers:
         assert elapsed < 0.35
 
     @pytest.mark.asyncio
-    async def test_list_agents_async_bounds_one_straggling_resolver(self, monkeypatch):
+    async def test_list_agents_async_bounds_one_straggling_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Reliability: a single resolver that hangs far longer than the
         # others (a slow CodeSpaces API call, an unreachable SSH host, etc.)
         # must not make the whole listing wait for it -- observed in
@@ -882,18 +884,18 @@ class TestNamespaceResolvers:
             def prefix(self) -> str:
                 return "hangs"
 
-            async def list(self):
+            async def list(self) -> Any:
                 await asyncio.sleep(5.0)
                 return [NamespaceAgentInfo(name="hangs-agent")]  # pragma: no cover
 
-            async def resolve(self, name):  # pragma: no cover - unused here
+            async def resolve(self, name: Any) -> None:  # pragma: no cover - unused here
                 raise NotImplementedError
 
-            async def ensure_ready(self, name):  # pragma: no cover - unused
+            async def ensure_ready(self, name: Any) -> None:  # pragma: no cover - unused
                 raise NotImplementedError
 
         resolver = AgentResolver({}, {})
-        resolver.register_namespace_resolver(_SlowResolver())
+        resolver.register_namespace_resolver(cast(NamespaceResolver, _SlowResolver()))
         resolver.register_namespace_resolver(_MockResolver("fast"))
 
         start = asyncio.get_event_loop().time()
@@ -908,8 +910,8 @@ class TestNamespaceResolvers:
 
     @pytest.mark.asyncio
     async def test_list_agents_async_forwards_timeout_into_cli_resolver_subprocess(
-        self, monkeypatch
-    ):
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # The configured deadline reaches the owned command adapter, not
         # merely the worker's cancellable awaiter.
         import shutil
@@ -932,23 +934,23 @@ class TestNamespaceResolvers:
         assert mock_run.call_args.kwargs["timeout"] == 3.5
 
     @pytest.mark.asyncio
-    async def test_list_agents_async_one_namespace_failure_does_not_block_others(self):
+    async def test_list_agents_async_one_namespace_failure_does_not_block_others(self) -> None:
         class _FailingResolver:
             @property
             def prefix(self) -> str:
                 return "broken"
 
-            async def list(self):
+            async def list(self) -> None:
                 raise RuntimeError("boom")
 
-            async def resolve(self, name):  # pragma: no cover - unused here
+            async def resolve(self, name: Any) -> None:  # pragma: no cover - unused here
                 raise NotImplementedError
 
-            async def ensure_ready(self, name):  # pragma: no cover - unused
+            async def ensure_ready(self, name: Any) -> None:  # pragma: no cover - unused
                 raise NotImplementedError
 
         resolver = AgentResolver({}, {})
-        resolver.register_namespace_resolver(_FailingResolver())
+        resolver.register_namespace_resolver(cast(NamespaceResolver, _FailingResolver()))
         resolver.register_namespace_resolver(_MockResolver("ok"))
         agents = await resolver.list_agents_async()
         names = {a["name"] for a in agents}
@@ -956,7 +958,7 @@ class TestNamespaceResolvers:
         assert not any(n.startswith("broken:") for n in names)
 
     @pytest.mark.asyncio
-    async def test_list_agents_async_reports_incomplete_namespaces(self):
+    async def test_list_agents_async_reports_incomplete_namespaces(self) -> None:
         """A namespace resolver that fails/times out must be surfaced via
         `incomplete_namespaces` -- not just silently dropped -- so a
         `--stream`/`--subscribe` consumer (`agent-bridge agents --stream`)
@@ -967,17 +969,17 @@ class TestNamespaceResolvers:
             def prefix(self) -> str:
                 return "broken"
 
-            async def list(self):
+            async def list(self) -> None:
                 raise RuntimeError("boom")
 
-            async def resolve(self, name):  # pragma: no cover - unused here
+            async def resolve(self, name: Any) -> None:  # pragma: no cover - unused here
                 raise NotImplementedError
 
-            async def ensure_ready(self, name):  # pragma: no cover - unused
+            async def ensure_ready(self, name: Any) -> None:  # pragma: no cover - unused
                 raise NotImplementedError
 
         resolver = AgentResolver({}, {})
-        resolver.register_namespace_resolver(_FailingResolver())
+        resolver.register_namespace_resolver(cast(NamespaceResolver, _FailingResolver()))
         resolver.register_namespace_resolver(_MockResolver("ok"))
         assert resolver.incomplete_namespaces == []
         await resolver.list_agents_async()
@@ -991,7 +993,7 @@ class TestNamespaceResolvers:
     @pytest.mark.asyncio
     async def test_list_agents_async_reports_incomplete_for_real_cli_resolver_failure(
         self,
-    ):
+    ) -> None:
         """The real production shape (`CliNamespaceResolver` with no
         in-process fallback) must also surface `incomplete_namespaces` on a
         genuine provider failure -- not just a bespoke test double's raised
@@ -1024,7 +1026,7 @@ class TestNamespaceResolvers:
 class TestAdminResolver:
     """Tests for admin: namespace resolver."""
 
-    def _make_resolver_with_agents(self):
+    def _make_resolver_with_agents(self) -> Any:
         """Build an AgentResolver with a local and SSH agent."""
         agents = {
             "local-agent": AgentConfig(
@@ -1046,7 +1048,7 @@ class TestAdminResolver:
         }
         return AgentResolver(agents, {})
 
-    def test_prefix(self):
+    def test_prefix(self) -> None:
         from agent_bridge.admin_resolver import AdminResolver
 
         resolver = self._make_resolver_with_agents()
@@ -1054,7 +1056,7 @@ class TestAdminResolver:
         assert admin.prefix == "admin"
 
     @pytest.mark.asyncio
-    async def test_resolve_local_agent(self, monkeypatch):
+    async def test_resolve_local_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge import elevated
         from agent_bridge.admin_resolver import AdminResolver
 
@@ -1070,14 +1072,15 @@ class TestAdminResolver:
         target = await admin.resolve("local-agent")
         assert target.type == "command"
         assert target.project == "my-project"
-        assert target.spawn_command[-4:] == [
-            "ws://127.0.0.1:59051/acp/local-agent",
-            "--token", "subtok", "--stdio",
+        assert target.spawn_command is not None
+        assert target.spawn_command[-2:] == [
+            "ws://127.0.0.1:59051/acp/local-agent", "--stdio",
         ]
+        assert "subtok" not in target.spawn_command
         assert target.elevated is True
 
     @pytest.mark.asyncio
-    async def test_resolve_posix_uses_sudo(self, monkeypatch):
+    async def test_resolve_posix_uses_sudo(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge import elevated
         from agent_bridge.admin_resolver import AdminResolver
 
@@ -1088,11 +1091,12 @@ class TestAdminResolver:
         admin._platform = "linux"
         target = await admin.resolve("local-agent")
         assert target.type == "command"
+        assert target.spawn_command is not None
         assert target.spawn_command[:2] == ["sudo", "-A"]
         assert target.elevated is True
 
     @pytest.mark.asyncio
-    async def test_resolve_ssh_agent_raises(self):
+    async def test_resolve_ssh_agent_raises(self) -> None:
         """SSH agents with resolvable topology should raise on elevation."""
         from agent_bridge.admin_resolver import AdminResolver
 
@@ -1121,7 +1125,7 @@ class TestAdminResolver:
             await admin.resolve("ssh-agent")
 
     @pytest.mark.asyncio
-    async def test_resolve_unknown_agent_raises(self):
+    async def test_resolve_unknown_agent_raises(self) -> None:
         from agent_bridge.admin_resolver import AdminResolver
 
         resolver = self._make_resolver_with_agents()
@@ -1130,7 +1134,7 @@ class TestAdminResolver:
             await admin.resolve("nonexistent")
 
     @pytest.mark.asyncio
-    async def test_list_excludes_ssh_and_managed(self):
+    async def test_list_excludes_ssh_and_managed(self) -> None:
         from agent_bridge.admin_resolver import AdminResolver
 
         resolver = self._make_resolver_with_agents()
@@ -1142,7 +1146,7 @@ class TestAdminResolver:
         assert "managed-agent" not in names
 
     @pytest.mark.asyncio
-    async def test_list_adds_elevated_suffix(self):
+    async def test_list_adds_elevated_suffix(self) -> None:
         from agent_bridge.admin_resolver import AdminResolver
 
         resolver = self._make_resolver_with_agents()
@@ -1152,7 +1156,7 @@ class TestAdminResolver:
             assert "(elevated)" in a.display_name
 
     @pytest.mark.asyncio
-    async def test_ensure_ready_unknown_raises(self):
+    async def test_ensure_ready_unknown_raises(self) -> None:
         from agent_bridge.admin_resolver import AdminResolver
 
         resolver = self._make_resolver_with_agents()
@@ -1161,7 +1165,7 @@ class TestAdminResolver:
             await admin.ensure_ready("nonexistent")
 
     @pytest.mark.asyncio
-    async def test_ensure_ready_known_succeeds(self):
+    async def test_ensure_ready_known_succeeds(self) -> None:
         from agent_bridge.admin_resolver import AdminResolver
 
         resolver = self._make_resolver_with_agents()
@@ -1170,7 +1174,7 @@ class TestAdminResolver:
         await admin.ensure_ready("local-agent")
 
     @pytest.mark.asyncio
-    async def test_integration_via_resolver(self, monkeypatch):
+    async def test_integration_via_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test admin: dispatch through the full AgentResolver path."""
         from agent_bridge import elevated
         from agent_bridge.admin_resolver import AdminResolver
@@ -1186,17 +1190,17 @@ class TestAdminResolver:
 
         target = await resolver.resolve_async("admin:local-agent")
         assert target.type == "command"
-        assert target.spawn_command[-4:] == [
-            "ws://127.0.0.1:59051/acp/local-agent",
-            "--token", "subtok", "--stdio",
+        assert target.spawn_command[-2:] == [
+            "ws://127.0.0.1:59051/acp/local-agent", "--stdio",
         ]
+        assert "subtok" not in target.spawn_command
 
 
 @pytest.mark.usefixtures("registry_receiver")
 class TestElevatedRelayRouting:
     """Cap 2 Slice 3: a bare requires_admin agent routes to the sub-daemon."""
 
-    def _resolver(self):
+    def _resolver(self) -> Any:
         agents = {
             "SPO.Core": AgentConfig(
                 name="SPO.Core",
@@ -1210,7 +1214,7 @@ class TestElevatedRelayRouting:
         return AgentResolver(agents, {})
 
     @pytest.mark.asyncio
-    async def test_bare_elevated_agent_routes_to_relay(self, monkeypatch):
+    async def test_bare_elevated_agent_routes_to_relay(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge import elevated
 
         monkeypatch.setattr(elevated, "relay_applicable", lambda req: bool(req))
@@ -1224,19 +1228,19 @@ class TestElevatedRelayRouting:
         assert target.project == "SPO.Core"
         assert target.spawn_command[1:] == [
             "-m", "agent_bridge", "acp-connect",
-            "ws://127.0.0.1:59051/acp/SPO.Core", "--token", "subtok", "--stdio",
+            "ws://127.0.0.1:59051/acp/SPO.Core", "--stdio",
         ]
         assert target.elevated is True
 
     @pytest.mark.asyncio
-    async def test_bare_elevated_agent_local_when_not_applicable(self, monkeypatch):
+    async def test_bare_elevated_agent_local_when_not_applicable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """When relay is not applicable (e.g. already elevated / non-Windows),
         the elevated agent resolves locally instead of relaying."""
         from agent_bridge import elevated
 
         monkeypatch.setattr(elevated, "relay_applicable", lambda req: False)
 
-        def _boom():
+        def _boom() -> None:
             raise AssertionError("ensure_running must not be called")
 
         monkeypatch.setattr(elevated, "ensure_running", _boom)
@@ -1247,7 +1251,7 @@ class TestElevatedRelayRouting:
         assert target.project == "SPO.Core"
 
     @pytest.mark.asyncio
-    async def test_bare_elevated_agent_marks_inherited_elevation(self, monkeypatch):
+    async def test_bare_elevated_agent_marks_inherited_elevation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge import elevated
 
         monkeypatch.setattr(elevated, "relay_applicable", lambda req: False)
@@ -1259,14 +1263,14 @@ class TestElevatedRelayRouting:
         assert target.elevated is True
 
     @pytest.mark.asyncio
-    async def test_non_elevated_agent_never_relays(self, monkeypatch):
+    async def test_non_elevated_agent_never_relays(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge import elevated
 
         # relay_applicable would say yes for requires_admin, but this agent
         # is not requires_admin, so the relay branch must be skipped entirely.
         monkeypatch.setattr(elevated, "relay_applicable", lambda req: True)
 
-        def _boom():
+        def _boom() -> None:
             raise AssertionError("ensure_running must not be called")
 
         monkeypatch.setattr(elevated, "ensure_running", _boom)
@@ -1277,7 +1281,7 @@ class TestElevatedRelayRouting:
 
     # -- Explicit <repo>@<venue> entries (derived elevated agents) -----------
 
-    def _venue_resolver(self):
+    def _venue_resolver(self) -> Any:
         """A derived ``<repo>@<machine>`` roster: the elevated one is born
         ``requires_admin`` (as :func:`derive_topology_agents` now stamps it)."""
         agents = {
@@ -1298,7 +1302,7 @@ class TestElevatedRelayRouting:
         return AgentResolver(agents, {})
 
     @pytest.mark.asyncio
-    async def test_explicit_venue_elevated_agent_routes_to_relay(self, monkeypatch):
+    async def test_explicit_venue_elevated_agent_routes_to_relay(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """``SPO.Core@dev6`` (an explicit derived elevated entry) must relay to
         the sub-daemon, exactly like bare ``SPO.Core`` -- not resolve locally."""
         from agent_bridge import elevated
@@ -1314,17 +1318,16 @@ class TestElevatedRelayRouting:
         assert target.project == "SPO.Core"
         assert target.spawn_command[1:] == [
             "-m", "agent_bridge", "acp-connect",
-            "ws://127.0.0.1:59051/acp/SPO.Core@dev6", "--token", "subtok",
-            "--stdio",
+            "ws://127.0.0.1:59051/acp/SPO.Core@dev6", "--stdio",
         ]
 
     @pytest.mark.asyncio
-    async def test_explicit_venue_non_elevated_agent_local(self, monkeypatch):
+    async def test_explicit_venue_non_elevated_agent_local(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge import elevated
 
         monkeypatch.setattr(elevated, "relay_applicable", lambda req: True)
 
-        def _boom():
+        def _boom() -> None:
             raise AssertionError("ensure_running must not be called")
 
         monkeypatch.setattr(elevated, "ensure_running", _boom)
@@ -1339,7 +1342,7 @@ class TestElevatedDiscovery:
     """projects.yaml `elevated: true` (what register --elevated writes) maps
     to requires_admin so routing can find it."""
 
-    def test_discover_honors_elevated_key(self, tmp_path, monkeypatch):
+    def test_discover_honors_elevated_key(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         projects = tmp_path / "projects.yaml"
         projects.write_text(
             "projects:\n"
@@ -1356,7 +1359,7 @@ class TestElevatedDiscovery:
         assert discovered["SPO.Core"].requires_admin is True
         assert discovered["Plain"].requires_admin is False
 
-    def test_load_elevated_projects(self, tmp_path, monkeypatch):
+    def test_load_elevated_projects(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         projects = tmp_path / "projects.yaml"
         projects.write_text(
             "projects:\n"
@@ -1371,7 +1374,7 @@ class TestElevatedDiscovery:
         monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(projects))
         assert load_elevated_projects() == {"SPO.Core", "Legacy"}
 
-    def test_load_elevated_projects_missing_file(self, tmp_path, monkeypatch):
+    def test_load_elevated_projects_missing_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(
             "AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "nope.yaml")
         )
@@ -1384,7 +1387,7 @@ class TestElevatedDiscovery:
 class _PluginAwareResolver(CliNamespaceResolver):
     """Namespace resolver that records the extra_plugins it was resolved with."""
 
-    def __init__(self, prefix_val: str = "pl"):
+    def __init__(self, prefix_val: str = "pl") -> None:
         super().__init__(prefix_val, "isolated-fixture-provider")
         self.seen_extra: object = "UNSET"
 
@@ -1392,13 +1395,13 @@ class _PluginAwareResolver(CliNamespaceResolver):
     def prefix(self) -> str:
         return self._prefix
 
-    async def resolve(
-        self, name: str, *, extra_plugins: "list[PluginRef]" = ()
+    async def resolve(  # type: ignore[override]
+        self, name: str, *, extra_plugins: Sequence[PluginRef] = ()
     ) -> SpawnTarget:
         self.seen_extra = list(extra_plugins)
         return SpawnTarget(type="command", spawn_command=["echo", name])
 
-    async def list(self):
+    async def list(self, *, timeout: float | None = None) -> list[NamespaceAgentInfo]:
         return []
 
     async def ensure_ready(self, name: str) -> None:
@@ -1409,14 +1412,14 @@ class _PluginAwareResolver(CliNamespaceResolver):
 class TestPluginInjectionContract:
     """agent-bridge decides related-repo plugins; resolvers fold them."""
 
-    def test_pluginref_defaults(self):
+    def test_pluginref_defaults(self) -> None:
         ref = PluginRef("example-web-codespace@example-marketplace")
         assert ref.source == "example-web-codespace@example-marketplace"
         assert ref.enable is True
         assert PluginRef("x", enable=False).enable is False
 
     @pytest.mark.asyncio
-    async def test_no_extra_plugins_by_default(self):
+    async def test_no_extra_plugins_by_default(self) -> None:
         # Default sourcing returns [] -> resolver is called WITHOUT extra_plugins
         # (so resolvers that never adopted the kwarg keep working).
         r = AgentResolver({}, {})
@@ -1426,13 +1429,13 @@ class TestPluginInjectionContract:
         assert pr.seen_extra == []
 
     @pytest.mark.asyncio
-    async def test_extra_plugins_forwarded_when_present(self, monkeypatch):
+    async def test_extra_plugins_forwarded_when_present(self, monkeypatch: pytest.MonkeyPatch) -> None:
         r = AgentResolver({}, {})
         pr = _PluginAwareResolver()
         r.register_namespace_resolver(pr)
         refs = [PluginRef("a@m"), PluginRef("b@m", enable=False)]
 
-        async def _fake(resolver, name):
+        async def _fake(resolver: Any, name: Any) -> Any:
             return refs
 
         monkeypatch.setattr(r, "_related_plugins_for", _fake)
@@ -1441,14 +1444,13 @@ class TestPluginInjectionContract:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("metadata_key", ["codespace", "container"])
-    async def test_related_metadata_keeps_disabled_references(self, monkeypatch, metadata_key):
+    async def test_related_metadata_keeps_disabled_references(self, monkeypatch: pytest.MonkeyPatch, metadata_key: Any) -> None:
         from unittest.mock import AsyncMock
 
         r = AgentResolver({}, {})
         refs = [PluginRef("a@m"), PluginRef("b@m", enable=False)]
-        target = SpawnTarget(
-            type="command", spawn_command=["provider"], **{metadata_key: {"name": "example"}},
-        )
+        metadata: dict[str, Any] = {metadata_key: {"name": "example"}}
+        target = SpawnTarget(type="command", spawn_command=["provider"], **metadata)
         monkeypatch.setattr(r, "_related_plugins_for", AsyncMock(return_value=refs))
         call = AsyncMock(return_value=target)
         monkeypatch.setattr(r, "_call_resolver", call)
@@ -1457,10 +1459,11 @@ class TestPluginInjectionContract:
         assert getattr(resolved, metadata_key)["related_plugins"] == [
             {"source": "a@m", "enable": True}, {"source": "b@m", "enable": False},
         ]
+        assert call.await_args is not None
         assert call.await_args.kwargs["extra_plugins"] == refs
 
     @pytest.mark.asyncio
-    async def test_legacy_resolver_without_kwarg_still_works(self):
+    async def test_legacy_resolver_without_kwarg_still_works(self) -> None:
         # _MockResolver.resolve has no extra_plugins kwarg; with empty sourcing
         # (the default) it must resolve fine.
         r = AgentResolver({}, {})
@@ -1469,7 +1472,7 @@ class TestPluginInjectionContract:
         assert target.spawn_command == ["echo", "my-agent"]
 
     @pytest.mark.asyncio
-    async def test_target_repo_drives_related_sourcing(self, monkeypatch):
+    async def test_target_repo_drives_related_sourcing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # A resolver that reports a target_repo -> bridge sources related-repo
         # plugins for that repo and forwards them as extra_plugins.
         import agent_bridge.related_plugins as rp
@@ -1477,12 +1480,12 @@ class TestPluginInjectionContract:
         captured = {}
 
         class _RepoResolver(_PluginAwareResolver):
-            async def target_repo(self, name: str):
+            async def target_repo(self, name: str) -> Any:
                 return "org/some-codespaces"
 
         refs = [PluginRef("p@m")]
 
-        def _fake_source(repo, anchors=None):
+        def _fake_source(repo: Any, anchors: Any=None) -> Any:
             captured["repo"] = repo
             return refs
 
@@ -1495,15 +1498,17 @@ class TestPluginInjectionContract:
         assert pr.seen_extra == refs
 
     @pytest.mark.asyncio
-    async def test_target_repo_none_means_no_injection(self, monkeypatch):
+    async def test_target_repo_none_means_no_injection(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # target_repo returning None -> no sourcing, resolver called plainly.
         import agent_bridge.related_plugins as rp
 
         called = {"n": 0}
-        monkeypatch.setattr(
-            rp, "related_plugins_for_repo",
-            lambda *a, **k: (called.__setitem__("n", called["n"] + 1) or []),
-        )
+
+        def _count(*a: Any, **k: Any) -> list[PluginRef]:
+            called["n"] += 1
+            return []
+
+        monkeypatch.setattr(rp, "related_plugins_for_repo", _count)
         r = AgentResolver({}, {})
         pr = _PluginAwareResolver("norepo")  # no target_repo hook -> None
         r.register_namespace_resolver(pr)
@@ -1562,18 +1567,18 @@ TOPO_MACHINES_DATA = {
 }
 
 
-def _topo_machines():
+def _topo_machines() -> Any:
     return parse_machines_yaml(TOPO_MACHINES_DATA)
 
 
 class TestShortMachineAgentName:
 
-    def test_windows_is_bare(self):
+    def test_windows_is_bare(self) -> None:
         m = _topo_machines()["host-dev6"]
         win = next(e for e in m.ssh_environments if e.name == "windows")
         assert _short_machine_agent_name(m, win) == "dev6"
 
-    def test_wsl_suffix(self):
+    def test_wsl_suffix(self) -> None:
         m = _topo_machines()["host-dev6"]
         wsl = next(e for e in m.ssh_environments if e.name == "wsl")
         assert _short_machine_agent_name(m, wsl) == "dev6-wsl"
@@ -1581,22 +1586,27 @@ class TestShortMachineAgentName:
 
 class TestMatchMachineShortname:
 
-    def test_by_display_name(self):
-        ms = _topo_machines()
-        assert _match_machine_shortname(ms, "dev6").key == "host-dev6"
-        assert _match_machine_shortname(ms, "cloud1").key == "host-cloud1"
+    @staticmethod
+    def _key(ms: Any, name: str) -> str | None:
+        match = _match_machine_shortname(ms, name)
+        return match.key if match is not None else None
 
-    def test_by_full_key_and_prefix_strip(self):
+    def test_by_display_name(self) -> None:
         ms = _topo_machines()
-        assert _match_machine_shortname(ms, "host-dev6").key == "host-dev6"
+        assert self._key(ms, "dev6") == "host-dev6"
+        assert self._key(ms, "cloud1") == "host-cloud1"
 
-    def test_unknown_returns_none(self):
+    def test_by_full_key_and_prefix_strip(self) -> None:
+        ms = _topo_machines()
+        assert self._key(ms, "host-dev6") == "host-dev6"
+
+    def test_unknown_returns_none(self) -> None:
         assert _match_machine_shortname(_topo_machines(), "nope") is None
 
 
 class TestControlPlaneMachineAgents:
 
-    def test_names_and_envs(self):
+    def test_names_and_envs(self) -> None:
         ms = _topo_machines()
         agents = derive_topology_agents(ms, "dotfiles", [], None)
         assert set(agents) == {"dev6", "dev6-wsl", "cloud1"}
@@ -1609,12 +1619,12 @@ class TestControlPlaneMachineAgents:
         assert agents["dev6"].aliases == ["host-dev6"]
         assert agents["dev6-wsl"].aliases == ["host-dev6-wsl"]
 
-    def test_book2_has_no_agent(self):
+    def test_book2_has_no_agent(self) -> None:
         # No ssh environments -> no control-plane agent.
         agents = derive_topology_agents(_topo_machines(), "dotfiles", [], None)
         assert not any(a.host == "host-book2" for a in agents.values())
 
-    def test_descriptions_include_static_machine_metadata(self):
+    def test_descriptions_include_static_machine_metadata(self) -> None:
         agents = derive_topology_agents(_topo_machines(), "dotfiles", [], None)
         assert (
             agents["dev6"].description
@@ -1623,7 +1633,7 @@ class TestControlPlaneMachineAgents:
             "[derived from topology]"
         )
 
-    def test_no_project_no_control_plane_agents(self):
+    def test_no_project_no_control_plane_agents(self) -> None:
         agents = derive_topology_agents(_topo_machines(), None, [], None)
         assert agents == {}
 
@@ -1631,8 +1641,8 @@ class TestControlPlaneMachineAgents:
 class TestTopologyDiagnostics:
 
     def test_missing_profile_is_reported_without_hiding_valid_profile(
-        self, tmp_path, monkeypatch,
-    ):
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         valid = tmp_path / "valid-machines.yaml"
         valid.write_text(textwrap.dedent("""
             control_plane:
@@ -1665,8 +1675,8 @@ class TestTopologyDiagnostics:
         assert any("stale:" in error for error in resolver.topology_errors)
 
     def test_malformed_explicit_registry_is_reported(
-        self, tmp_path, monkeypatch,
-    ):
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         invalid = tmp_path / "agents.json"
         invalid.write_text("{invalid json")
         monkeypatch.setenv(
@@ -1686,7 +1696,7 @@ class TestTopologyDiagnostics:
 class TestDerivedAgentDefaults:
     """A profile's default copilot args/env are applied to derived agents."""
 
-    def test_default_copilot_args_applied(self):
+    def test_default_copilot_args_applied(self) -> None:
         ms = _topo_machines()
         agents = derive_topology_agents(
             ms, "dotfiles", [], None,
@@ -1697,14 +1707,14 @@ class TestDerivedAgentDefaults:
         ]
         assert agents["dev6-wsl"].copilot_args[0] == "--model"
 
-    def test_default_env_applied(self):
+    def test_default_env_applied(self) -> None:
         ms = _topo_machines()
         agents = derive_topology_agents(
             ms, "dotfiles", [], None, default_env={"MY_DEFAULT": "1"},
         )
         assert agents["dev6"].env == {"MY_DEFAULT": "1"}
 
-    def test_no_defaults_leaves_derived_bare(self):
+    def test_no_defaults_leaves_derived_bare(self) -> None:
         ms = _topo_machines()
         agents = derive_topology_agents(ms, "dotfiles", [], None)
         assert agents["dev6"].copilot_args == []
@@ -1714,14 +1724,14 @@ class TestDerivedAgentDefaults:
 class TestEffectiveSpawnDefaults:
     """Machine-local topology profile wins per-dimension; else the in-repo config."""
 
-    def test_repo_config_used_when_profile_empty(self):
+    def test_repo_config_used_when_profile_empty(self) -> None:
         profile = TopologyProfile(machines_yaml="m.yaml")
         repo_cfg = RepoBridgeConfig(default_copilot_args=["--model", "repo-m"])
         args, env = _effective_spawn_defaults(profile, repo_cfg)
         assert args == ["--model", "repo-m"]
         assert env == {}
 
-    def test_profile_overrides_repo(self):
+    def test_profile_overrides_repo(self) -> None:
         profile = TopologyProfile(
             machines_yaml="m.yaml", default_copilot_args=["--model", "local-m"],
         )
@@ -1729,7 +1739,7 @@ class TestEffectiveSpawnDefaults:
         args, _ = _effective_spawn_defaults(profile, repo_cfg)
         assert args == ["--model", "local-m"]  # machine-local wins
 
-    def test_per_dimension_precedence(self):
+    def test_per_dimension_precedence(self) -> None:
         # profile sets env only; repo sets copilot_args only -> each dimension
         # resolves independently.
         profile = TopologyProfile(machines_yaml="m.yaml", default_env={"K": "local"})
@@ -1738,18 +1748,18 @@ class TestEffectiveSpawnDefaults:
         assert args == ["--model", "repo-m"]
         assert env == {"K": "local"}
 
-    def test_no_repo_config_falls_back_to_profile(self):
+    def test_no_repo_config_falls_back_to_profile(self) -> None:
         profile = TopologyProfile(
             machines_yaml="m.yaml", default_copilot_args=["--model", "local-m"],
         )
         args, _ = _effective_spawn_defaults(profile, None)
         assert args == ["--model", "local-m"]
 
-    def test_both_empty(self):
+    def test_both_empty(self) -> None:
         args, env = _effective_spawn_defaults(TopologyProfile(machines_yaml="m.yaml"), None)
         assert args == [] and env == {}
 
-    def test_profile_explicitly_clears_repo_default(self):
+    def test_profile_explicitly_clears_repo_default(self) -> None:
         # A local profile that explicitly sets default_env={} overrides (clears) a
         # repo-provided default -- present-but-empty is distinct from not-provided.
         profile = TopologyProfile(machines_yaml="m.yaml", default_env={})
@@ -1763,7 +1773,7 @@ class TestEffectiveSpawnDefaults:
 
 class TestRelatedRemoteAgents:
 
-    def test_remote_related_synthesized(self):
+    def test_remote_related_synthesized(self) -> None:
         ms = _topo_machines()
         related = [
             ("example-web", ["cloud1"], "agent-bridge"),
@@ -1777,9 +1787,10 @@ class TestRelatedRemoteAgents:
         assert agents["example-web@cloud1"].project == "example-web"
         assert agents["example-web@cloud1"].host == "host-cloud1"
         assert agents["example-web@cloud1"].derived is True
-        assert "'example-web' on cloud1" in agents["example-web@cloud1"].description
-        assert "Remote development host." in agents["example-web@cloud1"].description
-        assert "capabilities: large builds" in agents["example-web@cloud1"].description
+        description = agents["example-web@cloud1"].description or ""
+        assert "'example-web' on cloud1" in description
+        assert "Remote development host." in description
+        assert "capabilities: large builds" in description
         # Local related repo -> skipped (covered by projects.yaml discovery).
         assert "SPO.Core@dev6" not in agents
         # Non-agent-bridge delegate -> skipped.
@@ -1788,17 +1799,17 @@ class TestRelatedRemoteAgents:
 
 class TestLoadControlPlaneProject:
 
-    def test_dict_form(self, tmp_path):
+    def test_dict_form(self, tmp_path: Path) -> None:
         p = tmp_path / "machines.yaml"
         p.write_text("control_plane:\n  project: dotfiles\nmachines: {}\n", encoding="utf-8")
         assert load_control_plane_project(p) == "dotfiles"
 
-    def test_bare_string_form(self, tmp_path):
+    def test_bare_string_form(self, tmp_path: Path) -> None:
         p = tmp_path / "machines.yaml"
         p.write_text("control_plane: dotfiles\nmachines: {}\n", encoding="utf-8")
         assert load_control_plane_project(p) == "dotfiles"
 
-    def test_absent(self, tmp_path):
+    def test_absent(self, tmp_path: Path) -> None:
         p = tmp_path / "machines.yaml"
         p.write_text("machines: {}\n", encoding="utf-8")
         assert load_control_plane_project(p) is None
@@ -1808,7 +1819,7 @@ class TestInferControlPlaneProject:
     """control_plane.project falls out of the live repo registry (agent flag +
     checkout paths) -- no hand-wired binding needed."""
 
-    def _repos(self, root):
+    def _repos(self, root: Any) -> Any:
         # Normalized ``agent-worktrees repos list --json`` shape.
         return [
             {"name": "control-repo", "class": "worktree", "agent": True,
@@ -1819,14 +1830,14 @@ class TestInferControlPlaneProject:
              "paths": {"windows": str(root / "runtime-lib")}},
         ]
 
-    def test_owning_repo_inferred(self, tmp_path):
+    def test_owning_repo_inferred(self, tmp_path: Path) -> None:
         repo = tmp_path / "control-repo"
         repo.mkdir()
         m = repo / "machines.yaml"
         m.write_text("machines: {}\n", encoding="utf-8")
         assert infer_control_plane_project(self._repos(tmp_path), m) == "control-repo"
 
-    def test_machines_yaml_nested_under_checkout(self, tmp_path):
+    def test_machines_yaml_nested_under_checkout(self, tmp_path: Path) -> None:
         # machines.yaml under a subdir of the checkout still resolves to the repo.
         repo = tmp_path / "control-repo"
         (repo / "config").mkdir(parents=True)
@@ -1834,7 +1845,7 @@ class TestInferControlPlaneProject:
         m.write_text("machines: {}\n", encoding="utf-8")
         assert infer_control_plane_project(self._repos(tmp_path), m) == "control-repo"
 
-    def test_non_agent_repo_never_inferred(self, tmp_path):
+    def test_non_agent_repo_never_inferred(self, tmp_path: Path) -> None:
         # machines.yaml owned only by an agent:false repo -> no inference.
         repo = tmp_path / "runtime-lib"
         repo.mkdir()
@@ -1842,13 +1853,13 @@ class TestInferControlPlaneProject:
         m.write_text("machines: {}\n", encoding="utf-8")
         assert infer_control_plane_project(self._repos(tmp_path), m) is None
 
-    def test_unowned_machines_yaml_returns_none(self, tmp_path):
+    def test_unowned_machines_yaml_returns_none(self, tmp_path: Path) -> None:
         m = tmp_path / "loose" / "machines.yaml"
         m.parent.mkdir()
         m.write_text("machines: {}\n", encoding="utf-8")
         assert infer_control_plane_project(self._repos(tmp_path), m) is None
 
-    def test_longest_owning_path_wins(self, tmp_path):
+    def test_longest_owning_path_wins(self, tmp_path: Path) -> None:
         # A nested agent repo checked out *inside* another wins over the ancestor.
         outer = tmp_path / "outer"
         inner = outer / "inner"
@@ -1863,7 +1874,7 @@ class TestInferControlPlaneProject:
         m.write_text("machines: {}\n", encoding="utf-8")
         assert infer_control_plane_project(repos, m) == "inner"
 
-    def test_empty_registry_returns_none(self, tmp_path):
+    def test_empty_registry_returns_none(self, tmp_path: Path) -> None:
         m = tmp_path / "machines.yaml"
         m.write_text("machines: {}\n", encoding="utf-8")
         assert infer_control_plane_project([], m) is None
@@ -1871,13 +1882,13 @@ class TestInferControlPlaneProject:
 
 class TestLoadLocalRepos:
 
-    def test_returns_empty_when_binstub_missing(self, monkeypatch):
+    def test_returns_empty_when_binstub_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
             "agent_bridge.agent_registry._agent_worktrees_bin", lambda: None,
         )
         assert load_local_repos() == []
 
-    def test_child_env_scrubs_venv_markers(self, monkeypatch):
+    def test_child_env_scrubs_venv_markers(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # The child binstub must not inherit the parent's venv interpreter
         # context, or a uv-managed Python trips an _sre "SRE module mismatch".
         import subprocess as _sp
@@ -1888,7 +1899,7 @@ class TestLoadLocalRepos:
             monkeypatch.setenv(var, "leaked")
         captured = {}
 
-        def _fake_run(argv, **kw):
+        def _fake_run(argv: Any, **kw: Any) -> Any:
             import json as _json
             captured["env"] = kw.get("env")
 
@@ -1923,8 +1934,8 @@ class TestReposRegistryAgents:
 
     @pytest.mark.parametrize("policy", ["false", "'false'"])
     def test_local_repository_policy_veto_filters_every_topology_advertisement(
-        self, tmp_path, caplog, policy,
-    ):
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, policy: Any,
+    ) -> None:
         ms = _topo_machines()
         local = ms["host-dev6"]
         row = {"name": "source-only", "agent": True, "paths": {"windows": str(tmp_path)}}
@@ -1941,7 +1952,7 @@ class TestReposRegistryAgents:
         # A similarly named remote checkout is not governed by this host's files.
         assert "cloud1" in agents
 
-    def test_local_loopback_repo_agents_without_control_plane(self):
+    def test_local_loopback_repo_agents_without_control_plane(self) -> None:
         ms = _topo_machines()
         local = ms["host-dev6"]
         # No control_plane.project, no related -> the machine is STILL addressable
@@ -1954,14 +1965,15 @@ class TestReposRegistryAgents:
         assert agents["web-app@dev6"].host == "host-dev6"
         assert agents["web-app@dev6"].ssh_environment == "windows"
         assert agents["web-app@dev6"].derived is True
-        assert "'web-app' on dev6" in agents["web-app@dev6"].description
-        assert "Primary development host." in agents["web-app@dev6"].description
-        assert "capabilities: builds, tests" in agents["web-app@dev6"].description
+        description = agents["web-app@dev6"].description or ""
+        assert "'web-app' on dev6" in description
+        assert "Primary development host." in description
+        assert "capabilities: builds, tests" in description
         assert "api-svc@dev6" in agents
         # agent: false repo -> not emitted.
         assert not any(n.startswith("docs-only") for n in agents)
 
-    def test_additive_alongside_control_plane(self):
+    def test_additive_alongside_control_plane(self) -> None:
         ms = _topo_machines()
         local = ms["host-dev6"]
         agents = derive_topology_agents(
@@ -1973,7 +1985,7 @@ class TestReposRegistryAgents:
         assert "web-app@dev6" in agents
         assert "api-svc@dev6" in agents
 
-    def test_elevated_repo_agent_born_requires_admin(self):
+    def test_elevated_repo_agent_born_requires_admin(self) -> None:
         """A repo in the elevated set yields a derived agent that is born
         ``requires_admin`` -- elevation is intrinsic to the repo, so the
         ``<repo>@<machine>`` agent routes elevated without a post-hoc patch."""
@@ -1986,7 +1998,7 @@ class TestReposRegistryAgents:
         # api-svc is not elevated -> stays non-admin.
         assert agents["api-svc@dev6"].requires_admin is False
 
-    def test_no_elevated_projects_defaults_non_admin(self):
+    def test_no_elevated_projects_defaults_non_admin(self) -> None:
         ms = _topo_machines()
         local = ms["host-dev6"]
         agents = derive_topology_agents(
@@ -1997,7 +2009,7 @@ class TestReposRegistryAgents:
         agents = derive_topology_agents(ms, None, [], None, "", self.REPOS)
         assert agents == {}
 
-    def test_unreachable_local_env_skipped(self):
+    def test_unreachable_local_env_skipped(self) -> None:
         # Local machine present, but our platform (wsl) has no matching env and
         # the machine is not ssh_ready -> not loopback, not reachable.
         data = {
@@ -2018,7 +2030,7 @@ class TestReposRegistryAgents:
         agents = derive_topology_agents(ms, None, [], local, "wsl", self.REPOS)
         assert agents == {}
 
-    def test_existing_entry_not_overridden(self):
+    def test_existing_entry_not_overridden(self) -> None:
         ms = _topo_machines()
         local = ms["host-dev6"]
         # A prior source already emitted the name -> setdefault leaves it intact
@@ -2030,7 +2042,7 @@ class TestReposRegistryAgents:
         assert agents["web-app@dev6"].derived is True
         assert agents["web-app@dev6"].host == "host-dev6"
 
-    def test_malformed_entries_ignored(self):
+    def test_malformed_entries_ignored(self) -> None:
         ms = _topo_machines()
         local = ms["host-dev6"]
         repos = [
@@ -2045,7 +2057,7 @@ class TestReposRegistryAgents:
 
 class TestLoadRelatedEntries:
 
-    def test_source_relation_does_not_declare_an_agent(self, tmp_path):
+    def test_source_relation_does_not_declare_an_agent(self, tmp_path: Path) -> None:
         d = tmp_path / ".agent-worktrees"
         d.mkdir()
         (d / "related.yaml").write_text(
@@ -2057,7 +2069,7 @@ class TestLoadRelatedEntries:
         assert derive_topology_agents(ms, None, related, ms["host-dev6"]) == {}
 
     @pytest.mark.parametrize("agent", [None, False, "true", 1])
-    def test_repo_catalog_requires_literal_agent_opt_in(self, tmp_path, agent):
+    def test_repo_catalog_requires_literal_agent_opt_in(self, tmp_path: Path, agent: Any) -> None:
         ms = _topo_machines()
         row = {"name": "source-only", "class": "worktree", "paths": {"windows": str(tmp_path)}}
         if agent is not None:
@@ -2067,7 +2079,7 @@ class TestLoadRelatedEntries:
             ms, None, [], ms["host-dev6"], "windows", [row],
         ) == {}
 
-    def test_parses_locus_and_delegate(self, tmp_path):
+    def test_parses_locus_and_delegate(self, tmp_path: Path) -> None:
         d = tmp_path / ".agent-worktrees"
         d.mkdir()
         (d / "related.yaml").write_text(textwrap.dedent("""
@@ -2084,7 +2096,7 @@ class TestLoadRelatedEntries:
         assert entries["SPO.Core"] == (["dev6", "cloud1"], "agent-bridge")
         assert entries["PushChannel"] == (["dev6"], "none")
 
-    def test_missing_file(self, tmp_path):
+    def test_missing_file(self, tmp_path: Path) -> None:
         assert _load_related_entries(tmp_path) == []
 
 
@@ -2116,7 +2128,7 @@ class TestReachability:
         },
     }
 
-    def test_unreachable_remote_skipped_but_loopback_kept(self):
+    def test_unreachable_remote_skipped_but_loopback_kept(self) -> None:
         ms = parse_machines_yaml(self.UNREADY)
         local = ms["host-dev6"]
         # We are on dev6 (windows). Nothing is ssh_ready.
@@ -2128,12 +2140,12 @@ class TestReachability:
         # Remote, not ssh_ready -> unreachable -> skipped.
         assert "cloud1" not in agents
 
-    def test_all_skipped_without_local_machine_when_unready(self):
+    def test_all_skipped_without_local_machine_when_unready(self) -> None:
         ms = parse_machines_yaml(self.UNREADY)
         # No local machine + nothing ssh_ready -> nothing reachable.
         assert derive_topology_agents(ms, "dotfiles", [], None, "") == {}
 
-    def test_related_remote_requires_ssh_ready(self):
+    def test_related_remote_requires_ssh_ready(self) -> None:
         ms = parse_machines_yaml(self.UNREADY)
         local = ms["host-dev6"]
         related = [("example-web", ["cloud1"], "agent-bridge")]
@@ -2143,27 +2155,27 @@ class TestReachability:
 
 
 class TestSplitRepoVenue:
-    def test_no_at_is_bare(self):
+    def test_no_at_is_bare(self) -> None:
         from agent_bridge.agent_registry import _split_repo_venue
         assert _split_repo_venue("dev6") == (None, "dev6")
         assert _split_repo_venue("codespace:foo") == (None, "codespace:foo")
 
-    def test_repo_at_venue(self):
+    def test_repo_at_venue(self) -> None:
         from agent_bridge.agent_registry import _split_repo_venue
         assert _split_repo_venue("SPO.Core@dev6") == ("SPO.Core", "dev6")
 
-    def test_namespaced_venue(self):
+    def test_namespaced_venue(self) -> None:
         from agent_bridge.agent_registry import _split_repo_venue
         assert _split_repo_venue("example-web@codespace:foo") == ("example-web", "codespace:foo")
 
-    def test_empty_side_is_bare(self):
+    def test_empty_side_is_bare(self) -> None:
         from agent_bridge.agent_registry import _split_repo_venue
         assert _split_repo_venue("@dev6") == (None, "@dev6")
         assert _split_repo_venue("repo@") == (None, "repo@")
 
 
 class TestVenueBoundResolve:
-    def setup_method(self):
+    def setup_method(self) -> None:
         self.machines = parse_machines_yaml(TOPO_MACHINES_DATA)
         self.agents = {
             "dev6": AgentConfig(
@@ -2173,7 +2185,7 @@ class TestVenueBoundResolve:
         }
 
     @pytest.mark.asyncio
-    async def test_repo_at_machine_rebinds_project_loopback(self):
+    async def test_repo_at_machine_rebinds_project_loopback(self) -> None:
         from unittest.mock import patch
         local = self.machines["host-dev6"]
         with patch(
@@ -2187,7 +2199,7 @@ class TestVenueBoundResolve:
         assert target.project == "SPO.Core"
 
     @pytest.mark.asyncio
-    async def test_repo_at_machine_rebinds_plugin_args_not_default_projects(self):
+    async def test_repo_at_machine_rebinds_plugin_args_not_default_projects(self) -> None:
         # Regression: _resolve_static(venue) resolves plugin args for the
         # venue's own DEFAULT project ("dotfiles") before _bind_repo swaps
         # in the requested repo ("SPO.Core") -- the final copilot_args must
@@ -2195,10 +2207,10 @@ class TestVenueBoundResolve:
         from unittest.mock import patch
         local = self.machines["host-dev6"]
 
-        def _own(project, cwd=None):
+        def _own(project: Any, cwd: Any=None) -> Any:
             return ["--plugin-dir", f"/own/{project}"]
 
-        def _related(project):
+        def _related(project: Any) -> Any:
             return ["--plugin-dir", f"/related/{project}"]
 
         with patch(
@@ -2219,7 +2231,7 @@ class TestVenueBoundResolve:
         assert "/related/SPO.Core" in target.copilot_args
 
     @pytest.mark.asyncio
-    async def test_repo_at_machine_rebind_never_re_resolves_old_project(self):
+    async def test_repo_at_machine_rebind_never_re_resolves_old_project(self) -> None:
         # Rebinding must build copilot_args from the configured base
         # (old_config.copilot_args) plus a single fresh resolution for the
         # final bound repo -- it must never re-resolve the venue's default
@@ -2237,7 +2249,7 @@ class TestVenueBoundResolve:
         own_calls: list[str] = []
         related_calls: list[str] = []
 
-        def _own(project, cwd=None):
+        def _own(project: Any, cwd: Any=None) -> Any:
             own_calls.append(project)
             # Deliberately returns something DIFFERENT each time it's
             # called for "dotfiles" -- proves this project is never
@@ -2246,7 +2258,7 @@ class TestVenueBoundResolve:
                 return ["--plugin-dir", f"/own/dotfiles-call-{len(own_calls)}"]
             return ["--plugin-dir", f"/own/{project}"]
 
-        def _related(project):
+        def _related(project: Any) -> Any:
             related_calls.append(project)
             return ["--plugin-dir", f"/related/{project}"]
 
@@ -2268,7 +2280,7 @@ class TestVenueBoundResolve:
         assert "/related/SPO.Core" in target.copilot_args
 
     @pytest.mark.asyncio
-    async def test_repo_at_machine_rebind_preserves_cwd_fallback(self):
+    async def test_repo_at_machine_rebind_preserves_cwd_fallback(self) -> None:
         # Regression: a venue whose own project has no
         # registry anchor resolves its own-plugin args via the cwd fallback
         # (_own_plugin_args(project, cwd)). Rebinding to the SAME project
@@ -2283,7 +2295,7 @@ class TestVenueBoundResolve:
             ),
         }
 
-        def _own(project, cwd=None):
+        def _own(project: Any, cwd: Any=None) -> Any:
             if project == "demo" and cwd == "/checkout/demo":
                 return ["--plugin-dir", "/from-cwd/demo"]
             return []
@@ -2300,7 +2312,7 @@ class TestVenueBoundResolve:
         assert "/from-cwd/demo" in target.copilot_args
 
     @pytest.mark.asyncio
-    async def test_repo_at_machine_rebind_different_project_ignores_venue_cwd(self):
+    async def test_repo_at_machine_rebind_different_project_ignores_venue_cwd(self) -> None:
         # Regression: the cwd fallback above is ONLY valid
         # when `repo` is the venue's own default project (genuinely the
         # same checkout) -- for any OTHER repo, `target.cwd` belongs to the
@@ -2315,7 +2327,7 @@ class TestVenueBoundResolve:
             ),
         }
 
-        def _own(project, cwd=None):
+        def _own(project: Any, cwd: Any=None) -> Any:
             if project == "demo" and cwd == "/checkout/demo":
                 return ["--plugin-dir", "/from-cwd/demo"]
             if project == "other-repo" and cwd is None:
@@ -2338,7 +2350,7 @@ class TestVenueBoundResolve:
         assert "/own/other-repo" in target.copilot_args
 
     @pytest.mark.asyncio
-    async def test_repo_at_remote_machine_leaves_ssh_copilot_args_untouched(self):
+    async def test_repo_at_remote_machine_leaves_ssh_copilot_args_untouched(self) -> None:
         # Regression: a genuine-remote (non-loopback) venue
         # never had plugin args appended by _resolve_static in the first
         # place -- _bind_repo must not recompute a "stale suffix" for it and
@@ -2355,7 +2367,7 @@ class TestVenueBoundResolve:
         }
         local = self.machines["host-dev6"]  # dispatcher is dev6, not cloud1
 
-        def _own(project, cwd=None):
+        def _own(project: Any, cwd: Any=None) -> Any:
             return ["--plugin-dir", f"/own/{project}"]
 
         with patch(
@@ -2373,7 +2385,7 @@ class TestVenueBoundResolve:
         assert target.copilot_args == ["--plugin-dir", "/own/dotfiles"]
 
     @pytest.mark.asyncio
-    async def test_bare_venue_rebind_through_sender_repo_uses_final_project(self):
+    async def test_bare_venue_rebind_through_sender_repo_uses_final_project(self) -> None:
         # The other rebinding path: a bare machine resolved
         # via a namespace/bare candidate, then rebound through _bind_repo.
         # Exercise it the same way the venue-bound path is exercised above --
@@ -2384,10 +2396,10 @@ class TestVenueBoundResolve:
             "box": AgentConfig(name="box", project="dotfiles", derived=True),
         }
 
-        def _own(project, cwd=None):
+        def _own(project: Any, cwd: Any=None) -> Any:
             return ["--plugin-dir", f"/own/{project}"]
 
-        def _related(project):
+        def _related(project: Any) -> Any:
             return ["--plugin-dir", f"/related/{project}"]
 
         resolver = AgentResolver(agents, self.machines)
@@ -2406,7 +2418,7 @@ class TestVenueBoundResolve:
         assert "/related/SPO.Core" in target.copilot_args
 
     @pytest.mark.asyncio
-    async def test_explicit_repo_at_machine_agent_resolves_static(self):
+    async def test_explicit_repo_at_machine_agent_resolves_static(self) -> None:
         # A derived <repo>@<machine> entry that IS an exact registry key resolves
         # directly (loopback) -- it needs no bare venue agent to rebind onto.
         from unittest.mock import patch
@@ -2427,7 +2439,7 @@ class TestVenueBoundResolve:
         assert target.project == "web-app"
 
     @pytest.mark.asyncio
-    async def test_repo_at_machine_default_project_when_bare(self):
+    async def test_repo_at_machine_default_project_when_bare(self) -> None:
         from unittest.mock import patch
         local = self.machines["host-dev6"]
         with patch(
@@ -2440,18 +2452,18 @@ class TestVenueBoundResolve:
         assert target.project == "dotfiles"
 
     @pytest.mark.asyncio
-    async def test_cross_repo_to_command_venue_unsupported(self):
+    async def test_cross_repo_to_command_venue_unsupported(self) -> None:
         # A namespace resolver whose resolve() has no `repo` kwarg -> a
         # <repo>@<venue> request must raise, not silently launch the default.
         class _NoRepoResolver:
             prefix = "widget"
-            async def ensure_ready(self, name): ...
-            async def list_agents(self): return []
-            async def resolve(self, name, *, extra_plugins=()):
+            async def ensure_ready(self, name: Any) -> None: ...
+            async def list_agents(self) -> Any: return []
+            async def resolve(self, name: Any, *, extra_plugins: Any=()) -> Any:
                 from agent_bridge.transport import SpawnTarget
                 return SpawnTarget(type="command", spawn_command=["x"])
         resolver = AgentResolver({}, {})
-        resolver.register_namespace_resolver(_NoRepoResolver())
+        resolver.register_namespace_resolver(cast(NamespaceResolver, _NoRepoResolver()))
         with pytest.raises(ValueError, match="not supported"):
             await resolver.resolve_async("dotfiles@widget:thing")
 
@@ -2459,7 +2471,7 @@ class TestVenueBoundResolve:
 class TestSenderRepoFallback:
     """Bare machine venue -> sender's repo (venue-default-else-sender, #173)."""
 
-    def setup_method(self):
+    def setup_method(self) -> None:
         self.machines = parse_machines_yaml(TOPO_MACHINES_DATA)
         self.agents = {
             "dev6": AgentConfig(
@@ -2471,7 +2483,7 @@ class TestSenderRepoFallback:
             ),
         }
 
-    def _resolver(self):
+    def _resolver(self) -> Any:
         from unittest.mock import patch
         local = self.machines["host-dev6"]
         return patch(
@@ -2480,7 +2492,7 @@ class TestSenderRepoFallback:
         )
 
     @pytest.mark.asyncio
-    async def test_bare_machine_uses_sender_repo(self):
+    async def test_bare_machine_uses_sender_repo(self) -> None:
         with self._resolver():
             r = AgentResolver(self.agents, self.machines)
             target = await r.resolve_async("dev6", sender_repo="SPO.Core")
@@ -2489,7 +2501,7 @@ class TestSenderRepoFallback:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("qualifier", ["", "#session"])
-    async def test_cwd_owning_harness_survives_knowledge_default(self, monkeypatch, qualifier):
+    async def test_cwd_owning_harness_survives_knowledge_default(self, monkeypatch: pytest.MonkeyPatch, qualifier: Any) -> None:
         from agent_bridge import __main__ as cli
         from agent_bridge import caller_project, worktree_head
 
@@ -2513,21 +2525,21 @@ class TestSenderRepoFallback:
         assert explicit.project == "product-fixture"
 
     @pytest.mark.asyncio
-    async def test_bare_machine_no_sender_keeps_default(self):
+    async def test_bare_machine_no_sender_keeps_default(self) -> None:
         with self._resolver():
             r = AgentResolver(self.agents, self.machines)
             target = await r.resolve_async("dev6")
         assert target.project == "dotfiles"
 
     @pytest.mark.asyncio
-    async def test_sender_equal_default_is_noop(self):
+    async def test_sender_equal_default_is_noop(self) -> None:
         with self._resolver():
             r = AgentResolver(self.agents, self.machines)
             target = await r.resolve_async("dev6", sender_repo="dotfiles")
         assert target.project == "dotfiles"
 
     @pytest.mark.asyncio
-    async def test_sender_repo_does_not_override_project_agent(self):
+    async def test_sender_repo_does_not_override_project_agent(self) -> None:
         # A bare project agent (auto-discovered, not a machine venue) is NOT
         # a venue -- the sender repo must not rebind it.
         with self._resolver():
@@ -2539,12 +2551,12 @@ class TestSenderRepoFallback:
 class TestResolveRepoRemote:
     """#174: resolve a logical repo name -> git remote from the repos registry."""
 
-    def _write(self, tmp_path, monkeypatch, body):
+    def _write(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: Any) -> None:
         p = tmp_path / "repos.yaml"
         p.write_text(body, encoding="utf-8")
         monkeypatch.setenv("AGENT_WORKTREES_REPOS_YAML", str(p))
 
-    def test_reads_remote_from_registry(self, tmp_path, monkeypatch):
+    def test_reads_remote_from_registry(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge.agent_registry import resolve_repo_remote
         self._write(
             tmp_path, monkeypatch,
@@ -2552,7 +2564,7 @@ class TestResolveRepoRemote:
         )
         assert resolve_repo_remote("example-marketplace") == "https://x/example-marketplace"
 
-    def test_basename_fallback_is_case_insensitive(self, tmp_path, monkeypatch):
+    def test_basename_fallback_is_case_insensitive(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge.agent_registry import resolve_repo_remote
         self._write(
             tmp_path, monkeypatch,
@@ -2560,17 +2572,17 @@ class TestResolveRepoRemote:
         )
         assert resolve_repo_remote("example-marketplace") == "https://x/d"
 
-    def test_unknown_repo_is_none(self, tmp_path, monkeypatch):
+    def test_unknown_repo_is_none(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge.agent_registry import resolve_repo_remote
         self._write(tmp_path, monkeypatch, "repos:\n  other:\n    remote: https://x\n")
         assert resolve_repo_remote("nope") is None
 
-    def test_missing_remote_field_is_none(self, tmp_path, monkeypatch):
+    def test_missing_remote_field_is_none(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge.agent_registry import resolve_repo_remote
         self._write(tmp_path, monkeypatch, "repos:\n  x:\n    class: worktree\n")
         assert resolve_repo_remote("x") is None
 
-    def test_missing_registry_is_none(self, tmp_path, monkeypatch):
+    def test_missing_registry_is_none(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from agent_bridge.agent_registry import resolve_repo_remote
         monkeypatch.setenv(
             "AGENT_WORKTREES_REPOS_YAML", str(tmp_path / "absent.yaml")
@@ -2581,29 +2593,31 @@ class TestResolveRepoRemote:
 class _RepoRemoteAwareResolver(CliNamespaceResolver):
     """Codespace-like resolver that records repo + repo_remote it receives."""
 
-    def __init__(self, prefix_val="cs"):
+    def __init__(self, prefix_val: Any="cs") -> None:
         super().__init__(prefix_val, "isolated-fixture-provider")
-        self.seen: dict = {}
+        self.seen: dict[str, Any] = {}
 
     @property
     def prefix(self) -> str:
         return self._prefix
 
-    async def resolve(self, name, *, extra_plugins=(), repo=None, repo_remote=None):
+    async def resolve(self, name: Any, *, extra_plugins: Any=(), repo: Any=None, repo_remote: Any=None) -> Any:
         self.seen = {"name": name, "repo": repo, "repo_remote": repo_remote}
         return SpawnTarget(type="command", spawn_command=["echo", name])
 
-    async def list(self):
+    async def list(self, *, timeout: float | None = None) -> list[NamespaceAgentInfo]:
         return []
 
-    async def ensure_ready(self, name):
+    async def ensure_ready(self, name: Any) -> Any:
         return None
 
 
 class _RepoOnlyResolver(_RepoRemoteAwareResolver):
     """Older provider: accepts repo but NOT repo_remote."""
 
-    async def resolve(self, name, *, extra_plugins=(), repo=None):
+    async def resolve(  # type: ignore[override]
+        self, name: Any, *, extra_plugins: Any = (), repo: Any = None
+    ) -> Any:
         self.seen = {"name": name, "repo": repo}
         return SpawnTarget(type="command", spawn_command=["echo", name])
 
@@ -2613,7 +2627,7 @@ class TestRepoRemoteThreading:
     """#174: agent-bridge threads repo_remote into <repo>@<venue> dispatch."""
 
     @pytest.mark.asyncio
-    async def test_repo_remote_forwarded_to_resolver(self, monkeypatch):
+    async def test_repo_remote_forwarded_to_resolver(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
             "agent_bridge.agent_registry.resolve_repo_remote",
             lambda repo: (
@@ -2629,7 +2643,7 @@ class TestRepoRemoteThreading:
         assert pr.seen["name"] == "mycs"
 
     @pytest.mark.asyncio
-    async def test_repo_only_resolver_still_works(self, monkeypatch):
+    async def test_repo_only_resolver_still_works(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # repo_remote absent from the resolver signature -> silently dropped
         # (back-compat), while repo is still honored (no raise).
         monkeypatch.setattr(
@@ -2643,7 +2657,7 @@ class TestRepoRemoteThreading:
         assert pr.seen == {"name": "mycs", "repo": "example-marketplace"}
 
 
-def test_detect_local_machine_via_hostname_field(monkeypatch):
+def test_detect_local_machine_via_hostname_field(monkeypatch: pytest.MonkeyPatch) -> None:
     """A machine keyed by a friendly name self-detects via its `hostname:` field
     (the box's COMPUTERNAME differs from the machines.yaml key)."""
     from agent_bridge.agent_registry import _detect_local_machine
@@ -2665,7 +2679,7 @@ def test_detect_local_machine_via_hostname_field(monkeypatch):
 class TestWorktreeDiscoveryEligibility:
     """The worktree-discovery crawl skips agents that opt out (spawn bodies)."""
 
-    def test_crawl_excludes_worktree_discovery_false(self):
+    def test_crawl_excludes_worktree_discovery_false(self) -> None:
         import asyncio
 
         from agent_bridge.routes.worktrees import WorktreeDiscoveryCache
@@ -2677,7 +2691,7 @@ class TestWorktreeDiscoveryEligibility:
         cache = WorktreeDiscoveryCache()
         crawled: list[str] = []
 
-        async def fake_crawl_agent(agent_name, config, resolver, *, epoch=None, classify=True):
+        async def fake_crawl_agent(agent_name: Any, config: Any, resolver: Any, *, epoch: Any=None, classify: Any=True) -> Any:
             crawled.append(agent_name)
             return []
 
@@ -2699,7 +2713,7 @@ class TestAgentWorktreesBinResolution:
     ~/.local/bin). Regression for the 'Exec format error: agent-worktrees.cmd'
     that silently broke the ground-layer lineage writes."""
 
-    def test_posix_fallback_prefers_extensionless_binstub(self, tmp_path, monkeypatch):
+    def test_posix_fallback_prefers_extensionless_binstub(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         import agent_bridge.agent_registry as ar
 
         # ~/.local/bin carries all three side by side, as on WSL.
@@ -2711,15 +2725,15 @@ class TestAgentWorktreesBinResolution:
 
         import shutil as _sh
         monkeypatch.setattr(_sh, "which", lambda _n: None)  # daemon: not on PATH
-        monkeypatch.setattr(ar.Path, "home", classmethod(lambda cls: tmp_path))
-        monkeypatch.setattr(ar.os, "name", "posix")
+        monkeypatch.setattr("agent_bridge.agent_registry.Path.home", classmethod(lambda cls: tmp_path))
+        monkeypatch.setattr("agent_bridge.agent_registry.os.name", "posix")
 
         got = ar._agent_worktrees_bin()
         assert got is not None
         assert got.endswith("agent-worktrees")
         assert not got.endswith(".cmd")
 
-    def test_windows_fallback_prefers_cmd(self, tmp_path, monkeypatch):
+    def test_windows_fallback_prefers_cmd(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         import agent_bridge.agent_registry as ar
 
         bindir = tmp_path / ".local" / "bin"
@@ -2729,14 +2743,14 @@ class TestAgentWorktreesBinResolution:
 
         import shutil as _sh
         monkeypatch.setattr(_sh, "which", lambda _n: None)
-        monkeypatch.setattr(ar.Path, "home", classmethod(lambda cls: tmp_path))
-        monkeypatch.setattr(ar.os, "name", "nt")
+        monkeypatch.setattr("agent_bridge.agent_registry.Path.home", classmethod(lambda cls: tmp_path))
+        monkeypatch.setattr("agent_bridge.agent_registry.os.name", "nt")
 
         got = ar._agent_worktrees_bin()
         assert got is not None
         assert got.endswith("agent-worktrees.cmd")
 
-    def test_which_hit_is_used_directly(self, monkeypatch):
+    def test_which_hit_is_used_directly(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import shutil as _sh
 
         import agent_bridge.agent_registry as ar

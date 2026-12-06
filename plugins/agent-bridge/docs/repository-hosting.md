@@ -255,7 +255,7 @@ preflight without publishing a running child or new host authority.
 | Local ACP | Current installation's canonical check; managed IDs stay with Worktrees |
 | CodeSpace workspace ACP | Selected portable preflight and bundled launch checks over existing transport |
 | Trusted-container workspace ACP | Exact instance/user inspection, stdin read over the runtime proxy, then bundled launch checks |
-| SSH/project ACP | Existing receiving owner and shell checks remain; no new SSH Session Host is introduced |
+| SSH/project ACP | Existing receiving owner and shell checks remain; the prepared `ssh` client runs under a local Session Host, with no far-side Host |
 | Managed remote worktree ID | Existing allocation/resolution owner remains required; an unavailable operation refuses rather than treating the ID as a path |
 | Muxed/standalone remote-driver | Existing owner and mode remain unchanged by this policy slice |
 

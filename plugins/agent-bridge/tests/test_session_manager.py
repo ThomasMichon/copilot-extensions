@@ -144,40 +144,40 @@ def _venue(target: SpawnTarget) -> dict[str, Any]:
 
 @pytest.mark.usefixtures("provider_admission")
 @pytest.mark.asyncio
-async def test_failed_process_launch_reaps_wrapper_tree(
+async def test_failed_hosted_launch_reaps_transport_host(
     session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stage-7 failure must not leave a provider/SSH holder alive."""
+    """A stage-7 failure must not leave a provider/SSH holder or its Host alive."""
+    from agent_bridge import hosted_transport_launch
+    from agent_bridge.hosted_transport_launch import HostedLaunch, HostedLaunchCustody
 
-    class FakeAgentProcess:
-        def __init__(self) -> None:
-            self.proc = MagicMock()
-            self.proc.pid = 4242
-            self.alive = True
-            self.kill = AsyncMock(side_effect=self._mark_dead)
+    async def prepare(target: SpawnTarget, **_kwargs: Any) -> HostedLaunch:
+        return HostedLaunch(
+            argv=list(target.spawn_command or []), env={}, cwd=None, boundary="command",
+        )
 
-        async def _mark_dead(self) -> None:
-            self.alive = False
+    spawners: list[HostedLaunchCustody] = []
 
-        @property
-        def pid(self) -> int:
-            return cast(int, self.proc.pid)
+    async def connect(self: SessionManager, target: SpawnTarget, **kwargs: Any) -> Any:
+        spawner = kwargs["spawner"]
+        assert kwargs["hosted_launch"].argv == ["provider", "exec", "--stdio"]
+        spawner.spawned = MagicMock(child_pid=4242, host_pid=4243)
+        spawners.append(spawner)
+        raise TimeoutError
 
-    agent_proc = FakeAgentProcess()
-    client = MagicMock()
-    client.auto_approve = True
-    client.start = AsyncMock(side_effect=TimeoutError)
-    client.shutdown = AsyncMock()
-    client.stderr_tail.return_value = "provider launch stalled"
+    reaps: list[str] = []
 
-    monkeypatch.setattr(
-        "agent_bridge.session_manager.spawn",
-        AsyncMock(return_value=agent_proc),
-    )
-    monkeypatch.setattr(
-        "agent_bridge.session_manager.AcpClient",
-        MagicMock(return_value=client),
-    )
+    async def reap(self: HostedLaunchCustody, manager: Any, session_id: str, reason: str) -> Any:
+        if self.reaped is None:
+            reaps.append(reason)
+            self.reaped = {"pid": 4242, "host_pid": 4243, "reaped": True, "identity_refused": [4243]}
+        return self.reaped
+
+    monkeypatch.setattr(hosted_transport_launch, "prepare_hosted_launch", prepare)
+    monkeypatch.setattr(SessionManager, "_connect_via_session_host", connect)
+    monkeypatch.setattr(HostedLaunchCustody, "reap", reap)
+    never = AsyncMock(side_effect=AssertionError("process-owned ACP transport"))
+    monkeypatch.setattr("agent_bridge.session_manager.spawn", never)
 
     session = await session_manager.start_session(
         SpawnTarget(
@@ -192,9 +192,11 @@ async def test_failed_process_launch_reaps_wrapper_tree(
     )
 
     assert session.status is SessionStatus.FAILED
-    client.shutdown.assert_awaited_once()
-    agent_proc.kill.assert_awaited_once()
-    assert agent_proc.alive is False
+    assert len(spawners) == 1 and reaps == ["hosted launch failed"]
+    never.assert_not_awaited()
+    assert session.event_log is not None
+    cleanup = [e.data for e in session.event_log.get_events() if e.event == "failed_launch_cleanup"]
+    assert cleanup == [{"pid": 4242, "reaped": True, "identity_refused": [4243]}]
 
 
 class TestDefaultCwd:
@@ -251,9 +253,31 @@ class TestUsageModelMerge:
 
 @pytest.fixture
 def _patch_spawn() -> Iterator[MagicMock]:
-    """Patch spawn to return a mock AgentProcess."""
-    with patch("agent_bridge.session_manager.spawn") as mock_spawn:
+    """Fake the transport launch: ``spawn`` and SSH/command Host preparation.
+
+    ACP sessions host their SSH/command transport under a Session Host, so the
+    prepared launch (recorded on the yielded mock's ``prepared``) never touches
+    a real ssh client or provider command. A test may set ``on_prepare`` to an
+    async ``(target, **kwargs)`` hook that observes each preparation.
+    """
+    from agent_bridge.hosted_transport_launch import HostedLaunch
+
+    prepared: list[SpawnTarget] = []
+
+    async def _prepare(target: SpawnTarget, **kwargs: Any) -> HostedLaunch:
+        if mock_spawn.on_prepare is not None:
+            await mock_spawn.on_prepare(target, **kwargs)
+        prepared.append(target)
+        return HostedLaunch(
+            argv=["transport"], env={}, cwd=target.cwd,
+            boundary="ssh" if target.type == "ssh" else "command",
+        )
+
+    with patch("agent_bridge.session_manager.spawn") as mock_spawn, \
+            patch("agent_bridge.hosted_transport_launch.prepare_hosted_launch", _prepare):
         mock_spawn.return_value = _mock_agent_proc()
+        mock_spawn.prepared = prepared
+        mock_spawn.on_prepare = None
         yield mock_spawn
 
 
@@ -277,27 +301,45 @@ def provider_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Prov
 
 
 @pytest.fixture
-def _patch_acp(mock_acp_client: MagicMock) -> Iterator[MagicMock]:
+def _patch_acp(mock_acp_client: MagicMock, hosted_acp_open: Any) -> Iterator[MagicMock]:
     """Patch AcpClient construction to return a mock.
 
     Session Hosts are always on (dotfiles#1478), so a local ``start_session``
     now connects through ``_connect_via_session_host`` (a survivable host +
     loopback socket) rather than the classic ``spawn`` + ``AcpClient`` path.
     That machinery can't stand up in a unit test, so we also stub the host
-    connect to hand back the mock client + a stable acp session id. (``resume``
-    still uses the classic ``spawn``/``load_session`` path -- ``_patch_spawn``
-    covers that -- so resume tests keep asserting ``load_session``.)
+    connect to hand back the mock client + a stable acp session id. Resume,
+    recreate and resync relaunch through the Host as well; their connect loads
+    (or creates) the native session itself, so the fake emulates that and resume
+    tests keep asserting ``load_session``. Each connect's ``(target, kwargs)``
+    is recorded on the yielded mock's ``host_connects``.
     """
+    host_connects: list[tuple[SpawnTarget, dict[str, Any]]] = []
+
     async def _fake_host_connect(
         self: SessionManager, target: SpawnTarget, **kwargs: Any
     ) -> tuple[MagicMock, str]:
-        return mock_acp_client, mock_acp_client.acp_session_id
+        host_connects.append((target, kwargs))
+        client: Any = mock_acp_client
+        if kwargs.get("spawner") is not None:
+            # An owned relaunch (resume ladder, recreate, resync) builds its
+            # own client; route it through the patched class like the real
+            # connect so a test's AcpClient factory still applies.
+            from agent_bridge import session_manager as core
+
+            client = core.AcpClient(
+                on_event=kwargs.get("on_acp_event"),
+                on_permission=kwargs.get("permission_callback"),
+            )
+        opened: tuple[MagicMock, str] = await hosted_acp_open(client, kwargs)
+        return opened
 
     with patch("agent_bridge.session_manager.AcpClient") as mock_cls, \
             patch.object(
                 SessionManager, "_connect_via_session_host", _fake_host_connect
             ):
         mock_cls.return_value = mock_acp_client
+        mock_cls.host_connects = host_connects
         yield mock_cls
 
 
@@ -4302,7 +4344,7 @@ class TestAcpLaunchPreapproval:
         ):
             await session_manager.resume_session(session.session_id)
 
-        spawned = _patch_spawn.call_args.args[0]
+        spawned = _patch_acp.host_connects[-1][0]
         assert spawned.copilot_args == ["--request-flag", "--allow-all"]
         durable = session_manager._db.execute_read(
             "SELECT target_json FROM sessions WHERE id=?", (session.session_id,),
@@ -4327,7 +4369,7 @@ class TestAcpLaunchPreapproval:
                 session.session_id, permission_callback=AsyncMock(),
             )
 
-        assert _patch_spawn.call_args.args[0].copilot_args == ["--request-flag"]
+        assert _patch_acp.host_connects[-1][0].copilot_args == ["--request-flag"]
 
 
 @pytest.mark.usefixtures("provider_admission")
@@ -4738,14 +4780,17 @@ class TestResumeSession:
                 session = await session_manager.start_session(spawn_target)
             await session_manager.stop_session(session.session_id)
 
-        # Now resume with failing ACP
-        with patch("agent_bridge.session_manager.AcpClient") as mock_cls:
-            fail_client = MagicMock()
-            fail_client.start = AsyncMock(side_effect=RuntimeError("spawn failed"))
-            fail_client.shutdown = AsyncMock()
-            fail_client.stderr_tail = MagicMock(return_value="")
-            mock_cls.return_value = fail_client
+        # Now resume with a failing hosted launch.
+        async def _failing_host_connect(
+            self: SessionManager, target: SpawnTarget, **kwargs: Any,
+        ) -> tuple[MagicMock, str]:
+            raise RuntimeError("spawn failed")
 
+        with patch.object(
+            SessionManager, "_connect_via_session_host", _failing_host_connect,
+        ), patch.object(
+            session_manager, "_try_reattach_live_host", AsyncMock(return_value=False),
+        ):
             with pytest.raises(RuntimeError, match="spawn failed"):
                 await session_manager.resume_session(session.session_id)
 

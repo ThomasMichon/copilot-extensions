@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from agent_bridge import owned_workspace as owned, transport
 from agent_bridge.acquisition_contract import AcquisitionRefused
-from agent_bridge.models import SessionStatus
+from agent_bridge.db import Database
 from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.spawn_target import SpawnTarget
 from test_session_manager import _patch_acp as _patch_acp, _patch_spawn as _patch_spawn
 
@@ -25,7 +27,7 @@ def target() -> SpawnTarget:
     )
 
 
-def capabilities() -> dict:
+def capabilities() -> dict[str, Any]:
     return {
         "schema": "copilot-extensions.worktree-allocation", "version": 1, "role": "origin",
         "creator": "origin/control/parent",
@@ -38,7 +40,7 @@ def capabilities() -> dict:
     }
 
 
-def result(key: str) -> dict:
+def result(key: str) -> dict[str, Any]:
     return {
         "creation": {"version": 1, "status": "complete"},
         "worktree": {
@@ -62,8 +64,10 @@ def result(key: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_origin_local_command_then_existing_child_without_link_ack(monkeypatch):
-    session = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
+async def test_origin_local_command_then_existing_child_without_link_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session: Any = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
     key = owned._intent(session.target)["creation_key"]
     command = AsyncMock(side_effect=[capabilities(), result(key)])
     monkeypatch.setattr(owned, "worktree_command", command)
@@ -94,13 +98,15 @@ async def test_origin_local_command_then_existing_child_without_link_ack(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_lost_create_capture_recovers_same_durable_intent(monkeypatch):
-    session = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
+async def test_lost_create_capture_recovers_same_durable_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session: Any = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
     persisted = session.target.to_json()
     key = owned._intent(session.target)["creation_key"]
     effects = set()
 
-    async def command(args, project, **kwargs):
+    async def command(args: list[str], project: str, **kwargs: Any) -> Any:
         if args[0] == "worktree-allocation":
             return capabilities()
         effects.add(args[args.index("--creation-key") + 1])
@@ -109,7 +115,7 @@ async def test_lost_create_capture_recovers_same_durable_intent(monkeypatch):
             raise AcquisitionRefused("owner_operation_pending", "capture lost")
         return result(key)
 
-    calls = []
+    calls: list[str] = []
     monkeypatch.setattr(owned, "worktree_command", command)
     db = Mock()
     with pytest.raises(AcquisitionRefused, match="capture lost"):
@@ -122,8 +128,11 @@ async def test_lost_create_capture_recovers_same_durable_intent(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy", [False, True])
-async def test_missing_capability_or_legacy_intent_never_allocates(monkeypatch, legacy):
-    session = SimpleNamespace(
+async def test_missing_capability_or_legacy_intent_never_allocates(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    session: Any = SimpleNamespace(
         session_id="bridge-session", target=target() if legacy else owned.arm(target(), "bridge-session"),
     )
     command = AsyncMock(return_value={})
@@ -138,12 +147,14 @@ async def test_missing_capability_or_legacy_intent_never_allocates(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_existing_native_resume_is_not_reclassified_as_owned_allocation(monkeypatch):
+async def test_existing_native_resume_is_not_reclassified_as_owned_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     selected = target()
     selected.native_resume_id = "original-native"
     command = AsyncMock(side_effect=AssertionError("existing native resume must not allocate"))
     monkeypatch.setattr(owned, "worktree_command", command)
-    session = SimpleNamespace(session_id="existing-session", target=selected)
+    session: Any = SimpleNamespace(session_id="existing-session", target=selected)
     await owned.prepare_session(session, Mock())
     manager = SimpleNamespace(exec_command=AsyncMock(return_value=SimpleNamespace(
         timed_out=False, exit_code=0, stdout=json.dumps({
@@ -160,8 +171,12 @@ async def test_existing_native_resume_is_not_reclassified_as_owned_allocation(mo
     ("creator", "other/control/parent"), ("linkage", "closed"),
     ("receiving_status", "unknown"), ("creation_key", "different"),
 ])
-async def test_changed_or_unknown_result_never_becomes_an_embodiment(monkeypatch, field, value):
-    session = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
+async def test_changed_or_unknown_result_never_becomes_an_embodiment(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: Any,
+) -> None:
+    session: Any = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
     response = result(owned._intent(session.target)["creation_key"])
     response["allocation"][field] = value
     monkeypatch.setattr(owned, "worktree_command", AsyncMock(side_effect=[capabilities(), response]))
@@ -178,8 +193,11 @@ async def test_changed_or_unknown_result_never_becomes_an_embodiment(monkeypatch
     {"machine": "renamed-host", "execution_machine": "renamed-execution"},
     {"machine_identity_version": "invalid", "execution_machine": None},
 ])
-async def test_receiving_row_labels_do_not_replace_original_allocation_destination(monkeypatch, names):
-    session = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
+async def test_receiving_row_labels_do_not_replace_original_allocation_destination(
+    monkeypatch: pytest.MonkeyPatch,
+    names: Any,
+) -> None:
+    session: Any = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
     intent = dict(owned._intent(session.target))
     response = result(intent["creation_key"])
     response["worktree"].pop("execution_machine")
@@ -203,9 +221,12 @@ async def test_receiving_row_labels_do_not_replace_original_allocation_destinati
     ("worktree", "creation_nonce", None), ("worktree", "path", "relative/child"),
 ])
 async def test_machine_free_result_keeps_destination_and_workspace_admission(
-    monkeypatch, section, field, value,
-):
-    session = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
+    monkeypatch: pytest.MonkeyPatch,
+    section: str,
+    field: str,
+    value: Any,
+) -> None:
+    session: Any = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
     response = result(owned._intent(session.target)["creation_key"])
     response["worktree"].pop("execution_machine")
     changed = response["allocation"]["target"] if section == "target" else response["worktree"]
@@ -219,10 +240,12 @@ async def test_machine_free_result_keeps_destination_and_workspace_admission(
 
 
 @pytest.mark.asyncio
-async def test_actual_creator_probe_normalizes_legacy_machine_without_rebinding_owner(monkeypatch):
+async def test_actual_creator_probe_normalizes_legacy_machine_without_rebinding_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     selected = target()
     selected.caller_owner_ref = "legacy-origin/control/parent#session"
-    session = SimpleNamespace(session_id="bridge-session", target=owned.arm(selected, "bridge-session"))
+    session: Any = SimpleNamespace(session_id="bridge-session", target=owned.arm(selected, "bridge-session"))
     key = owned._intent(session.target)["creation_key"]
     command = AsyncMock(side_effect=[capabilities(), result(key)])
     monkeypatch.setattr(owned, "worktree_command", command)
@@ -233,8 +256,10 @@ async def test_actual_creator_probe_normalizes_legacy_machine_without_rebinding_
 
 
 @pytest.mark.asyncio
-async def test_foreign_or_missing_actual_origin_proof_refuses_before_create(monkeypatch):
-    session = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
+async def test_foreign_or_missing_actual_origin_proof_refuses_before_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session: Any = SimpleNamespace(session_id="bridge-session", target=owned.arm(target(), "bridge-session"))
     capability = capabilities()
     capability["creator"] = "receiver/control/parent"
     command = AsyncMock(return_value=capability)
@@ -246,12 +271,16 @@ async def test_foreign_or_missing_actual_origin_proof_refuses_before_create(monk
 
 @pytest.mark.asyncio
 async def test_real_session_manager_persists_intent_and_child_before_native_start(
-    session_manager, tmp_db, monkeypatch, _patch_spawn, _patch_acp,
-):
+    session_manager: SessionManager,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    _patch_spawn: Any,
+    _patch_acp: Any,
+) -> None:
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
     operations = []
 
-    async def command(args, project, **kwargs):
+    async def command(args: list[str], project: str, **kwargs: Any) -> Any:
         rows = tmp_db.execute_read("SELECT target_json FROM sessions")
         assert len(rows) == 1
         retained = SpawnTarget.from_json(rows[0]["target_json"])
@@ -262,15 +291,16 @@ async def test_real_session_manager_persists_intent_and_child_before_native_star
 
     monkeypatch.setattr(owned, "worktree_command", command)
 
-    async def spawn(selected, **kwargs):
+    async def launch(selected: SpawnTarget, **kwargs: Any) -> None:
         row = tmp_db.get_session(kwargs["session_id"])
+        assert row is not None
         retained = SpawnTarget.from_json(row["target_json"])
         assert retained.worktree_id == selected.worktree_id == "actual-child"
         assert operations == ["worktree-allocation", "create"]
-        return _patch_spawn.return_value
 
-    _patch_spawn.side_effect = spawn
+    _patch_spawn.on_prepare = launch
     session = await session_manager.start_session(target())
+    assert len(_patch_spawn.prepared) == 1 and _patch_spawn.await_count == 0
     assert session.acp_session_id == "acp-test-123"
     assert session.target.worktree_id == "actual-child"
     assert owned._intent(session.target)["creator"] == "origin/control/parent"
@@ -279,12 +309,17 @@ async def test_real_session_manager_persists_intent_and_child_before_native_star
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stopped", [False, True])
 async def test_manager_resumes_original_interrupted_allocation_before_first_native_launch(
-    session_manager, tmp_db, monkeypatch, _patch_spawn, _patch_acp, stopped,
-):
+    session_manager: SessionManager,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    _patch_spawn: Any,
+    _patch_acp: Any,
+    stopped: bool,
+) -> None:
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
     keys = []
 
-    async def command(args, project, **kwargs):
+    async def command(args: list[str], project: str, **kwargs: Any) -> Any:
         if args[0] == "worktree-allocation":
             return capabilities()
         key = args[args.index("--creation-key") + 1]
@@ -296,8 +331,8 @@ async def test_manager_resumes_original_interrupted_allocation_before_first_nati
     monkeypatch.setattr(owned, "worktree_command", command)
     session = await session_manager.start_session(target())
     assert session.status == SessionStatus.FAILED and session.acp_session_id is None
-    _patch_spawn.assert_not_called()
-    retained = tmp_db.get_session(session.session_id)["target_json"]
+    assert _patch_spawn.prepared == []
+    retained = (tmp_db.get_session(session.session_id) or {})["target_json"]
     session.target = SpawnTarget.from_json(retained)
     if stopped:
         await session_manager.stop_session(session.session_id)
@@ -305,7 +340,7 @@ async def test_manager_resumes_original_interrupted_allocation_before_first_nati
     assert resumed is session and resumed.status == SessionStatus.IDLE
     assert resumed.target.worktree_id == "actual-child"
     assert keys == [f"bridge-session:{session.session_id}"] * 2
-    assert _patch_spawn.await_count == 1
+    assert len(_patch_spawn.prepared) == 1
     assert _patch_acp.return_value.new_session.await_count == 1
 
 
@@ -313,12 +348,18 @@ async def test_manager_resumes_original_interrupted_allocation_before_first_nati
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("recreate", [False, True])
 async def test_interrupted_allocation_recovery_never_retries_an_unknown_native_launch(
-    session_manager, tmp_db, monkeypatch, _patch_spawn, _patch_acp, restart, recreate,
-):
+    session_manager: SessionManager,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    _patch_spawn: Any,
+    _patch_acp: Any,
+    restart: bool,
+    recreate: bool,
+) -> None:
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
-    calls = []
+    calls: list[str] = []
 
-    async def command(args, project, **kwargs):
+    async def command(args: list[str], project: str, **kwargs: Any) -> Any:
         if args[0] == "worktree-allocation":
             return capabilities()
         calls.append(args[args.index("--creation-key") + 1])
@@ -331,33 +372,38 @@ async def test_interrupted_allocation_recovery_never_retries_an_unknown_native_l
     _patch_acp.return_value.new_session.side_effect = TimeoutError("native result unknown")
     with pytest.raises(TimeoutError, match="native result unknown"):
         await session_manager.resume_session(session.session_id, allow_recreate=True)
-    assert _patch_spawn.await_count == 1
+    assert len(_patch_spawn.prepared) == 1
     assert session.target.worktree_id == "actual-child"
     if restart:
         session_manager = SessionManager(tmp_db)
     with pytest.raises(RuntimeError, match="no ACP session ID"):
         await session_manager.resume_session(session.session_id, allow_recreate=recreate)
-    assert _patch_spawn.await_count == 1 and len(calls) == 2
+    assert len(_patch_spawn.prepared) == 1 and len(calls) == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lost_capture", [False, True])
 async def test_stop_and_resume_wait_for_original_delayed_allocation_start_to_settle(
-    session_manager, tmp_db, monkeypatch, _patch_spawn, _patch_acp, lost_capture,
-):
+    session_manager: SessionManager,
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    _patch_spawn: Any,
+    _patch_acp: Any,
+    lost_capture: bool,
+) -> None:
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
     entered, finish, stopping = asyncio.Event(), asyncio.Event(), asyncio.Event()
     keys = []
     request_stop = tmp_db.request_cold_recovery_stop
 
-    def stop_requested(session_id):
+    def stop_requested(session_id: str) -> Any:
         result = request_stop(session_id)
         stopping.set()
         return result
 
     monkeypatch.setattr(tmp_db, "request_cold_recovery_stop", stop_requested)
 
-    async def command(args, project, **kwargs):
+    async def command(args: list[str], project: str, **kwargs: Any) -> Any:
         if args[0] == "worktree-allocation":
             return capabilities()
         key = args[args.index("--creation-key") + 1]
@@ -370,18 +416,18 @@ async def test_stop_and_resume_wait_for_original_delayed_allocation_start_to_set
         return result(key)
 
     monkeypatch.setattr(owned, "worktree_command", command)
-    tasks = [asyncio.create_task(session_manager.start_session(target()))]
+    tasks: list[asyncio.Future[Any]] = [asyncio.create_task(session_manager.start_session(target()))]
     try:
         await asyncio.wait_for(entered.wait(), 5)
-        session = session_manager.list_sessions()[0]
+        session: Any = session_manager.list_sessions()[0]
         tasks.append(asyncio.create_task(session_manager.stop_session(session.session_id)))
         await asyncio.wait_for(stopping.wait(), 5)
-        tasks.append(asyncio.create_task(session_manager.resume_session(session.session_id)))
+        tasks.append(asyncio.ensure_future(session_manager.resume_session(session.session_id)))
         await asyncio.sleep(0)
         assert session.status == SessionStatus.STARTING
         assert session._lifecycle_lock.locked()
         assert not tasks[1].done() and not tasks[2].done()
-        _patch_spawn.assert_not_called()
+        assert _patch_spawn.prepared == []
         finish.set()
         await asyncio.wait_for(asyncio.gather(*tasks), 5)
         assert session.status == SessionStatus.IDLE
@@ -389,7 +435,7 @@ async def test_stop_and_resume_wait_for_original_delayed_allocation_start_to_set
         assert len(set(keys)) == 1 and len(keys) == (2 if lost_capture else 1)
         assert _patch_acp.return_value.new_session.await_count == 1
         assert _patch_acp.return_value.load_session.await_count == (0 if lost_capture else 1)
-        assert _patch_spawn.await_count == (1 if lost_capture else 2)
+        assert len(_patch_spawn.prepared) == (1 if lost_capture else 2)
     finally:
         finish.set()
         await asyncio.gather(*tasks, return_exceptions=True)

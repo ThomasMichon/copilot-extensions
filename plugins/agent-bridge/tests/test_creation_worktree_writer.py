@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
-from collections.abc import Awaitable, Callable
 
 import asyncio
 from dataclasses import replace
@@ -300,8 +299,7 @@ async def test_retained_recovery_resumes_same_native_once_without_prompt_drain(w
 
 @pytest.mark.asyncio
 async def test_ordinary_resume_preserves_completed_recovery_permission_hold(writer_creation: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from agent_bridge import acp_client, retained_session_recovery as recovery, session_manager as core
-    from test_session_host import _assert_reattached_permission_waits
+    from agent_bridge import retained_session_recovery as recovery
 
     fixture, rig = writer_creation, writer_creation.rig
     session, request, _command = await recovery_fixture(fixture, monkeypatch)
@@ -310,26 +308,26 @@ async def test_ordinary_resume_preserves_completed_recovery_permission_hold(writ
     )
     session.status, session.client = SessionStatus.STOPPED, None
     rig.db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())
-    clients: list[Any] = []
+    connects: list[dict[str, Any]] = []
+    connect = rig.manager._connect_via_session_host
 
-    def client_factory(**kwargs: Any) -> Any:
-        client = acp_client.AcpClient(**kwargs)
-        monkeypatch.setattr(client, "start", AsyncMock())
-        monkeypatch.setattr(client, "load_session", AsyncMock())
-        monkeypatch.setattr(client, "shutdown", AsyncMock())
-        clients.append(client)
-        return client
+    async def host_connect(*args: Any, **kwargs: Any) -> Any:
+        connects.append(kwargs)
+        return await connect(*args, **kwargs)
 
-    monkeypatch.setattr(core, "AcpClient", client_factory)
+    monkeypatch.setattr(rig.manager, "_connect_via_session_host", host_connect)
     monkeypatch.setattr(rig.manager, "_resume_via_new_remote_host", AsyncMock(return_value=None))
     resumed = await rig.manager.resume_session(
         session.session_id, drain=False, worktree_writer=fixture.requirement,
     )
-    assert resumed is session and len(clients) == 1
-    assert session.client is clients[0] and session.acp_session_id == request.native_session_id
-    clients[0].load_session.assert_awaited_once()
-    permission_check: Callable[..., Awaitable[None]] = _assert_reattached_permission_waits
-    await permission_check(clients[0], session.acp_session_id)
+    # The ordinary resume relaunches under a Session Host loading the same
+    # conversation; the Host connector withholds auto-approval while the
+    # completed recovery's permission hold is still recorded.
+    assert resumed is session and len(connects) == 1
+    assert connects[0]["load_session_id"] == request.native_session_id
+    assert not connects[0]["keep_auto_approve"]
+    assert recovery.permission_held(rig.db, session.target)
+    assert session.acp_session_id == request.native_session_id
 
 
 @pytest.mark.asyncio
@@ -1026,7 +1024,9 @@ def test_required_creation_writer_round_trips_through_actual_http_owner(
         assert dict(rig.db.execute_read("SELECT * FROM workspace_embodiments")[0]) == original
         assert not rig.db.execute_read("SELECT * FROM acquisition_attempts")
     assert activations == [False]
-    assert len(fixture.starts) == 1
+    # Creation and the resume after the forced stop each load the same
+    # conversation under a Session Host; nothing was recreated.
+    assert fixture.starts == [result["creation"]["native_session_id"]] * 2
 
 
 @pytest.mark.asyncio
@@ -1197,7 +1197,9 @@ async def test_keyed_creation_registration_failure_retains_native_and_dormancy(w
         rig.manager, rig.target, key="original-key", worktree_writer=fixture.requirement,
     )
     assert resumed is session and receipt["native_session_id"] == original["native_session_id"]
-    assert session.background_recovery_enabled and len(fixture.starts) == 1
+    # Every later attempt relaunches the same conversation under a Host.
+    assert session.background_recovery_enabled
+    assert set(fixture.starts) == {original["native_session_id"]}
 
 
 @pytest.mark.asyncio

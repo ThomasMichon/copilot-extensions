@@ -413,10 +413,17 @@ class _SessionLifecycleMixin:
                     with contextlib.suppress(Exception):
                         await self._stop_relays(session_id)
 
+            if (
+                not exact and not reap_host and not allow_background_recovery
+                and rec is not None and (rec.extra or {}).get("hosted_transport")
+            ):
+                # An explicit stop ends a hosted SSH/command transport outright
+                # (the remote agent exits with its client); resume relaunches.
+                await self._reap_local_host(session, rec, "explicit stop of a hosted transport")
             if reap_host and rec is not None:
                 require_automatic_reap()
                 if rec.boundary == "local":
-                    self._reap_host_record(rec, "idle reap (#1826)")
+                    await self._reap_local_host(session, rec, "idle reap (#1826)")
                 else:
                     self._kill_forward_sync(session_id, release_container_lock=False)
                     try:
@@ -671,7 +678,7 @@ class _SessionLifecycleMixin:
                         bridge_lock.remove_sync(session_id)
                     self._set_container_launch_pending(session_id, False)
                 elif rec.boundary == "local":
-                    self._reap_host_record(rec, "session ended")
+                    await self._reap_local_host(session, rec, "session ended")
                 else:
                     # Remote, non-container boundary (CodeSpace/mesh): mirror
                     # the container branch above -- await and VERIFY the

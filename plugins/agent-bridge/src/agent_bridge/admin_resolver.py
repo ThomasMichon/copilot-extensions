@@ -35,6 +35,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .agent_registry import AgentResolver, NamespaceAgentInfo
     from .transport import PluginRef, SpawnTarget
 
@@ -118,7 +120,9 @@ class AdminResolver:
             elevated=True,
         )
 
-    async def resolve(self, name: str, *, extra_plugins: "list[PluginRef]" = ()) -> "SpawnTarget":
+    async def resolve(
+        self, name: str, *, extra_plugins: "Sequence[PluginRef]" = (),
+    ) -> "SpawnTarget":
         """Resolve an agent name and route it for elevated execution.
 
         The inner name is resolved via the parent resolver (static path only
@@ -156,8 +160,8 @@ class AdminResolver:
         # runs the elevated agent-worktrees / copilot flow in the target repo.
         if elevated.relay_applicable(True):
             loop = asyncio.get_running_loop()
-            token = await loop.run_in_executor(None, elevated.ensure_running)
-            cmd = elevated.relay_spawn_command(name, token=token)
+            await loop.run_in_executor(None, elevated.ensure_running)
+            cmd = elevated.relay_spawn_command(name)
             log.info(
                 "Routing admin:%s via elevated sub-daemon relay (port %d)",
                 name, elevated.discovered_port(),

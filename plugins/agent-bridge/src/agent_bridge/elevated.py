@@ -335,9 +335,7 @@ def relay_applicable(requires_admin: bool) -> bool:
     return not is_process_elevated()
 
 
-def relay_spawn_command(
-    agent_name: str, *, token: str, port: int | None = None
-) -> list[str]:
+def relay_spawn_command(agent_name: str, *, port: int | None = None) -> list[str]:
     """Build the ``acp-connect`` relay command for an elevated agent.
 
     The primary (non-elevated) bridge spawns this as a ``type="command"``
@@ -345,16 +343,17 @@ def relay_spawn_command(
     ``WS /acp/<agent>`` endpoint, which drives the elevated copilot.
     Invoked via ``<python> -m agent_bridge`` (not the ``.cmd`` binstub) so
     forwarded arguments are not mangled by cmd.exe.
+
+    The command carries no sub-daemon token: process listings expose every
+    argument, so :func:`rekick_relay_command` supplies the token through the
+    relay's environment at launch instead.
     """
     import sys
 
     if port is None:
         port = discovered_port()
     url = f"ws://127.0.0.1:{port}/acp/{agent_name}"
-    return [
-        sys.executable, "-m", "agent_bridge", "acp-connect",
-        url, "--token", token, "--stdio",
-    ]
+    return [sys.executable, "-m", "agent_bridge", "acp-connect", url, "--stdio"]
 
 
 def relay_agent_from_command(spawn_command: list[str] | None) -> str | None:
@@ -385,18 +384,22 @@ def relay_agent_for(spawn_command: list[str] | None) -> str | None:
     return relay_agent_from_command(spawn_command)
 
 
-def rekick_relay_command(agent: str, *, wait: float = 60.0) -> list[str]:
+def rekick_relay_command(agent: str, *, wait: float = 60.0) -> tuple[list[str], dict[str, str]]:
     """Re-kick the elevated sub-daemon (idempotent) and return a FRESH relay
-    command for ``agent`` bound to its CURRENT port + token.
+    ``(command, env)`` for ``agent`` bound to its CURRENT port + token.
 
-    The persisted relay command bakes in the port + token, both of which go
+    The persisted relay command bakes in the port (and, for commands persisted
+    before the token moved off the command line, a token), both of which go
     stale when the sub-daemon idle-exits and later rebinds an ephemeral port with
-    a fresh token -- so a resume must rebuild, not replay. Raises ``RuntimeError``
-    (fail-soft, actionable) if the sub-daemon can't be started, which callers
-    surface as a clean error rather than a raw connection 500 (dotfiles#1610).
+    a fresh token -- so a resume must rebuild, not replay. The token travels
+    only in the returned environment. Raises ``RuntimeError`` (fail-soft,
+    actionable) if the sub-daemon can't be started, which callers surface as a
+    clean error rather than a raw connection 500 (dotfiles#1610).
     """
+    from .acp_connect import ACP_CONNECT_TOKEN_ENV
+
     token = ensure_running(wait=wait)
-    return relay_spawn_command(agent, token=token)
+    return relay_spawn_command(agent), {ACP_CONNECT_TOKEN_ENV: token}
 
 
 def discovered_port(fallback: int = ELEVATED_PORT) -> int:

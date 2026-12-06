@@ -16,10 +16,11 @@ per-boundary transport in the ACP hot path. ``refresh_endpoint`` is what the
 liveness-driven reattach driver calls on ``disconnected`` before it redials: a
 no-op for a local Host, a re-establish-the-forward for SSH / CodeSpace.
 
-Phase P2a ships this seam with the **local** implementation only (a refactor of
-the shipped ``launch_session_host`` path) plus the connect-auth **nonce**;
-``ElevatedSpawner`` / ``SshSpawner`` / ``CodeSpaceSpawner`` are additive later
-slices that reuse this exact interface.
+Implementations: :class:`LocalSpawner` (local copilot, and -- via
+``hosted_transport_launch`` -- machine-mesh SSH clients and command/elevated
+transports as local children) and :class:`CodeSpaceSpawner` (CodeSpace and
+container far sides). A far-side ``SshSpawner`` for mesh hosts, and an elevated
+far side, are additive slices that reuse this exact interface.
 """
 
 from __future__ import annotations
@@ -34,13 +35,17 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
+from .verified_reap import describe_outcome, reap_confirmed, verified_reap_command
+
+if TYPE_CHECKING:
+    from .host_index import HostRecord
 
 log = logging.getLogger("agent-bridge.session-host.spawner")
 
@@ -125,7 +130,7 @@ class SpawnedHost:
     nonce: str = ""
     state_file: str = ""
     proc: Any = None
-    endpoint: dict = field(default_factory=dict)
+    endpoint: dict[str, Any] = field(default_factory=dict)
     forward: Any = None
     relay: Any = None
     _refresh: Callable[[], Awaitable[None]] | None = None
@@ -378,7 +383,7 @@ class CodeSpaceSpawner:
         from ssh_manager import LocalForward
 
         from .. import __version__
-        from . import protocol as proto
+        from agent_remote_driver.session_host import protocol as proto
         from agent_remote_driver.session_host.bundle import build_session_host_bundle
         from ..portable_policy import selected_context
         from .endpoints import (
@@ -452,7 +457,7 @@ class CodeSpaceSpawner:
         from ..relay_state import get_live_relay_port
         relays = relay_forwards_from_ssh_config(
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
-            host_port_resolver=get_live_relay_port,
+            host_port_resolver=lambda: get_live_relay_port() or 0,
             reconnect_gate=getattr(self._transport, "reconnect_allowed", None),
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse)
@@ -509,7 +514,7 @@ class CodeSpaceSpawner:
                 await forward.cancel()
             await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
             raise
-        started_relays = []
+        started_relays: list[Any] = []
         for relay, relay_port in zip(relays, relay_ports, strict=True):
             try:
                 if relay not in preparation_relays:
@@ -552,7 +557,7 @@ class CodeSpaceSpawner:
                 continue
             started_relays.append(relay)
 
-        extra = {}
+        extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
         if callable(get_extra):
             extra = get_extra() or {}
@@ -584,7 +589,9 @@ class CodeSpaceSpawner:
             _refresh=_refresh,
         )
 
-    async def _require_remote_cleanup(self, state_remote, session_id, nonce, failure):
+    async def _require_remote_cleanup(
+        self, state_remote: str, session_id: str, nonce: str, failure: BaseException,
+    ) -> None:
         try:
             confirmed = await self._abort_remote_launch(state_remote, session_id, expected_nonce=nonce)
         except BaseException:
@@ -602,78 +609,9 @@ class CodeSpaceSpawner:
         *, expected_nonce: str | None = None,
     ) -> bool:
         """Identity-check and reap a Host after post-launch setup fails."""
-        script = f"""
-import json
-import os
-import signal
-import time
-
-path = {state_remote!r}
-session_id = {session_id!r}
-expected_nonce = {expected_nonce!r}
-try:
-    with open(path, encoding="utf-8") as handle:
-        state = json.load(handle)
-except FileNotFoundError:
-    print("__ABSENT__")
-    raise SystemExit(0 if expected_nonce is None else 48)
-
-if state.get("session_id") != session_id or expected_nonce is not None and state.get("nonce") != expected_nonce:
-    raise SystemExit(43)
-host_pid = int(state["host_pid"])
-child_pid = int(state["child_pid"])
-boot_id = str(state["boot_id"])
-host_start = str(state["host_start_ticks"])
-child_start = str(state["child_start_ticks"])
-
-def start_ticks(pid):
-    try:
-        return open(f"/proc/{{pid}}/stat", encoding="utf-8").read().split()[21]
-    except (FileNotFoundError, IndexError, OSError):
-        return ""
-
-try:
-    current_boot = open(
-        "/proc/sys/kernel/random/boot_id", encoding="utf-8"
-    ).read().strip()
-except OSError:
-    raise SystemExit(44)
-if current_boot != boot_id:
-    raise SystemExit(45)
-
-host_current = start_ticks(host_pid)
-child_current = start_ticks(child_pid)
-if host_current and host_current != host_start:
-    raise SystemExit(46)
-if child_current and child_current != child_start:
-    raise SystemExit(47)
-
-for sig in (signal.SIGTERM, signal.SIGKILL):
-    if start_ticks(host_pid) == host_start:
-        try:
-            os.killpg(host_pid, sig)
-        except ProcessLookupError:
-            pass
-    for pid, expected in ((host_pid, host_start), (child_pid, child_start)):
-        if start_ticks(pid) != expected:
-            continue
-        try:
-            os.kill(pid, sig)
-        except ProcessLookupError:
-            pass
-    time.sleep(0.25)
-if (
-    start_ticks(host_pid) == host_start
-    or start_ticks(child_pid) == child_start
-):
-    raise SystemExit(42)
-try:
-    os.unlink(path)
-except FileNotFoundError:
-    pass
-print("__REAPED__")
-"""
-        command = f"python3 -c {shlex.quote(script)}"
+        command = verified_reap_command(
+            state_remote, session_id, expected_nonce=expected_nonce, unlink_state=True,
+        )
         try:
             rc, out, _err = await self._transport.run(
                 command,
@@ -686,16 +624,13 @@ print("__REAPED__")
                 exc_info=True,
             )
             return False
-        confirmed = rc == 0 and (
-            "__REAPED__" in (out or "")
-            or expected_nonce is None and "__ABSENT__" in (out or "")
-        )
+        confirmed = reap_confirmed(rc, out, accept_absent=expected_nonce is None)
         if not confirmed:
             log.warning(
                 "Partial remote Session Host cleanup was inconclusive for %s "
-                "(rc=%s, output=%r)",
+                "(%s, output=%r)",
                 session_id,
-                rc,
+                describe_outcome(rc),
                 out,
             )
         return confirmed
@@ -730,7 +665,7 @@ print("__REAPED__")
             return bool(await is_running())
         return True
 
-    async def recover_record(self, session_id: str):
+    async def recover_record(self, session_id: str) -> HostRecord | None:
         """Rebuild a HostRecord from the far-side authority file.
 
         Used when the frontend DB survived but its local HostIndex did not. The
@@ -904,7 +839,7 @@ print("__REAPED__")
             if spec
         ]
         config = self._transport.ssh_config()
-        extra = {}
+        extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
         if callable(get_extra):
             extra = get_extra() or {}
@@ -943,10 +878,11 @@ print("__REAPED__")
         fail_open: bool = True,
     ) -> Callable[[], Awaitable[bool]]:
         from .endpoints import transport_serving_probe
-        return transport_serving_probe(
+        probe: Callable[[], Awaitable[bool]] = transport_serving_probe(
             self._transport, relay_port, fail_open=fail_open,
             timeout=max(self._ready_timeout, self._relay_ready_timeout),
         )
+        return probe
 
     async def _poll_state(
         self,
@@ -963,6 +899,7 @@ print("__REAPED__")
             _rc, out, _err = await self._transport.run(cmd, timeout=15.0)
             out = (out or "").strip()
             if out:
+                data: dict[str, Any]
                 try:
                     data = json.loads(out)
                 except json.JSONDecodeError:

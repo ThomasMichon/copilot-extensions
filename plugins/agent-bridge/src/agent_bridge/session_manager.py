@@ -939,6 +939,7 @@ class Session:
 from .session_core import _SessionCoreMixin
 from .session_handoff import _SessionHandoffMixin
 from .session_host_connection import _SessionHostConnectionMixin
+from .hosted_transport_launch import _HostedTransportMixin
 from .remote_probe_custody import _RemoteProbeCustodyMixin
 from .session_host_recovery import _SessionHostRecoveryMixin
 from .session_lifecycle import _SessionLifecycleMixin
@@ -983,6 +984,7 @@ class SessionManager(
     _RecoveryDormancyMixin,
     _HostLivenessMixin,
     _SessionHostConnectionMixin,
+    _HostedTransportMixin,
     _SessionParityMixin,
     _RemoteProbeCustodyMixin,
     _SessionHostRecoveryMixin,

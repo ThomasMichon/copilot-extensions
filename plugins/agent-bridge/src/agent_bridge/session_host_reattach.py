@@ -27,6 +27,7 @@ class _SessionHostReattachMixin:
         self = cast("SessionManager", self)
         from . import session_manager as core
         from .session_manager import log
+        from .hosted_transport_launch import child_exit_handler
         from .session_host.acp_adapter import open_acp_streams
         from agent_remote_driver.session_host.client import SessionHostClient
         from .session_host.endpoints import CredentialRelayReadinessError
@@ -109,7 +110,10 @@ class _SessionHostReattachMixin:
             if permission_held(self._db, session.target):
                 client.auto_approve = False
             streams.on_transport_lost = client.mark_transport_lost
-            streams.on_child_exit = client.mark_host_child_exited
+            on_child_exit = child_exit_handler(
+                client, (getattr(rec, "extra", {}) or {}).get("stderr_log"), _on_acp_event,
+            )
+            streams.on_child_exit = on_child_exit
             setattr(client, "session_host_client", sock)
             await asyncio.wait_for(
                 client.start_streams(
@@ -117,7 +121,7 @@ class _SessionHostReattachMixin:
                 ), timeout=self._timeouts.session_start,
             )
             if streams.child_exit_code is not None:
-                client.mark_host_child_exited(streams.child_exit_code)
+                on_child_exit(streams.child_exit_code)
                 await _close_partial_reattach()
                 if retained_check is None:
                     _settle_dead_child(streams.child_exit_code)

@@ -493,9 +493,9 @@ async def resolve_elevated_relay(owner: AgentResolver, name: str) -> SpawnTarget
         return None
     target = owner._resolve_static(name)
     await require_target_hosting(target, operation="elevated relay")
-    token = await asyncio.to_thread(elevated.ensure_running)
+    await asyncio.to_thread(elevated.ensure_running)
     return SpawnTarget(
-        type="command", spawn_command=elevated.relay_spawn_command(name, token=token),
+        type="command", spawn_command=elevated.relay_spawn_command(name),
         project=target.project, cwd=target.cwd, worktree_id=target.worktree_id,
         explicit_cwd=target.explicit_cwd, elevated=True,
     )

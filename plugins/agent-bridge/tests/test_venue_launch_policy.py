@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from agent_bridge import venue_launch_policy as vlp
-from agent_bridge.models import SessionStatus
 from agent_bridge.session_host import codespace_transport
 from agent_bridge.session_host.spawner import CodeSpaceSpawner
+from agent_bridge.db import Database
 from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 
 @pytest.fixture(autouse=True)
-def _no_host_registration(tmp_path, monkeypatch):
+def _no_host_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point the registration probe at an empty directory (never the real home),
     and the provider registry at an empty one (the PATH stub decides)."""
     monkeypatch.setenv("AGENT_HOME", str(tmp_path))
@@ -27,21 +32,24 @@ def _no_host_registration(tmp_path, monkeypatch):
     return tmp_path / ".agent-codespaces"
 
 
-def _check(monkeypatch, *, rc=0, stdout="", stderr="", raises=None, binstub="agent-codespaces"):
-    calls = []
+def _check(
+    monkeypatch: pytest.MonkeyPatch, *, rc: int = 0, stdout: str = "", stderr: str = "",
+    raises: BaseException | None = None, binstub: str | None = "agent-codespaces",
+) -> list[list[str]]:
+    calls: list[list[str]] = []
 
-    def run(argv, **_kw):
+    def run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
         if raises:
             raise raises
         return subprocess.CompletedProcess(argv, rc, stdout, stderr)
 
-    monkeypatch.setattr(vlp.shutil, "which", lambda _n: binstub)
+    monkeypatch.setattr(shutil, "which", lambda _n: binstub)
     monkeypatch.setattr(vlp, "_run_contained", lambda argv, timeout: run(argv))
     return calls
 
 
-def test_allowed(monkeypatch):
+def test_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _check(monkeypatch, rc=0, stdout=json.dumps({"codespace": "cs", "refuse": None}))
     assert vlp.codespace_launch_refusal("cs") is None
     assert [c[:4] for c in calls] == [["agent-codespaces", "launch-check", "cs", "--json"]]
@@ -49,7 +57,7 @@ def test_allowed(monkeypatch):
     assert 0 < deadline - __import__("time").time() <= vlp._CHECK_TIMEOUT - vlp._CHECK_DEADLINE_MARGIN + 0.01
 
 
-def test_the_active_provider_manifest_command_is_used_before_path(monkeypatch):
+def test_the_active_provider_manifest_command_is_used_before_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """The daemon's service PATH normally lacks sibling binstubs: providers.d
     carries the active provider's absolute command (in its own install context)."""
     from types import SimpleNamespace as NS
@@ -61,7 +69,7 @@ def test_the_active_provider_manifest_command_is_used_before_path(monkeypatch):
     assert calls[0][:5] == ["/opt/cell/bin/agent-codespaces", "--cell", "launch-check", "cs", "--json"]
 
 
-def test_refused_carries_the_policy_reason(monkeypatch):
+def test_refused_carries_the_policy_reason(monkeypatch: pytest.MonkeyPatch) -> None:
     _check(monkeypatch, rc=79, stdout=json.dumps({"codespace": "cs", "refuse": "the operator paused it"}))
     assert vlp.codespace_launch_refusal("cs") == "the operator paused it"
     with pytest.raises(vlp.LaunchRefusedError) as exc:
@@ -73,7 +81,9 @@ def test_refused_carries_the_policy_reason(monkeypatch):
     {"binstub": None},  # agent-codespaces absent
     {"rc": 2, "stderr": "argument command: invalid choice: 'launch-check'"},  # too old to check
 ])
-def test_no_check_possible_allows_only_without_a_registration(monkeypatch, _no_host_registration, kw):
+def test_no_check_possible_allows_only_without_a_registration(
+    monkeypatch: pytest.MonkeyPatch, _no_host_registration: Path, kw: dict[str, Any],
+) -> None:
     _check(monkeypatch, **kw)
     assert vlp.codespace_launch_refusal("cs") is None
     _no_host_registration.mkdir(parents=True, exist_ok=True)
@@ -83,8 +93,8 @@ def test_no_check_possible_allows_only_without_a_registration(monkeypatch, _no_h
 
 
 def test_a_cell_runtime_home_never_hides_the_machine_wide_registration(
-    monkeypatch, tmp_path, _no_host_registration,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _no_host_registration: Path,
+) -> None:
     """One registration gates every launch on the machine: an installation
     cell's own AGENT_CODESPACES_HOME doesn't move where it is looked for."""
     _check(monkeypatch, binstub=None)
@@ -94,17 +104,19 @@ def test_a_cell_runtime_home_never_hides_the_machine_wide_registration(
     assert reason and "registered but can't be checked" in reason
 
 
-def test_a_registration_probe_error_is_treated_as_registered(monkeypatch, _no_host_registration):
+def test_a_registration_probe_error_is_treated_as_registered(
+    monkeypatch: pytest.MonkeyPatch, _no_host_registration: Path,
+) -> None:
     """Only a definite FileNotFoundError may allow an unchecked launch."""
     _check(monkeypatch, binstub=None)
-    real_lstat = vlp.os.lstat
+    real_lstat = os.lstat
 
-    def lstat(path, *a, **k):
+    def lstat(path: Any, *a: Any, **k: Any) -> os.stat_result:
         if str(path).endswith("launch-policy.json"):
             raise PermissionError("no traverse permission")
         return real_lstat(path, *a, **k)
 
-    monkeypatch.setattr(vlp.os, "lstat", lstat)
+    monkeypatch.setattr(os, "lstat", lstat)
     reason = vlp.codespace_launch_refusal("cs")
     assert reason and "registered but can't be checked" in reason
 
@@ -119,17 +131,19 @@ def test_a_registration_probe_error_is_treated_as_registered(monkeypatch, _no_ho
     ({"rc": 0, "stdout": '{"codespace": "cs"}'}, "without an explicit allow"),
     ({"rc": 0, "stdout": '{"codespace": "cs", "refuse": "paused"}'}, "without an explicit allow"),
 ])
-def test_a_check_that_cannot_answer_fails_closed(monkeypatch, kw, needle):
+def test_a_check_that_cannot_answer_fails_closed(monkeypatch: pytest.MonkeyPatch, kw: dict[str, Any], needle: str) -> None:
     _check(monkeypatch, **kw)
     reason = vlp.codespace_launch_refusal("cs")
     assert reason and needle in reason
 
 
 @pytest.mark.asyncio
-async def test_the_spawner_asks_before_launching_and_never_launches_when_refused(monkeypatch):
-    launched = []
+async def test_the_spawner_asks_before_launching_and_never_launches_when_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launched: list[list[str]] = []
 
-    async def spawn(self, child_argv, **kwargs):
+    async def spawn(self: CodeSpaceSpawner, child_argv: list[str], **kwargs: Any) -> Any:
         launched.append(child_argv)
         return "host"
 
@@ -143,14 +157,16 @@ async def test_the_spawner_asks_before_launching_and_never_launches_when_refused
     assert launched == []
 
     _check(monkeypatch, rc=0, stdout=json.dumps({"refuse": None}))
-    assert await spawner.spawn(["copilot"], session_id="s1") == "host"
+    spawned: Any = await spawner.spawn(["copilot"], session_id="s1")
+    assert spawned == "host"
     assert launched == [["copilot"]]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("allow_recreate", [False, True])  # True: the implicit resume a send triggers
-async def test_a_refused_resume_is_terminal_never_retried_or_recreated(session_manager, monkeypatch,
-                                                                        allow_recreate):
+async def test_a_refused_resume_is_terminal_never_retried_or_recreated(
+    session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch, allow_recreate: bool,
+) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
     from agent_bridge.session_manager import Session
@@ -169,8 +185,10 @@ async def test_a_refused_resume_is_terminal_never_retried_or_recreated(session_m
     monkeypatch.setattr(session_manager, "_try_reattach_live_host", AsyncMock(return_value=False))
     host_resume = AsyncMock(side_effect=vlp.LaunchRefusedError("cs-one", "the operator paused it"))
     monkeypatch.setattr(session_manager, "_resume_via_new_remote_host", host_resume)
-    monkeypatch.setattr("agent_bridge.session_manager.spawn",
-                        AsyncMock(side_effect=AssertionError("a refusal must not fall back to a fresh spawn")))
+    from agent_bridge.hosted_transport_launch import HostedLaunchCustody
+
+    monkeypatch.setattr(HostedLaunchCustody, "spawn",
+                        AsyncMock(side_effect=AssertionError("a refusal must not fall back to a fresh launch")))
 
     with pytest.raises(vlp.LaunchRefusedError):
         await session_manager.resume_session("s1", allow_recreate=allow_recreate)
@@ -186,7 +204,9 @@ async def test_a_refused_resume_is_terminal_never_retried_or_recreated(session_m
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("permitted_provider_hosting")
-async def test_a_refused_resync_records_the_refusal_and_the_durable_stop(session_manager, monkeypatch):
+async def test_a_refused_resync_records_the_refusal_and_the_durable_stop(
+    session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
     from agent_bridge.session_manager import Session
@@ -202,8 +222,11 @@ async def test_a_refused_resync_records_the_refusal_and_the_durable_stop(session
         "s1", "one", "codespace:cs-one", "/workspace", "command", "idle", 1.0,
         acp_session_id="acp-1", target_json=target.to_json(),
     )
-    monkeypatch.setattr("agent_bridge.session_manager.spawn",
-                        AsyncMock(side_effect=vlp.LaunchRefusedError("cs-one", "paused")))
+    from agent_bridge.hosted_transport_launch import HostedLaunchCustody
+
+    monkeypatch.setattr(vlp, "codespace_launch_refusal", lambda name: "paused")
+    monkeypatch.setattr(HostedLaunchCustody, "spawn",
+                        AsyncMock(side_effect=AssertionError("must not launch a Host")))
     with pytest.raises(vlp.LaunchRefusedError):
         await session_manager.resync_session("s1")
     calls = [c.args for c in session.event_log.append.call_args_list]
@@ -213,7 +236,9 @@ async def test_a_refused_resync_records_the_refusal_and_the_durable_stop(session
 
 
 @pytest.mark.asyncio
-async def test_a_refusal_at_the_final_recreate_still_records_the_typed_event(session_manager, monkeypatch):
+async def test_a_refusal_at_the_final_recreate_still_records_the_typed_event(
+    session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The policy can change to refused after the ladder's ordinary failures: the
     recreate step's refusal gets the same launch_refused event, not just an error."""
     from unittest.mock import AsyncMock, MagicMock
@@ -233,7 +258,7 @@ async def test_a_refusal_at_the_final_recreate_still_records_the_typed_event(ses
     session_manager._sessions["s1"] = session
     monkeypatch.setattr(session_manager, "_try_reattach_live_host", AsyncMock(return_value=False))
 
-    async def host(_session, *, load_existing=True, **_kw):
+    async def host(_session: Any, *, load_existing: bool = True, **_kw: Any) -> None:
         if load_existing:
             raise RuntimeError("wedged")  # an ordinary ladder failure, retried
         raise vlp.LaunchRefusedError("cs-one", "paused meanwhile")
@@ -249,8 +274,8 @@ async def test_a_refusal_at_the_final_recreate_still_records_the_typed_event(ses
 
 @pytest.mark.asyncio
 async def test_a_refused_start_fails_the_session_with_a_typed_event(
-    tmp_db, monkeypatch, permitted_provider_hosting,
-):
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch, permitted_provider_hosting: AsyncMock,
+) -> None:
     monkeypatch.setattr("agent_bridge.session_host.codespace_transport.build_codespace_spawner",
                         lambda *a, **k: SimpleNamespace(transport=SimpleNamespace(
                             run=AsyncMock(return_value=(0, "/workspaces/example\n", "")),
@@ -261,7 +286,7 @@ async def test_a_refused_start_fails_the_session_with_a_typed_event(
     release = Mock(return_value=True)
     monkeypatch.setattr("agent_bridge.session_manager._release_codespace_claim", release)
 
-    async def refused_connect(self, target, **kwargs):
+    async def refused_connect(self: SessionManager, target: SpawnTarget, **kwargs: Any) -> None:
         raise vlp.LaunchRefusedError("example-codespace", "the operator paused it")
 
     monkeypatch.setattr(SessionManager, "_connect_via_session_host", refused_connect)
@@ -274,13 +299,14 @@ async def test_a_refused_start_fails_the_session_with_a_typed_event(
     manager = SessionManager(tmp_db)
     session = await manager.start_session(target, agent_name="codespace:example")
     assert session.status == SessionStatus.FAILED
+    assert session.event_log is not None
     events = {e.event: e.data for e in session.event_log.get_events()}
     assert events["launch_refused"] == {"codespace": "example-codespace", "reason": "the operator paused it"}
     release.assert_called_once_with("example-codespace", str(tmp_db.db_path.parent))
     assert not manager._codespace_lock_sessions
 
 
-def test_the_contained_check_decodes_leniently():
+def test_the_contained_check_decodes_leniently() -> None:
     """Malformed bytes must reach the answer validation (and refuse), never raise
     UnicodeDecodeError out of the gate."""
     import sys
@@ -289,7 +315,7 @@ def test_the_contained_check_decodes_leniently():
     assert done.returncode == 0 and done.stdout.startswith("\ufffd")
 
 
-def test_a_check_timeout_kills_its_whole_tree():
+def test_a_check_timeout_kills_its_whole_tree() -> None:
     """The provider command is a runtime gate that can start children: a
     grandchild holding the pipes must not keep the launch waiting."""
     import sys
@@ -304,7 +330,9 @@ def test_a_check_timeout_kills_its_whole_tree():
     assert time.monotonic() - started < 15
 
 @pytest.mark.asyncio
-async def test_a_raw_codespace_spawn_asks_the_policy_too(monkeypatch, permitted_provider_hosting):
+async def test_a_raw_codespace_spawn_asks_the_policy_too(
+    monkeypatch: pytest.MonkeyPatch, permitted_provider_hosting: AsyncMock,
+) -> None:
     """A resync (or a resume without a Session Host) spawns through the raw
     transport: it must not launch a worker the host policy refuses."""
     from agent_bridge import transport
@@ -319,7 +347,9 @@ async def test_a_raw_codespace_spawn_asks_the_policy_too(monkeypatch, permitted_
 
 
 @pytest.mark.asyncio
-async def test_a_legacy_codespace_target_is_gated_by_its_command(monkeypatch, permitted_provider_hosting):
+async def test_a_legacy_codespace_target_is_gated_by_its_command(
+    monkeypatch: pytest.MonkeyPatch, permitted_provider_hosting: AsyncMock,
+) -> None:
     """A target persisted before the codespace block existed names its CodeSpace
     only in its ``agent-codespaces ... --stdio`` command; a resync of it is
     gated like any other."""

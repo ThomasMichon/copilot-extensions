@@ -44,7 +44,7 @@ class LaunchRefusedError(RuntimeError):
         super().__init__(f"launch on CodeSpace '{codespace}' refused: {reason}")
 
 
-def _detail(result: subprocess.CompletedProcess) -> str:
+def _detail(result: subprocess.CompletedProcess[str]) -> str:
     return " ".join(((result.stderr or "") + " " + (result.stdout or "")).split())[:200]
 
 
@@ -139,16 +139,17 @@ def ensure_codespace_launch_allowed(codespace: str) -> None:
 
 
 async def gate_raw_codespace_spawn(target: object) -> None:
-    """Ask the policy before a raw-transport spawn whose target is a CodeSpace (a
-    resync, or a resume without a Session Host), as the Session Host spawner does
-    for its own; any other target passes. Raises :class:`LaunchRefusedError`."""
+    """Ask the policy before a launch whose target is a CodeSpace and that the
+    Session Host spawner does not gate first (a resync asks before it retires
+    the previous Host); any other target passes. Raises :class:`LaunchRefusedError`."""
     import asyncio
 
     name = (getattr(target, "codespace", None) or {}).get("name")
-    if not name and getattr(target, "spawn_command", None):
+    spawn_command = getattr(target, "spawn_command", None)
+    if not name and spawn_command:
         # A legacy persisted target names its CodeSpace only in the command.
         from .session_host.codespace_transport import parse_codespace_target
 
-        name = (parse_codespace_target(target.spawn_command) or {}).get("name")
+        name = (parse_codespace_target(spawn_command) or {}).get("name")
     if name:
         await asyncio.to_thread(ensure_codespace_launch_allowed, name)

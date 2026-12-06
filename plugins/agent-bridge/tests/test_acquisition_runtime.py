@@ -52,7 +52,10 @@ def req(**changes: Any) -> AcquisitionRequest:
 
 
 @pytest.fixture
-def rig(tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
+def rig(
+    tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    hosted_acp_open: Any,
+) -> SimpleNamespace:
     monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
     owner_command = acquisition_authority.worktree_command
     head: dict[str, str | None] = {"id": None}
@@ -131,7 +134,7 @@ def rig(tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: py
     monkeypatch.setattr(acquisition_runtime, "local_pid_alive", lambda _pid: False)
 
     async def host_connect(self: Any, target: Any, **kwargs: Any) -> Any:
-        return mock_acp_client, mock_acp_client.acp_session_id
+        return await hosted_acp_open(mock_acp_client, kwargs)
 
     monkeypatch.setattr(SessionManager, "_connect_via_session_host", host_connect)
     monkeypatch.setattr(core, "AcpClient", lambda **kw: mock_acp_client)
