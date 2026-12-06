@@ -42,8 +42,9 @@ def main(arguments: list[str] | None = None) -> int:
         "--collection",
         action="store_true",
         help=(
-            "reconcile collection semantics: settle only the control record "
-            "of exited finished residents; never removes artifacts"
+            "reconcile collection semantics: a finished resident loses only "
+            "its control record after observed exit (its artifacts stay); "
+            "disposable cleanup is unchanged"
         ),
     )
     cleanup.add_argument("--runtime-root", type=Path)
