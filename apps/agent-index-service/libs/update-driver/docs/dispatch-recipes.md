@@ -2,17 +2,23 @@
 
 ## Current qualification boundary
 
-[Run 47654846480](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47654846480)
-at `7e048e79c2ad49ddb9ae2bcfab15d815ab2d9c42` completed with 23 selected
-successes and one failure. It is not native acceptance. The earlier diagnostic
-file ownership defect is fixed: the cold caller creates both logs through the
-shared private-file owner. A focused actual-front-door control now also admits
-and settles a real native reservation. The original hosted Windows case
-identifies the temporary drive root as owned by Network Service, outside the
-private-path ancestor policy. Its packet now retains the test owner's ordinary
-OS-temp scratch selection instead of forcing the runner's shared temporary
-drive. That moved the packet past the ancestor mismatch to the native test
-owner's runner-temp-only venue check. The
+[Run 47658183933](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47658183933)
+passed all 24 original Windows/Linux cells at
+`9087015be91e0fe9998f8c8e79b83ddf0c13d979`. The consumer implementation merged
+in #9026 as `9105feb228a4a2a2ecdd8c9e9fdb87ce823ad36e`, after current-head
+review and required strict/unit CI. This qualifies the bounded cold recipe and
+same-process native-to-prepared handoff, not the broader compiler-free or
+foreground/service migration, containing Main release or installed rollout.
+
+The Windows original caller Job closes before the same accepted operation's
+durable receipt and installed consumers complete. Its ten-case native packet
+passed in 124.82 seconds, retaining the 900-second aggregate and all cleanup
+assertions. Focused controls supplement, rather than replace, that original
+caller-loss installation proof.
+
+The cold caller creates both logs through the shared private-file owner.
+The original Windows packet uses the test owner's ordinary OS-temp scratch
+selection rather than a shared temporary drive with an untrusted ancestor. The
 [existing native test owner](../../../tools/plugin_test_lifecycle.py) now
 recognizes an immediate sandbox child of its canonical default Windows test
 scratch root when no scratch override is configured. Arbitrary configured roots,
@@ -21,21 +27,17 @@ GitHub-hosted admission, contained-caller refusal, leases, bounds and cleanup
 remain unchanged. Runner metadata, ownership checks and filesystem ACLs are
 unchanged.
 
-The canonical pinned UV catalog now includes the declared CPython 3.11.18 helper;
-the former catalog stopped at 3.11.16. Qualification copies its foundation from
-the materialized payload, not stale developer helper copies, and its external-UV
-fixture uses the same seasoned release. That run exposed UV's rejection of the
-deprecated preference environment alongside explicit managed-Python selection.
-The finite first-use owner and its isolated prerequisite process now normalize
+The canonical pinned UV catalog includes the declared CPython 3.11.18 helper.
+Qualification copies its foundation from the materialized payload, not developer
+helper copies, and its external-UV fixture uses the same seasoned release.
+The finite first-use owner and its isolated prerequisite process normalize
 those inherited selectors before preparation and ordinary submission. Legacy
 cold fixtures retain their original environment contract. Post-install help
 checks use only the completed request's recorded, actually acquired UV/store
 context; cold callers still expose no host UV or Python. The Windows
 supervisor-failure control explicitly selects its expected failed receipt's
 context, preserving both the failed registration assertion and installed-help
-checks. All twelve Linux cells and that Windows supervisor-failure cell now
-pass. The remaining original Windows packet still requires a fresh complete
-native result after the venue-owner correction.
+checks.
 
 The cold Windows first-use and foundation owners retain separate instances,
 original absolute deadlines and the canonical bounded-child capture owner.
@@ -44,12 +46,12 @@ its selected interpreter, before ordinary Python work. Six native factory
 controls cover actual caller-Job loss, contained-mode suppression, console
 settlement and startup faults without a product interpreter. Eighteen
 foundation-closure controls and twenty-six focused Dispatch admission,
-prerequisite and lifetime controls pass. None is the original caller-loss
-installation receipt or the full twenty-four-cell result. The production-lifetime
+prerequisite and lifetime controls pass alongside the complete original
+twenty-four-cell result. The production-lifetime
 packet requires its disposable hosted CI owner; a local venue refusal is not
 permission to bypass that owner.
 
-The original no-prepared-interpreter contract is retained. The SDK now supplies
+The original no-prepared-interpreter contract is retained. The SDK supplies
 an optional [cold first-use entry](../../installation-context/README.md) that
 proves the ungoverned legacy default and resolves installed GitHub provenance
 without an interpreter, compilation or writes. Existing authority stays with
@@ -60,15 +62,12 @@ parity for nullable strings, recursive case-conflict and NUL refusal,
 duplicate/conflicting declarations and untouched existing authority.
 The existing two exact-source comparison controls now enter the real native
 front without Python or UV. They and sixteen actual-prerequisite no-write
-controls pass. Fresh complete native qualification remains required.
+controls pass.
 
-The earlier POSIX UV-path handoff and current WMI-control corrections are
-retained. Their focused checks are not a replacement for a
-fresh admitted native result after the remaining bootstrap boundaries are resolved.
-An accepted POSIX provision now invokes the canonical UV prerequisite owner's
+An accepted POSIX provision invokes the canonical UV prerequisite owner's
 `Prepare` operation for its frozen payload's declared helper before entering
 the installer. Preparation failure prevents installer entry. Two focused controls
-and ten existing recipe/prerequisite controls pass; native requalification is owed.
+and ten existing recipe/prerequisite controls pass with the native portfolio.
 Primitive recipe fixtures use a finite preparation stand-in; actual native
 materialization replaces the entire payload with the real helpers.
 

@@ -184,6 +184,16 @@ class WorktreeDiscoveryCache:
             self._ensure_warm()
         return self._refresh.metadata(max_age=max(30.0, self._interval))
 
+    def warm_if_stale(self) -> None:
+        """Start the owned background refresh for an expired or failed source.
+
+        A non-empty cache is never recrawled by ``crawl_if_empty`` and
+        periodic discovery is off by default, so ordinary listings use this to
+        recover stale sources without waiting for the refresh.
+        """
+        if self._resolver is not None:
+            self.render_snapshot()
+
     def _ensure_warm(self) -> asyncio.Task[None] | None:
         resolver = self._resolver
         if resolver is None:
@@ -683,6 +693,7 @@ async def list_worktrees(
         refresh_result = await cache.refresh_live()
     elif not render:
         await cache.crawl_if_empty()
+        cache.warm_if_stale()
     metadata = cache.render_snapshot() if render and not refresh else cache._refresh.metadata()
     groups = cache.get_all()
 
