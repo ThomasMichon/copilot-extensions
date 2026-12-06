@@ -8,15 +8,16 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-import stat
 import sys
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, cast
 
 import materialize_installer_engine as assets
+import published_application as published
 from promotion_complete_source import _path as source_path
 from promotion_release_scope import load_scope
+from published_application import normalized as _normalized
 
 _TOOLING = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_TOOLING / "libs/installer-engine"))
@@ -309,10 +310,6 @@ def _local_members(source: Path, mappings: dict[str, Any]) -> dict[str, Path]:
             if path.is_file():
                 members[path.relative_to(source).as_posix()] = path
     return members
-
-
-def _normalized(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def _first_party(root: Path) -> dict[str, Path | None]:
@@ -944,73 +941,10 @@ def bind_source(root: Path, *, source_commit: str, source_tree: str) -> list[str
             lines.append(f"OMIT {application}: not emitted")
             continue
         try:
-            lines.append(_bind(root, source, name, source_commit, source_tree))
+            lines.append(published.bind(root, source, name, source_commit, source_tree))
         except (OSError, ValueError, RuntimeError) as error:
             lines.append(f"SKIP {target}: {error}")
     return lines
-
-
-def _identity_owner() -> tuple[Any, Any]:
-    """The trusted source-identity and fingerprint modules."""
-    from standalone_python_artifacts import TRUSTED_ROOT
-
-    previous = sys.path[:]
-    try:
-        sys.path.insert(0, str(TRUSTED_ROOT / "libs/versioned-runtime"))
-        import versioned_runtime_identity as owner
-        import versioned_runtime_fingerprint as fingerprints
-    finally:
-        sys.path[:] = previous
-    return owner, fingerprints
-
-
-def _refuse_links(name: str, paths: Iterable[Path]) -> None:
-    """Fail closed on a symbolic link or Windows reparse point among ``paths``."""
-    for current in paths:
-        info = current.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise ValueError(f"published application {name} must not contain links: {current}")
-
-
-def _bind(root: Path, source: Path, name: str, source_commit: str, source_tree: str) -> str:
-    application = root / "apps" / name
-    target = application / "runtime-source.json"
-    if problem := assets.derived_path_problem(target, root, required=False):
-        raise ValueError(problem)
-    if target.exists():
-        raise ValueError("application source association already exists")
-    _refuse_links(name, (application, *application.rglob("*")))
-    scope = load_scope(root)
-    if scope is not None and (stray := sorted(
-        path.relative_to(root).as_posix() for path in application.rglob("*")
-        if path.is_file() and not scope.released(path.relative_to(root).as_posix())
-    )):
-        raise ValueError("application source carries paths outside the release scope: " + stray[0])
-    owner, fingerprints = _identity_owner()
-    metadata = tomllib.loads((application / "pyproject.toml").read_text(encoding="utf-8"))
-    project = metadata.get("project")
-    declared = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8")).get("project")
-    project_name = project.get("name") if isinstance(project, dict) else None
-    version = project.get("version") if isinstance(project, dict) else None
-    source_name = declared.get("name") if isinstance(declared, dict) else None
-    if (
-        not isinstance(project_name, str) or not isinstance(source_name, str)
-        or _normalized(project_name) != _normalized(source_name)
-        or not isinstance(version, str)
-    ):
-        raise ValueError("application source project identity is invalid")
-    digest = owner.assembly_hash(
-        application, native_path=fingerprints.native_path,
-        fingerprint=fingerprints.fingerprint_source,
-    )
-    identity = owner.SourceIdentity(
-        name, version, source_commit, source_tree, digest,
-        owner.runtime_version(version, source_commit, digest),
-    )
-    document = identity.document()
-    owner.parse_source_identity(document, package_version=version, plugin=name)
-    target.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
-    return f"OK   {target} (source-qualified application identity)"
 
 
 def bind_promotion_source(root: Path, read_identity: Callable[[], str]) -> list[str]:
@@ -1043,29 +977,5 @@ def adopt_published(root: Path, project: Path, *, source_commit: str, source_tre
     name = next((name for source, name in _declared(root) if source == project.absolute()), None)
     if name is None:
         return None
-    application = root / "apps" / name
-    if not application.is_dir():
-        raise ValueError(f"declared application {name} is not published")
-    parts = project.absolute().relative_to(root).parts
-    chain = (root.joinpath(*parts[:count]) for count in range(1, len(parts) + 1))
-    _refuse_links(name, (application, *application.rglob("*"), *chain))
-    owner, fingerprints = _identity_owner()
-    try:
-        version = tomllib.loads(
-            (application / "pyproject.toml").read_text(encoding="utf-8")
-        )["project"]["version"]
-        document = json.loads((application / "runtime-source.json").read_text(encoding="utf-8"))
-        identity = owner.parse_source_identity(document, package_version=version, plugin=name)
-        digest = owner.assembly_hash(
-            application, native_path=fingerprints.native_path,
-            fingerprint=fingerprints.fingerprint_source,
-        )
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise ValueError(f"published application {name} has no valid source identity: {error}") from error
-    if (identity.source_commit, identity.source_tree) != (source_commit, source_tree):
-        raise ValueError(f"published application {name} is bound to another source")
-    if digest != identity.assembly_hash:
-        raise ValueError(f"published application {name} does not match its source identity")
-    shutil.rmtree(project)
-    shutil.copytree(application, project, symlinks=True)
+    published.adopt(root, project, name, source_commit=source_commit, source_tree=source_tree)
     return name
