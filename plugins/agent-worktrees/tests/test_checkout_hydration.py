@@ -290,9 +290,9 @@ def test_recover_rechecks_ledger_absence_under_the_lock(
     locked = hydration._locked
 
     @contextmanager
-    def racing(ledger: Path, root: Path) -> Iterator[None]:
+    def racing(ledger: Path, root: Path, config: Any) -> Iterator[None]:
         ledger.write_bytes(original)  # another owner recreated the ledger first
-        with locked(ledger, root):
+        with locked(ledger, root, config):
             yield
 
     monkeypatch.setattr(hydration, "_locked", racing)
@@ -626,10 +626,109 @@ def test_unpopulated_checkout_with_stray_files_is_a_hold(env: SimpleNamespace) -
     assert env.entry.exists() and (env.checkout / "a.txt").read_bytes() == b"partial"
 
 
-def test_partially_removed_checkout_is_not_rolled_back(env: SimpleNamespace) -> None:
+def test_partially_removed_checkout_finishes_removal(env: SimpleNamespace) -> None:
     _interrupt_before_remove(env)
     (env.checkout / "wip.txt").unlink()  # removal stopped part-way
-    assert hydration.reconcile(WT_ID, env.config)["state"] == "hold" and env.entry.exists()
+    report = hydration.reconcile(WT_ID, env.config)
+    assert report["state"] == "dehydrated" and report["reconciled"] == "interrupted-dehydrate-completed"
+    assert not env.checkout.exists() and not _registered(env)
+    assert hydration.rehydrate(WT_ID, env.config)["head"] == env.head
+    assert (env.checkout / "wip.txt").read_text(encoding="utf-8") == "wip\n"
+
+
+def test_partial_removal_without_git_file_is_settled_by_reconcile(env: SimpleNamespace) -> None:
+    _interrupt_before_remove(env)
+    (env.checkout / ".git").unlink()  # `worktree remove` deletes the pointer early
+    (env.checkout / "wip.txt").unlink()
+    report = hydration.reconcile(WT_ID, env.config)
+    assert report["reconciled"] == "interrupted-dehydrate-completed" and not env.checkout.exists()
+    assert not _registered(env) and (catalog.read_entry(env.entry) or {})["stage"] == "dehydrated"
+
+
+def test_partial_removal_rolls_back_when_removal_cannot_finish(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _interrupt_before_remove(env)
+    (env.checkout / ".git").unlink()
+    (env.checkout / "wip.txt").unlink()
+    _failing_remove(monkeypatch)
+    report = hydration.reconcile(WT_ID, env.config)
+    assert report["reconciled"] == "interrupted-dehydrate-rolled-back" and not env.entry.exists()
+    assert (env.checkout / "wip.txt").read_text(encoding="utf-8") == "wip\n"
+    assert _git(env.checkout, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("change", ["untracked", "modified"])
+def test_partial_removal_with_other_changes_is_a_hold(env: SimpleNamespace, change: str) -> None:
+    _interrupt_before_remove(env)
+    (env.checkout / "wip.txt").unlink()
+    target = env.checkout / ("new.txt" if change == "untracked" else "a.txt")
+    target.write_text("edited\n", encoding="utf-8")
+    assert hydration.reconcile(WT_ID, env.config)["state"] == "hold"
+    assert target.exists() and env.entry.exists()
+
+
+def test_absent_checkout_still_registered_is_settled_by_reconcile(env: SimpleNamespace) -> None:
+    import shutil
+
+    _interrupt_before_remove(env)
+    shutil.rmtree(env.checkout)  # files gone, Git admin dir not yet removed
+    assert _registered(env)
+    report = hydration.reconcile(WT_ID, env.config)
+    assert report["reconciled"] == "interrupted-dehydrate-completed" and not _registered(env)
+    assert _git(env.anchor, "rev-parse", env.branch) == env.head
+
+
+def test_removal_timeout_is_a_distinct_refusal_settled_by_reconcile(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = git_ops.git
+
+    def slow_remove(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "remove" in args and "--force" not in args:
+            (env.checkout / ".git").unlink()
+            (env.checkout / "wip.txt").unlink()
+            raise subprocess.TimeoutExpired(["git", *args], kwargs["timeout"])
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(git_ops, "git", slow_remove)
+        with pytest.raises(hydration.HydrationRefused) as caught:
+            hydration.dehydrate(WT_ID, env.config)
+    assert caught.value.code == "git-timeout" and caught.value.details["step"] == "worktree remove"
+    assert (catalog.read_entry(env.entry) or {})["stage"] == catalog.STAGE_REMOVING
+    assert hydration.reconcile(WT_ID, env.config)["reconciled"] == "interrupted-dehydrate-completed"
+
+
+def test_whole_checkout_steps_use_the_configured_tree_timeout(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(hydration.TREE_TIMEOUT_ENV, raising=False)
+    assert hydration.tree_timeout("sample") == hydration.TREE_GIT_TIMEOUT
+    (env.ledger.parent.parent / "config.yaml").write_text(
+        "checkout_dehydration:\n  git_timeout_seconds: 900\n", encoding="utf-8",
+    )
+    assert hydration.tree_timeout("sample") == 900
+    monkeypatch.setenv(hydration.TREE_TIMEOUT_ENV, "4200")
+    assert hydration.tree_timeout("sample") == 4200
+    monkeypatch.setenv(hydration.TREE_TIMEOUT_ENV, "nonsense")
+    assert hydration.tree_timeout("sample") == 900
+    monkeypatch.delenv(hydration.TREE_TIMEOUT_ENV)
+
+    seen: dict[str, float] = {}
+    real = git_ops.git
+
+    def record(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        step = next((a for a in ("remove", "add", "reset", "status", "rev-parse") if a in args), None)
+        if step:
+            seen[step] = kwargs["timeout"]
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", record)
+    hydration.dehydrate(WT_ID, env.config)
+    hydration.rehydrate(WT_ID, env.config)
+    assert {seen[s] for s in ("remove", "add", "reset", "status")} == {900}
+    assert seen["rev-parse"] == hydration.GIT_TIMEOUT
 
 
 def test_root_change_keeps_branch_reservation(
@@ -845,17 +944,17 @@ def _failing_remove(monkeypatch: pytest.MonkeyPatch, before: object = None) -> N
     monkeypatch.setattr(hydration, "_git", fake)
 
 
-def test_failed_removal_with_partial_checkout_keeps_the_catalog(
+def test_failed_removal_with_partial_checkout_rolls_back(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    removed = env.checkout / "wip.txt"
     with monkeypatch.context() as patch:
-        _failing_remove(patch, before=lambda: (env.checkout / "wip.txt").unlink())
+        _failing_remove(patch, before=lambda: removed.unlink(missing_ok=True))
         with pytest.raises(hydration.HydrationRefused) as caught:
             hydration.dehydrate(WT_ID, env.config)
     assert caught.value.code == "remove-failed"
-    assert caught.value.details["report"]["state"] == "hold" and env.entry.exists()
-    assert (catalog.read_entry(env.entry) or {})["stage"] == catalog.STAGE_REMOVING
-    assert hydration.reconcile(WT_ID, env.config)["state"] == "hold" and env.entry.exists()
+    assert caught.value.details["report"]["reconciled"] == "interrupted-dehydrate-rolled-back"
+    assert removed.read_text(encoding="utf-8") == "wip\n" and not env.entry.exists()
 
 
 def test_failed_removal_of_intact_checkout_rolls_back(
