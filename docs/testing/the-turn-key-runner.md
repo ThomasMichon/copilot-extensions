@@ -615,8 +615,9 @@ exception reports, including on Python 3.14.
 The separate native HTTP/2 peer consumes the redirect request body before its
 307 response; its evidence probe verifies body consumption and no forwarding.
 
-Standalone fleet, Manager and Dispatch PR jobs are admitted before runner
-allocation by `tools/ci_job_admission.py` in the existing discovery job.
+Historically, a discovery job admitted standalone fleet, Manager and Dispatch PR
+jobs before runner allocation through `tools/ci_job_admission.py`. Dev PR CI no
+longer calls that selector; it remains a standalone tool.
 `tools/test_ci_job_admission.py` exercises pinned real-Git inputs, dependency/
 unknown-path widening, actual job expressions and required aggregate refusal;
 `tools/test_fleet_ci_scope.py` retains all six Linux/Windows partition contracts.

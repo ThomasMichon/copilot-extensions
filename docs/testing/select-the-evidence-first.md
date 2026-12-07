@@ -146,9 +146,9 @@ build, archive, report and qualification-image consumers. Pair it with
 changing the shared context. Ordinary tests and reusable-cache defaults do not
 change; external durable output remains separately owned.
 
-This page is a reference catalog, not a sequential checklist. Read the lane
-needed for the changed behavior; optional packets below do not all become
-prerequisites for one contribution.
+The testing guide is a reference catalog, not a sequential checklist. Read the
+lane needed for the changed behavior; the optional packets on its topic pages do
+not all become prerequisites for one contribution.
 
 For explicit retirement of a source-bound test environment, see
 [Retained test environments and source lifetime](../retained-test-environments.md).
@@ -162,12 +162,12 @@ preparation; it does not authorize checkout deletion or retire sibling caches.
 
 | Question | Start here |
 |----------|------------|
-| What does required PR/promotion testing cover? | [Unit packet](unit-only-promotion-packet.md), [portfolio invariants](test-portfolio-invariants.md), and the bounded Windows Resume promotion exception below |
+| What does required PR/promotion testing cover? | [Unit packet](unit-only-promotion-packet.md), [portfolio invariants](test-portfolio-invariants.md), and the bounded [native Windows Resume promotion job](../pipelines.md#composed-candidate-promotion-receipt) |
 | How do I run a focused local selection? | [Turn-key runner](the-turn-key-runner.md); select the affected files/contracts rather than the whole portfolio |
 | Can I obtain Windows evidence without running tests on my machine? | [Owner-only hosted Windows escape hatch](owner-only-hosted-windows-escape-hatch.md); focused, explicit and independent of required CI |
 | What should I do after a run times out? | [Per-test diagnosis and residual runs](per-test-diagnosis-and-residual-runs.md); inspect retained progress before repeating or enlarging a run |
 | How do I isolate portable integration? | [Devcontainer isolation](optional-devcontainer-based-isolation-linux.md) and the declared periodic inventory in `tools/periodic-integration-inventory.json` |
-| What proves a native or external consumer? | Its explicitly selected packet below, with the actual platform, launch mode and prerequisites; a portable or synthetic pass is not equivalent |
+| What proves a native or external consumer? | Its explicitly selected optional packet from the [focused packet catalog](focused-packet-catalog.md) or a native topic page in the [testing index](../../TESTING.md), with the actual platform, launch mode and prerequisites; a portable or synthetic pass is not equivalent |
 | What are the source checks? | [Lint and contract gates](lint--contract-gates-before-a-push.md), scoped by the contribution policy |
 
 Before a substantial run, name the unmet criterion, selected source/tests and
