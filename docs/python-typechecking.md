@@ -705,7 +705,15 @@ Portable parameter strings are typing witnesses, not captured native paths.
 Diagnostics identify the original expression range rather than inventing a
 column mapping through concatenated strings. Generated-file epochs, nested
 parent constants and the quoted shell body retain separate roles.
-Source, structural, member and executable-asset drift refuses qualification.
+The declaration names each producer's role, origins, transport and call or
+write-site count, and each other file write by its function. It records no
+file digests, expression shapes or line positions, so editing a member needs no
+declaration change (see "No same-PR hash pins" in `CONTRIBUTING.md`). Members
+and executable assets are read from the checkout, and every pass recounts their
+producers: an undeclared, missing or extra producer, call site or file write
+refuses qualification. An executable asset may name a Python interpreter only
+in the declared quoted heredoc and never with `-c`. This census is static: an
+interpreter held in a shell variable is left to review.
 These checks do not qualify native execution, shell behavior, physical
 relocation, shipped copies or the full composed-consumer/promotion gate.
 

@@ -4,17 +4,17 @@ from __future__ import annotations
 import ast
 import copy
 from dataclasses import replace
-import hashlib
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
-import typecheck as checker
+from tools import typecheck as checker
 from tools import typecheck_source_views as views
 
 
-def emitted_source(root: Path) -> tuple[tuple[str, ...], dict]:
+def emitted_source(root: Path) -> tuple[tuple[str, ...], dict[str, Any]]:
     relative = views.HARNESS_PREFIX + "producer.py"
     source = b"def emit():\n    subprocess.run([sys.executable, '-c', \"value: int = 1\"])\n"
     path = root / relative
@@ -24,24 +24,16 @@ def emitted_source(root: Path) -> tuple[tuple[str, ...], dict]:
     shell_body = b"value: int = 2\n"
     shell_source = b"python <<'PY'\n" + shell_body + b"PY\n"
     (root / shell).write_bytes(shell_source)
-    tree = ast.parse(source)
-    container = next(n for n in ast.walk(tree) if isinstance(n, ast.List))
-    expression = container.elts[-1]
     declaration = {
-        "version": 1,
-        "members": [{"path": relative, "sha256": [hashlib.sha256(source).hexdigest()],
-                     "structure": views._shape(tree)}],
-        "assets": [{"path": shell, "sha256": [hashlib.sha256(shell_source).hexdigest()],
-                    "structure": [hashlib.sha256(shell_source).hexdigest()]}],
+        "version": 2,
         "programs": [
             {"path": relative, "function": "emit", "selector": "python-c", "index": 0,
-             "expression": views._shape(expression), "origins": {}, "transport": "unicode-python-c",
+             "origins": {}, "transport": "unicode-python-c",
              "role": "synthetic-constant", "classification": "static-parent-constant-relation-only",
-             "sites": [[container.lineno, container.col_offset, container.end_lineno, container.end_col_offset]]},
-            {"path": shell, "function": "", "selector": "quoted-heredoc", "index": 0,
-             "expression": hashlib.sha256(shell_body).hexdigest(), "origins": {},
+             "sites": 1},
+            {"path": shell, "function": "", "selector": "quoted-heredoc", "index": 0, "origins": {},
              "transport": "quoted-shell-utf8", "role": "synthetic-shell",
-             "classification": "static-shell-body-unobserved", "sites": []},
+             "classification": "static-shell-body-unobserved", "sites": 0},
         ],
         "data_writes": [],
     }
@@ -49,31 +41,63 @@ def emitted_source(root: Path) -> tuple[tuple[str, ...], dict]:
     return (relative,), declaration
 
 
-@pytest.mark.parametrize("change", ["unchanged", "missing-site", "hidden-producer", "duplicate-epoch"])
+@pytest.mark.parametrize("change", [
+    "unchanged", "missing-site", "extra-site", "hidden-producer", "duplicate-epoch", "moved", "new-member",
+])
 def test_emitted_census_checks_current_synthetic_producer(
     tmp_path: Path, change: str,
 ) -> None:
     paths, declaration = emitted_source(tmp_path)
+    path = tmp_path / paths[0]
     if change == "missing-site":
-        declaration["programs"][0]["sites"] = []
+        declaration["programs"][0]["sites"] = 0
+    elif change == "extra-site":
+        path.write_bytes(path.read_bytes() + b"    subprocess.run([sys.executable, '-c', \"value: int = 1\"])\n")
     elif change == "duplicate-epoch":
         declaration["programs"].append(dict(declaration["programs"][0]))
     elif change == "hidden-producer":
-        path = tmp_path / paths[0]
-        content = path.read_bytes() + b"\ndef hidden():\n    subprocess.run([sys.executable, '-c', 'pass'])\n"
-        path.write_bytes(content)
-        declaration["members"][0].update(
-            sha256=[hashlib.sha256(content).hexdigest()], structure=views._shape(ast.parse(content)),
-        )
+        path.write_bytes(path.read_bytes() + b"\ndef hidden():\n    subprocess.run([sys.executable, '-c', 'pass'])\n")
+    elif change == "moved":
+        # Edits that move a declared producer need no declaration change.
+        path.write_bytes(b"# moved\n# twice\n" + path.read_bytes().replace(b"value: int = 1", b"value: int = 3"))
+    elif change == "new-member":
+        member = views.HARNESS_PREFIX + "helper.py"
+        (tmp_path / member).write_bytes(b"def helper() -> int:\n    return 1\n")
+        paths = (*paths, member)
     (tmp_path / views.HARNESS_DECLARATION).write_text(json.dumps(declaration), encoding="utf-8")
-    if change != "unchanged":
+    if change in {"missing-site", "extra-site", "hidden-producer", "duplicate-epoch"}:
         with pytest.raises(views.SourceViewError):
             views.harness_emitted_inputs(tmp_path, paths)
         return
     inputs, programs = views.harness_emitted_inputs(tmp_path, paths)
-    assert len(inputs) == 3 and len(programs) == 2
-    assert [body for _, body, _, _ in programs] == [b"value: int = 1", b"value: int = 2\n"]
-    assert programs[0][0] == paths[0] and programs[0][2:] == (2, 2)
+    assert len(inputs) == len(paths) + 2 and len(programs) == 2
+    first = b"value: int = 3" if change == "moved" else b"value: int = 1"
+    assert [body for _, body, _, _ in programs] == [first, b"value: int = 2\n"]
+    assert programs[0][0] == paths[0] and programs[0][2:] == ((4, 4) if change == "moved" else (2, 2))
+
+
+@pytest.mark.parametrize("change", ["edited-body", "comment", "other-asset", "dash-c", "py-launcher"])
+def test_executable_assets_launch_python_only_through_the_declared_heredoc(
+    tmp_path: Path, change: str,
+) -> None:
+    paths, _ = emitted_source(tmp_path)
+    shell = tmp_path / views.HARNESS_PREFIX / "fixture.sh"
+    if change == "edited-body":
+        shell.write_bytes(shell.read_bytes().replace(b"value: int = 2", b"value: int = 4"))
+    elif change == "comment":
+        (tmp_path / views.HARNESS_PREFIX / "other.sh").write_bytes(b"# python3 -c 'pass'\nexit 0\n")
+    elif change == "other-asset":
+        (tmp_path / views.HARNESS_PREFIX / "other.sh").write_bytes(b"python3 tool.py\n")
+    elif change == "dash-c":
+        shell.write_bytes(shell.read_bytes() + b"python3 -c 'value: int = \"wrong\"'\n")
+    else:
+        (tmp_path / views.HARNESS_PREFIX / "other.ps1").write_bytes(b"& py -3 tool.py\r\n")
+    if change in {"edited-body", "comment"}:
+        programs = views.harness_emitted_inputs(tmp_path, paths)[1]
+        assert programs[-1][1] == (b"value: int = 4\n" if change == "edited-body" else b"value: int = 2\n")
+        return
+    with pytest.raises(views.SourceViewError, match="undeclared Python launch"):
+        views.harness_emitted_inputs(tmp_path, paths)
 
 
 def test_shared_binding_verification_is_per_pass_and_never_skips_an_output(
@@ -85,7 +109,7 @@ def test_shared_binding_verification_is_per_pass_and_never_skips_an_output(
     calls = []
     verify = views.HarnessProgramView.verify
 
-    def observe(view, root):
+    def observe(view: views.HarnessProgramView, root: Path) -> None:
         calls.append(view.output)
         verify(view, root)
 
@@ -99,7 +123,7 @@ def test_shared_binding_verification_is_per_pass_and_never_skips_an_output(
     with pytest.raises(views.SourceViewError, match="Checker output changed"):
         owner.verify()
     last.write_bytes(content)
-    owner.views[-1] = replace(emitted[-1], members=())
+    owner.views[-1] = replace(cast(views.HarnessProgramView, emitted[-1]), members=())
     with pytest.raises(views.SourceViewError, match="membership changed"):
         owner.verify()
     owner.views[-1] = emitted[-1]
@@ -154,7 +178,7 @@ def test_emitted_provider_uses_ordered_canonical_winner(tmp_path: Path, change: 
 
 
 @pytest.mark.parametrize("change", ["nested-sink", "nested-literal", "function", "parameter", "import", "module-store"])
-def test_reviewed_member_digests_cannot_hide_lexical_bindings(tmp_path: Path, change: str) -> None:
+def test_lexical_bindings_cannot_hide_producers(tmp_path: Path, change: str) -> None:
     paths, declaration = emitted_source(tmp_path)
     path = tmp_path / paths[0]
     source = path.read_bytes()
@@ -175,22 +199,8 @@ def test_reviewed_member_digests_cannot_hide_lexical_bindings(tmp_path: Path, ch
     else:
         source += b"\nrepr = lambda value: 42\n"
     path.write_bytes(source)
-    tree = ast.parse(source)
-    declaration["members"][0].update(
-        sha256=[hashlib.sha256(source).hexdigest()], structure=views._shape(tree),
-    )
     if change == "nested-sink":
-        expression = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Assign))
-        container = next(n for n in ast.walk(tree) if isinstance(n, ast.List))
-        declaration["programs"][0].update(
-            selector="assignment:script", expression=views._shape(expression),
-            sites=[[container.lineno, container.col_offset, container.end_lineno, container.end_col_offset]],
-        )
-    elif change == "nested-literal":
-        container = next(n for n in ast.walk(tree) if isinstance(n, ast.List))
-        declaration["programs"][0]["sites"] = [
-            [container.lineno, container.col_offset, container.end_lineno, container.end_col_offset]
-        ]
+        declaration["programs"][0]["selector"] = "assignment:script"
     (tmp_path / views.HARNESS_DECLARATION).write_text(json.dumps(declaration), encoding="utf-8")
     if change == "nested-literal":
         assert views.harness_emitted_inputs(tmp_path, paths)[1][0][1] == b"value: int = 1"
@@ -201,17 +211,17 @@ def test_reviewed_member_digests_cannot_hide_lexical_bindings(tmp_path: Path, ch
 
 def test_semantic_shape_normalizes_only_empty_optional_host_fields() -> None:
     original = ast.parse("def sample():\n    return b'value'\n").body[0]
-    original._fields = tuple(name for name in original._fields if name != "type_params")
+    setattr(original, "_fields", tuple(name for name in original._fields if name != "type_params"))
     if hasattr(original, "type_params"):
         delattr(original, "type_params")
     newer = copy.deepcopy(original)
-    newer._fields = (*newer._fields, "type_params")
+    setattr(newer, "_fields", (*newer._fields, "type_params"))
     setattr(newer, "type_params", [])
     assert views._shape(original) == views._shape(newer)
     setattr(newer, "type_params", [ast.Name(id="T", ctx=ast.Load())])
     assert views._shape(original) != views._shape(newer)
     unknown = copy.deepcopy(original)
-    unknown._fields = (*unknown._fields, "future_semantic_field")
+    setattr(unknown, "_fields", (*unknown._fields, "future_semantic_field"))
     setattr(unknown, "future_semantic_field", [])
     assert views._shape(original) != views._shape(unknown)
     changed = ast.parse("def sample():\n    return b'changed'\n").body[0]
@@ -233,7 +243,7 @@ def test_emitted_diagnostics_annotate_only_the_current_generated_output(
     emitted = owner.add_harness(paths)
     origin = (paths[0], 110, 110)
     parent, child = (
-        replace(view, origin=origin, lines=(views.SourceLine(paths[0], 110),))
+        replace(cast(views.HarnessProgramView, view), origin=origin, lines=(views.SourceLine(paths[0], 110),))
         for view in emitted
     )
     owner.views = [parent, child]
@@ -255,19 +265,7 @@ def named_source(root: Path, source: str, origins: dict[str, str] | None = None)
     paths, declaration = emitted_source(root)
     content = source.encode()
     (root / paths[0]).write_bytes(content)
-    tree = ast.parse(content)
-    expression = next(
-        node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "script" for target in node.targets)
-    )
-    container = next(node for node in ast.walk(tree) if isinstance(node, ast.List))
-    declaration["members"][0].update(
-        sha256=[hashlib.sha256(content).hexdigest()], structure=views._shape(tree),
-    )
-    declaration["programs"][0].update(
-        selector="assignment:script", expression=views._shape(expression), origins=origins or {},
-        sites=[[container.lineno, container.col_offset, container.end_lineno, container.end_col_offset]],
-    )
+    declaration["programs"][0].update(selector="assignment:script", origins=origins or {})
     (root / views.HARNESS_DECLARATION).write_text(json.dumps(declaration), encoding="utf-8")
     return paths
 
@@ -361,7 +359,7 @@ def test_nested_programs_are_supported_only_to_the_declared_leaf_depth(tmp_path:
     declaration = json.loads(declaration_path.read_bytes())
     nested = dict(declaration["programs"][0])
     nested.update(selector="nested:script", transport="nested-parent-constant",
-                  role="synthetic-child", sites=[])
+                  role="synthetic-child", sites=0)
     declaration["programs"].append(nested)
     declaration_path.write_text(json.dumps(declaration), encoding="utf-8")
     if change == "leaf":

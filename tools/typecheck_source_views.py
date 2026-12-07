@@ -594,6 +594,26 @@ def _harness_assets(root: Path) -> tuple[str, ...]:
     ))
 
 
+_ASSET_PYTHON = re.compile(r"(?<![.\w-])py(?:thon[0-9.]*)?(?:\.exe)?\b|\bsys\.executable\b|<<-?\s*['\"]?PY\b")
+_DASH_C = re.compile(r"(?<!\S)['\"]?-c['\"]?(?!\S)")
+
+
+def _asset_python_launches(path: str, content: bytes) -> list[tuple[int, str]]:
+    """Name every non-comment asset line that names a Python interpreter.
+
+    A static census: an interpreter held in a shell variable is invisible here and
+    is left to review.
+    """
+    hits: list[tuple[int, str]] = []
+    for number, line in enumerate(content.decode("utf-8", errors="replace").splitlines(), 1):
+        code = line.lstrip()
+        if not path.endswith(".json") and code.startswith(("#", "//")):
+            continue
+        if _ASSET_PYTHON.search(code):
+            hits.append((number, code))
+    return hits
+
+
 def _harness_binding(fn: ast.FunctionDef, name: str, site: ast.AST) -> ast.expr:
     parents = {child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)}
 
@@ -663,9 +683,9 @@ def _harness_binding(fn: ast.FunctionDef, name: str, site: ast.AST) -> ast.expr:
 
 def _required_harness_programs(
     trees: dict[str, ast.Module], data_writes: list[object],
-) -> dict[tuple[str, str, str], list[list[int]]]:
-    required: dict[tuple[str, str, str], list[list[int]]] = {}
-    observed_data_writes: list[object] = []
+) -> dict[tuple[str, str, str], int]:
+    required: dict[tuple[str, str, str], int] = {}
+    observed_data_writes: list[dict[str, str]] = []
     for path, tree in trees.items():
         parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
@@ -700,8 +720,8 @@ def _required_harness_programs(
                 source(fn, expression.body, site)
                 source(fn, expression.orelse, site)
                 return
-            span = [site.lineno, site.col_offset, site.end_lineno or site.lineno, site.end_col_offset or 0]
-            required.setdefault((path, fn.name, _shape(expression)), []).append(span)
+            key = path, fn.name, _shape(expression)
+            required[key] = required.get(key, 0) + 1
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and node.value == "-c":
@@ -734,13 +754,14 @@ def _required_harness_programs(
                         raise SourceViewError("Unsupported generated Python write")
                     source(fn, node.args[0], node)
                 else:
-                    observed_data_writes.append({
-                        "path": path, "function": fn.name,
-                        "site": [node.lineno, node.col_offset, node.end_lineno, node.end_col_offset],
-                        "structure": _shape(node),
-                    })
-    if observed_data_writes != data_writes:
-        raise SourceViewError("Unknown or changed file-write producer/epoch")
+                    observed_data_writes.append({"path": path, "function": fn.name})
+    # Each non-Python write is declared once per occurrence by its function, so a new
+    # write needs a reviewed entry while moved or edited lines need none.
+    def ordered(rows: list[object]) -> list[object]:
+        return sorted(rows, key=lambda row: json.dumps(row, sort_keys=True))
+
+    if not isinstance(data_writes, list) or ordered(list(observed_data_writes)) != ordered(data_writes):
+        raise SourceViewError("Unknown or missing file-write producer")
     return required
 
 
@@ -750,21 +771,19 @@ def harness_emitted_inputs(
     """Recognize only this owner's declared source expressions, without execution."""
     raw = _read(root, HARNESS_DECLARATION)
     declaration: object = json.loads(raw)
-    if not isinstance(declaration, dict) or set(declaration) != {"version", "members", "assets", "programs", "data_writes"}:
+    if not isinstance(declaration, dict) or set(declaration) != {"version", "programs", "data_writes"}:
         raise SourceViewError("Invalid harness declaration fields; private capture records are not declarations")
-    if declaration["version"] != 1:
+    if declaration["version"] != 2:
         raise SourceViewError("Unknown harness declaration")
+    # Members and assets are read from the checkout. The declaration names each
+    # producer's role, never file digests or line positions (CONTRIBUTING.md:
+    # no same-PR hash pins); the census below refuses any undeclared producer.
     members = tuple(sorted(p for p in paths if p.startswith(HARNESS_PREFIX)))
-    rows = declaration["members"]
-    if not isinstance(rows, list) or [r["path"] for r in rows] != list(members):
-        raise SourceViewError("Harness declaration requires every current owned member")
     inputs: list[tuple[str, bytes]] = [(HARNESS_DECLARATION, raw)]
     trees: dict[str, ast.Module] = {}
-    for row in rows:
-        if set(row) != {"path", "sha256", "structure"}:
-            raise SourceViewError("Unknown harness member fields")
-        content = _read(root, row["path"])
-        tree = _parse(content, row["path"], feature_version=(3, 10))
+    for member in members:
+        content = _read(root, member)
+        tree = _parse(content, member, feature_version=(3, 10))
         for node in ast.walk(tree):
             names: tuple[str, ...] = ()
             if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -785,33 +804,25 @@ def harness_emitted_inputs(
                 names = (node.rest,)
             if {"str", "repr"}.intersection(names):
                 raise SourceViewError("Shadowed fixture conversion binding")
-        if _digest(content) not in row["sha256"] or _shape(tree) != row["structure"]:
-            raise SourceViewError(f"{row['path']}: producer bytes/structure changed; review all sinks")
-        inputs.append((row["path"], content))
-        trees[row["path"]] = tree
+        inputs.append((member, content))
+        trees[member] = tree
     assets = _harness_assets(root)
-    asset_rows = declaration["assets"]
-    if not isinstance(asset_rows, list) or [r["path"] for r in asset_rows] != list(assets):
-        raise SourceViewError("Harness executable asset membership changed")
-    for row in asset_rows:
-        if set(row) != {"path", "sha256", "structure"}:
-            raise SourceViewError("Unknown harness asset fields")
-        content = _read(root, row["path"])
-        if _digest(content) not in row["sha256"] or _digest(content) not in row["structure"]:
-            raise SourceViewError("Harness shell/hook structure changed")
-        inputs.append((row["path"], content))
+    asset_inputs = [(asset, _read(root, asset)) for asset in assets]
+    inputs.extend(asset_inputs)
     programs = declaration["programs"]
     if not isinstance(programs, list) or not programs:
         raise SourceViewError("Empty harness program declaration")
     rendered: list[tuple[str, bytes, int, int]] = []
     seen: set[tuple[str, str, str, int]] = set()
-    covered: dict[tuple[str, str, str], list[list[int]]] = {}
+    covered: dict[tuple[str, str, str], int] = {}
     nested_required: set[tuple[str, str, str]] = set()
     nested_covered: set[tuple[str, str, str]] = set()
     shell_count = 0
     for row in programs:
-        if set(row) != {"path", "function", "selector", "index", "expression", "origins", "transport", "role", "classification", "sites"}:
+        if set(row) != {"path", "function", "selector", "index", "origins", "transport", "role", "classification", "sites"}:
             raise SourceViewError("Unknown harness program fields")
+        if not isinstance(row["sites"], int) or isinstance(row["sites"], bool) or row["sites"] < 0:
+            raise SourceViewError("Harness program sites must count its call/write sites")
         path, function, selector, index = row["path"], row["function"], row["selector"], row["index"]
         if row["classification"] not in {
             "portable-parameterized-source-not-native-input",
@@ -834,8 +845,8 @@ def harness_emitted_inputs(
             body = match[1] + "\n"
             first = shell_text[:match.start(1)].count("\n") + 1
             last = first + body.count("\n") - 1
-            if _digest(body.encode()) != row["expression"] or row["origins"]:
-                raise SourceViewError("Shell Python body changed")
+            if row["origins"] or row["sites"]:
+                raise SourceViewError("Shell Python body cannot declare fixture origins or call sites")
         else:
             functions = [n for n in ast.walk(trees[path]) if isinstance(n, ast.FunctionDef) and n.name == function]
             if len(functions) != 1:
@@ -872,16 +883,16 @@ def harness_emitted_inputs(
             if not isinstance(index, int) or not 0 <= index < len(candidates):
                 raise SourceViewError("Missing harness expression/epoch")
             expression = candidates[index]
-            if _shape(expression) != row["expression"]:
-                raise SourceViewError("Harness expression/epoch structure changed")
             expression_key = path, function, _shape(expression)
             if selector.startswith("nested:"):
+                if row["sites"]:
+                    raise SourceViewError("Nested Python body runs only from its parent")
                 nested_covered.add(expression_key)
             else:
                 if expression_key in covered:
                     raise SourceViewError("Duplicate emitted body identity")
-                if not isinstance(row["sites"], list) or not row["sites"]:
-                    raise SourceViewError("Missing emitted callsite/write epoch identities")
+                if not row["sites"]:
+                    raise SourceViewError("Missing emitted callsite/write epoch count")
                 covered[expression_key] = row["sites"]
             values: dict[str, str] = {}
             for name, origin in row["origins"].items():
@@ -938,6 +949,11 @@ def harness_emitted_inputs(
         rendered.append((path, encoded, first, last))
     if covered != _required_harness_programs(trees, declaration["data_writes"]) or nested_required != nested_covered or shell_count != 1:
         raise SourceViewError("Incomplete/extra harness Python producer, nested body or write epoch")
+    heredoc_assets = {row["path"] for row in programs if row["selector"] == "quoted-heredoc"}
+    for asset, content in asset_inputs:
+        for number, code in _asset_python_launches(asset, content):
+            if asset not in heredoc_assets or _DASH_C.search(code):
+                raise SourceViewError(f"{asset}:{number}: undeclared Python launch in an executable asset")
     return tuple(inputs), tuple(rendered)
 
 
