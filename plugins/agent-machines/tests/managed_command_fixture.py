@@ -41,19 +41,25 @@ def prepared_python() -> tuple[Path, Path, Path]:
     return prepared_python_inputs()
 
 
-def prepared_python_inputs(request: str = "cpython@3.10.20") -> tuple[Path, Path, Path]:
+def prepared_python_inputs(
+    request: str = "cpython@3.10.20", *, running_store: bool = False,
+) -> tuple[Path, Path, Path]:
     uv = shutil.which("uv")
     if not uv:
         pytest.skip("This acquisition-free control requires prepared uv")
+    environment = dict(os.environ)
+    if running_store:
+        # Containment redirects HOME, not the managed base of the running interpreter.
+        environment["UV_PYTHON_INSTALL_DIR"] = str(Path(sys.base_prefix).parent)
     result = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
          "--no-python-downloads", request],
-        capture_output=True, text=True, timeout=15, creationflags=HEADLESS,
+        capture_output=True, text=True, timeout=15, creationflags=HEADLESS, env=environment,
     )
     if result.returncode:
         pytest.skip(f"This acquisition-free control requires prepared {request}")
     store = subprocess.check_output(
-        [uv, "python", "dir"], text=True, timeout=15, creationflags=HEADLESS,
+        [uv, "python", "dir"], text=True, timeout=15, creationflags=HEADLESS, env=environment,
     ).strip()
     return Path(uv), Path(result.stdout.strip()).resolve(), Path(store)
 

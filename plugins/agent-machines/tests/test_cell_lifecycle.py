@@ -7,10 +7,14 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
+
+from .managed_command_fixture import prepared_python_inputs
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "cell_lifecycle.py"
 spec = importlib.util.spec_from_file_location("machines_cell_lifecycle_test", SCRIPT)
@@ -20,12 +24,14 @@ spec.loader.exec_module(engine)
 ic = engine.ic
 
 
-def write(path, value):
+def write(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value) + "\n", encoding="utf-8")
 
 
-def fixture(tmp_path, *, name="alpha", versions=("1.0.0",)):
+def fixture(
+    tmp_path: Path, *, name: str = "alpha", versions: tuple[str, ...] = ("1.0.0",),
+) -> tuple[Path, argparse.Namespace]:
     payload_version = versions[0] if versions else "1.0.0"
     payload = tmp_path / name
     payload.mkdir(parents=True)
@@ -72,7 +78,7 @@ def fixture(tmp_path, *, name="alpha", versions=("1.0.0",)):
     return root, args
 
 
-def select(args, version="1.0.0"):
+def select(args: argparse.Namespace, version: str | None = "1.0.0") -> None:
     args.expected_current_version = args.expected_last_known_good_version = version
     args.expect_current_absent = args.expect_last_known_good_absent = version is None
 
@@ -87,11 +93,20 @@ def legacy_state(profile: Path) -> tuple[Path, Path]:
     return root, command
 
 
-def adapter(style, args, *, omit=(), env=None, powershell_host=None):
-    command = (
-        [powershell_host or shutil.which("pwsh") or shutil.which("powershell"), "-NoProfile", "-File", str(SCRIPT.with_name("init.ps1")), "-Action", args.action]
-        if style == "powershell" else ["bash", str(SCRIPT.with_name("init.sh")), args.action]
-    )
+def adapter(
+    style: str, args: argparse.Namespace, *, omit: tuple[str, ...] = (),
+    env: dict[str, str] | None = None, powershell_host: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    uv, _, store = prepared_python_inputs("cpython@3.11.18", running_store=True)
+    env = dict(os.environ if env is None else env)
+    env.update(UV_PYTHON_INSTALL_DIR=str(store), UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+    env["PATH"] = os.pathsep.join((str(uv.parent), env.get("PATH", "")))
+    host = powershell_host or shutil.which("pwsh") or shutil.which("powershell")
+    if style == "powershell":
+        assert host is not None
+        command = [host, "-NoProfile", "-File", str(SCRIPT.with_name("init.ps1")), "-Action", args.action]
+    else:
+        command = ["bash", str(SCRIPT.with_name("init.sh")), args.action]
     for key, value in vars(args).items():
         if key == "action" or key in omit or value is None or value is False:
             continue
@@ -101,7 +116,7 @@ def adapter(style, args, *, omit=(), env=None, powershell_host=None):
             command.append(str(value))
     return subprocess.run(
         command, text=True, encoding="utf-8", capture_output=True, timeout=30, env=env,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
@@ -119,7 +134,9 @@ OUTPUT_STYLES = ([pytest.param("bash", None, id="bash")] if "bash" in STYLES els
 
 @pytest.mark.parametrize(("style", "host"), OUTPUT_STYLES)
 @pytest.mark.parametrize("requested", [False, True])
-def test_native_adapter_retains_plain_json_with_requested_output(tmp_path, style, host, requested):
+def test_native_adapter_retains_plain_json_with_requested_output(
+    tmp_path: Path, style: str, host: str | None, requested: bool,
+) -> None:
     root, args = fixture(tmp_path / "context caf\u00e9")
     env = dict(os.environ)
     env.pop("COPILOT_EXTENSIONS_HUMAN_UTF8", None)
@@ -137,7 +154,9 @@ def test_native_adapter_retains_plain_json_with_requested_output(tmp_path, style
 
 @pytest.mark.parametrize("style", STYLES)
 @pytest.mark.parametrize("transition", ["repair", "healthy", "uninstall", "replay"])
-def test_adapters_repair_uninstall_preserve_isolate_replay(tmp_path, style, transition):
+def test_adapters_repair_uninstall_preserve_isolate_replay(
+    tmp_path: Path, style: str, transition: str,
+) -> None:
     # Replay starts from the empty owned state verified by the uninstall case.
     versions = () if transition == "replay" else ("1.0.0", "2.0.0")
     root, args = fixture(tmp_path, versions=versions)
@@ -179,7 +198,9 @@ def test_adapters_repair_uninstall_preserve_isolate_replay(tmp_path, style, tran
 
 
 @pytest.mark.parametrize("style", STYLES)
-def test_ambient_context_cannot_authorize_lifecycle(tmp_path, monkeypatch, style):
+def test_ambient_context_cannot_authorize_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str,
+) -> None:
     root, args = fixture(tmp_path)
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", args.context)
     for action in ("cell-repair", "cell-uninstall"):
@@ -190,7 +211,9 @@ def test_ambient_context_cannot_authorize_lifecycle(tmp_path, monkeypatch, style
 
 
 @pytest.mark.parametrize("style", STYLES)
-def test_lifecycle_requires_matching_plugin_maintenance_token(tmp_path, style, monkeypatch):
+def test_lifecycle_requires_matching_plugin_maintenance_token(
+    tmp_path: Path, style: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root, args = fixture(tmp_path)
     profile = tmp_path / "profile"
     profile.mkdir()
@@ -228,7 +251,9 @@ def test_lifecycle_requires_matching_plugin_maintenance_token(tmp_path, style, m
 
 
 @pytest.mark.parametrize("style", STYLES)
-def test_legacy_attribution_adapters_publish_tombstone_once(tmp_path, monkeypatch, style):
+def test_legacy_attribution_adapters_publish_tombstone_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str,
+) -> None:
     if os.name != "nt":
         pytest.skip("subprocess adapter attribution uses the real POSIX profile; direct governance tests cover POSIX")
     root, args = fixture(tmp_path)
@@ -270,7 +295,9 @@ def test_legacy_attribution_adapters_publish_tombstone_once(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("style", STYLES)
-def test_deactivate_adapters_roll_back_attribution_and_replay(tmp_path, monkeypatch, style):
+def test_deactivate_adapters_roll_back_attribution_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str,
+) -> None:
     if os.name != "nt":
         pytest.skip("subprocess adapter deactivation uses the real POSIX profile; direct governance tests cover POSIX")
     root, args = fixture(tmp_path)
@@ -305,7 +332,9 @@ def test_deactivate_adapters_roll_back_attribution_and_replay(tmp_path, monkeypa
     assert json.loads(second.stdout)["reason"] == "already-rolled-back"
 
 
-def test_legacy_attribution_refuses_without_legacy_lock_or_install_lock(tmp_path, monkeypatch):
+def test_legacy_attribution_refuses_without_legacy_lock_or_install_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _root, args = fixture(tmp_path)
     profile = tmp_path / "profile"
     profile.mkdir()
@@ -327,7 +356,7 @@ def test_legacy_attribution_refuses_without_legacy_lock_or_install_lock(tmp_path
     args.action = "cell-attribute-legacy"
 
     @contextmanager
-    def failing_lock(_path: Path):
+    def failing_lock(_path: Path) -> Iterator[None]:
         raise ic.InstallationContextError("legacy lock remained busy")
         yield
 
@@ -353,17 +382,19 @@ def test_legacy_attribution_refuses_without_legacy_lock_or_install_lock(tmp_path
     legacy_state(profile)
     original_acquire = ic._DirectoryLock.acquire
 
-    def fail_install(self):
+    def fail_install(self: Any) -> None:
         if self.kind == "install":
             raise ic.InstallationContextError("Installation lock remained busy.")
-        return original_acquire(self)
+        original_acquire(self)
 
     monkeypatch.setattr(ic._DirectoryLock, "acquire", fail_install)
     with pytest.raises(ic.InstallationContextError, match="remained busy"):
         engine.lifecycle(args)
 
 
-def test_deactivate_requires_matching_plugin_maintenance_token(tmp_path, monkeypatch):
+def test_deactivate_requires_matching_plugin_maintenance_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root, args = fixture(tmp_path)
     profile = tmp_path / "profile"
     profile.mkdir()
@@ -418,7 +449,9 @@ def test_deactivate_requires_matching_plugin_maintenance_token(tmp_path, monkeyp
     assert root.joinpath("maintenance").exists()
 
 
-def test_deactivate_refuses_without_legacy_lock_or_install_lock(tmp_path, monkeypatch):
+def test_deactivate_refuses_without_legacy_lock_or_install_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _root, args = fixture(tmp_path)
     profile = tmp_path / "profile"
     profile.mkdir()
@@ -445,7 +478,7 @@ def test_deactivate_refuses_without_legacy_lock_or_install_lock(tmp_path, monkey
     args.expect_tombstone_absent = False
 
     @contextmanager
-    def failing_lock(_path: Path):
+    def failing_lock(_path: Path) -> Iterator[None]:
         raise ic.InstallationContextError("legacy lock remained busy")
         yield
 
@@ -470,17 +503,19 @@ def test_deactivate_refuses_without_legacy_lock_or_install_lock(tmp_path, monkey
     monkeypatch.setenv("USERPROFILE", str(profile))
     original_acquire = ic._DirectoryLock.acquire
 
-    def fail_install(self):
+    def fail_install(self: Any) -> None:
         if self.kind == "install":
             raise ic.InstallationContextError("Installation lock remained busy.")
-        return original_acquire(self)
+        original_acquire(self)
 
     monkeypatch.setattr(ic._DirectoryLock, "acquire", fail_install)
     with pytest.raises(ic.InstallationContextError, match="remained busy"):
         engine.lifecycle(args)
 
 
-def test_retire_legacy_global_binstub_requires_health_then_replays(tmp_path, monkeypatch):
+def test_retire_legacy_global_binstub_requires_health_then_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root, args = fixture(tmp_path)
     profile = tmp_path / "profile"
     profile.mkdir()
@@ -533,7 +568,9 @@ def test_retire_legacy_global_binstub_requires_health_then_replays(tmp_path, mon
 
 
 @pytest.mark.parametrize("style", STYLES)
-def test_retire_legacy_binstub_adapters_publish_record_and_replay(tmp_path, monkeypatch, style):
+def test_retire_legacy_binstub_adapters_publish_record_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, style: str,
+) -> None:
     if os.name != "nt":
         pytest.skip("subprocess adapter retirement uses the real POSIX profile; direct governance tests cover POSIX")
     _root, args = fixture(tmp_path)
@@ -573,7 +610,7 @@ def test_retire_legacy_binstub_adapters_publish_record_and_replay(tmp_path, monk
 
 
 @pytest.mark.parametrize("case", ["missing-completion", "bad-completion", "missing-snapshot", "changed-payload", "foreign-marketplace", "linked-manifest"])
-def test_repair_refuses_missing_or_foreign_immutable_evidence(tmp_path, case):
+def test_repair_refuses_missing_or_foreign_immutable_evidence(tmp_path: Path, case: str) -> None:
     root, args = fixture(tmp_path)
     completion = root / "versions" / "1.0.0" / ".runtime-slot-completion.json"
     before = completion.read_bytes()
@@ -600,7 +637,7 @@ def test_repair_refuses_missing_or_foreign_immutable_evidence(tmp_path, case):
 
 
 @pytest.mark.parametrize("marker", ["current", "lkg", "generation"])
-def test_generation_and_selection_cas_refuse_without_mutation(tmp_path, marker):
+def test_generation_and_selection_cas_refuse_without_mutation(tmp_path: Path, marker: str) -> None:
     root, args = fixture(tmp_path)
     if marker == "generation":
         args.expected_install_generation += 1
@@ -615,7 +652,9 @@ def test_generation_and_selection_cas_refuse_without_mutation(tmp_path, marker):
 
 
 @pytest.mark.parametrize("case", ["unowned-slot", "foreign-snapshot", "unknown-artifact", "linked-cache", "live", "foreign-manifest", "invalid-manifest", "foreign-selection", "malformed-source"])
-def test_uninstall_preflight_preserves_selection_on_ambiguity(tmp_path, monkeypatch, case):
+def test_uninstall_preflight_preserves_selection_on_ambiguity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
     root, args = fixture(tmp_path)
     engine.lifecycle(args)
     select(args)
@@ -650,14 +689,16 @@ def test_uninstall_preflight_preserves_selection_on_ambiguity(tmp_path, monkeypa
     assert (root / "versions" / "1.0.0").is_dir()
 
 
-def test_uninstall_revalidates_before_each_delete(tmp_path, monkeypatch):
+def test_uninstall_revalidates_before_each_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root, args = fixture(tmp_path)
     engine.lifecycle(args)
     select(args)
     args.action = "cell-uninstall"
     original = Path.unlink
 
-    def drift(path, *a, **kw):
+    def drift(path: Path, *a: Any, **kw: Any) -> None:
         result = original(path, *a, **kw)
         if path == root / "current-version":
             document = json.loads((root / "install.json").read_bytes())
@@ -672,7 +713,7 @@ def test_uninstall_revalidates_before_each_delete(tmp_path, monkeypatch):
     assert (root / "versions" / "1.0.0").is_dir()
 
 
-def test_repair_recreates_invalid_derived_manifest_only(tmp_path):
+def test_repair_recreates_invalid_derived_manifest_only(tmp_path: Path) -> None:
     root, args = fixture(tmp_path)
     (root / "deploy-manifest.json").write_text("{", encoding="utf-8")
     state = root / "state" / "config"
@@ -683,7 +724,7 @@ def test_repair_recreates_invalid_derived_manifest_only(tmp_path):
     assert not (root / "launchers").exists()
 
 
-def test_uninstall_preserves_external_hardlinks_and_removes_all_owned_slots(tmp_path):
+def test_uninstall_preserves_external_hardlinks_and_removes_all_owned_slots(tmp_path: Path) -> None:
     root, args = fixture(tmp_path, versions=("1.0.0", "2.0.0"))
     cache = tmp_path / "external-cache"
     cache.write_bytes(b"shared package bytes")
@@ -699,13 +740,14 @@ def test_uninstall_preserves_external_hardlinks_and_removes_all_owned_slots(tmp_
 
 
 @pytest.mark.skipif(not (shutil.which("pwsh") or shutil.which("powershell")), reason="PowerShell unavailable")
-def test_uninstall_accepts_actual_powershell_installer_manifest(tmp_path):
+def test_uninstall_accepts_actual_powershell_installer_manifest(tmp_path: Path) -> None:
     root, args = fixture(tmp_path)
     engine.lifecycle(args)
     select(args)
     source = SCRIPT.with_name("init.ps1").read_text(encoding="utf-8")
     body = source.split("function Write-CellDeployManifest {", 1)[1].split("\nfunction Get-CellSnapshotOwnerText", 1)[0]
-    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    def quote(value: str | Path) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
     harness = tmp_path / "manifest.ps1"
     harness.write_text(
         "$SourceRuntimeIdentity = $null\nfunction Assert-SourceRuntimeIdentity {}\n"
@@ -717,7 +759,9 @@ def test_uninstall_accepts_actual_powershell_installer_manifest(tmp_path):
         f"-MarketplaceId {quote(args.expected_marketplace_id)}\n",
         encoding="utf-8",
     )
-    produced = subprocess.run([shutil.which("pwsh") or shutil.which("powershell"), "-NoProfile", "-File", str(harness)],
+    host = shutil.which("pwsh") or shutil.which("powershell")
+    assert host is not None
+    produced = subprocess.run([host, "-NoProfile", "-File", str(harness)],
                               capture_output=True, text=True, timeout=30)
     assert produced.returncode == 0, produced.stderr
     args.action = "cell-uninstall"

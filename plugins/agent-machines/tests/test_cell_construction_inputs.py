@@ -11,12 +11,14 @@ import shutil
 import subprocess
 import sys
 from types import ModuleType
+from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = ROOT / "plugins/agent-machines/scripts"
 HOSTS = list(dict.fromkeys(filter(None, (shutil.which("pwsh"), shutil.which("powershell")))))
+SnapshotFixture = tuple[ModuleType, dict[str, Any], Path, ModuleType]
 
 
 def _load(name: str, path: Path) -> ModuleType:
@@ -29,7 +31,7 @@ def _load(name: str, path: Path) -> ModuleType:
 
 
 @pytest.fixture
-def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
+def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SnapshotFixture:
     tests = ROOT / "libs/installation-context/tests"
     monkeypatch.syspath_prepend(str(tests))
     fixtures = _load("cell_construction_inputs_fixtures", tests / "test_snapshot_provenance.py")
@@ -37,11 +39,8 @@ def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
     selected = Path(layout["snapshot_root"])
     scripts = selected / "scripts"
     scripts.mkdir()
-    for name in (
-        "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_construction.py",
-        "versioned_runtime_source.py", "versioned_runtime_publication.py", "cell_installer.py",
-    ):
-        shutil.copyfile(SCRIPTS / name, scripts / name)
+    for source in (*SCRIPTS.glob("versioned_runtime*.py"), SCRIPTS / "cell_installer.py"):
+        shutil.copyfile(source, scripts / source.name)
     shutil.copytree(
         SCRIPTS / "installation-context", scripts / "installation-context",
         ignore=shutil.ignore_patterns("__pycache__"),
@@ -58,7 +57,7 @@ def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
 
 @pytest.mark.parametrize("host", ["bash", *HOSTS])
 def test_snapshot_backed_construction_preserves_all_selected_bytes(
-    snapshot: tuple, tmp_path: Path, host: str,
+    snapshot: SnapshotFixture, tmp_path: Path, host: str,
 ) -> None:
     fixtures, layout, selected, identity = snapshot
     fixtures._stamp_with_python(layout)
@@ -93,7 +92,8 @@ def test_snapshot_backed_construction_preserves_all_selected_bytes(
         )
         command = [host, str(harness)]
     else:
-        literal = lambda value: "'" + str(value).replace("'", "''") + "'"
+        def literal(value: str | Path) -> str:
+            return "'" + str(value).replace("'", "''") + "'"
         harness = tmp_path / "construct.ps1"
         harness.write_text(
             "$ErrorActionPreference = 'Stop'\n" + rendered.stdout + "\n"
@@ -121,13 +121,13 @@ def test_snapshot_backed_construction_preserves_all_selected_bytes(
 
 
 def test_snapshot_backed_package_build_retains_outputs_outside_selection(
-    snapshot: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    snapshot: SnapshotFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _fixtures, _layout, selected, identity = snapshot
     monkeypatch.syspath_prepend(str(ROOT / "tools"))
-    from test_installer_dependency_policy import offline_environment, source_project
+    policy = _load("cell_construction_inputs_policy", ROOT / "tools/test_installer_dependency_policy.py")
 
-    source_project(selected, name="agent-machines")
+    policy.source_project(selected, name="agent-machines")
     manifest = selected / "pyproject.toml"
     manifest.write_text(manifest.read_text().replace('version="1.0"', 'version = "1.0.0"'))
     for path in SCRIPTS.glob("installer_*.py"):
@@ -156,7 +156,7 @@ def test_snapshot_backed_package_build_retains_outputs_outside_selection(
          "--uv", uv, "--trusted-source-root", str(selected), "--",
          "--no-index", "--no-config", "--python", sys.executable,
          "--target", str(target), str(selected)],
-        cwd=tmp_path, env={**offline_environment(tmp_path), "CELL_BUILD_WITNESS": str(witness)},
+        cwd=tmp_path, env={**policy.offline_environment(tmp_path), "CELL_BUILD_WITNESS": str(witness)},
         capture_output=True, text=True, encoding="utf-8", timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
