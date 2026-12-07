@@ -1,20 +1,20 @@
 function Get-ManagedWorktreesRuntimeRoot {
-    $runtimeRoot = Join-Path $env:USERPROFILE '.agent-worktrees'
+    $runtimeRoot = [IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees')
     if ($env:COPILOT_EXTENSIONS_CONTEXT) {
         $pointer = $env:COPILOT_EXTENSIONS_CONTEXT
         if ($pointer -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])' -or
             [IO.Path]::GetFileName($pointer) -cne 'install.json') { throw 'Invalid context pointer' }
-        $runtimeRoot = Split-Path -Parent ([IO.Path]::GetFullPath($pointer))
-        if ((Split-Path -Leaf $runtimeRoot) -cne 'agent-worktrees' -or
-            (Split-Path -Leaf (Split-Path -Parent $runtimeRoot)) -cne 'plugins') {
+        $runtimeRoot = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($pointer))
+        if ([IO.Path]::GetFileName($runtimeRoot) -cne 'agent-worktrees' -or
+            [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($runtimeRoot)) -cne 'plugins') {
             throw 'Invalid context layout'
         }
         $ancestor = $pointer
         while ($ancestor) {
-            if ((Get-Item -LiteralPath $ancestor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'Linked context path'
             }
-            $ancestor = Split-Path -Parent $ancestor
+            $ancestor = [IO.Path]::GetDirectoryName($ancestor)
         }
     }
     return $runtimeRoot
@@ -26,7 +26,7 @@ function Get-ManagedWorktreesPython {
         [IO.Path]::IsPathRooted($python) -and [IO.File]::Exists($python)) { return $python }
     $runtimeRoot = Get-ManagedWorktreesRuntimeRoot
     $python = $null
-    $resolver = Join-Path $PSScriptRoot 'resolve-runtime.ps1'
+    $resolver = [IO.Path]::Combine($PSScriptRoot, 'resolve-runtime.ps1')
     if ([IO.File]::Exists($resolver)) {
         $previousRoot = $env:AGENT_RT_ROOT
         try {

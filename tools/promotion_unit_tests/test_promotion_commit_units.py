@@ -476,11 +476,21 @@ def test_repository_extension_modules_are_refused_before_loading(tmp_path: Path)
     assert loaded == ["outside"] and run.effects == ["repository extension module load: native"]
 
 
-def test_derived_helper_contract_binds_a_copy_through_its_read_origin() -> None:
+def test_derived_helper_contract_binds_a_copy_through_its_read_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import promotion_release_helpers as helpers
 
     root = Path(__file__).resolve().parents[2]
-    sources, decisions = helpers.helper_closure(root, controllers=(helpers._controller(root),))
+    controllers = (helpers._controller(root),)
+    sources, decisions = helpers.helper_closure(root, controllers=controllers)
+
+    def reuse(where: Path, **options: Any) -> tuple[set[str], set[str]]:
+        # The closure walks the real repository; both contract checks below ask for this same one.
+        assert where == root and options == {"controllers": controllers}
+        return set(sources), set(decisions)
+
+    monkeypatch.setattr(helpers, "helper_closure", reuse)
     copied, canonical = next(iter(helpers.BUILD_ORIGINS.items()))
     read = (sources | set(helpers.BUILD_INPUTS) | helpers.BUILD_DECISIONS) - {copied}
     manifest: dict[str, Any] = {

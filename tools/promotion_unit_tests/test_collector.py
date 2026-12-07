@@ -1,5 +1,6 @@
 """In-process collector regression with one controlled, no-production-call case."""
 
+from collections.abc import Callable, Iterator
 import hashlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -46,6 +47,80 @@ def test_framework_io_bootstrap_does_not_hide_a_missing_adapter(monkeypatch: pyt
     with pytest.raises(ImportError, match="framework adapter unavailable"):
         RUNNER.prepare_framework_io()
 
+
+def test_split_analysis_matches_coverage_for_the_recorded_lines(tmp_path: Path) -> None:
+    from promotion_unit_analysis import analyze_files
+
+    texts = {
+        "branch.py": "value = 1\nif value:\n    value += 1\nelse:  # pragma: no cover\n    value = 0\n",
+        "unused.py": "def unused():\n    return 1\n",
+        "flat.py": "first = 1\nsecond = 2\n",
+    }
+    lines = {}
+    for (name, text), executed in zip(texts.items(), ([1, 2, 3], [1], [1, 2])):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        lines[str(tmp_path / name)] = executed
+    include, omit = [str(tmp_path / "*.py")], [str(tmp_path / "omitted" / "**")]
+    reference = coverage.Coverage(data_file=None, config_file=False, include=include, omit=omit)
+    reference.get_data().add_lines(lines)
+    result = analyze_files(include, omit, lines, workers=1)
+    assert list(result) == list(lines)
+    assert result == {name: reference.analysis2(name) for name in lines}
+    assert result[str(tmp_path / "branch.py")][2] == [4, 5]
+    assert result[str(tmp_path / "unused.py")][3] == [2]
+
+
+def test_parallel_analysis_spawns_round_robin_chunks_and_restores_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import promotion_unit_analysis as analysis
+
+    names = [f"/synthetic/module_{index}.py" for index in range(10)]
+    lines = {name: [index + 1] for index, name in enumerate(names)}
+    spawn = object()
+    requested: list[str] = []
+    pools: list[tuple[int, object]] = []
+    submitted: list[dict[str, list[int]]] = []
+    filters: list[tuple[list[str], list[str]]] = []
+
+    def get_context(method: str) -> object:
+        requested.append(method)
+        return spawn
+
+    def analyze(include: list[str], omit: list[str], chunk: dict[str, list[int]]) -> list[analysis.Analysis]:
+        filters.append((include, omit))
+        return [(name, executed, [], [], "") for name, executed in chunk.items()]
+
+    class InProcessPool:
+        def __init__(self, *, max_workers: int, mp_context: object) -> None:
+            pools.append((max_workers, mp_context))
+
+        def __enter__(self) -> "InProcessPool":
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            return None
+
+        def map(
+            self, task: Callable[[dict[str, list[int]]], list[analysis.Analysis]],
+            work: list[dict[str, list[int]]],
+        ) -> Iterator[list[analysis.Analysis]]:
+            submitted.extend(work)
+            return iter([task(chunk) for chunk in work])
+
+    monkeypatch.setattr(analysis, "multiprocessing", SimpleNamespace(get_context=get_context))
+    monkeypatch.setattr(analysis, "ProcessPoolExecutor", InProcessPool)
+    monkeypatch.setattr(analysis, "analyze", analyze)
+    result = analysis.analyze_files(["include"], ["omit"], lines, workers=2)
+    assert requested == ["spawn"]
+    assert pools == [(2, spawn)]
+    assert [[names.index(name) for name in chunk] for chunk in submitted] == [
+        [0, 8], [1, 9], [2], [3], [4], [5], [6], [7],
+    ]
+    assert all(chunk == {name: lines[name] for name in chunk} for chunk in submitted)
+    assert filters == [(["include"], ["omit"])] * 8
+    assert list(result) == names
+    assert result == {name: (name, lines[name], [], [], "") for name in names}
 
 def test_collection_selects_exact_nodes_in_admitted_order(tmp_path: Path) -> None:
     nodes = ["test_units.py::test_second[value]", "test_units.py::test_first"]

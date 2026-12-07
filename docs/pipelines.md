@@ -1632,6 +1632,12 @@ before a custom ARC selector is enabled.
 |----------|---------|---------|
 | `promote-trigger.yml` | `workflow_run: ["CI"]` | One trusted invocation hosts independent dev-ancestry dispatch, fork-safe identifier scanning and committed-dev module baseline maintenance. Baseline PRs target dev only; pinned trusted tooling reads the completed dev input as data, with isolated Python, credential-free checkouts and baseline-only publication. Success/failure completions can widen existing ceilings without admitting new offenders; stale inputs skip. Automation never lowers or removes ceilings; tightening remains deliberate manual work. A stale higher ceiling is tolerated under ordinary review rather than exact-baseline equality or global strict-base CI. The release PAT is confined to PR publication. No extra verification dispatch is needed because that PAT triggers ordinary PR CI/review. |
 
+**Post-merge change triggers (push to `dev`):**
+
+| Workflow | Trigger | Purpose |
+|----------|---------|---------|
+| `emitted-inputs-review.yml` | `push: [dev]` on `plugins/copilot-extensions-maintainer/**` | When a push changes a Harness Python member or executable asset, opens or comments on one `emitted-inputs-review` issue asking a maintainer to re-review `python-emitted-inputs.json`. Replaces the declaration's file digests ([No same-PR hash pins](../CONTRIBUTING.md#no-same-pr-hash-pins-repository-invariant)). Detection only. |
+
 **The promotion pipeline (dev → main):**
 
 | Workflow | Trigger | Purpose |
@@ -1644,6 +1650,7 @@ already-merged PRs' branches):
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
+| `conflict-hotspots.yml` | `schedule` (weekly), `workflow_dispatch` | Replays the week's PRs merged into dev against the commits that landed while each was open (`tools/conflict_hotspots.py`), and keeps one `conflict-hotspot` issue ranking the files that made them conflict. It creates the issue only when a non-source file conflicted in 3 or more PRs. Detection only. |
 | `module-health-watchdog.yml` | `schedule` (daily), `workflow_dispatch` | Proactively finds the single worst module-size-ceiling offender (organic drift no PR-time gate catches) and files/updates one tracking issue for it. |
 | `stale-branch-sweep.yml` | Weekly branch sweep, hourly label backstop, `label: [created, edited]`, `workflow_dispatch` | Deletes lingering merged-PR branches and independently removes exact label names configured through private policy. Label events and hourly runs never sweep branches. |
 | `installation-context-full.yml` | `schedule` (daily), `workflow_dispatch` | Full-sweep variant of the installation-context contract smoke check `ci.yml` runs per-PR. |

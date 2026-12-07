@@ -241,3 +241,68 @@ def test_only_the_actual_python_test_frame_starts_a_call_context(tmp_path: Path)
     assert run.dynamic_context(cast(FrameType, SimpleNamespace(f_code=UnitRun.pytest_runtest_logreport.__code__))) is None
     run.pytest_runtest_teardown(cast(pytest.Item, item))
     assert run.dynamic_context(cast(FrameType, SimpleNamespace(f_code=body.__code__))) is None
+
+
+def test_tracers_ask_for_a_context_only_between_call_and_teardown(tmp_path: Path) -> None:
+    def body() -> None:
+        pass
+
+    def switcher(frame: FrameType) -> None:
+        pass
+
+    asking = SimpleNamespace(should_start_context=switcher)
+    unrelated = SimpleNamespace()
+    coverage = SimpleNamespace(_collector=SimpleNamespace(
+        tracers=[asking, unrelated], should_start_context=switcher,
+    ))
+    run = UnitRun(cast(Any, coverage), tmp_path, {}, tmp_path)
+    item = SimpleNamespace(obj=body, nodeid="test.py::test_case")
+    run.pytest_runtest_setup(cast(pytest.Item, item))
+    assert asking.should_start_context is None
+    run.pytest_runtest_call(cast(pytest.Function, item))
+    assert asking.should_start_context is switcher
+    run.pytest_runtest_teardown(cast(pytest.Item, item))
+    assert asking.should_start_context is None
+    assert not hasattr(unrelated, "should_start_context")
+    UnitRun(cast(Any, SimpleNamespace(_collector=None)), tmp_path, {}, tmp_path).ask_for_contexts(True)
+
+
+def test_real_coverage_records_each_call_context_after_toggling(tmp_path: Path) -> None:
+    import importlib.util
+
+    import coverage
+
+    source = tmp_path / "bodies.py"
+    source.write_text(
+        "def helper():\n"
+        "    return 1\n"
+        "def first():\n"
+        "    return helper()\n"
+        "def second():\n"
+        "    return helper() + 1\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("synthetic_context_bodies", source)
+    assert spec is not None and spec.loader is not None
+    bodies = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bodies)
+    cov = coverage.Coverage(
+        data_file=None, config_file=False, include=[str(source)],
+        plugins=[lambda registry: registry.add_dynamic_context(run)],
+    )
+    run = UnitRun(cov, tmp_path, {}, tmp_path)
+    with cov.collect():
+        for body in (bodies.first, bodies.second):
+            item = SimpleNamespace(obj=body, nodeid="bodies.py::" + body.__name__)
+            run.pytest_runtest_setup(cast(pytest.Item, item))
+            bodies.helper()
+            run.pytest_runtest_call(cast(pytest.Function, item))
+            body()
+            run.pytest_runtest_teardown(cast(pytest.Item, item))
+            bodies.helper()
+    recorded = cov.get_data().contexts_by_lineno(str(source))
+    assert {line: sorted(names) for line, names in recorded.items()} == {
+        2: ["", "bodies.py::first|call", "bodies.py::second|call"],
+        4: ["bodies.py::first|call"],
+        6: ["bodies.py::second|call"],
+    }
