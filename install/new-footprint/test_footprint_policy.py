@@ -13,11 +13,20 @@ HERE = Path(__file__).resolve().parent
 HOSTS = ["bash", "pwsh", *(["powershell"] if os.name == "nt" else [])]
 
 
-def invoke(host: str, home: Path, *, force: bool = False) -> subprocess.CompletedProcess[str]:
+def invoke(host: str, home: Path, *, force: bool = False, token: bool = False,
+           bash_git: str = "printf 'git called\\n' >> entered; return 1;",
+           extra_env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
            "HARNESS_REPO": "example/fixture", "KNOWLEDGE_REPO": ""}
     env.pop("GH_TOKEN", None)
     env.pop("GITHUB_TOKEN", None)
+    if token:
+        env["GH_TOKEN"] = "fixture-token"
+    for name, value in (extra_env or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
     exe = shutil.which(host)
     if host == "bash" and os.name == "nt":
         git = shutil.which("git")
@@ -27,7 +36,7 @@ def invoke(host: str, home: Path, *, force: bool = False) -> subprocess.Complete
         pytest.skip(f"{host} unavailable")
     if host == "bash":
         args = [exe, "-s", "--", "--root", "elsewhere", "--stage", *(["--force-new-footprint"] if force else [])]
-        script = "git() { printf 'git called\\n' >> entered; return 1; }\n" + (
+        script = f"git() {{ {bash_git} }}\n" + (
             HERE / "bootstrap.sh"
         ).read_text(encoding="utf-8")
     else:
@@ -84,3 +93,17 @@ def test_force_does_not_overwrite_unknown_policy(tmp_path: Path, host: str) -> N
     assert refused.returncode and "footprint selector" in refused.stderr
     assert not (tmp_path / "entered").exists()
     assert policy.read_bytes() == b"new\x00\n"
+
+
+@pytest.mark.parametrize("inherited", [None, "'core.example=1'"])
+def test_bash_token_helper_keeps_git_config_parameters_parseable(tmp_path: Path, inherited: str | None) -> None:
+    probe = ("GIT_CONFIG_NOSYSTEM=1 command git config --get-all credential.https://github.com.helper "
+             "> helpers 2> errors; GIT_CONFIG_NOSYSTEM=1 command git config --get core.example > inherited "
+             "2>> errors; printf 'git called\\n' >> entered; return 1;")
+    result = invoke("bash", tmp_path, force=True, token=True, bash_git=probe,
+                    extra_env={"GIT_CONFIG_PARAMETERS": inherited, "XDG_CONFIG_HOME": None,
+                               "GIT_CONFIG_GLOBAL": None, "GIT_CONFIG_COUNT": None})
+    assert result.returncode and "Git could not read" in result.stderr
+    assert (tmp_path / "errors").read_text() == ""
+    assert (tmp_path / "helpers").read_text().splitlines() == ["", "!gh auth git-credential"]
+    assert (tmp_path / "inherited").read_text().strip() == ("1" if inherited else "")
