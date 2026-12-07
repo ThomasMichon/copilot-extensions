@@ -1703,26 +1703,36 @@ condition changes live admission.
 
 ### Main release scope
 
-`main` is the install form, not a full copy of `dev`. The reviewed policy
-`tools/promotion-release-scope.json` lists the top-level `release_roots`
-that promotion copies to `main`, and the `excluded` paths that stay on `dev`
-only. The separate reviewed `tools/promotion-release-scope-patterns.json`
-lists `excluded_patterns` for repeated dev-only shapes: each `*` matches
-exactly one path segment, and a match removes everything under that prefix.
-The patterns have their own file so the primary policy keeps its v1 shape. An
-installed Manager packages its own reader for local runtime promotion; a
-reader that predates patterns still composes newer source and only keeps those
-paths. Each exclusion and pattern carries a review reason. `build_promotion_tree` applies
-the policy to the composed index before control pinning, so the candidate,
-its signed `content_tree`, qualification and the complete-source proof all
-describe the same projected tree.
+`main` is the install form, not a full copy of `dev`. Per-directory
+`.promotionignore` files say what stays on `dev`, in gitignore syntax: a
+deeper file overrides a shallower one, a later line an earlier one, `!`
+re-includes, and nothing under an excluded directory can be re-included.
+Patterns use `*`, `?` and whole-segment `**`; escapes, character classes and
+trailing `/` are refused (a pattern names files and directories alike), and
+each block of patterns starts with a `#` review reason.
+`tools/promotion_release_scope.py` answers path queries from these files
+without an index, so generated `apps/` paths and extracted trees are covered.
+`build_promotion_tree` applies the scope to the composed index before control
+pinning, so the candidate, its signed `content_tree`, qualification and the
+complete-source proof all describe the same projected tree.
 
-The policy is an allowlist. A new top-level entry stays off `main` until a
-reviewer classifies it; the required CI step
-`tools/check-promotion-release-scope.py` fails on Dev when a tracked entry is
-unclassified, or when a candidate unit source falls outside the scope. The
-policy refuses ambiguous entries, exclusion of the Main-owned `.github`
-control and nested `release_roots`.
+Installed Managers package an older reader that loads the JSON policy instead:
+`tools/promotion-release-scope.json` (top-level `release_roots` and
+`excluded` paths) and `tools/promotion-release-scope-patterns.json`
+(`excluded_patterns`, where each `*` is one path segment and a match removes
+everything under that prefix). Until every supported reader selects
+`.promotionignore`, the JSON files stay as a mirror: every query evaluates
+both and refuses a disagreement, so a release-scope change edits both.
+
+The root `.promotionignore` is an allowlist. Its `/*` keeps every top-level
+entry on `dev`, and each released or excluded entry is named literally below
+it. The required CI step `tools/check-promotion-release-scope.py` fails on Dev
+when a tracked top-level entry is decided only by `/*`, when a candidate unit
+source falls outside the scope, when a `.promotionignore` sits under the
+Main-owned `.github` or excludes a path there, or when the reader disagrees
+with Git (`git ls-files --cached --ignored
+--exclude-per-directory=.promotionignore`) or the JSON mirror on any tracked
+path.
 
 Excluded today: `.changefiles`, `efforts/` and the `tests/` folders inside
 vendored library copies (`<consumer>/libs/<lib>/tests` and
@@ -1732,14 +1742,15 @@ a copy's `src` and metadata, and test runners and workflows run only the
 canonical `libs/<lib>/tests`, which stay released. The same guard rejects
 adopter-page links into unreleased paths; link those through a Dev URL.
 
-Plugin test suites are also excluded, one reviewed `plugins/<plugin>/tests`
-pattern per plugin. Installs, hooks, extensions and runtimes never read them,
+Plugin test suites are also excluded (`/*/tests` in
+`plugins/.promotionignore`, mirrored as `plugins/*/tests`). Installs, hooks, extensions and runtimes never read them,
 and CI runs them from Dev. The original plugin test modules that candidate
 units in `tools/promotion_unit_tests/` execute live under
 `tools/promotion_unit_originals/`, which stays released; thin Dev-only
 shims at their former plugin paths re-export them for the plugin suites. The
 checker fails if a unit source becomes unreleased.
-Agent-bridge recorded evidence is excluded too: the contract `fixtures/http`,
+Agent-bridge recorded evidence is excluded too
+(`plugins/agent-bridge/contract/.promotionignore`): the contract `fixtures/http`,
 `inputs`, `provenance` and `source-blobs` folders, which only Dev-side
 contract checkers, capture tools and bridge tests read. The contract README,
 registry and schemas stay released, and so does the small

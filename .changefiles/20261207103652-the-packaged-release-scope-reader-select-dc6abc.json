@@ -1,0 +1,9 @@
+{
+  "comment": "The packaged release-scope reader selects .promotionignore files when present and refuses a disagreement with the JSON policy.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
