@@ -228,6 +228,23 @@ retirement integration. It never vetoes incoming installation readiness.
 Private-bus controls exercise the real transport, not native systemd semantics
 or installed-manager acceptance.
 
+`systemd_unit_definition.unit_properties_match_rendered()` is a pure, unwired
+comparison of all 99 common `Unit` properties exposed by systemd 255's `GetAll`.
+It compares canonical identity/description, fragment address, configuration and
+the supported non-instance user-unit graph: basic.target/app.slice service
+dependencies, paired timer ordering/triggering and shutdown dependencies.
+Start-limit interval/burst defaults must come from the addressed manager.
+WorkingDirectory's implicit `RequiresMountsFor` is compared; additional mount
+or foreign dependencies conservatively refuse rather than guessing their origin.
+A timer may be enabled through timers.target or disabled. Missing, duplicate,
+unknown or malformed evidence and unsupported canonical forms refuse.
+State, capabilities, jobs, references, invocation IDs, timestamps and reload
+hints are typed observations, not activity admission or definition freshness.
+The comparator does not cover the type-specific `Service`/`Timer` interfaces,
+prove file/manager binding, authorize effects or veto incoming installation.
+Current and supported historical renderings have synthetic controls; native
+manager behavior and integrated retirement remain unqualified.
+
 `systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
 comparison of the complete supported `Timer` interface against a supplied
 canonical timer rendering. It compares the target service, hourly or daily
