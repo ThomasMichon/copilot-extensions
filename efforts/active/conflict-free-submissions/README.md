@@ -97,10 +97,9 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 ## Plan
 
 ### Phase 1 — Derived unit packet ([design](unit-packet-derivation.md))
-- [ ] 1a. Runner derives selection, closure, coverage and budget at run time and emits the derived manifest artifact; checked-in manifest still accepted.
-- [ ] 1b. Consumers (PR reuse, candidate composition, receipts, release-scope and controller checks) bind to the derived artifact and Git blob IDs; Main's controller accepts it.
+- [ ] 1a. Main's controller derives the template from the run's packet when the checked-in manifest is absent; promote to Main.
+- [ ] 1b. Runner derives selection, closure, coverage and budget; delete `tools/promotion-unit-manifest.json` and move its readers; update docs and contributor guidance.
 - [ ] 1c. Per-directory `.promotionignore` replaces the central release-scope JSON files.
-- [ ] 1d. Retire `tools/promotion-unit-manifest.json`; update `TESTING.md`, `docs/pipelines.md` and contributor guidance.
 
 ### Phase 2 — Footprint producer digests
 - [ ] Replace `producers` source digests with a check of the produced footprint.
@@ -133,3 +132,4 @@ _Pending._
 
 ### 2026-12-07 — Kickoff
 - Conflict replay measured; effort created with operator-approved full plan.
+- Rejected an interim one-entry-per-line manifest layout: it clears only 72 of 146 replayed manifest conflicts and exceeds the 1 MiB file cap.

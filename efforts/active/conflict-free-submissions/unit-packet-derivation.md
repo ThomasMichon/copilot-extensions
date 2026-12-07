@@ -60,27 +60,36 @@ The root file replaces `excluded` in `tools/promotion-release-scope.json`
 ## Delivery order
 
 Main's reviewed controller reads the checked-in manifest from the Dev
-checkout and requires the candidate to keep its bytes, so the controller must
-accept the derived form before Dev stops writing pins.
+checkout and requires the candidate to keep its bytes. The promotion run that
+carries a Dev change uses Main's controller, so Main must accept the derived
+form before Dev stops writing pins.
 
-1. **1a — Controller accepts derived evidence.** Qualification and receipts
-   accept a derived profile whose template is the run's own emitted manifest,
-   verified against the clean Dev checkout and closure policy. The checked-in
-   manifest is still honored. Promote to Main.
-2. **1b — Runner derives.** The runner computes selection, closure, coverage
-   and budget, emits the derived profile, and stops reading pins. PR reuse
-   moves to the new identity.
+1. **1a — Controller accepts derived evidence.** When the Dev checkout has no
+   `tools/promotion-unit-manifest.json`, qualification takes its template from
+   the run's own packet manifest and verifies it independently: every source
+   matches the clean Dev bytes, every `test_*.py` in the packet directory was
+   imported, sources ship under release scope, and the budget fits. With the
+   file present, behavior is unchanged. No workflow change. Promote to Main.
+2. **1b — Runner derives; file retired.** The runner computes selection,
+   closure, coverage and budget and emits the same evidence schema. The same
+   PR deletes `tools/promotion-unit-manifest.json` and moves its other readers
+   (PR reuse identity, release-scope and controller checks, native-lane and
+   AST-guard selection) to the packet directory or the run artifact, and
+   updates `TESTING.md`, `docs/pipelines.md` and contributor guidance.
 3. **1c — `.promotionignore`.** Per-directory release scope replaces both
    central JSON files.
-4. **1d — Retire the file.** Remove `tools/promotion-unit-manifest.json` and
-   its remaining readers; update `TESTING.md`, `docs/pipelines.md` and
-   contributor guidance.
+
+Rejected: storing the manifest one entry per line. Replaying the 146 manifest
+conflicts that way leaves 74 still conflicting (adjacent sorted entries and
+shared insertion points), and the file grows to 1,063,396 bytes, over the
+repository's 1 MiB file cap.
 
 ## Open questions
 
 - `test_candidate_workflow.py` and `test_unittest_lifecycle.py` sit in the
-  packet directory but contribute no enumerated nodes; confirm they collect
-  nothing (helpers) or move them before 1b.
+  packet directory but contribute no enumerated nodes. Collection still
+  imports them, so 1a's completeness rule holds; confirm before 1b whether
+  they should move out of the directory.
 - Confirm the vendored-copy origin rule (candidate path → canonical Dev path)
   can be computed from byte equality and the existing sync declarations
   rather than the template.
