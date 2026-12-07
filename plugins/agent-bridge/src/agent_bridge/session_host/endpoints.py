@@ -28,7 +28,8 @@ from ssh_manager import (
     build_remote_exec_args,
 )
 from ssh_manager.process import terminate_ssh_process_tree
-from ssh_manager.proxy import create_ssh_subprocess
+from ssh_manager.proxy import create_ssh_subprocess, redaction_kwargs
+from ssh_manager.redaction import describe, redacted_call
 
 log = logging.getLogger("agent-bridge.session-host.endpoints")
 
@@ -298,8 +299,15 @@ def endpoint_serving_probe_factory(
     block ACP delivery. Failed or cancelled probes reap their owned SSH tree
     before returning; cancellation is never a healthy hint. Mirrors
     ``spawner._serving_probe_for_port`` for the restart path.
+
+    A mesh ``ssh`` endpoint's probes, like its forward and relays, launch ssh
+    under ssh-manager's redaction policy (no raw proxy stderr or traceback in
+    logs), log a cleanup failure by its type only, and raise a
+    ``fail_open=False`` failure as a value-free
+    :class:`~ssh_manager.redaction.RedactedSSHConnectionError` with no chain.
     """
     config = ssh_config_from_endpoint(endpoint)
+    redact = endpoint.get("kind") == "ssh"
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)
@@ -307,7 +315,7 @@ def endpoint_serving_probe_factory(
             config, wrap_login_shell(probe), connect_timeout=timeout,
         )
 
-        async def _probe() -> bool:
+        async def _round_trip() -> bool:
             proc = None
             try:
                 proc = await create_ssh_subprocess(
@@ -316,18 +324,25 @@ def endpoint_serving_probe_factory(
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
+                    **redaction_kwargs(redact),
                 )
                 out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             except BaseException as exc:
                 if proc is not None:
                     try:
                         await asyncio.shield(terminate_ssh_process_tree(proc))
-                    except Exception:
-                        log.warning("SSH probe cleanup failed", exc_info=True)
+                    except Exception as cleanup_exc:
+                        if redact:
+                            log.warning("SSH probe cleanup failed (%s)", describe(cleanup_exc))
+                        else:
+                            log.warning("SSH probe cleanup failed", exc_info=True)
                 if fail_open and isinstance(exc, Exception):
                     return True
                 raise
             return _probe_result(proc.returncode, out or b"", fail_open=fail_open)
+
+        async def _probe() -> bool:
+            return await redacted_call(redact, "relay probe", _round_trip())
 
         return _probe
 

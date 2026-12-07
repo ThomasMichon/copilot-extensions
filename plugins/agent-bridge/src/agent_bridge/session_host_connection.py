@@ -528,19 +528,19 @@ class _SessionHostConnectionMixin(
         if boundary == "local" or not endpoint:
             return
         from .session_host.endpoints import forward_from_endpoint
+        from .session_host.ssh_endpoint import checked_mesh_endpoint, is_mesh_ssh
 
         sid = rec.session_id
         existing = self._forwards.get(sid)
+        # Either marker makes a record mesh, so neither alone skips the checks.
+        mesh = is_mesh_ssh(boundary, endpoint)
         try:
-            # The index stores endpoints unvalidated: a malformed mesh endpoint
-            # fails this attach as inconclusive (SshEndpointError) before any
-            # ssh runs. The checked copy feeds the forward and relays; the
-            # record's own endpoint keeps the local_port bookkeeping.
-            source = endpoint
-            if boundary == "ssh":
-                from .session_host.ssh_endpoint import validate_mesh_endpoint
-
-                source = validate_mesh_endpoint(endpoint)
+            # The index stores endpoints unvalidated: a malformed mesh endpoint,
+            # or one whose markers disagree, fails this attach as inconclusive
+            # (SshEndpointError) before any ssh runs. The checked copy feeds the
+            # forward and relays; the record's own endpoint keeps the
+            # local_port bookkeeping.
+            source = checked_mesh_endpoint(boundary, endpoint) if mesh else endpoint
             if existing is not None:
                 # The caller holds the session's launch lock, but ``rec`` may
                 # have been read before it: admit the launch before refreshing
@@ -558,9 +558,7 @@ class _SessionHostConnectionMixin(
                         await fwd.cancel()
                     raise
             await self._commit_forward(rec, endpoint, fwd, local_port, new=existing is None)
-            relay_source = (
-                {**source, "local_port": local_port} if boundary == "ssh" else rec.endpoint
-            )
+            relay_source = {**source, "local_port": local_port} if mesh else rec.endpoint
             if refresh_relays:
                 await self._replace_relays_from_endpoint(
                     sid,
@@ -574,7 +572,7 @@ class _SessionHostConnectionMixin(
         except Exception as exc:  # A mesh failure logs only its type.
             log.warning(
                 "Failed to (re-)establish Session Host forward for %s (boundary=%s, %s)",
-                sid, boundary, type(exc).__name__, exc_info=boundary != "ssh",
+                sid, boundary, type(exc).__name__, exc_info=not mesh,
             )
             raise
 
@@ -644,7 +642,11 @@ class _SessionHostConnectionMixin(
         *,
         require_ready: bool = False,
     ) -> None:
-        """Stop any prior relay owner and start supervisors from ``endpoint``."""
+        """Stop any prior relay owner and start supervisors from ``endpoint``.
+
+        A mesh Host's ``endpoint`` is the checked one (``kind == "ssh"``), so
+        its relays, serving probes and warnings all stay value-free.
+        """
         self = cast("SessionManager", self)
         from .relay_state import get_live_relay_port
         from .session_host.endpoints import (
@@ -661,6 +663,7 @@ class _SessionHostConnectionMixin(
                 raise ValueError("Credential relay has no live host port")
             return port
 
+        redact = endpoint.get("kind") == "ssh"
         await self._stop_relays(session_id)
         reverse_forwards = list(endpoint.get("reverse_forwards") or [])
         relays = relay_forwards_from_endpoint(
@@ -719,7 +722,7 @@ class _SessionHostConnectionMixin(
                 log.warning(
                     "Failed to start credential relay supervisor for session %s "
                     "(stage=start, %s); continuing without relay", session_id,
-                    type(exc).__name__, exc_info=endpoint.get("kind") != "ssh",
+                    type(exc).__name__, exc_info=not redact,
                 )
                 continue
             started.append(relay)
@@ -875,14 +878,17 @@ class _SessionHostConnectionMixin(
             # Nothing names this launch's Host, so nothing can ask it to stop:
             # only confirm that its recorded processes and session are gone.
             nonce = state_file = ""
-        if endpoint.get("kind") == "ssh":
+        from .session_host.ssh_endpoint import checked_mesh_endpoint, is_mesh_ssh
+
+        boundary = getattr(rec, "boundary", None)
+        if is_mesh_ssh(boundary, endpoint):
             from .session_host.ssh_destination import SshEndpointError
-            from .session_host.ssh_endpoint import validate_mesh_endpoint
 
             # An unvalidated mesh endpoint could name another machine: an
-            # unusable one leaves the stop unconfirmed, before any ssh runs.
+            # unusable one, or markers that disagree, leaves the stop
+            # unconfirmed before any ssh runs.
             try:
-                endpoint = validate_mesh_endpoint(endpoint)
+                endpoint = checked_mesh_endpoint(boundary, endpoint)
             except SshEndpointError:
                 log.warning(
                     "Remote Session Host stop is unconfirmed for session %s "

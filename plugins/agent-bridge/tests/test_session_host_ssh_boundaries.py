@@ -20,7 +20,11 @@ from ssh_manager import SSHConfig
 
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config, ssh_config_from_endpoint
 from agent_bridge.session_host.ssh_destination import SshEndpointError, pinned_config
-from agent_bridge.session_host.ssh_endpoint import validate_mesh_endpoint
+from agent_bridge.session_host.ssh_endpoint import (
+    checked_mesh_endpoint,
+    is_mesh_ssh,
+    validate_mesh_endpoint,
+)
 from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX
 
 MACHINE_ID = "0123456789abcdef0123456789abcdef"
@@ -230,6 +234,61 @@ def test_consumers_get_pins_derived_from_the_recorded_destination() -> None:
     assert endpoint["ssh"]["extra_options"] == {"port": "22", "hostname": "machine-a.example"}
 
 
+# -- mesh classification -------------------------------------------------------
+
+# A mesh launch records ``ssh`` as both its boundary and its endpoint kind. A
+# record with only one of them is not one the bridge writes.
+_MISMATCHED: dict[str, tuple[str, Any]] = {
+    "container-boundary-ssh-kind": ("container", None),
+    "codespace-boundary-ssh-kind": ("codespace", None),
+    "ssh-boundary-no-kind": ("ssh", _drop("kind")),
+    "ssh-boundary-codespace-kind": ("ssh", _set("kind", "codespace")),
+}
+
+
+def _mismatched(case: str) -> tuple[str, dict[str, Any]]:
+    boundary, mutate = _MISMATCHED[case]
+    endpoint = _endpoint()
+    _options({"HostName": _MARK})(endpoint)
+    endpoint["ssh_destination"]["hostname"] = _MARK
+    if mutate is not None:
+        mutate(endpoint)
+    return boundary, endpoint
+
+
+@pytest.mark.parametrize(
+    ("boundary", "endpoint", "mesh"),
+    [
+        ("ssh", {"kind": "ssh"}, True),
+        ("container", {"kind": "ssh"}, True),
+        ("ssh", {}, True),
+        ("ssh", None, True),
+        ("codespace", {"kind": "codespace"}, False),
+        ("container", "ssh", False),
+        (None, None, False),
+    ],
+)
+def test_either_marker_classifies_a_record_as_mesh(
+    boundary: Any, endpoint: Any, mesh: bool,
+) -> None:
+    assert is_mesh_ssh(boundary, endpoint) is mesh
+
+
+@pytest.mark.parametrize("case", sorted(_MISMATCHED))
+def test_disagreeing_markers_are_inconclusive_without_naming_values(case: str) -> None:
+    boundary, endpoint = _mismatched(case)
+
+    assert is_mesh_ssh(boundary, endpoint)
+    with pytest.raises(SshEndpointError) as raised:
+        checked_mesh_endpoint(boundary, endpoint)
+
+    assert _MARK not in str(raised.value)
+
+
+def test_agreeing_markers_return_the_checked_endpoint() -> None:
+    assert checked_mesh_endpoint("ssh", _endpoint()) == validate_mesh_endpoint(_endpoint())
+
+
 # -- reattach forward ----------------------------------------------------------
 
 
@@ -266,7 +325,53 @@ async def test_a_malformed_mesh_endpoint_leaves_the_stop_unconfirmed_without_ssh
     endpoint = _endpoint()
     _options({"HostName": _MARK})(endpoint)
     record = SimpleNamespace(
-        session_id="s1", nonce="n", state_file="/home/u/state.json", host_pid=10, child_pid=11,
+        session_id="s1", boundary="ssh", nonce="n", state_file="/home/u/state.json",
+        host_pid=10, child_pid=11,
+    )
+
+    with caplog.at_level("INFO"):
+        assert await session_manager._remote_reap_far_side(record, endpoint) is False
+
+    assert connections == []
+    assert "malformed mesh endpoint" in caplog.text
+    assert _MARK not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", sorted(_MISMATCHED))
+async def test_attach_refuses_disagreeing_markers_before_forwarding(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, case: str,
+) -> None:
+    def no_forward(endpoint: Any) -> Any:
+        raise AssertionError("an unchecked endpoint must not start a forward")
+
+    monkeypatch.setattr(
+        "agent_bridge.session_host.endpoints.forward_from_endpoint", no_forward,
+    )
+    boundary, endpoint = _mismatched(case)
+    record = SimpleNamespace(session_id="s1", boundary=boundary, endpoint=endpoint, port=0)
+
+    with caplog.at_level("DEBUG"), pytest.raises(SshEndpointError):
+        await session_manager._ensure_forward(record)
+
+    assert "s1" not in session_manager._forwards
+    assert _MARK not in caplog.text
+    assert not any(entry.exc_info for entry in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", sorted(_MISMATCHED))
+async def test_stop_with_disagreeing_markers_is_unconfirmed_without_ssh(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, case: str,
+) -> None:
+    connections: list[object] = []
+    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: connections.append(1))
+    boundary, endpoint = _mismatched(case)
+    record = SimpleNamespace(
+        session_id="s1", boundary=boundary, nonce="n", state_file="/home/u/state.json",
+        host_pid=10, child_pid=11,
     )
 
     with caplog.at_level("INFO"):

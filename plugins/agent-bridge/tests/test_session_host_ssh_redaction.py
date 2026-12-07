@@ -19,15 +19,16 @@ from unittest.mock import AsyncMock
 import pytest
 import ssh_manager.relay_channel as relay_mod
 from ssh_manager import SSHConfig
+from ssh_manager.redaction import RedactedSSHConnectionError
 from ssh_manager.relay_channel import SupervisedRelayForward, _SettleResult
 
-from agent_bridge.session_manager import Session
-from agent_bridge.transport import SpawnTarget
 from agent_bridge.session_host import endpoints as endpoints_mod
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config
 from agent_bridge.session_host.ssh_destination import pinned_config
 from agent_bridge.session_host.ssh_endpoint import validate_mesh_endpoint
 from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX
+from agent_bridge.session_manager import Session
+from agent_bridge.transport import SpawnTarget
 
 SECRET = "sk-SECRETtoken0123456789"
 HOST = "secret-mesh-host.example"
@@ -146,11 +147,16 @@ async def test_failed_relay_start_logs_stay_value_free_only_for_mesh(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("kind", "redact"), [("ssh", True), ("codespace", False)])
+@pytest.mark.parametrize(
+    ("boundary", "kind", "redact"),
+    [("ssh", "ssh", True), ("codespace", "codespace", False), ("container", "ssh", True)],
+)
 async def test_failed_reattach_logs_only_the_type_for_mesh(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture, kind: str, redact: bool,
+    caplog: pytest.LogCaptureFixture, boundary: str, kind: str, redact: bool,
 ) -> None:
+    # Either marker classifies the record as mesh, so a record whose boundary
+    # disagrees with its ``ssh`` endpoint still logs only the type.
     monkeypatch.setattr(session_manager, "_ensure_forward", AsyncMock())
     monkeypatch.setattr(
         "agent_remote_driver.session_host.client.SessionHostClient.connect",
@@ -160,7 +166,7 @@ async def test_failed_reattach_logs_only_the_type_for_mesh(
     session = Session("s1", "one", SpawnTarget(type="command"), "local")
     session.acp_session_id = "acp-1"
     record = SimpleNamespace(
-        session_id="s1", boundary=kind, endpoint=_endpoint(kind), port=1234,
+        session_id="s1", boundary=boundary, endpoint=_endpoint(kind), port=1234,
         host_pid=111, child_pid=222, nonce="nonce",
     )
 
@@ -168,3 +174,98 @@ async def test_failed_reattach_logs_only_the_type_for_mesh(
 
     assert attached is False
     _assert_type_only(caplog, redact)
+
+
+class _ProbeProc:
+    pid = 4343
+    returncode: int | None = None
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        raise ConnectionError(f"proxy said {SECRET} via {HOST}")
+
+
+class _StartedRelay:
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+
+def _chain_text(exc: BaseException) -> str:
+    return "".join(traceback.format_exception(exc))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "redact"), [("ssh", True), ("codespace", False)])
+async def test_relay_serving_probes_launch_and_fail_value_free_only_for_mesh(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, kind: str, redact: bool,
+) -> None:
+    launches: list[dict[str, Any]] = []
+    callbacks: list[Any] = []
+
+    async def spawn(*_args: Any, **kwargs: Any) -> _ProbeProc:
+        launches.append(kwargs)
+        return _ProbeProc()
+
+    async def failed_cleanup(_proc: Any) -> None:
+        raise RuntimeError(f"cleanup said {SECRET}")
+
+    def relays(_endpoint: Any, **kwargs: Any) -> list[_StartedRelay]:
+        callbacks.append(kwargs["serving_probe_for_port"])
+        return [_StartedRelay()]
+
+    monkeypatch.setattr("agent_bridge.relay_state.get_live_relay_port", lambda: 9857)
+    monkeypatch.setattr(endpoints_mod, "create_ssh_subprocess", spawn)
+    monkeypatch.setattr(endpoints_mod, "terminate_ssh_process_tree", failed_cleanup)
+    monkeypatch.setattr(endpoints_mod, "relay_forwards_from_endpoint", relays)
+    monkeypatch.setattr(session_manager._timeouts, "session_host_ready", 0.05)
+    caplog.set_level(logging.DEBUG)
+    endpoint = _endpoint(kind)
+    if kind == "ssh":
+        endpoint = validate_mesh_endpoint(endpoint)
+
+    # The strict readiness probe fails; its whole chain stays value-free.
+    with pytest.raises(endpoints_mod.CredentialRelayReadinessError) as raised:
+        await session_manager._replace_relays_from_endpoint(
+            "s1", endpoint, require_ready=True,
+        )
+    # The supervisor's fail-open serving callback treats a failure as serving.
+    assert await callbacks[0](4100)() is True
+
+    assert launches
+    assert all((kw.get("redact_diagnostics") is True) is redact for kw in launches)
+    chain = _chain_text(raised.value)
+    rendered = _rendered(caplog)
+    assert "SSH probe cleanup failed" in rendered
+    for text in (chain, rendered):
+        assert (SECRET in text) is not redact
+    if redact:
+        assert HOST not in chain + rendered
+        assert "RuntimeError" in rendered
+        assert not any(entry.exc_info for entry in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_strict_mesh_serving_probe_failure_carries_no_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def spawn(*_args: Any, **_kwargs: Any) -> _ProbeProc:
+        return _ProbeProc()
+
+    async def cleanup(_proc: Any) -> None:
+        return None
+
+    monkeypatch.setattr(endpoints_mod, "create_ssh_subprocess", spawn)
+    monkeypatch.setattr(endpoints_mod, "terminate_ssh_process_tree", cleanup)
+    probe = endpoints_mod.endpoint_serving_probe_factory(
+        validate_mesh_endpoint(_endpoint("ssh")), fail_open=False, timeout=1.0,
+    )(4100)
+
+    with pytest.raises(RedactedSSHConnectionError) as raised:
+        await probe()
+
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert SECRET not in _chain_text(raised.value)
+    assert HOST not in _chain_text(raised.value)

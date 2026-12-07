@@ -2,10 +2,12 @@
 
 The host index stores endpoints unvalidated, so every consumer that rebuilds
 a connection, forward or stop from an indexed mesh SSH record first passes it
-through :func:`validate_mesh_endpoint`. A malformed endpoint raises
-:class:`.SshEndpointError`, which callers treat as an inconclusive Host: the
-record and target ownership are kept and nothing is forwarded, launched or
-stopped from it.
+through :func:`checked_mesh_endpoint`. A record is mesh SSH when *either* its
+boundary or its endpoint ``kind`` says so (:func:`is_mesh_ssh`), so altering
+one marker never bypasses the check. A malformed endpoint, or markers that
+disagree, raises :class:`.SshEndpointError`, which callers treat as an
+inconclusive Host: the record and target ownership are kept and nothing is
+forwarded, launched or stopped from it.
 """
 
 from __future__ import annotations
@@ -107,3 +109,27 @@ def validate_mesh_endpoint(endpoint: object) -> dict[str, Any]:
         _line_field(ssh["config_file"], "ssh.config_file")
     checked_ssh["extra_options"] = checked_pin_options(ssh.get("extra_options"), destination)
     return {**endpoint, "ssh": checked_ssh}
+
+
+def is_mesh_ssh(boundary: object, endpoint: object) -> bool:
+    """Whether a recorded Host is mesh SSH by either of its two markers.
+
+    Every consumer that chooses checked endpoint fields or value-free
+    diagnostics uses this one classification, so a record whose boundary and
+    endpoint ``kind`` disagree is never treated as non-mesh by one path.
+    """
+    return boundary == "ssh" or (isinstance(endpoint, Mapping) and endpoint.get("kind") == "ssh")
+
+
+def checked_mesh_endpoint(boundary: object, endpoint: object) -> dict[str, Any]:
+    """The checked endpoint of a record :func:`is_mesh_ssh` classifies as mesh.
+
+    A mesh launch records the same marker twice (``boundary`` and the
+    endpoint's ``kind``), and the boundary also selects other recovery
+    behavior, so a record whose markers disagree is not one the bridge wrote:
+    it raises :class:`.SshEndpointError` (inconclusive) like a malformed
+    endpoint, never naming either value.
+    """
+    if boundary != "ssh":
+        raise SshEndpointError("the mesh SSH Session Host record's boundary and endpoint disagree")
+    return validate_mesh_endpoint(endpoint)
