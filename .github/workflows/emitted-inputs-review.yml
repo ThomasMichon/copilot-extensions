@@ -13,9 +13,12 @@ on:
       - "plugins/copilot-extensions-maintainer/**"
 
 concurrency:
-  # Serialize so two pushes cannot both create the issue.
+  # Serialize so two pushes cannot both create the issue, and queue every
+  # pending push: each run reports only its own before..sha range, so a
+  # replaced pending run would drop that push's files from the issue.
   group: emitted-inputs-review
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
