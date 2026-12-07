@@ -121,8 +121,9 @@ repository's 1 MiB file cap.
   admitted files are deselected: 82 collected cases are not admitted. 1b must
   run them, exclude them in their own source, or move them out.
 - Resolved in 1a: the vendored-copy origin rule (candidate path → canonical
-  Dev path) is computed from the composed uv path sources and the
-  installer-engine references, not the template.
+  Dev path) is computed from the composed uv path sources, followed through
+  nested library declarations, and the installer-engine references, not the
+  template.
 - The listed packet's `coverage.json` is already 179 MB of its 192 MiB bound
   (line contexts are 99.5% of it). 1b retires that path; until then its
   headroom shrinks as tests are added.
