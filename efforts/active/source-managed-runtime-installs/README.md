@@ -34,8 +34,10 @@ side by side, and the committed
 [test lanes](app-footprint-transition.md#committed-test-strategy-operator-adopted)
 the [operator adopted](inception-transcript.md#committed-test-strategy) (F5)
 are merged (T0-T3). Next, their scheduled runs against consecutive promoted
-Main revisions feed the default-flip exit criteria. Dogfood on a real machine
-and the default flip stay operator decisions.
+Main revisions feed the default-flip exit criteria. The operator has directed
+the real-machine dogfood and a fleet
+[migration](app-footprint-transition.md#real-machine-migration-operator-directed)
+(F6); the default flip stays an operator decision.
 
 > For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
 
@@ -915,6 +917,11 @@ Existing checked rows below retain only their historical scope.
   T3 real cold bootstrap. Required PR CI and promotion stay unit-only; the
   integration lanes are non-required path-filtered, scheduled or manually
   dispatched. T4 dogfood and the default flip remain operator decisions.
+- [ ] F6: Migrate real machines legacy to new per the operator-directed
+  [real-machine migration](app-footprint-transition.md#real-machine-migration-operator-directed):
+  fix #15681, route legacy launchers by the selector, add a journaled,
+  reversible Manager-owned `footprint migrate`, dogfood with a rollback drill
+  and soak, then migrate the fleet one machine at a time with SSH kept up.
 
 ### Incremental source-install integration
 
@@ -1270,6 +1277,12 @@ independent configuration choice rather than forcing the Manager and suite
 onto one branch.
 
 ## Journal
+
+- 2026-12-07: The operator directed T4 on their primary machine and a fleet
+  migration, allowing every operation except SSH to pause meanwhile (F6).
+  Investigation found no state migration or selector-aware launcher routing
+  in source; the [plan](app-footprint-transition.md#real-machine-migration-operator-directed)
+  records the gaps and a journaled, reversible sequence.
 
 - 2026-12-07: F5 complete: the T0-T3
   [committed test lanes](app-footprint-transition.md#committed-test-strategy-operator-adopted)

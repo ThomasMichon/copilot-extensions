@@ -592,10 +592,11 @@ Manager, not the roster from `apps/<app>`; the
   _Merged: `new-footprint-bootstrap-acceptance.yml` in #15638 (prerequisites
   #15647, #15651); cold Windows and Linux lanes passed on the merged head.
   Follow-up: #15666._
-- [ ] **T4, real-machine dogfood (operator-gated).** Opt one operator-selected
+- [ ] **T4, real-machine dogfood (operator-directed).** Opt one operator-selected
   machine in, drill rollback to legacy with the legacy installation intact,
-  then soak. Reserve the machine through its current owner first. This tier
-  is outside the current deployment hold and is not started by this plan.
+  then soak. Reserve the machine through its current owner first. The
+  operator has now directed T4 and a fleet migration; the plan is
+  [Real-machine migration](#real-machine-migration-operator-directed).
 
 Cross-cutting: diagnose the undiagnosed Windows-local failures before local
 runs are trusted (`test_promotion_unit_checkout_bytes`,
@@ -611,3 +612,127 @@ T1-T3 pass on scheduled runs against several consecutive promoted Main
 revisions on Windows and Linux; the T4 soak finishes with no rollback;
 rollback to legacy is proven on a real machine; no conversion issue remains
 open.
+
+### Real-machine migration _(operator-directed)_
+
+The operator [directed](inception-transcript.md#real-machine-migration) T4 on
+their primary machine, then a careful fleet migration, and allowed every
+operation except SSH to be suspended while it runs. The migration should also
+become a repeatable step of the normal process, not a one-off.
+
+Starting facts, observed on the legacy-only dogfood machine:
+
+- There is no selector. Each app runs from its legacy root `~/.<app>`, which
+  holds both version slots and durable state at its top level (session and
+  task databases, configuration, registries). The suite directory already
+  holds legacy per-project worktree state and the update driver.
+- Commands reach runtimes through two routes: legacy global launchers in the
+  user command directory, and the installed plugin payload launchers that
+  session command catalogs name. Neither reads the selector, so opting in
+  through full setup alone would run both footprints at once.
+- On the new side each app's root is `apps/<app>`, bound through its declared
+  root variable. App code keeps the same root-relative layout, except
+  agent-worktrees, whose registry moves to `<suite>/registry` and project state
+  to `<suite>/repos/<project>`. Nothing carries legacy state into those roots,
+  so a newly activated app would start empty.
+- New-side roots reject reparse points, so a junction cannot share state.
+- Two records share `~/.copilot-extensions/maintenance.json`: the
+  [install-contract sidecar](../../../docs/install-contract.md#maintenance-contract)
+  and the conduct-guidance standby notice (`version`, `status`,
+  `ownerSessionId`, `summary`, `startedAt`). The sidecar parser accepts
+  version 1 and ignores unknown fields, so one combined record serves both.
+- #15681: activating the new Manager over a running legacy Manager leaves
+  two daemons. The legacy daemon hosts the operator's sessions, including the
+  one that performs the migration.
+
+Principle _(agent-recommended)_: one copy of the data is authoritative at a
+time, with one writer. Every step is journaled and reversible, and the legacy
+installation stays intact until the soak ends.
+
+Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
+`--rollback` _(agent-recommended)_:
+
+1. **Plan (read-only).** Report the selector, staged versions, running legacy
+   services and hosted sessions, and the per-app state map: durable files
+   under each legacy root, excluding version slots, `current-version`,
+   caches, logs and run files. For agent-worktrees the map also covers state
+   outside its app root: the shared registries (mapped to `<suite>/registry`)
+   and each registered project's resolved legacy state root (its
+   `config.project_dir()`, such as `~/.<project>`, mapped to
+   `<suite>/repos/<project>`), with its configuration and worktree records.
+   Refuse when a target root already holds state this migration did not
+   write.
+2. **Enter maintenance** with one combined record: a token for the
+   migration's own management commands and a standby notice for other
+   sessions. SSH carriers and their services are never quiesced.
+3. **Stage** every app into `apps/` (the new-footprint bootstrap's staging).
+4. **Quiesce** legacy services except SSH. The legacy Manager daemon retires
+   the way an in-footprint version change retires the outgoing daemon, so
+   hosted sessions keep running (#15681).
+5. **Drain writers.** Stopping services does not stop CLI commands already
+   holding app state: Worktrees' `run` keeps its owner state across its child
+   process and saves it afterward, and a standby notice cannot pause an
+   in-flight command. While maintenance is active, meaning the
+   install-contract marker `~/.copilot-extensions/maintenance` exists (a
+   completion notice left in `maintenance.json` after release does not
+   count), each app's state-changing commands refuse to start (read-only
+   commands still run), and every state-changing command records a writer
+   lease (its process identity) for as long as it holds state. Apply waits a
+   bounded time for live leases to end; a writer that outlives the wait, such
+   as a `run` hosting a long child, makes apply stop before copying and
+   report the writer, with nothing changed.
+6. **Copy** durable state legacy to new: an online backup for each database
+   and a hash for each file, with every pair recorded in a journal under the
+   suite root. Legacy files stay in place, unchanged.
+7. **Switch.** Write the selector `new`, run each app's full setup (global
+   launchers and services) except the SSH carriers, and route both legacy
+   launcher kinds to the new root while the selector is `new`. The SSH
+   carriers (`agent-ssh` and `agent-ssh-service`) keep their legacy
+   installation, launchers and running service through apply, soak and
+   rollback: the managed receiver refuses to take over a native-relay
+   configuration (`native-relay-transfer-unsupported`), so activating the new
+   service would drop relay-backed connectivity. The selector records them as
+   a protected-connectivity exception that update and the launchers honor.
+   They move only through their own qualified non-disruptive path, validated
+   in both directions with a held SSH stream and a fresh connection.
+8. **Verify** each app's status and the session command catalog against the
+   new roots, release maintenance and write a receipt.
+
+Releasing maintenance removes the install-contract marker but does not delete
+`maintenance.json`, because standby sessions treat a missing notice as no
+change and stay paused. Release rewrites it as the matching completion notice
+(`status: complete` with the same `ownerSessionId` and `startedAt`) after both
+apply and rollback, and the next entry into maintenance overwrites it.
+
+Rollback reverses steps 7 and 6: enter maintenance, quiesce new services,
+drain writers in the new footprint as in step 5, copy changed durable
+state back by the journal (so work done during the soak is kept), restore the
+selector and legacy launchers, and restart legacy services. The SSH carriers
+never left legacy, so rollback leaves them running. Removing the new roots is
+a separate cleanup after the soak.
+
+Fleet _(agent-recommended)_: one machine at a time after the dogfood soak.
+Each machine reviews its own plan and migrates locally, reached over SSH,
+under its own maintenance record. A failed machine rolls back and stops the
+rollout. As a process step, the plan runs read-only during updates while the
+selector is absent; apply stays explicit until the default flip, after which
+update performs it.
+
+- [ ] Fix #15681: activation retires a running legacy Manager daemon.
+- [ ] Legacy global and payload launchers honor the selector.
+- [ ] The selector's protected-connectivity exception keeps the SSH carriers
+  on legacy; their own non-disruptive migration (held stream and fresh
+  connection, legacy->new and new->legacy, relay-backed included) follows.
+- [ ] State-changing app commands refuse to start while the maintenance
+  marker exists and hold a writer lease while they hold state.
+- [ ] `footprint migrate` with plan, apply, rollback, journal and the combined
+  maintenance record, tested in isolated roots with a legacy->new->legacy
+  state round trip that includes the agent-worktrees registries and project
+  state roots, a check that the completion notice resumes standby
+  sessions after both apply and rollback, a state-changing command that
+  succeeds after each release while the completion notice remains, and a
+  held-writer case in each direction: a state-changing command held open
+  across apply and across rollback either finishes before the copy or stops
+  it, and no write is lost.
+- [ ] Dogfood: apply, use, rollback drill, re-apply, soak.
+- [ ] Fleet migration.

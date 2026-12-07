@@ -580,3 +580,11 @@ plan forward ([summary](app-footprint-transition.md#committed-test-strategy-oper
 > Help come up with a viable testing strategy for the install-footprint conversion
 
 > Great. Get this updated as gthe new plan forward, and resume working toward goal
+
+## Real-machine migration
+
+After T0-T3 merged, the operator directed T4 and a fleet migration
+([plan](app-footprint-transition.md#real-machine-migration-operator-directed)).
+
+> T4: We can do the dogfood on this machine.
+> If we have a way to migrate our fleet to the new footprint first for a bit and use it, that would be great. I'm okay with suspending all operations except SSH for a bit across the fleet to get everything carefully migrated to the new footprint. We can also use the exercise to figure out how to make migration be part of the process.
