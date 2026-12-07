@@ -108,8 +108,9 @@ are preserved. The existing command owner retains timeout/cancellation cleanup;
 the callback does not create another transport, retry policy or process owner.
 
 `direct_stdio_command(host, remote_cmd, port_forwards=(), cwd=None)` returns the argv and
-environment for a stdio SSH client that another owner (for example a Session
-Host) spawns and keeps. Nothing is spawned or tracked by the manager: the
+environment for a stdio SSH client that another owner spawns and keeps. (A
+Session Host is not such an owner: it runs on the machine of the agent it
+hosts and never runs `ssh`.) Nothing is spawned or tracked by the manager: the
 client disables the ControlMaster (`ControlMaster=no`, `ControlPath=none`), so
 it survives `disconnect_all`. `remote_cmd` follows the destination after `--`,
 so OpenSSH never reads it as client options, and `RemoteCommand=none`
@@ -120,7 +121,7 @@ each `ProxyJump` hop and the `ControlPath` check, runs there, so relative paths
 in the command line or the configuration (`-F`, `IdentityFile`, known-hosts
 files, ...) name the same files when the client starts.
 
-`port_forwards` is deliberately restricted to what a hosted session needs:
+`port_forwards` is deliberately restricted to what a self-contained client needs:
 loopback TCP remote forwards, `-R [bind:]port:host:port` with an optional
 `127.0.0.1` or `[::1]` bind address, a `127.0.0.1` or `[::1]` host and explicit
 ports 1..65535. Local (`-L`) and dynamic (`-D`) forwards, Unix-socket paths,

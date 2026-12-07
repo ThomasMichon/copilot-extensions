@@ -163,9 +163,9 @@ not enabled by this observation.
 
 The Session Host starts its child with its own environment plus the launch
 overlay and normally discards the child's stderr. A launcher that hosts a
-transport command (an `ssh` client or a provider command) may set two optional
-variables in the launch environment. The Host consumes both and removes them
-before the child starts:
+command transport (for example a local provider command; a Host never runs
+`ssh`) may set two optional variables in the launch environment. The Host
+consumes both and removes them before the child starts:
 
 - `AGENT_REMOTE_DRIVER_CHILD_ENV_UNSET`: a JSON list of variable names the
   child must not inherit, applied after the overlay (case-insensitive on

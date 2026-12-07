@@ -55,6 +55,20 @@ in `.context-handoff/config.yaml` to restore plugin-originated soft/hard
 **checkpoint** prompts. Either way native selection suppresses custom force
 capture/pickup and mutating-tool denial, and resets per-window pressure on
 confirmed root `session.context_cleared` (not subagent clears or cwd changes).
+
+One native prompt is not deferred: the multi-model phase `new_context` nudge.
+When the host runs a turn through a multi-model pattern, each phase can use a
+model with a smaller prompt window than the selected model, and the host may
+defer automatic compaction and native rollover until the phase ends, so a long
+phase can reach emergency truncation while `session.usage_info` still looks
+comfortable. The extension reads the root `assistant.usage` event, which
+reports `inputTokens` and `maxPromptTokens` for the model that served the call,
+plus its fusion attribution. When that phase usage reaches the hard tier
+(percent tiers only; absolute token tiers fall back to the default percent
+tiers for a phase window), it sends one immediate-mode prompt per context
+window asking the agent to write its `session_artifacts` checkpoint and call
+`new_context` at the next safe tool boundary. It respects `mode: off` and
+session pauses, and `handoff_pressure status` reports the latest phase usage.
 It does not call native tools, clear a live session, opt subagents in, or change
 worktree ownership. The skill preserves parent gates, current slice, unresolved
 requests, live obligations and one next action in the owner's revision-bound

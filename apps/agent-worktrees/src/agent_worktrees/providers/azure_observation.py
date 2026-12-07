@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from ..pr_checks import CheckFailure
-from ..pr_observation import ApprovalEvent, Discussion, Gate, Observation, Policy, Vote, fingerprint
+from ..pr_observation import (
+    ApprovalEvent, Discussion, Gate, GateState, Observation, Policy, Vote, fingerprint,
+)
 from ..pr_observation_config import ObservationConfig
 from ..pr_snapshot import PRSnapshot, Review
 from .azure_observation_reads import AdoReader, Collection
 from .base import ProviderError
 from .observation_credentials import CredentialSource, ObservationCredentialError
+
+if TYPE_CHECKING:
+    from .azure_devops import AzureDevOpsProvider
+
+
+Row = Mapping[str, Any]
 
 
 # Built-in type IDs from the public Policy Configurations REST examples.
@@ -21,7 +31,7 @@ REQUIRED_REVIEWERS_POLICY = "fd2167ab-b0be-447a-8ec8-39368250530e"
 BUILD_POLICY = "0609b952-1397-4640-95ec-e00a01b2c241"
 
 
-def instant(value) -> datetime | None:
+def instant(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
@@ -31,12 +41,27 @@ def instant(value) -> datetime | None:
     return result.astimezone(timezone.utc) if result.tzinfo else None
 
 
-def property_value(properties, key):
+def property_value(properties: object, key: str) -> Any:
     value = properties.get(key) if isinstance(properties, dict) else None
     return value.get("$value") if isinstance(value, dict) else value
 
 
-def identity(value):
+# Azure DevOps CommentType: unknown=0, text=1, codeChange=2, system=3. The
+# service omits the field for unknown, as on some bot-authored comments. Such
+# a comment is informational: it does not invalidate the read and is not an
+# unresolved discussion.
+COMMENT_TYPE_NAMES = ("unknown", "text", "codeChange", "system")
+
+
+def comment_type_valid(comment: Row) -> bool:
+    """Accept a native comment type, including an absent or unknown type."""
+    kind = comment.get("commentType")
+    if kind is None or isinstance(kind, str):
+        return kind is None or kind in COMMENT_TYPE_NAMES
+    return type(kind) is int and 0 <= kind < len(COMMENT_TYPE_NAMES)
+
+
+def identity(value: object) -> str:
     if not isinstance(value, str) or not value:
         return ""
     try:
@@ -45,12 +70,12 @@ def identity(value):
         return value
 
 
-def votes_from_pr(pr) -> tuple[Vote, ...]:
+def votes_from_pr(pr: Row) -> tuple[Vote, ...]:
     rows = pr.get("reviewers")
     if not isinstance(rows, list):
         raise ValueError("reviewer evidence is missing")
-    votes = []
-    seen = set()
+    votes: list[Vote] = []
+    seen: set[str] = set()
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
                 or type(row.get("vote")) is not int or row["vote"] not in (-10, -5, 0, 5, 10)
@@ -69,8 +94,11 @@ def votes_from_pr(pr) -> tuple[Vote, ...]:
     return tuple(sorted(votes, key=lambda vote: vote.actor_id))
 
 
-def thread_evidence(rows, author_id) -> tuple[tuple[Discussion, ...], tuple[ApprovalEvent, ...]]:
-    discussions, events = [], []
+def thread_evidence(
+    rows: Iterable[Row], author_id: object,
+) -> tuple[tuple[Discussion, ...], tuple[ApprovalEvent, ...]]:
+    discussions: list[Discussion] = []
+    events: list[ApprovalEvent] = []
     for row in rows:
         if "isDeleted" in row and type(row["isDeleted"]) is not bool:
             raise ValueError("discussion deletion evidence is invalid")
@@ -80,7 +108,7 @@ def thread_evidence(rows, author_id) -> tuple[tuple[Discussion, ...], tuple[Appr
         comments = row.get("comments") or []
         if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
             raise ValueError("discussion comment evidence is invalid")
-        if any(comment.get("commentType") not in ("text", "system", "codeChange", 1, 2, 3)
+        if any(not comment_type_valid(comment)
                or ("isDeleted" in comment and type(comment["isDeleted"]) is not bool)
                for comment in comments):
             raise ValueError("discussion comment type or deletion evidence is unavailable")
@@ -136,7 +164,7 @@ def thread_evidence(rows, author_id) -> tuple[tuple[Discussion, ...], tuple[Appr
             tuple(sorted(events, key=lambda event: (instant(event.at), int(event.id)))))
 
 
-def source_iteration(rows, head) -> tuple[int | None, str]:
+def source_iteration(rows: Sequence[Row], head: str) -> tuple[int | None, str]:
     if any(type(row.get("id")) is not int for row in rows):
         raise ValueError("source iteration identity is invalid")
     ordered = sorted(rows, key=lambda row: row["id"])
@@ -149,19 +177,24 @@ def source_iteration(rows, head) -> tuple[int | None, str]:
         raise ValueError("source push evidence is unavailable")
     latest = matching[-1]
     posted = (latest.get("push") or {}).get("date") or latest.get("createdDate")
-    if not instant(posted):
+    if not isinstance(posted, str) or not instant(posted):
         raise ValueError("source push timestamp is unavailable")
     return ordered[-1]["id"], posted
 
 
-def review_gates(config, votes, events, discussions, author_id, posted, *, reviews_known, threads_known):
-    author_id = identity(author_id)
-    gates = []
+def review_gates(
+    config: ObservationConfig, votes: Sequence[Vote], events: Sequence[ApprovalEvent],
+    discussions: Sequence[Discussion], author_id: object, posted: str, *,
+    reviews_known: bool, threads_known: bool,
+) -> list[Gate]:
+    author = identity(author_id)
+    gates: list[Gate] = []
+    state: GateState
     humans = [vote for vote in votes if not vote.is_group]
     approvals = [vote for vote in humans if vote.vote >= 5
-                 and (not config.non_author or vote.actor_id != author_id)]
+                 and (not config.non_author or vote.actor_id != author)]
     if config.minimum_approvals:
-        known = reviews_known and (bool(author_id) or not config.non_author)
+        known = reviews_known and (bool(author) or not config.non_author)
         state = ("satisfied" if len(approvals) >= config.minimum_approvals else "blocked") if known else "unknown"
         gates.append(Gate("minimum_approvals", "review", state, "human",
                           f"{len(approvals)} of {config.minimum_approvals} qualifying approvals"))
@@ -177,14 +210,15 @@ def review_gates(config, votes, events, discussions, author_id, posted, *, revie
                           "Required reviewers awaiting approval: " + ", ".join(v.user for v in missing)
                           if missing else "Every currently required reviewer set is approved"))
     if config.approval_after_push:
-        last_by_actor = {}
+        last_by_actor: dict[str, ApprovalEvent] = {}
         for event in events:
             last_by_actor[event.actor_id] = event
         current = {vote.actor_id: vote for vote in humans}
+        pushed = instant(posted)
         qualifying = [event for actor, event in last_by_actor.items()
                       if actor in current and current[actor].vote >= 5 and event.vote >= 5
-                      and instant(posted) is not None and instant(event.at) >= instant(posted)]
-        known = reviews_known and threads_known and instant(posted) is not None
+                      and pushed is not None and cast(datetime, instant(event.at)) >= pushed]
+        known = reviews_known and threads_known and pushed is not None
         state = ("satisfied" if qualifying else "blocked") if known else "unknown"
         gates.append(Gate("latest_push_approval", "review", state, "human",
                           "A current approval was posted after the latest source push" if qualifying
@@ -199,7 +233,7 @@ def review_gates(config, votes, events, discussions, author_id, posted, *, revie
     return gates
 
 
-def _policy_kind(configuration, config):
+def _policy_kind(configuration: Row, config: ObservationConfig) -> tuple[dict[str, str], str]:
     settings = configuration.get("settings") or {}
     native_type = (configuration.get("type") or {}).get("displayName", "")
     type_id = str((configuration.get("type") or {}).get("id") or "").casefold()
@@ -225,19 +259,19 @@ def _policy_kind(configuration, config):
     return row, kind
 
 
-def latest_timestamped(rows, field, label):
+def latest_timestamped(rows: Iterable[Row], field: str, label: str) -> Row:
     ranked = [(instant(row.get(field)), row) for row in rows]
     if any(at is None for at, _ in ranked):
         raise ValueError(label + " timestamp is unavailable")
-    latest = max(at for at, _ in ranked)
+    latest = max(cast(datetime, at) for at, _ in ranked)
     candidates = [row for at, row in ranked if at == latest]
     if any(row != candidates[0] for row in candidates[1:]):
         raise ValueError(label + " chronology is ambiguous")
     return candidates[0]
 
 
-def current_evaluations(rows):
-    grouped = {}
+def current_evaluations(rows: Iterable[Row]) -> tuple[Row, ...]:
+    grouped: dict[str, list[Row]] = {}
     for row in rows:
         cfg = row.get("configuration") or {}
         if any(key in cfg and type(cfg[key]) is not bool for key in ("isDeleted", "isEnabled")):
@@ -252,8 +286,11 @@ def current_evaluations(rows):
                  for _, group in sorted(grouped.items()))
 
 
-def policies_from_evaluations(rows, statuses, config, head, iteration):
-    result = []
+def policies_from_evaluations(
+    rows: Iterable[Row], statuses: Iterable[Row], config: ObservationConfig, head: str,
+    iteration: int | None,
+) -> tuple[Policy, ...]:
+    result: list[Policy] = []
     for row in current_evaluations(rows):
         cfg, context = row["configuration"], row.get("context") or {}
         key = str(cfg["id"])
@@ -288,8 +325,9 @@ def policies_from_evaluations(rows, statuses, config, head, iteration):
     return tuple(result)
 
 
-def policy_gates(policies, *, known, existing):
-    gates = []
+def policy_gates(policies: Iterable[Policy], *, known: bool, existing: Sequence[Gate]) -> list[Gate]:
+    gates: list[Gate] = []
+    state: GateState
     for policy in policies:
         if policy.stale:
             state = "pending"
@@ -317,7 +355,7 @@ def policy_gates(policies, *, known, existing):
             else gate for gate in gates]
 
 
-def latest_push_policy(rows, head, iteration, posted):
+def latest_push_policy(rows: Iterable[Row], head: str, iteration: int | None, posted: str) -> str:
     for row in current_evaluations(rows):
         cfg, context = row.get("configuration") or {}, row.get("context") or {}
         settings = cfg.get("settings") or {}
@@ -331,17 +369,18 @@ def latest_push_policy(rows, head, iteration, posted):
         if (source and source != head) or (round_id is not None and round_id != iteration):
             continue
         evaluated = instant(row.get("startedDate"))
+        pushed = instant(posted)
         fresh = round_id == iteration if round_id is not None else (
-            evaluated is not None and instant(posted) is not None and evaluated >= instant(posted))
+            evaluated is not None and pushed is not None and evaluated >= pushed)
         if fresh:
             return str(cfg.get("id"))
     return ""
 
 
-def missing_policy_evidence(configurations, evaluations):
+def missing_policy_evidence(configurations: Iterable[Row], evaluations: Iterable[Row]) -> list[str]:
     evaluated = {str(row["configuration"]["id"]): row["configuration"]
                  for row in current_evaluations(evaluations)}
-    missing = []
+    missing: list[str] = []
     for cfg in configurations:
         if (type(cfg.get("id")) is not int or type(cfg.get("isBlocking")) is not bool
                 or any(key in cfg and type(cfg[key]) is not bool for key in ("isEnabled", "isDeleted"))):
@@ -360,7 +399,7 @@ def missing_policy_evidence(configurations, evaluations):
         if patterns is not None and (not isinstance(patterns, list)
                                      or any(not isinstance(item, str) or not item for item in patterns)):
             raise ValueError("target policy path filters are invalid")
-        repository_only = bool(scope) and all(
+        repository_only = isinstance(scope, list) and bool(scope) and all(
             not item.get("refName") and not item.get("matchKind") for item in scope)
         # The branch roster also contains repository settings and path-scoped
         # policies. Only the PR evaluation service decides conditional applicability.
@@ -371,7 +410,7 @@ def missing_policy_evidence(configurations, evaluations):
     return missing
 
 
-def validate_target(pr, provider, repo):
+def validate_target(pr: Row, provider: AzureDevOpsProvider, repo: str) -> Any:
     project, name = provider._split_repo(repo)
     native_repo = pr.get("repository") or {}
     if name.casefold() not in {str(native_repo.get(key) or "").casefold() for key in ("name", "id")}:
@@ -383,9 +422,10 @@ def validate_target(pr, provider, repo):
 
 
 def get_snapshot(
-    provider, repo, number, *, api_base, token, observation=None, reader_factory=AdoReader,
+    provider: AzureDevOpsProvider, repo: str, number: int, *, api_base: str, token: str | None,
+    observation: ObservationConfig | None = None, reader_factory: Callable[..., Any] = AdoReader,
     credential_source: CredentialSource | None = None,
-):
+) -> PRSnapshot:
     config = observation or ObservationConfig()
     if not config.enabled:
         if credential_source is not None:
@@ -405,9 +445,13 @@ def get_snapshot(
     if not head:
         raise ProviderError("ADO current source head is unavailable",
                             transient=str(pr.get("mergeStatus", "")).casefold() in ("queued", "notset"))
-    errors = []
-    votes, discussions, events, policies = (), (), (), ()
-    iteration, posted = None, ""
+    errors: list[str] = []
+    votes: tuple[Vote, ...] = ()
+    discussions: tuple[Discussion, ...] = ()
+    events: tuple[ApprovalEvent, ...] = ()
+    policies: tuple[Policy, ...] = ()
+    iteration: int | None = None
+    posted = ""
     reviews_known = config.reviews
     try:
         if config.reviews:
@@ -452,7 +496,7 @@ def get_snapshot(
             errors.append(str(exc))
     elif config.policies:
         errors.extend(error for error in (statuses.error, evaluations.error, configurations.error) if error)
-    approved_candidates = {}
+    approved_candidates: dict[str, Any] = {}
     if policies_known:
         for row in current_evaluations(evaluations.records):
             context = row.get("context") or {}
@@ -461,7 +505,7 @@ def get_snapshot(
                     and context.get("isExpired") is False
                     and context.get("lastMergeCommitId")):
                 approved_candidates[str(row["configuration"]["id"])] = context["lastMergeCommitId"]
-    enriched = []
+    enriched: list[Policy] = []
     for policy in policies:
         if policy.build_id and policy.required and config.builds and not policy.stale:
             try:
@@ -486,7 +530,7 @@ def get_snapshot(
                          summary="Current native latest-iteration approval policy " + proof + " passed")
                  if gate.id == "latest_push_approval" else gate for gate in gates]
     merge = str(pr.get("mergeStatus") or "").casefold()
-    merge_state = "blocked" if merge in ("conflicts", "failure") else (
+    merge_state: GateState = "blocked" if merge in ("conflicts", "failure") else (
         "satisfied" if merge in ("succeeded", "rejectedbypolicy") else "unknown")
     gates.append(Gate("mergeable", "merge", merge_state, "agent", "Native merge computation: " + merge))
     gates.extend(policy_gates(policies, known=policies_known, existing=gates))
