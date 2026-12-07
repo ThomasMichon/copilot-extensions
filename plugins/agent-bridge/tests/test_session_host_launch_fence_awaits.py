@@ -505,6 +505,35 @@ async def test_the_stranded_host_sweep_leaves_a_busy_session_to_its_operation(
 
 
 @pytest.mark.asyncio
+async def test_a_reap_admits_its_launch_after_this_bridge_claimed_the_record(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reap re-checks the launch, not the whole record.
+
+    Startup reattach claims a record (rewriting only its ownership) before it
+    decides to reap it, so the reap of that same launch still proceeds; a
+    different launch indexed since the decision is left alone.
+    """
+    manager = session_manager
+    _session_obj, old, _fire, _calls = _setup(manager, monkeypatch, "superseded", "local",
+                                              target=_local())
+    decided = replace(old)  # the record as read before the claim
+    manager._host_index.claim("s1", generation=manager._generation_id, owner_pid=1,
+                              pid_alive=lambda _pid: False)
+    claimed = manager._host_index.get("s1")
+    assert claimed is not None and claimed.owner_generation == manager._generation_id
+    assert claimed != decided
+    assert await manager._reap_unless_busy(decided, "claimed, then reaped")
+    assert HostIndex(manager._host_index._path).get("s1") is None
+
+    replacement = replace(decided, nonce="new-launch")
+    manager._host_index.register(replacement)
+    assert not await manager._reap_unless_busy(decided, "a different launch")
+    kept = HostIndex(manager._host_index._path).get("s1")
+    assert kept is not None and launch_identity(kept) == launch_identity(replacement)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ended", ["removed", "ended", None])
 async def test_a_recovery_outcome_never_revives_a_session_ended_during_inspection(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, ended: str | None,

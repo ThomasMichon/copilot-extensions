@@ -247,11 +247,14 @@ class _HostLivenessMixin:
         waits for a session: one whose launch operation is in flight is left
         to it and to the next pass. Otherwise the lock is taken with no await
         after the busy check and held across the reap's exit wait, and the
-        record is re-read under it, so a launch changed meanwhile is left
-        alone. Without a session object the reap's commit-time compare-and-set
-        alone fences it. Returns whether the reap was admitted.
+        record is re-read under it, so a different launch indexed meanwhile is
+        left alone. Only the launch identity is compared: this bridge claiming
+        the record rewrites its ownership, not its launch. Without a session
+        object the reap's commit-time compare-and-set alone fences it. Returns
+        whether the reap was admitted.
         """
         self = cast("SessionManager", self)
+        from .session_host.host_index import launch_identity
         from .session_launch_lock import launch_lock_scope
 
         sid = rec.session_id
@@ -260,7 +263,8 @@ class _HostLivenessMixin:
         session = self._sessions.get(sid)
         scope = launch_lock_scope(session) if session is not None else contextlib.nullcontext()
         async with scope:
-            if self._host_index.get(sid) != rec or self._db.retained_recovery_held(sid):
+            current = launch_identity(self._host_index.get(sid))
+            if current != launch_identity(rec) or self._db.retained_recovery_held(sid):
                 return False
             return await self._reap_if_current(rec, reason)
 
