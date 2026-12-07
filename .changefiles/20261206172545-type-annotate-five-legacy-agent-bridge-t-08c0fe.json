@@ -1,0 +1,9 @@
+{
+  "comment": "Type-annotate five legacy agent-bridge test modules (no behavior change) so the whole-file strict type ratchet admits the upcoming hosted-routing change that edits them.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
