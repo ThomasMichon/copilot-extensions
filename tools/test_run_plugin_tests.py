@@ -3421,9 +3421,15 @@ def test_named_plugin_without_released_tests_refuses_clearly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     (tmp_path / "tools").mkdir()
-    (tmp_path / "tools" / "promotion-release-scope.json").write_text(
-        json.dumps({"excluded": {"plugins/kept/tests": "Dev only."}}), encoding="utf-8",
-    )
+    (tmp_path / "tools" / "promotion-release-scope.json").write_text(json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope/v1",
+        "release_roots": ["plugins", "tools"],
+        "excluded": {"plugins/gone": "Dev only."},
+    }), encoding="utf-8")
+    (tmp_path / "tools" / "promotion-release-scope-patterns.json").write_text(json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope-patterns/v1",
+        "excluded_patterns": {"plugins/kept/tests": "Dev only."},
+    }), encoding="utf-8")
     for name in ("kept", "plain"):
         (tmp_path / "plugins" / name).mkdir(parents=True)
     monkeypatch.setattr(runner, "REPO", tmp_path)

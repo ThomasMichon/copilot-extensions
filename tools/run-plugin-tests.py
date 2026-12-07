@@ -219,15 +219,19 @@ def _has_pyproject(name: str) -> bool:
 
 def released_without_tests(names: list[str]) -> list[str]:
     """Named plugins whose test tree the Main release scope removed."""
+    from promotion_release_scope import load_scope
+
     try:
-        scope = json.loads((TOOLS_DIR / "promotion-release-scope.json").read_text(encoding="utf-8"))
+        scope = load_scope(REPO)
     except (OSError, ValueError):
         return []
-    excluded = set(scope.get("excluded", {}))
+    if scope is None:
+        return []
     tests = {name: _plugin_dir(name) / "tests" for name in names}
     return [
         name for name, path in tests.items()
-        if path.is_relative_to(REPO) and path.relative_to(REPO).as_posix() in excluded and not path.is_dir()
+        if path.is_relative_to(REPO) and not scope.released(path.relative_to(REPO).as_posix())
+        and not path.is_dir()
     ]
 
 

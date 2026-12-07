@@ -230,6 +230,10 @@ jobs:
     - name: Main release scope classification
       run: python tools/check-promotion-release-scope.py
     - name: Bridge release footprint
+      # Main's tree is already released, so rematerializing it would skip.
+      if: >-
+        github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/dev')
       run: python tools/check-bridge-release-footprint.py
     - name: Runbook references
       run: python tools/check-runbook-references.py
