@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from agent_machines import cli_fleet_update, fleet_update, fleet_update_tasks, legacy_update_inventory, self_update, self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_linux_bodies, historical_windows_arguments
@@ -11,7 +12,6 @@ from agent_machines.resources import ResolvedResource, ResourceContext
 from agent_machines.self_update_state import lock_path
 from agent_machines.self_update_types import StepResult
 from ._manager_compatibility_helpers import unit_guarded_manager_update
-from ._scheduler_safety_helpers import unit_properties
 
 import json
 from pathlib import Path
@@ -554,7 +554,10 @@ def test_automatic_ownership_inventory_reports_old_trigger_and_inflight(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     active: str,
+    private_retirement_manager: Any,
 ) -> None:
+    from dbus_fast import Variant
+
     monkeypatch.setattr(sys, "platform", "linux")
     units = tmp_path / ".config" / "systemd" / "user"
     units.mkdir(parents=True)
@@ -571,32 +574,33 @@ def test_automatic_ownership_inventory_reports_old_trigger_and_inflight(
     timer.write_text(fleet_update_tasks.render_linux_timer_unit("sweep"), encoding="utf-8")
     before = {path.name: path.read_bytes() for path in units.iterdir()}
 
-    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
-        if argv[2] == "is-system-running":
-            value = "running"
-        elif argv[2] == "is-enabled":
-            value = "enabled"
-        elif argv[2] == "is-active":
-            value = active if argv[-1].endswith(".service") else "active"
-        elif argv[2] == "show":
-            unit = argv[3]
-            loaded = (units / unit).exists()
-            value = unit_properties(
-                unit,
-                units,
-                load="loaded" if loaded else "not-found",
-                active=active if unit.endswith(".service") and loaded else None,
-            )
-        else:
-            pytest.fail(f"inventory attempted a mutation: {argv}")
-        return fleet_update.CommandResult(argv, 0, value)
+    def cached_activity(request: Any, reply: Any) -> Any:
+        if request.member == "GetAll" and request.path.endswith("unit0"):
+            reply.body[0]["ActiveState"] = Variant("s", active)
+        return reply
 
-    monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
-    monkeypatch.setattr(self_update, "shutil_which", lambda binary: binary)
+    connections = private_retirement_manager(tmp_path, change=cached_activity)
+
+    def runner(argv: list[str], **kwargs: Any) -> Any:
+        pytest.fail(f"inventory attempted an ambient command: {argv}")
+
+    result = legacy_update_inventory.inventory_legacy_updates(home=tmp_path, runner=runner)[0]
+    assert result.present is True
+    assert result.preflag_trigger is None
+    assert result.in_flight is None
+    assert not result.inspection_complete
+    assert result.retirement_required and result.blocks_adoption
+    assert connections and all(bus.disconnected and bus.settled for bus in connections)
+    assert not any(
+        call.member in {"GetAll", "RefUnit", "Reload", "StopUnit", "StartUnit"}
+        for bus in connections for call in bus.calls
+    )
+    private_retirement_manager(tmp_path, loaded=False)
     result = legacy_update_inventory.inventory_legacy_updates(home=tmp_path, runner=runner)[0]
     assert result.preflag_trigger is True
     assert result.retirement_required
-    assert result.in_flight is (active != "inactive")
+    assert result.in_flight is False
+    assert result.inspection_complete
     assert result.blocks_adoption
     assert before == {path.name: path.read_bytes() for path in units.iterdir()}
 
@@ -604,30 +608,30 @@ def test_automatic_ownership_inventory_reports_old_trigger_and_inflight(
 def test_automatic_ownership_inventory_unavailable_is_blocker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    private_scheduler_manager: Any,
 ) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: None)
-    monkeypatch.setattr(self_update, "shutil_which", lambda binary: None)
+    connections = private_scheduler_manager(tmp_path, "fleet", unavailable=True)
     results = legacy_update_inventory.inventory_legacy_updates(home=tmp_path)
     assert all(item.blocks_adoption and item.in_flight is None for item in results)
+    assert all(not item.inspection_complete for item in results)
+    assert len(connections) == 2 and all(not bus.connected for bus in connections)
 
 
 def test_automatic_ownership_inventory_finds_manual_inflight_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    private_retirement_manager: Any,
 ) -> None:
-    from agent_machines import self_update_lock
-
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: None)
-    monkeypatch.setattr(self_update, "shutil_which", lambda binary: None)
-    monkeypatch.setattr(self_update_lock, "_pid_alive", lambda pid: True)
+    private_retirement_manager(tmp_path, "self", loaded=False)
+    pid = os.getpid()
     path = lock_path("sweep", tmp_path)
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"pid": 123, "started_at": "2026-01-01T00:00:00+00:00"}))
+    path.write_text(json.dumps({"pid": pid, "started_at": "2026-01-01T00:00:00+00:00"}))
     result = legacy_update_inventory.inventory_legacy_updates(home=tmp_path)[1]
     assert result.in_flight is True
-    assert result.lock_owner_pid == 123
+    assert result.lock_owner_pid == pid
     assert result.blocks_adoption
 
 
@@ -726,7 +730,11 @@ def test_automatic_ownership_invalid_policy_status_is_loud(
 def test_automatic_ownership_failed_retirement_keeps_unit_evidence(
     tmp_path: Path,
     tasks: Any,
+    private_retirement_manager: Any,
 ) -> None:
+    from dbus_fast import Message
+    from agent_machines.scheduler_retirement import RetirementPartialMutation
+
     units = tmp_path / ".config" / "systemd" / "user"
     units.mkdir(parents=True)
     name = tasks.TIER_SPECS["sweep"].task_name
@@ -734,20 +742,38 @@ def test_automatic_ownership_failed_retirement_keeps_unit_evidence(
     paths[0].write_text(tasks.render_linux_timer_unit("sweep"), encoding="utf-8")
     paths[1].write_text(tasks.render_linux_service_unit("sweep", home=tmp_path), encoding="utf-8")
     before = {path: path.read_bytes() for path in paths}
-    calls: list[list[str]] = []
 
-    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
-        calls.append(argv)
-        if argv[2] == "show":
-            return fleet_update.CommandResult(argv, 0, unit_properties(argv[3], units))
-        return fleet_update.CommandResult(argv, 1, "", "permission denied")
+    def deny_stop(request: Any, reply: Any) -> Any:
+        if request.member == "StopUnit":
+            denied = Message.new_error(
+                request, "org.freedesktop.DBus.Error.AccessDenied", "permission denied",
+            )
+            denied.sender = reply.sender
+            return denied
+        return reply
 
-    result = tasks.unregister_systemd_timer(
-        "sweep",
-        runner=runner,
-        resolve_binary=lambda name: name,
-        home=tmp_path,
+    connections = private_retirement_manager(
+        tmp_path, "self" if tasks is self_update_tasks else "fleet", change=deny_stop,
     )
-    assert result.returncode == 1
+
+    def runner(argv: list[str], **kwargs: Any) -> Any:
+        pytest.fail(f"retirement attempted an ambient command: {argv}")
+
+    with pytest.raises(RetirementPartialMutation, match="method-error") as raised:
+        tasks.unregister_systemd_timer(
+            "sweep",
+            runner=runner,
+            resolve_binary=lambda name: None,
+            home=tmp_path,
+        )
+    assert raised.value.changed
+    assert getattr(raised.value.__cause__, "error_name", None) == (
+        "org.freedesktop.DBus.Error.AccessDenied"
+    )
     assert all(path.read_bytes() == before[path] for path in paths)
-    assert sum(call[2] == "disable" for call in calls) == 1
+    assert sum(bus.stop_count for bus in connections) == 1
+    assert all(bus.disconnected and bus.settled and not bus.references for bus in connections)
+    assert not any(
+        call.member in {"DisableUnitFiles", "StartUnit"}
+        for bus in connections for call in bus.calls
+    )
