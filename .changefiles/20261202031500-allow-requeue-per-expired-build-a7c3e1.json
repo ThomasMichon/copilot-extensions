@@ -1,0 +1,9 @@
+{
+  "comment": "pr-watch requeue: consume expired requeues once per expired build, so a passed build that expires again on the same head can be requeued",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
