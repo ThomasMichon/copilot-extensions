@@ -98,7 +98,13 @@ function hotStop(environment) {
   if (override && (process.platform === "win32" ?
       !/^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/.test(override) :
       !isAbsolute(override))) return null;
-  const path = override || join(homedir(), ".copilot-extensions", "killSwitches", "pretool-killswitch.json");
+  const durable = environment.COPILOT_EXTENSIONS_DURABLE_HOME?.trim();
+  if (!override && durable && (process.platform === "win32" ?
+      !/^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/.test(durable) :
+      !isAbsolute(durable))) return null;
+  const path = override || (durable
+    ? join(durable, "killSwitches", "pretool-killswitch.json")
+    : join(homedir(), ".copilot-extensions", "killSwitches", "pretool-killswitch.json"));
   try {
     const value = JSON.parse(boundedFile(path, 16384));
     if (!object(value) || typeof value.active !== "boolean") return null;

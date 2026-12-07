@@ -127,7 +127,9 @@ function Get-AwPsmuxSideBySideRoot {
     # Agent-worktrees-owned home for versioned PSMux copies. Each version lives
     # in its own <root>\<version> directory, so a newer client can be installed
     # while an older provider still serves live sessions.
-    $userHome = if ($env:USERPROFILE) {
+    $userHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+        $env:AGENT_HOME
+    } elseif ($env:USERPROFILE) {
         $env:USERPROFILE
     } else {
         [Environment]::GetFolderPath('UserProfile')

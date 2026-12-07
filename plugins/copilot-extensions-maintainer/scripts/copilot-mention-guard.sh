@@ -620,8 +620,19 @@ ks_active() {
         esac
         [[ $p == /* ]] || return 1
     else
-        [[ -n $h ]] || return 1
-        p=$h/.copilot-extensions/killSwitches/pretool-killswitch.json
+        local durable=${COPILOT_EXTENSIONS_DURABLE_HOME:-}
+        durable=${durable#"${durable%%[![:space:]]*}"}
+        durable=${durable%"${durable##*[![:space:]]}"}
+        if [[ -n $durable ]]; then
+            case $durable in
+                '~'|'~/'*) [[ -n $h ]] || return 1; durable=$h${durable:1} ;;
+            esac
+            [[ $durable == /* ]] || return 1
+            p=$durable/killSwitches/pretool-killswitch.json
+        else
+            [[ -n $h ]] || return 1
+            p=$h/.copilot-extensions/killSwitches/pretool-killswitch.json
+        fi
     fi
     [[ -f $p && -r $p ]] || return 1
     read_file "$p" 16385

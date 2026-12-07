@@ -30,6 +30,12 @@ def state_file() -> Path:
         if not path.is_absolute():
             raise ValueError("PRETOOL_KILLSWITCH_STATE_FILE must be an absolute path")
         return path
+    durable_override = os.environ.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
+    if durable_override:
+        durable_path = Path(durable_override).expanduser()
+        if not durable_path.is_absolute():
+            raise ValueError("COPILOT_EXTENSIONS_DURABLE_HOME must be an absolute path")
+        return durable_path / "killSwitches" / "pretool-killswitch.json"
     return Path.home() / ".copilot-extensions" / "killSwitches" / "pretool-killswitch.json"
 
 
