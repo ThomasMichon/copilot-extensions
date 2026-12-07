@@ -350,3 +350,20 @@ def test_actual_consumer_retains_uncertain_preparation_close(launch, monkeypatch
     assert (error.process.native is not None) is created
     assert error._job_empty_confirmed
     assert launch.jobs[0].closed
+
+
+def test_creation_refusal_with_uncertain_job_close_settles_through_owned_job(launch, monkeypatch):
+    close = launch.kernel.CloseHandle
+    launch.kernel.deny_attribute = True
+    monkeypatch.setattr(launch.kernel, "CloseHandle", lambda handle: False if handle == 501 else close(handle))
+    monkeypatch.setattr(pt, "time", SimpleNamespace(monotonic=lambda: launch.clock[0]))
+    with pytest.raises(pt.ObservationCleanupError) as captured:
+        pt._spawn_observation(
+            ["git"], cwd=r"C:\fixture", env={}, deadline=110, command_deadline=105,
+        )
+    error = captured.value
+    assert error.process.native is None and not error.cleanup_resources
+    assert not error.job.closed and not error._job_empty_confirmed
+    assert not any(isinstance(event, tuple) and event[0] == "create" for event in launch.calls)
+    assert [error.try_settle() for _ in range(2)] == [True, True]
+    assert launch.calls.count("zero-job") == 1 and error.job.closed

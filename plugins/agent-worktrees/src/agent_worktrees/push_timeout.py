@@ -210,6 +210,13 @@ class ObservationCleanupError(subprocess.SubprocessError):
         if uncertain_resources:
             # An interrupted close may already have released a reusable handle.
             return False
+        if getattr(self.process, "native", True) is None:
+            # Creation was refused before procutil returned a native root, so the
+            # confirmed-empty owned Job is the only custody to settle.
+            if getattr(self.process, "readers", ()):
+                return False
+            self._settled = True
+            return True
         try:
             if hasattr(self.process, "begin_cleanup"):
                 self.process.begin_cleanup()

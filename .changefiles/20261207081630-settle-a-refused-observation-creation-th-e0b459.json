@@ -1,0 +1,9 @@
+{
+  "comment": "Settle a refused observation creation that never produced a native root once its owned Job is confirmed empty, instead of retaining project cleanup pending forever",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
