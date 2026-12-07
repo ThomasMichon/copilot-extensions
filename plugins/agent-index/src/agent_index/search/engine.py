@@ -7,7 +7,7 @@ engine clients.  For API search, see ``agent_index.server.app.search``.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from agent_index.store.source_layout import source_read
@@ -56,18 +56,16 @@ class SearchEngine:
         """Resolve FTS readiness without weakening source-read guards."""
         from agent_index.store.source_layout import SourceLayoutError
 
-        if self._store.fts_available:
-            return True
         domain = getattr(self._store, "_source_domain", None)
-        if domain is None:
-            return False
-        try:
-            content = (self._store._content
-                       if hasattr(self._store, "_content")
-                       else self._store)
-            return bool(domain.require_fts(content))
-        except SourceLayoutError:
-            return False
+        if domain is not None:
+            try:
+                content = (self._store._content
+                           if hasattr(self._store, "_content")
+                           else self._store)
+                return bool(domain.require_fts(content))
+            except SourceLayoutError:
+                return False
+        return bool(getattr(self._store, "fts_available", False))
 
     @source_read
     def search_detailed(
@@ -88,23 +86,23 @@ class SearchEngine:
         """Run an explicit search mode and report the actual execution quality."""
         from agent_index.engine.client import EngineUnavailableError
 
-        filter_kwargs = {
-            "source": source,
-            "language": language,
-            "file_path_glob": file_path_glob,
-            "repo": repo,
-            "labels": labels,
-            "camera": camera,
-            "voice": voice,
-        }
-
         if mode not in ("vector", "fts", "hybrid"):
             raise ValueError("invalid search mode")
 
         if mode == "fts":
             if not self._fts_available():
                 raise RuntimeError("FTS index is not available")
-            hits = self._store.fts_search(query, limit=limit, **filter_kwargs)
+            hits = self._store.fts_search(
+                query,
+                limit=limit,
+                source=source,
+                language=language,
+                file_path_glob=file_path_glob,
+                repo=repo,
+                labels=labels,
+                camera=camera,
+                voice=voice,
+            )
             return SearchExecution(
                 hits=hits,
                 mode="fts",
@@ -140,12 +138,19 @@ class SearchEngine:
                 raise EngineUnavailableError(
                     "No vector engines available for strict vector search"
                 )
+            candidate_limit = max(limit * 5, 50)
             result_lists = [
                 self._store.search(
                     model_id,
                     vector,
-                    limit=limit,
-                    **filter_kwargs,
+                    limit=candidate_limit,
+                    source=source,
+                    language=language,
+                    file_path_glob=file_path_glob,
+                    repo=repo,
+                    labels=labels,
+                    camera=camera,
+                    voice=voice,
                 )
                 for model_id, vector in vectors.items()
             ]
@@ -164,11 +169,17 @@ class SearchEngine:
 
         if not vectors:
             if fts_available and (unavailable or not target_models):
-                try:
-                    lexical = self._store.fts_search(query, limit=limit, **filter_kwargs)
-                except Exception:
-                    logger.warning("Lexical fallback failed", exc_info=True)
-                    lexical = []
+                lexical = self._store.fts_search(
+                    query,
+                    limit=limit,
+                    source=source,
+                    language=language,
+                    file_path_glob=file_path_glob,
+                    repo=repo,
+                    labels=labels,
+                    camera=camera,
+                    voice=voice,
+                )
                 return SearchExecution(
                     hits=lexical,
                     mode="fts_fallback",
@@ -184,22 +195,84 @@ class SearchEngine:
             )
 
         if fts_available:
-            hits = self._store.search_all(
-                vectors, query, limit=limit, **filter_kwargs,
-            )
-            actual_mode = "hybrid"
-            score_type = "rrf_normalized"
+            if len(vectors) == 1:
+                candidate_limit = max(limit * 5, 50)
+                fts_hits = self._store.fts_search(
+                    query,
+                    limit=candidate_limit,
+                    source=source,
+                    language=language,
+                    file_path_glob=file_path_glob,
+                    repo=repo,
+                    labels=labels,
+                    camera=camera,
+                    voice=voice,
+                )
+                if fts_hits:
+                    hits = self._store.search_all(
+                        vectors,
+                        query,
+                        limit=limit,
+                        source=source,
+                        language=language,
+                        file_path_glob=file_path_glob,
+                        repo=repo,
+                        labels=labels,
+                        camera=camera,
+                        voice=voice,
+                    )
+                    actual_mode = "hybrid"
+                    score_type = "rrf_normalized"
+                else:
+                    model_id, vector = next(iter(vectors.items()))
+                    hits = self._store.search(
+                        model_id,
+                        vector,
+                        limit=candidate_limit,
+                        source=source,
+                        language=language,
+                        file_path_glob=file_path_glob,
+                        repo=repo,
+                        labels=labels,
+                        camera=camera,
+                        voice=voice,
+                    )
+                    hits = self._merge_vector_results([hits], limit)
+                    actual_mode = "vector"
+                    score_type = "cosine"
+            else:
+                hits = self._store.search_all(
+                    vectors,
+                    query,
+                    limit=limit,
+                    source=source,
+                    language=language,
+                    file_path_glob=file_path_glob,
+                    repo=repo,
+                    labels=labels,
+                    camera=camera,
+                    voice=voice,
+                )
+                actual_mode = "hybrid"
+                score_type = "rrf_normalized"
             degraded = bool(unavailable)
             degradation_reason = (
                 "partial_engine_failure" if unavailable else None
             )
         else:
+            candidate_limit = max(limit * 5, 50)
             result_lists = [
                 self._store.search(
                     model_id,
                     vector,
-                    limit=limit,
-                    **filter_kwargs,
+                    limit=candidate_limit,
+                    source=source,
+                    language=language,
+                    file_path_glob=file_path_glob,
+                    repo=repo,
+                    labels=labels,
+                    camera=camera,
+                    voice=voice,
                 )
                 for model_id, vector in vectors.items()
             ]
@@ -229,17 +302,24 @@ class SearchEngine:
         limit: int,
     ) -> list[SearchResult]:
         """Merge multi-model vector lists without introducing FTS."""
-        seen: set[str] = set()
-        merged: list[SearchResult] = []
+        by_id: dict[str, SearchResult] = {}
         for results in result_lists:
             for result in results:
-                if result.chunk_id in seen:
-                    continue
-                seen.add(result.chunk_id)
-                merged.append(result)
-                if len(merged) >= limit:
-                    return merged
-        return merged
+                prior = by_id.get(result.chunk_id)
+                if prior is None or result.score > prior.score:
+                    by_id[result.chunk_id] = result
+        ranked = sorted(by_id.values(), key=lambda result: result.score, reverse=True)
+        if not ranked:
+            return []
+        max_score = ranked[0].score
+        if max_score <= 0:
+            normalized = ranked
+        else:
+            normalized = [
+                replace(result, score=result.score / max_score)
+                for result in ranked
+            ]
+        return normalized[:limit]
 
     def search(
         self,
