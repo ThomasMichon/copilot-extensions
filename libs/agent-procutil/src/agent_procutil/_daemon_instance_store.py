@@ -276,8 +276,8 @@ def _read(path: Path) -> dict[str, str]:
 
 
 def _write(path: Path, record: dict[str, str], *, deadline: float | None = None) -> None:
-    remaining = _remaining(deadline)
-    options = {} if remaining is None else {"sharing_wait": remaining}
+    _remaining(deadline)
+    options = {} if deadline is None else {"remaining": lambda: _remaining(deadline)}
     write_record(
         path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private, **options,
     )
@@ -965,11 +965,17 @@ def _read_cursor(root: Path, runtime_root: str | os.PathLike[str] | None = None)
 
 
 def _write_cursor(
-    root: Path, key: str, runtime_root: str | os.PathLike[str] | None = None,
+    root: Path, key: str, runtime_root: str | os.PathLike[str] | None = None, *,
+    deadline: float | None = None,
 ) -> None:
+    # The cursor records progress already made, so publish it even after the
+    # reconciliation deadline, but never spend sharing retries past it.
+    options = {} if deadline is None else {
+        "remaining": lambda: max(0.0, deadline - _monotonic_clock()),
+    }
     write_cursor(
         _cursor_path(root, runtime_root), key, plain=_plain, header=_CURSOR_HEADER,
-        open_private=open_private,
+        open_private=open_private, **options,
     )
 
 

@@ -160,7 +160,7 @@ def test_record_write_caps_the_staging_wait_to_the_lifecycle_deadline(
 
     monkeypatch.setattr(record_io, "_replace_snapshot", held)
     started = store._monotonic_clock()
-    with pytest.raises(PermissionError):
+    with pytest.raises(TimeoutError):
         store._write(path, {**record, "state": "cleaning"}, deadline=started + .1)
     assert store._monotonic_clock() - started < 1
     assert store._read(path) == record
@@ -168,3 +168,48 @@ def test_record_write_caps_the_staging_wait_to_the_lifecycle_deadline(
         store._write(path, {**record, "state": "cleaning"}, deadline=store._monotonic_clock())
     assert store._read(path) == record
     assert not list(tmp_path.glob("*.pending"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="actual Windows staging sharing")
+def test_record_write_refuses_publication_when_the_holder_releases_after_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "a" * 32
+    path = tmp_path / (key + ".instance")
+    record = {"schema": "1", "instance_id": key, "state": "reserved"}
+    store._write(path, record)
+    clock = [store._monotonic_clock()]
+    monkeypatch.setattr(store, "_monotonic_clock", lambda: clock[0])
+    replace = record_io._replace_snapshot
+
+    def slow_staging(staging: Path, target: Path, **options: object) -> None:
+        clock[0] += 10  # staging and fsync consumed the whole budget
+        replace(staging, target, **options)
+
+    monkeypatch.setattr(record_io, "_replace_snapshot", slow_staging)
+    with pytest.raises(TimeoutError):
+        store._write(path, {**record, "state": "cleaning"}, deadline=clock[0] + 5)
+    assert store._read(path) == record
+    assert not list(tmp_path.glob("*.pending"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="actual Windows staging sharing")
+def test_cursor_write_does_not_retry_past_the_reconciliation_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store._write_cursor(tmp_path, "a" * 32)
+    replace = record_io._replace_snapshot
+
+    def held(staging: Path, target: Path, **options: object) -> None:
+        with staging.open("rb"):
+            replace(staging, target, **options)
+
+    monkeypatch.setattr(record_io, "_replace_snapshot", held)
+    started = store._monotonic_clock()
+    with pytest.raises(PermissionError):
+        store._write_cursor(tmp_path, "b" * 32, deadline=started)
+    assert store._monotonic_clock() - started < .5
+    assert store._read_cursor(tmp_path) == "a" * 32
+    monkeypatch.setattr(record_io, "_replace_snapshot", replace)
+    store._write_cursor(tmp_path, "b" * 32, deadline=started)
+    assert store._read_cursor(tmp_path) == "b" * 32

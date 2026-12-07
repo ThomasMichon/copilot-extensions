@@ -30,7 +30,8 @@ class _Store(Protocol):
     def _inventory_paths(self, root: Path) -> Iterator[Path]: ...
     def _read_cursor(self, root: Path, runtime_root: str | os.PathLike[str] | None) -> str: ...
     def _write_cursor(
-        self, root: Path, key: str, runtime_root: str | os.PathLike[str] | None,
+        self, root: Path, key: str, runtime_root: str | os.PathLike[str] | None, *,
+        deadline: float | None = None,
     ) -> None: ...
     def _file_lock(
         self, path: Path, *, guard: _CustodyLock, nonblocking: bool,
@@ -136,7 +137,7 @@ def reconcile(
                 results.append(store.cleanup(DaemonInstanceReceipt(path.stem, registry), **options))
         finally:
             if visited is not None and visited != cursor:
-                store._write_cursor(registry, visited, runtime_root)
+                store._write_cursor(registry, visited, runtime_root, deadline=deadline)
     return results
 
 def confirm_tree_settled(store: _Store, path: Path, record: dict[str, str]) -> bool:
