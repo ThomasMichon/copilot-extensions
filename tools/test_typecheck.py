@@ -959,6 +959,33 @@ def test_manifest_refuses_invalid_import_roots(tmp_path: Path, field: str, roots
         typecheck.load_projects(tmp_path)
 
 
+@pytest.mark.parametrize("released", [False, True])
+def test_manifest_tolerates_only_release_scope_omitted_import_roots(tmp_path: Path, released: bool) -> None:
+    """A promoted tree lacks Dev-only test roots; only that omission is accepted at load."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "sample.py").write_text("value: int = 1\n", encoding="utf-8")
+    (tmp_path / "tools/promotion-release-scope.json").write_text(json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope/v1",
+        "release_roots": ["tools", "plugins"],
+        "excluded": {} if released else {"plugins/sample/tests": "Dev-only tests"},
+    }), encoding="utf-8")
+    (tmp_path / "tools/typecheck-projects.json").write_text(json.dumps({
+        "version": 1, "python_version": "3.10", "platforms": ["linux"],
+        "requirements": "requirements.txt", "projects": [{
+            "name": "sample", "include": ["sample.py"], "exclude": [], "level": "pending",
+            "import_roots": ["plugins/sample/tests/native"],
+        }],
+    }), encoding="utf-8")
+    if released:
+        with pytest.raises(typecheck.TypecheckError, match="Import input is missing"):
+            typecheck.load_projects(tmp_path)
+        return
+    item, = typecheck.load_projects(tmp_path)
+    assert item.import_roots == ("plugins/sample/tests/native",)
+    with pytest.raises(typecheck.TypecheckError, match="Import input is missing"):
+        typecheck._import_directory(tmp_path, "plugins/sample/tests/native")
+
+
 @pytest.mark.parametrize("location", ["repository", "directory"])
 def test_import_roots_refuse_native_path_list_separators(
     tmp_path: Path, location: str,

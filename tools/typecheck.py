@@ -155,7 +155,7 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
             _relative(path) for path in _strings(row.get("import_roots", []), "import_roots", allow_empty=True)
         )
         for path in import_roots:
-            _import_directory(root, path)
+            _import_directory(root, path, declared=True)
         program_rows = row.get("program_roots", [])
         if not isinstance(program_rows, list):
             raise TypecheckError("program_roots must be a list of independent programs")
@@ -165,11 +165,9 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
             if set(program) != {"root", "import_roots"} or not isinstance(program["root"], str):
                 raise TypecheckError("Invalid independent program fields")
             directory = _relative(program["root"])
-            program_imports = tuple(_relative(path) for path in _strings(
-                program["import_roots"], "program import_roots",
-            ))
+            program_imports = tuple(_relative(path) for path in _strings(program["import_roots"], "program import_roots"))
             for path in (directory, *program_imports):
-                _import_directory(root, path)
+                _import_directory(root, path, declared=True)
             if any(path != directory and not path.startswith(directory + "/") for path in program_imports):
                 raise TypecheckError("Independent program imports must stay within its root")
             program_roots.append(Program(directory, program_imports))
@@ -187,16 +185,18 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
     return tuple(projects)
 
 
-def _import_directory(root: Path, relative: str) -> Path:
+def _import_directory(root: Path, relative: str, *, declared: bool = False) -> Path:
+    if declared and not os.path.lexists(root / relative):
+        from tools.promotion_release_scope import omits  # lazy: copied checker closures may omit it
+        if omits(root, relative):
+            return root / relative  # a promoted tree omits release-excluded Dev-only roots; checked projects revalidate
     _import_identity(root, directory=True)
     directory = root
     for part in _relative(relative).split("/"):
         directory /= part
         _import_identity(directory, directory=True)
     if os.pathsep in str(directory.absolute()):
-        raise TypecheckError(
-            f"Import root contains the native path-list separator: {directory}"
-        )
+        raise TypecheckError(f"Import root contains the native path-list separator: {directory}")
     return directory
 
 
