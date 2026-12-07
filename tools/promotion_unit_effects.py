@@ -186,6 +186,12 @@ class UnitRun(CoveragePlugin):
                     path = canonical_path(cache_source)
                 except ValueError:
                     self.refuse("unattributable Python bytecode")
+                if (
+                    self.sources is None and not path.is_file()
+                    and canonical_path(name).is_relative_to(self.root) and Path(name).is_file()
+                ):
+                    # Derived evidence records sources, so bytecode without one is unobservable.
+                    self.refuse("sourceless repository bytecode")
             # Failed or pseudo-path opens (for example "<unknown>") read nothing.
             if not writing and path.is_relative_to(self.root) and path.is_file():
                 self.opened_files.add(path.relative_to(self.root).as_posix())

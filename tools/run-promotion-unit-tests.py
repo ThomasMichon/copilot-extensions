@@ -11,7 +11,6 @@ import importlib.machinery
 import json
 import os
 import py_compile
-import subprocess
 import sys
 import tempfile
 import threading
@@ -30,6 +29,8 @@ from promotion_unit_contract import (
     verify_observations, verify_sources, windows_native_manifest,
 )
 from promotion_unit_effects import UnitRun
+# Inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE must not redirect checkout identity.
+from validate_materialized_candidate import _git
 import promotion_commit_units as derived_units
 from promotion_unit_packet import verify_packet
 from promotion_release_helpers import verify_helper_contract
@@ -59,12 +60,6 @@ def prepare_source_bytecode(root: Path, sources: dict[str, Any], temporary: Path
                     str(root / name), doraise=True,
                     invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
                 )
-
-
-def _git(root: Path, *arguments: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(root), *arguments], check=True, capture_output=True, text=True,
-    ).stdout.strip()
 
 
 def derived_checkouts(args: argparse.Namespace) -> frozenset[str]:

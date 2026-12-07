@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 from importlib.machinery import ModuleSpec
 from pathlib import Path
@@ -297,6 +298,43 @@ def test_observation_without_inventory_records_reads_and_collects_the_directory(
     assert run.effects == []
     with pytest.raises(UnitEvidenceError, match="either an admitted inventory or test files"):
         UnitRun(cast(Any, None), root, None, tmp_path, nodes=[tests[0] + "::test_case"], test_files=tests)
+
+
+def test_sourceless_repository_bytecode_is_refused_in_derived_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The unit runner's cache prefix contains tmp_path; keep this checkout outside it.
+    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "prefix"))
+    root = tmp_path / "root"
+    run = UnitRun(cast(Any, None), root, None, tmp_path / "temporary", test_files=_tests(root, "test_alpha.py"))
+    cached = root / "pkg" / "__pycache__" / f"mod.{sys.implementation.cache_tag}.pyc"
+    _write(root, cached.relative_to(root).as_posix(), b"")
+    run.active = True
+    with pytest.raises(UnitEvidenceError, match="sourceless repository bytecode"):
+        run.audit("open", (str(cached), "r", 0))
+    _write(root, "pkg/mod.py", b"VALUE = 1\n")
+    run.audit("open", (str(cached), "r", 0))
+    assert run.opened_sources == {"pkg/mod.py"}
+
+
+def test_runner_git_ignores_inherited_repository_selectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner_spec = importlib.util.spec_from_file_location(
+        "promotion_commit_units_runner", Path(__file__).resolve().parents[1] / "run-promotion-unit-tests.py",
+    )
+    assert runner_spec is not None and runner_spec.loader is not None
+    runner: Any = importlib.util.module_from_spec(runner_spec)
+    runner_spec.loader.exec_module(runner)
+    environments: list[dict[str, str]] = []
+
+    def run(arguments: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        environments.append(options["env"])
+        return subprocess.CompletedProcess(arguments, 0, DEV + "\n", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for selector in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.setenv(selector, "/elsewhere")
+    assert runner._git(Path("/checkout"), "rev-parse", "HEAD") == DEV
+    assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} & set(environments[0])
 
 
 def test_repository_extension_modules_are_refused_before_loading(tmp_path: Path) -> None:
