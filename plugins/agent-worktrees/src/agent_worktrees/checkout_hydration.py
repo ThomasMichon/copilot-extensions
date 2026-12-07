@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 
 from machine_transport import detect_platform
 
@@ -611,6 +611,19 @@ def dehydrate(
             "schema": SCHEMA, "worktree_id": worktree_id, "state": catalog.STATE_DEHYDRATED,
             "complete": True, "catalog": str(entry_path), "branch": git["branch"], "head": git["head"],
         }
+
+
+def _abandon_removal(
+    worktree_id: str, record: Any, anchor: Path, entry_path: Path, entry: dict[str, Any], stderr: str,
+    *, ledger: Path,
+) -> NoReturn:
+    """A failed removal may have deleted some files: let reconciliation decide.
+
+    Only a complete, clean checkout at the snapshot HEAD rolls back (catalog
+    retired); anything else stays a hold with the catalog retained.
+    """
+    report = _reconcile_locked(worktree_id, record, anchor, entry_path, entry, ledger=ledger)
+    raise HydrationRefused("remove-failed", f"git worktree remove refused: {stderr.strip()}", report=report)
 
 
 def rehydrate(worktree_id: str, config: Any) -> dict[str, Any]:
