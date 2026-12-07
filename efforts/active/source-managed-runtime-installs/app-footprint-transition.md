@@ -672,13 +672,15 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
 5. **Drain writers.** Stopping services does not stop CLI commands already
    holding app state: Worktrees' `run` keeps its owner state across its child
    process and saves it afterward, and a standby notice cannot pause an
-   in-flight command. While the maintenance record is present, each app's
-   state-changing commands refuse to start (read-only commands still run),
-   and every state-changing command records a writer lease (its process
-   identity) for as long as it holds state. Apply waits a bounded time for
-   live leases to end; a writer that outlives the wait, such as a `run`
-   hosting a long child, makes apply stop before copying and report the
-   writer, with nothing changed.
+   in-flight command. While maintenance is active, meaning the
+   install-contract marker `~/.copilot-extensions/maintenance` exists (a
+   completion notice left in `maintenance.json` after release does not
+   count), each app's state-changing commands refuse to start (read-only
+   commands still run), and every state-changing command records a writer
+   lease (its process identity) for as long as it holds state. Apply waits a
+   bounded time for live leases to end; a writer that outlives the wait, such
+   as a `run` hosting a long child, makes apply stop before copying and
+   report the writer, with nothing changed.
 6. **Copy** durable state legacy to new: an online backup for each database
    and a hash for each file, with every pair recorded in a journal under the
    suite root. Legacy files stay in place, unchanged.
@@ -721,15 +723,16 @@ update performs it.
 - [ ] The selector's protected-connectivity exception keeps the SSH carriers
   on legacy; their own non-disruptive migration (held stream and fresh
   connection, legacy->new and new->legacy, relay-backed included) follows.
-- [ ] State-changing app commands refuse to start under the maintenance
-  record and hold a writer lease while they hold state.
+- [ ] State-changing app commands refuse to start while the maintenance
+  marker exists and hold a writer lease while they hold state.
 - [ ] `footprint migrate` with plan, apply, rollback, journal and the combined
   maintenance record, tested in isolated roots with a legacy->new->legacy
   state round trip that includes the agent-worktrees registries and project
   state roots, a check that the completion notice resumes standby
-  sessions after both apply and rollback, and a held-writer case in each
-  direction: a state-changing command held open across apply and across
-  rollback either finishes before the copy or stops it, and no write is
-  lost.
+  sessions after both apply and rollback, a state-changing command that
+  succeeds after each release while the completion notice remains, and a
+  held-writer case in each direction: a state-changing command held open
+  across apply and across rollback either finishes before the copy or stops
+  it, and no write is lost.
 - [ ] Dogfood: apply, use, rollback drill, re-apply, soak.
 - [ ] Fleet migration.
