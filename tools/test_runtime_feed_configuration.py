@@ -131,6 +131,35 @@ def test_native_tls_keeps_deadline_failure_distinct_from_invalid_ca() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
+def test_native_tls_materializes_hashed_platform_directory_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Some Linux interpreters expose platform roots only as an OpenSSL capath,
+    # which loads lazily and would leave the worker's trust record empty.
+    from installer_native_feed import _tls
+
+    directory = tmp_path / "certs"
+    directory.mkdir()
+    shutil.copyfile(CERTIFICATE, directory / "0123abcd.0")
+    (directory / "README").write_text("not a certificate", encoding="utf-8")
+    (directory / "89abcdef.0").write_text("not a certificate", encoding="ascii")
+    paths = ssl.DefaultVerifyPaths(
+        None, None, "SSL_CERT_FILE", str(tmp_path / "missing.pem"), "SSL_CERT_DIR", str(directory),
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    context = _tls(
+        {"allow_insecure_host": "[]", "system_certs": "true"}, environment={},
+        deadline=time.monotonic() + 10,
+    )
+    expected = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    expected.load_verify_locations(cafile=str(CERTIFICATE))
+    selected = expected.get_ca_certs(binary_form=True)
+    assert selected
+    assert set(selected) == set(context.get_ca_certs(binary_form=True))
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
 def test_native_tls_refuses_unprojected_certificate_directory(tmp_path: Path) -> None:
     from installer_native_feed import _tls
 
