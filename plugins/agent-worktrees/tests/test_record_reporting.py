@@ -229,3 +229,35 @@ def test_reporter_lookup_is_reused_only_inside_a_config_cache_scope(
     session.invalidate()
     with session.scope():
         assert record_reporting.current_context("project").execution_machine == "second"
+
+
+def test_local_context_reuses_directory_resolution_inside_config_cache_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.config_cache import ConfigCacheSession
+
+    proj_dir = tmp_path / ".project"
+    wt_dir = proj_dir / "worktrees"
+    wt_dir.mkdir(parents=True)
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: proj_dir)
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    monkeypatch.setattr(record_reporting, "configured_repository_paths", lambda project: {"project": tmp_path})
+    monkeypatch.setattr(cfg.socket, "gethostname", lambda: "observed-host")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
+
+    calls = 0
+    real_resolve = record_reporting._resolve_dir
+
+    def counted_resolve(path: Path) -> Path:
+        nonlocal calls
+        calls += 1
+        return real_resolve(path)
+
+    monkeypatch.setattr(record_reporting, "_resolve_dir", counted_resolve)
+    session = ConfigCacheSession(ttl=None)
+    with session.scope():
+        for index in range(5):
+            record_reporting.local_context(wt_dir / f"wt-{index}.yaml", "project")
+    assert calls == 1
+    record_reporting.local_context(wt_dir / "wt-outside.yaml", "project")
+    assert calls == 2

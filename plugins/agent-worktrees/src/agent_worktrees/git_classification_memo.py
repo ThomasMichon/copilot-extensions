@@ -54,8 +54,11 @@ MAX_ENTRIES = 4096
 MAX_AGE_SECONDS = 600.0
 #: Backoff window after a capped ``git cherry`` timeout inside display sweeps.
 CHERRY_BACKOFF_SECONDS = 300.0
+#: Backoff window after a timed-out ``git fetch`` inside background status sweeps.
+FETCH_BACKOFF_SECONDS = 300.0
 
 Key = tuple[Any, ...]
+FetchKey = tuple[str, str, str]
 
 _MEMOIZABLE = frozenset({
     WorktreeState.COMPLETED, WorktreeState.UNUSED, WorktreeState.WIP, WorktreeState.DIRTY,
@@ -78,6 +81,7 @@ _CONFIG_ENV = frozenset({
 _lock = threading.Lock()
 _entries: collections.OrderedDict[Key, tuple[float, WorktreeStateInfo]] = collections.OrderedDict()
 _cherry_backoff: collections.OrderedDict[Key, float] = collections.OrderedDict()
+_fetch_backoff: collections.OrderedDict[FetchKey, float] = collections.OrderedDict()
 
 
 @dataclasses.dataclass
@@ -91,6 +95,24 @@ class Verdict:
 _VERDICT: contextvars.ContextVar[Verdict | None] = contextvars.ContextVar(
     "classification_reuse_verdict", default=None,
 )
+_FETCH_BACKOFF_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fetch_backoff_active", default=False,
+)
+
+
+@contextlib.contextmanager
+def fetch_backoff_scope() -> Iterator[None]:
+    """Allow timed-out ``git fetch`` probes to back off inside background sweeps."""
+    token = _FETCH_BACKOFF_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _FETCH_BACKOFF_ACTIVE.reset(token)
+
+
+def fetch_backoff_active() -> bool:
+    """Whether the current execution scope admits ``git fetch`` timeout backoff."""
+    return _FETCH_BACKOFF_ACTIVE.get()
 
 
 def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
@@ -240,10 +262,48 @@ def clear_cherry_backoff(worktree_path: str | None = None) -> None:
             _cherry_backoff.pop(key_entry, None)
 
 
+def note_fetch_timeout(fetch_key: FetchKey | None) -> None:
+    """Record a ``git fetch`` timeout so background status sweeps back off."""
+    if fetch_key is None:
+        return
+    with _lock:
+        _fetch_backoff[fetch_key] = time.monotonic()
+        _fetch_backoff.move_to_end(fetch_key)
+        while len(_fetch_backoff) > MAX_ENTRIES:
+            _fetch_backoff.popitem(last=False)
+
+
+def fetch_backed_off(fetch_key: FetchKey | None) -> bool:
+    """Whether ``fetch_key`` recently timed out a ``git fetch`` probe."""
+    if fetch_key is None:
+        return False
+    now = time.monotonic()
+    with _lock:
+        recorded = _fetch_backoff.get(fetch_key)
+        if recorded is None:
+            return False
+        if now - recorded >= FETCH_BACKOFF_SECONDS:
+            del _fetch_backoff[fetch_key]
+            return False
+        _fetch_backoff.move_to_end(fetch_key)
+        return True
+
+
+def clear_fetch_backoff(worktree_path: str | None = None) -> None:
+    """Forget fetch timeout backoff globally or for one explicitly refreshed checkout."""
+    with _lock:
+        if worktree_path is None:
+            _fetch_backoff.clear()
+            return
+        for key_entry in [entry for entry in _fetch_backoff if entry and entry[0] == worktree_path]:
+            _fetch_backoff.pop(key_entry, None)
+
+
 def clear() -> None:
     with _lock:
         _entries.clear()
         _cherry_backoff.clear()
+        _fetch_backoff.clear()
     _cached_packed_refs.cache_clear()
 
 
