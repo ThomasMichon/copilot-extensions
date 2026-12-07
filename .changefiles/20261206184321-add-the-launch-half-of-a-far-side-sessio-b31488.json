@@ -1,0 +1,9 @@
+{
+  "comment": "Add the launch half of a far-side Session Host for machine-mesh SSH targets. build_ssh_spawner accepts only POSIX mesh targets (far_side_ssh_supported) and keeps the Host bundle and logs in a per-user 0700 directory under the remote home. MeshSshSpawner refuses to launch unless the earlier Host for the session is provably dead or never published an authority (an unreachable machine, drifted destination or unparseable probe keeps ownership as cleanup-pending), reuses a far-side bundle only when its size and SHA-256 match, and raises preflight, launch and ready-timeout errors without far-side output or the Host log. The base spawner gains overridable seams for bundle shipping, failure detail and diagnostic redaction; CodeSpace and container launches are unchanged. Session start does not call it yet.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

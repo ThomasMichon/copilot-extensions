@@ -305,9 +305,14 @@ class CodeSpaceSpawner:
     to rebuild it from the host index alone after a frontend restart.
 
     Boundary-agnostic given a :class:`RemoteTransport`; named for its first
-    consumer (CodeSpaces). The mesh ``SshSpawner`` is the same class with an
-    ssh-manager-backed transport.
+    consumer (CodeSpaces). The mesh SSH spawner
+    (:class:`~.ssh_spawner.MeshSshSpawner`) subclasses it through the
+    diagnostic and bundle seams below.
     """
+
+    #: Opt-in for boundaries whose ssh diagnostics must stay out of logs and
+    #: errors: forwards and relays then log and raise value-free.
+    redact_ssh_diagnostics: bool = False
 
     def __init__(
         self,
@@ -342,6 +347,16 @@ class CodeSpaceSpawner:
     def transport(self) -> RemoteTransport:
         """Remote execution seam used by shared pre-launch policy."""
         return self._transport
+
+    async def _ensure_bundle(self, local_path: str, remote_path: str) -> None:
+        """Make sure the far side holds the content-hashed host bundle."""
+        # Cache by content hash: only ship when the far side lacks this bundle.
+        if not await self._transport.path_exists(remote_path):
+            await self._transport.push_file(local_path, remote_path)
+
+    def _remote_failure_detail(self, rc: int, out: str, err: str) -> str:
+        """Describe a failed far-side command in an error message."""
+        return f"(rc={rc}): {err or out}"
 
     async def _run_provision(self, command: str | None, *, prelude: str | None = None) -> None:
         if not command:
@@ -397,9 +412,7 @@ class CodeSpaceSpawner:
         nonce = new_nonce()
         bundle_path, _sha = await asyncio.to_thread(build_session_host_bundle)
         remote_bundle = f"{self._remote_dir}/{bundle_path.name}"
-        # Cache by content hash: only ship when the far side lacks this bundle.
-        if not await self._transport.path_exists(remote_bundle):
-            await self._transport.push_file(str(bundle_path), remote_bundle)
+        await self._ensure_bundle(str(bundle_path), remote_bundle)
 
         # Select support from the actual receiving artifact before provisioning
         # or launching a child, not from the controller's package version.
@@ -410,7 +423,7 @@ class CodeSpaceSpawner:
         if preflight_rc != 0:
             raise RuntimeError(
                 "remote Session Host bundle preflight failed "
-                f"(rc={preflight_rc}): {preflight_err or preflight_out}"
+                + self._remote_failure_detail(preflight_rc, preflight_out, preflight_err)
             )
         try:
             support = json.loads(preflight_out)
@@ -458,6 +471,7 @@ class CodeSpaceSpawner:
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
             host_port_resolver=lambda: get_live_relay_port() or 0,
             reconnect_gate=getattr(self._transport, "reconnect_allowed", None),
+            redact_diagnostics=self.redact_ssh_diagnostics,
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse)
         if self.prepare_child is not None or hooks:
@@ -487,7 +501,8 @@ class CodeSpaceSpawner:
             )
             if rc != 0:
                 raise RuntimeError(
-                    f"remote Session Host launch failed (rc={rc}): {err or out}"
+                    "remote Session Host launch failed "
+                    + self._remote_failure_detail(rc, out, err)
                 )
             state = await self._poll_state(
                 state_remote,
@@ -505,7 +520,11 @@ class CodeSpaceSpawner:
 
         # Transport reverse-forwards (the credential relay) get dedicated supervisors so a
         # detached Host keeps a relay; a CodeSpace one never reconnects to a stopped box.
-        forward = LocalForward(config, remote_port)
+        forward = (
+            LocalForward(config, remote_port, redact_diagnostics=True)
+            if self.redact_ssh_diagnostics
+            else LocalForward(config, remote_port)
+        )
         try:
             local_port = await forward.establish()
         except BaseException as exc:
@@ -549,9 +568,10 @@ class CodeSpaceSpawner:
                         f"startup for session {session_id}"
                     ) from exc
                 log.warning(
-                    "Credential relay supervisor failed to start for "
-                    "session %s (boundary=%s); continuing auth-light",
-                    session_id, self.boundary, exc_info=True,
+                    "Credential relay supervisor failed to start for session %s "
+                    "(boundary=%s, stage=start, %s); continuing auth-light",
+                    session_id, self.boundary, type(exc).__name__,
+                    exc_info=not self.redact_ssh_diagnostics,
                 )
                 continue
             started_relays.append(relay)

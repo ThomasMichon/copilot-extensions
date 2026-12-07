@@ -1717,6 +1717,36 @@ bridge treats such a record.
   `container`, `ssh` or `unrecognized`), never the recorded value. CodeSpace
   and container endpoints keep their tracebacks.
 
+### Launching a mesh SSH Session Host
+
+`build_ssh_spawner` (`session_host/ssh_spawner.py`) builds the launch half for
+a target that `far_side_ssh_supported` accepts: a POSIX shell, a valid host
+alias, not elevated and no CodeSpace or container. Session start does not call
+it yet; recovery of a launched mesh Host is a later change.
+
+- **Per-user directory.** The bundle and Host logs live under
+  `$HOME/.cache/agent-bridge/session-host` (mode `0700`), resolved over SSH,
+  rather than a shared temporary directory where another account's files
+  could collide or be read.
+- **Refuse unless provably dead.** Before it launches, `MeshSshSpawner`
+  inspects the earlier Host read-only (`ssh_probe.py`). An unreachable
+  machine, a drifted destination, unparseable output or a Host that may still
+  run raises `RemoteSpawnCleanupPendingError`, so the caller keeps the
+  session's ownership. For an indexed launch (`expect_record`), a missing
+  authority file is accepted only once the recorded PIDs are provably gone.
+- **Verified bundle.** A bundle already on the far side is reused only when
+  its size and SHA-256 match the local one.
+- **Value-free errors.** Preflight and launch errors carry the exit status and
+  whether stderr was present, never far-side output. The ready poll reads only
+  the state file, never the Host log. Forward and relay failures follow the
+  redacted policy above. Launch-time relay serving probes run over the mesh
+  transport, whose errors never chain far-side detail. The base spawner exposes these as overridable seams
+  (`redact_ssh_diagnostics`, `_ensure_bundle`, `_remote_failure_detail`), so
+  CodeSpace and container launches keep their existing diagnostics.
+- **Inherited stop.** Cleanup of a launch that failed after the Host started
+  uses the Host-owned verified stop (`remote_stop.py`); the bridge sends no
+  signal of its own.
+
 ## Ordinary native startup admission receipts
 
 HTTP protocol 45 adds an opt-in keyed native prompt endpoint and a receipt-only
