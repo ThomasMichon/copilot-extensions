@@ -902,7 +902,11 @@ detach children from their caller or change credential stdin/output handling.
 - `agent-vault diagnostics` reports the running service's resident memory, Python
   runtime and garbage-collector counts, and cumulative per-action request
   totals without starting a service. The service keeps no request history: the
-  action label set is bounded and no request values are retained. For memory
+  action label set is bounded, only known built-in or registered extension
+  action names are kept (anything else counts as `(unrecognized)`), and no
+  request values are retained. The CLI first checks that the running service
+  advertises `diagnostics_versions` in its health-only ping and refuses an
+  older service without sending the request. For memory
   growth, run `--op trace-start` (optionally `--frames N`), then repeated
   `--op trace-snapshot --top N` to see allocation sites that grew since the
   previous snapshot, and `--op trace-stop` when done because tracing adds

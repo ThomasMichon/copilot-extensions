@@ -15,17 +15,37 @@ import tracemalloc
 from pathlib import Path
 from typing import Any
 
+DIAGNOSTICS_VERSION = 1
 MAX_LABELS = 64
-MAX_LABEL_LENGTH = 48
 OVERFLOW_LABEL = "(other)"
+UNRECOGNIZED_LABEL = "(unrecognized)"
 MAX_TRACE_FRAMES = 25
 DEFAULT_TOP = 20
 MAX_TOP = 100
 OPERATIONS = ("status", "trace-start", "trace-snapshot", "trace-stop", "trim")
+BUILTIN_ACTIONS = frozenset({
+    "ping", "stop", "handoff-export", "git-credential", "seal", "unseal", "kek-list",
+    "set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
+    "cache-observation", "diagnostics", "export-key-nonactivating", "import-key-create-only",
+    "cache-maintenance", "get", "has", "lock", "unlock", "search", "add", "import-key",
+    "export-key", "list", "ls", "show", "set-username", "remove", "rm", "move", "mv", "copy", "cp",
+})
 
 
-def _label(value: object) -> str:
-    return value[:MAX_LABEL_LENGTH] if isinstance(value, str) and value else "?"
+def _label(action: object) -> str:
+    """Name a known action; never retain caller-supplied text that names nothing."""
+    if not isinstance(action, str) or not action:
+        return UNRECOGNIZED_LABEL
+    if action in BUILTIN_ACTIONS:
+        return action
+    try:
+        from .extensions import get_registry
+
+        if get_registry().action(action) is not None:
+            return action
+    except Exception:  # noqa: BLE001 -- a broken registry must not break request accounting
+        pass
+    return UNRECOGNIZED_LABEL
 
 
 class RequestCounters:
@@ -61,22 +81,26 @@ class RequestCounters:
         }
 
 
-def _windows_memory() -> dict[str, int]:
-    class Counters(ctypes.Structure):
-        _fields_ = [
-            ("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
-            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
-            ("PrivateUsage", ctypes.c_size_t),
-        ]
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong),
+        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
 
-    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+
+def _kernel32() -> Any:
+    return getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+
+
+def _windows_memory(kernel32: Any) -> dict[str, int]:
     kernel32.GetCurrentProcess.restype = ctypes.c_void_p
     kernel32.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
-    counters = Counters()
-    counters.cb = ctypes.sizeof(Counters)
+    counters = _ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(_ProcessMemoryCounters)
     if not kernel32.K32GetProcessMemoryInfo(
         kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb,
     ):
@@ -93,11 +117,13 @@ _PROC_STATUS_FIELDS = {
 }
 
 
-def process_memory(status_path: Path = Path("/proc/self/status")) -> dict[str, int]:
+def process_memory(
+    status_path: Path = Path("/proc/self/status"), platform: str | None = None,
+) -> dict[str, int]:
     """Best-effort resident, peak and anonymous/private memory, in bytes."""
-    if sys.platform == "win32":
+    if (platform or sys.platform) == "win32":
         try:
-            return _windows_memory()
+            return _windows_memory(_kernel32())
         except (AttributeError, OSError, ValueError):
             return {}
     memory: dict[str, int] = {}
@@ -162,8 +188,7 @@ class ServiceDiagnostics:
     def handle(self, request: dict[str, Any]) -> dict[str, Any]:
         operation = request.get("op", "status")
         if operation not in OPERATIONS:
-            return {"ok": False, "error": f"Unknown diagnostics op: {_label(operation)}",
-                    "operations": list(OPERATIONS)}
+            return {"ok": False, "error": "Unknown diagnostics op", "operations": list(OPERATIONS)}
         with self._trace_lock:
             result: dict[str, Any] = {"ok": True, "op": operation}
             if operation == "trace-start":
