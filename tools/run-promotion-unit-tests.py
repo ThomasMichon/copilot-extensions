@@ -20,9 +20,6 @@ from collections.abc import Callable
 from typing import Any, TYPE_CHECKING, cast
 from unittest.mock import patch
 
-# Coverage.analysis2: (filename, statements, excluded, missing, formatted missing).
-Analysis = tuple[str, list[int], list[int], list[int], str]
-
 if TYPE_CHECKING:
     from coverage import Coverage
     import pytest
@@ -31,6 +28,7 @@ from promotion_unit_contract import (
     PROFILE, UnitEvidenceError, admit_manifest, decode_json, manifest_digest, source_sha,
     verify_observations, verify_sources, windows_native_manifest,
 )
+from promotion_unit_analysis import Analysis, analyze_files
 from promotion_unit_effects import UnitRun
 # Inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE must not redirect checkout identity.
 from validate_materialized_candidate import _git
@@ -149,6 +147,7 @@ def execute(prepare: Callable[[Path], tuple[Coverage, UnitRun]]) -> tuple[Covera
             patch.object(time, "sleep", lambda *_a, **_k: run.refuse("sleep")),
         ):
             cov.start()
+            run.ask_for_contexts(False)
             run.active = True
             try:
                 result = pytest.main([
@@ -179,10 +178,11 @@ def run_derived(args: argparse.Namespace, started: float) -> int:
     import coverage
     import pytest
 
+    include, omit = [str(ROOT / "**" / "*.py")], [str(ROOT / derived_units.PACKET_DIRECTORY / "**")]
+
     def prepare(temporary: Path) -> tuple[Coverage, UnitRun]:
         cov = coverage.Coverage(
-            data_file=None, config_file=False, include=[str(ROOT / "**" / "*.py")],
-            omit=[str(ROOT / derived_units.PACKET_DIRECTORY / "**")],
+            data_file=None, config_file=False, include=include, omit=omit,
             plugins=[lambda registry: registry.add_dynamic_context(run)],
         )
         run = UnitRun(cov, ROOT, None, temporary, test_files=test_files)
@@ -212,12 +212,20 @@ def run_derived(args: argparse.Namespace, started: float) -> int:
     # __init__.py) can record line 0: targets are read files with statements.
     # Each analysis parses its file; keep the ones the filter computed for the writer.
     read = set(sources)
-    analyses: dict[str, Analysis] = {}
-    for name in cov.get_data().measured_files():
+    data = cov.get_data()
+    lines: dict[str, list[int]] = {}
+    for name in data.measured_files():
         if Path(name).resolve().relative_to(ROOT).as_posix() in read:
-            analysis = cov.analysis2(name)
-            if analysis[1]:
-                analyses[name] = analysis
+            executed = data.lines(name)
+            if executed is None:
+                raise UnitEvidenceError("measured coverage file has no line data")
+            lines[name] = sorted(executed)
+    # The guards are off: parse in worker processes, never while the packet runs.
+    workers = 1 if sys.platform == "win32" else min(8, os.cpu_count() or 1)
+    analyses = {
+        name: analysis for name, analysis in analyze_files(include, omit, lines, workers=workers).items()
+        if analysis[1]
+    }
     measured = sorted(Path(name).resolve().relative_to(ROOT).as_posix() for name in analyses)
     manifest = derived_units.build_manifest(
         nodes=run.collected, sources=sources, coverage_targets=measured,

@@ -50,9 +50,12 @@ def _isolated_scratch(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pyt
 
 
 def _harness_emitted_fixture(root: Path) -> tuple[str, ...]:
-    declaration = json.loads((typecheck.ROOT / views.HARNESS_DECLARATION).read_bytes())
-    paths = tuple(row["path"] for row in declaration["members"])
-    for relative in (*paths, *(row["path"] for row in declaration["assets"]), views.HARNESS_DECLARATION):
+    tracked = subprocess.run(
+        ["git", "-C", str(typecheck.ROOT), "ls-files", "-z", "--", views.HARNESS_PREFIX],
+        check=True, capture_output=True,
+    ).stdout.decode("utf-8").split("\0")
+    paths = tuple(sorted(path for path in tracked if path.endswith(".py")))
+    for relative in (*paths, *views._harness_assets(typecheck.ROOT), views.HARNESS_DECLARATION):
         destination = root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes((typecheck.ROOT / relative).read_bytes())
@@ -62,11 +65,11 @@ def _harness_emitted_fixture(root: Path) -> tuple[str, ...]:
 def test_harness_emitted_exact_roles_and_escaping(tmp_path: Path) -> None:
     paths = _harness_emitted_fixture(tmp_path)
     inputs, programs = views.harness_emitted_inputs(tmp_path, paths)
-    assert len(programs) == 20
-    assert len(inputs) == len(paths) + 4
+    assert len(programs) == 14
+    assert len(inputs) == len(paths) + 1 + len(views._harness_assets(tmp_path))
     assert any(b"pytest.mark.effect('process')" in body for _, body, _, _ in programs)
     assert any(b"raise SystemExit(7)" in body for _, body, _, _ in programs)
-    assert sum(b"\r\n" in body for _, body, _, _ in programs) == 6
+    assert sum(b"\r\n" in body for _, body, _, _ in programs) == 2
     for _, body, first, last in programs:
         compile(body, "<portable-typing-witness>", "exec")
         assert 1 <= first <= last
@@ -76,7 +79,6 @@ def test_harness_emitted_exact_roles_and_escaping(tmp_path: Path) -> None:
 def test_harness_emitted_refuses_incomplete_or_private_declaration(
     tmp_path: Path, change: str,
 ) -> None:
-    import hashlib
     paths = _harness_emitted_fixture(tmp_path)
     path = tmp_path / views.HARNESS_DECLARATION
     data = json.loads(path.read_bytes())
@@ -87,25 +89,18 @@ def test_harness_emitted_refuses_incomplete_or_private_declaration(
     elif change == "extra-member":
         paths = (*paths, views.HARNESS_PREFIX + "new_owned.py")
     else:
-        import ast
-        source = tmp_path / data["members"][0]["path"]
+        source = tmp_path / paths[0]
         source.write_bytes(source.read_bytes() + b"\nnew_unreviewed = ['-c', 'print(1)']\n")
-        data["members"][0]["sha256"] = [hashlib.sha256(source.read_bytes()).hexdigest()]
-        data["members"][0]["structure"] = views._shape(ast.parse(source.read_bytes()))
     path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(views.SourceViewError):
         views.harness_emitted_inputs(tmp_path, paths)
 
 
 @pytest.mark.parametrize("change", ["module", "class", "async", "duplicate-epoch", "reassignment"])
-def test_harness_emitted_census_rejects_reviewed_digest_hidden_sites(
+def test_harness_emitted_census_rejects_hidden_sites(
     tmp_path: Path, change: str,
 ) -> None:
-    import ast
-    import hashlib
     paths = _harness_emitted_fixture(tmp_path)
-    declaration_path = tmp_path / views.HARNESS_DECLARATION
-    data = json.loads(declaration_path.read_bytes())
     relative = views.HARNESS_PREFIX + "tests/test_test_runner_containment.py"
     source = tmp_path / relative
     content = source.read_text(encoding="utf-8")
@@ -129,11 +124,6 @@ def test_harness_emitted_census_rejects_reviewed_digest_hidden_sites(
         )
         content = content.replace(launch, "    script = 'pass'\n" + launch, 1)
     source.write_text(content, encoding="utf-8")
-    tree = ast.parse(source.read_bytes())
-    member = next(row for row in data["members"] if row["path"] == relative)
-    member["sha256"] = [hashlib.sha256(source.read_bytes()).hexdigest()]
-    member["structure"] = views._shape(tree)
-    declaration_path.write_text(json.dumps(data), encoding="utf-8")
     match = (
         "Incomplete/extra" if change == "duplicate-epoch" else
         "ambiguous reassigned" if change == "reassignment" else
@@ -147,7 +137,7 @@ def test_harness_emitted_candidate_data_does_not_follow_host_drift(tmp_path: Pat
     paths = _harness_emitted_fixture(tmp_path / "source")
     _harness_emitted_fixture(tmp_path / "candidate")
     candidate = views.harness_emitted_views(tmp_path / "candidate", paths, tmp_path / "stage")
-    assert len(candidate) == 20
+    assert len(candidate) == 14
     host = tmp_path / "source" / paths[0]
     host.write_bytes(host.read_bytes() + b"\n# host drift\n")
     for view in candidate:
@@ -231,33 +221,14 @@ def test_harness_emitted_actual_mypy_ordered_provider_precedence(tmp_path: Path)
 
 
 def test_harness_emitted_real_body_error_maps_to_producer_range(tmp_path: Path) -> None:
-    import ast
-    import hashlib
     paths = _harness_emitted_fixture(tmp_path)
-    declaration_path = tmp_path / views.HARNESS_DECLARATION
-    declaration = json.loads(declaration_path.read_bytes())
+    declaration = json.loads((tmp_path / views.HARNESS_DECLARATION).read_bytes())
     row = next(r for r in declaration["programs"] if r["role"] == "exit-seven")
     source = tmp_path / row["path"]
     source.write_bytes(source.read_bytes().replace(
         b"print('contained-output');raise SystemExit(7)",
         b"x: int = 'wrong';print('contained-output');raise SystemExit(7)",
     ))
-    tree = ast.parse(source.read_bytes())
-    member = next(r for r in declaration["members"] if r["path"] == row["path"])
-    member["sha256"] = [hashlib.sha256(source.read_bytes()).hexdigest()]
-    member["structure"] = views._shape(tree)
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == row["function"])
-    expression = next(
-        n.elts[i + 1] for n in ast.walk(fn) if isinstance(n, ast.List)
-        for i, value in enumerate(n.elts[:-1])
-        if isinstance(value, ast.Constant) and value.value == "-c"
-    )
-    row["expression"] = views._shape(expression)
-    container = next(
-        n for n in ast.walk(fn) if isinstance(n, ast.List) and expression in n.elts
-    )
-    row["sites"] = [[container.lineno, container.col_offset, container.end_lineno, container.end_col_offset]]
-    declaration_path.write_text(json.dumps(declaration), encoding="utf-8")
     emitted = views.harness_emitted_views(tmp_path, paths, tmp_path / "stage")
     item = next(v for v in emitted if b"x: int = 'wrong'" in v.content)
     selected = next(p for p in typecheck.load_projects() if p.name == "checker")
