@@ -10,11 +10,13 @@ import importlib
 import json
 import os
 import py_compile
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, TYPE_CHECKING, cast
 from unittest.mock import patch
 
@@ -27,6 +29,7 @@ from promotion_unit_contract import (
     verify_observations, verify_sources, windows_native_manifest,
 )
 from promotion_unit_effects import UnitRun
+import promotion_commit_units as derived_units
 from promotion_unit_packet import verify_packet
 from promotion_release_helpers import verify_helper_contract
 
@@ -57,11 +60,38 @@ def prepare_source_bytecode(root: Path, sources: dict[str, Any], temporary: Path
                 )
 
 
-def write_line_coverage(cov: Coverage, path: Path, version: str, *, profile: str = PROFILE) -> None:
+def _git(root: Path, *arguments: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *arguments], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def derived_checkouts(args: argparse.Namespace) -> frozenset[str]:
+    """Bind derived evidence to clean commits instead of per-file digests."""
+    if args.windows_native:
+        raise UnitEvidenceError("Windows-native qualification still requires a unit manifest")
+    head, tree, tracked = derived_units.checkout_identity(ROOT, _git)
+    if args.development_root is None:
+        if head != args.source_sha:
+            raise UnitEvidenceError("derived unit evidence must run at the exact source commit")
+    else:
+        if tree != args.candidate_tree:
+            raise UnitEvidenceError("derived candidate evidence must run at the exact composed tree")
+        if derived_units.checkout_identity(args.development_root.resolve(), _git)[0] != args.source_sha:
+            raise UnitEvidenceError("derived candidate evidence requires the exact clean Dev commit")
+    return tracked
+
+
+def write_line_coverage(
+    cov: Coverage, path: Path, version: str, *, profile: str = PROFILE,
+    only: frozenset[str] | None = None,
+) -> None:
     data = cov.get_data()
     files = {}
     totals = dict(covered_lines=0, num_statements=0, missing_lines=0, excluded_lines=0)
     for filename in sorted(data.measured_files()):
+        if only is not None and Path(filename).resolve().relative_to(ROOT).as_posix() not in only:
+            continue
         lines = data.lines(filename)
         if lines is None:
             raise UnitEvidenceError("measured coverage file has no line data")
@@ -90,52 +120,21 @@ def write_line_coverage(cov: Coverage, path: Path, version: str, *, profile: str
     path.write_text(json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-sha", required=True, type=source_sha)
-    parser.add_argument("--manifest", type=Path, default=ROOT / "tools/promotion-unit-manifest.json")
-    parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--development-root", type=Path)
-    parser.add_argument("--candidate-tree", type=source_sha)
-    parser.add_argument(
-        "--windows-native", action="store_true",
-        help="Windows-only, ten-minute local qualification; not promotion or PR-CI evidence",
-    )
-    args = parser.parse_args()
-    started = time.monotonic()
-    manifest = admit_manifest(decode_json(args.manifest.read_text(encoding="utf-8")))
-    mapping = None
-    if (args.development_root is None) != (args.candidate_tree is None):
-        raise UnitEvidenceError("candidate execution requires both Dev bytes and the composed tree")
-    if args.development_root is not None:
-        from promotion_candidate_units import derive_manifest
-
-        manifest, development, candidate = derive_manifest(
-            manifest, development_root=args.development_root.resolve(), candidate_root=ROOT,
-            dev_sha=args.source_sha, candidate_tree=args.candidate_tree,
-        )
-    verify_sources(ROOT, manifest["sources"])
-    verify_helper_contract(ROOT, manifest, development_root=args.development_root)
-    if args.windows_native:
-        manifest = windows_native_manifest(manifest, platform=sys.platform)
-    args.output_dir.mkdir(parents=True, exist_ok=False)
+def isolate_framework() -> None:
     os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     os.environ.pop("PYTEST_ADDOPTS", None)
     os.environ.pop("PYTEST_PLUGINS", None)
     sys.dont_write_bytecode = True
-    import coverage
+
+
+def execute(prepare: Callable[[Path], tuple[Coverage, UnitRun]]) -> tuple[Coverage, UnitRun, int]:
+    """Run the packet directory once in-process under the effect guards."""
     import pytest
 
     # Pytest's Windows capture adapter loads native console support before collection.
     prepare_framework_io()
     with tempfile.TemporaryDirectory(prefix="promotion-units-") as temporary:
-        prepare_source_bytecode(ROOT, manifest["sources"], Path(temporary))
-        cov = coverage.Coverage(
-            data_file=None, config_file=False,
-            include=[str(ROOT / name) for name in manifest["coverage_targets"]],
-            plugins=[lambda registry: registry.add_dynamic_context(run)],
-        )
-        run = UnitRun(cov, ROOT, manifest["sources"], Path(temporary), nodes=manifest["nodes"])
+        cov, run = prepare(Path(temporary))
         sys.addaudithook(run.audit)
         with (
             patch.object(tempfile, "tempdir", temporary),
@@ -155,11 +154,169 @@ def main() -> int:
                     "--log-file", str(Path(temporary) / "pytest.log"),
                     "--rootdir", str(ROOT), "--confcutdir", str(ROOT),
                     "--basetemp", str(Path(temporary) / "pytest"),
-                    str(ROOT / "tools/promotion_unit_tests"),
+                    str(ROOT / derived_units.PACKET_DIRECTORY),
                 ], plugins=[run, FrameworkTemporaryPaths()])
             finally:
                 run.active = False
                 cov.stop()
+    return cov, run, int(result)
+
+
+def run_derived(args: argparse.Namespace, started: float) -> int:
+    """Run the whole reviewed directory and record the commit and the files read."""
+    tracked = derived_checkouts(args)
+    test_files = derived_units.selected_test_files(ROOT)
+    untracked = sorted(set(test_files) - tracked)
+    if untracked:
+        raise UnitEvidenceError("unit test files are not committed: " + ", ".join(untracked))
+    development = args.development_root.resolve() if args.development_root is not None else None
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    isolate_framework()
+    import coverage
+    import pytest
+
+    def prepare(temporary: Path) -> tuple[Coverage, UnitRun]:
+        cov = coverage.Coverage(
+            data_file=None, config_file=False, include=[str(ROOT / "**" / "*.py")],
+            omit=[str(ROOT / derived_units.PACKET_DIRECTORY / "**")],
+            plugins=[lambda registry: registry.add_dynamic_context(run)],
+        )
+        run = UnitRun(cov, ROOT, None, temporary, test_files=test_files)
+        return cov, run
+
+    cov, run, result = execute(prepare)
+    if result != pytest.ExitCode.OK:
+        raise UnitEvidenceError(f"unit execution failed with pytest exit code {result}")
+    imported = set(run.opened_sources)
+    for module in tuple(sys.modules.values()):
+        filename = getattr(module, "__file__", None)
+        if filename and str(filename).endswith(".py"):
+            path = Path(filename).resolve()
+            if path.is_relative_to(ROOT):
+                imported.add(path.relative_to(ROOT).as_posix())
+    released = None
+    if development is None:
+        import promotion_release_scope
+
+        scope = promotion_release_scope.load_scope(ROOT)
+        released = scope.released if scope is not None else None
+    sources = derived_units.verify_reads(ROOT, imported | run.opened_files, tracked=tracked, released=released)
+    origins = None if development is None else derived_units.candidate_origins(development, ROOT, sources)
+    cov.save()
+    # Code compiled under a synthetic filename can resolve under ROOT without
+    # being a file the run read, and a statement-free module (a docstring-only
+    # __init__.py) can record line 0: targets are read files with statements.
+    read = set(sources)
+    measured = sorted(
+        relative for name in cov.get_data().measured_files()
+        if (relative := Path(name).resolve().relative_to(ROOT).as_posix()) in read and cov.analysis2(name)[1]
+    )
+    manifest = derived_units.build_manifest(
+        nodes=run.collected, sources=sources, coverage_targets=measured,
+        dev_sha=None if origins is None else args.source_sha,
+        candidate_tree=None if origins is None else args.candidate_tree, origins=origins,
+    )
+    derived_units.verify_selection(manifest, ROOT)
+    coverage_path = args.output_dir / "coverage.json"
+    write_line_coverage(
+        cov, coverage_path, coverage.__version__, profile=manifest["profile"], only=frozenset(measured),
+    )
+    if development is not None and origins is not None:
+        from promotion_development_map import build_mapping, project_coverage
+
+        raw = cast(dict[str, Any], decode_json(coverage_path.read_bytes()))
+        covered = {name: origins[name] for name in raw["files"]}
+        mapping = build_mapping(
+            dev_sha=args.source_sha, candidate_tree=args.candidate_tree,
+            sources={origin: (development / origin).read_bytes() for origin in set(covered.values())},
+            candidate_sources={name: (ROOT / name).read_bytes() for name in covered}, origins=covered,
+        )
+        project_coverage(raw, mapping)
+        raw["development_mapping"] = mapping
+        coverage_path.write_text(
+            json.dumps(raw, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8",
+        )
+    elapsed = time.monotonic() - started
+    verify_observations(
+        manifest["nodes"], run.collected, run.reports, run.effects, elapsed, manifest["max_seconds"],
+    )
+    if derived_checkouts(args) != tracked:
+        raise UnitEvidenceError("the checkout changed during the derived unit run")
+    proof = {
+        "profile": manifest["profile"], "source_sha": args.source_sha,
+        "manifest_sha256": manifest_digest(manifest), "elapsed_seconds": elapsed,
+        "collected": run.collected, "reports": run.reports, "effects": run.effects,
+        "imported_sources": sorted(imported), "coverage_file": coverage_path.name,
+        "coverage_sha256": hashlib.sha256(coverage_path.read_bytes()).hexdigest(),
+    }
+    (args.output_dir / "unit-proof.json").write_text(
+        json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+    )
+    (args.output_dir / "unit-manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+    )
+    derived_units.verify_packet(
+        args.output_dir, source_sha_value=args.source_sha, source_root=ROOT,
+        development_root=development, candidate_tree=None if development is None else args.candidate_tree,
+    )
+    if time.monotonic() - started >= manifest["max_seconds"]:
+        raise UnitEvidenceError("unit packet verification exceeded the whole-execution budget")
+    print(f"Unit packet complete [{manifest['profile']}]: "
+          f"{len(run.collected)} passed in {elapsed:.3f}s; {len(sources)} files read; coverage recorded once.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-sha", required=True, type=source_sha)
+    parser.add_argument(
+        "--manifest", type=Path,
+        help="admitted inventory; default: the checkout's manifest, or derived evidence when it has none",
+    )
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--development-root", type=Path)
+    parser.add_argument("--candidate-tree", type=source_sha)
+    parser.add_argument(
+        "--windows-native", action="store_true",
+        help="Windows-only, ten-minute local qualification; not promotion or PR-CI evidence",
+    )
+    args = parser.parse_args()
+    started = time.monotonic()
+    if (args.development_root is None) != (args.candidate_tree is None):
+        raise UnitEvidenceError("candidate execution requires both Dev bytes and the composed tree")
+    if args.manifest is None and derived_units.manifest_absent(ROOT):
+        return run_derived(args, started)
+    manifest = admit_manifest(decode_json(
+        (args.manifest or ROOT / derived_units.LEGACY_MANIFEST).read_text(encoding="utf-8"),
+    ))
+    mapping = None
+    if args.development_root is not None:
+        from promotion_candidate_units import derive_manifest
+
+        manifest, development, candidate = derive_manifest(
+            manifest, development_root=args.development_root.resolve(), candidate_root=ROOT,
+            dev_sha=args.source_sha, candidate_tree=args.candidate_tree,
+        )
+    verify_sources(ROOT, manifest["sources"])
+    verify_helper_contract(ROOT, manifest, development_root=args.development_root)
+    if args.windows_native:
+        manifest = windows_native_manifest(manifest, platform=sys.platform)
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    isolate_framework()
+    import coverage
+    import pytest
+
+    def prepare(temporary: Path) -> tuple[Coverage, UnitRun]:
+        prepare_source_bytecode(ROOT, manifest["sources"], temporary)
+        cov = coverage.Coverage(
+            data_file=None, config_file=False,
+            include=[str(ROOT / name) for name in manifest["coverage_targets"]],
+            plugins=[lambda registry: registry.add_dynamic_context(run)],
+        )
+        run = UnitRun(cov, ROOT, manifest["sources"], temporary, nodes=manifest["nodes"])
+        return cov, run
+
+    cov, run, result = execute(prepare)
     elapsed = time.monotonic() - started
     if result != pytest.ExitCode.OK:
         raise UnitEvidenceError(f"unit execution failed with pytest exit code {result}")

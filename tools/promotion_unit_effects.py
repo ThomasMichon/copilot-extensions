@@ -40,15 +40,21 @@ class _OpenPaths(threading.local):
 
 class UnitRun(CoveragePlugin):
     def __init__(
-        self, coverage: Coverage, root: Path, sources: dict[str, Any], temporary: Path,
-        *, nodes: Sequence[str] = (),
+        self, coverage: Coverage, root: Path, sources: dict[str, Any] | None, temporary: Path,
+        *, nodes: Sequence[str] = (), test_files: Sequence[str] = (),
     ) -> None:
+        # sources=None selects derived evidence: every test file is collected
+        # and every file read is recorded for policy admission after the run.
+        if (sources is None) != bool(test_files) or (sources is None and nodes):
+            raise UnitEvidenceError("unit observation needs either an admitted inventory or test files")
         self.coverage = coverage
         self.root = canonical_path(root)
         self.sources = sources
         self.temporary = canonical_path(temporary)
         self.nodes = tuple(nodes)
+        self.test_files = tuple(test_files)
         self.opened_sources: set[str] = set()
+        self.opened_files: set[str] = set()
         self.collected: list[str] = []
         self.reports: list[dict[str, str]] = []
         self.effects: list[str] = []
@@ -168,10 +174,13 @@ class UnitRun(CoveragePlugin):
                     path = canonical_path(cache_source)
                 except ValueError:
                     self.refuse("unattributable Python bytecode")
+            # Failed or pseudo-path opens (for example "<unknown>") read nothing.
+            if not writing and path.is_relative_to(self.root) and path.is_file():
+                self.opened_files.add(path.relative_to(self.root).as_posix())
             if path.suffix == ".py" and path.is_relative_to(self.root):
                 relative = path.relative_to(self.root).as_posix()
                 self.opened_sources.add(relative)
-                if relative not in self.sources:
+                if self.sources is not None and relative not in self.sources:
                     self.refuse("unadmitted source read: " + relative)
 
     def pytest_collect_directory(self, path: Path, parent: pytest.Collector) -> pytest.Directory | None:
@@ -179,7 +188,7 @@ class UnitRun(CoveragePlugin):
             return None
         import pytest
 
-        files = tuple(dict.fromkeys(node.partition("::")[0] for node in self.nodes))
+        files = self.test_files or tuple(dict.fromkeys(node.partition("::")[0] for node in self.nodes))
         root = self.root
 
         class AdmittedDirectory(pytest.Directory):
@@ -194,6 +203,8 @@ class UnitRun(CoveragePlugin):
     def pytest_collection_modifyitems(
         self, session: pytest.Session, config: pytest.Config, items: list[pytest.Item],
     ) -> None:
+        if self.sources is None:
+            return
         ranks = {node: rank for rank, node in enumerate(self.nodes)}
         selected = [item for item in items if item.nodeid in ranks]
         observed = [item.nodeid for item in selected]
