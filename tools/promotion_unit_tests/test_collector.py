@@ -1,5 +1,6 @@
 """In-process collector regression with one controlled, no-production-call case."""
 
+from collections.abc import Callable, Iterator
 import hashlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -68,6 +69,58 @@ def test_split_analysis_matches_coverage_for_the_recorded_lines(tmp_path: Path) 
     assert result[str(tmp_path / "branch.py")][2] == [4, 5]
     assert result[str(tmp_path / "unused.py")][3] == [2]
 
+
+def test_parallel_analysis_spawns_round_robin_chunks_and_restores_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import promotion_unit_analysis as analysis
+
+    names = [f"/synthetic/module_{index}.py" for index in range(10)]
+    lines = {name: [index + 1] for index, name in enumerate(names)}
+    spawn = object()
+    requested: list[str] = []
+    pools: list[tuple[int, object]] = []
+    submitted: list[dict[str, list[int]]] = []
+    filters: list[tuple[list[str], list[str]]] = []
+
+    def get_context(method: str) -> object:
+        requested.append(method)
+        return spawn
+
+    def analyze(include: list[str], omit: list[str], chunk: dict[str, list[int]]) -> list[analysis.Analysis]:
+        filters.append((include, omit))
+        return [(name, executed, [], [], "") for name, executed in chunk.items()]
+
+    class InProcessPool:
+        def __init__(self, *, max_workers: int, mp_context: object) -> None:
+            pools.append((max_workers, mp_context))
+
+        def __enter__(self) -> "InProcessPool":
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            return None
+
+        def map(
+            self, task: Callable[[dict[str, list[int]]], list[analysis.Analysis]],
+            work: list[dict[str, list[int]]],
+        ) -> Iterator[list[analysis.Analysis]]:
+            submitted.extend(work)
+            return iter([task(chunk) for chunk in work])
+
+    monkeypatch.setattr(analysis, "multiprocessing", SimpleNamespace(get_context=get_context))
+    monkeypatch.setattr(analysis, "ProcessPoolExecutor", InProcessPool)
+    monkeypatch.setattr(analysis, "analyze", analyze)
+    result = analysis.analyze_files(["include"], ["omit"], lines, workers=2)
+    assert requested == ["spawn"]
+    assert pools == [(2, spawn)]
+    assert [[names.index(name) for name in chunk] for chunk in submitted] == [
+        [0, 8], [1, 9], [2], [3], [4], [5], [6], [7],
+    ]
+    assert all(chunk == {name: lines[name] for name in chunk} for chunk in submitted)
+    assert filters == [(["include"], ["omit"])] * 8
+    assert list(result) == names
+    assert result == {name: (name, lines[name], [], [], "") for name in names}
 
 def test_collection_selects_exact_nodes_in_admitted_order(tmp_path: Path) -> None:
     nodes = ["test_units.py::test_second[value]", "test_units.py::test_first"]
