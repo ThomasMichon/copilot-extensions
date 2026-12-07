@@ -60,7 +60,8 @@
     early-warning also logs when the Established-connection count on :$Port
     crosses -PreAuthWarnThreshold, before saturation fully wedges the port.
 
-    The tunnel id is resolved from dtssh's own persisted record
+    The tunnel id is the explicit -Tunnel argument when supplied; otherwise it is
+    resolved from dtssh's own persisted record
     (`%LOCALAPPDATA%\dtssh\host\service-<alias>.tunnel`), falling back to matching
     the alias against `devtunnel list` descriptions. If no tunnel id can be
     resolved, the launcher degrades to process-only monitoring (restart on child
@@ -254,12 +255,15 @@ if ($scrubbed.Count) { Write-Log "scrubbed inherited multiplexer session vars fo
 
 function Resolve-TunnelId {
     <#
+      An explicit -Tunnel is the tunnel the child hosts, so monitor it. Otherwise
       dtssh persists the tunnel id per alias at
       %LOCALAPPDATA%\dtssh\host\service-<alias>.tunnel. Prefer that; fall back to
       matching the alias against `devtunnel list` descriptions. Returns $null if
       it cannot be determined (→ process-only monitoring).
     #>
     param([string]$AliasName)
+
+    if ($Tunnel -and $Tunnel.Trim()) { return $Tunnel.Trim() }
 
     $rec = Join-Path $env:LOCALAPPDATA "dtssh\host\service-$AliasName.tunnel"
     if (Test-Path $rec) {
