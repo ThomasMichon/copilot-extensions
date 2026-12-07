@@ -372,6 +372,27 @@ def test_repository_bytecode_is_refused_in_derived_observation(
     assert run.effects == [] and run.opened_sources == {"pkg/mod.py"}
 
 
+def test_descriptor_relative_repository_bytecode_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "prefix"))
+    root = tmp_path / "root"
+    run = UnitRun(cast(Any, None), root, None, tmp_path / "temporary", test_files=_tests(root, "test_alpha.py"))
+    _write(root, "pkg/mod.py", b"VALUE = 1\n")
+    cached = f"__pycache__/mod.{sys.implementation.cache_tag}.pyc"
+    _write(root, "pkg/" + cached, b"")
+    # The working directory is outside the checkout, so only the descriptor locates the file.
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "readlink", lambda path: str(root / "pkg"))
+    run._os_open = cast(Any, lambda *args, **kwargs: 17)
+    run.active = True
+    with pytest.raises(UnitEvidenceError, match="repository bytecode"):
+        run.guarded_open(cached, os.O_RDONLY, dir_fd=41)
+    assert run.effects == ["repository bytecode"] and run._open_paths == []
+
+
 def test_runner_git_ignores_inherited_repository_selectors(monkeypatch: pytest.MonkeyPatch) -> None:
     runner_spec = importlib.util.spec_from_file_location(
         "promotion_commit_units_runner", Path(__file__).resolve().parents[1] / "run-promotion-unit-tests.py",

@@ -165,13 +165,16 @@ class UnitRun(CoveragePlugin):
             if writing and not path.is_relative_to(self.temporary):
                 self.refuse("write outside synthetic unit temporary storage")
             if path.suffix == ".pyc":
+                # A descriptor-relative open names its file through the descriptor, not the working directory.
+                bytecode = path
+                cached = name if Path(name).is_absolute() else str(bytecode)
                 try:
-                    cache_source = importlib.util.source_from_cache(name)
+                    cache_source = importlib.util.source_from_cache(cached)
                     if sys.platform == "win32" and sys.pycache_prefix and cache_source.startswith("\\?\\"):
                         restored = "\\" + cache_source
                         if (
                             not Path(restored).is_absolute()
-                            or importlib.util.cache_from_source(restored) != name
+                            or importlib.util.cache_from_source(restored) != cached
                         ):
                             raise ValueError("invalid extended-path cache spelling")
                         cache_source = restored
@@ -180,16 +183,13 @@ class UnitRun(CoveragePlugin):
                         and Path(cache_source).root == "\\" and not Path(cache_source).drive
                     ):
                         restored = self.root.drive + cache_source
-                        if importlib.util.cache_from_source(restored) != name:
+                        if importlib.util.cache_from_source(restored) != cached:
                             raise ValueError("invalid drive-relative cache spelling")
                         cache_source = restored
                     path = canonical_path(cache_source)
                 except ValueError:
                     self.refuse("unattributable Python bytecode")
-                if (
-                    self.sources is None
-                    and canonical_path(name).is_relative_to(self.root) and Path(name).is_file()
-                ):
+                if self.sources is None and bytecode.is_relative_to(self.root) and bytecode.is_file():
                     # Derived evidence binds sources, not the bytes a repository cache would run,
                     # even beside a matching source; runner caches live outside the checkout.
                     self.refuse("repository bytecode")
