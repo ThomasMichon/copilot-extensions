@@ -110,7 +110,9 @@ export function rebaseRelativePath(cwd, filePath, platform = process.platform) {
     }
   }
   // Concatenate without lexically collapsing `..` across symlinks, matching OS/Path(cwd) / path.
-  const needsSep = !cwd.endsWith("/") && !cwd.endsWith("\\");
+  const needsSep = platform === "win32"
+    ? (!cwd.endsWith("/") && !cwd.endsWith("\\"))
+    : !cwd.endsWith("/");
   return needsSep ? `${cwd}${sep}${filePath}` : `${cwd}${filePath}`;
 }
 
