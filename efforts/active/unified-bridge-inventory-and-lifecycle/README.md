@@ -1390,6 +1390,8 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-12-07](journal/2026/12.07-bridge-footprint-guard.md) - Bridge footprint trim on dev, footprint guard merged, Main promotion pending.
+- [2026-12-06](journal/2026/12.06-bridge-0.11.19-rollout.md) - Bridge 0.11.19 rollout, freshness blocker and payload-trim direction.
 - [2026-12-05](journal/2026/12.05-archive-lookup-merge.md) - Explicit archived-conversation lookup review corrections and merge.
 - [2026-12-02](journal/2026/12.02-idle-steering-reconcile.md) - Idle steering failure reconciled with current receiver source; installed adoption qualified.
 - [2026-12-02](journal/2026/12.02-qualified-address-owner-source.md) - Qualified live-address return, unread owner-source correction and merge.
