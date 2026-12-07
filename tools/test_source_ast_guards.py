@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any, NoReturn
 
 import pytest
 
@@ -20,14 +21,17 @@ GUARDS = (
     "check-headless-launch.py",
     "check-daemon-coverage.py",
     "check-asyncio-timeout-handlers.py",
+    "check-lifecycle-receivers.py",
 )
 
 
 @pytest.mark.parametrize("status", [0, 7, -9])
-def test_exact_scanner_commands_budget_and_output_are_preserved(monkeypatch, status):
-    calls = []
+def test_exact_scanner_commands_budget_and_output_are_preserved(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, status, "stdout\nstderr\n")
 
@@ -38,27 +42,27 @@ def test_exact_scanner_commands_budget_and_output_are_preserved(monkeypatch, sta
     assert [argv for argv, _ in calls] == [
         [sys.executable, str(RUNNER.ROOT / "tools" / guard)] for guard in GUARDS
     ]
+    expected: dict[str, Any] = {
+        "cwd": RUNNER.ROOT,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "timeout": 300,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        expected["creationflags"] = subprocess.CREATE_NO_WINDOW
     for _, options in calls:
-        assert options == {
-            "cwd": RUNNER.ROOT,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "timeout": 300,
-            "check": False,
-            **(
-                {"creationflags": subprocess.CREATE_NO_WINDOW}
-                if sys.platform == "win32"
-                else {}
-            ),
-        }
+        assert options == expected
 
 
 @pytest.mark.parametrize(
     "output", [b"partial diagnostic\n", "partial diagnostic\n", None]
 )
-def test_timeout_preserves_partial_diagnostics_and_fails(monkeypatch, output):
-    def run(argv, **kwargs):
+def test_timeout_preserves_partial_diagnostics_and_fails(
+    monkeypatch: pytest.MonkeyPatch, output: bytes | str | None,
+) -> None:
+    def run(argv: list[str], **kwargs: Any) -> NoReturn:
         raise subprocess.TimeoutExpired(argv, 300, output=output)
 
     monkeypatch.setattr(RUNNER.subprocess, "run", run)
@@ -68,8 +72,8 @@ def test_timeout_preserves_partial_diagnostics_and_fails(monkeypatch, output):
     assert ("partial diagnostic" in text) == (output is not None)
 
 
-def test_missing_scanner_interpreter_fails_explicitly(monkeypatch):
-    def run(argv, **kwargs):
+def test_missing_scanner_interpreter_fails_explicitly(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(argv: list[str], **kwargs: Any) -> NoReturn:
         raise FileNotFoundError("fixture interpreter missing")
 
     monkeypatch.setattr(RUNNER.subprocess, "run", run)
@@ -79,7 +83,9 @@ def test_missing_scanner_interpreter_fails_explicitly(monkeypatch):
     assert "fixture interpreter missing" in text
 
 
-def test_real_timeout_reaps_the_child_and_preserves_output(tmp_path, monkeypatch):
+def test_real_timeout_reaps_the_child_and_preserves_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     tools = tmp_path / "tools"
     tools.mkdir()
     (tools / GUARDS[0]).write_text(
@@ -91,14 +97,14 @@ def test_real_timeout_reaps_the_child_and_preserves_output(tmp_path, monkeypatch
     )
     real_run = subprocess.run
     real_popen = subprocess.Popen
-    children = []
+    children: list[subprocess.Popen[Any]] = []
 
-    def popen(*args, **kwargs):
+    def popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
         process = real_popen(*args, **kwargs)
         children.append(process)
         return process
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         assert kwargs["timeout"] == 300
         return real_run(argv, **{**kwargs, "timeout": 1})
 
@@ -114,11 +120,11 @@ def test_real_timeout_reaps_the_child_and_preserves_output(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("failed_index", [None, *range(len(GUARDS))])
 def test_real_processes_overlap_join_and_keep_all_diagnostics(
-    tmp_path,
-    monkeypatch,
-    capsys,
-    failed_index,
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failed_index: int | None,
+) -> None:
     tools = tmp_path / "tools"
     tools.mkdir()
     markers = [str(tmp_path / f"started-{index}") for index in range(len(GUARDS))]

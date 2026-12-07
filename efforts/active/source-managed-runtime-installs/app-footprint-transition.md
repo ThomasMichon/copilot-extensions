@@ -535,7 +535,12 @@ Manager, not the roster from `apps/<app>`; the
   previous output except for intended changes. A static cross-check proves
   every declared lifecycle step has an implemented receiver; it would have
   caught the earlier `agent-index`, `agent-chat-service` and
-  `agent-pull-requests-service` gaps.
+  `agent-pull-requests-service` gaps. The real-roster receiver scan runs as
+  the `check-lifecycle-receivers.py` source guard on every PR. It accepts an
+  explicit allowlist of the registration shapes used in-tree and fails closed
+  on any other shape rather than modelling Python binding. Its synthetic
+  negatives, the digest refusals (one assembly hash per app, so "uncovered"
+  means content outside that hash) and the `plugins/` identity are units.
 - [ ] **T1, committed per-app conformance harness.** Promote the scratch
   runner to `tools/footprint_conformance.py --app <app> --tree <composed>`:
   stage, activate, start, health, an idempotent second start that reuses the
