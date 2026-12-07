@@ -3370,9 +3370,12 @@ Coverage cannot be narrowed to selected files to hide a new producer. A
 semantic footprint change must carry its manifest revision and delta;
 published history is compared with the local publication merge-base, PR base, or CI push
 parent rather than trusting a rewritten baseline. Producer edits are not
-acknowledged by hash: what the producers actually create is checked by behavior,
-through the installer and uninstall tests and the path-gated
-[footprint conformance](../tools/footprint_conformance.md) suite. The complete append-only
+acknowledged by hash. Neither the earlier digests nor this guard compare the
+declaration with what the legacy installer actually creates; the uninstall tests
+use fixed fixtures, and [footprint conformance](../tools/footprint_conformance.md)
+covers the Manager-owned application footprint, not this layout. An isolated
+install, inventory and uninstall check for it is tracked in the
+[Conflict-Free Submissions effort](../efforts/active/conflict-free-submissions/README.md). The complete append-only
 manifest has a separate bounded 1 MiB reader; selectors, deployment evidence and
 completion markers retain their 64 KiB budget. Construction and the source guard
 use the same manifest reader, so valid history is not mistaken for one small

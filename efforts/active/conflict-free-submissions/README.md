@@ -113,7 +113,8 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 - [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
 ### Phase 2 — Footprint producer digests
-- [x] Replace `producers` source digests with a check of the produced footprint.
+- [x] Remove the `producers` source digests (#15690).
+- [ ] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this.
 
 ### Phase 3 — Central lists
 - [ ] Workflow path filters, typecheck projects, human-output declarations and installer asset lists use globs or per-directory declarations.
@@ -179,6 +180,6 @@ _Pending._
 ### 2026-12-07 — Phase 2 footprint producers
 - Only Agent MCP's `uninstall-profile.json` carried `producers` digests. No runtime path read them: the only consumer was the source guard in `tools/check-install-contract.py`, so every edit under `plugins/agent-mcp/scripts` or `src` had to rerun `tools/refresh-install-footprint.py` and commit new hashes. The file changed in 138 commits in the previous 30 days.
 - Serialization version 4 lists producer scopes without digests. Readers accept versions 2–4 and ignore version-3 digests, the guard requires both scopes to exist, and semantic changes still need a revision and assessment. The refresh tool is retired.
-- What producers create is checked by behavior, not by hash: the installer and uninstall tests and the path-gated footprint conformance suite. A post-merge trigger was not needed; footprint conformance already runs on producer changes and daily on Main.
+- Copilot's review noted that nothing compares the declaration with what the legacy installer actually creates: the uninstall tests use fixed fixtures, and footprint conformance covers the Manager-owned application footprint. The digests never did this either, so removing them loses no coverage; the produced-footprint check is now its own Phase 2 item.
 - On Dev, plugin copies of the installer-engine helpers lag the canonical library and promotion materializes canonical over them, so the change touches the canonical helpers plus only Agent MCP's own copies, which its Dev scripts and tests load. Running `tools/sync-installer-engine.py` would have rewritten 341 unrelated lagging files.
 - Editing a test file puts all its existing strict-typing errors under the whole-file ratchet; this change typed two Agent MCP test files (79 existing errors) whose fixtures recomputed the digests.
