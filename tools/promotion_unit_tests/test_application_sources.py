@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Callable, cast
@@ -350,14 +352,13 @@ def test_project_callback_budgets_preserve_declared_arguments() -> None:
     }) == (["prepare"], ["serve"])
 
 
-def test_a_published_application_is_bound_once_and_adopted_only_for_its_own_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def published(monkeypatch: pytest.MonkeyPatch) -> Any:
     from types import SimpleNamespace
 
-    import published_application as published
+    import published_application
 
-    identity_owner = published._identity_owner
+    identity_owner = published_application._identity_owner
 
     def serial_identity_owner() -> tuple[Any, Any]:
         # An ``on_file`` observer selects the fingerprint's serial reader, which hashes the same
@@ -370,7 +371,13 @@ def test_a_published_application_is_bound_once_and_adopted_only_for_its_own_sour
             ),
         )
 
-    monkeypatch.setattr(published, "_identity_owner", serial_identity_owner)
+    monkeypatch.setattr(published_application, "_identity_owner", serial_identity_owner)
+    return published_application
+
+
+def test_a_published_application_is_bound_once_and_adopted_only_for_its_own_source(
+    tmp_path: Path, published: Any,
+) -> None:
     commit, tree = "a" * 40, "b" * 40
     application, source, wrong = tmp_path / "apps/example", tmp_path / "source", tmp_path / "wrong"
     (application / "src/example").mkdir(parents=True)
@@ -409,3 +416,189 @@ def test_a_published_application_is_bound_once_and_adopted_only_for_its_own_sour
         "pyproject.toml", "runtime-source.json", "src/example/__init__.py",
     ]
     assert (project / "src/example/__init__.py").read_bytes() == b"VALUE = 1\n"
+
+
+def _bound(root: Path, published: Any) -> tuple[Path, Path]:
+    """``apps/example`` bound to one source, and the ``plugins/example`` project it would replace."""
+    application, source = root / "apps/example", root / "source"
+    (application / "src/example").mkdir(parents=True)
+    (application / "pyproject.toml").write_bytes(b'[project]\nname = "example"\nversion = "1.2.3"\n')
+    (application / "src/example/__init__.py").write_bytes(b"VALUE = 1\n")
+    (application / "src/example/data.txt").write_bytes(b"data\n")
+    source.mkdir()
+    (source / "pyproject.toml").write_bytes(b'[project]\nname = "example"\nversion = "1.2.3"\n')
+    assert published.bind(root, source, "example", "a" * 40, "b" * 40).startswith("OK")
+    project = root / "plugins/example"
+    project.mkdir(parents=True)
+    (project / "stale.txt").write_bytes(b"old")
+    return application, project
+
+
+def _adopt(root: Path, project: Path, published: Any, bound: bool) -> None:
+    # A finalized Main adopts an application bound to the promotion that produced it, so only
+    # the promotion check compares the bound source; both must verify the complete digest.
+    published.adopt(
+        root, project, "example", bound=bound,
+        source_commit=("a" if bound else "c") * 40, source_tree=("b" if bound else "d") * 40,
+    )
+
+
+def _change_a_byte(application: Path) -> None:
+    (application / "src/example/__init__.py").write_bytes(b"VALUE = 2\n")
+
+
+def _change_a_line_ending(application: Path) -> None:
+    (application / "src/example/__init__.py").write_bytes(b"VALUE = 1\r\n")
+
+
+def _add_a_file(application: Path) -> None:
+    (application / "src/example/extra.py").write_bytes(b"EXTRA = 1\n")
+
+
+def _remove_a_file(application: Path) -> None:
+    (application / "src/example/data.txt").unlink()
+
+
+def _rename_a_file(application: Path) -> None:
+    (application / "src/example/data.txt").rename(application / "src/example/moved.txt")
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["promotion", "finalized-main"])
+def test_an_intact_application_replaces_its_project_with_exactly_its_bytes(
+    tmp_path: Path, published: Any, bound: bool,
+) -> None:
+    # A finalized Main passes Main's own source, not the promotion the application is bound to.
+    application, project = _bound(tmp_path, published)
+    _adopt(tmp_path, project, published, bound)
+
+    def files(root: Path) -> dict[str, bytes]:
+        return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    assert files(project) == files(application)
+    assert sorted(files(project)) == [
+        "pyproject.toml", "runtime-source.json", "src/example/__init__.py", "src/example/data.txt",
+    ]
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["promotion", "finalized-main"])
+@pytest.mark.parametrize("damage", [
+    _change_a_byte, _change_a_line_ending, _add_a_file, _remove_a_file, _rename_a_file,
+], ids=lambda damage: damage.__name__.strip("_"))
+def test_an_application_is_adopted_only_when_its_files_are_exactly_what_its_digest_covers(
+    tmp_path: Path, published: Any, damage: Callable[[Path], None], bound: bool,
+) -> None:
+    application, project = _bound(tmp_path, published)
+    damage(application)
+    with pytest.raises(ValueError, match="does not match its source identity"):
+        _adopt(tmp_path, project, published, bound)
+    assert [path.name for path in project.iterdir()] == ["stale.txt"]
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["promotion", "finalized-main"])
+@pytest.mark.parametrize(("planted", "reported"), [
+    ("__pycache__/module.txt", "__pycache__"), ("src/example/module.pyc", "src/example/module.pyc"),
+    ("src/example/module.pyo", "src/example/module.pyo"), (".venv/marker", ".venv"),
+    ("example.egg-info/PKG-INFO", "example.egg-info"), ("build/lib/module.txt", "build"),
+    ("dist/example.whl", "dist"), ("snapshot-provenance.json", "snapshot-provenance.json"),
+])
+def test_an_application_carrying_a_file_its_digest_skips_is_not_adopted(
+    tmp_path: Path, published: Any, planted: str, reported: str, bound: bool,
+) -> None:
+    # The digest skips generated content, so the record could not vouch for these bytes.
+    application, project = _bound(tmp_path, published)
+    target = application / planted
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # The unit runner refuses opening loose bytecode by name, so plant every file by rename.
+    staged = target.with_name(target.name + ".planted")
+    staged.write_bytes(b"outside the digest\n")
+    staged.rename(target)
+    with pytest.raises(ValueError, match=f"outside its source identity: {re.escape(reported)}$"):
+        _adopt(tmp_path, project, published, bound)
+    assert [path.name for path in project.iterdir()] == ["stale.txt"]
+
+
+def test_a_project_outside_the_composed_tree_is_never_replaced(tmp_path: Path, published: Any) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    _bound(root, published)
+    outside.mkdir()
+    (outside / "stale.txt").write_bytes(b"old")
+    with pytest.raises(ValueError, match="is not in the subpath of"):
+        published.adopt(root, outside, "example", source_commit="a" * 40, source_tree="b" * 40)
+    assert [path.name for path in outside.iterdir()] == ["stale.txt"]
+
+
+def test_an_application_carrying_a_path_promotion_does_not_release_is_not_bound(
+    tmp_path: Path, published: Any,
+) -> None:
+    from promotion_release_scope import POLICY_PATH
+
+    application, source = tmp_path / "apps/example", tmp_path / "source"
+    for path in (application / "tests", source):
+        path.mkdir(parents=True)
+    (application / "pyproject.toml").write_bytes(b'[project]\nname = "example"\nversion = "1.2.3"\n')
+    (application / "tests/test_example.py").write_bytes(b"def test_example():\n    pass\n")
+    (source / "pyproject.toml").write_bytes(b'[project]\nname = "example"\nversion = "1.2.3"\n')
+    policy = tmp_path / POLICY_PATH
+    policy.parent.mkdir()
+    policy.write_text(json.dumps({
+        "schema": "copilot-extensions.promotion-release-scope/v1", "release_roots": ["apps"],
+        "excluded": {"apps/example/tests": "tests are not released"},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"outside the release scope: apps/example/tests/test_example\.py$"):
+        published.bind(tmp_path, source, "example", "a" * 40, "b" * 40)
+    assert not (application / "runtime-source.json").exists()
+
+
+_COMPOSED = {
+    "plugins/agent-example/application-source.json": json.dumps({
+        "schema": "copilot-extensions.application-source", "version": 1, "name": "agent-example",
+    }),
+    "plugins/agent-example/pyproject.toml": (
+        '[project]\nname = "agent-example"\nversion = "0.4.0"\nrequires-python = ">=3.11"\n'
+        '[project.scripts]\nagent-example = "agent_example.cli:main"\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+    ),
+    "plugins/agent-example/README.md": "example\n",
+    "plugins/agent-example/src/agent_example/__init__.py": "",
+    "plugins/agent-example/src/agent_example/cli.py": "def main():\n    return 0\n",
+    "plugins/agent-example/skills/example/SKILL.md": "legacy plugin payload\n",
+    "plugins/agent-example/hooks.json": "{}\n",
+    "plugins/agent-legacy/pyproject.toml": '[project]\nname = "agent-legacy"\nversion = "1.0"\n',
+    "plugins/agent-legacy/src/agent_legacy/__init__.py": "",
+    "libs/installer-engine/runtime_application_install.py": "# installer\n",
+    "libs/installer-engine/runtime_application_qualification.py": "# qualification\n",
+}
+
+
+def _composed_outside_apps(root: Path) -> dict[str, bytes | None]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*") if path.relative_to(root).parts[0] != "apps"
+    }
+
+
+@pytest.mark.parametrize("emitted", [True, False], ids=["published", "refused"])
+def test_publishing_applications_leaves_every_legacy_byte_of_the_composition_unchanged(
+    tmp_path: Path, published: Any, emitted: bool,
+) -> None:
+    # Promotion emits and binds ``apps/`` after composing the legacy tree; neither step may touch it.
+    import materialize_source_applications as applications
+
+    for relative, text in _COMPOSED.items():
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text(text, encoding="utf-8", newline="\n")
+    if not emitted:
+        (tmp_path / "plugins/agent-example/src/agent_example/__init__.py").unlink()
+    legacy = _composed_outside_apps(tmp_path)
+    report = applications.materialize(tmp_path)
+    assert len(report) == 1, report
+    assert report[0].startswith("OK") if emitted else report[0].endswith("application source package is missing")
+    if emitted:
+        assert all(line.startswith("OK") for line in applications.bind_source(
+            tmp_path, source_commit="a" * 40, source_tree="b" * 40,
+        ))
+        assert applications.promotion_outputs(tmp_path) == ("apps/agent-example",)
+        assert not (tmp_path / "apps/agent-example/skills").exists()
+    else:
+        assert not (tmp_path / "apps/agent-example").exists()
+    assert _composed_outside_apps(tmp_path) == legacy
