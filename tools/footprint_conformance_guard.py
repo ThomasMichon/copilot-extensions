@@ -508,6 +508,37 @@ def processes_mentioning(root: Path, *, env: Mapping[str, str] | None = None) ->
     return found
 
 
+def command_lines_mentioning(root: Path, *, env: Mapping[str, str] | None = None) -> dict[int, str]:
+    """Live processes whose command line names ``root``, mapped to that command line."""
+    if sys.platform == "win32":
+        script = (
+            "$ErrorActionPreference='Stop';$r=$env:FOOTPRINT_CONFORMANCE_ROOT;"
+            "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and "
+            "$_.CommandLine.IndexOf($r, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
+            "ForEach-Object { ('{0}' + [char]9 + '{1}') -f $_.ProcessId, ($_.CommandLine -replace '[\\r\\n\\t]', ' ') }"
+        )
+        scan_env = dict(os.environ if env is None else env)
+        scan_env["FOOTPRINT_CONFORMANCE_ROOT"] = str(root)
+        text = run_text(
+            [_powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=scan_env, timeout=180,
+        )
+        lines = (line.split("\t", 1) for line in text.splitlines() if "\t" in line)
+        return {int(pid.strip()): command for pid, command in lines if pid.strip().isdigit()}
+    needle = str(root).encode()
+    found: dict[int, str] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            command = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if needle in command:
+            found[int(entry.name)] = command.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    return found
+
+
 @dataclass(frozen=True)
 class Endpoint:
     """One lifecycle endpoint published by a routing/marker file."""

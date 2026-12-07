@@ -62,8 +62,11 @@ def repository_neutral(environ: Mapping[str, str]) -> dict[str, str]:
     return checkout_environment(environ)
 
 
-def resolve_seeds(tree: Path, apps: Sequence[str], *, main_mode: bool, commit: str | None) -> Seeds:
-    origin_main = git(tree, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+def resolve_seeds(
+    tree: Path, apps: Sequence[str], *, main_mode: bool, commit: str | None, main_ref: str | None = None,
+) -> Seeds:
+    """``main_ref`` names an earlier Main commit whose promoted ``apps/`` bytes to compose."""
+    origin_main = git(tree, "rev-parse", "--verify", f"{main_ref or 'refs/remotes/origin/main'}^{{commit}}")
     origin_dev = git(tree, "rev-parse", "--verify", "refs/remotes/origin/dev^{commit}")
     if main_mode:
         commits = {}

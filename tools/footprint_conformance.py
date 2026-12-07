@@ -52,6 +52,8 @@ ACTIVE_PROFILE_NOISE = (
     "copilot-extensions/workspace-creation.sqlite3*", "copilot-extensions/update*",
     "daemon-registry/*",
 )
+# Windows maintains its own tasks on every host (OneSettings, SoftwareProtectionPlatform, ...).
+OS_NOISE = ("scheduled-tasks/\\Microsoft\\Windows\\*",)
 PASSED, FAILED, SKIPPED, NOT_APPLICABLE, REFUSED = (
     "passed", "failed", "skipped", "not-applicable", "refused",
 )
@@ -364,6 +366,33 @@ def _pids(entries: Iterable[str], exclude: set[int]) -> set[int]:
     return guard.owned_pids(entries) - exclude
 
 
+def compose(
+    tree: Path, work: Path, apps: list[str], *, main_mode: bool, commit: str | None, deadline: float,
+    cold_cache: bool, environ: Mapping[str, str], main_ref: str | None = None,
+) -> tuple[Path, Seeds, str]:
+    """Produce a footprint for ``apps`` (and their closure) under ``work``; refuse without a feed."""
+    seeds = resolve_seeds(tree, apps, main_mode=main_mode, commit=commit, main_ref=main_ref)
+    clone = checkout(tree, work, seeds)
+    missing = produce_prerequisites(work, environ, cwd=clone)
+    if missing:
+        raise StepRefused(f"{PRODUCE_PREREQUISITES}: {'; '.join(missing)}")
+    sources = discover(clone)
+    unknown = [app for app in apps if app not in sources]
+    if unknown:
+        raise ValueError(f"unknown applications at {seeds.commit}: {unknown}")
+    composed = application_closure(clone, apps, sources)
+    if main_mode and composed != apps:
+        # Every composed dependency must be promoted from the same exact source commit.
+        resolve_seeds(tree, composed, main_mode=True, commit=None, main_ref=main_ref)
+    footprint = produce(
+        clone, work, [sources[app].component for app in composed], seeds,
+        deadline=deadline, cold_cache=cold_cache, environ=environ,
+    )
+    note = (f"commit={seeds.commit[:12]} main={seeds.main[:12]} dev={seeds.dev[:12]}"
+            f" published-applications={seeds.published} composed={','.join(composed)}")
+    return footprint, seeds, note
+
+
 # --------------------------------------------------------------------------- harness
 
 
@@ -431,11 +460,12 @@ class Conformance:
     def _scan(self, root: Path | None = None) -> list[str]:
         return guard.processes_mentioning(root or self.fixture, env=self.real_env)
 
-    def _install(self, *, stage: bool) -> None:
+    def _install(self, *, stage: bool, applications: tuple[Any, ...] | None = None) -> None:
         from worktree_manager.application_footprints import install
 
         try:
-            install(self.applications, stage=stage, deadline=self.deadline)
+            install(self.applications if applications is None else applications, stage=stage,
+                    deadline=self.deadline)
         except subprocess.CalledProcessError as error:
             # Application commands write to the inherited console, so the run log holds their output.
             raise RuntimeError(f"install(stage={stage}) exited {error.returncode} (application output precedes "
@@ -464,26 +494,11 @@ class Conformance:
         if self.footprint is not None:
             raise NotApplicable(f"reusing prepared footprint {self.footprint}")
         tree = Path(self.args.tree or REPO).absolute()
-        self.seeds = resolve_seeds(tree, self.apps, main_mode=self.args.main, commit=self.args.commit)
-        clone = checkout(tree, self.work, self.seeds)
-        missing = produce_prerequisites(self.work, self.real_env, cwd=clone)
-        if missing:
-            raise StepRefused(f"{PRODUCE_PREREQUISITES}: {'; '.join(missing)}")
-        sources = discover(clone)
-        unknown = [app for app in self.apps if app not in sources]
-        if unknown:
-            raise ValueError(f"unknown applications at {self.seeds.commit}: {unknown}")
-        composed = application_closure(clone, self.apps, sources)
-        if self.args.main and composed != self.apps:
-            # Every composed dependency must be promoted from the same exact source commit.
-            resolve_seeds(tree, composed, main_mode=True, commit=None)
-        self.footprint = produce(
-            clone, self.work, [sources[app].component for app in composed], self.seeds,
+        self.footprint, self.seeds, note = compose(
+            tree, self.work, self.apps, main_mode=self.args.main, commit=self.args.commit,
             deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
         )
-        seeds = self.seeds
-        return (f"commit={seeds.commit[:12]} main={seeds.main[:12]} dev={seeds.dev[:12]}"
-                f" published-applications={seeds.published} composed={','.join(composed)}")
+        return note
 
     def plan(self) -> str:
         from worktree_manager.application_footprints import plan
@@ -557,6 +572,9 @@ class Conformance:
             raise AssertionError("; ".join(problems))
         return "; ".join(f"{Path(item.source).name} pid={item.pid} port={item.port}" for item in endpoints)
 
+    def subscriber(self, endpoint: Any, root: Path) -> Any:
+        return manager_subscriber(endpoint, root)
+
     def _manager_endpoint(self, app: Any) -> Any:
         from worktree_manager import mux_daemon_cutover as cutover
 
@@ -580,7 +598,7 @@ class Conformance:
             if ROUTING.get(app.name, Routing()).manager:
                 endpoint = self._manager_endpoint(app)
                 self.pids[app.name] = {endpoint.pid} if endpoint.pid else set()
-                self.subscribers.enter_context(manager_subscriber(endpoint, app.root))
+                self.subscribers.enter_context(self.subscriber(endpoint, app.root))
                 notes.append(f"{app.name}: healthy pid={endpoint.pid}; consumer held")
                 continue
             if kind == "private":
@@ -675,7 +693,8 @@ class Conformance:
         if any(self.pids.values()) and not statuses:
             raise AssertionError("services ran but no cleanup receipt was recorded")
         if any(status != "settled" for status in statuses):
-            raise AssertionError(f"unsettled cleanup receipts: {statuses}")
+            raise AssertionError("unsettled cleanup receipts: " + ", ".join(
+                f"{getattr(result, 'status', result)}:{getattr(result, 'reason', '?')}" for result in self.cleanup))
         return f"{len(statuses)} cleanup receipt(s) settled"
 
     def native_cleanup(self) -> str:
@@ -717,13 +736,17 @@ class Conformance:
     def isolation_guard(self) -> str:
         if not self.isolation.before:
             raise NotApplicable("no real-profile baseline")
-        allow = [*self.args.guard_allow, *(ACTIVE_PROFILE_NOISE if self.args.tolerate_active_profile else ())]
+        allow = [*OS_NOISE, *self.args.guard_allow, *(ACTIVE_PROFILE_NOISE if self.args.tolerate_active_profile else ())]
         self.guard_result = self.isolation.finish(
             allow=allow, isolation_root=self.work, read_file=guard.file_reader(self.profile),
         )
         if not self.guard_result.ok:
             raise AssertionError(json.dumps(self.guard_result.as_dict(limit=20)))
         return f"real profile unchanged ({len(self.guard_result.tolerated)} tolerated change(s))"
+
+    def disposable(self) -> list[Path]:
+        """Run output removed after a pass unless ``--keep``."""
+        return [self.fixture, self.work / "src", self.work / "tmp"]
 
     def receipt(self, wall: float) -> dict[str, Any]:
         return {
@@ -770,7 +793,7 @@ def only_governed_feed_missing(receipt: Mapping[str, Any]) -> bool:
     )
 
 
-def run_command(args: argparse.Namespace) -> int:
+def run_command(args: argparse.Namespace, factory: Callable[..., Conformance] | None = None) -> int:
     if args.footprint and (args.tree or args.main or args.commit):
         raise SystemExit("--footprint excludes --tree, --main and --commit")
     if args.main and args.commit:
@@ -780,7 +803,7 @@ def run_command(args: argparse.Namespace) -> int:
         raise SystemExit(f"--work-root must be new or empty: {work}")
     work.mkdir(parents=True, exist_ok=True)
     bootstrap_paths()
-    harness = Conformance(args, echo=_echo)
+    harness = (factory or Conformance)(args, echo=_echo)
     receipt = harness.execute()
     destination = Path(args.receipt or work / "receipt.json")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -789,7 +812,7 @@ def run_command(args: argparse.Namespace) -> int:
         with open(args.summary, "a", encoding="utf-8") as handle:
             handle.write(summary_markdown(receipt))
     if receipt["verdict"] == "passed" and not args.keep:
-        for leftover in (harness.fixture, work / "src", work / "tmp"):
+        for leftover in harness.disposable():
             shutil.rmtree(leftover, ignore_errors=True)
     print(f"{receipt['verdict']}: {' '.join(receipt['apps'])} in {receipt['wall_seconds']}s -> {destination}")
     return EXIT_CODES[receipt["verdict"]]
@@ -851,6 +874,9 @@ def parser() -> argparse.ArgumentParser:
         help="exit 0 when a receipt is incomplete solely for want of a governed package feed",
     )
     feed_gap.add_argument("--receipt", required=True)
+    from footprint_transition import add_parser as add_transition
+
+    add_transition(commands)
     return root
 
 
@@ -859,6 +885,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "feed-gap":
         receipt = json.loads(Path(args.receipt).read_text(encoding="utf-8"))
         return 0 if only_governed_feed_missing(receipt) else 1
+    if args.command == "transition":
+        from footprint_transition import transition_command
+
+        return transition_command(args)
     return run_command(args) if args.command == "run" else select_command(args)
 
 

@@ -173,6 +173,7 @@ python tools/footprint_conformance.py select --changed-paths-file changed.txt
   fails when a slot path exceeds the 258-character `CreateProcess` limit.
 - `--tolerate-active-profile` ignores ordinary activity from other sessions on
   a developer profile (worktree state, logs, update state, daemon registries).
+  Windows' own `\Microsoft\Windows\` scheduled tasks are always tolerated.
   Such changes still fail the run if they name its work root. Add narrower
   exceptions with `--guard-allow <glob>`.
 - `--cold-cache` uses a private uv cache, `--timeout` bounds the whole run
@@ -206,3 +207,57 @@ when either is missing, instead of failing deep inside the producer:
 
 `--summary <file>` appends the verdict and every failed or refused step to a
 Markdown file; the workflow points it at `$GITHUB_STEP_SUMMARY`.
+
+## Update and transition matrix (T2)
+
+`transition` reuses the same isolated profile, producer, isolation guard,
+private routing, cleanup and service-survival checks to move one application
+between two promoted versions. Workflow:
+`.github/workflows/footprint-transition.yml`, daily schedule and manual
+dispatch only, non-required and never a promotion prerequisite. Hosted
+runners treat a feed-only stop as neutral, as above.
+
+- **Versions.** B is Main's promoted `apps/` bytes (`--main`), a dispatched
+  candidate (`--commit`, default `HEAD`) or a prepared `--b-footprint`. A is
+  the last first-parent Main commit before B's Main that changed the
+  application's `apps/<app>/runtime-source.json` (`--a-main <sha>` overrides),
+  or current Main when B is a candidate; `--a-footprint` reuses a prepared A.
+  Nothing unreleased is fetched. A and B must differ in full version.
+- **`update`** (any routed or command-only application): stage and activate A, hold a consumer,
+  stage B while A keeps serving and stays selected, activate B (the outgoing
+  service must retire within 120 s and must not still serve B), repeat B
+  idempotently, run B's declared commands, then reverse to A with the same retirement proof. The
+  workflow covers `worktree-manager` (resident daemon),
+  `agent-dispatch-service` (private routing) and `budget-guidance`
+  (command-only). A and B are classified separately, so a service B adds is
+  checked as a service; an application that declares a service without proved
+  private routing on either side is refused.
+- **`overlap`** (`worktree-manager`): a second transition back to A starts
+  while the first (A -> B) is still running or its outgoing daemon has not
+  exited. The case is refused (`overlap not achieved`) rather than passed if
+  no overlap occurred. Both transitions must succeed and the profile must
+  converge on A with exactly one fixture Manager daemon, no orphan and settled
+  cleanup receipts.
+- **`legacy`** (`worktree-manager`): with the profile's
+  `~/.copilot-extensions/install-footprint` selector at `legacy`, the legacy
+  Manager is installed from `worktree-manager/` of a Main checkout
+  (`--legacy-commit`, default Main) into the isolated `~/.worktree-manager`
+  and held. The selector moves to `new` and B is staged while legacy keeps
+  serving, then activated; then back to `legacy`. After each move exactly one
+  fixture Manager daemon may run (a second is a duplicate-daemon failure).
+
+Every case holds an authenticated subscriber on each serving daemon across
+staging and activation, so the Manager's idle linger cannot end a daemon and
+cause a false failure. A held consumer tolerates its daemon going away only
+once that daemon has exited; an error while it still runs fails the step.
+Every retirement and convergence wait is bounded by the run's ordinary-work
+deadline, leaving the cleanup reserve intact.
+
+```powershell
+python tools/footprint_conformance.py transition --case update --app worktree-manager --main --work-root <new-empty-dir> --tolerate-active-profile
+python tools/footprint_conformance.py transition --case overlap --app worktree-manager --a-footprint <A> --b-footprint <B> --work-root <new-empty-dir>
+python tools/footprint_conformance.py transition --case legacy --app worktree-manager --b-footprint <B> --work-root <new-empty-dir>
+```
+
+The receipt adds `case` and per-move `transition` evidence (activation time,
+incoming and outgoing pids, overlap state and the converged daemon).
