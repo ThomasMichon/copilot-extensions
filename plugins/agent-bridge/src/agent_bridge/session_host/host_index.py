@@ -281,7 +281,15 @@ class HostIndex:
 
     @contextmanager
     def _locked_records(self, *, strict: bool = False) -> Iterator[None]:
-        """Reload under the existing mutex; the caller flushes only a committed change."""
+        """Reload under the existing mutex; the caller flushes only a committed change.
+
+        A strict read never creates storage: an absent root (the mutex lives
+        in it) has no records, so the caller sees an empty map unlocked.
+        """
+        if strict and not self._path.parent.exists():
+            self._records, self._undecodable = {}, {}
+            yield
+            return
         with self._locked_index():
             if strict:
                 # Do not silently fill absent owner fields or drop unknown records on flush.
@@ -384,14 +392,25 @@ class HostIndex:
         resume flag) is flushed first; only then does ``apply`` run, still
         under the lock, so it must not await or re-enter this index. Every
         failure raises :class:`HostIndexFenceError` with nothing changed and
-        ``apply`` not run. A missing index, an unexpected envelope or a row
-        for the session that cannot be decoded is a ``read`` failure, never
-        an absent launch -- except when provisioning a session's first launch
-        (``expected`` None with a ``replacement``), which may create the file.
+        ``apply`` not run. A missing index in an existing root, an unexpected
+        envelope or a row for the session that cannot be decoded is a ``read``
+        failure, never an absent launch -- except when provisioning a
+        session's first launch (``expected`` None with a ``replacement``),
+        which may create the file. An absent root proves no launch: a fence
+        expecting none seeds it as its creator (:meth:`provision_root`, root
+        and empty index together) before taking the lock; any other fence on
+        an absent root is a ``read`` failure that creates nothing.
         """
         if replacement is not None and replacement.session_id != session_id:
             raise ValueError("replacement record is for a different session")
         with ExitStack() as stack:
+            if not self._path.parent.exists():
+                if expected is not None:
+                    raise HostIndexFenceError("read")
+                try:
+                    type(self).provision_root(self._path.parent)
+                except (AlreadyRunningError, OSError, ValueError):
+                    raise HostIndexFenceError("flush") from None
             try:
                 stack.enter_context(self._locked_index())
             except (AlreadyRunningError, OSError):
@@ -468,8 +487,9 @@ class HostIndex:
         under the cross-process mutex: an unreadable index raises rather than
         reading as absent, and a record another generation registered between
         the match and the removal is kept. ``matches`` runs outside the mutex.
-        Returns ``None`` without a record, ``False`` when it does not match or
-        was replaced, ``True`` once removed. Blocking: run it off the event loop.
+        Neither creates storage: an absent root has no record. Returns
+        ``None`` without a record, ``False`` when it does not match or was
+        replaced, ``True`` once removed. Blocking: run it off the event loop.
         """
         with self._locked_records(strict=True):
             current = self._records.get(session_id)
@@ -655,11 +675,19 @@ class HostIndex:
 
         Under the cross-process lock, re-read the durable records and return
         the session's indexed launch (``None``: provably none). A missing
-        index, an unexpected envelope or an undecodable row for the session
-        raises :class:`HostIndexFenceError` (``read``) instead of looking
-        absent, so a relaunch never spawns beside -- and later overwrites --
-        a launch this build cannot read. Refreshes the cache :meth:`get` reads.
+        index in an existing root, an unexpected envelope or an undecodable
+        row for the session raises :class:`HostIndexFenceError` (``read``)
+        instead of looking absent, so a relaunch never spawns beside -- and
+        later overwrites -- a launch this build cannot read. An absent root
+        proves no launch (every writer creates the root and its index
+        together) and is read without creating anything, unless this process
+        still holds the session's launch: that storage was lost, so it is a
+        ``read`` failure too. Refreshes the cache :meth:`get` reads.
         """
+        if not self._path.parent.exists():
+            if session_id in self._records or session_id in self._undecodable:
+                raise HostIndexFenceError("read")
+            return None
         with ExitStack() as stack:
             try:
                 stack.enter_context(self._locked_index())

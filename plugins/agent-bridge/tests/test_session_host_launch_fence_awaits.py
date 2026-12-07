@@ -1686,6 +1686,123 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
         assert kept is not None and is_retiring(kept)
 
 
+# -- an absent host root is "no launch"; a root without an index is unknown ----------
+
+
+class _Respawned(Exception):
+    """The resume was admitted past its launch check and reached a respawn."""
+
+
+def _resume_rig(manager: Any, monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    """A stopped local session whose index lives at ``root``; a respawn raises."""
+    _session(manager, SpawnTarget(type="local", cwd=str(root.parent)))
+    session = manager._sessions["s1"]
+    session.status = SessionStatus.STOPPED
+    session.event_log = MagicMock()
+    manager._host_index = HostIndex(root / "index.json", load=False)
+    respawn = AsyncMock(side_effect=_Respawned())
+    monkeypatch.setattr("agent_bridge.session_manager.spawn", respawn)
+    monkeypatch.setattr(manager, "_connect_via_session_host", respawn)
+
+
+def test_a_strict_read_of_an_absent_root_creates_no_storage(tmp_path: Path) -> None:
+    """A strict read never creates the root a later fence would trust.
+
+    Every writer creates the host root and its index together, so an absent
+    root proves no launch and every strict reader sees none. A fence that
+    expected a launch is still ``read`` (a missing file never lets it settle
+    ownership), and none of them leaves a root without an index behind.
+    """
+    root = tmp_path / "hosts"
+    index = HostIndex(root / "index.json", load=False)
+    rec = _record(boundary="local")
+    assert index.admit("s1") is None
+    assert index.retire_matching("s1", lambda _rec: True) is None
+    assert index.release("s1", "gen", expected=rec) is False
+    with pytest.raises(KeyError):
+        index.claim(
+            "s1", generation="gen", owner_pid=os.getpid(), pid_alive=lambda _pid: True, expected=rec,
+        )
+    with pytest.raises(HostIndexFenceError) as raised:
+        index.fenced_launch("s1", rec, retire=True, allow_absent=True)
+    assert raised.value.reason == "read"
+    assert not root.exists()
+
+
+def test_a_fence_expecting_no_launch_seeds_an_absent_root_as_its_creator(tmp_path: Path) -> None:
+    """Ending a session that never launched commits on an absent root.
+
+    The fence provisions the root and its empty index together, then
+    compares under the lock as usual; a first launch's provisioning fence
+    does the same and indexes the launch.
+    """
+    ended = HostIndex(tmp_path / "ended" / "index.json", load=False)
+    applied: list[str] = []
+    ended.fenced_launch("s1", None, apply=lambda: applied.append("ended"))
+    assert applied == ["ended"]
+    assert json.loads(ended._path.read_text()) == {"version": 1, "hosts": {}}
+    first = HostIndex(tmp_path / "first" / "index.json", load=False)
+    rec = _record(boundary="local")
+    first.fenced_launch("s1", None, replacement=rec)
+    assert launch_identity(HostIndex(first._path).admit("s1")) == launch_identity(rec)
+
+
+def test_admit_fails_closed_when_this_process_lost_its_launch_root(tmp_path: Path) -> None:
+    """A deleted root is no proof of "no launch" for a launch this process indexed."""
+    root = tmp_path / "hosts"
+    index = HostIndex(root / "index.json", load=False)
+    index.register(_record(boundary="local"))
+    for path in sorted(root.iterdir()):
+        path.unlink()
+    root.rmdir()
+    with pytest.raises(HostIndexFenceError) as raised:
+        index.admit("s1")
+    assert raised.value.reason == "read"
+    assert index.get("s1") is not None
+    assert not root.exists()
+
+
+@pytest.mark.asyncio
+async def test_resume_on_an_absent_root_proceeds_and_creates_no_storage(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Resume admission reads an absent root as "no launch" without creating it."""
+    root = tmp_path / "absent-hosts"
+    _resume_rig(session_manager, monkeypatch, root)
+    with pytest.raises(_Respawned):
+        await session_manager.resume_session("s1")
+    assert not root.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heal", ["graceful-exit", "first-launch"])
+async def test_a_root_without_an_index_pends_resume_until_a_writer_seeds_it(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, heal: str,
+) -> None:
+    """The upgrade case: an older build created the root but never an index.
+
+    A missing index in an existing root is not known to be empty, so resume
+    reports pending ``read`` instead of spawning beside a launch it cannot
+    see, and the read writes no index. The state heals at the first writer:
+    a graceful exit's claim release or the first provisioned launch.
+    """
+    root = tmp_path / "legacy-hosts"
+    root.mkdir()
+    _resume_rig(session_manager, monkeypatch, root)
+    with pytest.raises(LaunchFencePendingError) as raised:
+        await session_manager.resume_session("s1")
+    assert raised.value.reason == "read"
+    assert not (root / "index.json").exists()
+    index = session_manager._host_index
+    if heal == "graceful-exit":
+        index.release_all("outgoing-generation")
+    else:
+        other = replace(_record("other-launch", boundary="local"), session_id="s2")
+        index.fenced_launch("s2", None, replacement=other)
+    with pytest.raises(_Respawned):
+        await session_manager.resume_session("s1")
+
+
 @pytest.mark.asyncio
 async def test_a_refused_reap_is_no_failed_liveness_reattach(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,

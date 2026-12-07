@@ -24,11 +24,13 @@ makes that interleaving impossible:
    generation with the record the operation captured. A fresh start indexes
    its first launch before it can hold the launch lock, so an operation that
    captured "no launch" is refused by that same compare-and-set.
-3. **Fail closed on absence.** A missing index, an unexpected envelope or an
-   undecodable row for the session is unknown, never "no launch": the fence
-   reports pending recovery. Only provisioning a first launch may create the
-   index. Every resume first admits its session's row by a strict fresh read
-   (:meth:`_admit_relaunch`), before it may reattach or respawn.
+3. **Fail closed on absence.** A missing index in an existing root, an
+   unexpected envelope or an undecodable row for the session is unknown,
+   never "no launch": the fence reports pending recovery. Only provisioning a
+   first launch may create the index; an absent root proves no launch and a
+   strict read never creates one. Every resume first admits its session's row
+   by a strict fresh read (:meth:`_admit_relaunch`), before it may reattach or
+   respawn.
 4. **Side effects bound to captured identity.** A reap never removes the
    lattice bridge-lock: a stale lock is retained, readers prove its liveness
    by its pid and start time, and a later write replaces it, so no removal
