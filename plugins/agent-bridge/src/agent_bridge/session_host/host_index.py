@@ -33,7 +33,7 @@ from typing import Any
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.claims import ClaimConflict, decide_acquire
 
-from .host_inventory import HostInventory, HostInventoryError
+from .host_inventory import MAX_PID, HostInventory, HostInventoryError
 
 __all__ = ["ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "launch_identity"]
 
@@ -148,19 +148,33 @@ _EXTRA_TYPES: dict[str, tuple[type, ...]] = {
     "host_group_leader": (bool,),
     "elevated": (bool,),
 }
+_PID_FIELDS = ("host_pid", "child_pid", "owner_pid")
+# What a read of the index file raises when it is unreadable: a JSON integer
+# literal past the interpreter's digit limit is a plain ``ValueError`` (not a
+# ``JSONDecodeError``) and a non-mapping envelope an ``AttributeError``.
+_READ_ERRORS = (OSError, ValueError, AttributeError, TypeError)
 
 
 def _decode_record(sid: str, rec: object) -> HostRecord | None:
     """``rec`` as the launch filed under ``sid``, or ``None`` when it is not one.
 
     Every supplied field must carry its annotated JSON type (a ``bool`` is
-    not an ``int``), pids and ports must be non-negative (a zero port is a
+    not an ``int``), pids and ports must be in range (a zero port is a
     supported placeholder), ``created_at`` finite, and the fenced ``extra``
     entries well typed; the embedded ``session_id`` must name ``sid``.
     Dataclass construction checks none of this, and a row that decodes
     with a wrong type only fails later, at a reattach that then looks like
-    an ordinary failed attach.
+    an ordinary failed attach. Total: a check that raises (an integer too
+    large for a float, say) leaves the row undecodable instead of escaping
+    the index read.
     """
+    try:
+        return _checked_record(sid, rec)
+    except Exception:  # noqa: BLE001 -- any failed check is an undecodable row
+        return None
+
+
+def _checked_record(sid: str, rec: object) -> HostRecord | None:
     if type(rec) is not dict or not all(key in rec for key in _REQUIRED_FIELDS):
         return None
     for key, value in rec.items():
@@ -176,6 +190,7 @@ def _decode_record(sid: str, rec: object) -> HostRecord | None:
         return None
     if (
         rec["session_id"] != sid or rec["port"] > 65535
+        or any(rec.get(key, 0) > MAX_PID for key in _PID_FIELDS)
         or not math.isfinite(rec.get("created_at", 0.0))
     ):
         return None
@@ -253,7 +268,7 @@ class HostIndex:
         """
         try:
             self._load_or_raise()
-        except (json.JSONDecodeError, OSError):
+        except _READ_ERRORS:
             pass
 
     def _load_or_raise(self, *, require_envelope: bool = False) -> None:
@@ -270,7 +285,10 @@ class HostIndex:
                 raise FileNotFoundError("Session Host index is missing")
             self._records, self._undecodable = {}, {}
             return
-        raw = json.loads(self._path.read_text())
+        try:
+            raw = json.loads(self._path.read_text())
+        except RecursionError:
+            raise ValueError("Session Host index nests deeper than JSON can parse") from None
         if require_envelope and (
             type(raw) is not dict
             or type(raw.get("hosts")) is not dict
@@ -504,7 +522,7 @@ class HostIndex:
                 self._records, self._undecodable = {}, {}
             else:
                 self._load_or_raise(require_envelope=True)
-        except (OSError, ValueError, AttributeError, TypeError):
+        except _READ_ERRORS:
             raise HostIndexFenceError("read") from None
         if self._unreadable(session_id):
             raise HostIndexFenceError("read")
@@ -763,7 +781,7 @@ class HostIndex:
                 raise HostIndexFenceError("lock") from None
             try:
                 self._load_or_raise(require_envelope=True)
-            except (OSError, ValueError, AttributeError, TypeError):
+            except _READ_ERRORS:
                 raise HostIndexFenceError("read") from None
             if self._unreadable(session_id):
                 raise HostIndexFenceError("read")

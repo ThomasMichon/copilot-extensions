@@ -7,7 +7,10 @@ when the calling operation already holds it, skipped when another operation
 is in flight -- that operation owns the launch, and a later pass re-inspects
 it. Under the lock it first re-verifies the inspected session is still the
 live one -- an end that ran during the inspection removed it and retired its
-launch, and must not be undone. The outcome then commits once through the
+launch, and must not be undone -- and that no other operation has held its
+launch lock since the inspection began (the lock's epoch): an operation that
+ran in between owns whatever it left, even with no index row to compare, so
+the outcome is stale and is dropped whole. The outcome then commits once through the
 index's compare-and-set, so a launch another bridge replaced or retired since
 the inspection is left as it is: its record, forward, relays and target
 locks survive.
@@ -152,23 +155,26 @@ async def apply_remote_recovery_outcome(
     existing: Any,
     status: str,
     record: Any,
+    *,
+    epoch: int | None,
 ) -> int:
     """Apply one inspection outcome; returns how many records it newly recovered.
 
-    Runs under the session's launch lock (see the module docstring). A fence
-    that cannot be completed raises ``LaunchFencePendingError`` for the caller
-    to hold.
+    ``epoch`` is ``launch_lock_epoch(session)`` read with ``existing``, before
+    the inspection's first await. Runs under the session's launch lock (see
+    the module docstring). A fence that cannot be completed raises
+    ``LaunchFencePendingError`` for the caller to hold.
     """
     from .session_launch_lock import launch_lock_held
 
     if launch_lock_held(session):
-        return await _apply_outcome(manager, session, existing, status, record)
+        return await _apply_outcome(manager, session, existing, status, record, epoch)
     if session._lifecycle_lock.locked():
         log.info("A launch-bound operation is in flight for %s; leaving its "
                  "recovery outcome to it", session.session_id)
         return 0
     async with session._lifecycle_lock:
-        return await _apply_outcome(manager, session, existing, status, record)
+        return await _apply_outcome(manager, session, existing, status, record, epoch)
 
 
 async def _apply_outcome(
@@ -177,6 +183,7 @@ async def _apply_outcome(
     existing: Any,
     status: str,
     record: Any,
+    epoch: int | None,
 ) -> int:
     from .session_status import SessionStatus
 
@@ -184,6 +191,14 @@ async def _apply_outcome(
     if manager._sessions.get(sid) is not session or session.status == SessionStatus.ENDED:
         log.info("Session %s ended during its Session Host recovery inspection; "
                  "ignoring the late outcome", sid)
+        return 0
+    # Unchanged: the inspecting operation held the lock throughout; one more:
+    # only this application's own acquisition. Anything else -- or an epoch
+    # read while another operation held the lock -- is a stale outcome.
+    generation = getattr(session._lifecycle_lock, "generation", None)
+    if epoch is None or generation not in (epoch, epoch + 1):
+        log.info("Another launch-bound operation ran for %s during its Session "
+                 "Host recovery inspection; ignoring the stale outcome", sid)
         return 0
     if status == "live" and record is not None:
         return _apply_live(manager, session, existing, record)

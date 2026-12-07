@@ -56,6 +56,7 @@ from agent_bridge.session_host_launch_fence import LaunchFencePendingError, is_r
 from agent_bridge.session_host_recovery_outcomes import apply_remote_recovery_outcome
 from agent_bridge.session_launch_lock import (
     SessionLaunchLock,
+    launch_lock_epoch,
     launch_lock_held,
     launch_lock_scope,
 )
@@ -412,7 +413,10 @@ async def _op_recovery_outcome(manager: Any, monkeypatch: pytest.MonkeyPatch) ->
     session, old, _fire, _calls = _setup(manager, monkeypatch, "superseded", "codespace")
     blocker = _Blocker(manager, session)
     manager._relays["s1"] = [_Handle(hook=blocker)]
-    assert await apply_remote_recovery_outcome(manager, session, old, "dead", None) == 0
+    epoch = launch_lock_epoch(session)
+    assert await apply_remote_recovery_outcome(
+        manager, session, old, "dead", None, epoch=epoch,
+    ) == 0
     await blocker.finish()
     assert "s1" not in manager._relays
 
@@ -730,7 +734,9 @@ async def test_a_recovery_outcome_never_revives_a_session_ended_during_inspectio
     elif ended == "ended":
         session.status = SessionStatus.ENDED
     record = _record(boundary="codespace")
-    recovered = await apply_remote_recovery_outcome(manager, session, None, "live", record)
+    recovered = await apply_remote_recovery_outcome(
+        manager, session, None, "live", record, epoch=launch_lock_epoch(session),
+    )
     current = HostIndex(manager._host_index._path).get("s1")
     if ended is None:
         assert recovered == 1 and acquired == ["s1"]
@@ -738,6 +744,73 @@ async def test_a_recovery_outcome_never_revives_a_session_ended_during_inspectio
         return
     assert recovered == 0 and acquired == [] and current is None
     assert calls.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intervening", [True, False])
+async def test_a_stale_absent_outcome_leaves_a_later_operations_ownership(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, intervening: bool,
+) -> None:
+    """4822279136: a delayed "missing" with no row cannot release a newer attempt.
+
+    Recovery inspects a container Host with no index row. Meanwhile a resume
+    takes the launch lock, acquires the target lock and launch-pending marker,
+    and fails with cleanup pending, leaving no row. The late "missing" outcome
+    has no record to compare, so it is fenced by the launch lock's epoch: it
+    releases neither (without the intervening resume it settles as before).
+    """
+    manager = session_manager
+    released: list[str] = []
+
+    class _TargetLock:
+        def __init__(self, key: str, **_kwargs: object) -> None:
+            self.key = key
+
+        def acquire(self) -> None:
+            return None
+
+        def release(self) -> None:
+            released.append(self.key)
+
+    monkeypatch.setattr("ssh_manager.TargetLock", _TargetLock)
+    target = SpawnTarget(type="command", project="p", cwd="/w", container={"name": "box"})
+    session = _session(manager, target)
+    inspecting, answer = asyncio.Event(), asyncio.Event()
+
+    async def recover_record(_sid: str) -> None:
+        inspecting.set()
+        await answer.wait()
+
+    spawner = SimpleNamespace(
+        boundary="container",
+        can_inspect_without_wake=AsyncMock(return_value=True),
+        recover_record=recover_record,
+    )
+    monkeypatch.setattr(
+        "agent_bridge.session_host.container_transport.build_container_spawner",
+        lambda *_a, **_kw: spawner,
+    )
+    if not intervening:
+        manager._acquire_container_lock("s1", "box")
+        manager._set_container_launch_pending("s1", True)
+    recovery = asyncio.create_task(manager._recover_remote_host_records(session_ids={"s1"}))
+    await inspecting.wait()
+    if intervening:
+        async with session._lifecycle_lock:  # the resume's attempt, cleanup pending
+            manager._acquire_container_lock("s1", "box")
+            manager._set_container_launch_pending("s1", True)
+    answer.set()
+    assert await recovery == 0
+    assert manager._host_index.get("s1") is None
+    container = target.container
+    assert container is not None
+    if intervening:
+        assert manager._container_lock_sessions.get("s1") == "box" and released == []
+        assert container.get("launch_pending_session_id") == "s1"
+        manager._release_container_lock("s1")
+    else:
+        assert "s1" not in manager._container_lock_sessions and released == ["container:box"]
+        assert "launch_pending_session_id" not in container
 
 
 # -- (b) a cross-process change is refused at the commit, ownership retained ----------
@@ -951,12 +1024,15 @@ async def _recovery_dead(manager: Any, monkeypatch: pytest.MonkeyPatch, failure:
     fwd, relay = _Handle(), _Handle()
     manager._forwards["s1"] = fwd
     manager._relays["s1"] = [relay]
+    epoch = launch_lock_epoch(session)
     fire()  # the launch changed after the read-only inspection's awaits
     if failure in ("superseded", "owner"):
-        assert await apply_remote_recovery_outcome(manager, session, old, "dead", None) == 0
+        assert await apply_remote_recovery_outcome(
+            manager, session, old, "dead", None, epoch=epoch,
+        ) == 0
     else:
         with pytest.raises(LaunchFencePendingError):
-            await apply_remote_recovery_outcome(manager, session, old, "dead", None)
+            await apply_remote_recovery_outcome(manager, session, old, "dead", None, epoch=epoch)
     fire.check()
     assert manager._forwards["s1"] is fwd and manager._relays["s1"] == [relay]
     assert not fwd.touched and not relay.touched
@@ -1222,20 +1298,23 @@ def _index_with(root: Path, row: object) -> HostIndex:
     [
         {"nonce": 17}, {"port": True}, {"port": 70000}, {"host_pid": -1}, {"child_pid": 71.0},
         {"owner_pid": False}, {"created_at": "yesterday"}, {"created_at": float("inf")},
+        {"created_at": 10**400}, {"host_pid": 2**31},
         {"resume_on_reattach": 1}, {"endpoint": None}, {"extra": []},
         {"extra": {"child_process_start": 17}}, {"extra": {"host_process_start": ["t"]}},
         {"extra": {"retiring": "yes"}}, {"extra": {"host_group_leader": 1}},
     ],
-    ids=lambda change: "-".join(f"{key}={value!r}" for key, value in change.items()),
+    ids=lambda change: "-".join(f"{key}={value!r}"[:48] for key, value in change.items()),
 )
 def test_a_mistyped_row_is_unknown_storage_not_a_launch(tmp_path: Path, change: dict[str, Any]) -> None:
-    """4821811249: dataclass construction checks no types, so admission does.
+    """4821811249 / 4822279075: dataclass construction checks no types, so admission does.
 
     A row whose field has the wrong type (a ``bool`` is not an ``int``), a
-    negative pid, an impossible port or a non-finite age, or whose fenced
-    ``extra`` entries are mistyped is kept verbatim as undecodable: strict
-    admission reports ``read`` instead of handing a reattach a record it
-    then fails on, and the row survives other sessions' writes.
+    negative or oversized pid, an impossible port, a non-finite age or one
+    too large for a float (whose check raises rather than failing), or whose
+    fenced ``extra`` entries are mistyped is kept verbatim as undecodable:
+    loading the index does not raise, strict admission reports ``read``
+    instead of handing a reattach a record it then fails on, and the row
+    survives other sessions' writes.
     """
     row = {**asdict(_record(boundary="local")), **change}
     index = _index_with(tmp_path / "hosts", row)
@@ -1760,18 +1839,19 @@ async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
     [
         ("undecodable", "reattach"), ("undecodable", "no-acp"), ("undecodable", "cold"),
         ("mismatched", "reattach"), ("mistyped", "reattach"), ("mistyped", "cold"),
-        ("retiring", "no-acp"), ("retiring", "cold"),
+        ("overflowing", "reattach"), ("retiring", "no-acp"), ("retiring", "cold"),
     ],
 )
 async def test_resume_admits_the_stored_launch_before_any_respawn(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     stored: str, path: str,
 ) -> None:
-    """4820355400 / 4820355425 / 4821219798 / 4821811249: every resume reads the index strictly first.
+    """4820355400 / 4820355425 / 4821219798 / 4821811249 / 4822279075: every resume reads the index strictly first.
 
     An undecodable row (written by a newer bridge), one filed under this
     session's key that names another session, or one with a field of the
-    wrong type (which would only fail later, at the reattach) is unknown
+    wrong type or out of range (which would only fail later, at the
+    reattach, or raise while the index loads) is unknown
     storage, not an absent launch or that other session's Host, and a
     ``retiring`` row is a
     committed reap whose Host may still run. Whether the resume would reattach, recreate a session that
@@ -1792,6 +1872,7 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
         "undecodable": dict(_MALFORMED),
         "mismatched": {**asdict(old), "session_id": "s2"},
         "mistyped": {**asdict(old), "nonce": 17},
+        "overflowing": {**asdict(old), "created_at": 10**400},
     }.get(stored, {})
     if stored != "retiring":
         raw = json.loads(manager._host_index._path.read_text())

@@ -369,8 +369,12 @@ class _SessionHostRecoveryMixin:
         from .session_host.container_transport import build_container_spawner
         from .session_host.spawner import RemoteHostDeadError
         from .session_host_recovery_outcomes import apply_remote_recovery_outcome
+        from .session_launch_lock import launch_lock_epoch
 
         groups: dict[str, tuple[Any, list[tuple[Session, Any]]]] = {}
+        # Read with ``existing``, before any await: an outcome applies only if
+        # no other operation has held the session's launch lock since.
+        epochs: dict[str, int | None] = {}
         for session in self._sessions.values():
             if session_ids is not None and session.session_id not in session_ids:
                 continue
@@ -429,6 +433,7 @@ class _SessionHostRecoveryMixin:
                     )
                     groups[name] = (spawner, [])
             groups[name][1].append((session, existing))
+            epochs[session.session_id] = launch_lock_epoch(session)
 
         semaphore = asyncio.Semaphore(3)
 
@@ -521,6 +526,7 @@ class _SessionHostRecoveryMixin:
                 try:
                     recovered += await apply_remote_recovery_outcome(
                         self, session, existing, status, record,
+                        epoch=epochs[session.session_id],
                     )
                 except Exception as exc:
                     log.warning("Could not apply remote Session Host recovery for %s (%s); "

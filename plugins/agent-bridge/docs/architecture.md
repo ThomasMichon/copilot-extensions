@@ -1293,7 +1293,9 @@ with five rules:
    holding it decides; each busy check and its synchronous reap have no await
    between them, so no operation of this bridge can start in between. A
    recovery outcome re-checks, under the lock, that its session is still
-   current and not ended before it registers anything.
+   current and not ended, and that no other operation has held the lock since
+   its inspection began (the lock's `generation` epoch), before it registers or
+   releases anything; a stale outcome is dropped whole.
 2. **One commit-time compare-and-set.** Another bridge replaces a launch only by
    adopting its claim from a proven-dead owner generation. Each operation
    commits its durable mutation once, through `_fence_launch`
@@ -1306,9 +1308,11 @@ with five rules:
    never "no launch". A row whose embedded session id differs from its key is
    undecodable for both sessions: it is never re-keyed or trusted by either.
    So is a row with a field of the wrong type (a boolean is not an integer), a
-   negative pid, an out-of-range port, a non-finite creation time or a
-   mistyped process-identity, signalling or `retiring` entry in `extra`;
-   absent fields keep their legacy defaults and a zero port stays valid.
+   negative or out-of-range pid or port, a non-finite creation time (or one
+   too large for a float) or a mistyped process-identity, signalling or
+   `retiring` entry in `extra`; absent fields keep their legacy defaults and a
+   zero port stays valid. Row decoding is total, and an index JSON cannot parse
+   (an oversized integer literal, too-deep nesting) is unreadable, not a crash.
    Only provisioning a first launch may create the index.
    An absent root is the one proof of "no launch", because every writer
    creates the root and its index together: a strict read reports it empty

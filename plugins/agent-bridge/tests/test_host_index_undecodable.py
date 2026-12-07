@@ -146,3 +146,30 @@ def test_a_row_filed_under_another_sessions_key_is_unknown_to_both(
     index.register(HostRecord(session_id="s4", port=6100, host_pid=62, child_pid=63))
     assert _stored_row(index._path, "s1") == row
     assert _stored_row(index._path, "s2") is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ['{"version": 1, "hosts": {"s1": ' + "7" * 5000 + "}}", "[" * 100_000],
+    ids=["oversized-integer-literal", "deep-nesting"],
+)
+def test_an_unparseable_index_is_unreadable_not_a_startup_crash(
+    tmp_path: Path, payload: str,
+) -> None:
+    """4822279075: no index read escapes as an exception.
+
+    An integer literal beyond the interpreter's digit limit raises a plain
+    ``ValueError`` and deep nesting a ``RecursionError``, neither of which
+    is a ``JSONDecodeError``: loading the index at startup keeps an empty
+    cache instead of crashing, and strict admission reports ``read``
+    without rewriting the file.
+    """
+    path = tmp_path / "hosts.json"
+    path.write_text(payload)
+    index = HostIndex(path)
+    index.refresh()
+    assert index.get("s1") is None
+    with pytest.raises(HostIndexFenceError) as raised:
+        index.admit("s1")
+    assert raised.value.reason == "read"
+    assert path.read_text() == payload
