@@ -1263,7 +1263,13 @@ client, a command target or an elevated relay) under one model:
   `terminate`, so the Host is stopped only after its intent is durable. A
   start that fails before its index record exists has only the cleanup hold as
   durable intent: if the hold cannot be written (write failure or busy
-  ledger), its Host is not signalled and the launch stays pending.
+  ledger), its Host is not signalled and the launch stays pending. The
+  bridge then keeps that launch's custody for the session in memory, and the
+  next launch of the session first retries its reap and is refused until
+  every member is confirmed gone, so an empty ledger never admits a second
+  launch beside it. A bridge exit in that double-failure window drops the
+  in-memory custody; the frontend's connection is already closed, so the
+  Host's own unexpected-disconnect reap remains the fallback.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.

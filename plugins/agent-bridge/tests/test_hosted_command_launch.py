@@ -506,6 +506,65 @@ async def test_a_failed_hosted_start_commits_its_intent_before_the_host_is_stopp
 
 
 @pytest.mark.asyncio
+async def test_an_unheld_failed_start_refuses_the_next_launch_until_it_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No index record and no hold: the custody itself is kept for the session."""
+    from agent_bridge import hosted_cleanup_pending, hosted_transport_prepare
+    from agent_bridge.connect import ConnectError
+
+    real_write = hosted_cleanup_pending._write
+    storage = {"ok": False}
+
+    def write(*a: Any, **k: Any) -> Any:
+        if not storage["ok"]:
+            raise OSError("disk full")
+        return real_write(*a, **k)
+
+    monkeypatch.setattr(hosted_cleanup_pending, "_write", write)
+    monkeypatch.setattr(hosted_transport_prepare, "_UNSETTLED", {})
+    async with _hosted(tmp_path, monkeypatch, "stall") as hosted:
+        hosted.manager._timeouts.session_start = 2.0
+        with pytest.raises(ConnectError):
+            await asyncio.wait_for(hosted.manager._connect_owned_host(
+                hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+                custody=hosted.custody,
+            ), timeout=30)
+        first = hosted.custody.spawned
+        assert first is not None and _pid_alive(first.host_pid) and _pid_alive(first.child_pid)
+        # The ledger is empty, so only the kept custody refuses a second launch.
+        assert hosted_cleanup_pending.settled("sid-stall")
+
+        second = hosted.manager._hosted_launch_custody()
+        with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+            await asyncio.wait_for(hosted.manager._connect_owned_host(
+                hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+                custody=second,
+            ), timeout=30)
+        assert second.spawned is None
+        assert _pid_alive(first.host_pid) and _pid_alive(first.child_pid)
+
+        # Once storage recovers, the next call stops the first launch and proceeds.
+        storage["ok"] = True
+        third = hosted.manager._hosted_launch_custody()
+        argv = list(hosted.session.target.spawn_command)
+        argv[2] = "serve"
+        serve = SpawnTarget(type="command", spawn_command=argv, env={"HOSTED_MARK": "1"})
+        client, acp_sid = await asyncio.wait_for(hosted.manager._connect_owned_host(
+            hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+            custody=third, target=serve,
+        ), timeout=30)
+        hosted.custody = third
+        try:
+            assert acp_sid == "hosted-command-sess"
+            assert not _pid_alive(first.host_pid) and not _pid_alive(first.child_pid)
+            assert hosted_transport_prepare._UNSETTLED == {}
+        finally:
+            with contextlib.suppress(Exception):
+                await client.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_start_closes_its_connection_after_recording_intent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

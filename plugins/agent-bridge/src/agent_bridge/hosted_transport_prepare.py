@@ -204,6 +204,25 @@ def spawner_stderr_tail(spawner: Any) -> str:
     return spawner.stderr_tail()
 
 
+# Failed launches whose reap did not finish, by session: a start that failed
+# before its index record existed and whose cleanup hold could not be written
+# has no other obligation, so the next launch of the session settles it first.
+_UNSETTLED: dict[str, HostedLaunchCustody] = {}
+
+
+async def _settle_unsettled(manager: Any, session_id: str) -> None:
+    """Finish an earlier failed launch's reap; refuse while it is unsettled."""
+    custody = _UNSETTLED.get(session_id)
+    if custody is None:
+        return
+    with contextlib.suppress(Exception):
+        await custody.reap(manager, session_id, "settling an earlier failed launch")
+    if custody.reaped is None:
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
+    if _UNSETTLED.get(session_id) is custody:
+        del _UNSETTLED[session_id]
+
+
 class _HostedTransportMixin:
     """Connect a command target's ACP session through a local Session Host."""
 
@@ -240,7 +259,9 @@ class _HostedTransportMixin:
 
         Refuses while a previous launch of the session has processes not yet
         seen to exit. A failure or cancellation retires whatever Host this
-        call started, through its custody.
+        call started, through its custody; a reap that does not finish keeps
+        that custody for the session, and the next call settles it before
+        admitting another launch.
         """
         from .connect import ConnectTracker
         from .elevated import relay_agent_for
@@ -248,6 +269,7 @@ class _HostedTransportMixin:
         from .session_manager import _default_cwd, _venue_workspace_cwd
 
         manager = cast("SessionManager", self)
+        await _settle_unsettled(manager, session.session_id)
         await asyncio.to_thread(hosted_cleanup_pending.require_settled, session.session_id)
         await prepare_owned_workspace(session, manager._db)
         target = target if target is not None else session.target
@@ -275,6 +297,10 @@ class _HostedTransportMixin:
                 ),
             )
         except BaseException:
-            with contextlib.suppress(Exception):
-                await custody.reap(manager, session.session_id, "hosted launch failed")
+            try:
+                with contextlib.suppress(Exception):
+                    await custody.reap(manager, session.session_id, "hosted launch failed")
+            finally:
+                if custody.spawned is not None and custody.reaped is None:
+                    _UNSETTLED[session.session_id] = custody
             raise
