@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import subprocess
+import types
 import typing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -587,6 +588,42 @@ def test_cherry_timeout_backoff_skips_repeat_timeouts_in_display_sweeps_and_bypa
     assert _classify(worktree, tier=memo.DORMANT).state == WorktreeState.WIP
     assert _classify(worktree, tier=memo.DORMANT, fresh=(_ID,)).state == WorktreeState.COMPLETED
     assert cherry_calls == 2
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_provisional_fallback_outlives_cherry_backoff_until_the_tier_dirty_window(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _common, _git_dir, worktree = layout
+    fake.overrides["rev-list"] = f"1\t{go._CHERRY_MAX_BEHIND + 50}\n"
+    monkeypatch.setattr(git_classification_memo, "time", types.SimpleNamespace(monotonic=clock))
+
+    def cherry_times_out(*args: str, **options: typing.Any) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "cherry":
+            fake.calls.append("cherry")
+            raise subprocess.TimeoutExpired(["git", *args], go._FAR_BEHIND_CHERRY_TIMEOUT)
+        return fake(*args, **options)
+
+    monkeypatch.setattr(go, "git", cherry_times_out)
+    backoff = git_classification_memo.CHERRY_BACKOFF_SECONDS
+    assert memo.DORMANT.dirty_ttl > backoff > memo.HOT.dirty_ttl
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+    # A roster pass longer than the cherry backoff still reuses the dormant fallback.
+    clock.now += backoff + 1
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+    clock.now += memo.DORMANT.dirty_ttl - backoff - 1
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+
+    # Expiry follows the tier of each lookup, not the tier at store time.
+    clock.now += backoff
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.HOT))
+    clock.now += backoff - 1
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.HOT)) == ["status"]
+    clock.now += 1
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.HOT))
+    clock.now += backoff + 1
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
 
 
 def _counted_packed_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
