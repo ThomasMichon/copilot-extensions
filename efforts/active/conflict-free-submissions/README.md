@@ -128,7 +128,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Phase 6 — Keep it fixed
 - [ ] Scheduled conflict-hotspot report using the measurement above.
-- [ ] Contribution rule: no minified multi-concern files, no enumerations a directory or glob can express. (Hash pins: Phase 0.)
+- [x] Contribution rule: no minified multi-concern files, no enumerations a directory or glob can express. (Hash pins: Phase 0.) Added to `CONTRIBUTING.md` as "Shared files that make PRs conflict" ([journal](<journal/2026/12.07 contribution-rule.md>)).
 
 ### Same-PR hash pin exceptions
 Found by scanning tracked files for the SHA-256 of another tracked file's current bytes, plus the conflict replay. Each is retired, moved to a post-merge workflow, or shown not to require contributor updates.
