@@ -147,7 +147,9 @@ shows, ahead of every profile option:
 
 - No declared forwards: `ExitOnForwardFailure=yes` and `ClearAllForwardings=no`,
   so the client ends when a requested forward cannot be established and the
-  profile cannot clear the requested forwards.
+  profile cannot clear the requested forwards. When forwards are requested and
+  the profile sets `LogLevel QUIET`, the client also gets `LogLevel=FATAL`, so
+  the refusal that ends it is still logged (see below).
 - Declared forwards and no requested ones: `ClearAllForwardings=no`; the
   forward-failure setting is left to the configuration.
 - Declared and requested forwards on distinct far-side ports: both are kept
@@ -169,8 +171,9 @@ resolved again and checked against that configuration (`ssh -G`, run locally
 without connecting). The client is refused with `ValueError` unless its
 forwards are exactly the declared forwards the plan kept plus one remote
 forward per requested port, it disables multiplexing, holds the planned
-forwarding options, and
-stays a foreground stdio session. A configuration OpenSSH cannot resolve is
+forwarding options, does not silence every log message while it owns
+requested forwards without declared ones (a `-q` on the command line cannot
+be overridden, so it is refused), and stays a foreground stdio session. A configuration OpenSSH cannot resolve is
 refused too. `ssh -G` evaluates `Match exec` commands, as the client itself
 would. Callers choose listeners that are free on the far side and tell the far
 side where they are.
@@ -206,6 +209,16 @@ selects, and such a Windows launch is accepted. Preparation and
 verification failures (an unresolvable profile, an `ssh` that cannot run or
 does not answer in time) raise `ValueError` without echoing configuration
 values on every platform.
+A client that ends because the server refused a requested forward exits with
+status 255 and logs `Error: remote port forwarding failed for listen port
+<port>` to stderr (`Warning:` instead, at INFO, for a best-effort forward).
+`ssh_manager.forward_failure.failed_requested_forwards(stderr, requested)`
+returns the requested `"-R <spec>"` strings that stderr reports refused, in
+request order, matched by far-side port; `remote_forward_failures(stderr)`
+returns every refusal (port or socket path, fatal or not). Portable OpenSSH
+and Win32-OpenSSH log the same text. The message does not say whether another
+process holds the port or the server forbids the forward. A caller that
+redirects the client's log (`-E`, `-y`) must read it there instead.
 `ssh_manager.forward_ownership.owned_forward_port(forward)` takes the whole
 `"-R <spec>"` string (for example `"-R 20417:127.0.0.1:9857"`, as passed to
 `self_contained_launch`), not the bare spec. It returns the far-side port of an
