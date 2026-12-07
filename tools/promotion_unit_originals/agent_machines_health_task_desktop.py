@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable, Mapping
+from typing import Any
 
-def require_observable_session(facts, *, station_name, connection_state, inherited_job):
+
+def require_observable_session(
+    facts: dict[str, Any], *, station_name: object, connection_state: object,
+    inherited_job: object,
+) -> dict[str, Any]:
     eligible_name = isinstance(station_name, str) and (
         station_name.casefold() == "console" or station_name.casefold().startswith("rdp-")
     )
@@ -24,7 +30,10 @@ def require_observable_session(facts, *, station_name, connection_state, inherit
     return facts
 
 
-def task_owned_visual_violations(packet, identities, visible_confirmations):
+def task_owned_visual_violations(
+    packet: Mapping[str, Any], identities: Collection[tuple[Any, Any]],
+    visible_confirmations: Iterable[Any],
+) -> list[Any]:
     confirmed = list(visible_confirmations)
     for event in packet.get("violations", []):
         kind = event.get("kind")
@@ -44,7 +53,10 @@ def task_owned_visual_violations(packet, identities, visible_confirmations):
     return confirmed
 
 
-def confirm_visible_task_window(api, windows, identities, *, unavailable_error=RuntimeError):
+def confirm_visible_task_window(
+    api: Any, windows: Mapping[Any, Any], identities: Collection[tuple[Any, Any]], *,
+    unavailable_error: type[BaseException] = RuntimeError,
+) -> dict[str, Any] | None:
     pids = {pid for pid, _birth in identities}
     for hwnd, owner in windows.items():
         if owner[0] not in pids:
@@ -71,7 +83,7 @@ def confirm_visible_task_window(api, windows, identities, *, unavailable_error=R
     return None
 
 
-def make_api():
+def make_api() -> Any:
     import ctypes as ct
     from ctypes import wintypes as wt
     import os
@@ -79,13 +91,13 @@ def make_api():
     from pathlib import Path
     import time
 
-    from sdk_desktop_observer import ObservationBlocked
-    from sdk_desktop_win32 import WinAPI
+    from sdk_desktop_observer import ObservationBlocked  # type: ignore[import-not-found]
+    from sdk_desktop_win32 import WinAPI  # type: ignore[import-not-found]
 
-    class TaskDesktopAPI(WinAPI):
-        def __init__(self):
+    class TaskDesktopAPI(WinAPI):  # type: ignore[misc]
+        def __init__(self) -> None:
             super().__init__()
-            self.wts = ct.WinDLL("wtsapi32", use_last_error=True)
+            self.wts = ct.WinDLL("wtsapi32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
             self._bind(self.wts, {
                 "WTSQuerySessionInformationW": (
                     [wt.HANDLE, wt.DWORD, ct.c_int, ct.POINTER(ct.c_void_p), ct.POINTER(wt.DWORD)],
@@ -93,16 +105,16 @@ def make_api():
                 ),
                 "WTSFreeMemory": ([ct.c_void_p], None),
             })
-            self.receipt_paths = ()
-            self.task_processes = set()
-            self.confirmed_task_windows = []
+            self.receipt_paths: tuple[Path, ...] = ()
+            self.task_processes: set[tuple[int, int]] = set()
+            self.confirmed_task_windows: list[dict[str, Any]] = []
             self.attribution_cleanup_error = False
             self.receipt_check = 0.0
 
-        def prepare_task_observation(self, root):
+        def prepare_task_observation(self, root: str | Path) -> None:
             self.receipt_paths = tuple(Path(root) / name for name in ("console.jsonl", "resolver.jsonl"))
 
-        def refresh_receipts(self, *, force=False):
+        def refresh_receipts(self, *, force: bool = False) -> None:
             now = time.monotonic()
             if not force and now - self.receipt_check < .1:
                 return
@@ -125,11 +137,11 @@ def make_api():
                     ):
                         self.task_processes.add((row["pid"], row["birth"]))
 
-        def owned_identities(self):
+        def owned_identities(self) -> frozenset[tuple[int, int]]:
             self.refresh_receipts(force=True)
             return frozenset(self.task_processes)
 
-        def raw_windows(self):
+        def raw_windows(self) -> Any:
             rows = super().raw_windows()
             self.refresh_receipts()
             if self.confirmed_task_windows:
@@ -141,7 +153,7 @@ def make_api():
                 self.confirmed_task_windows.append(confirmed)
             return rows
 
-        def session_info(self, session, kind):
+        def session_info(self, session: int, kind: int) -> Any:
             buffer, size = ct.c_void_p(), wt.DWORD()
             try:
                 self.check(self.wts.WTSQuerySessionInformationW(
@@ -158,7 +170,7 @@ def make_api():
                 if buffer.value:
                     self.wts.WTSFreeMemory(buffer)
 
-        def require_desktop(self):
+        def require_desktop(self) -> dict[str, Any]:
             contained = wt.BOOL()
             self.check(self.kernel.IsProcessInJob(
                 self.kernel.GetCurrentProcess(), None, ct.byref(contained),

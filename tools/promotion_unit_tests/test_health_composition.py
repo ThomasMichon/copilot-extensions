@@ -11,7 +11,9 @@ import sys
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
+from collections.abc import Callable, Iterator
 from types import ModuleType, SimpleNamespace
+from typing import Any, NoReturn
 from xml.etree import ElementTree
 
 import pytest
@@ -19,20 +21,22 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 11, 9, 12, 30, tzinfo=timezone.utc)
 STAMP = int(NOW.timestamp() * 1000)
+Owners = tuple[dict[str, Any], argparse.ArgumentParser]
+OneShot = tuple[dict[str, Any], Any, dict[str, Any], list[tuple[Any, ...]], argparse.ArgumentParser]
 
 
 @pytest.fixture
-def owners(monkeypatch):
-    def forbidden(*args, **kwargs):
+def owners(monkeypatch: pytest.MonkeyPatch) -> Owners:
+    def forbidden(*args: Any, **kwargs: Any) -> NoReturn:
         raise AssertionError("an actor-free composition test reached a native owner")
 
-    def package(name):
+    def package(name: str) -> Any:
         module = ModuleType(name)
         module.__path__ = []
         monkeypatch.setitem(sys.modules, name, module)
         return module
 
-    def load(name, source):
+    def load(name: str, source: str) -> Any:
         spec = importlib.util.spec_from_file_location(name, ROOT / source)
         assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
@@ -68,7 +72,7 @@ def owners(monkeypatch):
 
     class Budget(SimpleNamespace):
         @classmethod
-        def from_timeout(cls, timeout, *, cleanup_reserve):
+        def from_timeout(cls, timeout: Any, *, cleanup_reserve: Any) -> Budget:
             return cls(timeout=timeout, cleanup_reserve=cleanup_reserve)
 
     budget.OwnedExecutionBudget = Budget
@@ -102,7 +106,7 @@ def owners(monkeypatch):
     return modules, parser
 
 
-def test_native_bridge_transition_codec_keeps_counts_separate_from_latency_and_identity(owners):
+def test_native_bridge_transition_codec_keeps_counts_separate_from_latency_and_identity(owners: Owners) -> None:
     module = owners[0]["health_report"]
     base = {
         "kind": "state_transition", "ts": STAMP, "session_id": "not-output",
@@ -137,7 +141,7 @@ def test_native_bridge_transition_codec_keeps_counts_separate_from_latency_and_i
     assert "not-output" not in chart and "No p99 or uptime claim" in chart
 
 
-def test_installed_enrollment_preview_binds_installation_and_refuses_foreign_state_without_effects(owners):
+def test_installed_enrollment_preview_binds_installation_and_refuses_foreign_state_without_effects(owners: Owners) -> None:
     modules, _ = owners
     enrollment = modules["health_enrollment"]
     desired = {
@@ -166,7 +170,7 @@ def test_installed_enrollment_preview_binds_installation_and_refuses_foreign_sta
         owner._owned({**native, "configured": True}, None)
 
 
-def test_installed_job_native_defaults_preserve_matching_but_not_changed_execution(owners):
+def test_installed_job_native_defaults_preserve_matching_but_not_changed_execution(owners: Owners) -> None:
     modules, _ = owners
     enrollment, jobs = modules["health_enrollment"], modules["health_jobs"]
     xml = jobs.installed_definition(
@@ -176,7 +180,7 @@ def test_installed_job_native_defaults_preserve_matching_but_not_changed_executi
         user_id="S-1-5-21-1-2-3-1000", windows_root=r"C:\Windows",
         owner="urn:copilot-extensions:health-job:" + "d" * 64, enabled=True,
     )
-    root = ElementTree.fromstring(xml.replace("2000-01-01T00:00:15Z", "2000-01-01T00:00:15+00:00"))
+    root: Any = ElementTree.fromstring(xml.replace("2000-01-01T00:00:15Z", "2000-01-01T00:00:15+00:00"))
     ns = {"t": jobs.NS}
     settings = root.find("t:Settings", ns)
     settings.remove(settings.find("t:Enabled", ns))
@@ -212,7 +216,7 @@ def test_installed_job_native_defaults_preserve_matching_but_not_changed_executi
         }, {})
 
 
-def test_new_confirmation_does_not_promote_previous_configuration_recovery(owners):
+def test_new_confirmation_does_not_promote_previous_configuration_recovery(owners: Owners) -> None:
     module = owners[0]["health_enrollment"]
     owner = object.__new__(module.Enrollment)
     owner.root = ROOT
@@ -238,10 +242,10 @@ def test_new_confirmation_does_not_promote_previous_configuration_recovery(owner
     assert result["configuration_applied"] is False and result["changed"] is True
 
 
-def test_installed_lifecycle_cli_uses_retained_manager_without_collector_readiness(owners, monkeypatch):
+def test_installed_lifecycle_cli_uses_retained_manager_without_collector_readiness(owners: Owners, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, parser = owners
     enrollment = modules["health_enrollment"]
-    selections = []
+    selections: Any = []
     monkeypatch.setattr(enrollment, "select", lambda **fields: selections.append(fields) or "manager")
     monkeypatch.setattr(enrollment, "Enrollment", lambda selected: SimpleNamespace(
         disable=lambda: {"status": "disabled"},
@@ -254,7 +258,7 @@ def test_installed_lifecycle_cli_uses_retained_manager_without_collector_readine
     assert json.loads(output.getvalue())["status"] == "disabled"
 
 
-def test_withdrawal_recovery_cannot_select_or_enable_an_incumbent(owners):
+def test_withdrawal_recovery_cannot_select_or_enable_an_incumbent(owners: Owners) -> None:
     module = owners[0]["health_enrollment"]
     owner = object.__new__(module.Enrollment)
     owner.root = ROOT
@@ -262,7 +266,8 @@ def test_withdrawal_recovery_cannot_select_or_enable_an_incumbent(owners):
     owner.leases = SimpleNamespace(begin_runtime_reference_transaction=lambda *_args: {
         "token": "a" * 64, "owners": {},
     })
-    writes, switches = [], []
+    writes: list[Any] = []
+    switches: Any = []
     module.slots._write = lambda *args: writes.append(args)
     owner._qualify_record = lambda *_args: pytest.fail("withdrawal qualified an incumbent")
     owner._switch = lambda native, candidate: switches.append(candidate) or native
@@ -286,7 +291,7 @@ def test_withdrawal_recovery_cannot_select_or_enable_an_incumbent(owners):
         assert writes[0][1]["pending"]["native_unsettled"] is True
 
 
-def test_removed_enrollment_convergence_is_noop_after_reference_settlement(owners):
+def test_removed_enrollment_convergence_is_noop_after_reference_settlement(owners: Owners) -> None:
     module = owners[0]["health_enrollment"]
     owner = object.__new__(module.Enrollment)
     owner.root = ROOT
@@ -301,11 +306,11 @@ def test_removed_enrollment_convergence_is_noop_after_reference_settlement(owner
     assert owner.converge(remove=True)["changed"] is False
 
 
-def test_file_resource_classification_keeps_enrollment_consent_local(owners, monkeypatch):
+def test_file_resource_classification_keeps_enrollment_consent_local(owners: Owners, monkeypatch: pytest.MonkeyPatch) -> None:
     module = owners[0]["resource_health_job"]
 
-    class VirtualPath(type(Path())):
-        def resolve(self, *args, **fields):
+    class VirtualPath(type(Path())):  # type: ignore[misc]
+        def resolve(self, *args: Any, **fields: Any) -> Any:
             return self.with_name(module.ENROLLMENT_STATE) if self.name == "alias.json" else self
 
     home = VirtualPath(ROOT / "fixture-home")
@@ -326,14 +331,14 @@ def test_file_resource_classification_keeps_enrollment_consent_local(owners, mon
 
 
 @pytest.mark.parametrize("outcome,expected", [("unsupported", 2), ("failed", 2), ("timeout", 124), ("cleanup", 125)])
-def test_installed_job_support_and_result_propagation_use_substituted_native_owners(owners, monkeypatch, outcome, expected):
+def test_installed_job_support_and_result_propagation_use_substituted_native_owners(owners: Owners, monkeypatch: pytest.MonkeyPatch, outcome: str, expected: int) -> None:
     modules, _ = owners
     job = modules["health_job"]
-    peer = sys.modules[job.__package__ + "._peer_launch"]
+    peer: Any = sys.modules[job.__package__ + "._peer_launch"]
     native = sys.modules["agent_procutil.owned_process"]
 
-    class VirtualPath(type(Path())):
-        def exists(self):
+    class VirtualPath(type(Path())):  # type: ignore[misc]
+        def exists(self) -> bool:
             return False
 
     monkeypatch.setattr(job, "Path", VirtualPath)
@@ -352,7 +357,7 @@ def test_installed_job_support_and_result_propagation_use_substituted_native_own
     peer.legacy_peer_environment = lambda environment: dict(environment)
     calls = []
 
-    def run(argv, **fields):
+    def run(argv: list[str], **fields: Any) -> SimpleNamespace:
         calls.append(argv)
         assert fields["budget"].deadline == 155
         assert argv[-3:] == ["--apply", "--expect-policy", "a" * 64]
@@ -367,7 +372,7 @@ def test_installed_job_support_and_result_propagation_use_substituted_native_own
     assert len(calls) == (0 if outcome == "unsupported" else 1)
 
 
-def test_native_job_adapter_frames_exact_request_and_refuses_oversize_or_invalid_reply(owners, monkeypatch):
+def test_native_job_adapter_frames_exact_request_and_refuses_oversize_or_invalid_reply(owners: Owners, monkeypatch: pytest.MonkeyPatch) -> None:
     import base64
     import re
 
@@ -377,9 +382,11 @@ def test_native_job_adapter_frames_exact_request_and_refuses_oversize_or_invalid
     calls = []
     snapshot = {"configured": False, "enabled": False, "instances": [], "digest": "absent"}
 
-    def run(argv, **_fields):
+    def run(argv: list[str], **_fields: Any) -> SimpleNamespace:
         script = base64.b64decode(argv[-1]).decode("utf-16-le")
-        encoded = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", script).group(1)
+        found = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", script)
+        assert found is not None
+        encoded = found.group(1)
         calls.append(json.loads(base64.b64decode(encoded)))
         return SimpleNamespace(returncode=0, stdout=json.dumps(snapshot))
 
@@ -399,11 +406,11 @@ def test_native_job_adapter_frames_exact_request_and_refuses_oversize_or_invalid
         task.call("read")
 
 
-def test_gui_bootstrap_binds_only_its_matching_base_and_retained_environment(owners, monkeypatch):
+def test_gui_bootstrap_binds_only_its_matching_base_and_retained_environment(owners: Owners, monkeypatch: pytest.MonkeyPatch) -> None:
     module = owners[0]["runtime_launcher"]
 
     class VirtualPath(PureWindowsPath):
-        def samefile(self, other):
+        def samefile(self, other: object) -> bool:
             return self == other
 
     home = VirtualPath(r"C:\Python")
@@ -432,7 +439,7 @@ def test_gui_bootstrap_binds_only_its_matching_base_and_retained_environment(own
         module._gui_environment(runtime, slot.parent.parent, slot)
 
 
-def test_optional_desktop_admission_accepts_active_console_and_rdp_without_changing_capture(owners):
+def test_optional_desktop_admission_accepts_active_console_and_rdp_without_changing_capture(owners: Owners) -> None:
     modules, _ = owners
     require = modules["task_desktop"].require_observable_session
     facts = {
@@ -440,6 +447,7 @@ def test_optional_desktop_admission_accepts_active_console_and_rdp_without_chang
         "thread_desktop": "Default", "input_desktop": "Default",
         "session": 2, "console_session": 1, "foreground_visible": True, "same_session": True,
     }
+    changed: dict[str, Any]
     for name in ("Console", "RDP-Tcp#1", "rdp-sxs123#0"):
         assert require(facts, station_name=name, connection_state=0, inherited_job=True) is facts
     for changed, state, contained in (
@@ -485,7 +493,7 @@ def test_optional_desktop_admission_accepts_active_console_and_rdp_without_chang
     assert closed == [True, True]
 
 
-def test_native_job_preparation_is_actor_free_and_inert_on_both_platforms(owners):
+def test_native_job_preparation_is_actor_free_and_inert_on_both_platforms(owners: Owners) -> None:
     modules, _ = owners
     jobs = modules["health_jobs"]
     token = "a" * 64
@@ -495,7 +503,7 @@ def test_native_job_preparation_is_actor_free_and_inert_on_both_platforms(owners
         gui_python=r"C:\Example Python\pythonw.exe",
         runtime_site=r"C:\Example Runtime\Lib\site-packages",
     )
-    root = ElementTree.fromstring(windows["artifacts"]["agent-machines-health.xml"])
+    root: Any = ElementTree.fromstring(windows["artifacts"]["agent-machines-health.xml"])
     nodes = {"t": jobs.NS}
     assert root.find("t:Settings/t:Enabled", nodes).text == "false"
     assert root.find("t:Principals/t:Principal/t:LogonType", nodes).text == "InteractiveToken"
@@ -521,7 +529,7 @@ def test_native_job_preparation_is_actor_free_and_inert_on_both_platforms(owners
         assert result["qualification"] == "native-scheduler-not-qualified"
 
 
-def test_native_job_preparation_refuses_unsupported_platforms_and_unsafe_definition_values(owners):
+def test_native_job_preparation_refuses_unsupported_platforms_and_unsafe_definition_values(owners: Owners) -> None:
     modules, _ = owners
     jobs = modules["health_jobs"]
     fields = dict(platform="linux", payload="/example/payload", store="/example/store", policy_token="a" * 64)
@@ -533,11 +541,11 @@ def test_native_job_preparation_refuses_unsupported_platforms_and_unsafe_definit
             jobs.prepare(**(fields | change))
 
 
-def test_native_job_preparation_preserves_the_original_path_for_owner_validation(owners, monkeypatch, capsys):
+def test_native_job_preparation_preserves_the_original_path_for_owner_validation(owners: Owners, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     modules, parser = owners
     requested = Path("/example/link/../store")
 
-    def policy_preview(store):
+    def policy_preview(store: Path) -> NoReturn:
         assert store == requested
         raise modules["health_slots"].HealthError("absolute-plain-path-required")
 
@@ -549,7 +557,7 @@ def test_native_job_preparation_preserves_the_original_path_for_owner_validation
     assert not result["registered"] and not result["enabled"]
 
 
-def view(slots):
+def view(slots: Any) -> dict[str, Any]:
     record = slots.validate_record({
         "schema": slots.SCHEMA, "version": 1, "publisher": "example-worker",
         "continuity": "example-generation", "hour": STAMP // slots.HOUR_MS,
@@ -575,15 +583,15 @@ def view(slots):
 
 
 def test_normal_report_composes_actual_age_projection_without_promoting_health_to_events(
-    owners, monkeypatch, capsys,
-):
+    owners: Owners, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     modules, parser = owners
     slots = modules["health_slots"]
     expected = view(slots)
     selected = Path("explicit-local-store")
     calls = []
 
-    def inspect(store, *, now_ms):
+    def inspect(store: Path, *, now_ms: int) -> dict[str, Any]:
         calls.append((store, now_ms))
         return expected
 
@@ -610,12 +618,12 @@ def test_normal_report_composes_actual_age_projection_without_promoting_health_t
 
 @pytest.mark.parametrize("failure", ["invalid", "unavailable"])
 def test_store_failure_is_a_visible_gap_without_suppressing_independent_service_report(
-    owners, monkeypatch, capsys, failure,
-):
+    owners: Owners, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: str,
+) -> None:
     modules, parser = owners
     slots = modules["health_slots"]
 
-    def inspect(*args, **kwargs):
+    def inspect(*args: Any, **kwargs: Any) -> NoReturn:
         raise slots.HealthError("private-input") if failure == "invalid" else OSError("private-path")
 
     monkeypatch.setattr(slots, "inspect", inspect)
@@ -635,7 +643,7 @@ def test_store_failure_is_a_visible_gap_without_suppressing_independent_service_
     assert "agent-dispatch/agent-dispatch" in chart
 
 
-def test_old_report_selection_is_unchanged_and_unknown_new_syntax_is_rejected(owners, capsys):
+def test_old_report_selection_is_unchanged_and_unknown_new_syntax_is_rejected(owners: Owners, capsys: pytest.CaptureFixture[str]) -> None:
     modules, parser = owners
     args = parser.parse_args(["health", "report", "--service", "agent-dispatch", "--now", NOW.isoformat()])
     assert args.func(args) == 0
@@ -652,7 +660,7 @@ def test_old_report_selection_is_unchanged_and_unknown_new_syntax_is_rejected(ow
     assert not capsys.readouterr().out
 
 
-def test_chart_inside_selected_store_refuses_before_reading_or_writing(owners, monkeypatch, capsys):
+def test_chart_inside_selected_store_refuses_before_reading_or_writing(owners: Owners, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     _modules, parser = owners
     monkeypatch.setattr(Path, "resolve", lambda path: path)
     args = parser.parse_args([
@@ -664,7 +672,7 @@ def test_chart_inside_selected_store_refuses_before_reading_or_writing(owners, m
     assert not captured.out and "health report unavailable" in captured.err
 
 
-def test_empty_health_history_is_visible_without_fabricating_domain_rows(owners, monkeypatch, capsys):
+def test_empty_health_history_is_visible_without_fabricating_domain_rows(owners: Owners, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     modules, parser = owners
     slots = modules["health_slots"]
     empty = view(slots)
@@ -683,28 +691,28 @@ def test_empty_health_history_is_visible_without_fabricating_domain_rows(owners,
 
 @pytest.mark.parametrize("error_type", [RuntimeError, OSError])
 def test_unresolvable_store_preserves_independent_json_and_external_chart(
-    owners, monkeypatch, capsys, error_type,
-):
+    owners: Owners, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error_type: type[Exception],
+) -> None:
     modules, parser = owners
     store = Path("unresolvable-store")
     output = io.StringIO()
 
     class Chart:
-        def __fspath__(self):
+        def __fspath__(self) -> str:
             return "external.svg"
 
-        def resolve(self):
+        def resolve(self) -> Path:
             return Path("external.svg")
 
-        def open(self, mode, encoding):
+        def open(self, mode: str, encoding: str) -> nullcontext[io.StringIO]:
             assert mode == "x" and encoding == "utf-8"
             return nullcontext(output)
 
-    def resolve(path):
+    def resolve(path: Path) -> NoReturn:
         assert path == store
         raise error_type("private-resolution-detail")
 
-    def inspect(*args, **kwargs):
+    def inspect(*args: Any, **kwargs: Any) -> NoReturn:
         raise modules["health_slots"].HealthError("path-unavailable")
 
     monkeypatch.setattr(Path, "resolve", resolve)
@@ -724,10 +732,10 @@ def test_unresolvable_store_preserves_independent_json_and_external_chart(
     ElementTree.fromstring(output.getvalue())
 
 
-def test_unresolvable_chart_is_a_bounded_output_refusal(owners, monkeypatch, capsys):
+def test_unresolvable_chart_is_a_bounded_output_refusal(owners: Owners, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     _modules, parser = owners
 
-    def resolve(path):
+    def resolve(path: Path) -> NoReturn:
         raise RuntimeError("private-chart-detail")
 
     monkeypatch.setattr(Path, "resolve", resolve)
@@ -740,7 +748,7 @@ def test_unresolvable_chart_is_a_bounded_output_refusal(owners, monkeypatch, cap
     assert not captured.out and "private" not in captured.err
 
 
-def test_closed_hourly_envelope_retains_service_namespace_and_unknown_health(owners):
+def test_closed_hourly_envelope_retains_service_namespace_and_unknown_health(owners: Owners) -> None:
     modules, _parser = owners
     slots, hourly = modules["health_slots"], modules["health_hourly"]
     record = hourly.validate_record({
@@ -813,7 +821,7 @@ def test_closed_hourly_envelope_retains_service_namespace_and_unknown_health(own
     assert all(hour["state"] == "no-observation" for hour in report["hours"])
 
 
-def test_listener_only_replacement_cannot_change_independent_domain_evidence(owners):
+def test_listener_only_replacement_cannot_change_independent_domain_evidence(owners: Owners) -> None:
     modules, _parser = owners
     slots, hourly = modules["health_slots"], modules["health_hourly"]
     observation = {
@@ -857,7 +865,7 @@ def test_listener_only_replacement_cannot_change_independent_domain_evidence(own
 
 
 @pytest.mark.parametrize("mutation", ["owner", "hour", "field", "service"])
-def test_hourly_envelope_refuses_mismatched_or_unknown_components(owners, mutation):
+def test_hourly_envelope_refuses_mismatched_or_unknown_components(owners: Owners, mutation: str) -> None:
     modules, _parser = owners
     slots, hourly = modules["health_slots"], modules["health_hourly"]
     observation = {
@@ -886,7 +894,7 @@ def test_hourly_envelope_refuses_mismatched_or_unknown_components(owners, mutati
         hourly.validate_record(record)
 
 
-def test_explicit_collection_orchestration_keeps_hours_and_parent_budget(owners, monkeypatch):
+def test_explicit_collection_orchestration_keeps_hours_and_parent_budget(owners: Owners, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, _parser = owners
     collector, slots = modules["health_collect"], modules["health_slots"]
     monkeypatch.setattr(collector, "time", SimpleNamespace(
@@ -905,7 +913,7 @@ def test_explicit_collection_orchestration_keeps_hours_and_parent_budget(owners,
     services = sys.modules[collector.__package__ + ".service_reports"]
     calls = []
 
-    def collect(names, hour, **fields):
+    def collect(names: Any, hour: str, **fields: Any) -> list[dict[str, Any]]:
         calls.append(fields)
         return [{"instance": "agent-dispatch", "service": "agent-dispatch", "hour": hour, "state": "unsupported"}]
 
@@ -925,7 +933,7 @@ def test_explicit_collection_orchestration_keeps_hours_and_parent_budget(owners,
     tick = 10.0
 
     @contextmanager
-    def admission(store):
+    def admission(store: Any) -> Iterator[Callable[[], None]]:
         nonlocal tick
         yield lambda: None
         tick = 60.0
@@ -937,7 +945,7 @@ def test_explicit_collection_orchestration_keeps_hours_and_parent_budget(owners,
 
 
 @pytest.fixture
-def one_shot(owners, monkeypatch):
+def one_shot(owners: Owners, monkeypatch: pytest.MonkeyPatch) -> OneShot:
     modules, parser = owners
     slots, runner, collector = (modules[name] for name in ("health_slots", "health_run", "health_collect"))
     policy = {
@@ -945,34 +953,34 @@ def one_shot(owners, monkeypatch):
         "continuity": "example-generation",
         "collection": {"bridge_port": None, "services": ["agent-dispatch"]},
     }
-    files = {"policy.json": policy}
-    calls = []
+    files: dict[str, Any] = {"policy.json": policy}
+    calls: list[tuple[Any, ...]] = []
     clock = SimpleNamespace(monotonic=lambda: 10.0, time_ns=lambda: STAMP * 1_000_000)
     for module in (slots, runner, collector):
         monkeypatch.setattr(module, "time", clock)
 
     class Store:
-        def __init__(self, name="store"):
+        def __init__(self, name: str = "store") -> None:
             self.name = name
 
-        def __truediv__(self, name):
+        def __truediv__(self, name: str) -> Store:
             return Store(name)
 
-        def __str__(self):
+        def __str__(self) -> str:
             return self.name
 
-        def stat(self):
+        def stat(self) -> SimpleNamespace:
             return SimpleNamespace(st_dev=1, st_ino=2)
 
-    def read(path, validator, **fields):
+    def read(path: Any, validator: Any, **fields: Any) -> tuple[Any, Any]:
         value = copy.deepcopy(files.get(path.name))
         return (None, None) if value is None else (validator(value), slots._digest(value))
 
-    def write(path, value):
+    def write(path: Any, value: dict[str, Any]) -> None:
         calls.append(("write", value["hour"]))
         files[path.name] = copy.deepcopy(value)
 
-    def admission(store, **fields):
+    def admission(store: Any, **fields: Any) -> nullcontext[Any]:
         calls.append(("admission",))
         return nullcontext(lambda: calls.append(("fence",)))
 
@@ -982,13 +990,13 @@ def one_shot(owners, monkeypatch):
     monkeypatch.setattr(slots, "_sync_directory", lambda path: None)
     monkeypatch.setattr(slots, "mutation_lock", lambda *a, **k: nullcontext())
     monkeypatch.setattr(collector, "admission", admission)
-    native = ModuleType("agent_procutil.owned_process")
+    native: Any = ModuleType("agent_procutil.owned_process")
     native.OwnedCleanupError = type("OwnedCleanupError", (RuntimeError,), {})
     monkeypatch.setitem(sys.modules, native.__name__, native)
     return modules, Store(), files, calls, parser
 
 
-def test_one_shot_policy_preview_and_approval_are_actor_free(one_shot, monkeypatch):
+def test_one_shot_policy_preview_and_approval_are_actor_free(one_shot: OneShot, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, store, files, calls, _parser = one_shot
     runner, slots = modules["health_run"], modules["health_slots"]
     plan = runner.run(store)
@@ -1005,7 +1013,7 @@ def test_one_shot_policy_preview_and_approval_are_actor_free(one_shot, monkeypat
     assert calls == []
 
 
-def test_one_shot_actor_free_apply_uses_real_planner_and_writer_without_candidate_files(one_shot):
+def test_one_shot_actor_free_apply_uses_real_planner_and_writer_without_candidate_files(one_shot: OneShot) -> None:
     modules, store, files, calls, _parser = one_shot
     runner, slots = modules["health_run"], modules["health_slots"]
     hour = STAMP // slots.HOUR_MS - 1
@@ -1020,12 +1028,12 @@ def test_one_shot_actor_free_apply_uses_real_planner_and_writer_without_candidat
     assert files[f"{hour % slots.SLOTS:03d}.json"]["observation"] is None
 
 
-def test_one_shot_actor_free_commit_guard_refuses_policy_drift(one_shot, monkeypatch):
+def test_one_shot_actor_free_commit_guard_refuses_policy_drift(one_shot: OneShot, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, store, files, _calls, _parser = one_shot
     slots, runner = modules["health_slots"], modules["health_run"]
 
     @contextmanager
-    def drift(*a, **k):
+    def drift(*a: Any, **k: Any) -> Iterator[None]:
         files["policy.json"]["continuity"] = "changed"
         yield
 
@@ -1036,14 +1044,14 @@ def test_one_shot_actor_free_commit_guard_refuses_policy_drift(one_shot, monkeyp
     assert set(files) == {"policy.json"}
 
 
-def test_one_shot_actor_free_partial_late_write_retains_actual_commit(one_shot, monkeypatch):
+def test_one_shot_actor_free_partial_late_write_retains_actual_commit(one_shot: OneShot, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, store, files, calls, _parser = one_shot
     slots, runner = modules["health_slots"], modules["health_run"]
     write = slots._write
     tick = 10.0
     monkeypatch.setattr(runner.time, "monotonic", lambda: tick)
 
-    def late(*args):
+    def late(*args: Any) -> None:
         nonlocal tick
         write(*args)
         tick = 60.0
@@ -1057,31 +1065,31 @@ def test_one_shot_actor_free_partial_late_write_retains_actual_commit(one_shot, 
     assert len(files) == 2 and len([call for call in calls if call[0] == "write"]) == 1
 
 
-def test_one_shot_actor_free_interruption_retains_unknown_transaction(one_shot, monkeypatch):
+def test_one_shot_actor_free_interruption_retains_unknown_transaction(one_shot: OneShot, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, store, files, _calls, _parser = one_shot
     slots, runner = modules["health_slots"], modules["health_run"]
     write = slots._write
 
-    def interrupted(*args):
+    def interrupted(*args: Any) -> NoReturn:
         write(*args)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(slots, "_write", interrupted)
     with pytest.raises(KeyboardInterrupt) as caught:
         runner.run(store, apply=True, expected=runner.run(store)["policy_token"])
-    result = caught.value.health_run_result
+    result = caught.value.health_run_result  # type: ignore[attr-defined]
     assert result["qualification"] == "collection-interrupted"
     assert result["targets"][1]["transaction"] == "unknown"
     assert result["targets"][1]["applied"] is result["targets"][1]["changed"] is None
     assert len(files) == 2
 
 
-def test_one_shot_actor_free_cleanup_preserves_original_exception_and_partial_result(one_shot, monkeypatch):
+def test_one_shot_actor_free_cleanup_preserves_original_exception_and_partial_result(one_shot: OneShot, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, store, _files, _calls, _parser = one_shot
     runner, collector = modules["health_run"], modules["health_collect"]
     owner_type = sys.modules["agent_procutil.owned_process"].OwnedCleanupError
 
-    def collect(*args, **kwargs):
+    def collect(*args: Any, **kwargs: Any) -> NoReturn:
         raise owner_type("fixture cleanup")
 
     monkeypatch.setattr(sys.modules[collector.__package__ + ".service_reports"], "collect", collect)
@@ -1093,19 +1101,19 @@ def test_one_shot_actor_free_cleanup_preserves_original_exception_and_partial_re
     assert not result["targets"][1]["applied"]
 
 
-def test_one_shot_actor_free_final_interruption_retains_committed_facts(one_shot, monkeypatch):
+def test_one_shot_actor_free_final_interruption_retains_committed_facts(one_shot: OneShot, monkeypatch: pytest.MonkeyPatch) -> None:
     modules, store, files, _calls, _parser = one_shot
     runner, collector = modules["health_run"], modules["health_collect"]
     preview = runner.policy_preview
     after_admission = False
 
     @contextmanager
-    def admission(*args, **kwargs):
+    def admission(*args: Any, **kwargs: Any) -> Iterator[Callable[[], None]]:
         nonlocal after_admission
         yield lambda: None
         after_admission = True
 
-    def final_check(*args):
+    def final_check(*args: Any) -> Any:
         if after_admission:
             raise KeyboardInterrupt
         return preview(*args)
@@ -1114,7 +1122,7 @@ def test_one_shot_actor_free_final_interruption_retains_committed_facts(one_shot
     monkeypatch.setattr(runner, "policy_preview", final_check)
     with pytest.raises(KeyboardInterrupt) as caught:
         runner.run(store, apply=True, expected=runner.run(store)["policy_token"])
-    result = caught.value.health_run_result
+    result = caught.value.health_run_result  # type: ignore[attr-defined]
     assert result["qualification"] == "collection-interrupted"
     assert result["targets"][1]["transaction"] == "recorded"
     assert result["targets"][1]["applied"] and result["targets"][1]["changed"]

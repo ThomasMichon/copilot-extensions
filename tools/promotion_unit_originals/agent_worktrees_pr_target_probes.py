@@ -1,8 +1,10 @@
 """Recorded-target reads retain fresh authority without redundant probes."""
 
 import subprocess
+from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -17,16 +19,18 @@ from agent_worktrees.config import PRConfig
     ("owner/repo", "second.invalid/owner/repo", False),
 ])
 def test_recorded_target_is_decided_by_its_fresh_url_snapshot(
-    monkeypatch, slug, identity, accepted,
-):
-    repo = SimpleNamespace(remote="origin", pr=PRConfig())
+    monkeypatch: pytest.MonkeyPatch, slug: str, identity: str, accepted: bool,
+) -> None:
+    repo: Any = SimpleNamespace(remote="origin", pr=PRConfig())
     pr = tracking.PRRecord(
         remote="fork", head_repo="owner/repo",
         head_identity="first.invalid/owner/repo",
     )
-    calls = []
+    calls: list[tuple[str, str]] = []
 
-    def snapshot(remote, *, cwd):
+    def snapshot(
+        remote: str, *, cwd: str,
+    ) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str], Any]:
         calls.append((remote, cwd))
         result = subprocess.CompletedProcess([], 0, "", "")
         return result, result, pr_publish.PushTarget(remote, slug, identity)
@@ -48,15 +52,15 @@ def test_recorded_target_is_decided_by_its_fresh_url_snapshot(
     (False, "", False),
 ])
 def test_head_absence_keeps_selection_and_probe_inside_one_lock(
-    monkeypatch, has_target, tip, gone,
-):
-    repo = SimpleNamespace(remote="origin", pr=PRConfig())
+    monkeypatch: pytest.MonkeyPatch, has_target: bool, tip: str | None, gone: bool,
+) -> None:
+    repo: Any = SimpleNamespace(remote="origin", pr=PRConfig())
     pr = tracking.PRRecord(branch="feature/change", remote="fork")
-    calls = []
+    calls: list[str] = []
     held = False
 
     @contextmanager
-    def lock(cwd, **kwargs):
+    def lock(cwd: str, **kwargs: Any) -> Iterator[None]:
         nonlocal held
         assert cwd == "checkout" and not held
         assert kwargs == {"push_timeout_seconds": repo.pr.push_timeout_seconds}
@@ -68,12 +72,12 @@ def test_head_absence_keeps_selection_and_probe_inside_one_lock(
             held = False
             calls.append("unlock")
 
-    def select(got_repo, got_pr, cwd):
+    def select(got_repo: Any, got_pr: Any, cwd: str) -> Any:
         assert held and (got_repo, got_pr, cwd) == (repo, pr, "checkout")
         calls.append("select")
         return pr_publish.PushTarget("fork") if has_target else None
 
-    def probe(remote, branch, cwd):
+    def probe(remote: str, branch: str, cwd: str) -> str | None:
         assert held and (remote, branch, cwd) == ("fork", pr.branch, "checkout")
         calls.append("probe")
         return tip
@@ -90,9 +94,9 @@ def test_head_absence_keeps_selection_and_probe_inside_one_lock(
     assert calls == ["lock", "select", *(["probe"] if has_target else []), "unlock"]
 
 
-def test_head_absence_cannot_infer_deletion_without_the_lock(monkeypatch):
+def test_head_absence_cannot_infer_deletion_without_the_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     @contextmanager
-    def refused(*args, **kwargs):
+    def refused(*args: Any, **kwargs: Any) -> Iterator[None]:
         raise pr_publish.PublishLockTimeout("controlled contention")
         yield
 
@@ -101,5 +105,5 @@ def test_head_absence_cannot_infer_deletion_without_the_lock(monkeypatch):
         pr_publish, "_select_push_target",
         lambda *a, **k: pytest.fail("unlocked target selection"),
     )
-    repo = SimpleNamespace(pr=PRConfig())
+    repo: Any = SimpleNamespace(pr=PRConfig())
     assert pr_publish.head_branch_gone(repo, tracking.PRRecord(branch="change"), "checkout") is False
