@@ -12,13 +12,18 @@ helper instead (see :func:`brokered_command`)::
 The helper launches the client through ``create_ssh_subprocess`` with the
 helper's own stdin, stdout and stderr, so the owner exchanges bytes with the
 client exactly as with ``ssh``, and the broker lives in the helper for the
-client's whole lifetime. The helper never writes to stdout. It exits with the
+client's whole lifetime. It takes those streams from the inherited operating
+system handles rather than from ``sys.stdin`` and ``sys.stdout``, so it also
+runs under ``pythonw.exe``, which leaves those ``None`` even when the owner
+passes pipes. The helper never writes to stdout. It exits with the
 client's status (``128 + N`` for a client ended by signal ``N``). When it is
 cancelled, or on POSIX receives SIGTERM, SIGINT or SIGHUP, it stops the
 client's process tree and closes the broker before exiting with ``128 + N``.
-On Windows the client and the broker's children run in kill-on-close Jobs the
-helper holds, so ending the helper ends them too; closing the client's stdin
-ends the session gracefully on every platform.
+On Windows the client and every process the broker starts -- ProxyCommand
+programs and ProxyJump hops -- must start inside a kill-on-close Job the
+helper holds (``require_job``): one whose Job assignment fails is killed
+before it runs, so ending the helper always ends them too. Closing the
+client's stdin ends the session gracefully on every platform.
 
 The spec carries only the argv and the routing fields of the
 :class:`~ssh_manager.config_sources.SSHConfig`. It never carries an
@@ -35,7 +40,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -55,6 +62,8 @@ _SPEC_KEYS = frozenset({"version", "argv", "config", "redact"})
 _TEXT_FIELDS = ("hostname", "user", "identity_file", "proxy_command", "config_file")
 _CONFIG_KEYS = frozenset({"host_alias", "port", "extra_options", *_TEXT_FIELDS})
 _STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP")
+# GetStdHandle identifiers for standard input, output and error.
+_STD_HANDLES = (-10, -11, -12)
 
 
 class SpecError(ValueError):
@@ -159,12 +168,13 @@ async def run(spec: LaunchSpec, *, stdin: Any = 0, stdout: Any = 1, stderr: Any 
     """Launch the client behind its broker and return its exit status.
 
     Explicit stdio descriptors make Windows hand the client exactly these
-    handles. On cancellation the client's process tree is stopped and the
-    broker closed before ``CancelledError`` propagates.
+    handles. Windows Job containment is mandatory for the client and the
+    broker's children. On cancellation the client's process tree is stopped
+    and the broker closed before ``CancelledError`` propagates.
     """
     process = await _proxy.create_ssh_subprocess(
         *spec.argv, config=spec.config, **_proxy.redaction_kwargs(spec.redact),
-        stdin=stdin, stdout=stdout, stderr=stderr,
+        require_job=True, stdin=stdin, stdout=stdout, stderr=stderr,
     )
     try:
         status = await process.wait()
@@ -175,12 +185,67 @@ async def run(spec: LaunchSpec, *, stdin: Any = 0, stdout: Any = 1, stderr: Any 
     return 128 - status if status < 0 else status
 
 
-def _report(message: str) -> None:
-    if sys.stderr is not None:
-        print(f"ssh-manager brokered launch {message}", file=sys.stderr, flush=True)
+def _inherited_stream(index: int) -> int | None:
+    """A private descriptor for inherited standard stream ``index`` (0-2).
+
+    ``None`` when that stream is absent. On Windows the inherited handle is
+    duplicated, as ``proxy_client`` does, because ``pythonw.exe`` sets no
+    ``sys`` streams and may leave the C runtime descriptors unset. The
+    caller closes the descriptor.
+    """
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel.GetStdHandle.restype = wintypes.HANDLE
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.DuplicateHandle.argtypes = [
+            wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+            ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+        ]
+        kernel.DuplicateHandle.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.GetStdHandle(_STD_HANDLES[index] & 0xFFFFFFFF)
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            return None
+        current = kernel.GetCurrentProcess()
+        duplicate = wintypes.HANDLE()
+        # DUPLICATE_SAME_ACCESS, not inheritable: subprocess makes its own
+        # inheritable copy for the client.
+        if not kernel.DuplicateHandle(
+            current, handle, current, ctypes.byref(duplicate), 0, False, 2,
+        ):
+            return None
+        access = os.O_RDONLY if index == 0 else os.O_WRONLY
+        try:
+            return msvcrt.open_osfhandle(duplicate.value or 0, os.O_BINARY | access)
+        except OSError:
+            kernel.CloseHandle(duplicate)
+            return None
+    else:
+        import fcntl
+
+        # Above 2, so a closed standard descriptor is never refilled by
+        # another stream's duplicate.
+        try:
+            return fcntl.fcntl(index, fcntl.F_DUPFD_CLOEXEC, 3)
+        except OSError:
+            return None
 
 
-async def _serve(spec: LaunchSpec, stderr: Any) -> int:
+def _report(stderr: int | None, message: str) -> None:
+    if stderr is None:
+        return
+    data = f"ssh-manager brokered launch {message}\n".encode()
+    with contextlib.suppress(OSError):
+        while data:
+            data = data[os.write(stderr, data):]
+
+
+async def _serve(spec: LaunchSpec, stdin: int, stdout: int, stderr: int | None) -> int:
     current = asyncio.current_task()
     if current is None:
         raise RuntimeError("the brokered launch must run in a task")
@@ -200,13 +265,16 @@ async def _serve(spec: LaunchSpec, stderr: Any) -> int:
             loop.add_signal_handler(signum, stop, signum)
             installed.append(signum)
     try:
-        return await run(spec, stderr=stderr)
+        return await run(
+            spec, stdin=stdin, stdout=stdout,
+            stderr=subprocess.DEVNULL if stderr is None else stderr,
+        )
     except asyncio.CancelledError:
         if not received:
             raise
         return 128 + received[0]
     except Exception as error:  # noqa: BLE001 - reported by type name only
-        _report(f"failed: {type(error).__name__}")
+        _report(stderr, f"failed: {type(error).__name__}")
         return 255
     finally:
         for signum in installed:
@@ -214,19 +282,32 @@ async def _serve(spec: LaunchSpec, stderr: Any) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    streams = [_inherited_stream(index) for index in range(3)]
+    try:
+        return _main(argv, *streams)
+    finally:
+        for descriptor in streams:
+            if descriptor is not None:
+                with contextlib.suppress(OSError):
+                    os.close(descriptor)
+
+
+def _main(
+    argv: Sequence[str] | None, stdin: int | None, stdout: int | None, stderr: int | None,
+) -> int:
     words = list(sys.argv[1:] if argv is None else argv)
     if len(words) != 1:
-        _report("refused: invalid arguments, expected one spec")
+        _report(stderr, "refused: invalid arguments, expected one spec")
         return 2
     try:
         spec = parse_spec(words[0])
     except SpecError as error:
-        _report(f"refused: {error}")
+        _report(stderr, f"refused: {error}")
         return 2
-    if sys.stdin is None or sys.stdout is None:
-        _report("failed: standard input or output is unavailable")
+    if stdin is None or stdout is None:
+        _report(stderr, "failed: standard input or output is unavailable")
         return 255
-    return asyncio.run(_serve(spec, 2 if sys.stderr is not None else subprocess.DEVNULL))
+    return asyncio.run(_serve(spec, stdin, stdout, stderr))
 
 
 if __name__ == "__main__":

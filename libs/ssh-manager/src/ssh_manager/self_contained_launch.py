@@ -40,7 +40,6 @@ import subprocess
 from collections.abc import Mapping, Sequence
 
 from . import proxy as _proxy
-from .brokered_launch import brokered_command
 from .config_sources import (
     SSHConfig,
     SSHProfileResolutionError,
@@ -115,6 +114,10 @@ async def self_contained_launch(
         ) from None
     check_effective_launch(host, effective, requested, plan=plan)
     if brokered and broker_python is not None:
+        # Imported here so the helper's own ``-m`` startup never finds its
+        # module already loaded by ``ssh_manager``'s package import.
+        from .brokered_launch import brokered_command
+
         return brokered_command(argv, config, python=broker_python), env
     return argv, env
 

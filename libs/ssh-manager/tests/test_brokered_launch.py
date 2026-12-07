@@ -20,12 +20,14 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import agent_procutil
 import pytest
 
 import ssh_manager
 from ssh_manager import SSHConfig, brokered_launch, proxy, proxy_jump
+from ssh_manager.process import run_process_cleanup
 
 _MODULE = "ssh_manager.brokered_launch"
 _ARGV = ("ssh", "-T", "-R", "20417:127.0.0.1:9857", "--", "peer", "copilot --acp")
@@ -131,10 +133,10 @@ def _mutate(path: str, value: object) -> dict[str, Any]:
     _encode(_mutate("config.extra_options", ["BatchMode=yes"])),
 ])
 def test_malformed_spec_exits_2_without_writing_stdout(
-    word: str, capsys: pytest.CaptureFixture[str],
+    word: str, capfd: pytest.CaptureFixture[str],
 ) -> None:
     assert brokered_launch.main([word]) == 2
-    captured = capsys.readouterr()
+    captured = capfd.readouterr()
     assert captured.out == ""
     assert "invalid" in captured.err
     assert "GH_TOKEN" not in captured.err
@@ -142,10 +144,10 @@ def test_malformed_spec_exits_2_without_writing_stdout(
 
 @pytest.mark.parametrize("words", [[], ["a", "b"]])
 def test_helper_needs_exactly_one_spec(
-    words: list[str], capsys: pytest.CaptureFixture[str],
+    words: list[str], capfd: pytest.CaptureFixture[str],
 ) -> None:
     assert brokered_launch.main(words) == 2
-    assert capsys.readouterr().out == ""
+    assert capfd.readouterr().out == ""
 
 
 def _fake_ssh(tmp_path: Path, body: str) -> str:
@@ -162,6 +164,18 @@ def _helper_env(**extra: str) -> dict[str, str]:
 
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="runs a POSIX fake ssh")
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only startup")
+
+
+def test_module_startup_raises_no_warnings() -> None:
+    # The package import must not load the helper before runpy executes it.
+    result = subprocess.run(
+        [sys.executable, "-W", "error", "-P", "-m", _MODULE, "not-a-spec"],
+        capture_output=True, timeout=60, env=_helper_env(PYTHONWARNINGS="error"),
+    )
+    assert b"Warning" not in result.stderr
+    assert result.returncode == 2
+    assert b"brokered launch refused" in result.stderr
 
 
 @posix_only
@@ -303,10 +317,16 @@ def windows_broker(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(proxy, "_split_windows_command", lambda command: ["relay"])
     monkeypatch.setattr(proxy, "_client_command", lambda *args, **kwargs: "client")
     broker = SimpleNamespace(start=AsyncMock(return_value=34567), close=AsyncMock())
-    monkeypatch.setattr(proxy, "_ProxyBroker", lambda command, env, **kwargs: broker)
     state = SimpleNamespace(
-        broker=broker, launches=[], processes=[], script="import sys; sys.exit(3)",
+        broker=broker, broker_options=[], launches=[], processes=[],
+        script="import sys; sys.exit(3)",
     )
+
+    def make_broker(command: list[str], env: object, **kwargs: Any) -> SimpleNamespace:
+        state.broker_options.append(kwargs)
+        return broker
+
+    monkeypatch.setattr(proxy, "_ProxyBroker", make_broker)
 
     async def spawn(
         *args: Any, **kwargs: Any,
@@ -330,7 +350,7 @@ def _brokered_spec() -> brokered_launch.LaunchSpec:
     )[-1])
 
 
-_NULL_STDIO = {
+_NULL_STDIO: dict[str, Any] = {
     "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
     "stderr": subprocess.DEVNULL,
 }
@@ -362,3 +382,175 @@ async def test_cancelled_helper_reaps_the_client_and_closes_the_broker(windows_b
     [process] = windows_broker.processes
     assert process.returncode is not None
     windows_broker.broker.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_helper_requires_job_containment_for_the_client_and_broker(
+    windows_broker: SimpleNamespace,
+) -> None:
+    assert await brokered_launch.run(_brokered_spec(), **_NULL_STDIO) == 3
+    [(_, kwargs)] = windows_broker.launches
+    assert kwargs["require_job"] is True
+    [options] = windows_broker.broker_options
+    assert options["require_job"] is True
+
+
+@pytest.mark.asyncio
+async def test_ordinary_launch_keeps_its_job_policy_optional(
+    windows_broker: SimpleNamespace,
+) -> None:
+    process = await proxy.create_ssh_subprocess(
+        *_ARGV, config=SSHConfig("peer", proxy_command="relay %h %p"), **_NULL_STDIO,
+    )
+    assert await process.wait() == 3
+    await run_process_cleanup(process)
+    [(_, kwargs)] = windows_broker.launches
+    assert "require_job" not in kwargs
+    assert "require_job" not in windows_broker.broker_options[0]
+
+
+@pytest.fixture
+def failed_assignment(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Every Job assignment fails; nothing real is spawned."""
+    process = Mock(pid=123, returncode=None, wait=AsyncMock(return_value=-9))
+    spawn = AsyncMock(return_value=process)
+    resume = Mock(return_value=True)
+    monkeypatch.setattr(agent_procutil, "_is_windows", lambda: True)
+    monkeypatch.setattr(agent_procutil.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(
+        agent_procutil, "_assign_suspended_to_kill_on_close_job", lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(agent_procutil, "_resume_suspended_process", resume)
+    return SimpleNamespace(process=process, spawn=spawn, resume=resume)
+
+
+@pytest.mark.asyncio
+async def test_failed_client_assignment_fails_the_helper_unresumed(
+    failed_assignment: SimpleNamespace,
+) -> None:
+    spec = brokered_launch.parse_spec(brokered_launch.brokered_command(
+        _ARGV, SSHConfig("peer"), python="py",
+    )[-1])
+    with pytest.raises(RuntimeError, match="before child resume"):
+        await brokered_launch.run(spec, **_NULL_STDIO)
+    failed_assignment.spawn.assert_awaited_once()
+    failed_assignment.process.kill.assert_called_once_with()
+    failed_assignment.process.wait.assert_awaited_once_with()
+    failed_assignment.resume.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [True, False])
+async def test_broker_proxy_child_follows_the_job_policy(
+    failed_assignment: SimpleNamespace, required: bool,
+) -> None:
+    broker = proxy._ProxyBroker(["relay"], None, require_job=required)
+    if required:
+        with pytest.raises(RuntimeError, match="before child resume"):
+            await broker._spawn_child()
+        failed_assignment.process.kill.assert_called_once_with()
+        failed_assignment.resume.assert_not_called()
+    else:
+        assert (await broker._spawn_child())[0] is failed_assignment.process
+        failed_assignment.resume.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_broker_jump_hop_inherits_the_job_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = proxy_jump.JumpRoute(("selected-ssh", "jump"), SSHConfig("jump"), None)
+    process = Mock()
+    prepared = AsyncMock(return_value=process)
+    monkeypatch.setattr(proxy, "_create_prepared_ssh", prepared)
+    broker = proxy._ProxyBroker(list(route.argv), None, ssh_route=route, require_job=True)
+    assert await broker._spawn_child() == (process, None)
+    assert prepared.await_args is not None
+    assert prepared.await_args.kwargs["require_job"] is True
+
+
+@windows_only
+@pytest.mark.asyncio
+async def test_windows_failed_assignment_never_runs_the_client(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    marker = tmp_path / "must-not-run"
+    processes: list[asyncio.subprocess.Process] = []
+    original = agent_procutil.asyncio.create_subprocess_exec
+
+    async def record(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await original(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(agent_procutil.asyncio, "create_subprocess_exec", record)
+    monkeypatch.setattr(
+        agent_procutil, "_assign_suspended_to_kill_on_close_job", lambda *_a, **_kw: None,
+    )
+    resume = Mock(return_value=True)
+    monkeypatch.setattr(agent_procutil, "_resume_suspended_process", resume)
+    monkeypatch.setattr(
+        proxy, "prepare_windows_launch",
+        AsyncMock(side_effect=lambda args, config, *_a, **_kw: (args, config)),
+    )
+    monkeypatch.setattr(proxy, "resolve_jump_route", AsyncMock(return_value=None))
+    touch = "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()"
+    spec = brokered_launch.parse_spec(brokered_launch.brokered_command(
+        (sys.executable, "-c", touch, str(marker)), SSHConfig("peer"), python="py",
+    )[-1])
+    with pytest.raises(RuntimeError, match="before child resume"):
+        await brokered_launch.run(spec, **_NULL_STDIO)
+    [process] = processes
+    assert process.returncode is not None
+    assert not marker.exists()
+    resume.assert_not_called()
+
+
+_PYTHONW_SERVE = """
+import asyncio, subprocess, sys
+from ssh_manager import SSHConfig, brokered_launch
+
+async def client(*argv, config, stdin, stdout, stderr, **kwargs):
+    return await asyncio.create_subprocess_exec(
+        sys.argv[1], "-c", sys.argv[2], stdin=stdin, stdout=stdout, stderr=stderr,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+brokered_launch._proxy.create_ssh_subprocess = client
+word = brokered_launch.brokered_command(("ssh", "peer"), SSHConfig("peer"), python="py")[-1]
+sys.exit(brokered_launch.main([word]))
+"""
+
+
+def _pythonw() -> tuple[str, dict[str, str]]:
+    return (
+        agent_procutil.windowless_python(require_windowless=True),
+        _helper_env(**agent_procutil.windowless_python_env()),
+    )
+
+
+@windows_only
+def test_pythonw_helper_hands_its_piped_stdio_to_the_client() -> None:
+    pythonw, env = _pythonw()
+    echo = (
+        "import sys; data = sys.stdin.buffer.read(); "
+        "sys.stdout.buffer.write(b'echo:' + data); "
+        "sys.stderr.write('client-stderr'); sys.exit(7)"
+    )
+    result = subprocess.run(
+        [pythonw, "-P", "-c", _PYTHONW_SERVE, sys.executable, echo],
+        input=b"payload\x00\xff", capture_output=True, timeout=60, env=env,
+    )
+    assert result.stdout == b"echo:payload\x00\xff"
+    assert b"client-stderr" in result.stderr
+    assert result.returncode == 7
+
+
+@windows_only
+def test_pythonw_helper_reports_a_refusal_on_its_piped_stderr() -> None:
+    pythonw, env = _pythonw()
+    result = subprocess.run(
+        [pythonw, "-P", "-m", _MODULE, "not-a-spec"],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=60, env=env,
+    )
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert b"brokered launch refused" in result.stderr

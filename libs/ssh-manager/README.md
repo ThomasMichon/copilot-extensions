@@ -350,6 +350,14 @@ quoting and shell semantics.
 Profile-derived Windows `ProxyJump` chains are resolved before transport starts.
 Each hop uses the selected SSH executable and its own configured account, port,
 identity and host trust, behind the same owned byte-transparent broker.
+
+Each Windows launch starts inside a kill-on-close Job. By default a failed
+Job assignment is logged and the process still runs. `require_job=True`
+(default off) makes containment mandatory for the client and for every
+process its broker starts, including ProxyCommand programs and nested
+ProxyJump hops. A process whose assignment fails is killed and settled
+before it ever runs: the launch raises, or the broker refuses that proxy
+connection.
 Comma-separated and profile-nested jumps are supported; cycles, malformed
 specifications and chains exceeding eight hops refuse before a transport starts.
 Hop configuration reads use the existing bounded profile resolver. Resolved
@@ -413,9 +421,13 @@ lifetime and the owner exchanges bytes with it as with `ssh`. The helper never
 writes to stdout and exits with the client's status (`128 + N` for a signal);
 a malformed spec exits 2 and a launch failure 255, each with a value-free
 message on stderr. On cancellation, or a POSIX SIGTERM, SIGINT or SIGHUP, it
-stops the client's process tree and closes the broker first. On Windows the
-client and broker children run in kill-on-close Jobs the helper holds, so
-ending the helper ends them; closing the client's stdin ends the session
+stops the client's process tree and closes the broker first. The helper
+takes its streams from the inherited operating system handles, not from
+`sys.stdin` and `sys.stdout`, so a windowless `pythonw.exe` helper works
+with piped stdio. On Windows it launches with `require_job=True`, so the
+client and every broker child run in kill-on-close Jobs the helper holds,
+and ending the helper ends them. A failed assignment exits 255 before
+the client runs. Closing the client's stdin ends the session
 gracefully. The spec carries only the argv and routing fields: no
 environment (the helper and its children inherit the owner's) and no broker
 capability, which the helper generates. Spawn the helper in the launch's
