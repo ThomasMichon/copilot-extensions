@@ -655,8 +655,13 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
 1. **Plan (read-only).** Report the selector, staged versions, running legacy
    services and hosted sessions, and the per-app state map: durable files
    under each legacy root, excluding version slots, `current-version`,
-   caches, logs and run files. Refuse when a target root already holds state
-   this migration did not write.
+   caches, logs and run files. For agent-worktrees the map also covers state
+   outside its app root: the shared registries (mapped to `<suite>/registry`)
+   and each registered project's resolved legacy state root (its
+   `config.project_dir()`, such as `~/.<project>`, mapped to
+   `<suite>/repos/<project>`), with its configuration and worktree records.
+   Refuse when a target root already holds state this migration did not
+   write.
 2. **Enter maintenance** with one combined record: a token for the
    migration's own management commands and a standby notice for other
    sessions. SSH carriers and their services are never quiesced.
@@ -672,6 +677,12 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    root while the selector is `new`.
 7. **Verify** each app's status and the session command catalog against the
    new roots, release maintenance and write a receipt.
+
+Releasing maintenance removes the install-contract marker but does not delete
+`maintenance.json`, because standby sessions treat a missing notice as no
+change and stay paused. Release rewrites it as the matching completion notice
+(`status: complete` with the same `ownerSessionId` and `startedAt`) after both
+apply and rollback, and the next entry into maintenance overwrites it.
 
 Rollback reverses steps 6 and 5: quiesce new services, copy changed durable
 state back by the journal (so work done during the soak is kept), restore the
@@ -689,6 +700,8 @@ update performs it.
 - [ ] Legacy global and payload launchers honor the selector.
 - [ ] `footprint migrate` with plan, apply, rollback, journal and the combined
   maintenance record, tested in isolated roots with a legacy->new->legacy
-  state round trip.
+  state round trip that includes the agent-worktrees registries and project
+  state roots, and a check that the completion notice resumes standby
+  sessions after both apply and rollback.
 - [ ] Dogfood: apply, use, rollback drill, re-apply, soak.
 - [ ] Fleet migration.
