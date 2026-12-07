@@ -278,6 +278,22 @@ complete Service recognition, establish stored-definition/file/manager binding,
 authorize retirement or qualify native behavior. An unmatched outgoing
 registration must not veto an incoming installation.
 
+`systemd_execution_context.execution_context_properties_match()` compares all
+173 GetAll-visible execution-context properties from systemd 255, excluding its
+five hidden obsolete aliases. The caller supplies the canonical decoded
+working directory and environment (including historical no-PATH variants),
+the addressed user manager's 16 soft/hard resource defaults, and inherited
+umask, OOM, coredump, scheduling, timer-slack and stdio defaults. Explicit build
+word size and seccomp support select their build-dependent initial values.
+Other exposed execution controls must match canonical unset/default values;
+missing, duplicate, extra, malformed or changed properties refuse. It does not
+parse unit-file syntax or infer defaults from the compared unit. Getter masking
+and unexposed stored fields, such as file-backed stdio paths, mean a matching
+projection is not stored-definition/file/manager binding. The helper is pure and
+unwired: native qualification, complete recognition, inactivity and retirement
+admission remain separate. A match grants no ownership or effect permission;
+an unmatched outgoing registration must not veto incoming installation.
+
 `systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
 comparison of the complete supported `Timer` interface against a supplied
 canonical timer rendering. It compares the target service, hourly or daily
