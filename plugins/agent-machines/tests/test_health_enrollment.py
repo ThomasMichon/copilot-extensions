@@ -1,12 +1,17 @@
 """Actor-free enrollment controls; native task/installed closure has its own lane."""
 
-from contextlib import contextmanager, nullcontext
+from __future__ import annotations
+
+from argparse import Namespace
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 import copy
 import hashlib
 import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, NoReturn, cast
 import sys
 import subprocess
 import time
@@ -14,63 +19,71 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from agent_machines import health_enrollment as enrollment, health_jobs
+from agent_machines import health_enrollment as enrollment, health_jobs, health_run, health_slots
+from agent_machines.resources import ResourceContext
 
 SID = "S-1-5-21-1-2-3-1000"
 TOKEN = "a" * 64
 
 
 class References:
-    def __init__(self):
-        self.owners = {}
-        self.pending = None
+    def __init__(self) -> None:
+        self.owners: dict[str, list[str]] = {}
+        self.pending: dict[str, str] | None = None
 
-    def reference_transaction_custody(self, *_args, **_kwargs):
+    def reference_transaction_custody(self, *_args: Any, **_kwargs: Any) -> AbstractContextManager[None]:
         return nullcontext()
 
-    def _read_runtime_reference_state(self, *_args, **_kwargs):
+    def _read_runtime_reference_state(
+        self, *_args: Any, **_kwargs: Any,
+    ) -> tuple[dict[str, list[str]], dict[str, str] | None]:
         return copy.deepcopy(self.owners), self.pending
 
-    def read_runtime_references(self, *_args):
+    def read_runtime_references(self, *_args: Any) -> dict[str, list[str]]:
         assert self.pending is None
         return copy.deepcopy(self.owners)
 
-    def begin_runtime_reference_transaction(self, _root, owner):
+    def begin_runtime_reference_transaction(self, _root: Path, owner: str) -> dict[str, Any]:
         self.pending = self.pending or {"owner": owner, "token": "b" * 64}
         assert self.pending["owner"] == owner
         return {"token": self.pending["token"], "owners": copy.deepcopy(self.owners)}
 
-    def commit_runtime_reference_transaction(self, _root, owner, token, updates, *, expected):
+    def commit_runtime_reference_transaction(
+        self, _root: Path, owner: str, token: str,
+        updates: dict[str, list[str]], *, expected: dict[str, list[str]],
+    ) -> None:
         assert self.pending == {"owner": owner, "token": token}
         assert {key: self.owners.get(key, []) for key in expected} == expected
         self.owners.update(updates)
         self.pending = None
 
-    def replace_runtime_references(self, _root, owner, versions, *, expected):
+    def replace_runtime_references(
+        self, _root: Path, owner: str, versions: list[str], *, expected: list[str],
+    ) -> None:
         assert self.pending is None
         assert self.owners.get(owner, []) == expected
         self.owners[owner] = versions
 
 
 class Task:
-    def __init__(self):
-        self.xml = None
-        self.calls = []
-        self.fail = None
+    def __init__(self) -> None:
+        self.xml: str | None = None
+        self.calls: list[str] = []
+        self.fail: str | None = None
         self.refuse_read = False
-        self.instances = []
+        self.instances: list[str] = []
         self.settle_instances = True
 
-    def snapshot(self):
+    def snapshot(self) -> dict[str, Any]:
         configured = self.xml is not None
         return {
             "configured": configured, "xml": self.xml,
-            "digest": hashlib.sha256(self.xml.encode()).hexdigest() if configured else "absent",
-            "enabled": configured and enrollment.signature(self.xml)["Settings/Enabled"] == "true",
+            "digest": hashlib.sha256(self.xml.encode()).hexdigest() if self.xml is not None else "absent",
+            "enabled": self.xml is not None and enrollment.signature(self.xml)["Settings/Enabled"] == "true",
             "instances": list(self.instances), "account_sid": SID, "state": 3,
         }
 
-    def call(self, operation, *, expected="", definition=""):
+    def call(self, operation: str, *, expected: str = "", definition: str = "") -> dict[str, Any]:
         if operation == "read":
             if self.refuse_read:
                 raise RuntimeError("read unavailable")
@@ -83,29 +96,37 @@ class Task:
         if operation in {"create", "replace"}:
             self.xml = definition
         elif operation == "disable":
+            assert self.xml is not None
             self.xml = enrollment.disabled(self.xml)
             if self.settle_instances:
                 self.instances.clear()
         elif operation == "remove":
             self.xml = None
         elif operation == "enable":
+            assert self.xml is not None
             root = ET.fromstring(self.xml)
-            root.find(f"{{{health_jobs.NS}}}Settings/{{{health_jobs.NS}}}Enabled").text = "true"
+            enabled = root.find(f"{{{health_jobs.NS}}}Settings/{{{health_jobs.NS}}}Enabled")
+            assert enabled is not None
+            enabled.text = "true"
             self.xml = ET.tostring(root, encoding="unicode")
         return self.snapshot()
 
 
+Case = tuple[Any, dict[str, Any], Any, References, list[SimpleNamespace], Callable[..., SimpleNamespace]]
+
+
 @pytest.fixture
-def case(tmp_path, monkeypatch):
+def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
     refs, native = References(), Task()
     runtime = SimpleNamespace(
         _runtime_component=lambda _name: refs, retention_lease=lambda *_args: nullcontext(),
     )
     desired = {"store": str(tmp_path / "store"), "policy_token": TOKEN, "user_id": SID, "enabled": True}
-    monkeypatch.setattr(enrollment.health_run, "policy_preview", lambda _store: ({}, "", TOKEN))
+    monkeypatch.setattr(health_run, "policy_preview", lambda _store: ({}, "", TOKEN))
+    monkeypatch.setattr(enrollment, "sys", SimpleNamespace(platform="win32"))
 
-    def installed(version="1.0"):
-        def definition(wanted, owner, *, enabled):
+    def installed(version: str = "1.0") -> SimpleNamespace:
+        def definition(wanted: dict[str, Any], owner: str, *, enabled: bool) -> str:
             return health_jobs.installed_definition(
                 slot=f"C:\\runtime\\versions\\{version}", python=f"C:\\runtime\\versions\\{version}\\Scripts\\python.exe",
                 gui_python="C:\\Python\\pythonw.exe", identity=version[0] * 32 + ":" + "c" * 64,
@@ -119,19 +140,19 @@ def case(tmp_path, monkeypatch):
 
     selection = [installed()]
     owner = enrollment.Enrollment(
-        selection[0], backend=native,
+        cast(Any, selection[0]), backend=native,
         selector=lambda _root, version=None: installed(version) if version else selection[0],
         qualifier=lambda *_args: None,
     )
     return owner, desired, native, refs, selection, installed
 
 
-def adopt(owner, desired):
+def adopt(owner: Any, desired: dict[str, Any]) -> dict[str, Any]:
     preview = owner.configure(desired)
-    return owner.configure(desired, apply=True, expected=preview["preview_token"])
+    return cast(dict[str, Any], owner.configure(desired, apply=True, expected=preview["preview_token"]))
 
 
-def test_preview_is_inert_and_matching_convergence_does_not_reset_cadence(case):
+def test_preview_is_inert_and_matching_convergence_does_not_reset_cadence(case: Case) -> None:
     owner, desired, native, refs, *_ = case
     preview = owner.configure(desired)
     assert preview["status"] == "preview"
@@ -145,13 +166,13 @@ def test_preview_is_inert_and_matching_convergence_does_not_reset_cadence(case):
     assert not native.calls
 
 
-def test_no_local_opt_in_never_registers(case):
+def test_no_local_opt_in_never_registers(case: Case) -> None:
     owner, _, native, refs, *_ = case
     assert owner.converge()["status"] == "not-adopted"
     assert not owner.path.exists() and not native.calls and not refs.owners
 
 
-def test_policy_account_and_preview_drift_refuse_before_native_effects(case, monkeypatch):
+def test_policy_account_and_preview_drift_refuse_before_native_effects(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
     owner, desired, native, refs, *_ = case
     preview = owner.configure(desired)
     with pytest.raises(ValueError, match="preview-changed"):
@@ -163,13 +184,13 @@ def test_policy_account_and_preview_drift_refuse_before_native_effects(case, mon
     with pytest.raises(ValueError, match="preview-changed"):
         owner.configure(desired, apply=True, expected=preview["preview_token"])
     owner.owner = identity
-    monkeypatch.setattr(enrollment.health_run, "policy_preview", lambda _store: ({}, "", "d" * 64))
+    monkeypatch.setattr(health_run, "policy_preview", lambda _store: ({}, "", "d" * 64))
     with pytest.raises(ValueError, match="policy-changed"):
         owner.configure(desired, apply=True, expected=preview["preview_token"])
     assert not owner.path.exists() and not native.calls and not refs.owners
 
 
-def test_foreign_task_is_not_adopted_or_overwritten(case):
+def test_foreign_task_is_not_adopted_or_overwritten(case: Case) -> None:
     owner, desired, native, refs, _, installed = case
     native.xml = installed().definition(desired, owner.owner, enabled=False)
     with pytest.raises(ValueError, match="foreign-or-drifted"):
@@ -177,7 +198,7 @@ def test_foreign_task_is_not_adopted_or_overwritten(case):
     assert not native.calls and not refs.owners and not owner.path.exists()
 
 
-def test_changed_installation_identity_cannot_create_a_second_task_from_copied_state(case):
+def test_changed_installation_identity_cannot_create_a_second_task_from_copied_state(case: Case) -> None:
     owner, desired, native, refs, *_ = case
     adopt(owner, desired)
     owner.owner = "urn:copilot-extensions:health-job:" + "e" * 64
@@ -188,7 +209,7 @@ def test_changed_installation_identity_cannot_create_a_second_task_from_copied_s
     assert not native.calls and refs.owners[enrollment.REFERENCE] == ["1.0"]
 
 
-def test_replacement_retains_new_generation_and_disable_remove_preserve_store(case):
+def test_replacement_retains_new_generation_and_disable_remove_preserve_store(case: Case) -> None:
     owner, desired, native, refs, selection, installed = case
     Path(desired["store"]).mkdir()
     sentinel = Path(desired["store"]) / "retained-history"
@@ -206,7 +227,7 @@ def test_replacement_retains_new_generation_and_disable_remove_preserve_store(ca
     assert sentinel.read_text() == "unchanged"
 
 
-def test_failed_replacement_restores_known_good_definition_and_references(case):
+def test_failed_replacement_restores_known_good_definition_and_references(case: Case) -> None:
     owner, desired, native, refs, selection, installed = case
     adopt(owner, desired)
     original = enrollment.signature(native.xml)
@@ -220,7 +241,7 @@ def test_failed_replacement_restores_known_good_definition_and_references(case):
     assert not owner.read()["pending"]
 
 
-def test_failed_removal_never_reenables_and_later_convergence_finishes_withdrawal(case):
+def test_failed_removal_never_reenables_and_later_convergence_finishes_withdrawal(case: Case) -> None:
     owner, desired, native, refs, *_ = case
     adopt(owner, desired)
     native.calls.clear()
@@ -235,7 +256,7 @@ def test_failed_removal_never_reenables_and_later_convergence_finishes_withdrawa
     assert "enable" not in native.calls
 
 
-def test_repeated_removal_is_noop_only_after_references_are_settled(case):
+def test_repeated_removal_is_noop_only_after_references_are_settled(case: Case) -> None:
     owner, desired, native, refs, *_ = case
     adopt(owner, desired)
     assert owner.converge(remove=True)["changed"]
@@ -247,7 +268,7 @@ def test_repeated_removal_is_noop_only_after_references_are_settled(case):
     assert not refs.owners[enrollment.REFERENCE]
 
 
-def test_failed_disabled_configuration_does_not_restore_enabled_incumbent(case):
+def test_failed_disabled_configuration_does_not_restore_enabled_incumbent(case: Case) -> None:
     owner, desired, native, _, selection, installed = case
     adopt(owner, desired)
     selection[0] = installed("2.0")
@@ -259,12 +280,12 @@ def test_failed_disabled_configuration_does_not_restore_enabled_incumbent(case):
     assert owner.read()["desired"]["enabled"] is False
 
 
-def test_interrupted_disable_recovers_without_replacement_or_enable(case):
+def test_interrupted_disable_recovers_without_replacement_or_enable(case: Case) -> None:
     owner, desired, native, _, *_ = case
     adopt(owner, desired)
     call = native.call
 
-    def lose_disable_reply(operation, **fields):
+    def lose_disable_reply(operation: str, **fields: Any) -> Any:
         result = call(operation, **fields)
         if operation == "disable":
             raise RuntimeError("reply unavailable")
@@ -281,7 +302,7 @@ def test_interrupted_disable_recovers_without_replacement_or_enable(case):
     assert not native.calls
 
 
-def test_initial_disabled_enrollment_failure_does_not_claim_success(case):
+def test_initial_disabled_enrollment_failure_does_not_claim_success(case: Case) -> None:
     owner, desired, native, _, *_ = case
     native.fail = "create"
     result = adopt(owner, {**desired, "enabled": False})
@@ -290,7 +311,7 @@ def test_initial_disabled_enrollment_failure_does_not_claim_success(case):
 
 
 @pytest.mark.parametrize("withdrawal", ["disable", "remove"])
-def test_unsettled_enable_blocks_withdrawal_until_original_cleanup_settles(case, withdrawal):
+def test_unsettled_enable_blocks_withdrawal_until_original_cleanup_settles(case: Case, withdrawal: str) -> None:
     from agent_procutil.owned_process import OwnedCleanupError
 
     owner, desired, native, _, selection, installed = case
@@ -299,7 +320,7 @@ def test_unsettled_enable_blocks_withdrawal_until_original_cleanup_settles(case,
     call = native.call
     cleanup = OwnedCleanupError(None, cleanup_retry=lambda _deadline: None)
 
-    def unconfirmed_enable(operation, **fields):
+    def unconfirmed_enable(operation: str, **fields: Any) -> Any:
         if operation == "enable":
             raise cleanup
         return call(operation, **fields)
@@ -316,7 +337,7 @@ def test_unsettled_enable_blocks_withdrawal_until_original_cleanup_settles(case,
             action()
     assert owner.read()["pending"]["intent"] == withdrawal
     successor = enrollment.Enrollment(
-        installed(), backend=native, selector=owner.selector, qualifier=owner.qualifier,
+        cast(Any, installed()), backend=native, selector=owner.selector, qualifier=owner.qualifier,
     )
     with pytest.raises(ValueError, match="cleanup-unconfirmed"):
         successor.converge()
@@ -330,14 +351,14 @@ def test_unsettled_enable_blocks_withdrawal_until_original_cleanup_settles(case,
     assert not native.snapshot()["enabled"]
 
 
-def test_confirmed_disabled_config_overrides_pending_enabled_replacement(case):
+def test_confirmed_disabled_config_overrides_pending_enabled_replacement(case: Case) -> None:
     owner, desired, native, _, selection, installed = case
     adopt(owner, desired)
     selection[0] = installed("2.0")
     # Fail before any native effect and lose the immediate readback too.
     call = native.call
 
-    def interrupt(operation, **fields):
+    def interrupt(operation: str, **fields: Any) -> Any:
         if operation == "disable":
             native.refuse_read = True
             raise RuntimeError("replacement interrupted")
@@ -354,13 +375,13 @@ def test_confirmed_disabled_config_overrides_pending_enabled_replacement(case):
 
 
 @pytest.mark.parametrize("after_effect", [False, True])
-def test_preview_recognizes_known_pending_replacement_definition(case, after_effect):
+def test_preview_recognizes_known_pending_replacement_definition(case: Case, after_effect: bool) -> None:
     owner, desired, native, _, selection, installed = case
     adopt(owner, desired)
     selection[0] = installed("2.0")
     call = native.call
 
-    def interrupt(operation, **fields):
+    def interrupt(operation: str, **fields: Any) -> Any:
         if operation == "enable":
             if after_effect:
                 call(operation, **fields)
@@ -380,7 +401,9 @@ def test_preview_recognizes_known_pending_replacement_definition(case, after_eff
 
 
 @pytest.mark.parametrize("changed", ["store", "policy"])
-def test_recovering_old_configuration_does_not_claim_new_confirmation_was_applied(case, monkeypatch, capsys, changed):
+def test_recovering_old_configuration_does_not_claim_new_confirmation_was_applied(
+    case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], changed: str,
+) -> None:
     from agent_machines import cli_health
 
     owner, desired, native, _, selection, installed = case
@@ -388,7 +411,7 @@ def test_recovering_old_configuration_does_not_claim_new_confirmation_was_applie
     selection[0] = installed("2.0")
     call = native.call
 
-    def interrupt(operation, **fields):
+    def interrupt(operation: str, **fields: Any) -> Any:
         if operation == "disable":
             native.refuse_read = True
             raise RuntimeError("replacement interrupted before effects")
@@ -403,11 +426,11 @@ def test_recovering_old_configuration_does_not_claim_new_confirmation_was_applie
         wanted["store"] = str(owner.root / "new-store")
     else:
         wanted["policy_token"] = "d" * 64
-        monkeypatch.setattr(enrollment.health_run, "policy_preview", lambda *_args: ({}, "", "d" * 64))
+        monkeypatch.setattr(health_run, "policy_preview", lambda *_args: ({}, "", "d" * 64))
     preview = owner.configure(wanted)
     monkeypatch.setattr(enrollment, "select", lambda **_fields: owner.installation)
     monkeypatch.setattr(enrollment, "Enrollment", lambda *_args: owner)
-    assert cli_health.run_job(SimpleNamespace(
+    assert cli_health.run_job(Namespace(
         job_operation="configure", store_dir=Path(wanted["store"]), user_id=SID,
         enabled=False, apply=True, expect=preview["preview_token"],
     )) == 2
@@ -419,7 +442,10 @@ def test_recovering_old_configuration_does_not_claim_new_confirmation_was_applie
 
 @pytest.mark.parametrize("surface", ["cli", "resource"])
 @pytest.mark.parametrize("confirmed", [False, True])
-def test_boundaries_retain_native_owner_through_bounded_cleanup(case, monkeypatch, capsys, surface, confirmed):
+def test_boundaries_retain_native_owner_through_bounded_cleanup(
+    case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    surface: str, confirmed: bool,
+) -> None:
     from agent_machines import cli_health
     from agent_machines.resources import HANDLERS, ResolvedResource
     from agent_procutil.owned_process import OwnedCleanupError
@@ -428,9 +454,9 @@ def test_boundaries_retain_native_owner_through_bounded_cleanup(case, monkeypatc
     adopt(owner, desired)
     selection[0] = installed("2.0")
     call = native.call
-    attempts = []
+    attempts: list[float] = []
 
-    def retry(deadline):
+    def retry(deadline: float) -> None:
         assert time.monotonic() < deadline <= time.monotonic() + 10
         attempts.append(deadline)
         if not confirmed:
@@ -438,7 +464,7 @@ def test_boundaries_retain_native_owner_through_bounded_cleanup(case, monkeypatc
 
     cleanup = OwnedCleanupError(None, cleanup_retry=retry)
 
-    def interrupt(operation, **fields):
+    def interrupt(operation: str, **fields: Any) -> Any:
         if operation == "enable":
             raise cleanup
         return call(operation, **fields)
@@ -448,12 +474,12 @@ def test_boundaries_retain_native_owner_through_bounded_cleanup(case, monkeypatc
     monkeypatch.setattr(enrollment, "Enrollment", lambda *_args: owner)
     monkeypatch.setenv("AGENT_RT_ROOT", str(owner.root))
     if surface == "cli":
-        assert cli_health.run_job(SimpleNamespace(job_operation="converge")) == 2
+        assert cli_health.run_job(Namespace(job_operation="converge")) == 2
         capsys.readouterr()
     else:
         result = HANDLERS["health-job"].apply(
             ResolvedResource("health-job", "health-job", ("health-job",), {"state": "present"}),
-            SimpleNamespace(home=owner.root), False,
+            ResourceContext(owner.root, {}, sys.platform), False,
         )
         assert not result.ok
     assert len(attempts) == 1
@@ -469,13 +495,13 @@ def test_boundaries_retain_native_owner_through_bounded_cleanup(case, monkeypatc
 
 
 @pytest.mark.parametrize("after_effect", [False, True])
-def test_removal_supersedes_pending_replacement_before_any_effect(case, after_effect):
+def test_removal_supersedes_pending_replacement_before_any_effect(case: Case, after_effect: bool) -> None:
     owner, desired, native, refs, selection, installed = case
     adopt(owner, desired)
     selection[0] = installed("2.0")
     call = native.call
 
-    def interrupt_enable(operation, **fields):
+    def interrupt_enable(operation: str, **fields: Any) -> Any:
         if operation == "enable":
             native.refuse_read = True
             raise RuntimeError("interrupted replacement")
@@ -485,7 +511,7 @@ def test_removal_supersedes_pending_replacement_before_any_effect(case, after_ef
     assert owner.converge()["status"] == "unknown"
     native.refuse_read = False
 
-    def interrupt_remove(operation, **fields):
+    def interrupt_remove(operation: str, **fields: Any) -> Any:
         if operation == "remove":
             assert owner.read()["pending"]["intent"] == "remove"
             if after_effect:
@@ -505,12 +531,12 @@ def test_removal_supersedes_pending_replacement_before_any_effect(case, after_ef
 
 
 @pytest.mark.parametrize("after_effect", [False, True])
-def test_disable_recovery_preserves_intent_without_readiness_and_requires_settlement(case, after_effect):
+def test_disable_recovery_preserves_intent_without_readiness_and_requires_settlement(case: Case, after_effect: bool) -> None:
     owner, desired, native, refs, *_ = case
     adopt(owner, desired)
     call = native.call
 
-    def interrupt_disable(operation, **fields):
+    def interrupt_disable(operation: str, **fields: Any) -> Any:
         if operation == "disable":
             if after_effect:
                 call(operation, **fields)
@@ -536,7 +562,9 @@ def test_disable_recovery_preserves_intent_without_readiness_and_requires_settle
 
 
 @pytest.mark.parametrize("kind", ["timeout", "cleanup"])
-def test_cli_and_resource_subprocess_failures_preserve_recovery_state(case, monkeypatch, capsys, kind):
+def test_cli_and_resource_subprocess_failures_preserve_recovery_state(
+    case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str,
+) -> None:
     from agent_machines import cli_health
     from agent_machines.resources import HANDLERS, ResolvedResource
     from agent_procutil.owned_process import OwnedCleanupError
@@ -547,7 +575,7 @@ def test_cli_and_resource_subprocess_failures_preserve_recovery_state(case, monk
     assert owner.converge(remove=True)["status"] == "unknown"
     before = owner.path.read_bytes()
 
-    def fail(*_args, **_fields):
+    def fail(*_args: Any, **_fields: Any) -> NoReturn:
         if kind == "timeout":
             raise subprocess.TimeoutExpired(["fixture"], 1)
         raise OwnedCleanupError(None)
@@ -558,21 +586,21 @@ def test_cli_and_resource_subprocess_failures_preserve_recovery_state(case, monk
     monkeypatch.setenv("AGENT_RT_ROOT", str(owner.root))
     result = HANDLERS["health-job"].apply(
         ResolvedResource("health-job", "health-job", ("health-job",), {"state": "present"}),
-        SimpleNamespace(home=owner.root), False,
+        ResourceContext(owner.root, {}, sys.platform), False,
     )
     assert not result.ok
-    assert cli_health.run_job(SimpleNamespace(job_operation="converge")) == 2
+    assert cli_health.run_job(Namespace(job_operation="converge")) == 2
     assert json.loads(capsys.readouterr().err)["error"] == "job-lifecycle-unavailable"
     assert owner.path.read_bytes() == before
 
 
-def test_recovery_refuses_cached_action_outside_its_qualified_runtime(case):
+def test_recovery_refuses_cached_action_outside_its_qualified_runtime(case: Case) -> None:
     owner, desired, native, _, selection, installed = case
     adopt(owner, desired)
     selection[0] = installed("2.0")
     call = native.call
 
-    def lose_enable_reply(operation, **fields):
+    def lose_enable_reply(operation: str, **fields: Any) -> Any:
         if operation == "enable":
             native.refuse_read = True
             raise RuntimeError("reply unavailable")
@@ -583,11 +611,11 @@ def test_recovery_refuses_cached_action_outside_its_qualified_runtime(case):
     state = owner.read()
     before = state["pending"]["before"]
     root = ET.fromstring(before["definition"])
-    root.find(f"{{{health_jobs.NS}}}Actions/{{{health_jobs.NS}}}Exec/{{{health_jobs.NS}}}Command").text = (
-        r"C:\DifferentRuntime\pythonw.exe"
-    )
+    command = root.find(f"{{{health_jobs.NS}}}Actions/{{{health_jobs.NS}}}Exec/{{{health_jobs.NS}}}Command")
+    assert command is not None
+    command.text = r"C:\DifferentRuntime\pythonw.exe"
     before["definition"] = ET.tostring(root, encoding="unicode")
-    enrollment.slots._write(owner.path, state)
+    health_slots._write(owner.path, state)
     native.call = call
     native.refuse_read = False
     calls = list(native.calls)
@@ -597,12 +625,12 @@ def test_recovery_refuses_cached_action_outside_its_qualified_runtime(case):
     assert owner.converge(remove=True)["status"] == "removed"
 
 
-def test_support_loss_cannot_reenable_or_replace_incumbent(case):
+def test_support_loss_cannot_reenable_or_replace_incumbent(case: Case) -> None:
     owner, desired, native, refs, *_ = case
     adopt(owner, desired)
     native.calls.clear()
 
-    def unsupported(*_args):
+    def unsupported(*_args: Any) -> NoReturn:
         raise ValueError("installed-job-collection-unsupported")
 
     owner.selector = unsupported
@@ -614,18 +642,18 @@ def test_support_loss_cannot_reenable_or_replace_incumbent(case):
     assert owner.converge(remove=True)["status"] == "removed"
 
 
-def test_failed_state_settlement_is_read_back_without_duplicate_registration(case, monkeypatch):
+def test_failed_state_settlement_is_read_back_without_duplicate_registration(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
     owner, desired, native, refs, *_ = case
-    write = enrollment.slots._write
+    write = health_slots._write
     count = [0]
 
-    def fail_settlement(path, value):
+    def fail_settlement(path: Path, value: dict[str, Any]) -> None:
         if value["pending"] is None and not count[0]:
             count[0] += 1
             raise OSError("disk unavailable")
         write(path, value)
 
-    monkeypatch.setattr(enrollment.slots, "_write", fail_settlement)
+    monkeypatch.setattr(health_slots, "_write", fail_settlement)
     assert adopt(owner, desired)["status"] == "unknown"
     assert owner.read()["pending"] is not None
     assert refs.owners[enrollment.REFERENCE] == ["1.0"]
@@ -635,7 +663,7 @@ def test_failed_state_settlement_is_read_back_without_duplicate_registration(cas
     assert not owner.read()["pending"]
 
 
-def test_native_utc_boundary_normalization_preserves_semantics(case):
+def test_native_utc_boundary_normalization_preserves_semantics(case: Case) -> None:
     owner, desired, _, _, _, installed = case
     xml = installed().definition(desired, owner.owner, enabled=True)
     normalized = xml.replace("2000-01-01T00:00:15Z", "2000-01-01T00:00:15+00:00")
@@ -644,7 +672,7 @@ def test_native_utc_boundary_normalization_preserves_semantics(case):
     assert enrollment.signature(changed) != enrollment.signature(xml)
 
 
-def test_resource_converges_only_existing_local_consent(case, monkeypatch):
+def test_resource_converges_only_existing_local_consent(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_machines.resources import HANDLERS, ResolvedResource
 
     owner, _, native, refs, *_ = case
@@ -653,13 +681,15 @@ def test_resource_converges_only_existing_local_consent(case, monkeypatch):
     handler = HANDLERS["health-job"]
     resolved = ResolvedResource("health-job", "health-job", ("health-job",), {"state": "present"}, [])
     monkeypatch.setenv("AGENT_RT_ROOT", str(owner.root))
-    result = handler.apply(resolved, SimpleNamespace(home=owner.root), False)
+    result = handler.apply(resolved, ResourceContext(owner.root, {}, sys.platform), False)
     assert result.ok and not result.changed and not native.calls and not refs.owners
 
 
 @pytest.mark.parametrize("location", ["legacy", "selected", "cell", "other"])
 @pytest.mark.parametrize("strategy", ["enforce", "ensure-present", "managed-block"])
-def test_generic_file_resources_cannot_adopt_local_collection(tmp_path, monkeypatch, location, strategy):
+def test_generic_file_resources_cannot_adopt_local_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str, strategy: str,
+) -> None:
     from agent_machines.resources import HANDLERS, ResolvedResource
 
     home = tmp_path / "home"
@@ -672,7 +702,7 @@ def test_generic_file_resources_cannot_adopt_local_collection(tmp_path, monkeypa
         "other": tmp_path / "another-custom-install",
     }
     target = roots[location] / enrollment.STATE
-    declaration = {
+    declaration: dict[str, Any] = {
         "path": str(target), "format": "json", "strategy": strategy,
         "content": {"schema": enrollment.SCHEMA, "desired": {"enabled": True}},
     }
@@ -680,7 +710,7 @@ def test_generic_file_resources_cannot_adopt_local_collection(tmp_path, monkeypa
         declaration.update(begin="{", end="}", content='"reserved": true')
     result = HANDLERS["file"].apply(
         ResolvedResource("file", "attempted-consent", (str(target),), declaration),
-        SimpleNamespace(home=home, repo_paths={}), False,
+        ResourceContext(home, {}, sys.platform), False,
     )
     assert result.status == "blocked" and not target.exists()
     ordinary = tmp_path / "ordinary.json"
@@ -689,14 +719,14 @@ def test_generic_file_resources_cannot_adopt_local_collection(tmp_path, monkeypa
             "path": str(ordinary), "format": "json", "strategy": "enforce",
             "content": {"ordinary": True},
         }),
-        SimpleNamespace(home=home, repo_paths={}), False,
+        ResourceContext(home, {}, sys.platform), False,
     )
     assert result.ok and json.loads(ordinary.read_text()) == {"ordinary": True}
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 filename alias semantics")
 @pytest.mark.parametrize("suffix", [".", " ", "::$DATA"])
-def test_file_resources_cannot_use_win32_aliases_for_local_consent(tmp_path, suffix):
+def test_file_resources_cannot_use_win32_aliases_for_local_consent(tmp_path: Path, suffix: str) -> None:
     from agent_machines.resources import HANDLERS, ResolvedResource
 
     target = tmp_path / "custom-install" / (enrollment.STATE + suffix)
@@ -704,23 +734,26 @@ def test_file_resources_cannot_use_win32_aliases_for_local_consent(tmp_path, suf
         ResolvedResource("file", "consent-alias", (str(target),), {
             "path": str(target), "format": "json", "strategy": "enforce",
             "content": {"schema": enrollment.SCHEMA, "desired": {"enabled": True}},
-        }), SimpleNamespace(home=tmp_path, repo_paths={}), False,
+        }), ResourceContext(tmp_path, {}, sys.platform), False,
     )
     assert result.status == "blocked"
     assert not (target.parent / enrollment.STATE).exists()
 
 
-def test_native_omitted_enabled_default_can_be_disabled(case):
+def test_native_omitted_enabled_default_can_be_disabled(case: Case) -> None:
     owner, desired, _, _, _, installed = case
     root = ET.fromstring(installed().definition(desired, owner.owner, enabled=True))
     settings = root.find(f"{{{health_jobs.NS}}}Settings")
-    settings.remove(settings.find(f"{{{health_jobs.NS}}}Enabled"))
+    assert settings is not None
+    enabled = settings.find(f"{{{health_jobs.NS}}}Enabled")
+    assert enabled is not None
+    settings.remove(enabled)
     xml = ET.tostring(root, encoding="unicode")
     assert enrollment.signature(xml)["Settings/Enabled"] == "true"
     assert enrollment.signature(enrollment.disabled(xml))["Settings/Enabled"] == "false"
 
 
-def test_scheduled_invocation_refuses_lost_support_before_launching_child(tmp_path, monkeypatch):
+def test_scheduled_invocation_refuses_lost_support_before_launching_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_machines import health_job
     from agent_procutil import owned_process
 
@@ -737,24 +770,24 @@ def test_scheduled_invocation_refuses_lost_support_before_launching_child(tmp_pa
     assert health_job.main(["--store", str(tmp_path / "store"), "--expect-policy", TOKEN]) == 2
 
 
-def test_candidate_stays_retained_from_readiness_through_native_reference_settlement(case):
+def test_candidate_stays_retained_from_readiness_through_native_reference_settlement(case: Case) -> None:
     owner, desired, native, _, *_ = case
-    active = []
+    active: list[str] = []
 
     @contextmanager
-    def retain(_root, version):
+    def retain(_root: Path, version: str) -> Iterator[None]:
         active.append(version)
         try:
             yield
         finally:
             active.pop()
 
-    def qualify(installation, _desired):
+    def qualify(installation: SimpleNamespace, _desired: dict[str, Any]) -> None:
         assert active == [installation.slot.name]
 
     call = native.call
 
-    def guarded(operation, **fields):
+    def guarded(operation: str, **fields: Any) -> Any:
         if operation != "read":
             assert active == ["1.0"]
         return call(operation, **fields)

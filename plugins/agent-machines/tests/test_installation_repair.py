@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import runpy
 import time
 import platform as host_platform
 from pathlib import Path
@@ -26,6 +27,7 @@ from agent_machines.installation_repair_admission import (
 )
 from agent_machines.installation_repair_process import run_action
 from installer_readiness.model import Invocation, Module, Platform, PluginInstallation
+from .managed_command_fixture import prepared_python_inputs
 
 
 class _ReadOptions(TypedDict):
@@ -1093,11 +1095,34 @@ def test_readiness_project_context_does_not_change_installer_working_directory(
     ).status == "exited"
 
 
+@pytest.fixture(scope="module")
+def materialized_index_gate(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, dict[str, str]]:
+    root = Path(__file__).resolve().parents[3]
+    source = root / "plugins/agent-index"
+    payload = tmp_path_factory.mktemp("index-readiness-payload") / "agent-index"
+    shutil.copytree(source, payload, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    previous = sys.path[:]
+    try:
+        materializer = runpy.run_path(str(root / "tools/materialize_payload_invocation.py"))
+        changes = materializer["materialize"](payload, canonical_root=root, source_consumer=source)
+    finally:
+        sys.path[:] = previous
+    assert changes and not any(line.startswith("SKIP") for line in changes), changes
+    uv, _, store = prepared_python_inputs("cpython@3.11.18", running_store=True)
+    return payload / "scripts", {
+        "UV_PYTHON_INSTALL_DIR": str(store), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
+        "PATH": os.pathsep.join((str(uv.parent), os.environ.get("PATH", ""))),
+    }
+
+
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.parametrize("relative,absolute", (("", True), (".", True), ("tools", True), (".", False)))
 def test_readonly_environment_excludes_checkout_git_before_actual_index_gate(
     repair_fixture: RepairFixture, relative: str, absolute: bool,
+    materialized_index_gate: tuple[Path, dict[str, str]],
 ) -> None:
     from dataclasses import replace
 
@@ -1117,12 +1142,12 @@ def test_readonly_environment_excludes_checkout_git_before_actual_index_gate(
     )
     shadow.chmod(0o755)
     owner = next(iter(admit_host(project, home=home, readiness_only=True).bindings.values()))
-    source = dict(owner.environment)
+    scripts, prepared = materialized_index_gate
+    source = {**owner.environment, **prepared}
     source["PATH"] = relative + (os.pathsep + source["PATH"] if absolute else "")
     environment = repair_api._environment(replace(owner, environment=source), readonly=True)
     assert all(Path(entry).is_absolute() for entry in environment["PATH"].split(os.pathsep))
     assert environment["NoDefaultCurrentDirectoryInExePath"] == "1"
-    scripts = Path(__file__).resolve().parents[3] / "plugins/agent-index/scripts"
     command = (
         [shell, "-NoProfile", "-File", str(scripts / "runtime-gate.ps1")] if os.name == "nt"
         else [shell, str(scripts / "runtime-gate.sh")]
@@ -1132,7 +1157,15 @@ def test_readonly_environment_excludes_checkout_git_before_actual_index_gate(
         capture_output=True, text=True, timeout=20, **no_window_kwargs(),
     )
     assert result.returncode == (0 if absolute else 1), result.stdout + result.stderr
-    assert json.loads(result.stdout)["state"] == ("configuration-empty" if absolute else "failed")
+    if absolute:
+        assert json.loads(result.stdout)["state"] == "configuration-empty"
+    else:
+        assert not result.stdout
+        expected = (
+            "Command bootstrap Python is unavailable" if os.name == "nt"
+            else "prepared bootstrap selector is unavailable"
+        )
+        assert expected in result.stderr
     assert not marker.exists()
 
 
