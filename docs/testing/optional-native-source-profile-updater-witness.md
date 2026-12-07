@@ -21,6 +21,6 @@ data-format compatibility or performance qualification. Companion unit controls
 are Containers' `test_runtime_source_target.py`, Worktrees'
 `test_update_runtime_target.py` and Manager's `test_runtime_source_update.py`.
 
-> This is the canonical testing guide. [`AGENTS.md`](../../AGENTS.md) links here and
-> keeps only a short inline summary; the per-plugin release/versioning rules live
-> in [`docs/pipelines.md`](../pipelines.md).
+> The canonical testing guide is the root [`TESTING.md`](../../TESTING.md) index,
+> which [`AGENTS.md`](../../AGENTS.md) links and summarizes; the per-plugin
+> release/versioning rules live in [`docs/pipelines.md`](../pipelines.md).

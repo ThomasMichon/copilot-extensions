@@ -2818,13 +2818,15 @@ without repository helpers or site packages. It checks the matrix and exact
 second-group file arguments using synthetic test paths. This native-process
 witness does not expand required unit-only CI or qualify periodic-container
 enrollment.
-The PR-only coverage-selected dispatch lane below instead requests one matrix
-row through `--single-job-plugin agent-dispatch`. Selection and its evidence
-artifact run once, not once per complete-suite partition. The explicit matrix
-override leaves every other plugin and the default full partition policy intact.
-Qualification requires the complete canonical execution step, including its
-partition environment and file selection. Appended collection/filter flags,
-shell failure masking and changed partition selection refuse qualification.
+The former PR-only coverage-selected Dispatch pilot, which required PR CI no
+longer runs, requested one matrix row through `--single-job-plugin
+agent-dispatch`. Selection and its evidence artifact ran once, not once per
+complete-suite partition, and the explicit matrix override left every other
+plugin and the default full partition policy intact. Qualification required the
+complete canonical execution step, including its partition environment and file
+selection; appended collection/filter flags, shell failure masking and changed
+partition selection refused qualification. The retained manual runner is
+described in [Coverage-selected plugin execution](coverage-selected-plugin-execution.md).
 
 Agent-index's fleet-ingress tests select the same-checkout `fleet-manager[auth]`
 distribution explicitly during development preparation. Its runtime metadata

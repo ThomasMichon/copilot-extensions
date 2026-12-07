@@ -62,11 +62,14 @@ path write or a privilege a job object doesn't restrict. See
 rationale and the findings (Phase 0) that shaped it.
 
 Requires a seasoned [devcontainers CLI](https://github.com/devcontainers/cli)
-on `PATH` and a working Docker daemon. The scheduled lane provisions the locked
-CLI described above; it does not assume the hosted image supplies one. Linux only --
-this repo's CI already runs a dedicated `windows-latest` job covering the
-Windows-specific containment paths described above, so a devcontainer adds
-nothing there.
+on `PATH` and a working Docker daemon. The scheduled `linux-full` job in
+[`windows-coverage-rotation.yml`](../../.github/workflows/windows-coverage-rotation.yml)
+provisions the CLI locked by
+[`tools/devcontainer-cli/package-lock.json`](../../tools/devcontainer-cli/package-lock.json)
+through `tools/setup_test_devcontainer_cli.py`; it does not assume the hosted
+image supplies one. This wrapper is Linux only. On Windows, use the
+[turn-key runner](the-turn-key-runner.md), whose host containment covers the
+Windows-specific paths; a devcontainer adds nothing there.
 
 The isolation container bootstraps pinned, SHA-256-verified `uv` and Node.js
 interpreters before dependency preparation. Node 22.15.0 supports the native
