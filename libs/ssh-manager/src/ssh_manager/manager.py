@@ -29,7 +29,7 @@ from .command_retry import (  # noqa: F401 -- re-exported for existing importers
 )
 from .config_sources import ConfigSource, SSHConfig
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
-from .manager_redaction import launch_retryable, policy_exit, shown
+from .manager_redaction import HostPolicy, PolicyDial, launch_retryable, policy_exit, shown
 from .platform import (
     PlatformInfo,
     detect_platform,
@@ -38,7 +38,7 @@ from .platform import (
 )
 from .process import PROCESS_CLEANUP_TIMEOUT, TERMINATE_GRACE, terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs
-from .redaction import RedactedSSHConnectionError
+from .redaction import Policy, RedactedSSHConnectionError
 from .self_contained_launch import self_contained_launch
 
 log = logging.getLogger("ssh-manager")
@@ -173,13 +173,15 @@ class ConnectionManager:
 
     ``redact_diagnostics`` (default off; also accepted per call by
     ``ensure_connected``, ``exec_command`` and ``disconnect``, and sticky for a
-    host key once used) keeps those calls -- reconnects, retries and teardown,
-    ``disconnect_all`` included -- value-free: no log record, exception or
-    dial-log entry names a host key, destination, socket, argv, command or
-    ssh output. Logs show ``<redacted>``, the dial log is skipped, launches use
-    :func:`~ssh_manager.proxy.create_ssh_subprocess`'s redaction, and failures
-    leave as in :mod:`ssh_manager.redaction`. Stdio channels and carriers are
-    outside the policy.
+    host key once used, from then on even in a call already running) keeps
+    those calls -- reconnects, retries and teardown, ``disconnect_all``
+    included -- value-free: no log record, exception or dial-log entry names a
+    host key, destination, socket, argv, command or ssh output. Logs show
+    ``<redacted>``, the dial log is skipped, launches use
+    :func:`~ssh_manager.proxy.create_ssh_subprocess`'s redaction (a launch
+    already running keeps its launch-time mode), and failures leave as in
+    :mod:`ssh_manager.redaction`. Stdio channels and carriers are outside the
+    policy.
     """
 
     # Immutable class defaults keep a manager built without ``__init__`` (as
@@ -224,7 +226,7 @@ class ConnectionManager:
         port_forwards: list[str] | None = None,
         *,
         preserve_existing_forwards: bool = False,
-        redact_diagnostics: bool = False,
+        redact_diagnostics: Policy = False,
     ) -> ConnectionInfo:
         """Ensure a master connection exists for the given host.
 
@@ -290,7 +292,7 @@ class ConnectionManager:
         port_forwards: list[str],
         *,
         env: dict[str, str] | None = None,
-        redact: bool = False,
+        redact: Policy = False,
     ) -> ConnectionInfo:
         """Establish a new master SSH connection."""
         ensure_socket_dir(self._platform)
@@ -344,26 +346,22 @@ class ConnectionManager:
         env: dict[str, str] | None = None,
         attempts: int = 3,
         target: str = "",
-        redact: bool = False,
+        redact: Policy = False,
     ) -> asyncio.subprocess.Process:
         """Start the ControlMaster, retrying a transient tunnel reset (2 s, 4 s).
         Each attempt is one dial-log line for *target* (none under ``redact``,
-        whose entries would name the target and its failure)."""
-        from .dial_log import Dial, account_of
+        read as the attempt ends, whose entries would name the target and its failure)."""
+        from .dial_log import account_of
 
         delay = 2.0
         for attempt in range(1, attempts + 1):
             try:
-                with (
-                    contextlib.nullcontext(None) if redact
-                    else Dial(target or config.ssh_target, "control_master",
-                              attempt=attempt, account=account_of(env))
-                ) as dial:
+                with PolicyDial(redact, target or config.ssh_target, "control_master",
+                                attempt=attempt, account=account_of(env)) as dial:
                     proc = await self._start_control_master(
                         config, socket, port_forwards, env=env, redact=redact,
                     )
-                    if dial is not None:
-                        dial.outcome = "ok"
+                    dial.outcome = "ok"
                     return proc
             except ConnectionError as exc:
                 if attempt >= attempts or not launch_retryable(exc):
@@ -386,7 +384,7 @@ class ConnectionManager:
         port_forwards: list[str],
         *,
         env: dict[str, str] | None = None,
-        redact: bool = False,
+        redact: Policy = False,
     ) -> asyncio.subprocess.Process:
         """Start an SSH ControlMaster process."""
         args = self._base_ssh_args(config)
@@ -507,7 +505,7 @@ class ConnectionManager:
         input_bytes: bytes | None = None,
         *,
         on_output: Callable[[str, bytes], None] | None = None,
-        redact_diagnostics: bool = False,
+        redact_diagnostics: Policy = False,
     ) -> CommandResult:
         """Run a command over the multiplexed (or direct) SSH connection.
 
@@ -905,20 +903,20 @@ class ConnectionManager:
         }
 
     @policy_exit("close")
-    async def disconnect(self, host: str, *, redact_diagnostics: bool = False) -> None:
+    async def disconnect(self, host: str, *, redact_diagnostics: Policy = False) -> None:
         """Tear down the master connection for a host (``redact_diagnostics``:
         see the class docstring)."""
         lock = await self._get_lock(host)
         async with lock:
             await self._disconnect_unlocked(host, redact=redact_diagnostics)
 
-    async def _disconnect_unlocked(self, host: str, *, redact: bool = False) -> None:
+    async def _disconnect_unlocked(self, host: str, *, redact: Policy = False) -> None:
         """Disconnect without acquiring the lock (caller holds it)."""
         if host not in self._connections:
             return
 
         info = self._connections.pop(host)
-        redact = redact or self.redacts(host)
+        redact = HostPolicy(self, host, redact)
         carrier_identity = _carrier_transport_identity(info)
         carrier = self._carriers.get(carrier_identity)
         if carrier is not None:

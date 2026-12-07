@@ -8,7 +8,8 @@ termination and backoff sleeps. The recorded alias, login user, hostname,
 ssh config file and state file all carry secret-bearing values, and no log
 record from any logger at any level, formatted tracebacks included, nor the
 dial log may name one, whether the stop is confirmed, its connect, command or
-teardown fails, or it ends unconfirmed.
+teardown fails, or it ends unconfirmed. A transport's own commands on the
+same real manager keep a timed-out ``ssh`` launch classified as a timeout.
 """
 
 from __future__ import annotations
@@ -29,8 +30,8 @@ from ssh_manager.platform import MultiplexMode, PlatformInfo
 
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config
 from agent_bridge.session_host.remote_stop import STOP_MARKER
-from agent_bridge.session_host.ssh_destination import pinned_config
-from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX
+from agent_bridge.session_host.ssh_destination import SshTransportError, pinned_config
+from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX, MeshSshTransport
 
 SECRET = "sk-SECRETtoken0123456789"
 HOST = "secret-mesh-host.example"
@@ -195,3 +196,35 @@ async def test_a_mesh_stop_keeps_the_real_manager_value_free(
     # ...and none of them reached a log record or the dial log.
     rendered = _assert_value_free(caplog, tmp_path)
     assert expected in rendered
+
+
+class _Profile:
+    """The alias's resolved profile, as ``ssh -G`` would report it."""
+
+    def get_ssh_config(self) -> SSHConfig:
+        resolved = {key: DESTINATION[key] for key in ("hostname", "port", "user")}
+        return SSHConfig(host_alias=ALIAS, user=USER, effective_config=tuple(resolved.items()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["master", "exec"])
+async def test_a_timed_out_ssh_launch_is_a_transport_timeout(
+    ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path, stage: str,
+) -> None:
+    """4828767970: the manager keeps a launch timeout a ``TimeoutError``.
+
+    Under the policy the launch failure is withheld; it must still leave the
+    real manager as a ``TimeoutError`` (not a ``ConnectionError``), so the
+    transport reports a timeout, not a connection failure.
+    """
+    ssh.fail[stage] = TimeoutError(f"ssh to {USER}@{HOST} timed out: {SECRET}")
+    transport = MeshSshTransport(ALIAS, user=USER, manager=ConnectionManager(), source=_Profile())
+
+    with pytest.raises(SshTransportError) as caught:
+        await transport.run("true", timeout=30)
+
+    assert str(caught.value) == "the mesh SSH Session Host command timed out"
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert sum("ControlMaster=yes" in args for args in ssh.argv) == 1
+    _assert_value_free(caplog, tmp_path)

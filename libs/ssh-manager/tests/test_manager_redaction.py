@@ -312,6 +312,105 @@ async def test_retry_warnings_follow_the_policy(
 
 
 @pytest.mark.asyncio
+async def test_retry_diagnostics_follow_an_opt_in_during_the_retry(
+    tmp_path: Path, ssh: _Ssh, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """4828767864: the policy is read as each retry diagnostic is written."""
+    ssh.exec_rc = 255
+    manager = ConnectionManager(_platform(tmp_path))
+    source = _Source(_config())
+    await manager.ensure_connected(KEY, source, [])
+    caplog.clear()
+    calls = 0
+
+    async def reconnect() -> None:
+        nonlocal calls
+        calls += 1
+        # Another caller opts the key in after the first failure.
+        await manager.ensure_connected(KEY, source, [], redact_diagnostics=True)
+        raise ConnectionError(f"reconnect to {HOST} failed: {SECRET}")
+
+    result = await exec_with_retry(manager, KEY, COMMAND, attempts=3, reconnect=reconnect)
+
+    assert result.exit_code == 255
+    assert calls == 2
+    warnings = [
+        i for i, r in enumerate(caplog.records) if "Transient SSH failure" in r.getMessage()
+    ]
+    assert len(warnings) == 2
+    # The first warning predates the opt-in; everything after it is value-free.
+    assert HOST in caplog.records[warnings[0]].getMessage()
+    later = caplog.records[warnings[0] + 1:]
+    rendered = "\n".join(r.getMessage() for r in later)
+    assert "Transient SSH failure on <redacted> (attempt 2/3" in rendered
+    assert rendered.count("Reconnect before retry on <redacted> failed: <redacted>") == 2
+    _assert_value_free(rendered)
+
+
+@pytest.mark.asyncio
+async def test_an_opt_in_during_a_connect_redacts_its_later_diagnostics_and_exit(
+    tmp_path: Path, ssh: _Ssh, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call already running follows the policy once another caller turns it on."""
+    manager = ConnectionManager(_platform(tmp_path))
+    marks: list[int] = []
+
+    async def opted_in_then_missing(_self: ConnectionManager, socket: Path) -> None:
+        if not marks:
+            marks.append(len(caplog.records))
+            # Opts the key in (and fails: there is no connection yet).
+            with pytest.raises(RuntimeError):
+                await manager.exec_command(KEY, COMMAND, redact_diagnostics=True)
+        raise TimeoutError(f"Socket {socket} did not appear")
+
+    monkeypatch.setattr(ConnectionManager, "_wait_for_socket", opted_in_then_missing)
+
+    with pytest.raises(ConnectionError) as caught:
+        await manager.ensure_connected(KEY, _Source(_config()), [])
+
+    error = caught.value
+    assert type(error).__name__ == "RedactedSSHConnectionError"
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert ssh.count("master") == 3
+    later = caplog.records[marks[0]:]
+    rendered = "\n".join(r.getMessage() for r in later)
+    assert "retrying" in rendered
+    _assert_value_free(rendered + "\n" + "".join(traceback.format_exception(error)))
+    assert _dial_entries() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["master", "exec"])
+@pytest.mark.parametrize("failure_type", [TimeoutError, RuntimeError])
+async def test_a_launch_timeout_or_runtime_error_keeps_its_type(
+    tmp_path: Path, ssh: _Ssh, caplog: pytest.LogCaptureFixture,
+    stage: str, failure_type: type[Exception],
+) -> None:
+    """4828767970: PASSTHROUGH holds for a failure the launch already withheld."""
+    manager = ConnectionManager(_platform(tmp_path), redact_diagnostics=True)
+    if stage == "exec":
+        await manager.ensure_connected(KEY, _Source(_config()), [])
+    ssh.fail[stage] = failure_type(f"launch of ssh to {HOST} failed: {SECRET}")
+
+    with pytest.raises(failure_type) as caught:
+        if stage == "master":
+            await manager.ensure_connected(KEY, _Source(_config()), [])
+        else:
+            await manager.exec_command(KEY, COMMAND)
+
+    error = caught.value
+    assert type(error) is failure_type
+    assert error.args == ()
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    # Not retried as a ConnectionError would be, as without the policy.
+    assert ssh.count("master") == 1
+    _assert_value_free(_rendered(caplog, error))
+
+
+@pytest.mark.asyncio
 async def test_the_default_policy_keeps_full_diagnostics(
     tmp_path: Path, ssh: _Ssh, caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
