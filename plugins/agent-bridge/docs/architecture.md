@@ -1245,7 +1245,10 @@ Host never starts an SSH client, and an elevated agent never runs as the child
 of an unelevated Host.
 
 Current state: CodeSpace and trusted-container targets already start through a
-far-side Host. Mesh SSH sessions and elevated sessions still run as
+far-side Host, and unelevated local provider commands start under a local
+Session Host; relaunching one on resume or resync still uses a bridge-owned
+process. A provider command that runs an SSH client is refused rather than
+hosted. Mesh SSH sessions and elevated sessions still run as
 bridge-owned processes, so they do not yet survive a bridge restart. Their
 far-side and elevated Host launches are pending slices in the
 [Tier 1 local hosting plan](../../../efforts/active/installation-independent-sessions/tier-1-local-hosting.md).

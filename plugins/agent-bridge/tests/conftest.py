@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import os
@@ -132,6 +133,35 @@ def mock_acp_client() -> MagicMock:
     client.has_active_background_tasks = False
     client.active_background_tasks = []
     return client
+
+
+@pytest.fixture
+def hosted_acp_open() -> Callable[[Any, dict[str, Any]], Awaitable[tuple[Any, str]]]:
+    """Emulate the native session open a real Session Host connect performs.
+
+    An owned launch (``_connect_owned_host``: a same-machine command start)
+    runs under a Session Host whose connect loads or creates the native
+    session itself. A test that replaces
+    ``_connect_via_session_host`` with a fake returning ``(client, sid)`` calls
+    this so the mock client still sees that load or new. A direct local start
+    connect (no ``suppress_replay`` option) keeps the fake's plain result.
+    """
+
+    async def open_session(client: Any, kwargs: dict[str, Any]) -> tuple[Any, str]:
+        if "suppress_replay" not in kwargs:
+            return client, client.acp_session_id
+        cwd = kwargs.get("session_cwd")
+        mcp_servers = kwargs.get("mcp_servers")
+        load_id = kwargs.get("load_session_id")
+        if load_id:
+            replay = {} if kwargs.get("suppress_replay", True) else {"suppress_replay": False}
+            await client.load_session(
+                cwd=cwd, session_id=load_id, mcp_servers=mcp_servers, **replay,
+            )
+            return client, load_id
+        return client, await client.new_session(cwd=cwd, mcp_servers=mcp_servers)
+
+    return open_session
 
 
 @pytest.fixture

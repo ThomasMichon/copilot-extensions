@@ -59,8 +59,12 @@ def _detect_platform() -> str:
 def _wrap_elevated_posix(spawn_command: list[str]) -> list[str]:
     """Wrap a command for elevated execution on Linux/WSL.
 
-    Requires SUDO_ASKPASS to be set for non-interactive elevation.
+    Requires SUDO_ASKPASS to be set for non-interactive elevation. An SSH
+    client is never elevated locally (see :mod:`.ssh_command_guard`).
     """
+    from .ssh_command_guard import refuse_ssh_client_command
+
+    refuse_ssh_client_command(spawn_command, what="The elevated command")
     return ["sudo", "-A"] + spawn_command
 
 
@@ -149,6 +153,15 @@ class AdminResolver:
             raise ValueError(
                 "Cannot elevate SSH agents -- elevation must be "
                 "configured on the remote side (e.g., via sudoers)"
+            )
+        from .session_host.codespace_transport import parse_codespace_target
+
+        if target.codespace or parse_codespace_target(list(target.spawn_command or [])):
+            # A sudo wrap would also hide it from CodeSpace detection, sending
+            # the bare command to its far-side Host without elevation.
+            raise ValueError(
+                "Cannot elevate CodeSpace agents -- a CodeSpace agent runs under "
+                "its Session Host inside the CodeSpace"
             )
 
         from .hosting_policy import require_target_hosting

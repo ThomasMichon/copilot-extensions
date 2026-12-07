@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -48,7 +50,9 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
-async def test_provider_key_replays_one_real_stdio_native(session_manager, tmp_path, monkeypatch):
+async def test_provider_key_replays_one_real_stdio_native(
+    session_manager: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         "agent_bridge.provider_hosting.query_provider_policy",
         AsyncMock(return_value={
@@ -56,6 +60,10 @@ async def test_provider_key_replays_one_real_stdio_native(session_manager, tmp_p
             "expose_agent": None, "sources": [], "denied_by": [],
         }),
     )
+    # The hosted child starts in the bridge's working directory, where its
+    # Session Host checks receiving policy. The daemon runs from its neutral
+    # config directory; run from a neutral one too, not this checkout.
+    monkeypatch.chdir(tmp_path)
     program = tmp_path / "fixture_agent.py"
     ledger = tmp_path / "native-events.jsonl"
     program.write_text(_AGENT, encoding="utf-8")
@@ -84,6 +92,14 @@ async def test_provider_key_replays_one_real_stdio_native(session_manager, tmp_p
         assert not session_manager.db.execute_read("SELECT * FROM turns")
         assert not session_manager.db.execute_read("SELECT * FROM workspace_embodiments")
         await session_manager.stop_session(session.session_id)
+        # A plain stop only detaches from the Session Host: resume reattaches
+        # to the same child, which still holds its session, so nothing loads.
+        resumed = await session_manager.resume_session(session.session_id, drain=False)
+        assert resumed is session and resumed.target.cwd is None
+        replayed = ledger.read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line) for line in replayed] == records
+        # Reaping the Host frees the child; resume then loads a fresh one.
+        await session_manager.stop_session(session.session_id, reap_host=True)
         resumed = await session_manager.resume_session(session.session_id, drain=False)
         assert resumed is session and resumed.target.cwd is None
         loaded = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]

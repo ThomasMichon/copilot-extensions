@@ -147,7 +147,11 @@ def _venue(target: SpawnTarget) -> dict[str, Any]:
 async def test_failed_process_launch_reaps_wrapper_tree(
     session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stage-7 failure must not leave a provider/SSH holder alive."""
+    """A stage-7 failure must not leave a provider/SSH holder alive.
+
+    An agent-containers member still runs as a bridge-owned process until its
+    own Session Host lands; an unelevated local command is hosted instead.
+    """
 
     class FakeAgentProcess:
         def __init__(self) -> None:
@@ -185,6 +189,7 @@ async def test_failed_process_launch_reaps_wrapper_tree(
             spawn_command=["provider", "exec", "--stdio"],
             venue={
                 "kind": "container",
+                "provider": "agent-containers",
                 "workspace_folder": "/workspaces/repo",
             },
         ),
@@ -609,16 +614,17 @@ class TestLocalCacheRefreshWiring:
 
 
 @pytest.mark.usefixtures("provider_admission")
+@pytest.mark.usefixtures("provider_admission")
 class TestConcurrencyGuard:
     """Single-session-per-CodeSpace concurrency guard."""
 
     @staticmethod
     def _command_target() -> SpawnTarget:
-        """A command-type (CodeSpace/provider) target."""
+        """A command-type (CodeSpace/provider) target, hosted on this machine."""
         return SpawnTarget(
             type="command",
             cwd="/workspaces/repo",
-            spawn_command=["gh", "codespace", "ssh", "-c", "cs-name"],
+            spawn_command=["provider", "acp", "--stdio"],
         )
 
     @pytest.mark.asyncio

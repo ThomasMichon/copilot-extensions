@@ -44,10 +44,12 @@ from .transport import AgentProcess, SpawnTarget
 from agent_remote_driver.session_preferences import client_preferences
 from .venue_launch_policy import LaunchRefusedError
 from .privileged_plugins import relay_agent, start_client
+from .hosted_transport_prepare import hostable_locally
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
     from .acp_client import AcpClient
+    from .hosted_transport_launch import HostedLaunchCustody
     from .local_launch_owner import LocalLaunchOwner
     from .local_launch_preparation import PreparedLocalLaunch
 
@@ -366,9 +368,26 @@ class _SessionStartMixin:
         client: AcpClient | None = None
         agent_proc: AgentProcess | None = None
         acp_sid: str | None = None
+        hosted: HostedLaunchCustody | None = None
 
         async def _cleanup_failed_process_launch() -> None:
-            """Reap a process-owned launch before recording terminal failure."""
+            """Reap a process-owned or locally hosted launch before terminal failure."""
+            if hosted is not None and hosted.spawned is not None:
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        await client.shutdown()
+                result = await hosted.reap(self, session_id, "session start failed")
+                session.client = None
+                if result is not None:
+                    assert session.event_log is not None
+                    session.event_log.append("failed_launch_cleanup", {
+                        "pid": result["pid"], "reaped": result["reaped"],
+                        **{
+                            k: result[k] for k in ("signal_failed", "identity_refused")
+                            if k in result
+                        },
+                    })
+                return
             if agent_proc is None:
                 return
             pid = agent_proc.pid
@@ -717,15 +736,22 @@ class _SessionStartMixin:
                     f"not a disabled mode. Refusing to fall back to the "
                     f"process-owned (non-survivable) path."
                 )
+            elif hostable_locally(target):
+                # A local provider command: its agent runs on this machine, so
+                # it runs as the child of a local Session Host (#566).
+                hosted = self._hosted_launch_custody()
+                client, acp_sid = await self._connect_owned_host(
+                    session, tracker=tracker, on_acp_event=on_acp_event,
+                    permission_callback=permission_callback, mcp_servers=mcp_servers,
+                    model=model, effort=effort, custody=hosted,
+                )
             else:
-                # Process-owned (front-owns-stdio) transport for ssh/command
-                # targets (mesh, elevated, spawn_command providers). Local +
-                # CodeSpace always run under a survivable Session Host above;
-                # ssh/command have no host-boundary spawner yet (SshSpawner /
-                # ElevatedSpawner are the remaining gap -- see
-                # ThomasMichon/copilot-extensions#566), so this is their only
-                # path. It is NOT reachable for a local target. Emits per-stage
-                # checkpoints (auth-env, ssh-connect, worktree) into the event log.
+                # Process-owned (front-owns-stdio) transport, kept only until
+                # each target reaches its own Session Host (#566): an SSH agent
+                # (a Host on its target machine), an elevated agent (an
+                # elevated Host) and an agent-containers member (its agent runs
+                # inside the member). Never reachable for a local target.
+                # Emits per-stage checkpoints (auth-env, ssh-connect, worktree).
                 await prepare_session(session, self._db)
                 core = _core()
                 agent_proc = await core.spawn(

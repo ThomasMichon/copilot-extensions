@@ -468,15 +468,44 @@ async def test_manager_never_readies_an_unverified_model(
     session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch, current: str,
     expected: SessionStatus, permitted_provider_hosting: None,
 ) -> None:
-    process = SimpleNamespace(
-        proc=MagicMock(), pid=123, alive=True, kill=AsyncMock(),
+    from agent_bridge.hosted_transport_launch import HostedLaunchCustody
+
+    launched: list[list[str]] = []
+    reaped: list[str] = []
+
+    async def spawn(self: HostedLaunchCustody, child_argv: list[str], **_kwargs: Any) -> Any:
+        launched.append(child_argv)
+        spawned: Any = SimpleNamespace(
+            local_port=1, host_pid=0, child_pid=0, nonce="nonce", boundary="local",
+            protocol_version=1, state_file="", aclose=AsyncMock(),
+        )
+        self.spawned = spawned
+        return spawned
+
+    async def reap(self: HostedLaunchCustody, _manager: Any, session_id: str, _reason: str) -> Any:
+        if self.spawned is None:
+            return None
+        if self.reaped is None:
+            reaped.append(session_id)
+            self.reaped = {"pid": 0, "host_pid": 0, "reaped": True}
+        return self.reaped
+
+    sock = SimpleNamespace(
+        attach=AsyncMock(return_value=SimpleNamespace(preference_receipt=None)),
+        close=AsyncMock(), terminate=AsyncMock(),
     )
-    process.kill.side_effect = lambda: setattr(process, "alive", False)
+    streams = SimpleNamespace(reader=None, writer=None, aclose=AsyncMock(), child_exit_code=None)
+    monkeypatch.setattr(HostedLaunchCustody, "spawn", spawn)
+    monkeypatch.setattr(HostedLaunchCustody, "reap", reap)
+    monkeypatch.setattr("agent_bridge.session_host.client.SessionHostClient.connect",
+                        AsyncMock(return_value=sock))
+    monkeypatch.setattr("agent_bridge.session_host.acp_adapter.open_acp_streams",
+                        AsyncMock(return_value=streams))
     created: list[AcpClient] = []
 
     def factory(**kwargs: Any) -> AcpClient:
         value = AcpClient(**kwargs)
-        monkeypatch.setattr(value, "start", AsyncMock())
+        monkeypatch.setattr(value, "start_streams", AsyncMock())
         monkeypatch.setattr(value, "shutdown", AsyncMock())
         value._connection = MagicMock()
         offered = options()
@@ -490,7 +519,6 @@ async def test_manager_never_readies_an_unverified_model(
         created.append(value)
         return value
 
-    monkeypatch.setattr("agent_bridge.session_manager.spawn", AsyncMock(return_value=process))
     monkeypatch.setattr("agent_bridge.session_manager.AcpClient", factory)
     session = await session_manager.start_session(
         SpawnTarget(type="command", spawn_command=["fake-provider"],
@@ -498,13 +526,15 @@ async def test_manager_never_readies_an_unverified_model(
         model="requested",
     )
     assert session.status == expected
+    assert launched and launched[0][-1] == "fake-provider"
     assert created[0]._preferences_ready == (expected == SessionStatus.IDLE)
     events = session_manager.db.get_events(session.session_id)
     selected = [event for event in events if event["event_type"] == "preference_selected"]
     if expected == SessionStatus.FAILED:
         assert not selected
-        process.kill.assert_awaited_once()
+        assert reaped == [session.session_id]
     else:
+        assert reaped == []
         assert selected[-1]["data"]["model"] == "requested"
 
 
