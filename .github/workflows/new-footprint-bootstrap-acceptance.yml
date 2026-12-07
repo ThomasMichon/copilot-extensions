@@ -153,7 +153,11 @@ jobs:
         run: |
           $selector = [IO.File]::ReadAllBytes($env:CE_SELECTOR)
           if ([Text.Encoding]::ASCII.GetString($selector) -cne "new`n") { throw 'selector is not exactly new\n' }
-          $versions = @(Get-ChildItem -LiteralPath (Join-Path $env:CE_ROOT 'apps' 'worktree-manager' 'versions') -Directory)
+          # Dot-named entries such as .construction-leases are persistent
+          # coordination state beside the slots, not versions. -Force keeps the
+          # enumeration identical on Unix, where pwsh hides dot-names by default.
+          $versions = @(Get-ChildItem -LiteralPath (Join-Path $env:CE_ROOT 'apps' 'worktree-manager' 'versions') -Directory -Force |
+            Where-Object { -not $_.Name.StartsWith('.') })
           if ($versions.Count -ne 1) {
             throw "expected one installed Manager version, found $($versions.Count): $($versions.Name -join ', ')"
           }
@@ -191,7 +195,8 @@ jobs:
             $selected = @($output | Select-String -Pattern '^Selected \S+ \S+ at ([0-9a-f]{40})\s*$')
             if ($selected.Count -ne 1) { throw 'rerun did not report exactly one selected source commit' }
             $rerunCommit = $selected[0].Matches[0].Groups[1].Value
-            $installed = @(Get-ChildItem -LiteralPath $versionsRoot -Directory | ForEach-Object Name | Sort-Object)
+            $installed = @(Get-ChildItem -LiteralPath $versionsRoot -Directory -Force |
+              Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object Name | Sort-Object)
             if ($rerunCommit -eq $commit) {
               if (($installed -join "`n") -cne ($expected -join "`n")) {
                 throw "rerun of $commit changed installed versions: $($expected -join ', ') -> $($installed -join ', ')"
