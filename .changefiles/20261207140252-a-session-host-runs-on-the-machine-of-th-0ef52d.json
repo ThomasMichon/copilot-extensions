@@ -1,0 +1,9 @@
+{
+  "comment": "A Session Host runs on the machine of the agent it hosts, with that agent's privilege, and never runs ssh: the hosted-transport documentation now describes local hosting for unelevated local command transports only (an elevated agent is to run under an elevated Session Host), and an SSH target refused by local hosting now says it must run under a Session Host on the target machine.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

@@ -658,7 +658,7 @@ def _marked_retiring(rec: Any) -> Any:
 def _stop_local_launch(rec: Any) -> bool:
     """Stop a local launch; whether every one of its processes is confirmed gone.
 
-    A hosted SSH/command transport is stopped through its Session Host: the
+    A hosted command transport is stopped through its Session Host: the
     one identity-bound SIGTERM :func:`retire_hosted_record` sends makes the
     Host stop the child tree it owns, which may run as another user (a sudo
     child the bridge cannot signal), and each member is confirmed by its

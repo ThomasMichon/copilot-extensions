@@ -1234,8 +1234,13 @@ rather than killing the child mid-turn.
 
 ### Hosted transport custody
 
-`hosted_transport_launch.py` retires a locally hosted transport (an SSH
-client, a command target or an elevated relay) under one model:
+`hosted_transport_launch.py` retires a locally hosted command transport (an
+unelevated local `spawn_command` provider) under one model. A Session Host runs
+on the machine of the agent it hosts, with that agent's privilege, and never
+runs `ssh`: mesh SSH and CodeSpace targets reach their agent through a Host on
+the target machine, and an elevated agent runs under an elevated Session Host
+that the bridge connects to directly, never as the child of an unelevated
+local Host or of an SSH client.
 
 - **One identity source.** The launcher pins the Host's and the direct child's
   start tokens at the process-creation boundary and carries them through
