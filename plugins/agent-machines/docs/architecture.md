@@ -277,6 +277,11 @@ The released result's `verify_files()` only rechecks files/search entries; it
 does not retain manager references or acquire a lease. Errors and cancellation
 retain whether reload may have been submitted, with no replay. This API has no
 production caller, changes no scheduler file and never gates incoming readiness.
+The guard boundary receives the reader's existing absolute operation deadline,
+with its cleanup reserve already excluded. Expiry after either synchronous
+pre-submission guard sends no reload and retains `reload_submitted=False`;
+expiry during the final guard discards the result with submission uncertainty
+preserved. These checks do not preempt a synchronous filesystem read itself.
 
 `systemd_unit_definition.unit_properties_match_rendered()` is a pure, unwired
 comparison of all 99 common `Unit` properties exposed by systemd 255's `GetAll`.

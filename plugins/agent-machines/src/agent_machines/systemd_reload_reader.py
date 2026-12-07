@@ -126,11 +126,13 @@ async def _reload_and_read_manager_definitions(
 
     async def operation(
         bus: MessageBus, path: Path, uid: int, units: tuple[str, ...],
+        operation_deadline: float,
     ) -> ReloadedManagerObservation:
         nonlocal submitted
         before = await reader._observe(bus, path, uid, units)
         if guard is not None:
             guard.before_reload(before)
+            reader._require_operation_time(operation_deadline)
         signals = _ReloadSignals(before.manager_owner)
         bus.add_message_handler(signals.observe)
         rule = (
@@ -146,6 +148,7 @@ async def _reload_and_read_manager_definitions(
         ))
         if guard is not None:
             guard.before_reload(before)
+        reader._require_operation_time(operation_deadline)
         submitted = True
         _require_void(await reader._call(
             bus, before.manager_owner, reader._MANAGER_PATH, reader._MANAGER_INTERFACE, "Reload",

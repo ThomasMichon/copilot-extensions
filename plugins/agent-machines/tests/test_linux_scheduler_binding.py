@@ -7,6 +7,7 @@ from collections.abc import Callable
 import os
 from pathlib import Path
 import sys
+import time
 
 import pytest
 
@@ -277,6 +278,28 @@ def test_binding_propagates_uncertain_global_effect_on_timeout_or_cancellation(
         assert bus.disconnected and bus.settled and not bus.references
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_synchronous_guard_expiry_cannot_submit_reload_or_return_success(
+    bus: BindingBus, monkeypatch: pytest.MonkeyPatch, stage: int,
+) -> None:
+    original = binding._BindingGuard._verify_files
+    calls = 0
+
+    def slow_guard(guard: binding._BindingGuard) -> None:
+        nonlocal calls
+        original(guard)
+        calls += 1
+        if calls == stage:
+            time.sleep(0.82)
+
+    monkeypatch.setattr(binding._BindingGuard, "_verify_files", slow_guard)
+    with pytest.raises(reload_reader.ManagerReloadError, match="deadline-exceeded") as raised:
+        query(bus)
+    assert raised.value.reload_submitted is (stage == 3)
+    assert sum(call.member == "Reload" for call in bus.calls) == int(stage == 3)
+    assert bus.disconnected and bus.settled and not bus.references and not bus.subscribed
 
 
 @pytest.mark.parametrize("change", ["canonical", "dropin", "ancestor"])
