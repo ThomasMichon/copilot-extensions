@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 import os
 from pathlib import Path
 import shlex
@@ -160,6 +161,26 @@ def test_complete_batch_binds_one_reload_without_changing_canonical_bytes(
     result.verify_files()
     assert len(bus.calls) == calls
     assert bus.disconnected and bus.settled and not bus.references and not bus.subscribed
+
+
+def test_nondefault_user_umask_binds_to_pinned_process(
+    bus: BindingBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        defaults, "read_process_defaults", lambda manager: replace(PROCESS, umask=0o077),
+    )
+
+    def configured_mask(request: Message, reply: Message) -> Message:
+        if request.member == "GetAll" and request.body == [reader._MANAGER + ".Service"]:
+            reply.body[0]["UMask"] = Variant("u", 0o077)
+        return reply
+
+    bus.change = configured_mask
+    result = query(bus)
+    assert result.manager.defaults is not None
+    assert result.manager.defaults.execution.umask == 0o077
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled
 
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])

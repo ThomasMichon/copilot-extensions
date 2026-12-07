@@ -26,7 +26,9 @@ def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ManagerObservati
     directory = tmp_path / str(pid)
     directory.mkdir()
     uid = os.getuid()
-    (directory / "status").write_text(f"Name:\tsystemd\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    (directory / "status").write_text(
+        f"Name:\tsystemd\nUmask:\t0077\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+    )
     (directory / "stat").write_text(f"{pid} (a name ) with spaces) S " + "0 " * 18 + "9876 0\n")
     (directory / "coredump_filter").write_text("00000033\n")
     (directory / "exe").write_bytes(b"\x7fELF\x02\x01\x01" + b"\0" * 11 + b"\x3e\0" + b"payload")
@@ -49,10 +51,12 @@ def test_read_addressed_process_not_agent_defaults(manager: ManagerObservation) 
         12345, 9876, "x86-64", 64,
     )
     assert (value.coredump_filter, value.nice, value.io_scheduling_priority) == (0x33, 4, 6)
+    assert value.umask == 0o077
 
 
 @pytest.mark.parametrize("change", [
     "account", "mixed-uid", "start", "elf", "exec", "coredump", "linked-stat",
+    "umask-missing", "umask-malformed", "umask-duplicate",
 ])
 def test_unusable_process_evidence_refuses(
     manager: ManagerObservation, monkeypatch: pytest.MonkeyPatch, change: str,
@@ -67,10 +71,11 @@ def test_unusable_process_evidence_refuses(
         original = process._identity
         calls = 0
 
-        def identity(fd: int, expected: ManagerObservation) -> int:
+        def identity(fd: int, expected: ManagerObservation) -> tuple[int, int]:
             nonlocal calls
             calls += 1
-            return original(fd, expected) + calls
+            start, umask = original(fd, expected)
+            return start + calls, umask
 
         monkeypatch.setattr(process, "_identity", identity)
     elif change == "elf":
@@ -84,10 +89,32 @@ def test_unusable_process_evidence_refuses(
         monkeypatch.setattr(os, "getpriority", exec_during_read)
     elif change == "coredump":
         (directory / "coredump_filter").write_text("-1\n")
+    elif change.startswith("umask-"):
+        path = directory / "status"
+        replacement = {
+            "umask-missing": "",
+            "umask-malformed": "Umask:\t0088\n",
+            "umask-duplicate": "Umask:\t0077\nUmask:\t0022\n",
+        }[change]
+        path.write_text(path.read_text().replace("Umask:\t0077\n", replacement))
     else:
         (directory / "stat").rename(directory / "saved-stat")
         (directory / "stat").symlink_to(directory / "saved-stat")
     with pytest.raises(ManagerReadError):
+        process.read_process_defaults(manager)
+
+
+def test_changed_umask_discards_process_evidence(
+    manager: ManagerObservation, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = process._PROC / str(manager.manager_pid) / "status"
+
+    def change_during_read(*args: object) -> int:
+        path.write_text(path.read_text().replace("Umask:\t0077", "Umask:\t0022"))
+        return 4
+
+    monkeypatch.setattr(os, "getpriority", change_during_read)
+    with pytest.raises(ManagerReadError, match="manager-process-changed"):
         process.read_process_defaults(manager)
 
 

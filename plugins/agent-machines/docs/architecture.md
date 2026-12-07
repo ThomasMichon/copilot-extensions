@@ -308,9 +308,11 @@ around inherited coredump, nice, I/O-priority and CPU-scheduling reads. Executab
 ELF architecture must match the manager's report. Supported executable and
 reader ABIs are 64-bit little-endian x86-64 and arm64; unsupported or unavailable
 evidence refuses. The I/O-priority syscall uses the reader's ABI and the
-addressed manager PID, not the reader process's own defaults. The profile's
-umask is `0022`, set by systemd 255's execution-context initialization, not
-inherited from the manager process. A changed default/profile/process snapshot
+addressed manager PID, not the reader process's own defaults. The user-unit
+umask comes from the pinned manager's proc status: systemd 255's `unit_init()`
+overrides the execution-context initializer with that process value, including
+PAM or `user@.service` customization. Missing, malformed or changed masks refuse
+without changing any process umask. A changed default/profile/process snapshot
 discards the rebuilt result without replaying reload. These reads are not native
 qualification or a mutation lease; production loaded retirement remains refused.
 

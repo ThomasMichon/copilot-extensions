@@ -108,8 +108,8 @@ async def read_manager_defaults(
         _string(values, "DefaultOOMPolicy"),
     )
     execution = ExecContextDefaults(
-        # systemd 255 exec_context_init sets this; it does not inherit manager umask.
-        umask=0o022,
+        # User-manager unit_init overrides exec_context_init with its process mask.
+        umask=process.umask,
         resource_limits=tuple(ResourceLimit(
             name, _integer(values, f"DefaultLimit{name}Soft"),
             _integer(values, f"DefaultLimit{name}"),

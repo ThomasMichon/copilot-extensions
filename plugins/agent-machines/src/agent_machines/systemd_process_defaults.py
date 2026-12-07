@@ -35,6 +35,7 @@ class ProcessDefaults:
     cpu_scheduling_policy: int
     cpu_scheduling_priority: int
     executable_identity: tuple[int, ...]
+    umask: int
 
 
 def _read_at(directory: int, name: str, limit: int) -> bytes:
@@ -51,7 +52,7 @@ def _read_at(directory: int, name: str, limit: int) -> bytes:
         os.close(fd)
 
 
-def _identity(directory: int, expected: ManagerObservation) -> int:
+def _identity(directory: int, expected: ManagerObservation) -> tuple[int, int]:
     info = os.fstat(directory)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != expected.account_uid:
         raise ManagerReadError("manager-process-account-mismatch")
@@ -59,6 +60,9 @@ def _identity(directory: int, expected: ManagerObservation) -> int:
     users = re.findall(r"^Uid:\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)$", status, re.M)
     if len(users) != 1 or any(int(uid) != expected.account_uid for uid in users[0]):
         raise ManagerReadError("manager-process-account-mismatch")
+    masks = re.findall(r"^Umask:\s+(0[0-7]{3})$", status, re.M)
+    if len(masks) != 1:
+        raise ManagerReadError("invalid-manager-process-umask")
     value = _read_at(directory, "stat", 8192).decode("ascii")
     prefix, separator, tail = value.rpartition(") ")
     if not separator or not prefix.startswith(f"{expected.manager_pid} ("):
@@ -66,7 +70,7 @@ def _identity(directory: int, expected: ManagerObservation) -> int:
     fields = tail.split()
     if len(fields) < 20 or not fields[19].isdigit() or int(fields[19]) <= 0:
         raise ManagerReadError("invalid-manager-process-identity")
-    return int(fields[19])
+    return int(fields[19]), int(masks[0], 8)
 
 
 def _executable(directory: int) -> tuple[str, tuple[int, ...]]:
@@ -134,7 +138,7 @@ def read_process_defaults(manager: ManagerObservation) -> ProcessDefaults:
         directory = os.open(
             _PROC / str(manager.manager_pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
         )
-        start = _identity(directory, manager)
+        start, umask = _identity(directory, manager)
         architecture, executable = _executable(directory)
         coredump = _read_at(directory, "coredump_filter", 64).decode("ascii").strip()
         if re.fullmatch(r"[a-fA-F0-9]{1,16}", coredump) is None:
@@ -145,10 +149,10 @@ def read_process_defaults(manager: ManagerObservation) -> ProcessDefaults:
             os.getpriority(os.PRIO_PROCESS, manager.manager_pid), io_class, io_priority,
             os.sched_getscheduler(manager.manager_pid),
             os.sched_getparam(manager.manager_pid).sched_priority,
-            executable,
+            executable, umask,
         )
         if (
-            _identity(directory, manager) != start
+            _identity(directory, manager) != (start, umask)
             or _executable(directory) != (architecture, executable)
         ):
             raise ManagerReadError("manager-process-changed")

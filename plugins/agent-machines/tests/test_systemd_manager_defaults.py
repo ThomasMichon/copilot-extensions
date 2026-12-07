@@ -28,7 +28,7 @@ from .test_systemd_cgroup_definition import DEFAULTS as CGROUP_DEFAULTS
 from agent_machines.systemd_execution_context import ResourceLimit
 from agent_machines.systemd_service_controls import ServiceControlDefaults
 
-PROCESS = ProcessDefaults(12345, 9876, "x86-64", 64, 0x33, 4, 2, 6, 0, 0, (1, 2, 3, 4, 5, 6))
+PROCESS = ProcessDefaults(12345, 9876, "x86-64", 64, 0x33, 4, 2, 6, 0, 0, (1, 2, 3, 4, 5, 6), 0o022)
 
 
 def fixture_defaults() -> defaults.ManagerDefaults:
@@ -115,6 +115,18 @@ def test_defaults_come_from_manager_and_addressed_process(
     assert value.execution.resource_limits[-1].hard == 215
     assert value.cgroup.cpu_accounting and not value.cgroup.io_accounting
     assert value.start_limit_burst == 5
+
+
+@pytest.mark.parametrize("mask", [0o002, 0o077])
+def test_user_umask_comes_from_addressed_process(
+    query: Callable[[dict[str, FrozenVariant]], defaults.ManagerDefaults],
+    monkeypatch: pytest.MonkeyPatch, mask: int,
+) -> None:
+    observed = replace(PROCESS, umask=mask)
+    monkeypatch.setattr(defaults, "read_process_defaults", lambda manager: observed)
+    value = query(properties())
+    assert value.process.umask == mask
+    assert value.execution.umask == mask
 
 
 @pytest.mark.parametrize("name,value", [
