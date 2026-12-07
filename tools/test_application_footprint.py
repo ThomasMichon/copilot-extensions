@@ -415,9 +415,10 @@ def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
     if parent_components:
         (tmp_path / "intermediate").mkdir()
         selected_output = tmp_path / "intermediate" / ".." / output.name
+    policy_option: dict[str, Any] = {} if policy == "governed" else {"source_policy": policy}
     result = footprint.prepare_frozen(
         repository, commit, dev, dev, selected_output, uv="fixture-uv", deadline=deadline,
-        **({} if policy == "governed" else {"source_policy": policy}),
+        **policy_option,
     )
     assert result == {"worktree-manager": str(output / "snapshot")}
     assert seen == ["compose", "build", "profile", "settled"]

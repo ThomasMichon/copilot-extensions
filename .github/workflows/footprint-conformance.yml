@@ -160,7 +160,7 @@ jobs:
         uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.7"
       - name: Install test tooling
         run: python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" packaging pyyaml
       - name: Guard, selection and verdict logic
@@ -191,9 +191,13 @@ jobs:
           python-version-file: .python-version
       - name: Pin uv to .python-version
         uses: ./.github/actions/pin-uv-python
+      # Staging downloads the harness interpreter's exact version as a uv-managed
+      # Python; Linux runners carry a recent source-built 3.11 that older uv
+      # releases cannot download, so keep this uv as current as the other
+      # managed-interpreter lanes.
       - uses: astral-sh/setup-uv@v9.0.0
         with:
-          version: "0.12.6"
+          version: "0.13.7"
       - name: Install harness tooling
         run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml
       - name: Run conformance for each application in the shard

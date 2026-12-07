@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,9 @@ ALWAYS = frozenset({"stop", "cleanup", "native-cleanup", "residual", "service-su
 EXIT_CODES = {"passed": 0, "failed": 1, "incomplete": 2}
 NO_PRIVATE_ROUTING = "lifecycle skipped: no private routing"
 PRODUCE_PREREQUISITES = "produce skipped: environment prerequisites missing"
+# Appended to produce's detail, refused or not, when a source predating --toolchain-source keeps
+# the governed policy; feed-gap still recognizes a refusal that carries it.
+_GOVERNED_FALLBACK = re.compile(r" toolchain=governed \([0-9a-f]{12} predates --toolchain-source\)")
 COMMAND_TIMEOUT = 120.0
 # Teardown's own budget per retained native cleanup, independent of the run deadline and lease.
 NATIVE_CLEANUP_SECONDS = 60.0
@@ -383,7 +387,7 @@ def compose(
         print(f"produce:{fallback}", flush=True)
     missing = produce_prerequisites(work, environ, cwd=clone, toolchain_source=toolchain)
     if missing:
-        raise StepRefused(f"{PRODUCE_PREREQUISITES}: {'; '.join(missing)}")
+        raise StepRefused(f"{PRODUCE_PREREQUISITES}: {'; '.join(missing)}{fallback}")
     sources = discover(clone)
     unknown = [app for app in apps if app not in sources]
     if unknown:
@@ -796,10 +800,14 @@ def summary_markdown(receipt: Mapping[str, Any]) -> str:
 def only_governed_feed_missing(receipt: Mapping[str, Any]) -> bool:
     """Whether the run stopped solely because no governed package feed is configured."""
     blocking = [step for step in receipt["steps"] if step["status"] in {FAILED, REFUSED}]
+    feed_gap = f"{PRODUCE_PREREQUISITES}: {NO_GOVERNED_FEED}"
+    if len(blocking) != 1 or blocking[0]["name"] != "produce":
+        return False
+    detail = blocking[0]["detail"]
     return (
         receipt["verdict"] == "incomplete" and not receipt["unsettled_native_cleanup"]
-        and [(step["name"], step["detail"]) for step in blocking]
-        == [("produce", f"{PRODUCE_PREREQUISITES}: {NO_GOVERNED_FEED}")]
+        and detail.startswith(feed_gap)
+        and (detail == feed_gap or _GOVERNED_FALLBACK.fullmatch(detail[len(feed_gap):]) is not None)
     )
 
 

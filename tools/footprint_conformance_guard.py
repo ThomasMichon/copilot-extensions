@@ -56,13 +56,15 @@ class GuardResult:
     violations: list[Change] = field(default_factory=list)
     tolerated: list[Change] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # Paths found below a violating, newly added profile directory: they name the writer.
+    contents: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return not self.violations and not self.errors
 
     def as_dict(self, limit: int = 50) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "ok": self.ok,
             "violations": [f"{c.kind} {c.label}" for c in self.violations[:limit]],
             "violation_count": len(self.violations),
@@ -70,6 +72,9 @@ class GuardResult:
             "tolerated": [f"{c.kind} {c.label}" for c in self.tolerated[:limit]],
             "errors": self.errors,
         }
+        if self.contents:
+            result["contents"] = self.contents
+        return result
 
 
 def tree_entries(root: Path) -> dict[str, str]:
@@ -120,6 +125,35 @@ def top_level_entries(root: Path) -> dict[str, str]:
         return {entry.name: "dir" if entry.is_dir() else "file" for entry in os.scandir(root)}
     except FileNotFoundError:
         return {}
+
+
+def directory_sample(root: Path, *, limit: int = 20) -> list[str]:
+    """Up to ``limit`` paths below ``root`` in breadth-first order, directories marked with ``/``.
+
+    Read-only and best-effort: it only describes an already-detected violation.
+    """
+    found: list[str] = []
+    pending = [root]
+    while pending and len(found) < limit:
+        directory = pending.pop(0)
+        try:
+            with os.scandir(directory) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if len(found) >= limit:
+                break
+            path = Path(entry.path)
+            key = path.relative_to(root).as_posix()
+            try:
+                is_directory = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_directory = False
+            found.append(key + "/" if is_directory else key)
+            if is_directory:
+                pending.append(path)
+    return found
 
 
 def run_text(argv: list[str], *, env: Mapping[str, str] | None = None, timeout: float = 120) -> str:
@@ -433,6 +467,9 @@ class IsolationGuard:
             read_file=read_file,
         )
         result.errors.extend(self.errors + errors)
+        for change in result.violations:
+            if change.surface == "home" and change.kind == "added" and change.value == "dir":
+                result.contents[change.label] = directory_sample(self.profile.home / change.key)
         return result
 
 

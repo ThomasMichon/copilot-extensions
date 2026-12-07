@@ -127,8 +127,12 @@ layers four protections.
    (`copilot-extensions/build-python-artifacts` under
    `LOCALAPPDATA` or `XDG_STATE_HOME`).
    Afterwards any difference fails the run, and a tolerated difference still
-   fails when it names the run's work root. Attribution scans each changed
-   file's complete content in bounded chunks, overlapping by the longest
+   fails when it names the run's work root. Only definitions of the
+   operating system's own Scheduled Tasks (under `\Microsoft\Windows\`), which
+   Windows servicing rewrites at any time, are always tolerated on those
+   terms. A new top-level home directory is reported with a bounded listing
+   of what it holds, so the receipt names the writer. Attribution scans each
+   changed file's complete content in bounded chunks, overlapping by the longest
    work-root form, so a mention anywhere in a large log is found;
    daemon-instance records are judged by their decoded field values, not
    their base64 encoding. An unreadable surface, an interrupted registry
@@ -205,7 +209,8 @@ when either is missing, instead of failing deep inside the producer:
   `RUNNER_ENVIRONMENT=github-hosted`): both the harness and
   `bootstrap_manager_release.py` refuse it anywhere else, so a managed machine
   stays governed and fails closed without its feed. Promoted Main sources that
-  predate the option keep the governed policy. When the missing governed feed
+  predate the option keep the governed policy, and the produce step's detail
+  (passed or refused) records that fallback. When the missing governed feed
   is then the only thing that stopped an application (`feed-gap --receipt
   <receipt>` exits `0`) and the runner is GitHub-hosted, the workflow records
   it as neutral with the notice `incomplete: no governed feed on hosted
@@ -219,6 +224,11 @@ when either is missing, instead of failing deep inside the producer:
   ownership rights to other principals. On Windows runners the workflow
   therefore places the work root under the runner user's `LOCALAPPDATA`
   rather than the shared `RUNNER_TEMP` drive.
+
+Staging also downloads the harness interpreter's exact version as a
+uv-managed Python. Linux runners provide a recent source-built 3.11 release
+that older uv download catalogs lack, so the workflow pins a uv release that
+can download it.
 
 `--summary <file>` appends the verdict and every failed or refused step to a
 Markdown file; the workflow points it at `$GITHUB_STEP_SUMMARY`.

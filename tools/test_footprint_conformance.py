@@ -186,6 +186,8 @@ _FEED_REFUSAL = f"{conformance.PRODUCE_PREREQUISITES}: {producer.NO_GOVERNED_FEE
     ("refused", "detail", "later_failure", "unsettled", "neutral"),
     [
         ("produce", _FEED_REFUSAL, False, 0, True),
+        ("produce", f"{_FEED_REFUSAL} toolchain=governed ({'c' * 12} predates --toolchain-source)", False, 0, True),
+        ("produce", f"{_FEED_REFUSAL} toolchain=governed (any reason)", False, 0, False),
         ("produce", f"{_FEED_REFUSAL}; work root or an ancestor is not privately owned", False, 0, False),
         ("produce", f"{conformance.PRODUCE_PREREQUISITES}: work root is not privately owned", False, 0, False),
         ("produce", _FEED_REFUSAL, True, 0, False),
@@ -331,6 +333,21 @@ def test_scheduled_task_definitions_detect_disabled_and_retriggered_tasks() -> N
         assert [(change.label, change.kind) for change in changes] == [("scheduled-tasks/\\Agent Runner", "changed")]
     with pytest.raises(RuntimeError, match="without recognizable task headers"):
         guard.task_definitions('<Tasks><Task version="1.2"></Task></Tasks>')
+
+
+def test_a_directory_added_to_the_real_home_is_reported_with_what_it_holds(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    profile = guard.RealProfile(home=home, daemon_registry=tmp_path / "registry", environment={})
+    isolation = guard.IsolationGuard(profile, providers={"home": profile.providers()["home"]})
+    isolation.start()
+    (home / ".local" / "share" / "tool").mkdir(parents=True)
+    (home / ".local" / "share" / "tool" / "state.db").write_text("x", encoding="utf-8")
+
+    result = isolation.finish(allow=[], isolation_root=tmp_path / "run")
+
+    assert [change.label for change in result.violations] == ["home/.local"]
+    assert result.as_dict()["contents"] == {"home/.local": ["share/", "share/tool/", "share/tool/state.db"]}
 
 
 def test_global_git_config_writes_to_the_real_profile_are_detected(tmp_path: Path) -> None:
@@ -859,6 +876,15 @@ def test_public_toolchain_reaches_the_producer_only_when_its_source_supports_it(
     detail = conformance.Conformance.produce(run)  # type: ignore[arg-type]
     assert seen == {"prerequisites": expected, "producer": expected}
     assert ("predates --toolchain-source" in detail) is not supported
+
+    monkeypatch.setattr(conformance, "produce_prerequisites", lambda *args, **kwargs: [producer.NO_GOVERNED_FEED])
+    run.footprint = None
+    with pytest.raises(conformance.StepRefused) as refused:
+        conformance.Conformance.produce(run)  # type: ignore[arg-type]
+    receipt = {"verdict": "incomplete", "unsettled_native_cleanup": 0,
+               "steps": [{"name": "produce", "status": "refused", "detail": str(refused.value)}]}
+    assert ("toolchain=governed (cccccccccccc predates" in str(refused.value)) is not supported
+    assert conformance.only_governed_feed_missing(receipt)
 
 
 def test_fixture_endpoints_must_be_new_owned_and_off_global_ports() -> None:
