@@ -200,13 +200,34 @@ GATE_INPUTS = (
 )
 
 
+_FILE_POINTER_RE = re.compile(rb"^<!--\s*VENDOR_POINTER:\s*source=(\S+)\s+kind=file\s*-->\s*$")
+
+
+def pointer_sources(root: Path) -> set[str]:
+    """Canonical sources of Bridge file pointers, whose bytes Main copies in."""
+    found: set[str] = set()
+    for path in (root / BRIDGE).rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as f:
+                first = f.readline(512)
+        except OSError:
+            continue
+        match = _FILE_POINTER_RE.match(first.rstrip(b"\r\n"))
+        if match:
+            found.add(match.group(1).decode("utf-8", "replace").strip("/"))
+    return found
+
+
 def gate_inputs(root: Path) -> set[str]:
     """Path prefixes whose change can alter the composed Bridge plugin.
 
-    Asset group sources come from the Bridge manifests, so a new canonical
-    asset input is gated without editing this list.
+    Asset group sources come from the Bridge manifests and file-pointer
+    sources from the Bridge tree, so a new canonical input is gated without
+    editing this list.
     """
-    inputs = set(GATE_INPUTS)
+    inputs = set(GATE_INPUTS) | pointer_sources(root)
     for manifest in sorted((root / BRIDGE).glob("*.json")):
         for group in _asset_groups(json.loads(manifest.read_text(encoding="utf-8"))):
             canonical = group.get("canonicalDir")

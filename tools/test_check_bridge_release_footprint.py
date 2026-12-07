@@ -158,6 +158,7 @@ def test_pr_gate_includes_manifest_asset_sources_and_runs_conservatively() -> No
     for source in (
         "plugins/agent-worktrees/src/agent_worktrees/mux_prerequisite.py",
         "plugins/agent-remote-driver/bin/list-sessions.mjs",
+        "docs/patterns/entity-relationship-model.md",
     ):
         assert guard.needed(ROOT, "pull_request", [source]), source
     assert not guard.needed(ROOT, "pull_request", ["docs/README.md", "plugins/other/x.py"])
