@@ -44,7 +44,7 @@ makes that interleaving impossible:
    without a token is signalled as before and must likewise be proven gone.
    The signal and exit wait block (at most 0.5 s; a hosted transport's Host
    stop at most its exit grace, observed once without waiting by a background
-   pass). A launch-bound operation
+   pass, whose cleanup-ledger admission also never waits). A launch-bound operation
    runs them in a worker thread through :meth:`_reap_launch` while it keeps
    holding the session's launch lock, so other sessions' work continues on
    the event loop; a cancelled operation keeps the lock until that worker
@@ -542,14 +542,17 @@ def _stop_local_launch(rec: Any) -> bool:
     ignores, and observes once without the exit grace, so a heartbeat that
     re-checks a slow stop does not wait on it. A stop requested on an event
     loop thread (a background pass reaping synchronously) likewise observes
-    once, so the loop never blocks for the grace; a later pass confirms a
-    slower stop. Any other local launch has its
+    once, so the loop never blocks for the grace, and admits the cleanup
+    ledger without waiting: a ledger busy in another thread or process
+    defers the stop, keeping the retiring record for a later pass. Any other
+    local launch has its
     child then host force-killed, each only while its pid still carries the
     recorded start-time token.
     """
     if is_hosted_transport(rec):
-        quick = is_retiring(rec) or _on_event_loop()
-        return retire_hosted_record(rec, grace=0.0 if quick else None).gone
+        on_loop = _on_event_loop()
+        quick = is_retiring(rec) or on_loop
+        return retire_hosted_record(rec, grace=0.0 if quick else None, wait=not on_loop).gone
     return _kill_pinned(_pins(rec))
 
 

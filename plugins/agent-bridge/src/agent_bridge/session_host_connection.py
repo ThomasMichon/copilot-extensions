@@ -307,9 +307,12 @@ class _SessionHostConnectionMixin(
                 recovery_operation.session.client = client
             from .retained_session_recovery import permission_held
 
+            # Recovery and a durable permission hold always require manual
+            # resolution; ``keep_auto_approve`` only spares a supplied callback.
             if (
-                permission_callback or recovery_operation is not None or permission_held(self._db, target)
-            ) and not keep_auto_approve:
+                recovery_operation is not None or permission_held(self._db, target)
+                or (permission_callback and not keep_auto_approve)
+            ):
                 client.auto_approve = False
             with capture_acp_parse_errors() as parse_errors:
                 try:
@@ -414,7 +417,7 @@ class _SessionHostConnectionMixin(
                         )
 
                         raise RemoteSpawnCleanupPendingError(
-                            "remote Session Host ACP initialization failed and "
+                            "Session Host ACP initialization failed and "
                             f"cleanup is inconclusive for {session_id}; retaining "
                             "target ownership"
                         ) from exc
@@ -453,7 +456,7 @@ class _SessionHostConnectionMixin(
                         )
 
                         raise RemoteSpawnCleanupPendingError(
-                            "remote Session Host ACP initialization failed and "
+                            "Session Host ACP initialization failed and "
                             f"cleanup is inconclusive for {session_id}; retaining "
                             "target ownership"
                         ) from exc

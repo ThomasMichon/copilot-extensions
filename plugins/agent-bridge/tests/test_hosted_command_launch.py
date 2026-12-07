@@ -12,7 +12,6 @@ import contextlib
 import json
 import logging
 import os
-import signal
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -229,22 +228,6 @@ def _pid_alive(pid: int) -> bool:
     return not _process_gone(pid)
 
 
-def _kill(*pids: int | None) -> None:
-    for pid in pids:
-        if not pid:
-            continue
-        with contextlib.suppress(Exception):
-            if sys.platform == "win32":
-                import subprocess
-
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-            else:
-                os.kill(pid, signal.SIGKILL)
-
-
 @contextlib.asynccontextmanager
 async def _hosted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Any:
     from agent_bridge.db import Database
@@ -287,11 +270,29 @@ async def _hosted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) ->
     )
     try:
         yield state
+    except BaseException:
+        await _retire_through_custody(state, report=False)
+        raise
+    else:
+        await _retire_through_custody(state, report=True)
     finally:
-        spawned = custody.spawned
-        if spawned is not None:
-            _kill(spawned.child_pid, spawned.host_pid)
         db.close()
+
+
+async def _retire_through_custody(state: Any, *, report: bool) -> None:
+    """Stop the test's own launch through its custody; never kill a bare pid.
+
+    The custody signals only the Host whose creation identity it pinned, so a
+    reused pid is never touched. A launch not confirmed gone is reported.
+    """
+    if state.custody.spawned is None:
+        return
+    result = await state.custody.reap(state.manager, state.session.session_id, "test teardown")
+    if result is not None and not result.get("reaped"):
+        message = f"hosted launch cleanup unconfirmed: {result}"
+        if report:
+            pytest.fail(message)
+        logging.getLogger(__name__).warning(message)
 
 
 @pytest.mark.asyncio
@@ -371,6 +372,72 @@ async def test_stalled_transport_timeout_carries_its_stderr_tail_and_is_reaped(
         assert spawned is not None
         assert not _pid_alive(spawned.host_pid) and not _pid_alive(spawned.child_pid)
         assert hosted.manager._host_index.get("sid-stall") is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_hosted_start_commits_its_intent_before_the_host_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No socket terminate precedes the custody's retiring marker and hold."""
+    from agent_remote_driver.session_host.client import SessionHostClient
+
+    from agent_bridge import hosted_transport_launch
+    from agent_bridge.connect import ConnectError
+
+    terminated: list[bool] = []
+    real_terminate = SessionHostClient.terminate
+
+    async def spy_terminate(self: Any, *a: Any, **k: Any) -> Any:
+        terminated.append(True)
+        return await real_terminate(self, *a, **k)
+
+    monkeypatch.setattr(SessionHostClient, "terminate", spy_terminate)
+    index_readable = {"value": False}
+    real_mark = hosted_transport_launch.mark_index_retiring
+
+    def mark(*a: Any, **k: Any) -> bool:
+        return real_mark(*a, **k) if index_readable["value"] else False
+
+    monkeypatch.setattr(hosted_transport_launch, "mark_index_retiring", mark)
+    async with _hosted(tmp_path, monkeypatch, "stall") as hosted:
+        hosted.manager._timeouts.session_start = 2.0
+        with pytest.raises(ConnectError, match="cleanup is inconclusive"):
+            await asyncio.wait_for(hosted.manager._connect_owned_host(
+                hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+                custody=hosted.custody,
+            ), timeout=30)
+
+        # The marker could not be committed, so nothing stopped the Host.
+        spawned = hosted.custody.spawned
+        assert spawned is not None
+        assert terminated == []
+        assert _pid_alive(spawned.host_pid) and _pid_alive(spawned.child_pid)
+        # Once it commits, the custody stops the launch through its Host.
+        index_readable["value"] = True
+        result = await hosted.custody.reap(hosted.manager, "sid-stall", "retry")
+        assert result is not None and result["reaped"], result
+        assert terminated == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["no hold", "permission held"])
+async def test_keep_auto_approve_never_overrides_a_durable_permission_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.retained_session_recovery.permission_held", lambda *_a: held,
+    )
+    async with _hosted(tmp_path, monkeypatch, "serve") as hosted:
+        client, _ = await asyncio.wait_for(hosted.manager._connect_owned_host(
+            hosted.session, on_acp_event=lambda *_: None, permission_callback=AsyncMock(),
+            custody=hosted.custody, keep_auto_approve=True,
+        ), timeout=30)
+        try:
+            # The override spares only the supplied callback, never a hold.
+            assert client.auto_approve is (not held)
+        finally:
+            with contextlib.suppress(Exception):
+                await client.shutdown()
 
 
 @pytest.mark.asyncio

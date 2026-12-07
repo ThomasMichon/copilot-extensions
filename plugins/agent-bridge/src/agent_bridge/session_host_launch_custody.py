@@ -58,17 +58,32 @@ class _SessionHostLaunchCustodyMixin:
         session_id: str,
         result: dict[str, Any] | None,
     ) -> bool:
-        """Reap a failed Host launch and remove every local holder."""
+        """Reap a failed Host launch and remove every local holder.
+
+        A hosted transport's launch is stopped only through its custody,
+        which commits the durable intent (the retiring marker and the cleanup
+        hold) before it signals the pinned Host; the Host is never asked to
+        terminate over its socket first. Cleanup is confirmed only once every
+        member is seen to exit.
+        """
+        from .hosted_transport_launch import HostedLaunchCustody
+
         self = cast("SessionManager", self)
-        with contextlib.suppress(Exception):
-            await sock.terminate()
+        hosted = isinstance(spawner, HostedLaunchCustody)
+        reaped: dict[str, Any] | None = None
+        if hosted:
+            with contextlib.suppress(Exception):
+                reaped = await spawner.reap(self, session_id, "hosted launch failed")
+        else:
+            with contextlib.suppress(Exception):
+                await sock.terminate()
         with contextlib.suppress(Exception):
             await streams.aclose()
         with contextlib.suppress(Exception):
             await sock.close()
 
         remote = getattr(spawned, "boundary", "local") != "local"
-        confirmed = not remote
+        confirmed = bool(reaped and reaped.get("reaped")) if hosted else not remote
         if remote:
             abort = getattr(spawner, "abort_spawned", None)
             if callable(abort):

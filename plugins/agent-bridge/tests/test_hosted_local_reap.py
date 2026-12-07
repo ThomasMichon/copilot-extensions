@@ -188,3 +188,57 @@ async def test_a_launch_bound_reap_waits_out_the_grace_in_its_worker_thread(
     assert _stored(session_manager) is None
     assert world.signals == [(_HOST, "tok-host")]
     assert world.kills == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holder", ["thread", "process"])
+async def test_an_on_loop_reap_defers_while_the_cleanup_ledger_is_busy(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    holder: str,
+) -> None:
+    import single_instance_lease as single_instance
+
+    rec = _hosted(session_manager)
+    release = threading.Event()
+    attempts: list[int] = []
+    if holder == "thread":
+        held = threading.Event()
+
+        def hold_lock() -> None:
+            with hosted_cleanup_pending._LOCK:
+                held.set()
+                release.wait(10)
+
+        threading.Thread(target=hold_lock, daemon=True).start()
+        assert held.wait(5)
+    else:
+        real_acquire = single_instance.SingleInstance.acquire
+
+        def busy_lease(self: Any, *a: Any, **k: Any) -> Any:
+            if self.service == "agent-bridge-hosted-cleanup-pending" and not release.is_set():
+                attempts.append(1)
+                raise single_instance.AlreadyRunningError(self.lock_path, holder_pid=1)
+            return real_acquire(self, *a, **k)
+
+        monkeypatch.setattr(single_instance.SingleInstance, "acquire", busy_lease)
+    try:
+        started = time.monotonic()
+        with pytest.raises(LaunchFencePendingError) as raised:
+            session_manager._reap_host_record(rec, "stranded host")
+        # Neither the thread lock nor the lease's retry window is waited on.
+        assert time.monotonic() - started < 1.0
+    finally:
+        release.set()
+    assert raised.value.reason == "exit"
+    assert len(attempts) <= 1
+    # Nothing was signalled without its durable hold; the record stays retiring.
+    assert world.signals == []
+    stored = _stored(session_manager)
+    assert stored is not None and is_retiring(stored)
+
+    # Once the ledger is free, the next pass holds, signals and retires it.
+    time.sleep(0.05)
+    session_manager._reap_host_record(stored, "stranded host")
+    assert world.signals == [(_HOST, "tok-host")]
+    assert _stored(session_manager) is None
+    assert not list((tmp_path / "ledger").glob("*.json"))

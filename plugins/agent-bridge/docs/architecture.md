@@ -1258,7 +1258,9 @@ client, a command target or an elevated relay) under one model:
   record that still names the launch `retiring` through the launch fence
   before signalling. If that marker cannot be committed (unreadable index, busy
   lock or superseded record), nothing is signalled and the launch stays held
-  for a retry.
+  for a retry. A failed hosted start (ACP initialization error or timeout)
+  rolls back through this same reap, never through the legacy Host
+  `terminate`, so the Host is stopped only after its intent is durable.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.
@@ -1272,7 +1274,9 @@ client, a command target or an elevated relay) under one model:
   exit grace in its worker thread. A reap on the event loop (a background
   pass), or a retry that re-sends the one `SIGTERM` (which a stopping Host
   ignores), observes once without the grace; the next pass confirms a slower
-  stop.
+  stop. On the event loop the cleanup-ledger admission never waits either: a
+  busy ledger lock or lease sends no signal and leaves the record `retiring`
+  for the next pass.
 - **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
   environment and working directory (plain, sudo-wrapped or the elevated
   relay) without spawning it. It refuses shapes it cannot host: remote ACP
@@ -1366,7 +1370,8 @@ with five rules:
    custody") and writes no bridge lock. A launch-bound operation waits up to
    the Host's exit grace in its worker thread; a background pass, or a retry
    of a `retiring` record, observes the Host stop once without waiting and
-   leaves a slower stop to the next pass.
+   leaves a slower stop to the next pass; on the event loop a busy cleanup
+   ledger defers the stop instead of waiting for it.
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
    session id alone. A background far-side reap settles them after confirmed

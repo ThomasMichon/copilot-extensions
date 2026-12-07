@@ -102,19 +102,23 @@ def _read(path: Path) -> dict[str, Any] | None:
 
 
 @contextlib.contextmanager
-def _exclusive() -> Iterator[None]:
+def _exclusive(*, wait: bool = True) -> Iterator[None]:
     """Hold the ledger across this process's threads and every bridge process.
 
     Raises :class:`HostedLedgerBusyError` when another process keeps the lock
-    past the bound; callers treat that as pending.
+    past the bound; callers treat that as pending. ``wait=False`` makes one
+    attempt at each lock and raises at once when either is busy, so a caller
+    on an event loop thread never waits on another thread or process.
     """
-    with _LOCK:
+    if not _LOCK.acquire(blocking=wait):
+        raise HostedLedgerBusyError()
+    try:
         directory = _directory()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lease = SingleInstance(
             directory, service="agent-bridge-hosted-cleanup-pending", lock_name=_LEASE_NAME,
         )
-        deadline = time.monotonic() + _LEASE_TIMEOUT_S
+        deadline = time.monotonic() + (_LEASE_TIMEOUT_S if wait else 0.0)
         while True:
             try:
                 lease.acquire()
@@ -127,6 +131,8 @@ def _exclusive() -> Iterator[None]:
             yield
         finally:
             lease.release()
+    finally:
+        _LOCK.release()
 
 
 def _write(path: Path, entry: dict[str, Any]) -> None:
@@ -195,7 +201,7 @@ def members_gone(entry: Mapping[str, Any]) -> bool:
 
 def hold(
     session_id: str, nonce: str, processes: Iterable[tuple[int, str | None]],
-    groups: Iterable[tuple[int, str]] = (), *, elevated: bool = False,
+    groups: Iterable[tuple[int, str]] = (), *, elevated: bool = False, wait: bool = True,
 ) -> None:
     """Record one launch's members before anything is signalled.
 
@@ -205,9 +211,11 @@ def hold(
     ``OSError`` -- :class:`HostedLedgerBusyError` included -- when the hold
     cannot be written, or when an existing entry for the launch is
     unreadable; the caller must then retire nothing it cannot confirm gone.
+    ``wait=False`` raises :class:`HostedLedgerBusyError` at once while the
+    ledger is busy (see :func:`_exclusive`).
     """
     path = _path(session_id, nonce)
-    with _exclusive():
+    with _exclusive(wait=wait):
         try:
             entry = _read(path)
         except ValueError as exc:
@@ -227,16 +235,17 @@ def hold(
         _write(path, entry)
 
 
-def release(session_id: str, nonce: str) -> bool:
+def release(session_id: str, nonce: str, *, wait: bool = True) -> bool:
     """Remove one launch's entry once every member is confirmed gone.
 
     Returns whether nothing is held for the launch. The read, the decision and
     the removal share one hold of the inter-process lock; an unreadable entry
-    or a busy lock is pending.
+    or a busy lock is pending (``wait=False``: busy at the first attempt). A
+    pending entry of a gone launch is settled by the session's next launch.
     """
     path = _path(session_id, nonce)
     try:
-        with _exclusive():
+        with _exclusive(wait=wait):
             entry = _read(path)
             if entry is None:
                 return True
