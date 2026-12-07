@@ -127,7 +127,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 - [x] Materialize shared-library copies at build or package time instead of checking them in. Dropped ([journal](<journal/2026/12.07 replay-residual-and-validation.md>)): no replayed PR conflicted only on a vendored copy.
 
 ### Phase 6 — Keep it fixed
-- [ ] Scheduled conflict-hotspot report using the measurement above.
+- [x] Scheduled conflict-hotspot report using the measurement above: `tools/conflict_hotspots.py`, run weekly by `conflict-hotspots.yml` ([journal](<journal/2026/12.07 conflict-hotspot-report.md>)).
 - [x] Contribution rule: no minified multi-concern files, no enumerations a directory or glob can express. (Hash pins: Phase 0.) Added to `CONTRIBUTING.md` as "Shared files that make PRs conflict" ([journal](<journal/2026/12.07 contribution-rule.md>)).
 
 ### Same-PR hash pin exceptions
