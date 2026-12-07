@@ -712,6 +712,25 @@ Existing systems that still need same-PR pins are tracked as exceptions in
 `efforts/active/conflict-free-submissions/README.md` and are being retired.
 Do not add to them beyond what an existing exception already requires.
 
+### Shared files that make PRs conflict
+
+Two PRs that change different sources should merge without conflict. A file
+that unrelated changes must all edit breaks that. Reviewers reject new ones:
+
+- **No enumerations a directory or glob can express.** Select by directory
+  membership, a glob or a declaration that lives beside the files it covers,
+  and derive any combined list at build or test time. Do not add a central
+  manifest, registry or index that every new test, script or asset must also
+  edit.
+- **No minified or multi-concern data files.** Write checked-in JSON or YAML
+  that people or tools maintain with one entry per line in a stable order. Do
+  not write it as a single line or a blob that mixes unrelated concerns, where
+  any two edits collide.
+- **One file per record.** Append-only histories such as effort journal
+  entries go in one file each (for example `journal/YYYY/MM.DD <topic>.md`),
+  not in a shared list. Split large documents that many PRs edit into
+  per-topic pages behind an index, as `TESTING.md` is.
+
 ### Documentation impact (required before opening a PR)
 
 Dependency changes also run `tools/run-python tools/check-dependency-age.py`: external
