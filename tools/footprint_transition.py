@@ -329,10 +329,14 @@ class Transition(base.Conformance):
         """The incoming private service must listen and stay fixture-private, like the first activation."""
         if not endpoints:
             raise AssertionError(f"{app.name}: no lifecycle endpoint published after activating {target}")
-        closed = [item.port for item in endpoints if not item.port or not guard.port_open(item.port)]
+        # Version records (running-version.json) carry no port; routing records must.
+        ports = {item.port for item in endpoints if item.port}
+        if not ports:
+            raise AssertionError(f"{app.name}: no endpoint published a port after activating {target}")
+        closed = sorted(port for port in ports if not guard.port_open(port))
         if closed:
             raise AssertionError(f"{app.name}: successor is not listening after activating {target}: {closed}")
-        self.listeners.update(item.port for item in endpoints)
+        self.listeners.update(ports)
         problems = guard.private_endpoint_problems(
             endpoints, preexisting=self.before or {}, global_ports=self.ports,
             owned=base._pids(self._scan(), self.own),
