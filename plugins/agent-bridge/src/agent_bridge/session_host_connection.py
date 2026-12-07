@@ -532,6 +532,15 @@ class _SessionHostConnectionMixin(
         sid = rec.session_id
         existing = self._forwards.get(sid)
         try:
+            # The index stores endpoints unvalidated: a malformed mesh endpoint
+            # fails this attach as inconclusive (SshEndpointError) before any
+            # ssh runs. The checked copy feeds the forward and relays; the
+            # record's own endpoint keeps the local_port bookkeeping.
+            source = endpoint
+            if boundary == "ssh":
+                from .session_host.ssh_endpoint import validate_mesh_endpoint
+
+                source = validate_mesh_endpoint(endpoint)
             if existing is not None:
                 # The caller holds the session's launch lock, but ``rec`` may
                 # have been read before it: admit the launch before refreshing
@@ -541,7 +550,7 @@ class _SessionHostConnectionMixin(
                 fwd = existing
                 local_port = await existing.refresh()
             else:
-                fwd = forward_from_endpoint(endpoint)
+                fwd = forward_from_endpoint(source)
                 try:
                     local_port = await fwd.establish()
                 except BaseException:
@@ -549,20 +558,23 @@ class _SessionHostConnectionMixin(
                         await fwd.cancel()
                     raise
             await self._commit_forward(rec, endpoint, fwd, local_port, new=existing is None)
+            relay_source = (
+                {**source, "local_port": local_port} if boundary == "ssh" else rec.endpoint
+            )
             if refresh_relays:
                 await self._replace_relays_from_endpoint(
                     sid,
-                    rec.endpoint,
+                    relay_source,
                     require_ready=require_relay_ready,
                 )
             else:
-                await self._ensure_relays_from_endpoint(sid, rec.endpoint)
+                await self._ensure_relays_from_endpoint(sid, relay_source)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:  # A mesh failure logs only its type.
             log.warning(
-                "Failed to (re-)establish Session Host forward for %s",
-                sid, exc_info=True,
+                "Failed to (re-)establish Session Host forward for %s (boundary=%s, %s)",
+                sid, boundary, type(exc).__name__, exc_info=boundary != "ssh",
             )
             raise
 
@@ -705,9 +717,9 @@ class _SessionHostConnectionMixin(
                         f"session {session_id} could resume"
                     ) from exc
                 log.warning(
-                    "Failed to start credential relay supervisor for session %s; "
-                    "continuing without relay",
-                    session_id, exc_info=True,
+                    "Failed to start credential relay supervisor for session %s "
+                    "(stage=start, %s); continuing without relay", session_id,
+                    type(exc).__name__, exc_info=endpoint.get("kind") != "ssh",
                 )
                 continue
             started.append(relay)
@@ -863,6 +875,20 @@ class _SessionHostConnectionMixin(
             # Nothing names this launch's Host, so nothing can ask it to stop:
             # only confirm that its recorded processes and session are gone.
             nonce = state_file = ""
+        if endpoint.get("kind") == "ssh":
+            from .session_host.ssh_destination import SshEndpointError
+            from .session_host.ssh_endpoint import validate_mesh_endpoint
+
+            # An unvalidated mesh endpoint could name another machine: an
+            # unusable one leaves the stop unconfirmed, before any ssh runs.
+            try:
+                endpoint = validate_mesh_endpoint(endpoint)
+            except SshEndpointError:
+                log.warning(
+                    "Remote Session Host stop is unconfirmed for session %s "
+                    "(malformed mesh endpoint)", rec.session_id,
+                )
+                return False
         cfg = ssh_config_from_endpoint(endpoint)
         host = cfg.host_alias
         mgr = None

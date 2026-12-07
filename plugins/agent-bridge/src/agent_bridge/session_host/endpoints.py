@@ -60,8 +60,8 @@ def _probe_result(rc: int | None, out: bytes | str | None, *, fail_open: bool) -
 
 
 def transport_serving_probe(
-    transport, relay_port: int, *, fail_open: bool = True, timeout: float = 60.0,
-):
+    transport: Any, relay_port: int, *, fail_open: bool = True, timeout: float = 60.0,
+) -> Callable[[], Awaitable[bool]]:
     """Use the selected transport for the existing relay-protocol round trip."""
     async def probe() -> bool:
         try:
@@ -158,14 +158,17 @@ def forward_from_endpoint(endpoint: dict[str, Any]) -> LocalForward:
     """Build a :class:`LocalForward` (not yet established) from a descriptor.
 
     Pins the previously-advertised ``local_port`` so a cached ``HostRecord.port``
-    still resolves after the forward is re-established on reattach.
+    still resolves after the forward is re-established on reattach. A mesh
+    ``ssh`` endpoint's forward keeps its diagnostics value-free.
     """
     config = ssh_config_from_endpoint(endpoint)
-    return LocalForward(
-        config,
-        int(endpoint["remote_port"]),
-        local_port=int(endpoint["local_port"]),
-    )
+    remote_port = int(endpoint["remote_port"])
+    local_port = int(endpoint["local_port"])
+    if endpoint.get("kind") == "ssh":
+        return LocalForward(
+            config, remote_port, local_port=local_port, redact_diagnostics=True
+        )
+    return LocalForward(config, remote_port, local_port=local_port)
 
 
 def relay_ports_from_reverse_forwards(reverse_forwards: Iterable[str]) -> list[int]:
@@ -197,6 +200,7 @@ def relay_forwards_from_ssh_config(
     | None = None,
     host_port_resolver: Callable[[], int] | None = None,
     reconnect_gate: Callable[[], Awaitable[bool]] | None = None,
+    redact_diagnostics: bool = False,
 ) -> list[SupervisedRelayForward]:
     """Build dedicated credential-relay supervisors from persisted ``-R`` specs.
 
@@ -204,22 +208,32 @@ def relay_forwards_from_ssh_config(
     host-side ``-R`` target follows a relay that rebinds a new port across a
     daemon restart, while the CodeSpace-listen port stays stable (#855).
     ``reconnect_gate`` (when given) stops a supervisor from reconnecting --
-    and so re-waking -- a venue that has been stopped.
+    and so re-waking -- a venue that has been stopped. ``redact_diagnostics``
+    keeps every supervisor's logs and errors value-free (mesh SSH).
     """
     relays: list[SupervisedRelayForward] = []
     for relay_port in relay_ports_from_reverse_forwards(reverse_forwards):
         serving_probe = (
             serving_probe_for_port(relay_port) if serving_probe_for_port else None
         )
-        relays.append(
-            SupervisedRelayForward(
+        if redact_diagnostics:
+            relay = SupervisedRelayForward(
+                config,
+                relay_port,
+                serving_probe=serving_probe,
+                host_port_resolver=host_port_resolver,
+                reconnect_gate=reconnect_gate,
+                redact_diagnostics=True,
+            )
+        else:
+            relay = SupervisedRelayForward(
                 config,
                 relay_port,
                 serving_probe=serving_probe,
                 host_port_resolver=host_port_resolver,
                 reconnect_gate=reconnect_gate,
             )
-        )
+        relays.append(relay)
     return relays
 
 
@@ -255,6 +269,7 @@ def relay_forwards_from_endpoint(
         serving_probe_for_port=serving_probe_for_port,
         host_port_resolver=host_port_resolver,
         reconnect_gate=codespace_reconnect_gate(endpoint),
+        redact_diagnostics=endpoint.get("kind") == "ssh",
     )
 
 

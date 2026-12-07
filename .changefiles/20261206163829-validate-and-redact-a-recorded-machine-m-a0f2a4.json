@@ -1,0 +1,9 @@
+{
+  "comment": "Validate and redact a recorded machine-mesh SSH Session Host endpoint before a restarted bridge reuses it. Reattach refuses a kind=ssh endpoint unless its destination, login user, port and HostName/Port/HostKeyAlias pins agree and it carries no second spelling of any option, before any forward starts, and a far-side stop from a malformed one stays unconfirmed without running ssh. Forwards and credential relays rebuilt from an ssh endpoint opt in to ssh-manager's redact_diagnostics policy, and a failed mesh forward, relay start or reattach logs only its stage and exception type, without a traceback. CodeSpace and container endpoints keep their existing diagnostics. Nothing records ssh endpoints yet.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

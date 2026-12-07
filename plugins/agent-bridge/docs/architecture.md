@@ -1637,6 +1637,47 @@ recovery declares such a Host dead only when that check reports `gone`.
 A process that leaves the launch session (`setsid` or daemonizing) is outside
 this custody.
 
+### Recorded mesh SSH Session Host endpoints
+
+A machine-mesh SSH Session Host is recorded in the host index with an endpoint
+of kind `ssh`, built from the effect-free blocks in
+`session_host/ssh_transport.py`, `ssh_destination.py` and `ssh_probe.py`.
+Session start does not launch one yet. This section covers how a restarted
+bridge treats such a record.
+
+- **Checked before reuse.** The index stores endpoints unvalidated. Before
+  the bridge builds or refreshes a Host's `-L` forward or its credential
+  relays, or asks the Host to stop, from an `ssh` endpoint, `validate_mesh_endpoint`
+  (`session_host/ssh_endpoint.py`) checks every field:
+  - ports are integers in range, and a `bool` is not an integer;
+  - the remote directory is an absolute, normalized POSIX path;
+  - the host alias and login user are single tokens;
+  - each recorded relay spec has the `<port>:127.0.0.1:<port>` form.
+- **One source for the machine.** The recorded `ssh_destination` (host name,
+  port, login user and machine id) decides which machine is reached.
+  - The login user and port must agree with it.
+  - The endpoint may not carry a host name, identity file or proxy command.
+  - `ssh.extra_options` must be exactly the pins derived from the destination
+    (`HostName`, `Port`, and `HostKeyAlias` when recorded), with no second
+    spelling of any keyword. OpenSSH matches keywords case-insensitively and
+    keeps the first value, so a second spelling could steer the forward
+    elsewhere.
+  - The forward and relays are built from the checked copy, so they carry the
+    derived pins rather than a stored copy.
+- **Inconclusive, never dead.** A malformed endpoint raises
+  `SshEndpointError`, which is both a `ValueError` and a `ConnectionError`. Its
+  message names the field, never the value. The attach fails, or the stop is
+  unconfirmed, before any `ssh` runs, and the record and its target ownership
+  stay. Startup recovery keeps a
+  remote record with version-2 authority after a failed attach; it prunes a
+  failed attach only for local or pre-version-2 records.
+- **Value-free diagnostics.** An ssh error can carry the destination and raw
+  stderr. Forwards and relays rebuilt from an `ssh` endpoint opt in to
+  ssh-manager's `redact_diagnostics` policy (see `libs/ssh-manager/README.md`).
+  The bridge's own forward, relay-start and reattach warnings for an `ssh`
+  endpoint name the stage and exception type, without a traceback. CodeSpace
+  and container endpoints keep their tracebacks.
+
 ## Ordinary native startup admission receipts
 
 HTTP protocol 45 adds an opt-in keyed native prompt endpoint and a receipt-only
