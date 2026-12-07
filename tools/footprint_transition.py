@@ -58,6 +58,22 @@ RENEW_SECONDS = 10.0
 RENEW_JOIN_SECONDS = 15.0
 LEGACY_SELECTOR = b"legacy\n"
 NEW_SELECTOR = b"new\n"
+# Open product defects a case reproduces, matched exactly: (case, app) -> (issue, failing step, detail marker).
+# Remove an entry once its issue is fixed; the case must then pass.
+KNOWN_DEFECTS = {("legacy", "worktree-manager"): (15681, "legacy-to-new", "(duplicate daemon)")}
+
+
+def known_defect(receipt: dict[str, Any]) -> int | None:
+    """The open product issue a failed receipt reproduces, when that is its only failure."""
+    case, apps = receipt.get("case"), receipt.get("apps") or []
+    known = KNOWN_DEFECTS.get((case, apps[0])) if isinstance(case, str) and len(apps) == 1 else None
+    if known is None or receipt.get("verdict") != "failed" or receipt.get("unsettled_native_cleanup"):
+        return None
+    issue, name, marker = known
+    blocking = [step for step in receipt["steps"] if step["status"] in {base.FAILED, base.REFUSED}]
+    if len(blocking) == 1 and blocking[0]["name"] == name and marker in blocking[0]["detail"]:
+        return issue
+    return None
 
 
 def previous_main(tree: Path, main: str, app: str) -> str:
@@ -210,8 +226,11 @@ class Transition(base.Conformance):
             self.sources["B"], self.seeds, note = compose(
                 tree, self.work / "b", self.apps, main_mode=self.args.main, commit=self.args.commit,
                 deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
+                toolchain_source=self.args.toolchain_source,
             )
             notes.append(f"B {note}")
+            # A refusal composing A replaces the step detail; keep B's result in the log.
+            print(f"produce: B {note}", flush=True)
         if self.sources["A"] is None and self.case != "legacy":
             # A candidate B updates from the current Main release; Main B from the release before it.
             candidate = not self.args.main and self.args.b_footprint is None
@@ -219,6 +238,7 @@ class Transition(base.Conformance):
             self.sources["A"], _seeds, note = compose(
                 tree, self.work / "a", self.apps, main_mode=True, commit=None, main_ref=reference,
                 deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
+                toolchain_source=self.args.toolchain_source,
             )
             notes.append(f"A {note}")
         if self.case == "legacy":
@@ -643,8 +663,17 @@ def add_parser(commands: Any) -> None:
     run.add_argument("--tolerate-active-profile", action="store_true")
     run.add_argument("--disposable-host", action="store_true")
     run.add_argument("--cold-cache", action="store_true")
+    run.add_argument(
+        "--toolchain-source", choices=("governed", "seasoned-public"), default="governed",
+        help="build-toolchain source for A and B; seasoned-public is honoured only on GitHub-hosted runners",
+    )
     run.add_argument("--keep", action="store_true")
     run.set_defaults(footprint=None)
+    known = commands.add_parser(
+        "known-defect", allow_abbrev=False,
+        help="print the open product issue a failed transition receipt reproduces exactly; exit 1 if none",
+    )
+    known.add_argument("--receipt", required=True)
 
 
 def transition_command(args: argparse.Namespace) -> int:

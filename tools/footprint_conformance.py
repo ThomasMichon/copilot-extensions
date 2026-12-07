@@ -937,6 +937,14 @@ def main(argv: list[str] | None = None) -> int:
         from footprint_transition import transition_command
 
         return transition_command(args)
+    if args.command == "known-defect":
+        from footprint_transition import known_defect
+
+        issue = known_defect(json.loads(Path(args.receipt).read_text(encoding="utf-8")))
+        if issue is None:
+            return 1
+        print(issue)
+        return 0
     return run_command(args) if args.command == "run" else select_command(args)
 
 

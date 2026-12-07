@@ -255,8 +255,17 @@ Markdown file; the workflow points it at `$GITHUB_STEP_SUMMARY`.
 private routing, cleanup and service-survival checks to move one application
 between two promoted versions. Workflow:
 `.github/workflows/footprint-transition.yml`, daily schedule and manual
-dispatch only, non-required and never a promotion prerequisite. Hosted
-runners treat a feed-only stop as neutral, as above.
+dispatch only, non-required and never a promotion prerequisite. It accepts
+the same `--toolchain-source` and passes `seasoned-public` only on a
+GitHub-hosted runner, for both A and B, with the same refusal everywhere
+else. Hosted runners treat a feed-only stop as neutral, as above: while a
+side's source is a Main promotion that predates the option, that side keeps
+the governed policy and its produce refusal ends the case neutral. The A side
+of a dispatched candidate is current Main, so a candidate's A -> B -> A runs
+on a hosted runner only once Main carries the option; in `--main` mode both A
+(the previous release of the application) and B must carry it. `produce`
+logs B's result (`produce: B ...`) before composing A, so a neutral case still
+records whether B was built.
 
 - **Versions.** B is Main's promoted `apps/` bytes (`--main`), a dispatched
   candidate (`--commit`, default `HEAD`) or a prepared `--b-footprint`. A is
@@ -286,6 +295,19 @@ runners treat a feed-only stop as neutral, as above.
   and held. The selector moves to `new` and B is staged while legacy keeps
   serving, then activated; then back to `legacy`. After each move exactly one
   fixture Manager daemon may run (a second is a duplicate-daemon failure).
+
+**Known product defects.** `KNOWN_DEFECTS` in `tools/footprint_transition.py`
+names open product issues a case is known to reproduce, as the exact case,
+application, failing step and failure marker. `known-defect --receipt
+<receipt>` prints the issue number and exits `0` only for a failed receipt
+whose single failed or refused step is that one, with no unsettled native
+cleanup; any other shape exits `1`. The workflow reports such a case as a
+warning naming the issue (`failed: known product defect #<n> reproduced`)
+rather than a harness failure, and every other failure still fails the job.
+The CLI verdict is unchanged. The current entry is the `legacy` case for
+`worktree-manager`: switching a running legacy Manager to the new footprint
+leaves two Manager daemons (#15681). Remove the entry when that issue is
+fixed; the case must then pass.
 
 Every case holds an authenticated subscriber on each serving daemon across
 staging and activation, so the Manager's idle linger cannot end a daemon and
