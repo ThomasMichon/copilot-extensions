@@ -17,6 +17,10 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 GUARD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUARD)
+PROMOTION_UNIT_EXCLUSIONS = {
+    "test_daemon_checker_is_in_the_existing_required_source_guard_step":
+        "reads reviewed text without calling production code; unit evidence requires production call coverage",
+}
 
 
 def declarations() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -59,6 +63,9 @@ def declarations() -> tuple[dict[str, Any], dict[str, Any]]:
                 },
                 "steps": [{
                     "id": "impact", "run": "ci_requires_units(event, base, head, read_diff)",
+                }, {
+                    "name": GUARD.MAIN_CONTROLLER_STEP, "if": GUARD.UNIT_CONDITION,
+                    "run": GUARD.MAIN_CONTROLLER_COMMAND,
                 }, {
                     "id": "units", "if": GUARD.UNIT_CONDITION,
                     "name": "Qualify exact-input PR units",
@@ -394,11 +401,8 @@ def test_actual_source_ast_selector_preserves_non_narrative_and_non_pr_execution
 
 @pytest.mark.parametrize("event,paths,expected", [
     ("pull_request", ["tools/promotion_unit_tests/test_example.py"], False),
-    ("pull_request", ["tools/promotion-unit-manifest.json"], False),
-    ("pull_request", [
-        "tools/promotion_unit_tests/test_example.py",
-        "tools/promotion-unit-manifest.json", "TESTING.md",
-    ], False),
+    ("pull_request", ["tools/promotion-unit-manifest.json"], True),
+    ("pull_request", ["tools/promotion_unit_tests/test_example.py", "TESTING.md"], False),
     ("pull_request", ["tools/promotion_unit_tests/nested/test_example.py"], True),
     ("pull_request", ["tools/promotion_unit_tests_other/test_example.py"], True),
     ("pull_request", ["plugins/example/tests/test_example.py"], True),
@@ -411,10 +415,10 @@ def test_actual_source_ast_selector_preserves_non_narrative_and_non_pr_execution
     ("pull_request", [
         "plugins/example/src/moved.py", "tools/promotion_unit_tests/test_moved.py",
     ], True),
-    ("push", ["tools/promotion-unit-manifest.json"], True),
+    ("push", ["tools/promotion_unit_tests/test_example.py"], True),
     ("workflow_dispatch", ["tools/promotion_unit_tests/test_example.py"], True),
 ], ids=[
-    "packet-python", "packet-manifest", "packet-and-narrative", "nested-unknown",
+    "packet-python", "retired-manifest", "packet-and-narrative", "nested-unknown",
     "lookalike-unknown", "plugin-test", "library-source", "headless-policy",
     "daemon-policy", "scanner-source", "selector-source", "workflow-source",
     "source-to-packet-rename", "push-full", "manual-full",
@@ -515,7 +519,7 @@ def test_unit_selection_budget_and_outcome_cannot_be_weakened(tmp_path: Path, ch
 def test_extra_jobs_and_conditioned_unit_execution_are_refused(tmp_path: Path) -> None:
     routing, ci = declarations()
     ci["jobs"]["full"] = {"runs-on": "ubuntu-latest", "steps": []}
-    ci["jobs"]["unit-tests"]["steps"][1]["if"] = "false"
+    next(step for step in ci["jobs"]["unit-tests"]["steps"] if step.get("id") == "units")["if"] = "false"
     errors = validate(tmp_path, routing, ci)
     assert "unit-only CI must contain only guards, combined units and aggregate" in errors
     assert "unit-only CI must execute the exact admitted packet once" in errors
@@ -671,8 +675,31 @@ def test_verified_reuse_cannot_be_reuploaded_as_fresh_execution(
     tmp_path: Path, change: dict[str, Any],
 ) -> None:
     routing, ci = declarations()
-    ci["jobs"]["unit-tests"]["steps"][2].update(change)
+    next(step for step in ci["jobs"]["unit-tests"]["steps"] if step.get("uses")).update(change)
     assert "only freshly executed units may publish exact-input reuse evidence" in validate(tmp_path, routing, ci)
+
+
+@pytest.mark.parametrize("change", [
+    {"run": "git show main:.github/workflows/validate-and-promote.yml"}, {"if": "false"},
+    {"continue-on-error": True}, "after-units", "missing",
+])
+def test_units_read_main_controller_before_qualifying_helpers(
+    tmp_path: Path, change: dict[str, Any] | str,
+) -> None:
+    routing, ci = declarations()
+    steps = ci["jobs"]["unit-tests"]["steps"]
+    controller = next(step for step in steps if step.get("name") == GUARD.MAIN_CONTROLLER_STEP)
+    if change == "missing":
+        steps.remove(controller)
+    elif change == "after-units":
+        steps.remove(controller)
+        steps.insert(steps.index(next(step for step in steps if step.get("id") == "units")) + 1, controller)
+    else:
+        assert isinstance(change, dict)
+        controller.update(change)
+    assert "units must read Main's active release controller before qualifying its helpers" in validate(
+        tmp_path, routing, ci,
+    )
 
 
 @pytest.mark.parametrize("outputs", [

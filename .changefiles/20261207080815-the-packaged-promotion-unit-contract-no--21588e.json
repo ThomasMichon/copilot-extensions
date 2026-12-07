@@ -1,0 +1,13 @@
+{
+  "comment": "The packaged promotion unit contract no longer special-cases the retired unit manifest when deciding whether source AST guards must run.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

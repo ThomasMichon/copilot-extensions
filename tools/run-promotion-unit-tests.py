@@ -20,6 +20,9 @@ from collections.abc import Callable
 from typing import Any, TYPE_CHECKING, cast
 from unittest.mock import patch
 
+# Coverage.analysis2: (filename, statements, excluded, missing, formatted missing).
+Analysis = tuple[str, list[int], list[int], list[int], str]
+
 if TYPE_CHECKING:
     from coverage import Coverage
     import pytest
@@ -80,7 +83,7 @@ def derived_checkouts(args: argparse.Namespace) -> frozenset[str]:
 
 def write_line_coverage(
     cov: Coverage, path: Path, version: str, *, profile: str = PROFILE,
-    only: frozenset[str] | None = None,
+    only: frozenset[str] | None = None, analyses: dict[str, Analysis] | None = None,
 ) -> None:
     data = cov.get_data()
     files = {}
@@ -91,7 +94,8 @@ def write_line_coverage(
         lines = data.lines(filename)
         if lines is None:
             raise UnitEvidenceError("measured coverage file has no line data")
-        _, statements, excluded, missing, _ = cov.analysis2(filename)
+        analysis = analyses.get(filename) if analyses is not None else None
+        _, statements, excluded, missing, _ = analysis or cov.analysis2(filename)
         summary = {
             "covered_lines": len(statements) - len(missing),
             "num_statements": len(statements), "missing_lines": len(missing),
@@ -206,11 +210,15 @@ def run_derived(args: argparse.Namespace, started: float) -> int:
     # Code compiled under a synthetic filename can resolve under ROOT without
     # being a file the run read, and a statement-free module (a docstring-only
     # __init__.py) can record line 0: targets are read files with statements.
+    # Each analysis parses its file; keep the ones the filter computed for the writer.
     read = set(sources)
-    measured = sorted(
-        relative for name in cov.get_data().measured_files()
-        if (relative := Path(name).resolve().relative_to(ROOT).as_posix()) in read and cov.analysis2(name)[1]
-    )
+    analyses: dict[str, Analysis] = {}
+    for name in cov.get_data().measured_files():
+        if Path(name).resolve().relative_to(ROOT).as_posix() in read:
+            analysis = cov.analysis2(name)
+            if analysis[1]:
+                analyses[name] = analysis
+    measured = sorted(Path(name).resolve().relative_to(ROOT).as_posix() for name in analyses)
     manifest = derived_units.build_manifest(
         nodes=run.collected, sources=sources, coverage_targets=measured,
         dev_sha=None if origins is None else args.source_sha,
@@ -220,6 +228,7 @@ def run_derived(args: argparse.Namespace, started: float) -> int:
     coverage_path = args.output_dir / "coverage.json"
     write_line_coverage(
         cov, coverage_path, coverage.__version__, profile=manifest["profile"], only=frozenset(measured),
+        analyses=analyses,
     )
     if development is not None and origins is not None:
         from promotion_development_map import build_mapping, project_coverage

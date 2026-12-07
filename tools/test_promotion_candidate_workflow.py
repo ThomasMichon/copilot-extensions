@@ -4,10 +4,10 @@ from pathlib import Path
 import yaml
 import release_controller_contract as control
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_real_candidate_workflow_freezes_once_before_units_and_artifacts():
+def test_real_candidate_workflow_freezes_once_before_units_and_artifacts() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/validate-and-promote.yml").read_text())["jobs"]
     assert jobs["compose-candidate"]["needs"] == "gate"
     assert {"gate", "compose-candidate"} <= set(jobs["source-units"]["needs"])
@@ -44,7 +44,7 @@ def test_real_candidate_workflow_freezes_once_before_units_and_artifacts():
     assert "id-token" not in jobs["build-python-artifacts"]["permissions"]
 
 
-def test_real_controller_publication_requires_explicit_candidate_profile():
+def test_real_controller_publication_requires_explicit_candidate_profile() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/validate-and-promote.yml").read_text())["jobs"]
     for name, argument in (
         ("qualify-candidate", "--profile candidate-units-v3"),
@@ -58,7 +58,7 @@ def test_real_controller_publication_requires_explicit_candidate_profile():
     assert "needs.compose-candidate.result == 'failure'" in jobs["report-failure"]["if"]
 
 
-def test_every_frozen_candidate_requires_native_windows_resume_before_publication():
+def test_every_frozen_candidate_requires_native_windows_resume_before_publication() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/validate-and-promote.yml").read_text())["jobs"]
     native = jobs["native-resume-windows"]
     assert set(native["needs"]) == {"gate", "compose-candidate"}
@@ -90,7 +90,7 @@ def test_every_frozen_candidate_requires_native_windows_resume_before_publicatio
     assert "needs.native-resume-windows.result == 'failure'" in jobs["report-failure"]["if"]
 
 
-def test_real_candidate_controller_keeps_all_helper_invocations_compatible():
+def test_real_candidate_controller_keeps_all_helper_invocations_compatible() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/validate-and-promote.yml").read_text())
     implementations = {
         name: (ROOT / "tools" / name).read_bytes()
@@ -100,7 +100,7 @@ def test_real_candidate_controller_keeps_all_helper_invocations_compatible():
     control.verify_controller_inputs(workflow, implementations)
 
 
-def test_manual_resume_qualification_does_not_depend_on_the_generic_mux_packet():
+def test_manual_resume_qualification_does_not_depend_on_the_generic_mux_packet() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/installation-context-full.yml").read_text())
     events = workflow.get("on", workflow.get(True))
     assert "resume-pane" in events["workflow_dispatch"]["inputs"]["portfolio"]["options"]
@@ -116,7 +116,7 @@ def test_manual_resume_qualification_does_not_depend_on_the_generic_mux_packet()
     assert "a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721" in prepare["run"]
 
 
-def test_complete_source_is_attested_and_read_back_before_the_final_main_pr():
+def test_complete_source_is_attested_and_read_back_before_the_final_main_pr() -> None:
     job = yaml.safe_load((ROOT / ".github/workflows/validate-and-promote.yml").read_text())["jobs"]["publish-python-artifacts"]
     steps = job["steps"]
     prepare = next(number for number, step in enumerate(steps) if "promotion_source_archive.py" in step.get("run", ""))
