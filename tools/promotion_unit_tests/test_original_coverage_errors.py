@@ -19,3 +19,7 @@ test_baseline_error_preserves_collection_output_despite_coverage_warning = (
     _original.test_baseline_error_preserves_collection_output_despite_coverage_warning
 )
 TestBaselineCollectionErrorContract = _original.TestBaselineCollectionErrorContract
+PROMOTION_UNIT_EXCLUSIONS = {
+    "TestBaselineCollectionErrorContract::test_real_collection_error_is_not_hidden_by_coverage_warning":
+        "opt-in real uv and coverage subprocess; skips in-process",
+}
