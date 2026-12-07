@@ -85,8 +85,8 @@ def guarded(
 $fixtureProvider = ${{function:Get-ScheduledTask}}
 function Get-ScheduledTask {{
   [CmdletBinding()]
-  param([string]$TaskName)
-  $task = & $fixtureProvider -TaskName $TaskName
+  param([string]$TaskName, [string]$TaskPath)
+  $task = & $fixtureProvider -TaskName $TaskName -TaskPath $TaskPath
   {change}
   $task
 }}

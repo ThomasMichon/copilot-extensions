@@ -14,7 +14,7 @@ import pytest
 from agent_machines import fleet_update, fleet_update_tasks, self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_windows_arguments
 from agent_machines.scheduler_retirement import RetirementBusy, RetirementRefused
-from agent_machines.scheduler_retirement import WINDOWS_MUTATION_MARKER
+from agent_machines.scheduler_retirement import WINDOWS_BUSY_MARKER, WINDOWS_MUTATION_MARKER
 from agent_machines.self_update_state import TIER_SPECS
 
 @pytest.fixture(autouse=True)
@@ -618,3 +618,59 @@ def test_query_timeout_does_not_claim_a_scheduler_effect(
         record_task_config=lambda *args, **kwargs: records.append((args, kwargs)),
     )
     assert result.status == "error" and not result.changed and records == []
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("operation", ["register", "enable", "remove"])
+def test_mutation_time_mutex_contention_defers_without_replaying_or_recording_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, operation: str,
+) -> None:
+    use_windows(monkeypatch)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    payload = (
+        self_windows_payload(tmp_path, None) if kind == "self" else windows_payload(tmp_path)
+    )
+    if operation == "register":
+        payload["present"] = False
+    elif operation == "enable":
+        payload.update(enabled=False, state="Disabled")
+    records: list[Any] = []
+    mutations: list[str] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        if "Write-Output '" + WINDOWS_MUTATION_MARKER + "'" not in argv[-1]:
+            return fleet_update.CommandResult(argv, 0, json.dumps(payload))
+        mutations.append(argv[-1])
+        return fleet_update.CommandResult(
+            argv, 1, WINDOWS_BUSY_MARKER + "\n", "Legacy update tier is busy",
+        )
+
+    result = tasks.reconcile_scheduled_task(
+        "sweep", desired_present=operation != "remove", home=tmp_path,
+        runner=runner, resolve_binary=lambda name: name,
+        record_task_config=lambda *args, **kwargs: records.append((args, kwargs)),
+    )
+    assert len(mutations) == 1 and result.status == "deferred" and not result.changed
+    assert "busy" in result.detail and records == []
+
+
+def test_busy_receipt_after_mutation_cannot_hide_partial_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    use_windows(monkeypatch)
+    payload = windows_payload(tmp_path, present=False)
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        if "Write-Output '" + WINDOWS_MUTATION_MARKER + "'" not in argv[-1]:
+            return fleet_update.CommandResult(argv, 0, json.dumps(payload))
+        return fleet_update.CommandResult(
+            argv, 1, WINDOWS_MUTATION_MARKER + "\n" + WINDOWS_BUSY_MARKER + "\n",
+        )
+
+    result = fleet_update_tasks.reconcile_scheduled_task(
+        "sweep", desired_present=True, home=tmp_path,
+        runner=runner, resolve_binary=lambda name: name,
+        record_task_config=lambda *args, **kwargs: pytest.fail("partial state was recorded"),
+    )
+    assert result.status == "error" and result.changed

@@ -26,6 +26,7 @@ from .automatic_update_ownership import read_update_ownership
 
 _Snapshot = TypeVar("_Snapshot")
 WINDOWS_MUTATION_MARKER = "copilot-extensions.scheduler-mutation-started.v1"
+WINDOWS_BUSY_MARKER = "copilot-extensions.scheduler-busy.v1"
 _WINDOWS_INTEGER_FIELDS = (
     "trigger_value", "action_count", "trigger_count", "repetition_seconds",
     "execution_limit_seconds", "random_delay_seconds",
@@ -74,10 +75,19 @@ class RetirementPartialMutation(RetirementRefused):
     changed = True
 
 
-def _windows_mutation_timeout(output: str | bytes | None) -> RetirementPartialMutation:
+def _windows_output_lines(output: str | bytes | None) -> list[str]:
     if isinstance(output, bytes):
         output = output.decode("utf-8", errors="replace")
-    receipt = WINDOWS_MUTATION_MARKER in (output or "").splitlines()
+    return (output or "").splitlines()
+
+
+def _windows_busy(output: str | bytes | None) -> bool:
+    lines = _windows_output_lines(output)
+    return WINDOWS_BUSY_MARKER in lines and WINDOWS_MUTATION_MARKER not in lines
+
+
+def _windows_mutation_timeout(output: str | bytes | None) -> RetirementPartialMutation:
+    receipt = WINDOWS_MUTATION_MARKER in _windows_output_lines(output)
     observed = "after its start receipt" if receipt else "without a complete start receipt"
     return RetirementPartialMutation(
         f"Scheduled Task mutation timed out {observed}; effect outcome is unknown; inspect before retry"
@@ -95,7 +105,11 @@ def run_windows_scheduler_command(
     except subprocess.TimeoutExpired as exc:
         if not mutation:
             raise
+        if _windows_busy(exc.stdout):
+            raise RetirementBusy("legacy update tier is busy; no scheduler mutation") from exc
         raise _windows_mutation_timeout(exc.stdout) from exc
+    if mutation and _windows_busy(result.stdout):
+        raise RetirementBusy("legacy update tier is busy; no scheduler mutation")
     if mutation and result.returncode == TIMEOUT_RETURNCODE:
         raise _windows_mutation_timeout(result.stdout)
     return result
@@ -870,7 +884,10 @@ try {{
   }} catch [Threading.AbandonedMutexException] {{
     $acquired = $true
   }}
-  if (-not $acquired) {{ throw 'Legacy update tier is busy; no scheduler mutation' }}
+  if (-not $acquired) {{
+    Write-Output '{WINDOWS_BUSY_MARKER}'
+    throw 'Legacy update tier is busy; no scheduler mutation'
+  }}
 {body}
 }} finally {{
   if ($null -ne $lockStream) {{ $lockStream.Dispose() }}

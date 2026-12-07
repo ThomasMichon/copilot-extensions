@@ -1,4 +1,4 @@
-"""Compile present-task observation guards without scheduler mutation or callers."""
+"""Compile present-task root-scoped observation guards without mutation."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def windows_present_task_guard_script(
 ) -> str:
     """Compile a fresh, exact present-definition check, not retirement admission.
 
-    The future caller owns serialization, locks, role/generation checks and
+    The lifecycle caller owns serialization, locks, role/generation checks and
     mutation-time execution. This guard neither admits absence nor mutates a task.
     """
     tasks = _retirement_tasks(kind)
@@ -65,7 +65,7 @@ def windows_present_task_guard_script(
     )
     query = _windows_task_definition_script(
         snapshot.task_name, ambiguity_error="multiple same-name tasks cannot be guarded",
-        require_boolean_enabled=True,
+        require_boolean_enabled=True, root_only=True,
     )
     return f"""
 $ErrorActionPreference = 'Stop'
