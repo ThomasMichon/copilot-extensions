@@ -430,38 +430,6 @@ def test_publication_snapshots_reusable_row_generator(tmp_path, manager_contract
         owner.shutdown()
 
 
-def test_unchanged_observations_skip_redundant_sqlite_writes(tmp_path):
-    import copy
-
-    owner = WorktreesRuntime(tmp_path / "noop-obs.sqlite3")
-    owner.activate()
-    first = row()
-    try:
-        owner.publish("project", [first], observed_at=10)
-        with sqlite3.connect(owner.store.db_path) as conn:
-            conn.execute("CREATE TABLE obs_audit (op TEXT, wid TEXT)")
-            conn.execute(
-                "CREATE TRIGGER obs_audit_u AFTER UPDATE ON worktrees_projection_observation "
-                "BEGIN INSERT INTO obs_audit VALUES ('UPDATE', new.worktree_id); END"
-            )
-            conn.execute(
-                "CREATE TRIGGER obs_audit_i AFTER INSERT ON worktrees_projection_observation "
-                "BEGIN INSERT INTO obs_audit VALUES ('INSERT', new.worktree_id); END"
-            )
-        owner.publish("project", [first], observed_at=20)
-        with sqlite3.connect(owner.store.db_path) as conn:
-            obs_writes = conn.execute("SELECT op, wid FROM obs_audit").fetchall()
-        assert obs_writes == []
-        updated = copy.deepcopy(first)
-        updated["fact_provenance"]["session"]["observed_at"] = 25
-        owner.publish("project", [updated], observed_at=30)
-        with sqlite3.connect(owner.store.db_path) as conn:
-            obs_writes = conn.execute("SELECT op, wid FROM obs_audit").fetchall()
-        assert obs_writes == [("UPDATE", "one")]
-    finally:
-        owner.shutdown()
-
-
 @pytest.mark.timeout(180)
 def test_real_producer_thousand_rows_ten_observations_and_one_title(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"

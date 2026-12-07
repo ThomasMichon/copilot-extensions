@@ -164,6 +164,10 @@ def build_cached_compute(
         if not project or not worktree_id:
             raise ValueError("worktree_status request missing project/worktree_id")
         force = bool(payload.get("force"))
+        if force:
+            from . import git_classification_memo
+
+            git_classification_memo.clear_fetch_backoff()
         bundle = cache.get_or_refresh(
             project,
             worktree_id,
@@ -255,12 +259,15 @@ def start_sweep_thread(
     stop = stop_event if stop_event is not None else threading.Event()
 
     def _loop() -> None:
+        from . import git_classification_memo
+
         try:
             while not stop.wait(interval):
                 if activity_event is not None:
                     activity_event.set()
                 try:
-                    cache.sweep_due(refresh=refresh)
+                    with git_classification_memo.fetch_backoff_scope():
+                        cache.sweep_due(refresh=refresh)
                 except Exception:
                     continue
                 finally:

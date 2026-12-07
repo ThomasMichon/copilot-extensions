@@ -338,7 +338,6 @@ def classify_worktree(
     default_branch: str = "master",
     active_paths: set[str] | None = None,
     observation_deadline: float | None = None,
-    fetch_backoff_ok: bool = False,
 ) -> WorktreeStateInfo:
     """Windows shares 15s D, including 5s cleanup; ACTIVE/GONE stay confirmed.
     Ordinary POSIX retains its legacy path; explicit bounded requests refuse.
@@ -350,7 +349,7 @@ def classify_worktree(
         legacy_classify = cast(Callable[..., WorktreeStateInfo], classify)
         return legacy_classify(
             sys.modules[__name__], worktree_path, branch, fetch=fetch, remote=remote,
-            default_branch=default_branch, active_paths=active_paths, fetch_backoff_ok=fetch_backoff_ok,
+            default_branch=default_branch, active_paths=active_paths,
         )
     path = Path(worktree_path)
     if not path.exists() or not (path / ".git").exists():
@@ -380,7 +379,7 @@ def classify_worktree(
             path, cast(str, actual_branch) if drift else branch, upstream,
             fetch=fetch, remote=remote, default_branch=default_branch,
             actual_branch=actual_branch, drift=drift,
-            observation_deadline=deadline, fetch_backoff_ok=fetch_backoff_ok,
+            observation_deadline=deadline,
         )
     except (subprocess.TimeoutExpired, push_timeout.ObservationUnavailable) as error:
         log.warning(
@@ -405,7 +404,6 @@ def _classify_git_state(
     actual_branch: str | None,
     drift: bool,
     observation_deadline: float | None = None,
-    fetch_backoff_ok: bool = False,
 ) -> WorktreeStateInfo:
     """Git classification retaining one deadline and actual fetch-attempt state."""
     if observation_deadline is not None and not _windows_observation():
@@ -435,13 +433,14 @@ def _classify_git_state(
     fetch_failed = False
     if fetch:
         fetch_key = (str(path), remote, default_branch)
-        if fetch_backoff_ok and git_classification_memo.fetch_backed_off(fetch_key):
+        if git_classification_memo.fetch_backoff_active() and git_classification_memo.fetch_backed_off(fetch_key):
             fetch_failed = True
         else:
             try:
                 fetch_r = _g("fetch", remote, default_branch, "--quiet")
             except subprocess.TimeoutExpired:
-                git_classification_memo.note_fetch_timeout(fetch_key)
+                if fetch_started:
+                    git_classification_memo.note_fetch_timeout(fetch_key)
                 raise
             fetch_failed = fetch_r.returncode != 0
 

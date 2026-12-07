@@ -56,11 +56,13 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypeVar, cast
 
 from . import git_classification_memo as _refs
 from . import git_ops, push_timeout, sessions_messages
 from .git_state_types import WorktreeState, WorktreeStateInfo, _GitProbeOptions
+
+_T = TypeVar("_T")
 
 MAX_ENTRIES = 4096
 #: Activity newer than this keeps an idle record ``HOT``.
@@ -289,14 +291,14 @@ def active() -> bool:
     return _SCOPE.get() is not None
 
 
-def shared_catalog_index(key: str, loader: Callable[[], Any]) -> Any:
+def shared_catalog_index(key: str, loader: Callable[[], _T]) -> _T:
     """Share one dehydration catalog index per root within a display sweep."""
     scope = _SCOPE.get()
     if scope is None:
         return loader()
     if key not in scope.catalogs:
         scope.catalogs[key] = loader()
-    return scope.catalogs[key]
+    return cast(_T, scope.catalogs[key])
 
 
 def shared_packed_refs(worktree_id: str) -> Callable[[Path], dict[str, str] | None] | None:

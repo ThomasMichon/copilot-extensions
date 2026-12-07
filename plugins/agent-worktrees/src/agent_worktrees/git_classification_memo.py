@@ -95,6 +95,24 @@ class Verdict:
 _VERDICT: contextvars.ContextVar[Verdict | None] = contextvars.ContextVar(
     "classification_reuse_verdict", default=None,
 )
+_FETCH_BACKOFF_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fetch_backoff_active", default=False,
+)
+
+
+@contextlib.contextmanager
+def fetch_backoff_scope() -> Iterator[None]:
+    """Allow timed-out ``git fetch`` probes to back off inside background sweeps."""
+    token = _FETCH_BACKOFF_ACTIVE.set(True)
+    try:
+        yield
+    finally:
+        _FETCH_BACKOFF_ACTIVE.reset(token)
+
+
+def fetch_backoff_active() -> bool:
+    """Whether the current execution scope admits ``git fetch`` timeout backoff."""
+    return _FETCH_BACKOFF_ACTIVE.get()
 
 
 def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:

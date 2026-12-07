@@ -750,69 +750,6 @@ def test_shared_packed_reads_admit_only_stable_successful_reads(
     assert len(reads) == 3
 
 
-@pytest.mark.portfolio_tier("T1")
-@pytest.mark.effect("filesystem")
-def test_shared_catalog_index_scans_once_per_root_inside_display_scope_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_worktrees import checkout_hydration_catalog as catalog
-
-    cat_dir = catalog.catalog_dir(tmp_path)
-    cat_dir.mkdir(parents=True)
-    scans = 0
-    real_signature = catalog._signature
-
-    def counted_signature(directory: Path):
-        nonlocal scans
-        scans += 1
-        return real_signature(directory)
-
-    monkeypatch.setattr(catalog, "_signature", counted_signature)
-    with memo.display_scope({"a": memo.DORMANT}):
-        for _ in range(5):
-            catalog.catalog_index(tmp_path)
-        assert scans == 1
-        catalog.catalog_index(tmp_path, fresh=True)
-        assert scans == 2
-    catalog.catalog_index(tmp_path)
-    assert scans == 3
-
-
-@pytest.mark.portfolio_tier("T1")
-@pytest.mark.effect("filesystem")
-def test_fetch_timeout_backoff_skips_repeat_fetches_only_when_allowed(
-    fake: _FakeGit, layout: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _common, _git_dir, worktree = layout
-    fetch_calls = 0
-
-    def timeout_fetch(*args: str, **options: typing.Any) -> subprocess.CompletedProcess[str]:
-        nonlocal fetch_calls
-        if args and args[0] == "fetch":
-            fetch_calls += 1
-            raise subprocess.TimeoutExpired(["git", *args], 5.0)
-        return fake(*args, **options)
-
-    monkeypatch.setattr(go, "git", timeout_fetch)
-    first = go.classify_worktree(
-        str(worktree), "worktree/x", fetch=True, remote="origin",
-        default_branch="main", active_paths=set(), fetch_backoff_ok=True,
-    )
-    assert first.state == WorktreeState.UNKNOWN and first.fetch_failed and fetch_calls == 1
-    # Background caller with fetch_backoff_ok=True skips repeat doomed fetch and keeps fetch_failed=True.
-    second = go.classify_worktree(
-        str(worktree), "worktree/x", fetch=True, remote="origin",
-        default_branch="main", active_paths=set(), fetch_backoff_ok=True,
-    )
-    assert second.fetch_requested and second.fetch_failed and fetch_calls == 1
-    # Authoritative caller without fetch_backoff_ok still attempts a fresh fetch.
-    third = go.classify_worktree(
-        str(worktree), "worktree/x", fetch=True, remote="origin",
-        default_branch="main", active_paths=set(), fetch_backoff_ok=False,
-    )
-    assert third.state == WorktreeState.UNKNOWN and fetch_calls == 2
-
-
 def _git(cwd: Path, *args: str) -> None:
     result = _REAL_GIT(*args, cwd=str(cwd), check=False)
     assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"

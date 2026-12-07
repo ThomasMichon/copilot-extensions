@@ -9,7 +9,7 @@ from typing import Any
 
 def classify(
     go: Any, worktree_path: str, branch: str, *, fetch: bool, remote: str, default_branch: str,
-    active_paths: set[str] | None, fetch_backoff_ok: bool = False,
+    active_paths: set[str] | None,
 ) -> Any:
     path = Path(worktree_path)
     if not path.exists() or not (path / ".git").exists():
@@ -27,7 +27,7 @@ def classify(
         return go._classify_git_state(
             path, actual if drift else branch, f"{remote}/{default_branch}",
             fetch=fetch, remote=remote, default_branch=default_branch,
-            actual_branch=actual, drift=drift, fetch_backoff_ok=fetch_backoff_ok,
+            actual_branch=actual, drift=drift,
         )
     except subprocess.TimeoutExpired:
         go.log.warning("classify_worktree: git timed out for %s -- reporting UNKNOWN", path)

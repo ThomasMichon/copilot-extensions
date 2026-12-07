@@ -175,7 +175,6 @@ def compute(
     fetch: bool,
     active_paths: set[str] | None,
     session_turns: int = 0,
-    fetch_backoff_ok: bool = False,
     tracking_override: Callable[
         [tracking.WorktreeRecord, git_ops.WorktreeStateInfo], git_ops.WorktreeStateInfo
     ] = apply_tracking_override,
@@ -203,7 +202,6 @@ def compute(
             remote=repo.remote,
             default_branch=repo.default_branch,
             active_paths=active_paths,
-            **({"fetch_backoff_ok": True} if fetch and fetch_backoff_ok else {}),
             **deadline_args,
         )
         if record.status == "finalized" and info.state == git_ops.WorktreeState.ACTIVE:

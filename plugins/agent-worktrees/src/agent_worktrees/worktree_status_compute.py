@@ -121,7 +121,6 @@ def compute(project: str, worktree_id: str, *, cleanup_owner=None) -> dict:
             return worktree_git_facts.compute(
                 record, repo=repo, fetch=True, active_paths=None,
                 session_turns=record.session_turns or 0,
-                fetch_backoff_ok=True,
             )
         info = (
             cleanup_owner.run_observation(project, repo.anchor, record.worktree_path, observe)

@@ -185,3 +185,43 @@ def test_error_backoff_scales_past_poll_cap_and_does_not_wake_sweep_on_failure(
         assert wake.is_set(), "successful allocation progress should wake the monitor sweep"
     finally:
         value.shutdown_and_wait()
+
+
+def test_healthy_bound_polls_and_error_streaks_are_tracked_independently(
+    owner: tuple[Path, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, _ = owner
+    reserve(path)
+    clock = [100.0]
+    value = _runtime(clock)
+    mode = ["allocated"]
+
+    def receive(operation: str, metadata: dict[str, Any], **_: object) -> dict[str, Any]:
+        if mode[0] == "fail":
+            raise RuntimeError("remote unreachable")
+        return observation(metadata, "allocated")
+
+    monkeypatch.setattr(remote, "request", receive)
+    try:
+        _bind(path, value)
+        # Seven healthy unacknowledged polls saturate bound backoff at 60s.
+        for _ in range(7):
+            assert _attempt(value)
+            clock[0] += _next_delay(value, clock)
+        # First remote error after healthy polls must start at 10s, not 900s.
+        mode[0] = "fail"
+        assert _attempt(value)
+        assert _next_delay(value, clock) == 10.0
+        clock[0] += 10.0
+        assert _attempt(value)
+        assert _next_delay(value, clock) == 20.0
+        clock[0] += 20.0
+        # A healthy bound poll resets the error streak so a later error restarts at 10s.
+        mode[0] = "allocated"
+        assert _attempt(value)
+        clock[0] += _next_delay(value, clock)
+        mode[0] = "fail"
+        assert _attempt(value)
+        assert _next_delay(value, clock) == 10.0
+    finally:
+        value.shutdown_and_wait()
