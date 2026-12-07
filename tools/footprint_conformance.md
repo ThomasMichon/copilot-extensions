@@ -37,7 +37,9 @@ runs independently: its own `run` process, work root, fixture profile and
 application does not stop the rest of the shard; the job exits with the worst
 verdict (failed over incomplete over passed), except that a hosted runner's
 missing governed feed for a Main source that predates the public-runner
-toolchain option is neutral (see "Hosted-runner prerequisites").
+toolchain option is neutral (see "Hosted-runner prerequisites"). When a shard
+fails, the job also prints the tail of every log its applications wrote inside
+the disposable fixture, where a daemon's own startup failure is recorded.
 
 In Main mode the harness driver comes from the checked-out workflow commit,
 while the composed bytes come from the single source commit recorded by every

@@ -245,6 +245,17 @@ jobs:
             esac
           done
           exit "$worst"
+      - name: Show fixture application logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          # An application's own failure (a daemon that never became healthy, for
+          # example) is only in the logs it wrote inside the disposable fixture.
+          [ -n "${FC_ROOT:-}" ] || exit 0
+          find "$FC_ROOT" -path '*/f/*' -name '*.log' -type f 2>/dev/null | sort | while read -r log; do
+            echo "===== ${log#"$FC_ROOT"/} ($(wc -c < "$log") bytes)"
+            tail -n 200 "$log"
+          done
       - name: Upload receipts and logs
         if: always()
         uses: actions/upload-artifact@v4
