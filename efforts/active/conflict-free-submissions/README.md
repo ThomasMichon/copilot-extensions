@@ -145,7 +145,7 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 - [x] Each phase keeps its derived file's objective: tests prove the same refusals (missing/skipped/extra tests, unadmitted imports, changed bytes during a run, unreleased closure, stale reuse evidence).
 - [x] A PR that edits only production source in the packet's closure needs no other file change and passes required CI (#15711, #15713; [journal](<journal/2026/12.07 replay-residual-and-validation.md>)).
 - [x] Promotion qualifies and publishes a candidate end to end after Phase 1.
-- [ ] Re-run the conflict replay on PRs merged after Phase 1 and after Phase 6; the non-source conflict share falls toward zero.
+- [x] Re-run the conflict replay on PRs merged after Phase 1 and after Phase 6; the non-source conflict share falls toward zero. After Phase 1: no PR conflicted on a non-source file. After Phase 6: transferred to #15725, read from the weekly conflict-hotspot report ([journal](<journal/2026/12.07 post-phase-1-replay.md>)).
 
 ## Proposal
 
