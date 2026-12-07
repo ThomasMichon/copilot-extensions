@@ -486,6 +486,22 @@ def test_the_producer_keeps_feed_auth_and_cache_but_moves_its_state_out_of_the_r
     assert [change.label for change in result.violations] == ["producer-state/provenance-key"]
 
 
+def test_the_public_toolchain_never_reads_or_locks_the_real_uv_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_metadata, calls = _fake_uv(monkeypatch, tmp_path)
+    work = tmp_path / "work"
+    environ = {key: value for key, value in os.environ.items() if key.upper() != "UV_CREDENTIALS_DIR"}
+
+    env = producer.producer_environment(
+        environ, work, cold_cache=True, cwd=tmp_path, run_metadata=run_metadata,
+        toolchain_source="seasoned-public",
+    )
+
+    assert calls == []
+    assert Path(env["UV_CREDENTIALS_DIR"]).is_dir() and Path(env["UV_CREDENTIALS_DIR"]).is_relative_to(work)
+
+
 class _RegistryError(OSError):
     def __init__(self, code: int) -> None:
         super().__init__(f"registry error {code}")

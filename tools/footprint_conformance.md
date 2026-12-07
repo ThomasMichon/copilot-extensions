@@ -204,7 +204,10 @@ when either is missing, instead of failing deep inside the producer:
   promotion pipeline's frozen candidate uses on public runners, and never
   falls back to a feed. Third-party runtime dependencies of the composed
   applications resolve the same seasoned way, from public PyPI, because the
-  runner configures no other default index. That option is honoured only on
+  runner configures no other default index. With that toolchain the producer
+  needs no feed credentials, so its uv auth directory is private to the work
+  root instead of the captured real one (uv locks its credentials store even
+  to read it). That option is honoured only on
   a disposable GitHub-hosted runner (`GITHUB_ACTIONS=true` and
   `RUNNER_ENVIRONMENT=github-hosted`): both the harness and
   `bootstrap_manager_release.py` refuse it anywhere else, so a managed machine
