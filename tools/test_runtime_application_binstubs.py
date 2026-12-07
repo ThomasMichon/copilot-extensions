@@ -3268,6 +3268,54 @@ def test_global_refuses_invalid_marker_without_invocation(application: tuple[Pat
     assert not result.stdout.strip()
 
 
+@pytest.mark.parametrize("host_name", ["powershell.exe", "pwsh"])
+def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_name: str) -> None:
+    host = shutil.which(host_name)
+    if host is None:
+        pytest.skip(f"{host_name} is unavailable")
+    slot = tmp_path / "root" / "apps" / "fixture-app"
+    (slot / ".venv" / "Scripts").mkdir(parents=True)
+    for name in ("uv.lock", ".venv/pyvenv.cfg", ".venv/Scripts/python.exe"):
+        (slot / name).write_text("", encoding="utf-8")
+    launcher = slot / "fixture-app.ps1"
+    launcher.write_text(slot_binstubs("fixture-app", "fixture_app")["fixture-app.ps1"], encoding="utf-8", newline="")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "fake_uv.py").write_text(
+        "import json, sys\n"
+        "print(json.dumps({'args': sys.argv[1:], 'stdin': sys.stdin.read().splitlines()}))\n"
+        "raise SystemExit(37)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (fake / "uv.cmd").write_text(f'@"{sys.executable}" "%~dp0fake_uv.py" %*\r\n', encoding="utf-8", newline="")
+    else:
+        (fake / "uv").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/fake_uv.py" "$@"\n', encoding="utf-8")
+        (fake / "uv").chmod(0o700)
+    environment = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""))
+    quoted = "'" + str(launcher).replace("'", "''") + "'"
+
+    def run(script: str) -> tuple[int, dict[str, Any]]:
+        result = subprocess.run(
+            [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            cwd=tmp_path, env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60,
+            creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+        )
+        lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
+        assert len(lines) == 1, result.stdout + result.stderr
+        return result.returncode, json.loads(lines[0])
+
+    code, record = run(f"'a', 'b c' | & {quoted} status 'x y'; exit $LASTEXITCODE")
+    assert code == 37
+    assert record["stdin"] == ["a", "b c"]
+    assert record["args"][-2:] == ["status", "x y"]
+    code, record = run(f"& {quoted} status; exit $LASTEXITCODE")
+    assert code == 37
+    assert record["stdin"] == []
+    assert record["args"][-1] == "status"
+
+
 def test_existing_launcher_is_not_partially_overwritten(tmp_path: Path) -> None:
     (tmp_path / "install.cmd").write_text("retained", encoding="utf-8")
     with pytest.raises(FileExistsError):

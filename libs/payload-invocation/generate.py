@@ -32,6 +32,19 @@ _PROVISION_MODES = {"snapshot", "direct"}
 _INSTALLATION_CONTEXT_MODES = {"legacy", "required"}
 
 
+def _sibling(name: str) -> Any:
+    spec = spec_from_file_location(f"_payload_{name}", Path(__file__).with_name(f"{name}.py"))
+    assert spec and spec.loader
+    module = module_from_spec(spec)
+    previous_bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous_bytecode
+    return module
+
+
 def _eligible_core_runtime_plugins(canonical_root: Path | None = None) -> set[str]:
     canonical_root = canonical_root or REPO
     marketplace_path = canonical_root / ".github" / "plugin" / "marketplace.json"
@@ -246,6 +259,12 @@ def load_manifest(path: Path, *, canonical_root: Path | None = None) -> dict[str
     catalog_binding = data.setdefault("catalogBinding", False)
     if not isinstance(catalog_binding, bool):
         raise ValueError(f"{path}: catalogBinding must be a boolean")
+    protected_connectivity = data.setdefault("protectedConnectivity", False)
+    if not isinstance(protected_connectivity, bool):
+        raise ValueError(f"{path}: protectedConnectivity must be a boolean")
+    data["application"] = (
+        None if protected_connectivity else _sibling("template_rendering").load_application(path)
+    )
     in_process_catalog = data.setdefault("inProcessCatalog", False)
     if not isinstance(in_process_catalog, bool):
         raise ValueError(f"{path}: inProcessCatalog must be a boolean")
@@ -747,15 +766,8 @@ def render(
             separators=(",", ":"),
         ),
     }
-    spec = spec_from_file_location("_payload_template_rendering", Path(__file__).with_name("template_rendering.py"))
-    assert spec and spec.loader
-    launcher = module_from_spec(spec)
-    previous_bytecode = sys.dont_write_bytecode
-    try:
-        sys.dont_write_bytecode = True
-        spec.loader.exec_module(launcher)
-    finally:
-        sys.dont_write_bytecode = previous_bytecode
+    launcher = _sibling("template_rendering")
+    values.update(launcher.app_route_values(data))
     rendered: str = launcher.render(
         template, values, data["pythonLauncher"] == "uv",
         bootstrap_uv=data["bootstrapLauncher"] == "uv", catalog_gate=str(data["catalogGate"]),
@@ -778,15 +790,7 @@ def expected_files(manifest: Path, *, canonical_root: Path | None = None) -> dic
             raise ValueError(f"{manifest}: runtime resolver not found: {resolver_path}")
         protected_paths.update((installer_path, resolver_path))
     output = manifest.parent / str(data["outputDir"])
-    spec = spec_from_file_location("_payload_runtime_admission", Path(__file__).with_name("runtime_admission.py"))
-    assert spec and spec.loader
-    toolkit = module_from_spec(spec)
-    previous_bytecode = sys.dont_write_bytecode
-    try:
-        sys.dont_write_bytecode = True
-        spec.loader.exec_module(toolkit)
-    finally:
-        sys.dont_write_bytecode = previous_bytecode
+    toolkit = _sibling("runtime_admission")
     generated: dict[Path, str | bytes] = toolkit.bootstrap_files(manifest, data, canonical_root=root)
     generated.update(toolkit.command_evidence_files(manifest, canonical_root=root))
     commands = data["commands"]

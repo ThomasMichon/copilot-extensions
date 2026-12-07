@@ -154,7 +154,11 @@ def slot_binstubs(
             "    $forwarded = @($args | ForEach-Object { if ($_ -eq '') { '\"\"' } else { $_ } })\n"
             "}\n"
             + ps_removal + ps_prepare
-            + f"& uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
+            + "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            f"    (Get-Variable input -ValueOnly) | & uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
+            "} else {\n"
+            f"    & uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
+            "}\n"
             "exit $LASTEXITCODE\n"
         )
         result[command + ".cmd"] = (

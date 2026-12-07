@@ -2,7 +2,200 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 import re
+from typing import Any
+
+
+APPLICATION_SOURCE_SCHEMA = "copilot-extensions.application-source"
+_APPLICATION_NAME = re.compile(r"^[a-z][a-z0-9-]*$")
+# Mirrors tools/runtime_application_project.py root_binding(); a test keeps them equal.
+_APPLICATION_ROOT_ENVIRONMENTS = {
+    "worktree-manager": "WORKTREE_MANAGER_ROOT",
+    "agent-worktrees": "AGENT_WORKTREES_ROOT",
+    "agent-bridge": "AGENT_BRIDGE_INSTALL_DIR",
+    "agent-mcp": "AGENT_MCP_INSTALL_DIR",
+    "agent-dispatch": "AGENT_DISPATCH_INSTALL_DIR",
+    "agent-dispatch-service": "AGENT_DISPATCH_INSTALL_DIR",
+    "agent-index-engine": "AGENT_INDEX_ENGINE_HOME",
+}
+
+# Legacy payload launchers hand off to the selected new-footprint slot only when
+# ~/.copilot-extensions/install-footprint says exactly "new", no installation
+# context or foreign root is in force, and the slot launcher already exists.
+# Anything unexpected falls through to the unchanged legacy path.
+_APP_ROUTE_POWERSHELL = r"""$_appRoute = ''
+try {
+    $_appTrim = [char[]]@('\', '/')
+    $_appHome = [string]$(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME })
+    $_appHome = $_appHome.TrimEnd($_appTrim)
+    $_appAgentHome = ([string]$env:AGENT_HOME).TrimEnd($_appTrim)
+    if ($_appHome -and -not $env:COPILOT_EXTENSIONS_CONTEXT -and (
+        -not $_appAgentHome -or
+        [StringComparer]::OrdinalIgnoreCase.Equals($_appAgentHome, $_appHome)
+    )) {
+        $_appSuite = Join-Path $_appHome '.copilot-extensions'
+        $_appApps = Join-Path $_appSuite 'apps'
+        $_appRoot = Join-Path $_appApps '<<APP>>'
+        $_appRootEnv = ([string]$env:<<ROOT_ENV>>).TrimEnd($_appTrim)
+        $_appSuiteInfo = [IO.DirectoryInfo]::new($_appSuite)
+        $_appSelectorInfo = [IO.FileInfo]::new((Join-Path $_appSuite 'install-footprint'))
+        $_appMarketplaces = [IO.DirectoryInfo]::new((Join-Path $_appSuite 'marketplaces'))
+        if (
+            (-not $_appRootEnv -or
+                [StringComparer]::OrdinalIgnoreCase.Equals($_appRootEnv, $_appRoot)) -and
+            $_appSuiteInfo.Exists -and
+            -not ($_appSuiteInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $_appSelectorInfo.Exists -and
+            -not ($_appSelectorInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $_appSelectorInfo.Length -le 5 -and
+            ([int]($_appMarketplaces.Attributes)) -eq -1
+        ) {
+            $_appSelector = [Text.Encoding]::ASCII.GetString(
+                [IO.File]::ReadAllBytes($_appSelectorInfo.FullName)
+            )
+            if ($_appSelector -ceq 'new' -or $_appSelector -ceq "new`n" -or
+                $_appSelector -ceq "new`r`n") {
+                $_appVersion = [IO.File]::ReadAllText(
+                    (Join-Path $_appRoot 'current-version')
+                ).Trim()
+                if ($_appVersion -cmatch '^[0-9][0-9A-Za-z._+-]*$') {
+                    $_appCandidate = Join-Path (Join-Path (Join-Path $_appRoot 'versions') $_appVersion) ($_command + '.ps1')
+                    $_appPayload = $_payloadRoot.TrimEnd($_appTrim) + [IO.Path]::DirectorySeparatorChar
+                    $_appPrefix = $_appApps + [IO.Path]::DirectorySeparatorChar
+                    if ([IO.File]::Exists($_appCandidate) -and
+                        -not $_appPayload.StartsWith($_appPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $_appRoute = $_appCandidate
+                    }
+                }
+            }
+        }
+    }
+} catch {
+    $_appRoute = ''
+}
+if ($_appRoute) {
+    if ($env:COPILOT_EXTENSIONS_BOOT_TRACE) {
+        [Console]::Error.WriteLine(
+            "::boot-trace:: plugin=$_plugin phase=app-route t=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) path=$_appRoute"
+        )
+    }
+<<CLEAR_PAYLOAD_ENV>>    $ErrorActionPreference = 'Continue'
+<<INVOKE>>    exit $LASTEXITCODE
+}
+
+"""
+
+_APP_ROUTE_POSIX = r"""_app_route=""
+_app_home="${HOME:-}"
+_app_home="${_app_home%/}"
+_app_agent_home="${AGENT_HOME:-}"
+_app_agent_home="${_app_agent_home%/}"
+_app_suite="$_app_home/.copilot-extensions"
+_app_root="$_app_suite/apps/<<APP>>"
+_app_root_env="${<<ROOT_ENV>>:-}"
+_app_root_env="${_app_root_env%/}"
+_app_selector="$_app_suite/install-footprint"
+if [ -n "$_app_home" ] && [ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ] \
+    && { [ -z "$_app_agent_home" ] || [ "$_app_agent_home" = "$_app_home" ]; } \
+    && { [ -z "$_app_root_env" ] || [ "$_app_root_env" = "$_app_root" ]; } \
+    && [ -d "$_app_suite" ] && [ ! -L "$_app_suite" ] \
+    && [ -f "$_app_selector" ] && [ ! -L "$_app_selector" ] \
+    && [ ! -e "$_app_suite/marketplaces" ] && [ ! -L "$_app_suite/marketplaces" ] \
+    && { printf 'new' | cmp -s - "$_app_selector" \
+        || printf 'new\n' | cmp -s - "$_app_selector" \
+        || printf 'new\r\n' | cmp -s - "$_app_selector"; } 2>/dev/null; then
+    _app_version="$(cat "$_app_root/current-version" 2>/dev/null || true)"
+    _app_version="$(printf '%s' "$_app_version" | tr -d '\r\n')"
+    case "$_app_version" in
+        ""|[!0-9]*|*[!0-9A-Za-z._+-]*) ;;
+        *)
+            _app_candidate="$_app_root/versions/$_app_version/$_command.sh"
+            case "$_payload_root/" in
+                "$_app_suite/apps/"*) ;;
+                *)
+                    if [ -f "$_app_candidate" ] && [ -x "$_app_candidate" ]; then
+                        _app_route="$_app_candidate"
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+fi
+if [ -n "$_app_route" ]; then
+    if [ -n "${COPILOT_EXTENSIONS_BOOT_TRACE:-}" ]; then
+        printf '::boot-trace:: plugin=%s phase=app-route t=%s path=%s\n' \
+            "$_plugin" "$(_boot_trace_ms)" "$_app_route" >&2
+    fi
+<<CLEAR_PAYLOAD_ENV>>    exec "$_app_route" "$@"
+fi
+
+"""
+
+
+def application_root_environment(name: str) -> str:
+    return _APPLICATION_ROOT_ENVIRONMENTS.get(name, name.upper().replace("-", "_") + "_HOME")
+
+
+def load_application(manifest: Path) -> str | None:
+    path = manifest.parent / "application-source.json"
+    if not path.is_file():
+        return None
+    try:
+        source = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: cannot load application source: {exc}") from exc
+    name = source.get("name") if isinstance(source, dict) else None
+    if (
+        not isinstance(source, dict)
+        or source.get("schema") != APPLICATION_SOURCE_SCHEMA
+        or source.get("version") != 1
+        or not isinstance(name, str)
+        or not _APPLICATION_NAME.fullmatch(name)
+    ):
+        raise ValueError(f"{path}: invalid application source")
+    return name
+
+
+def _app_route(data: dict[str, Any], *, powershell: bool) -> str:
+    application = data.get("application")
+    if application is None:
+        return ""
+    payload_env = str(data.get("payloadRootEnv") or "")
+    if powershell:
+        clear = (
+            f"    Remove-Item Env:{payload_env} -ErrorAction SilentlyContinue\n"
+            if payload_env else ""
+        )
+        invoke = (
+            "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            "        (Get-Variable input -ValueOnly) | & $_appRoute @args\n"
+            "    } else {\n"
+            "        & $_appRoute @args\n"
+            "    }\n"
+            if data.get("powershellPipelineInput")
+            else "    & $_appRoute @args\n"
+        )
+        block = _APP_ROUTE_POWERSHELL
+    else:
+        clear = f"    unset {payload_env}\n" if payload_env else ""
+        invoke = ""
+        block = _APP_ROUTE_POSIX
+    return (
+        block.replace("<<APP>>", application)
+        .replace("<<ROOT_ENV>>", application_root_environment(application))
+        .replace("<<CLEAR_PAYLOAD_ENV>>", clear)
+        .replace("<<INVOKE>>", invoke)
+    )
+
+
+def app_route_values(data: dict[str, Any]) -> dict[str, str]:
+    """Return the legacy launcher hand-off blocks for a declared application."""
+    return {
+        "APP_ROUTE_POWERSHELL": _app_route(data, powershell=True),
+        "APP_ROUTE_POSIX": _app_route(data, powershell=False),
+    }
 
 
 def template_values(uv: bool) -> dict[str, str]:

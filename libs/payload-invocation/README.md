@@ -128,6 +128,26 @@ caller's working directory before a delegating shim leaves the payload.
 The payload dispatcher uses that value to resolve relative path arguments
 without keeping its child process in a replaceable directory. Each invocation
 overwrites inherited values; dispatchers should consume it before further calls.
+
+A payload that ships an `application-source.json` beside its manifest
+(`schema: copilot-extensions.application-source`, `version: 1`, `name: <app>`)
+gets a new-footprint hand-off in its generated shims and dispatchers. The
+legacy launcher runs the selected
+`~/.copilot-extensions/apps/<app>/versions/<current-version>/<command>` slot
+launcher instead of its own runtime only when all of these hold:
+`~/.copilot-extensions/install-footprint` is a regular file whose bytes are
+exactly `new` (optionally followed by `\n` or `\r\n`); no
+`COPILOT_EXTENSIONS_CONTEXT` is set; `AGENT_HOME` and the app's root variable
+are unset or name the default home and app root; no
+`~/.copilot-extensions/marketplaces` exists; the payload itself is not already
+under `apps/`; and the slot launcher exists. Any other state, including a
+read error, falls through to the unchanged legacy path, so removing the
+selector file rolls launchers back. The hand-off clears `payloadRootEnv`,
+preserves arguments and exit status, and forwards PowerShell object input
+when `powershellPipelineInput` is set. `protectedConnectivity: true` opts a
+payload out of the hand-off; `agent-ssh` uses it so SSH access never depends
+on a footprint migration.
+
 `provisionMode` defaults to `snapshot`, where first use stamps the owning
 payload and provisions through its published snapshot. A self-staging installer
 may select `direct`; the payload shim then invokes that same installer with
