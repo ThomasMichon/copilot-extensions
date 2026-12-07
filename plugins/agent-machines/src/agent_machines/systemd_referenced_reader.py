@@ -91,6 +91,12 @@ async def _observe(
     bus: MessageBus, bus_path: Path, uid: int, names: tuple[str, ...],
 ) -> ReferencedManagerObservation:
     before = await reader._observe(bus, bus_path, uid, names)
+    return await _observe_units(bus, before, names)
+
+
+async def _observe_units(
+    bus: MessageBus, before: reader.ManagerObservation, names: tuple[str, ...],
+) -> ReferencedManagerObservation:
     owner = before.manager_owner
     # RefUnit may load a disappeared unit; this API deliberately owns that effect.
     for name in names:

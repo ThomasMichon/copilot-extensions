@@ -1,0 +1,9 @@
+{
+  "comment": "Add an unwired, explicit systemd reload-and-read boundary with completed-cycle observation and submitted-effect error status.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
