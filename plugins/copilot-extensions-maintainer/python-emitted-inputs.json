@@ -1,293 +1,57 @@
 {
-  "version": 1,
-  "members": [
-    {
-      "path": "plugins/copilot-extensions-maintainer/scripts/copilot-mention-guard.py",
-      "sha256": [
-        "3df235c87903602d6b6d24bcd037d3d860df56e94e7de468a8a731cd25ba08c2",
-        "3e234ed8c3a50b3f41311a94806e05ccc701cf241b10c38a88caca6e55eb28a5"
-      ],
-      "structure": "1e8317ae095a0f413b6a720b202721c428e43175247bba880bcb19246fff2a09"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/scripts/pretool_killswitch.py",
-      "sha256": [
-        "248f2947d97e2bfeb50900c60ec09ad3f6828e3b183e028ee7367a141b092199",
-        "0ea122a558bb17cbfec0ab4d1fd511f143a6ef59af5badc07679d531f108cad3"
-      ],
-      "structure": "b3fc00c556dc6a1f140bb05972704fb91ad7876972dd1cc7c1c4a9fbbd4cdd06"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/scripts/reviewer_source.py",
-      "sha256": [
-        "e98f0b61c887e2c54d2cc2d4ac2b645cd05832c1f5266ac73cf433538c2fee33",
-        "ed9e556a9fd94307b78c7212ee490e47d333afa0bb16b0069815458f3e8cdc3a"
-      ],
-      "structure": "c5f20e9a1dfaf0bcf1c36d3aa24f82ef415272be3bb1a8cf81b6015a39809eb3"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_charter_split.py",
-      "sha256": [
-        "5fc0c23154c35d4120eeba2f605f41506b8abb2647fcef445e971d7425236cc9",
-        "b5bc139ab4aeecf5cf824e5d8957d105ac6855278627e490b17e415786af5b85"
-      ],
-      "structure": "669daaf9368ca1503f8eaeb14d0510676e4d3342757c622e73495a484f8435af"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_contribution_boundary_hook.py",
-      "sha256": [
-        "c0dac28f6e7c0b88ef72146f6f5cb0341e289ba4313f829c467ab9cedef618f4",
-        "e7e7a05938bf2333c8d1eac40790d281429c740afb4d5538079ccfa095f80d6f"
-      ],
-      "structure": "0d3f462f03af4bbf4141fa59bad6e48aa8b7198aa54c65c956ef0e53d1a2a77a"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_contribution_boundary_projection.py",
-      "sha256": [
-        "2212a2b489fa98369fb99eb5f80e08433767608989d072a765350bdda53c1024",
-        "09be04a81a9b07de717bbc804570b4497ec2f0c5ef8a3c388b14babbe0bd6dbf"
-      ],
-      "structure": "55e7d2e3106b7142b30fef6da13f96f1ca6f6592036f87baca29503f85a7afb2"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "sha256": [
-        "36d5832f2c0cc481dd4cbf8598ae8db9c63d24c4e68e419cf8a91d52f2607b45",
-        "0d70bc5095b5513e4d3677dbd752878c77b1088f32e704bb741898b4970d4b97"
-      ],
-      "structure": "60c90253c3fe34d496c10854ca4d769e1ec68bba97e543865e8f0c999fcca2da"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_cross_repo_debug_tracking_projection.py",
-      "sha256": [
-        "277cad4fedfed4d296bdcb3460b4d3d1677392606ff4f803a4401ece6d02ce21",
-        "419e9671981c214ee25765962f91a606468c081334041f4feca7be80ffe38ad2"
-      ],
-      "structure": "f40d924293693bea4c79d353a3673a2507fc5a310e2c7aff6bb0a4d5167d681e"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_evidence.py",
-      "sha256": [
-        "d4c6904826c7b1bca299b9f080ac235531ad77ea91802de02f287c7018bb84d0",
-        "71a9d282b2379e6555a95fc17d702ee35e30c5f604a1d071e2f98b08161806b2"
-      ],
-      "structure": "b1c8cbd25157fa27bd76deba0f0e7ccf236486db7acf7697c0d06af6bdc90ad9"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_native.py",
-      "sha256": [
-        "44e29de624ef6548ef5bba700abcb99d9810dbf5f373243d29d93d4865102a5a",
-        "ee33a5bb5b8ad79011a0b3ddd0e90c1c49fff6920b52fee76fe6800974268380"
-      ],
-      "structure": "13301306445f653dcf5f1b8fa7c3eb68f647683234bbd476da002f30c95cef96"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_policy.py",
-      "sha256": [
-        "7b4c3e06eb383ef2899fb405adeb8219f0af2dbc5a0363a13edf16e0b8d0f428",
-        "5c9e8e3686b9c79e9106f66cef834d4ad27cf3f0a36ffe41a7cc3af28ebed044"
-      ],
-      "structure": "2759bb34fe0144d2829866e892d662f93323eecbd08b421639458a2c83ca94af"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_workflow.py",
-      "sha256": [
-        "76fa6f21273bfba45e4d49927dee91280961fdd7cb8cea5c93c5e5330786de19",
-        "cd0ff850e326caabf740c401bb7d68e4a44eebcd0e87037a5a55112fd3bc25ca"
-      ],
-      "structure": "9f6e2928121978240e48ea9e9072ed5afa0db0993e9b7a5bb7f7fbd0cba934a8"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_writer.py",
-      "sha256": [
-        "cd0ada2aa29efd7a25ee46dce82e5057d32abf7977b50cc99ba94d7e4e57dba9",
-        "6ec8641b9c5d469a61609f34517f7dbeae31c562c46ec572f4a70d03e1f218c0"
-      ],
-      "structure": "e30c2f6494eeaf55c8fa0587352bb9f44bc3ee445c6e8737bbd53397bcab85cc"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_related_provenance.py",
-      "sha256": [
-        "89f7d34172518837bcbea6de11d4ad7176ceb2c90f7e29d5980c06f2e25eb26b",
-        "4a4875c010c94ac67fa3dd43da928690dfb4278350f0e7a2b7732c00d9ec7729"
-      ],
-      "structure": "2ae47015bf8c06a079c197011aa96b01b1833d87922cd5411d0d5072f8178ea0"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_reviewer_source.py",
-      "sha256": [
-        "e81acc9a6e4e8b5145ea0dda9f264d53bd889ed575b3a6fb6af092433229ce89",
-        "7657dfdedac50d21bfbfa7e0c4e9a5a172fd9b5ce76b15a832f9a38be5b7e993"
-      ],
-      "structure": "4fddf6e55ce0682a319f0955a5c72a47e7809d612ae669f03af093ac7e98223c"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_session_context_declarations.py",
-      "sha256": [
-        "34d8a25b7dbda7e6653b2d1820d19ba23f87c36ed7668303e15d60d9becb7fdb",
-        "5b5dd647f45f6fefba42bff725ea940486c0892f7216ec8d419dcd2df1fd9031"
-      ],
-      "structure": "ba5c85fe837602b3a1b16a12fe7190057b5a5851975c2239839aa1de7f0de1cd"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
-      "sha256": [
-        "a85ee1ef68b6f7b1210acbee5940770a5ac11f1b440dddd112acd46d2e44dff5",
-        "d01ec22a319b1a481aacb63bd11d534b775025d3ca82014674e01ccb8c4960dd"
-      ],
-      "structure": "9eac3a8d9b261295cf1e6b5e32749d36c78ed15fab8e3e2ad991a970617fef43"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_validate_and_promote_projection.py",
-      "sha256": [
-        "2444eec50bde3dcb90d423c322cd736223f5e3a9fdba05ce59887d64951d8ae7",
-        "e2fe2733b6ae8aaa827325970808cdc76de05c0cf7113bbadcaea54afed754e6"
-      ],
-      "structure": "a68cede5dc4abb511779ce42707fcbfad9ca566989695ccba09d94bf94840705"
-    }
-  ],
-  "assets": [
-    {
-      "path": "plugins/copilot-extensions-maintainer/hooks.json",
-      "sha256": [
-        "dce8d2ecef1b750b635de5601c3c9f536621a12fdea079a005c95f6aae04b4c7",
-        "aca03a2e43ca6ff02566902051a5cc8109f6f256cef557b40c2a1c3714f11010"
-      ],
-      "structure": [
-        "dce8d2ecef1b750b635de5601c3c9f536621a12fdea079a005c95f6aae04b4c7",
-        "aca03a2e43ca6ff02566902051a5cc8109f6f256cef557b40c2a1c3714f11010"
-      ]
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/scripts/copilot-mention-guard.ps1",
-      "sha256": [
-        "a5b5745fe10af67534e302580ce9fe3e09db46f3a223930a321ab6483d968b2e",
-        "2332147bea6965d39f76d72f4bd41e1ecc83cb51a294f378e750d2c790f8519d"
-      ],
-      "structure": [
-        "a5b5745fe10af67534e302580ce9fe3e09db46f3a223930a321ab6483d968b2e",
-        "2332147bea6965d39f76d72f4bd41e1ecc83cb51a294f378e750d2c790f8519d"
-      ]
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/scripts/copilot-mention-guard.sh",
-      "sha256": [
-        "ee911bdfbd490c207caf70e749f53c64d9fd07ace289818e4bfadd672067759b",
-        "69b4c5051c2efc4378f98fd3b6164e2efffe1d694ff1b8952dd236fc31802580"
-      ],
-      "structure": [
-        "ee911bdfbd490c207caf70e749f53c64d9fd07ace289818e4bfadd672067759b",
-        "69b4c5051c2efc4378f98fd3b6164e2efffe1d694ff1b8952dd236fc31802580"
-      ]
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/scripts/emit-contribution-boundary.ps1",
-      "sha256": [
-        "17396db714771192e6875bc21331d4434ad55a9313b7372fd923a87d864ac8eb",
-        "000e1a2a06df402bc14ef6b826c0a5db4219019690f97a4593745dfdbcfe922a"
-      ],
-      "structure": [
-        "17396db714771192e6875bc21331d4434ad55a9313b7372fd923a87d864ac8eb",
-        "000e1a2a06df402bc14ef6b826c0a5db4219019690f97a4593745dfdbcfe922a"
-      ]
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/scripts/emit-contribution-boundary.sh",
-      "sha256": [
-        "542fd93686f91c743bd632d343d772a8028d544ec678144a449bebdad242555e",
-        "62ae98d81ac5c5a7b6a3d46d4ec52e52e04da06ea05afdbc009f73eb769804d1"
-      ],
-      "structure": [
-        "542fd93686f91c743bd632d343d772a8028d544ec678144a449bebdad242555e",
-        "62ae98d81ac5c5a7b6a3d46d4ec52e52e04da06ea05afdbc009f73eb769804d1"
-      ]
-    }
-  ],
+  "version": 2,
   "programs": [
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
       "function": "test_git_timeout_reaps_the_actual_child",
       "selector": "python-c",
       "index": 0,
-      "expression": "61c7dfffcc054302839657870c78a1a1d33b8bfde3bfb200bb173e9e9483d836",
       "origins": {},
       "transport": "unicode-python-c",
       "role": "git-timeout",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          695,
-          24,
-          695,
-          77
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
       "function": "test_hook_exits_with_blocked_file_reader",
       "selector": "assignment:wrapper",
       "index": 0,
-      "expression": "8fa0616875d51b6350fd77f061aea6a16beb7dfc075e9bae4e346671765b5c07",
       "origins": {},
       "transport": "unicode-python-c",
       "role": "blocked-reader",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          1272,
-          8,
-          1272,
-          52
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_run_contained_returns_child_exit_code_and_preserves_output",
       "selector": "python-c",
       "index": 0,
-      "expression": "8f0302ac51e8ac82c7bf6d0d124587737884627dcd2d38dd32b01d0c50ed210c",
       "origins": {},
       "transport": "unicode-python-c",
       "role": "exit-seven",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          96,
-          8,
-          96,
-          79
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_timeout_reaps_recursive_descendant",
       "selector": "assignment:script",
       "index": 0,
-      "expression": "38850e7bc775a5d08d00a4ef56ef14fa809f09c79354820cd505d6420b150836",
       "origins": {
         "pid_file": "tmp_path / 'descendant.pid'"
       },
       "transport": "unicode-python-c",
       "role": "recursive-parent",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          117,
-          8,
-          117,
-          38
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_timeout_reaps_descendant_requesting_detachment",
       "selector": "assignment:script",
       "index": 0,
-      "expression": "3d09ea4893a641da68ef1c38a61b7028880e244f3d2d2c1c7ce5269b2f658678",
       "origins": {
         "pid_file": "tmp_path / 'detached-descendant.pid'",
         "procutil_src": "REPO / 'libs' / 'agent-procutil' / 'src'"
@@ -295,137 +59,81 @@
       "transport": "unicode-python-c",
       "role": "detached-parent",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          153,
-          8,
-          153,
-          38
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_temp_budget_stops_tree",
       "selector": "assignment:script",
       "index": 0,
-      "expression": "0ed9e5c024dca3ec75f790bf57853e1b704ec7eaad7ad73263fc816ed72d71ba",
       "origins": {},
       "transport": "unicode-python-c",
       "role": "temp-budget",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          183,
-          8,
-          183,
-          38
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_process_budget_stops_tree",
       "selector": "assignment:script",
       "index": 0,
-      "expression": "3f506db24f1488335a8f54fdd2a7e3c56f391d7c71b7069ca688322ed07f7b93",
       "origins": {},
       "transport": "unicode-python-c",
       "role": "process-budget",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          208,
-          8,
-          208,
-          38
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_memory_budget_stops_tree",
       "selector": "assignment:script",
       "index": 0,
-      "expression": "800b518b8cbcea5717cd7971a7890beeb87e074e7c4edd2f661b10f3b96d22bd",
       "origins": {},
       "transport": "unicode-python-c",
       "role": "memory-budget",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          228,
-          8,
-          228,
-          38
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_injected_pytest_policy_loads_and_enforces_declarations",
       "selector": "write-text",
       "index": 0,
-      "expression": "e278e0791a23a24b2f571173ad55301178c7223a2088177e4f02992c8856b774",
       "origins": {},
       "transport": "windows-write-text-utf8-epoch",
       "role": "invalid-policy-epoch",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          260,
-          4,
-          266,
-          5
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_injected_pytest_policy_loads_and_enforces_declarations",
       "selector": "write-text",
       "index": 1,
-      "expression": "ae6cf9bcf9490ce32dcfb748e6675cdcc130cfbc9ce3325e7fbe5e7589840b19",
       "origins": {},
       "transport": "windows-write-text-utf8-epoch",
       "role": "valid-policy-epoch",
       "classification": "portable-parameterized-source-not-native-input",
-      "sites": [
-        [
-          286,
-          4,
-          291,
-          5
-        ]
-      ]
+      "sites": 1
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_timeout_reaps_recursive_descendant",
       "selector": "nested:script",
       "index": 0,
-      "expression": "38850e7bc775a5d08d00a4ef56ef14fa809f09c79354820cd505d6420b150836",
       "origins": {
         "pid_file": "tmp_path / 'descendant.pid'"
       },
       "transport": "nested-parent-constant",
       "role": "nested-recursive",
       "classification": "static-parent-constant-relation-only",
-      "sites": [
-        [
-          117,
-          8,
-          117,
-          38
-        ]
-      ]
+      "sites": 0
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_timeout_reaps_descendant_requesting_detachment",
       "selector": "nested:script",
       "index": 0,
-      "expression": "3d09ea4893a641da68ef1c38a61b7028880e244f3d2d2c1c7ce5269b2f658678",
       "origins": {
         "pid_file": "tmp_path / 'detached-descendant.pid'",
         "procutil_src": "REPO / 'libs' / 'agent-procutil' / 'src'"
@@ -433,553 +141,215 @@
       "transport": "nested-parent-constant",
       "role": "nested-detached",
       "classification": "static-parent-constant-relation-only",
-      "sites": [
-        [
-          153,
-          8,
-          153,
-          38
-        ]
-      ]
+      "sites": 0
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
       "function": "test_process_budget_stops_tree",
       "selector": "nested:script",
       "index": 0,
-      "expression": "3f506db24f1488335a8f54fdd2a7e3c56f391d7c71b7069ca688322ed07f7b93",
       "origins": {},
       "transport": "nested-parent-constant",
       "role": "nested-process",
       "classification": "static-parent-constant-relation-only",
-      "sites": [
-        [
-          208,
-          8,
-          208,
-          38
-        ]
-      ]
+      "sites": 0
     },
     {
       "path": "plugins/copilot-extensions-maintainer/scripts/emit-contribution-boundary.sh",
       "function": "quoted-heredoc",
       "selector": "quoted-heredoc",
       "index": 0,
-      "expression": "9802b8542fca3ade6e0f3959203089e75b366e57734fd83ecac84985574b41eb",
       "origins": {},
       "transport": "quoted-shell-utf8",
       "role": "quoted-shell",
       "classification": "static-shell-body-unobserved",
-      "sites": []
+      "sites": 0
     }
   ],
   "data_writes": [
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_enable_harness",
-      "site": [
-        104,
-        4,
-        106,
-        26
-      ],
-      "structure": "475fe8d228d3873dd9f5803eda70cb976134e46ec073c050a00bf868ded316b9"
+      "function": "_enable_harness"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_body_file_with_mention_is_denied",
-      "site": [
-        164,
-        4,
-        164,
-        81
-      ],
-      "structure": "a7d28bfd035220bf2e91a730335f7c4e6efa602d313647ab4469fb3b43e1b0c6"
+      "function": "test_body_file_with_mention_is_denied"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_body_file_equals_form_with_mention_is_denied",
-      "site": [
-        175,
-        4,
-        175,
-        81
-      ],
-      "structure": "a7d28bfd035220bf2e91a730335f7c4e6efa602d313647ab4469fb3b43e1b0c6"
+      "function": "test_body_file_equals_form_with_mention_is_denied"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_api_input_file_with_mention_is_denied",
-      "site": [
-        250,
-        4,
-        250,
-        71
-      ],
-      "structure": "8331083521dc06f889c3ea1cf6b71b8663d3328678f17f0e13020f517c2a35c4"
+      "function": "test_api_input_file_with_mention_is_denied"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_api_input_file_without_mention_is_allowed",
-      "site": [
-        258,
-        4,
-        258,
-        75
-      ],
-      "structure": "cedb00f6fd1baab5ccfd253ab6efc9ce2671c261c5510183216a0dba75e59c50"
+      "function": "test_api_input_file_without_mention_is_allowed"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_api_input_equals_form_with_mention_is_denied",
-      "site": [
-        266,
-        4,
-        266,
-        71
-      ],
-      "structure": "8331083521dc06f889c3ea1cf6b71b8663d3328678f17f0e13020f517c2a35c4"
+      "function": "test_api_input_equals_form_with_mention_is_denied"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_api_input_unparseable_json_is_denied_fail_closed",
-      "site": [
-        280,
-        4,
-        280,
-        58
-      ],
-      "structure": "0088763a6f0dbc4c1dd6d182338cec52cdd895474c8a874ca1591b6a19c17b23"
+      "function": "test_api_input_unparseable_json_is_denied_fail_closed"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_readable_body_file_is_still_scanned_normally",
-      "site": [
-        356,
-        4,
-        356,
-        67
-      ],
-      "structure": "d031408425197c2866cdf3daf1baaaf5fb96d3755a1e75dde7b6a2a31586eeb9"
+      "function": "test_readable_body_file_is_still_scanned_normally"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_oversized_body_file_is_denied_fail_closed",
-      "site": [
-        370,
-        4,
-        370,
-        51
-      ],
-      "structure": "21d1963a38b9631d03f4a6e70f5b38a266b707ee7da22c5fb829ff9b0b881175"
+      "function": "test_oversized_body_file_is_denied_fail_closed"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_api_long_field_form_file_ref_is_scanned",
-      "site": [
-        392,
-        4,
-        392,
-        61
-      ],
-      "structure": "fb412d154ea0e172d502c6510a404242a706566938d9b787914002eb928ec23a"
+      "function": "test_api_long_field_form_file_ref_is_scanned"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_target_repo_survives_a_git_suffix",
-      "site": [
-        438,
-        4,
-        441,
-        5
-      ],
-      "structure": "701a5f3d94b4b17a6189afe5dfda5b4da83a07a11eb69f3ee114188a227755de"
+      "function": "test_target_repo_survives_a_git_suffix"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_target_repo_allows_a_dot_in_the_repo_name",
-      "site": [
-        450,
-        4,
-        453,
-        5
-      ],
-      "structure": "8841ec469af1abbbbd216af2d7fc3094381b3a88990c3d35012b6e432d8f813a"
+      "function": "test_target_repo_allows_a_dot_in_the_repo_name"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_local_relevance_preserves_file_input_without_literal_mention",
-      "site": [
-        752,
-        4,
-        752,
-        56
-      ],
-      "structure": "d13593d5b8d9c004a3d9237cede02e9598768e68d09b2518f88408a19f4d23b5"
+      "function": "test_local_relevance_preserves_file_input_without_literal_mention"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        783,
-        4,
-        783,
-        77
-      ],
-      "structure": "2d2568543704167893a9d6359cd69276f80896b95032921c496918de5233de95"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        784,
-        4,
-        784,
-        77
-      ],
-      "structure": "e6f32ead382a71a523ed497a4fc621eddd955e999c39f93257c210919fa4f93a"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        785,
-        4,
-        785,
-        91
-      ],
-      "structure": "ddf2985512c532dc816c643e95e1277f8613673a1de14e77476fbb5c84091428"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        786,
-        4,
-        786,
-        91
-      ],
-      "structure": "e9a40541dd947351828c86291e987de134b3316cc961a0263eb2e3aabbb7b88b"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        787,
-        4,
-        787,
-        64
-      ],
-      "structure": "cda355cafa5fc70a9b7fc602b711a1e30adfab6ce906d7eb4e1ef47eb38dc123"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        788,
-        4,
-        788,
-        74
-      ],
-      "structure": "a2d10c02a2eb9c91a6a329492daf3641bd585de7b5dd18d1e46819b38f5d62e0"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        789,
-        4,
-        789,
-        62
-      ],
-      "structure": "97a82089707f55c5114ca251fb94b6a0d669380915c85ba5116eafcde6e36062"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace",
-      "site": [
-        790,
-        4,
-        790,
-        58
-      ],
-      "structure": "1620f4f6769444a973439fff5949b509c6a65b976510bac0b60647a9ce155ac1"
+      "function": "_guarded_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_legacy_bash_plugin",
-      "site": [
-        999,
-        4,
-        999,
-        58
-      ],
-      "structure": "d67ac1b03d97a1b0c5c96587e7ebb1deea26236fda12e971463e59becd3bd3f9"
+      "function": "_legacy_bash_plugin"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_native_bash_hook_kills_and_reaps_a_stalled_git",
-      "site": [
-        1013,
-        4,
-        1016,
-        5
-      ],
-      "structure": "0ccdabc4576b409f8166dea68eed676dd0cd016c2627c183ac330c1a584d36fc"
+      "function": "test_native_bash_hook_kills_and_reaps_a_stalled_git"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_native_bash_hook_kills_and_reaps_a_stalled_git",
-      "site": [
-        1019,
-        4,
-        1026,
-        5
-      ],
-      "structure": "996204c93db8b1f5199eb57c022ed9c9a5af23662817a8939593b207b037a358"
+      "function": "test_native_bash_hook_kills_and_reaps_a_stalled_git"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_windows_wrapper_module_attribution",
-      "site": [
-        1105,
-        4,
-        1105,
-        59
-      ],
-      "structure": "f7586c07b62e24e452a3ac1d1465e09f9151a6dacc55b3dadac7e08fe8fd20a4"
+      "function": "test_windows_wrapper_module_attribution"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_windows_wrapper_preserves_policy_and_failure_contract",
-      "site": [
-        1194,
-        4,
-        1198,
-        5
-      ],
-      "structure": "eb33b874767c9f1765fb7437605c940d291044b496e944cfcc077886b23afd14"
+      "function": "test_windows_wrapper_preserves_policy_and_failure_contract"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_active_killswitch_returns_before_reading_input",
-      "site": [
-        1306,
-        4,
-        1306,
-        58
-      ],
-      "structure": "0323fd78bd2a7504564a10f542b2ccfd6767f5f49c70acc4b64beb118a02e744"
+      "function": "test_active_killswitch_returns_before_reading_input"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_only_project_adopters_reach_repository_policy",
-      "site": [
-        1337,
-        4,
-        1337,
-        110
-      ],
-      "structure": "12870c10d186ef6ef4d6bbee183acb136e8d5ed4281247c162213a06cc8870ef"
+      "function": "test_only_project_adopters_reach_repository_policy"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_python_shims",
-      "site": [
-        84,
-        8,
-        84,
-        106
-      ],
-      "structure": "40c0352a2fb96a335e47de314dfcc6d898f824d38e236e577b09ceaf587aec1b"
+      "function": "_python_shims"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_python_shims",
-      "site": [
-        86,
-        8,
-        87,
-        78
-      ],
-      "structure": "5f9ce70cec7a066194612a0107823339258744a9b6ac5b25047c31ee0117c153"
+      "function": "_python_shims"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_run_native",
-      "site": [
-        810,
-        8,
-        810,
-        84
-      ],
-      "structure": "230cd5474094a8f68c41fe3df91a16bf67d3ca7961139ec750ac8afe82100bcb"
+      "function": "_run_native"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_hot_killswitch_restores_mention_guard",
-      "site": [
-        1296,
-        8,
-        1296,
-        74
-      ],
-      "structure": "28fa5ac54160039cf335eea3010505e858a9587dcc2b5c6bf8c32906da0d11c0"
+      "function": "test_hot_killswitch_restores_mention_guard"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_only_project_adopters_reach_repository_policy",
-      "site": [
-        1332,
-        8,
-        1333,
-        92
-      ],
-      "structure": "cb56128a893061464f77d40ba8f8c9052ce65e735e5143d62edd821ef029ad24"
+      "function": "test_only_project_adopters_reach_repository_policy"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard",
-      "site": [
-        1388,
-        8,
-        1389,
-        82
-      ],
-      "structure": "3052210dbe4901ba86f518008c6b568c9eb8ae86e8dccc8ea59e1441e92aeb50"
+      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard",
-      "site": [
-        1390,
-        8,
-        1391,
-        86
-      ],
-      "structure": "72a7c6477d482381c5e66a5f22830039743bfd9658f282d3f6a84d9fe8bee275"
+      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard",
-      "site": [
-        1393,
-        8,
-        1394,
-        68
-      ],
-      "structure": "7fc6790bd716f0cbd409be0263e36ace74b8b33d2d4e6bd468b14af5408a08dc"
+      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard",
-      "site": [
-        1395,
-        8,
-        1396,
-        93
-      ],
-      "structure": "2157d6ab76d21be1bdb54afc95f7111c3e970de13bf782760009d0a1ef1c3e87"
+      "function": "test_shipped_wrapper_fails_open_on_unavailable_guard"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_relative_body_reads_use_resolved_workspace",
-      "site": [
-        1469,
-        8,
-        1469,
-        67
-      ],
-      "structure": "a7fddb122132ab776a79d247fdece1d10d61bc46f6d899d0500b8329296b6fc2"
+      "function": "test_relative_body_reads_use_resolved_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_relative_body_reads_use_resolved_workspace",
-      "site": [
-        1470,
-        8,
-        1470,
-        90
-      ],
-      "structure": "686cb78f1f5c0055cbd6a8bf6aa3c86f67d3fe4041730e9950c75b5092b77fc8"
+      "function": "test_relative_body_reads_use_resolved_workspace"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_windows_wrapper_preserves_policy_and_failure_contract",
-      "site": [
-        1205,
-        12,
-        1207,
-        13
-      ],
-      "structure": "a15100626b13461b6aecd54bef8181eedd9af9ce21778d276403441723079ec5"
+      "function": "test_windows_wrapper_preserves_policy_and_failure_contract"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_only_project_adopters_reach_repository_policy",
-      "site": [
-        1326,
-        8,
-        1326,
-        108
-      ],
-      "structure": "e23b9a5cc4b10d77041e26da5c6c687a4dd16fd4cd5db32b4190910ff82750eb"
+      "function": "test_only_project_adopters_reach_repository_policy"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_windows_wrapper_preserves_policy_and_failure_contract",
-      "site": [
-        1210,
-        12,
-        1212,
-        13
-      ],
-      "structure": "5509ed55f97e4f79d4ebfdd31e2bffdedb08c2e7b63ab7c910dcf44eb56f6ff4"
+      "function": "test_windows_wrapper_preserves_policy_and_failure_contract"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_only_project_adopters_reach_repository_policy",
-      "site": [
-        1328,
-        8,
-        1328,
-        104
-      ],
-      "structure": "386edba139ce15bcabff9b604378e7fe489fe0a79fb3153192a43afac0c2311c"
+      "function": "test_only_project_adopters_reach_repository_policy"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_only_project_adopters_reach_repository_policy",
-      "site": [
-        1330,
-        8,
-        1330,
-        32
-      ],
-      "structure": "3580ad4b278940382cd2074bd4be3814ab03f602de0e9ebfe3b273abc542fe37"
+      "function": "test_only_project_adopters_reach_repository_policy"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_workflow.py",
-      "function": "test_configuration_changes_cannot_silently_authorize_a_writer",
-      "site": [
-        134,
-        4,
-        134,
-        74
-      ],
-      "structure": "692d2ba2a3f62fe06041c1c81fcd82ff7cffc2bfaa69816fabdc765825d15fcf"
+      "function": "test_configuration_changes_cannot_silently_authorize_a_writer"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_reviewer_source.py",
-      "function": "_policy",
-      "site": [
-        24,
-        4,
-        24,
-        61
-      ],
-      "structure": "0956346e99f14cc40c9fca044923e236aa91ee1aca67fd5fbbce331e99ea2496"
+      "function": "_policy"
     }
   ]
 }
