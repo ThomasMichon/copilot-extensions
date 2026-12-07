@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 from collections.abc import Mapping
+from types import ModuleType
 from typing import Any, cast
 
 from configuration_context import context_from_owner, delivered_context, read_owner_context, ready_owner_prefix
@@ -15,6 +17,63 @@ from . import _peer_launch as _peer_launch
 from .invocation import CACHE_MAINTENANCE_FIELD, CACHE_TARGET_FIELDS
 
 FIELDS = {"vault", "group", "enabled", CACHE_MAINTENANCE_FIELD, *CACHE_TARGET_FIELDS}
+
+_ResolverSignature = tuple[tuple[str, int, int, int, int], ...]
+_resolvers: dict[Path, tuple[_ResolverSignature, ModuleType]] = {}
+_resolver_state_lock = threading.Lock()
+_resolver_load_lock = threading.Lock()
+
+
+def _reset_resolver_locks() -> None:
+    global _resolver_state_lock, _resolver_load_lock
+    _resolver_state_lock = threading.Lock()
+    _resolver_load_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_resolver_locks)
+
+
+def _resolver_signature(path: Path) -> _ResolverSignature:
+    """Metadata-only fingerprint of the SDK source closure; reads no file bytes."""
+    return tuple(
+        (source.name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        for source in sorted(path.parent.glob("versioned_runtime*.py"))
+        for info in (source.stat(),)
+    )
+
+
+def _retained_resolver(key: Path, signature: _ResolverSignature) -> ModuleType | None:
+    with _resolver_state_lock:
+        retained = _resolvers.get(key)
+    if retained is not None and retained[0] == signature:
+        return retained[1]
+    return None
+
+
+def _configuration_resolver(path: Path) -> ModuleType:
+    """Reuse one loaded runtime SDK while its source closure is unchanged.
+
+    Every load executes a fresh module that registers a process-lifetime
+    at-fork callback, so loading it per resolution retains each copy for the
+    life of the resident service. Warm hits stat the closure outside any
+    lock; only a miss loads, once, behind the separate load lock.
+    """
+    key = path.absolute()
+    current = _resolver_signature(path)
+    resolver = _retained_resolver(key, current)
+    if resolver is not None:
+        return resolver
+    with _resolver_load_lock:
+        current = _resolver_signature(path)
+        resolver = _retained_resolver(key, current)
+        if resolver is not None:
+            return resolver
+        resolver = _peer_launch._load_primitive(path, "_vault_configuration_runtime")
+        if _resolver_signature(path) == current:
+            with _resolver_state_lock:
+                _resolvers[key] = (current, resolver)
+        return resolver
 
 
 def service_configuration_root(cwd: str | None = None) -> str:
@@ -108,7 +167,7 @@ def _legacy_report(root: Path) -> dict[str, object] | None:
         from configuration_context.readiness import qualify_resolver
 
         qualify_resolver(path, "agent-vault", "agent_vault")
-        resolver = _peer_launch._load_primitive(path, "_vault_configuration_runtime")
+        resolver = _configuration_resolver(path)
         prefix = ready_owner_prefix(peer, "agent_worktrees", resolver=resolver.resolve_python)
     else:
         from agent_procutil.owned_process import run_caller_owned

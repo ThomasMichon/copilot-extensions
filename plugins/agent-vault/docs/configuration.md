@@ -280,6 +280,9 @@ selected interpreter's retained `.runtime-bootstrap` SDK or the installer's
 deployed read-only `bin/resolve-runtime.*` helper when no SDK is retained.
 For application-style slots, the retained SDK is beside the `.venv`, not inside it.
 They do not require a source-checkout or payload-relative scripts directory.
+A long-running reader loads that SDK once and reuses it while the
+`versioned_runtime*.py` files keep the same name, device, inode, size and
+modification time; a replaced or edited file reloads on the next resolution.
 The same completion-gated owner lookup therefore applies to payload activation
 and provisioned readiness/client reads.
 Reader failures retain their exception class and up to four function/line
