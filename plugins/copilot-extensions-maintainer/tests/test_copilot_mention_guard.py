@@ -1203,6 +1203,36 @@ def test_extension_preserves_policy_and_killswitch_contract(tmp_path: Path, case
     assert not marker.exists()
 
 
+def test_extension_preserves_windows_rooted_and_drive_relative_paths() -> None:
+    node = _node_executable()
+    module_url = (EXTENSION_DIR / "mention-guard.mjs").as_uri()
+    driver = (
+        f"import {{ rebaseRelativePath }} from {json.dumps(module_url)};\n"
+        "const cases = [\n"
+        "  rebaseRelativePath('C:\\\\work\\\\repo', '\\\\temp\\\\review.md', 'win32'),\n"
+        "  rebaseRelativePath('C:\\\\work\\\\repo', '/temp/review.md', 'win32'),\n"
+        "  rebaseRelativePath('C:\\\\work\\\\repo', 'C:body.txt', 'win32'),\n"
+        "  rebaseRelativePath('C:\\\\work\\\\repo', 'D:body.txt', 'win32'),\n"
+        "  rebaseRelativePath('C:\\\\work\\\\repo', '\\\\\\\\?\\\\C:\\\\long\\\\body.txt', 'win32'),\n"
+        "  rebaseRelativePath('/work/repo', 'link/../secret.txt', 'linux'),\n"
+        "];\n"
+        "process.stdout.write(JSON.stringify(cases));\n"
+    )
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", driver],
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+        creationflags=NO_WINDOW,
+    )
+    assert result.returncode == 0, result.stderr
+    cases = json.loads(result.stdout)
+    assert cases[0] == r"C:\temp\review.md"
+    assert cases[1] == "C:/temp/review.md"
+    assert cases[2].endswith("body.txt") and cases[2].startswith(r"C:\work\repo")
+    assert cases[3] is None
+    assert cases[4] == r"\\?\C:\long\body.txt"
+    assert "link/../secret.txt" in cases[5]
+
+
 def test_hook_exits_with_blocked_file_reader(tmp_path: Path) -> None:
     _enable_harness(tmp_path)
     script = PLUGIN / "scripts" / "copilot-mention-guard.py"

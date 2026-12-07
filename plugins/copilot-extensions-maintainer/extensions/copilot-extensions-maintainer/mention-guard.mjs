@@ -87,8 +87,28 @@ function isDisallowedDevicePath(resolved) {
   return /^\\\\[.?]\\/.test(resolved) && !WIN32_EXTENDED_REGULAR_RE.test(resolved);
 }
 
-function rebaseRelativePath(cwd, filePath) {
-  if (!cwd || isAbsolutePath(filePath)) return filePath;
+export function rebaseRelativePath(cwd, filePath, platform = process.platform) {
+  if (!cwd || isAbsolutePath(filePath, platform)) return filePath;
+  if (platform === "win32") {
+    // Rooted drive-less path (`\foo` or `/foo`): anchor to cwd's drive or UNC root.
+    if (/^[\\/]/.test(filePath)) {
+      const drive = /^([A-Za-z]:)[\\/]/.exec(cwd);
+      if (drive) return `${drive[1]}${filePath}`;
+      const unc = /^([\\/]{2}[^\\/]+[\\/][^\\/]+)/.exec(cwd);
+      if (unc) return `${unc[1]}${filePath}`;
+      return null;
+    }
+    // Drive-relative path (`C:foo`): only unambiguous when cwd is on the same drive.
+    const driveRel = /^([A-Za-z]):(?![\\/])(.*)$/.exec(filePath);
+    if (driveRel) {
+      const cwdDrive = /^([A-Za-z]):[\\/]/.exec(cwd);
+      if (!cwdDrive || cwdDrive[1].toLowerCase() !== driveRel[1].toLowerCase()) return null;
+      const rel = driveRel[2];
+      if (!rel) return cwd;
+      const needsSep = !cwd.endsWith("/") && !cwd.endsWith("\\");
+      return needsSep ? `${cwd}${sep}${rel}` : `${cwd}${rel}`;
+    }
+  }
   // Concatenate without lexically collapsing `..` across symlinks, matching OS/Path(cwd) / path.
   const needsSep = !cwd.endsWith("/") && !cwd.endsWith("\\");
   return needsSep ? `${cwd}${sep}${filePath}` : `${cwd}${filePath}`;
@@ -442,7 +462,7 @@ async function readBounded(
   const resolved = rebaseRelativePath(cwd, filePath);
   // Device and pipe paths (such as Windows \\.\pipe\...) are non-regular and unscannable,
   // while extended-length drive/UNC regular paths (\\?\C:\..., \\?\UNC\...) stay allowed.
-  if (isDisallowedDevicePath(resolved)) return null;
+  if (!resolved || isDisallowedDevicePath(resolved)) return null;
   let handle = null;
   let timedOut = false;
 
