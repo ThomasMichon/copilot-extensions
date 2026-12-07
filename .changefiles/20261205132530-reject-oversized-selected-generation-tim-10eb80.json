@@ -1,0 +1,9 @@
+{
+  "comment": "Reject oversized selected-generation timeout values before conversion.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "dev"
+    }
+  ]
+}

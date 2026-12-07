@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from agent_procutil import no_window_kwargs
 from agent_vault import cli, configuration, launch, service_generation, source_start
@@ -46,15 +47,15 @@ def test_cli_dispatches_prepared_start_to_selected_generation(
     application: Application, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], ready: bool,
 ) -> None:
-    calls: list[bool] = []
+    calls: list[float] = []
 
-    def ensure() -> bool:
-        calls.append(True)
+    def ensure(*, timeout: float) -> bool:
+        calls.append(timeout)
         return ready
 
     monkeypatch.setattr(service_generation, "ensure_selected", ensure)
     assert cli.main(["__source-start"]) == (0 if ready else 1)
-    assert calls == [True]
+    assert calls == [300.0]
     if not ready:
         assert "not ready for credential work" in capsys.readouterr().err
 
@@ -114,7 +115,8 @@ def test_reselection_during_ensure_is_not_success(
 ) -> None:
     root, _slot, _prefix, _helper = application
 
-    def ensure() -> bool:
+    def ensure(*, timeout: float) -> bool:
+        assert timeout == 300.0
         (root / "current-version").write_text("another-build\n", encoding="utf-8")
         return True
 
@@ -143,14 +145,23 @@ def test_existing_generation_ensure_does_not_accept_incumbent_health(
     monkeypatch.setattr(service_generation, "PROCESS_GENERATION", slot.name)
     monkeypatch.setattr(service, "run_dir", lambda: root / "run")
     monkeypatch.setattr(service_generation, "read_endpoint", lambda _: object())
-    responses = iter(("incumbent", slot.name))
+    elapsed = [0.0]
+    monkeypatch.setattr(
+        service_generation, "time",
+        SimpleNamespace(
+            monotonic=lambda: elapsed[0],
+            sleep=lambda interval: elapsed.__setitem__(0, elapsed[0] + max(interval, 30.0)),
+        ),
+    )
     monkeypatch.setattr(service_generation, "endpoint_health", lambda _: {
         "ok": True, "pid": 42, "generation_protocol": 1,
-        "runtime_generation": next(responses), "accepting_work": True,
+        "runtime_generation": slot.name if elapsed[0] >= 120 else "incumbent",
+        "accepting_work": True,
     })
     calls: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: calls.append(args))
     assert cli.main(["__source-start"]) == 0
+    assert elapsed[0] >= 120.0
     assert calls == [["--foreground", "--persistent"]]
 
 
