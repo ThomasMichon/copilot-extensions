@@ -136,7 +136,7 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 - [x] Agent MCP uninstall-profile `producers` digests — Phase 2.
 - [x] `# payload-command-catalog-sha256:` headers (41 files) — not a contributor step: Dev CI only source-checks them and release materialization regenerates them.
 - [ ] `plugins/copilot-extensions-maintainer/python-emitted-inputs.json` digests.
-- [ ] Agent Bridge wire-contract evidence (`plugins/agent-bridge/contract/`) and captured test fixtures (`plugins/agent-bridge/tests/fixtures/`): classify whether captures are contributor steps.
+- [x] Agent Bridge wire-contract evidence (`plugins/agent-bridge/contract/`) and captured test fixtures (`plugins/agent-bridge/tests/fixtures/`): classify whether captures are contributor steps. Captures, provenance and test fixtures are commit-bound or frozen; the `registry.json` source-fingerprint refresh for implementation-only changes was a contributor step and moves to the evidence owner as a change trigger ([journal](<journal/2026/12.07 bridge-contract-evidence.md>)).
 - [ ] Inline digest constants in source (for example `plugins/agent-mcp/scripts/installer_dependency_policy.py`).
 - [x] Installer human-output declarations (`*.human-output.json`: entrypoint and initializer digests, 51 rehash commits in 14 days) — generated at materialization; Dev tracks none.
 
