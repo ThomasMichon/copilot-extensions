@@ -1281,16 +1281,22 @@ client, a command target or an elevated relay) under one model:
   hosted launch through the launch fence (end, idle reap, recovery, monitoring,
   reattach and the liveness settle) uses this owner stop, never the pinned
   `SIGKILL` used for other local launches. The `retiring` marker keeps the
-  record until every member is confirmed gone. A launch-bound reap waits the
-  exit grace in its worker thread. A reap on the event loop (a background
-  pass), or a retry that re-sends the one `SIGTERM` (which a stopping Host
-  ignores), observes once without the grace; the next pass confirms a slower
-  stop. On the event loop the cleanup-ledger admission never waits either: a
-  busy ledger lock or lease sends no signal and leaves the record `retiring`
-  for the next pass.
+  record until every member is confirmed gone. The stop admits the cleanup
+  ledger (thread lock, inter-process lease and a disk flush) and waits for
+  exit, so it never runs on the event loop: there it is refused before any
+  marker, hold or signal. A launch-bound reap waits the exit grace in its
+  worker thread. A background pass (startup reattach, the stranded-Host sweep,
+  finishing interrupted retirements) schedules the reap as a task that takes
+  the session's launch lock, re-checks that the record still names the same
+  launch and reaps through that worker thread; the session counts as busy to
+  other passes until it finishes, and a relaunch waits for it. A retry that
+  re-sends the one `SIGTERM` (which a stopping Host ignores) observes once
+  without the grace; the next pass confirms a slower stop.
 - **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
   environment and working directory (plain, sudo-wrapped or the elevated
-  relay) without spawning it. It refuses shapes it cannot host: remote ACP
+  relay) without spawning it. The child starts in the bridge's working
+  directory, as a directly owned child did, so relative script and config
+  paths resolve unchanged; the Host's state directory is separate. It refuses shapes it cannot host: remote ACP
   endpoints, far-side venues, SSH targets until their hosted auth-hook plan
   exists, and unknown target types. The child runs under this custody, with
   `AGENT_BRIDGE_SESSION_ID` in its environment. Start and resume do not route
@@ -1327,6 +1333,9 @@ with five rules:
    the event loop and skip a session whose lock is busy, so the operation
    holding it decides; each busy check and its synchronous reap have no await
    between them, so no operation of this bridge can start in between. A
+   locally hosted transport's reap is the exception: it is scheduled off-loop
+   under the launch lock and re-checks its record there (see Hosted transport
+   custody). A
    recovery outcome re-checks, under the lock, that its session is still
    current and not ended, and that no other operation has held the lock since
    its inspection began (the lock's `generation` epoch), before it registers or

@@ -48,6 +48,9 @@ class HostedLaunch:
     ``boundary`` names the transport in launch timing and in the Host record
     (``command`` or ``elevated``). ``policy_checked`` records that preparation
     already ran the hosting-policy check, so the connector does not repeat it.
+    ``cwd`` is the transport child's start directory (the bridge's working
+    directory, exactly as a directly owned child had); the Host's state
+    directory is separate and is never the child's working directory.
     """
 
     argv: list[str]
@@ -114,24 +117,25 @@ async def prepare_hosted_launch(
     # The command's own hosting check, elevated relay re-kick and environment
     # merge run here, unchanged; only the process that results is hosted.
     argv, env = await prepare_command_launch(target)
-    host_cwd = await asyncio.to_thread(_host_cwd)
     return HostedLaunch(
-        argv=list(argv), env=launch_overlay(env), cwd=host_cwd,
+        argv=list(argv), env=launch_overlay(env), cwd=_child_cwd(),
         boundary="elevated" if target.elevated else "command", policy_checked=True,
     )
 
 
-def _host_cwd() -> str:
-    """The Host's absolute start directory, created if needed (blocking I/O).
+def _child_cwd() -> str | None:
+    """The transport child's start directory: the bridge's own, as before hosting.
 
-    A command chooses its own working directory; the Host only needs a stable
-    local directory to start it in.
+    A directly owned command child inherited the bridge's working directory,
+    so a relative script or config path in its command resolves there; the
+    hosted child starts in the same, absolute directory. The Host keeps its
+    state under its own state directory, never here. ``None`` (an unreadable
+    working directory) lets the Host inherit it as the direct child would.
     """
-    from .config import config_dir
-
-    host_cwd = os.path.abspath(config_dir())
-    os.makedirs(host_cwd, exist_ok=True)
-    return host_cwd
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
 
 
 def child_exit_handler(

@@ -7,10 +7,15 @@ sends the one identity-bound SIGTERM to the Host, which stops the tree it
 owns, and retires the record only once every member is confirmed gone. An
 unconfirmed stop keeps both the ``retiring`` record and the durable ledger
 hold, and the heartbeat's retry observes once without waiting out the grace.
+The stop admits the cleanup ledger (lock, lease, disk flush) and waits for
+the Host, so it never runs on the event loop: a background pass schedules it
+as a task that reaps in a worker thread under the session's launch lock.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
 import threading
 import time
 from pathlib import Path
@@ -92,11 +97,17 @@ async def test_a_hosted_record_is_stopped_through_its_host_never_force_killed(
 ) -> None:
     rec = _hosted(session_manager, elevated=elevated)
     async with launch_lock_scope(session_manager._sessions["s1"]):
-        session_manager._reap_host_record(rec, "session ended")
+        await session_manager._reap_launch(rec, "session ended")
     assert world.signals == [(_HOST, "tok-host")]
     assert world.kills == []
     assert _stored(session_manager) is None
     assert not list((tmp_path / "ledger").glob("*.json"))
+
+
+async def _background_reaps(session_manager: Any) -> None:
+    tasks = [task for task, _lock in list(session_manager._hosted_reap_tasks.values())]
+    if tasks:
+        await asyncio.wait(tasks)
 
 
 @pytest.mark.asyncio
@@ -107,7 +118,7 @@ async def test_an_unconfirmed_hosted_stop_keeps_its_record_and_hold_until_seen_g
     rec = _hosted(session_manager)
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session_manager._sessions["s1"]):
-            session_manager._reap_host_record(rec, "session ended")
+            await session_manager._reap_launch(rec, "session ended")
     assert (raised.value.reason, raised.value.signalled) == ("exit", True)
     stored = _stored(session_manager)
     assert stored is not None and is_retiring(stored)
@@ -115,17 +126,19 @@ async def test_an_unconfirmed_hosted_stop_keeps_its_record_and_hold_until_seen_g
     assert world.kills == []
 
     # The background pass's retry observes once: it must not wait out a long
-    # grace on the loop, and the dead-host prune leaves a retiring record to it.
+    # grace, and the dead-host prune leaves a retiring record to it.
     monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 30.0)
     session_manager._prune_dead_hosts()
     started = time.monotonic()
-    assert session_manager._finish_interrupted_retirements() == 0
+    assert session_manager._finish_interrupted_retirements() == 1
+    await _background_reaps(session_manager)
     assert time.monotonic() - started < 5.0
     stored = _stored(session_manager)
     assert stored is not None and is_retiring(stored)
 
     world.gone |= {_HOST, _CHILD}
     assert session_manager._finish_interrupted_retirements() == 1
+    await _background_reaps(session_manager)
     assert _stored(session_manager) is None
     assert not list((tmp_path / "ledger").glob("*.json"))
     assert {pid for pid, _start in world.signals} == {_HOST}
@@ -151,20 +164,17 @@ async def test_a_non_hosted_local_record_is_still_killed_by_its_pins(
 
 
 @pytest.mark.asyncio
-async def test_an_on_loop_reap_observes_the_host_stop_once_without_the_grace(
-    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch,
+async def test_a_hosted_stop_is_refused_on_the_event_loop_before_any_effect(
+    session_manager: Any, world: _World, tmp_path: Path,
 ) -> None:
-    world.host_stops = False
-    monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 30.0)
     rec = _hosted(session_manager)
-    started = time.monotonic()
     with pytest.raises(LaunchFencePendingError) as raised:
         session_manager._reap_host_record(rec, "stranded host")
-    assert time.monotonic() - started < 5.0
-    assert (raised.value.reason, raised.value.signalled) == ("exit", True)
+    assert (raised.value.reason, raised.value.signalled) == ("lock", False)
+    assert world.signals == []
     stored = _stored(session_manager)
-    assert stored is not None and is_retiring(stored)
-    assert world.signals == [(_HOST, "tok-host")]
+    assert stored is not None and not is_retiring(stored)
+    assert not list((tmp_path / "ledger").glob("*.json"))
 
 
 @pytest.mark.asyncio
@@ -190,9 +200,54 @@ async def test_a_launch_bound_reap_waits_out_the_grace_in_its_worker_thread(
     assert world.kills == []
 
 
+async def _max_tick_gap(stop: asyncio.Event) -> float:
+    gap, last = 0.0, time.monotonic()
+    while not stop.is_set():
+        await asyncio.sleep(0.01)
+        now = time.monotonic()
+        gap, last = max(gap, now - last), now
+    return gap
+
+
+async def _reap_in_background(session_manager: Any, rec: HostRecord) -> float:
+    """Admit ``rec`` from a background pass; the loop's longest stall meanwhile."""
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_max_tick_gap(stop))
+    await asyncio.sleep(0.02)
+    assert session_manager._reap_unless_busy(rec, "stranded host") is True
+    # The session reads busy to other passes until its reap finishes.
+    assert session_manager._launch_lock_busy("s1")
+    assert session_manager._reap_unless_busy(rec, "stranded host") is False
+    await _background_reaps(session_manager)
+    stop.set()
+    return await ticker
+
+
+@pytest.mark.asyncio
+async def test_a_background_hosted_reap_keeps_the_loop_responsive_on_slow_storage(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    rec = _hosted(session_manager)
+    real_fsync = os.fsync
+    flushes: list[int] = []
+
+    def slow_fsync(fd: int) -> None:
+        flushes.append(fd)
+        time.sleep(0.3)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", slow_fsync)
+    gap = await _reap_in_background(session_manager, rec)
+    assert flushes, "the ledger admission never reached storage"
+    assert gap < 0.2
+    assert world.signals == [(_HOST, "tok-host")]
+    assert _stored(session_manager) is None
+    assert not list((tmp_path / "ledger").glob("*.json"))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("holder", ["thread", "process"])
-async def test_an_on_loop_reap_defers_while_the_cleanup_ledger_is_busy(
+async def test_a_background_hosted_reap_waits_for_a_busy_cleanup_ledger_off_the_loop(
     session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     holder: str,
 ) -> None:
@@ -200,7 +255,6 @@ async def test_an_on_loop_reap_defers_while_the_cleanup_ledger_is_busy(
 
     rec = _hosted(session_manager)
     release = threading.Event()
-    attempts: list[int] = []
     if holder == "thread":
         held = threading.Event()
 
@@ -216,29 +270,63 @@ async def test_an_on_loop_reap_defers_while_the_cleanup_ledger_is_busy(
 
         def busy_lease(self: Any, *a: Any, **k: Any) -> Any:
             if self.service == "agent-bridge-hosted-cleanup-pending" and not release.is_set():
-                attempts.append(1)
                 raise single_instance.AlreadyRunningError(self.lock_path, holder_pid=1)
             return real_acquire(self, *a, **k)
 
         monkeypatch.setattr(single_instance.SingleInstance, "acquire", busy_lease)
+    threading.Timer(0.4, release.set).start()
     try:
-        started = time.monotonic()
-        with pytest.raises(LaunchFencePendingError) as raised:
-            session_manager._reap_host_record(rec, "stranded host")
-        # Neither the thread lock nor the lease's retry window is waited on.
-        assert time.monotonic() - started < 1.0
+        gap = await _reap_in_background(session_manager, rec)
     finally:
         release.set()
-    assert raised.value.reason == "exit"
-    assert len(attempts) <= 1
-    # Nothing was signalled without its durable hold; the record stays retiring.
-    assert world.signals == []
-    stored = _stored(session_manager)
-    assert stored is not None and is_retiring(stored)
-
-    # Once the ledger is free, the next pass holds, signals and retires it.
-    time.sleep(0.05)
-    session_manager._reap_host_record(stored, "stranded host")
+    assert gap < 0.2
+    # The hold was written before the signal, once the ledger was free.
     assert world.signals == [(_HOST, "tok-host")]
     assert _stored(session_manager) is None
     assert not list((tmp_path / "ledger").glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_a_relaunch_waits_for_an_in_flight_background_hosted_reap(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = _hosted(session_manager)
+    # Unloaded: the background reap takes a private lock, not the session's.
+    session = session_manager._sessions.pop("s1")
+    release = threading.Event()
+    held = threading.Event()
+
+    def hold_lock() -> None:
+        with hosted_cleanup_pending._LOCK:
+            held.set()
+            release.wait(10)
+
+    reaps: list[str] = []
+    real_reap_launch = session_manager._reap_launch
+
+    async def spy_reap_launch(record: Any, reason: str) -> None:
+        reaps.append(reason)
+        await real_reap_launch(record, reason)
+
+    monkeypatch.setattr(session_manager, "_reap_launch", spy_reap_launch)
+    threading.Thread(target=hold_lock, daemon=True).start()
+    assert held.wait(5)
+    try:
+        assert session_manager._reap_unless_busy(rec, "stranded host") is True
+        session_manager._sessions["s1"] = session
+
+        async def relaunch() -> Any:
+            async with launch_lock_scope(session):
+                return await session_manager._admit_relaunch(session)
+
+        waiter = asyncio.create_task(relaunch())
+        await asyncio.sleep(0.2)
+        assert not waiter.done() and world.signals == []
+    finally:
+        release.set()
+    assert await asyncio.wait_for(waiter, 5) is None
+    # The relaunch found the launch already retired: no second, racing reap.
+    assert reaps == ["stranded host"]
+    assert world.signals == [(_HOST, "tok-host")]
+    assert _stored(session_manager) is None
+    assert session_manager._hosted_reap_tasks == {}

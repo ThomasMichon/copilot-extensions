@@ -262,7 +262,7 @@ def retire_launch(
     session_id: str, nonce: str, *, host: tuple[int, str | None],
     child: tuple[int, str | None], group_leader: bool = False, elevated: bool = False,
     earlier_stop: str | None = None, grace: float | None = None, signal: bool = True,
-    wait: bool = True, record_durable: bool = True,
+    record_durable: bool = True,
 ) -> HostedRetirement:
     """Stop one hosted launch through its Host and confirm what is gone.
 
@@ -288,10 +288,6 @@ def retire_launch(
     observes the members once without waiting). ``signal=False`` -- the
     caller could not commit its retiring marker first -- holds and observes
     the members once but sends nothing, so a later attempt signals.
-    ``wait=False`` (an event loop thread) admits the ledger without waiting:
-    while another thread or process holds it, nothing is held or signalled
-    and the members are observed once, so the caller keeps its obligation and
-    a later pass retries.
     """
     (host_pid, host_start), (child_pid, child_start) = host, child
     group = host_pid if group_leader and host_start else 0
@@ -299,12 +295,12 @@ def retire_launch(
     try:
         hosted_cleanup_pending.hold(
             session_id, nonce, [(host_pid, host_start), (child_pid, child_start)],
-            [(group, str(host_start))] if group else [], elevated=elevated, wait=wait,
+            [(group, str(host_start))] if group else [], elevated=elevated,
         )
         held_durably = True
     except hosted_cleanup_pending.HostedLedgerBusyError:
         held_durably = False
-        if not wait or not record_durable:
+        if not record_durable:
             signal = False
             log.info("Session %s: hosted cleanup ledger busy; deferring the Host stop",
                      session_id)
@@ -365,7 +361,7 @@ def retire_launch(
     )
     if retired.gone:
         if held_durably:
-            hosted_cleanup_pending.release(session_id, nonce, wait=wait)
+            hosted_cleanup_pending.release(session_id, nonce)
     else:
         log.warning(
             "Session %s: hosted launch not confirmed gone (%s; Host signal %s); "
@@ -425,22 +421,21 @@ def _record_identity(rec: Any) -> tuple[tuple[int, str | None], tuple[int, str |
 
 
 def retire_hosted_record(
-    rec: Any, *, grace: float | None = None, wait: bool = True,
+    rec: Any, *, grace: float | None = None,
 ) -> HostedRetirement:
     """Retire a hosted transport record's launch by its retained identities.
 
     Uses the creation-pinned tokens and launch nonce the record carries. The
     index record itself is the caller's, and may be retired only when the
     result is :attr:`HostedRetirement.gone` (see :func:`retire_index_record`
-    and :func:`same_launch`). ``grace`` and ``wait`` are passed to
-    :func:`retire_launch`. Blocking unless ``grace=0`` and ``wait=False``.
+    and :func:`same_launch`). ``grace`` is passed to :func:`retire_launch`.
+    Blocking (ledger lease, disk, exit wait): run it off the event loop.
     """
     host, child, group_leader = _record_identity(rec)
     extra = getattr(rec, "extra", None) or {}
     return retire_launch(
         rec.session_id, str(getattr(rec, "nonce", "") or ""), host=host, child=child,
         group_leader=group_leader, elevated=extra.get("elevated") is True, grace=grace,
-        wait=wait,
     )
 
 

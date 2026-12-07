@@ -70,7 +70,8 @@ async def test_command_target_prepares_its_spawn_command_child(
     assert (launch.argv, launch.boundary, launch.policy_checked) == (argv, boundary, True)
     # The prepared environment is complete: every other ambient name is unset.
     assert _split_unset(launch.env) == (env, sorted(n for n in os.environ if n not in env))
-    assert launch.cwd is not None and os.path.isabs(launch.cwd) and Path(launch.cwd).is_dir()
+    # The child starts where a directly owned child did: the bridge's directory.
+    assert launch.cwd == os.getcwd()
     prepared.assert_awaited_once_with(target)
 
 
@@ -202,6 +203,8 @@ _FAKE_TRANSPORT_SRC = (
     "with open(sys.argv[2], 'w') as fh:\n"
     "    json.dump({k: os.environ.get(k) for k in\n"
     "               ('AGENT_BRIDGE_SESSION_ID', 'HOSTED_MARK', 'VIRTUAL_ENV')}, fh)\n"
+    "with open(sys.argv[2] + '.cwd', 'w') as fh:\n"
+    "    fh.write(os.getcwd())\n"
     "print('transport stderr: ' + mode, file=sys.stderr, flush=True)\n"
     "if mode == 'exit':\n"
     "    time.sleep(0.2)\n"
@@ -230,7 +233,9 @@ def _pid_alive(pid: int) -> bool:
 
 
 @contextlib.asynccontextmanager
-async def _hosted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Any:
+async def _hosted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, *, relative: bool = False,
+) -> Any:
     from agent_bridge.db import Database
     from agent_bridge.session_manager import SessionManager
 
@@ -250,12 +255,21 @@ async def _hosted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) ->
     monkeypatch.setattr("agent_bridge.bridge_lock.write", lock_writes)
     remembered = MagicMock()
     monkeypatch.setattr("agent_bridge.privileged_plugins.remember_host_launch", remembered)
-    script = tmp_path / "fake_transport.py"
+    work = tmp_path / "work"
+    work.mkdir()
+    script = work / "fake_transport.py"
     script.write_text(_FAKE_TRANSPORT_SRC)
-    env_file = tmp_path / f"child-env-{mode}.json"
+    env_file = work / f"child-env-{mode}.json"
     monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "bridge-venv"))
+    argv = [sys.executable, str(script), mode, str(env_file)]
+    # The bridge runs from its own directory (the daemon's is its config
+    # directory), never from a checkout whose policy refuses agent hosting.
+    monkeypatch.chdir(work)
+    if relative:
+        # A command written relative to the bridge's working directory.
+        argv = [sys.executable, script.name, mode, env_file.name]
     target = SpawnTarget(
-        type="command", spawn_command=[sys.executable, str(script), mode, str(env_file)],
+        type="command", spawn_command=argv,
         env={"HOSTED_MARK": "1"},
     )
     db = Database(tmp_path / "s.db")
@@ -328,6 +342,26 @@ async def test_command_transport_runs_as_a_reattachable_host_child(
             await client.shutdown()
             await asyncio.sleep(0.2)
             assert _pid_alive(rec.host_pid) and _pid_alive(rec.child_pid)
+        finally:
+            with contextlib.suppress(Exception):
+                await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_relative_command_starts_in_the_bridge_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _hosted(tmp_path, monkeypatch, "serve", relative=True) as hosted:
+        client, acp_sid = await asyncio.wait_for(hosted.manager._connect_owned_host(
+            hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+            custody=hosted.custody,
+        ), timeout=30)
+        try:
+            assert acp_sid == "hosted-command-sess"
+            # The relative script and its relative output both resolved against
+            # the bridge's directory, never the Host's state or config directory.
+            cwd_file = Path(str(hosted.env_file) + ".cwd")
+            assert Path(cwd_file.read_text()).resolve() == (tmp_path / "work").resolve()
         finally:
             with contextlib.suppress(Exception):
                 await client.shutdown()
