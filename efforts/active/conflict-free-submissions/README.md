@@ -114,7 +114,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Phase 2 — Footprint producer digests
 - [x] Remove the `producers` source digests (#15690).
-- [ ] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this.
+- [x] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this. Transferred to #15721: it is installer coverage, not a PR-conflict source, and #12905 retires this legacy layout ([journal](<journal/2026/12.07 inline-digest-constants.md>)).
 
 ### Phase 3 — Central lists
 - [x] Workflow path filters and installer asset lists use globs or per-directory declarations. Dropped ([journal](<journal/2026/12.07 replay-residual-and-validation.md>)): the only such conflicts left in the replay were 2 PRs on a deliberately narrow native-lane path filter. Human-output declarations were hash pins (below). `tools/typecheck-projects.json` stays: it holds per-project settings, not an enumeration, and caused 2 of 942 replayed conflicts.
