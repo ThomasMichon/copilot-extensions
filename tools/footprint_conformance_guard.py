@@ -15,6 +15,7 @@ import codecs
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 import fnmatch
+import html
 import itertools
 import json
 import os
@@ -130,7 +131,8 @@ def top_level_entries(root: Path) -> dict[str, str]:
 def directory_sample(root: Path, *, limit: int = 20) -> list[str]:
     """Up to ``limit`` paths below ``root`` in breadth-first order, directories marked with ``/``.
 
-    Read-only and best-effort: it only describes an already-detected violation.
+    Read-only and best-effort: it only describes an already-detected violation. Each directory
+    is read for at most ``limit`` entries, so a huge new directory cannot make it unbounded.
     """
     found: list[str] = []
     pending = [root]
@@ -138,7 +140,7 @@ def directory_sample(root: Path, *, limit: int = 20) -> list[str]:
         directory = pending.pop(0)
         try:
             with os.scandir(directory) as iterator:
-                entries = sorted(iterator, key=lambda entry: entry.name)
+                entries = sorted(itertools.islice(iterator, limit - len(found)), key=lambda entry: entry.name)
         except OSError:
             continue
         for entry in entries:
@@ -379,6 +381,9 @@ def evaluate(
             continue
         try:
             content: Iterable[str] = [change.value]
+            if change.surface == "scheduled-tasks":
+                # Task definitions are XML: a path holding "&" or quotes appears escaped.
+                content = [change.value, "\n", html.unescape(change.value)]
             if read_file is not None and change.kind != "removed":
                 content = itertools.chain(content, ["\n"], read_file(change))
             attributed = _attributed(content, needles)

@@ -335,6 +335,50 @@ def test_scheduled_task_definitions_detect_disabled_and_retriggered_tasks() -> N
         guard.task_definitions('<Tasks><Task version="1.2"></Task></Tasks>')
 
 
+def test_an_xml_escaped_run_path_in_a_servicing_task_is_still_attributed(tmp_path: Path) -> None:
+    root = tmp_path / "A & B's" / "run"
+    escaped = str(root).replace("&", "&amp;").replace("'", "&apos;")
+    change = guard.Change("scheduled-tasks", "\\Microsoft\\Windows\\Escaped", "added", f"<Command>{escaped}\\x</Command>")
+
+    result = guard.evaluate([change], allow=conformance.OS_NOISE, isolation_root=root)
+
+    assert result.violations == [change] and not result.tolerated
+
+
+def test_the_added_directory_listing_reads_a_bounded_number_of_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    big = tmp_path / "big"
+    big.mkdir()
+    for index in range(50):
+        (big / f"f{index:02}").write_text("", encoding="utf-8")
+    consumed = []
+    real_scandir = os.scandir
+
+    class Counting:
+        def __init__(self, path: Path) -> None:
+            self.inner = real_scandir(path)
+
+        def __enter__(self) -> Counting:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.inner.close()
+
+        def __iter__(self) -> Counting:
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            entry = next(self.inner)
+            consumed.append(entry.name)
+            return entry
+
+    monkeypatch.setattr(os, "scandir", Counting)
+
+    assert len(guard.directory_sample(big, limit=5)) == 5
+    assert len(consumed) == 5
+
+
 def test_a_directory_added_to_the_real_home_is_reported_with_what_it_holds(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
