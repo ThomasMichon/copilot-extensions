@@ -71,7 +71,7 @@ class _SessionHostReattachMixin:
             # A refused reap is never a failed attach: its typed refusal
             # propagates, so no caller starts another child while the old
             # launch's record (and possibly its process) is retained.
-            await self._reap_host_record(rec, f"Session Host child exited (code={exit_code})")
+            await self._reap_launch(rec, f"Session Host child exited (code={exit_code})")
             client_obj = dead_client if dead_client is not None else session.client
             if client_obj is not None:
                 client_obj.mark_host_child_exited(exit_code)

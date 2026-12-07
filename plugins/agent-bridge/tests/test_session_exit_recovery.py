@@ -58,7 +58,7 @@ async def test_keyed_send_waits_for_old_client_exit_settlement(
         tmp_db.update_session_status(session.session_id, "idle", 2)
         return True
 
-    reaper = AsyncMock(side_effect=reap)
+    reaper = Mock(side_effect=reap)
     monkeypatch.setattr(manager, "_reap_host_record", reaper)
     monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
     reattacher = AsyncMock(side_effect=reattach)

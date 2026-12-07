@@ -276,9 +276,7 @@ async def test_reattach_refreshes_late_predecessor_metadata_without_replacing_ow
         mgr._host_index.get("owned"), mgr._host_index.get("late"),
     ])
     monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
-    monkeypatch.setattr(
-        mgr, "_reap_host_record", AsyncMock(side_effect=lambda *args: reaped.append(args)),
-    )
+    monkeypatch.setattr(mgr, "_reap_host_record", lambda *args: reaped.append(args))
     monkeypatch.setattr(mgr, "_reattach_one", attach)
 
     assert await mgr.reattach_session_hosts(recover_cold=False) == 1
@@ -349,9 +347,7 @@ async def test_late_acp_identity_defers_reaping_until_metadata_can_refresh(
     monkeypatch.setattr(mgr, "_prune_dead_hosts", lambda: None)
     monkeypatch.setattr(mgr, "_live_host_records", lambda: [mgr._host_index.get("late")])
     monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
-    monkeypatch.setattr(
-        mgr, "_reap_host_record", AsyncMock(side_effect=lambda *args: reaped.append(args)),
-    )
+    monkeypatch.setattr(mgr, "_reap_host_record", lambda *args: reaped.append(args))
     monkeypatch.setattr(mgr, "_reattach_one", attach)
     try:
         assert await mgr.reattach_session_hosts(recover_cold=False) == 0

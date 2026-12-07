@@ -1,5 +1,5 @@
 {
-  "comment": "Serialize Session Host launch-bound operations behind one per-session launch lock and commit each with a single fail-closed compare-and-set on the durable index; bind process signals to the captured launch identity and prove every signalled pid gone, retain the session-keyed bridge lock instead of removing it, run periodic reaping on the event loop under the session lock, and record a durable retiring intent before signalling",
+  "comment": "Serialize Session Host launch-bound operations behind one per-session launch lock and commit each with a single fail-closed compare-and-set on the durable index; bind process signals to the captured launch identity and prove every signalled pid gone, retain the session-keyed bridge lock instead of removing it, run background reaping on the event loop, skipping any session whose launch lock is held, wait for a launch-bound reap's exit in a worker thread, and record a durable retiring intent before signalling",
   "changes": [
     {
       "plugin": "agent-bridge",

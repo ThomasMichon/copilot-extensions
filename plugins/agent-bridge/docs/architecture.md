@@ -1287,12 +1287,13 @@ with five rules:
    replacement can be indexed during another operation's await. Nested calls
    reuse the caller's hold (`launch_lock_scope`). Lock order: turn start,
    session launch lock, CodeSpace ownership, then the index mutation lock. The
-   index lock is synchronous and is never held across an await. Periodic passes
-   that reap (the stranded-Host sweep, liveness, startup recovery) run on the
-   event loop, take the session lock per reap and skip a session whose lock is
-   busy, so the operation holding it decides. A recovery outcome re-checks,
-   under the lock, that its session is still current and not ended before it
-   registers anything.
+   index lock is synchronous and is never held across an await. Background
+   passes that reap (the stranded-Host sweep, the startup reattach pass) run on
+   the event loop and skip a session whose lock is busy, so the operation
+   holding it decides; each busy check and its synchronous reap have no await
+   between them, so no operation of this bridge can start in between. A
+   recovery outcome re-checks, under the lock, that its session is still
+   current and not ended before it registers anything.
 2. **One commit-time compare-and-set.** Another bridge replaces a launch only by
    adopting its claim from a proven-dead owner generation. Each operation
    commits its durable mutation once, through `_fence_launch`
@@ -1316,8 +1317,12 @@ with five rules:
    legacy launch) is signalled by pid and must then be proven gone by pid
    liveness; it never drops out of the exit check. A process whose identity
    cannot be observed (no start-time source, a refused signal) is alive, never
-   exited. The exit wait (up to 0.5 s) runs in a worker thread while the
-   operation keeps the session lock, so it blocks only that session.
+   exited. The signal and exit wait (up to 0.5 s) of a launch-bound operation
+   (end, idle stop, resume, a dead child's settle) run in a worker thread while
+   the operation keeps the session lock, so they block only that session; a
+   cancelled operation keeps the lock until the worker finishes. A background
+   pass's reap waits on the event loop instead (at most 0.5 s, typically one
+   20 ms poll), so its busy check stays atomic with the reap.
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
    session id alone. A background far-side reap settles them after confirmed
@@ -1330,8 +1335,8 @@ with five rules:
 5. **Durable intent before irreversible effects.** A local reap first commits a
    `retiring` marker on the record, then signals, and retires the record only
    once exit is confirmed. A record already marked `retiring` (a retry) is
-   re-admitted against fresh durable state before any signal. Liveness,
-   startup recovery and resume finish an interrupted retirement before anything
+   re-admitted against fresh durable state before any signal. The stranded-Host
+   sweep and startup recovery finish an interrupted retirement before anything
    else; resume never reattaches to a `retiring` record, and stays pending
    while its exit is unproven. A failure before
    signalling changes nothing; a failure after it, or an exit that cannot be

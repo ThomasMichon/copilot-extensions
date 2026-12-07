@@ -494,13 +494,13 @@ async def test_the_stranded_host_sweep_leaves_a_busy_session_to_its_operation(
 
     task = contextvars.Context().run(asyncio.get_running_loop().create_task, operation())
     await held.wait()
-    assert await manager.sweep_stranded_hosts() == 0
+    assert manager.sweep_stranded_hosts() == 0
     assert calls.calls == []
     kept = HostIndex(manager._host_index._path).get("s1")
     assert kept is not None and launch_identity(kept) == launch_identity(stranded)
     release.set()
     await task
-    assert await manager.sweep_stranded_hosts() == 1
+    assert manager.sweep_stranded_hosts() == 1
     assert HostIndex(manager._host_index._path).get("s1") is None
 
 
@@ -523,12 +523,12 @@ async def test_a_reap_admits_its_launch_after_this_bridge_claimed_the_record(
     claimed = manager._host_index.get("s1")
     assert claimed is not None and claimed.owner_generation == manager._generation_id
     assert claimed != decided
-    assert await manager._reap_unless_busy(decided, "claimed, then reaped")
+    assert manager._reap_unless_busy(decided, "claimed, then reaped")
     assert HostIndex(manager._host_index._path).get("s1") is None
 
     replacement = replace(decided, nonce="new-launch")
     manager._host_index.register(replacement)
-    assert not await manager._reap_unless_busy(decided, "a different launch")
+    assert not manager._reap_unless_busy(decided, "a different launch")
     kept = HostIndex(manager._host_index._path).get("s1")
     assert kept is not None and launch_identity(kept) == launch_identity(replacement)
 
@@ -892,7 +892,7 @@ async def _reap_retiring(manager: Any, monkeypatch: pytest.MonkeyPatch, failure:
     fire()
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            await manager._reap_host_record(retiring, "retry")
+            await manager._reap_launch(retiring, "retry")
     assert not raised.value.signalled
     fire.check()
     assert calls.calls == []
@@ -1074,7 +1074,7 @@ async def test_a_reap_retains_the_session_keyed_bridge_lock(
 
     monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", kill_pinned)
     async with launch_lock_scope(session):
-        await session_manager._reap_host_record(old, "test")
+        await session_manager._reap_launch(old, "test")
     assert HostIndex(session_manager._host_index._path).get("s1") is None
     assert json.loads(lock.read_text()) == (lock_during_kill or own)
 
@@ -1090,7 +1090,7 @@ async def test_a_pinned_kill_never_signals_a_reused_pid(
     session_manager._host_index.register(pinned)
     monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda _pid: "another-process")
     async with launch_lock_scope(session):
-        await session_manager._reap_host_record(pinned, "test")
+        await session_manager._reap_launch(pinned, "test")
     assert "kill_pid" not in calls.calls
     assert HostIndex(session_manager._host_index._path).get("s1") is None
 
@@ -1138,10 +1138,10 @@ async def test_only_an_identity_proven_exit_retires_the_launch(
     )
     async with launch_lock_scope(session):
         if retired:
-            await session_manager._reap_host_record(pinned, "test")
+            await session_manager._reap_launch(pinned, "test")
         else:
             with pytest.raises(LaunchFencePendingError) as raised:
-                await session_manager._reap_host_record(pinned, "test")
+                await session_manager._reap_launch(pinned, "test")
             assert (raised.value.reason, raised.value.signalled) == ("exit", True)
     stored = HostIndex(session_manager._host_index._path).get("s1")
     assert ("kill_pid" in calls.calls) is observable
@@ -1205,9 +1205,45 @@ async def test_the_exit_wait_leaves_the_event_loop_free(
 
     monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", kill_pinned)
     async with launch_lock_scope(session):
-        reap = asyncio.ensure_future(session_manager._reap_host_record(old, "test"))
+        reap = asyncio.ensure_future(session_manager._reap_launch(old, "test"))
         await asyncio.gather(reap, other_work())
     assert held == [True]
+    assert HostIndex(session_manager._host_index._path).get("s1") is None
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_reap_holds_the_launch_lock_until_its_worker_finishes(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled launch-bound reap never frees the lock while its worker can still act.
+
+    The worker thread may still signal and commit after the operation is
+    cancelled, so the session's launch lock stays held until it finishes;
+    only then is the cancellation re-raised.
+    """
+    session, old, _fire, _calls = _setup(
+        session_manager, monkeypatch, "superseded", "local", target=_local(),
+    )
+    entered, proceed = threading.Event(), threading.Event()
+
+    def kill_pinned(_pins: object) -> bool:
+        entered.set()
+        return proceed.wait(timeout=5)
+
+    async def operation() -> None:
+        async with launch_lock_scope(session):
+            await session_manager._reap_launch(old, "test")
+
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", kill_pinned)
+    task = asyncio.create_task(operation())
+    assert await asyncio.to_thread(entered.wait, 5)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done() and session._lifecycle_lock.locked()
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not session._lifecycle_lock.locked()
     assert HostIndex(session_manager._host_index._path).get("s1") is None
 
 
@@ -1224,7 +1260,7 @@ async def test_a_flush_failure_before_signalling_has_no_effects(
     monkeypatch.setattr(session_manager._host_index, "_flush", _broken)
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            await session_manager._reap_host_record(old, "test")
+            await session_manager._reap_launch(old, "test")
     assert (raised.value.reason, raised.value.signalled) == ("flush", False)
     assert calls.calls == []
     stored = HostIndex(session_manager._host_index._path).get("s1")
@@ -1251,7 +1287,7 @@ async def test_a_failure_after_signalling_is_a_pending_cleanup_obligation(
     monkeypatch.setattr(index, "_flush", second_flush_fails)
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            await session_manager._reap_host_record(old, "test")
+            await session_manager._reap_launch(old, "test")
     assert (raised.value.reason, raised.value.signalled) == ("flush", True)
     assert "kill_pid" in calls.calls
     stored = HostIndex(index._path).get("s1")
@@ -1260,7 +1296,7 @@ async def test_a_failure_after_signalling_is_a_pending_cleanup_obligation(
 
     monkeypatch.setattr(index, "_flush", flush)
     # The stranded-host pass finishes the committed retirement.
-    assert await session_manager._finish_interrupted_retirements() == 1
+    assert session_manager._finish_interrupted_retirements() == 1
     assert HostIndex(index._path).get("s1") is None
 
 
@@ -1276,7 +1312,7 @@ async def test_unconfirmed_exit_keeps_the_retiring_record(
     )
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            await session_manager._reap_host_record(old, "test")
+            await session_manager._reap_launch(old, "test")
     assert (raised.value.reason, raised.value.signalled) == ("exit", True)
     stored = HostIndex(session_manager._host_index._path).get("s1")
     assert stored is not None and is_retiring(stored)
@@ -1374,12 +1410,12 @@ async def test_a_background_reap_settles_only_the_retired_launch(
 
         other = asyncio.create_task(other_operation())
         await held.wait()
-        await manager._reap_host_record(old, "test")
+        await manager._reap_launch(old, "test")
         done.set()
         await other
     else:
         async with launch_lock_scope(session):
-            await manager._reap_host_record(old, "test")
+            await manager._reap_launch(old, "test")
     tasks = list(manager._remote_reap_tasks)
     assert tasks
     await asyncio.gather(*tasks)
@@ -1485,7 +1521,7 @@ def _track_teardown(
 
 async def _teardown_reap(manager: Any, session: Any, old: HostRecord) -> None:
     async with launch_lock_scope(session):
-        await manager._reap_host_record(old, "test")
+        await manager._reap_launch(old, "test")
 
 
 async def _teardown_settle_exited(manager: Any, session: Any, old: HostRecord) -> None:

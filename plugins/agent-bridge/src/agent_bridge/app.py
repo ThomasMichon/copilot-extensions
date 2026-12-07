@@ -665,7 +665,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     continue
                 if not _sessions_settled():
                     continue
-                n = await mgr.sweep_stranded_hosts()
+                # On the loop: the sweep's busy samples must not race its reaps.
+                n = mgr.sweep_stranded_hosts()
                 if n:
                     log.info("Version-mux sweep reaped %d stranded host(s)", n)
             except Exception:

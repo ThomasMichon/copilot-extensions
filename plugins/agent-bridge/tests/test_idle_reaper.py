@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from types import SimpleNamespace
 
 import pytest
@@ -113,8 +113,7 @@ async def test_reaper_stops_idle_unwatched_past_ttl_and_reaps_host(
     mgr = _mgr(tmp_path, ttl=60)
     reasons: list[str] = []
     monkeypatch.setattr(
-        mgr, "_reap_host_record",
-        AsyncMock(side_effect=lambda rec, reason: reasons.append(reason)),
+        mgr, "_reap_host_record", lambda rec, reason: reasons.append(reason)
     )
     s = _session(mgr, "s1", idle_for=120, subscribers=0)
     mgr._host_index.register(
@@ -218,7 +217,7 @@ async def test_idle_reaper_preserves_original_native_custody(tmp_path, monkeypat
         s._native_turn_transport = object()
     mgr._host_index.register(HostRecord(session_id=s.session_id, port=1, host_pid=1, child_pid=1))
     stop = AsyncMock(wraps=mgr.stop_session)
-    reap = AsyncMock()
+    reap = Mock()
     monkeypatch.setattr(mgr, "stop_session", stop)
     monkeypatch.setattr(mgr, "_reap_host_record", reap)
     before = mgr.db.runtime_epoch(owner)
@@ -237,7 +236,7 @@ async def test_idle_reaper_rechecks_custody_after_scheduling(tmp_path, monkeypat
     mgr = _mgr(tmp_path, ttl=60)
     s = _session(mgr, idle_for=120)
     mgr._host_index.register(HostRecord(session_id=s.session_id, port=1, host_pid=1, child_pid=1))
-    reap = AsyncMock()
+    reap = Mock()
     quiesce = AsyncMock()
     monkeypatch.setattr(mgr, "_reap_host_record", reap)
     monkeypatch.setattr(mgr, "_quiesce_session", quiesce)

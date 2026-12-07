@@ -576,7 +576,7 @@ class _SessionStartMixin:
                             )
                             provisional = self._host_index.get(session_id)
                             if provisional is not None:
-                                await self._reap_host_record(
+                                self._reap_host_record(
                                     provisional,
                                     "incomplete container Session Host launch",
                                 )

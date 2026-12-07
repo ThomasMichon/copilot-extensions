@@ -1108,7 +1108,7 @@ async def test_a_scheduled_reap_asks_the_host_and_never_sends_a_signal(
     session_manager._kill_forward_sync = MagicMock()
     record = _remote_record()
 
-    await session_manager._reap_host_record(record, "scheduled reap")
+    session_manager._reap_host_record(record, "scheduled reap")
     await asyncio.gather(*list(session_manager._remote_reap_tasks))
 
     (command,) = far_side["commands"]

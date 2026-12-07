@@ -60,7 +60,9 @@ class _HostLivenessMixin:
 
             # The session settles only once this exact launch's retirement is
             # admitted; the reap (and its exit wait) runs under the launch lock.
-            if await self._reap_if_current(rec, "Session Host child exit observed by attached client"):
+            if await self._reap_if_current(
+                rec, "Session Host child exit observed by attached client",
+            ):
                 settle()
 
     def _rec_host_alive(self, rec: Any) -> bool:
@@ -225,48 +227,51 @@ class _HostLivenessMixin:
             with contextlib.suppress(Exception):
                 self._fence_launch(r.session_id, r, retire=True)
 
-    async def _finish_interrupted_retirements(self) -> int:
+    def _finish_interrupted_retirements(self) -> int:
         """Finish each reap interrupted after committing its ``retiring`` intent."""
         self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .session_host_launch_fence import is_retiring
 
-        finished = 0
-        for r in list(self._host_index.all()):
-            if is_retiring(r) and await self._reap_unless_busy(
-                r, "finishing an interrupted retirement",
-            ):
-                finished += 1
-        return finished
+        return sum(
+            1 for r in list(self._host_index.all())
+            if is_retiring(r) and self._reap_unless_busy(r, "finishing an interrupted retirement")
+        )
 
-    async def _reap_unless_busy(self, rec: Any, reason: str) -> bool:
-        """Reap ``rec`` from a background pass, under its session's launch lock.
+    def _reap_unless_busy(self, rec: Any, reason: str) -> bool:
+        """Reap ``rec`` from a background pass unless its session is busy.
 
         A background pass (startup reattach, the stranded-host sweep) never
-        waits for a session: one whose launch operation is in flight is left
-        to it and to the next pass. Otherwise the lock is taken with no await
-        after the busy check and held across the reap's exit wait, and the
-        record is re-read under it, so a different launch indexed meanwhile is
-        left alone. Only the launch identity is compared: this bridge claiming
-        the record rewrites its ownership, not its launch. Without a session
-        object the reap's commit-time compare-and-set alone fences it. Returns
-        whether the reap was admitted.
+        waits for a session: one whose launch operation is in flight -- its
+        launch lock held, including by a launch-bound reap waiting in a
+        worker thread -- is left to it and to the next pass. Otherwise the
+        record is re-read and reaped synchronously on the event loop, with no
+        await after the busy sample, so no operation of this process can
+        start in between; the reap's commit-time compare-and-set fences other
+        bridges. Only the launch identity is compared: this bridge claiming
+        the record rewrites its ownership, not its launch. The local exit
+        wait blocks the loop for at most 0.5 s. Returns whether the reap was
+        admitted.
         """
         self = cast("SessionManager", self)
         from .session_host.host_index import launch_identity
-        from .session_launch_lock import launch_lock_scope
+        from .session_host_launch_fence import LaunchFencePendingError
+        from .session_manager import log
 
         sid = rec.session_id
         if self._host_index is None or self._launch_lock_busy(sid):
             return False
-        session = self._sessions.get(sid)
-        scope = launch_lock_scope(session) if session is not None else contextlib.nullcontext()
-        async with scope:
-            current = launch_identity(self._host_index.get(sid))
-            if current != launch_identity(rec) or self._db.retained_recovery_held(sid):
-                return False
-            return await self._reap_if_current(rec, reason)
+        current = launch_identity(self._host_index.get(sid))
+        if current != launch_identity(rec) or self._db.retained_recovery_held(sid):
+            return False
+        try:
+            self._reap_host_record(rec, reason)
+        except LaunchFencePendingError as exc:
+            log.warning("Session Host reap for %s was not admitted (%s); retaining it",
+                        sid, exc.reason)
+            return False
+        return True
 
     def _launch_lock_busy(self, session_id: str) -> bool:
         """Whether another operation holds ``session_id``'s launch lock."""

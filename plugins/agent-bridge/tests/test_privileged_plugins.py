@@ -658,7 +658,7 @@ async def test_batch_host_recovery_retains_refused_host_and_continues(
     monkeypatch.setattr(session_manager, "_recover_remote_host_records", AsyncMock(return_value=0))
     monkeypatch.setattr(session_manager, "_prune_dead_hosts", MagicMock())
     monkeypatch.setattr(session_manager, "_claim_host_record", MagicMock(return_value=True))
-    reap = AsyncMock(side_effect=AssertionError("refusal must retain the surviving host"))
+    reap = MagicMock(side_effect=AssertionError("refusal must retain the surviving host"))
     monkeypatch.setattr(session_manager, "_reap_host_record", reap)
     attach = AsyncMock(side_effect=[module.PrivilegedLaunchRefused("missing witness"), True])
     monkeypatch.setattr(session_manager, "_reattach_one", attach)

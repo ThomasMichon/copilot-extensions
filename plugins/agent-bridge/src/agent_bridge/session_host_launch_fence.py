@@ -38,9 +38,13 @@ makes that interleaving impossible:
    recorded token (a pidfd or Windows process handle, or ``kill(pid, 0)``
    elsewhere), so "cannot observe" means alive or unknown. A legacy pid
    without a token is signalled as before and must likewise be proven gone.
-   The signal and exit wait block, so they run in a worker thread while the
-   caller keeps holding the session's launch lock; other sessions' work
-   continues on the event loop meanwhile.
+   The signal and exit wait block (at most 0.5 s). A launch-bound operation
+   runs them in a worker thread through :meth:`_reap_launch` while it keeps
+   holding the session's launch lock, so other sessions' work continues on
+   the event loop; a cancelled operation keeps the lock until that worker
+   finishes. A background pass (the startup reattach pass and the stranded-
+   host sweep) instead reaps synchronously on the loop, so its busy-lock
+   sample and its reap have no await between them.
 5. **Durable intent before irreversible effects.** A local reap first commits
    a ``retiring`` marker on the record -- or, for a record already marked,
    re-admits that decision against the fresh index -- then signals, and
@@ -48,14 +52,14 @@ makes that interleaving impossible:
    signalling changes nothing; a failure after it raises with ``signalled``
    set, and the marked record keeps the cleanup obligation. Nothing adopts a
    retiring record: the startup pass and the stranded-host sweep finish it
-   under the session lock, and a resume finishes it before it may respawn
-   (pending while exit is unproven). A cancelled reap's worker thread still
-   completes; the marked record covers its outcome. A launch's target locks
-   and launch-pending marker are released only by the fenced retirement of a confirmed-exited launch (for
-   a background remote reap: once the far side confirms exit, under the
-   session lock, and only while the session object, its lock's acquisition
-   count and its launch-pending marker show no operation since the
-   retirement could have taken those targets).
+   when no operation holds the session's launch lock, and a resume finishes
+   it before it may respawn (pending while exit is unproven). A launch's
+   target locks and launch-pending marker are released only by the fenced
+   retirement of a confirmed-exited launch (for a background remote reap:
+   once the far side confirms exit, under the session lock, and only while
+   the session object, its lock's acquisition count and its launch-pending
+   marker show no operation since the retirement could have taken those
+   targets).
 
 Anything that cannot complete the fence raises
 :class:`LaunchFencePendingError`, which never adopts the launch indexed now and
@@ -145,16 +149,17 @@ def _exited(pid: int, token: str | None) -> bool:
 def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
     """Force-kill each still-recorded process in order; whether all have exited.
 
-    Blocking (a signal, then up to 0.5 s of exit polling), so the reap runs
-    it in a worker thread. A pid whose start-time token no longer matches
-    names another process and is left alone. A pid whose identity cannot be
-    read is not signalled, yet must still be proven gone. Without a recorded
-    token (a legacy record) the pid is killed unpinned, as before, and must
-    then be proven gone by pid liveness alone -- a reused pid keeps the
-    retirement pending rather than passing as exited. A pid can still be
-    reused between the token check and the signal; that window is the same
-    one ``kill(2)`` always has. A signal that fails (a refused ``taskkill``
-    or ``EPERM``) is caught by the exit check, never trusted.
+    Blocking (a signal, then up to 0.5 s of exit polling), so a launch-bound
+    reap runs it in a worker thread (:meth:`_reap_launch`). A pid whose
+    start-time token no longer matches names another process and is left
+    alone. A pid whose identity cannot be read is not signalled, yet must
+    still be proven gone. Without a recorded token (a legacy record) the pid
+    is killed unpinned, as before, and must then be proven gone by pid
+    liveness alone -- a reused pid keeps the retirement pending rather than
+    passing as exited. A pid can still be reused between the token check and
+    the signal; that window is the same one ``kill(2)`` always has. A signal
+    that fails (a refused ``taskkill`` or ``EPERM``) is caught by the exit
+    check, never trusted.
     """
     from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
     from zdd.diagnostics import process_start_time
@@ -308,17 +313,19 @@ class _SessionHostLaunchFenceMixin:
                         "retaining the session", sid, exc.reason)
             raise
 
-    async def _reap_host_record(self, rec: Any, reason: str) -> None:
+    def _reap_host_record(self, rec: Any, reason: str) -> None:
         """Reap a Session Host and its child and retire the durable record.
 
         A **local** launch follows the durable-intent order: commit a
         ``retiring`` marker -- or re-admit an already-marked record against
         the fresh index -- (a failure here changes nothing), kill the child
         then the host -- each only while its pid still carries the recorded
-        start-time token, in a worker thread -- and retire the record once
-        both have exited. A failure after signalling raises with ``signalled``
-        set and leaves the marked record as the cleanup obligation. A **remote** launch's pids
-        live on the far side: its record is retired with the captured
+        start-time token -- and retire the record once both have exited. The
+        exit wait blocks for at most 0.5 s; an async launch-bound caller uses
+        :meth:`_reap_launch` to keep it off the event loop. A failure after
+        signalling raises with ``signalled`` set and leaves the marked record
+        as the cleanup obligation. A **remote** launch's pids live on the far
+        side: its record is retired with the captured
         forward and relays detached under the fence; those are then killed
         and the remote Host stopped in the background, which releases the
         launch's targets only after the far side confirms exit. Raises
@@ -354,7 +361,7 @@ class _SessionHostLaunchFenceMixin:
             self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
         else:
             self._fence_launch(sid, rec, allow_absent=True)
-        if not await asyncio.to_thread(_kill_pinned, _pins(rec)):
+        if not _kill_pinned(_pins(rec)):
             log.warning("Session Host processes for %s did not exit; keeping the "
                         "retiring record as a cleanup obligation", sid)
             raise LaunchFencePendingError(sid, "exit", signalled=True)
@@ -363,14 +370,41 @@ class _SessionHostLaunchFenceMixin:
         except LaunchFencePendingError as exc:
             raise LaunchFencePendingError(sid, exc.reason, signalled=True) from None
 
+    async def _reap_launch(self, rec: Any, reason: str) -> None:
+        """:meth:`_reap_host_record` for an async operation holding the launch lock.
+
+        A local reap's signal and exit wait run in a worker thread, so the
+        event loop keeps serving other sessions while the caller's launch lock
+        stays held. Cancellation does not cut that short: the worker is
+        awaited to completion, so the lock is never released while it may
+        still signal or commit, and only then is the cancellation re-raised.
+        A remote reap only commits and schedules loop work, so it runs inline.
+        """
+        if getattr(rec, "boundary", "local") != "local":
+            self._reap_host_record(rec, reason)
+            return
+        work = asyncio.ensure_future(asyncio.to_thread(self._reap_host_record, rec, reason))
+        interrupted = False
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                interrupted = True
+        if interrupted:
+            if not work.cancelled() and work.exception() is not None:
+                log.warning("Session Host reap for %s failed after cancellation: %s",
+                            rec.session_id, work.exception())
+            raise asyncio.CancelledError
+        work.result()
+
     async def _reap_if_current(self, rec: Any, reason: str) -> bool:
-        """:meth:`_reap_host_record` for callers that settle on success only.
+        """:meth:`_reap_launch` for callers that settle on success only.
 
         Returns whether the reap was admitted; an unadmitted reap is logged
         and leaves the session, record and handles as they are.
         """
         try:
-            await self._reap_host_record(rec, reason)
+            await self._reap_launch(rec, reason)
         except LaunchFencePendingError as exc:
             log.warning("Session Host reap for %s was not admitted (%s); retaining it",
                         rec.session_id, exc.reason)
