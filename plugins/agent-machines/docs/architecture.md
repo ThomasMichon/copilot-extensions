@@ -302,6 +302,45 @@ A matching present task may still be running, queued or unavailable for mutation
 lock, serialization and mutation-time checks remain separate. These helpers
 are unwired, execute no scheduler query and change no registration or ownership.
 
+`windows_root_task_presence_script()` separately compiles an unwired, local
+Task Scheduler COM query for one literal root-task leaf. On execution it connects
+using the current identity, verifies the root folder, and calls `GetTask` without
+enumerating tasks or subfolders. Only a COM `ERROR_FILE_NOT_FOUND` HRESULT
+(`0x80070002`) from that addressed method reports absence; activation, connection,
+folder, permission, path-not-found, managed and unknown failures refuse.
+A present result must retain the exact full root task path, compared ordinally
+without case sensitivity. The JSON retains the requested name and root scope,
+but supplies no definition, activity or mutation authority.
+The [Task Scheduler protocol's retrieval contract](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsch/528539ab-2678-4184-9573-cd624916ef9a)
+distinguishes missing tasks from denied reads. Inert PowerShell method-boundary
+tests exercise the compiled script; native Windows COM error mapping and
+observation cost still require qualification before retirement integration.
+The existing cmdlet definition query remains unchanged and still refuses
+empty/not-found results. This compiler introduces no caller, subprocess,
+polling cadence or registration effect.
+
+`windows_present_task_guard_script()` compiles an unwired, present-only
+observation guard. Compilation reuses the complete definition matcher with an
+independently trusted principal, and requires a known inactive state and actual
+boolean enablement. Absent, partial, busy, unavailable and foreign captured
+definitions refuse. Execution uses the same literal cmdlet definition reader,
+additionally requiring an observed boolean native `Enabled` property. It compares
+the entire fresh definition, identity, state and enablement against typed
+captured values. Both ordered maps use the same field schema and PowerShell JSON
+serializer, with ordinal comparison and no JSON parsing or date coercion.
+Even otherwise permitted spelling or registration-date changes refuse this
+stale-input guard. The definition reader returns partial evidence to its caller
+rather than exiting the containing invocation; existing JSON query contracts
+are preserved.
+
+The guard issues no disable, unregister or other mutation command, and has no
+lifecycle caller. It neither admits absence nor proves an atomic
+compare-and-mutate operation. Future integration still owns lifecycle
+serialization, fresh recorded-lock/activity admission, current generation and
+central-role checks, mutation-time execution, and native Windows behavior/cost
+qualification. Guard compilation does not query the scheduler or observe locks.
+Inert PowerShell provider tests are not native Task Scheduler acceptance.
+
 `live_tier_lock_owner()` separately observes the canonical self/fleet tier's
 recorded PID. It snapshots guarded regular-file bytes, rejects malformed UTF-8,
 non-JSON constants, duplicate fields and non-integer/out-of-range PIDs, and
