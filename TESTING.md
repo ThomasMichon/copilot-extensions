@@ -10278,7 +10278,9 @@ and give the bounded supervisor an eleven-minute outer deadline. This selects
 the distinct `copilot-extensions.windows-native-units/v1` profile with a
 ten-minute whole-packet budget, including preparation, coverage and verification.
 It preserves the exact development inventory, coverage and effect restrictions.
-It refuses non-Windows and composed-candidate execution. The ordinary command,
+It refuses non-Windows and composed-candidate execution. It also needs an
+explicit `--manifest`: commit-bound (derived) runs have no development inventory
+to widen, so the runner refuses `--windows-native` without one. The ordinary command,
 required PR CI and promotion remain limited to five minutes; their packet
 consumers reject the native profile. Portable native-packet inspection requires
 an explicit `verify_packet(..., allow_windows_native=True)` opt-in.
