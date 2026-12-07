@@ -228,6 +228,34 @@ retirement integration. It never vetoes incoming installation readiness.
 Private-bus controls exercise the real transport, not native systemd semantics
 or installed-manager acceptance.
 
+`systemd_reload_reader.reload_and_read_manager_definitions()` is a separate,
+explicit global configuration effect followed by the same referenced-property
+observation. It reloads the entire selected manager, including generators, not
+just the named units; it is not a restart/re-exec or a read-only preflight.
+One dedicated connection subscribes to the pinned unique manager's `Reloading`
+signal by installing its bus match and validating `Manager.Subscribe` before
+submitting `Reload`; a match alone does not enable systemd API-bus broadcasts.
+Disconnect releases the manager-tracked subscription. A denied, malformed,
+stalled or cancelled subscription never submits `Reload`.
+A successful method reply alone is
+insufficient: systemd 255 can acknowledge a reload whose rebuild failed.
+At least one complete `true`/`false` cycle must be observed, with no malformed,
+nested or unfinished cycle. Signals carry no transaction ID, so another
+completed cycle within the caller-guarded interval can satisfy that condition.
+Manager identity/search scope must remain unchanged before any post-reload
+reference. One shared deadline includes observation, loading/references and
+disconnect settlement; no operation retries. Errors and cancellation retain
+whether a reload may already have been submitted, including cleanup failures.
+
+The API is unwired. Its caller must own the global effect and guard canonical
+files/search paths for the entire interval, alongside lifecycle serialization,
+activity/lock admission and fresh mutation-time protection. The result is a
+released point-in-time observation, not a lease or complete stored-definition
+binding: runtime-aware getters can remain overridden after reload. Native
+qualification and file-to-rebuilt-configuration binding remain open. No
+installation, retirement, automatic-update policy or incoming-readiness caller
+changes in this additive boundary.
+
 `systemd_unit_definition.unit_properties_match_rendered()` is a pure, unwired
 comparison of all 99 common `Unit` properties exposed by systemd 255's `GetAll`.
 It compares canonical identity/description, fragment address, configuration and

@@ -52,6 +52,7 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: 0.12.6
+          enable-cache: true
       - name: Install seasoned E2E dependencies
         run: python tools/seasoned_uv.py --uv uv -- --system pyyaml pydantic
       - name: Run session-start consolidation E2E regression suite
@@ -71,6 +72,7 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: 0.12.6
+          enable-cache: true
       - name: Install seasoned E2E dependencies
         run: python tools/seasoned_uv.py --uv uv -- --system pyyaml pydantic
       - name: Run session-start consolidation E2E regression suite

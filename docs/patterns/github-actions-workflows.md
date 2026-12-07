@@ -27,7 +27,7 @@ This pattern governs every workflow under `.github/workflows/`. Mechanical rules
 
 ## Triggers and scheduled hygiene
 
-- **Prefer `pull_request` over `push` on `pr/**` branches.** Use `pull_request` with `branches: [dev]` and `paths:` so checks tie cleanly to PR lifecycle, merge-base diffs, and PR cancellation. Any workflow that must trigger on `push` to `pr/**` must set `concurrency:` with `cancel-in-progress: true`.
+- **Use `pull_request` instead of path-filtered `push` on `pr/**` branches.** On `push`, GitHub evaluates `paths:` against `event.before..event.after`; whenever a contributor rebases a PR branch onto `dev` and force-pushes, that diff includes unrelated commits recently merged into `dev` and false-positively triggers every path-filtered `pr/**` workflow across unrelated PRs. Use `pull_request` with `branches: [dev]` and `paths:` (checking out `${{ github.event.pull_request.head.sha || github.sha }}`) so path filtering uses the PR's merge-base diff and ties cleanly to PR cancellation. Any workflow that must trigger on `push` to `pr/**` must set `concurrency:` with `cancel-in-progress: true`.
 - **Keep schedules proportionate and green.** Do not schedule background maintenance more often than every 6 hours without an explicit need. Fix or pause any scheduled workflow that fails repeatedly instead of burning daily runner minutes on known broken jobs.
 
 ## Enforcement
@@ -35,6 +35,6 @@ This pattern governs every workflow under `.github/workflows/`. Mechanical rules
 Run `python tools/check-workflow-hygiene.py` before opening or updating any PR that touches `.github/workflows/`. It checks:
 
 1. Every `pull_request` and `pr/**`-`push` workflow declares `concurrency:` with PR cancellation enabled (outside explicitly documented serialized allowlist entries).
-2. No `pull_request` workflow defines more than 12 jobs without per-job `if:` gating tied to a change-detection job.
-3. No `pull_request` workflow declares more than 4 `macos-*` jobs without per-job gating.
+2. No `pull_request` or `pr/**`-`push` workflow defines path-filtered `push` on `pr/**` (outside temporary migration allowlist entries).
+3. No `pull_request` or `pr/**`-`push` workflow defines more than 12 expanded jobs, more than 4 `macos-*` jobs, or an ungated dynamic `fromJson(...)` matrix without per-job `if:` gating tied to a change-detection job.
 4. No `schedule` workflow runs more frequently than every 6 hours outside the allowlist.

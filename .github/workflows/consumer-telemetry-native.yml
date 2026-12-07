@@ -2,8 +2,8 @@ name: Consumer telemetry command native acceptance
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["pr/**"]
+  pull_request:
+    branches: [dev]
     paths:
       - ".github/workflows/consumer-telemetry-native.yml"
       - "libs/process-telemetry/**"
@@ -53,8 +53,8 @@ on:
       - "plugins/agent-dispatch/tests/test_bridge_continuation_cli.py"
 
 concurrency:
-  group: consumer-telemetry-native-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: consumer-telemetry-native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -67,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@v5
@@ -76,10 +76,11 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+          enable-cache: true
       - name: Qualify exact source through the contained plugin owner
         shell: pwsh
         env:
-          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $actual = (git rev-parse HEAD).Trim()
           if ($actual -ne $env:EXPECTED_SHA) { throw "Native checkout differs from its immutable dispatch" }
@@ -173,7 +174,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: consumer-telemetry-ubuntu-latest-${{ github.sha }}
+          name: consumer-telemetry-ubuntu-latest-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             ${{ runner.temp }}/consumer-telemetry-results
             ${{ runner.temp }}/bridge-selector-legacy-results
@@ -193,7 +194,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@v5
@@ -202,10 +203,11 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+          enable-cache: true
       - name: Qualify exact source through the contained plugin owner
         shell: pwsh
         env:
-          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $actual = (git rev-parse HEAD).Trim()
           if ($actual -ne $env:EXPECTED_SHA) { throw "Native checkout differs from its immutable dispatch" }
@@ -298,7 +300,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: consumer-telemetry-windows-latest-${{ github.sha }}
+          name: consumer-telemetry-windows-latest-${{ github.event.pull_request.head.sha || github.sha }}
           path: |
             ${{ runner.temp }}/consumer-telemetry-results
             ${{ runner.temp }}/bridge-selector-legacy-results

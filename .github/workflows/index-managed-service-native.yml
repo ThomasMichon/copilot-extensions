@@ -51,6 +51,7 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.13.7"
+          enable-cache: true
       - name: Prepare development and independent application interpreters
         run: uv python install --no-bin --no-registry "$(cat .python-version)" cpython@3.11.18 cpython@3.10.20
       - name: Record native process-tool privilege metadata
@@ -175,6 +176,7 @@ jobs:
       - uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.13.7"
+          enable-cache: true
       - name: Prepare the development and declared bootstrap interpreters
         run: uv python install --no-bin --no-registry "$(cat .python-version)" cpython@3.11.18 cpython@3.10.20
       - name: Retain unresolved worker admission cleanup through service shutdown
