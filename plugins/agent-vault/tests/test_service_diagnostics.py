@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import threading
 import time
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from agent_vault import cli, config, extensions, service, service_diagnostics
 from agent_vault.command_transport import CommandRoute
 from agent_vault.extensions import ExtensionRegistry
+from agent_vault.service_connections import VaultConnections
 from agent_vault.service_diagnostics import (
     BUILTIN_ACTIONS, DIAGNOSTICS_VERSION, MAX_LABELS, OVERFLOW_LABEL, UNRECOGNIZED_LABEL,
     RequestCounters, ServiceDiagnostics, process_memory,
@@ -264,3 +268,52 @@ def test_health_advertises_diagnostics_only_with_a_diagnostics_owner(
     assert vault._generation_health()["diagnostics_versions"] == [DIAGNOSTICS_VERSION]
     monkeypatch.setattr(vault, "_diagnostics", None)
     assert vault._generation_health()["diagnostics_versions"] == []
+
+
+def test_health_ping_and_diagnostics_answer_while_credential_workers_are_saturated() -> None:
+    release = threading.Event()
+    started = threading.Event()
+    threads: dict[str, str] = {}
+
+    class SaturatedService:
+        _shutdown = False
+        _runtime_can_work = True
+
+        def _handle_admitted_request(
+            self, request: dict[str, Any], peer: str, transport: str,
+        ) -> dict[str, Any]:
+            threads[request["action"]] = threading.current_thread().name
+            if request["action"] == "get":
+                started.set()
+                assert release.wait(5)
+            return {"ok": True, "action": request["action"]}
+
+    async def scenario() -> None:
+        shared = ThreadPoolExecutor(max_workers=1)
+        asyncio.get_running_loop().set_default_executor(shared)
+        connections = VaultConnections(cast(Any, SaturatedService()), cast(Any, None))
+        writer = cast(asyncio.StreamWriter, object())
+        try:
+            held = connections.request(writer, {"action": "get"}, "peer", "test")
+            queued = connections.request(writer, {"action": "get"}, "peer", "test")
+            for _ in range(500):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started.is_set()
+            ping = connections.request(writer, {"action": "ping", "health_only": True}, "peer", "test")
+            report = connections.request(writer, {"action": "diagnostics", "op": "status"}, "peer", "test")
+            assert ping is not None and report is not None
+            answers = await asyncio.wait_for(asyncio.gather(ping, report), 2)
+            assert [answer["action"] for answer in answers] == ["ping", "diagnostics"]
+            assert queued is not None and not queued.done()
+        finally:
+            release.set()
+        assert held is not None and queued is not None
+        await asyncio.gather(held, queued)
+        await connections.close([], [], lambda: None)
+
+    asyncio.run(scenario())
+    assert threads["ping"].startswith("vault-control")
+    assert threads["diagnostics"].startswith("vault-control")
+    assert not threads["get"].startswith("vault-control")

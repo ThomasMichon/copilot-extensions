@@ -906,7 +906,9 @@ detach children from their caller or change credential stdin/output handling.
   action names are kept (anything else counts as `(unrecognized)`), and no
   request values are retained. The CLI first checks that the running service
   advertises `diagnostics_versions` in its health-only ping and refuses an
-  older service without sending the request. For memory
+  older service without sending the request. Health-only pings and diagnostics
+  run on a small reserved worker pool, so they still answer while credential
+  requests occupy every shared worker. For memory
   growth, run `--op trace-start` (optionally `--frames N`), then repeated
   `--op trace-snapshot --top N` to see allocation sites that grew since the
   previous snapshot, and `--op trace-stop` when done because tracing adds
