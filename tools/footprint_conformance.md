@@ -223,13 +223,15 @@ runners treat a feed-only stop as neutral, as above.
   application's `apps/<app>/runtime-source.json` (`--a-main <sha>` overrides),
   or current Main when B is a candidate; `--a-footprint` reuses a prepared A.
   Nothing unreleased is fetched. A and B must differ in full version.
-- **`update`** (any application): stage and activate A, hold a consumer,
+- **`update`** (any routed or command-only application): stage and activate A, hold a consumer,
   stage B while A keeps serving and stays selected, activate B (the outgoing
   service must retire within 120 s and must not still serve B), repeat B
-  idempotently, then reverse to A with the same retirement proof. The
+  idempotently, run B's declared commands, then reverse to A with the same retirement proof. The
   workflow covers `worktree-manager` (resident daemon),
   `agent-dispatch-service` (private routing) and `budget-guidance`
-  (command-only).
+  (command-only). A and B are classified separately, so a service B adds is
+  checked as a service; an application that declares a service without proved
+  private routing on either side is refused.
 - **`overlap`** (`worktree-manager`): a second transition back to A starts
   while the first (A -> B) is still running or its outgoing daemon has not
   exited. The case is refused (`overlap not achieved`) rather than passed if
@@ -248,6 +250,8 @@ Every case holds an authenticated subscriber on each serving daemon across
 staging and activation, so the Manager's idle linger cannot end a daemon and
 cause a false failure. A held consumer tolerates its daemon going away only
 once that daemon has exited; an error while it still runs fails the step.
+Every retirement and convergence wait is bounded by the run's ordinary-work
+deadline, leaving the cleanup reserve intact.
 
 ```powershell
 python tools/footprint_conformance.py transition --case update --app worktree-manager --main --work-root <new-empty-dir> --tolerate-active-profile

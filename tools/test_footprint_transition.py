@@ -1,7 +1,7 @@
 """Footprint transition matrix (T2): retirement, overlap and duplicate-daemon logic with fakes."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import sys
 import threading
@@ -34,6 +34,8 @@ def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "ag
     run.plans = {"A": (_app(name, "1.0", root),), "B": (_app(name, "2.0", root),)}
     run.applications = run.plans["A"]
     run.kinds = {name: kind}
+    run.side_kinds = {"A": {name: kind}, "B": {name: kind}}
+    run.deadline = time.monotonic() + 60
     run.pids, run.seen, run.evidence = {}, set(), {}
     run.subscribers = ExitStack()
     run.own = set()
@@ -49,8 +51,9 @@ def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "ag
     # A private successor publishes one listening, fixture-private endpoint unless a test says otherwise.
     run.listeners, run.before, run.ports = set(), {}, []
     monkeypatch.setattr(run, "_scan", lambda root=None: [], raising=False)
-    monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: [SimpleNamespace(port=None, version=None), SimpleNamespace(port=5, version=None)],
-    )
+    # A port-less version record must not count as a closed listener.
+    endpoints = [SimpleNamespace(port=None, version=None), SimpleNamespace(port=5, version=None)]
+    monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: endpoints)
     monkeypatch.setattr(guard, "port_open", lambda port: True)
     monkeypatch.setattr(guard, "private_endpoint_problems", lambda *args, **kwargs: [])
     return run
@@ -173,6 +176,7 @@ def _overlap_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, routed: st
 
     monkeypatch.setattr(cutover, "routed_endpoint", lambda root: SimpleNamespace(pid=22, version=routed))
     monkeypatch.setattr(threading, "Thread", _Finished)
+    monkeypatch.setattr(run, "subscriber", lambda endpoint, root: nullcontext(), raising=False)
     return run
 
 
@@ -277,3 +281,62 @@ def test_transition_requires_exactly_one_application(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="exactly one --app"):
         conformance.main(["transition", "--case", "update", "--app", "a", "--app", "b",
                           "--work-root", str(tmp_path / "w")])
+
+
+def test_a_service_introduced_by_b_is_checked_as_a_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A command-only A must not let B's new service skip its liveness checks.
+    run = _harness(tmp_path, monkeypatch, kind="command-only")
+    run.side_kinds["B"] = {"agent-dispatch-service": "private"}
+    monkeypatch.setattr(run, "_current_pids", lambda app: set(), raising=False)
+
+    with pytest.raises(AssertionError, match="no live service after activating B"):
+        run._move("B", staged=True)
+
+
+def test_gate_refuses_an_unrouted_service_on_either_side(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _harness(tmp_path, monkeypatch, kind="command-only")
+    run.side_kinds["B"] = {"agent-dispatch-service": "unrouted"}
+
+    with pytest.raises(conformance.StepRefused, match="B: agent-dispatch-service declares a service"):
+        run.gate()
+
+
+def test_retirement_waits_stop_at_the_run_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _harness(tmp_path, monkeypatch)
+    monkeypatch.setattr(transition, "RETIRE_SECONDS", 60.0)
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: True)
+    run.deadline = time.monotonic() + 0.5
+
+    started = time.monotonic()
+    assert run._retired({11}) == [11]
+    assert time.monotonic() - started < 5
+
+
+def test_held_subscriber_fails_when_renewal_fails_while_its_daemon_lives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from work_coalescing_singleton import client
+    from worktree_manager import mux_serving_observation
+
+    monkeypatch.setattr(mux_serving_observation, "_existing_token", lambda root: ("token", None))
+    calls: list[int] = []
+
+    def subscribe(*args: Any) -> None:
+        calls.append(1)
+        if len(calls) > 1:
+            raise ConnectionResetError("renewal refused")
+
+    monkeypatch.setattr(client, "subscribe", subscribe)
+    monkeypatch.setattr(client, "release", lambda *args: None)
+    monkeypatch.setattr(transition, "RENEW_SECONDS", 0.01)
+    monkeypatch.setattr(transition, "RETIRE_SECONDS", 0.1)
+    endpoint = SimpleNamespace(client_host="127.0.0.1", port=1, pid=7)
+    alive = {7}
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: pid in alive)
+
+    with pytest.raises(RuntimeError, match="renewal refused"), transition.held_subscriber(endpoint, tmp_path):
+        guard.wait_until(lambda: len(calls) > 1, timeout=5, interval=0.01)
+    alive.clear()
+    calls.clear()
+    with transition.held_subscriber(endpoint, tmp_path):
+        guard.wait_until(lambda: len(calls) > 1, timeout=5, interval=0.01)

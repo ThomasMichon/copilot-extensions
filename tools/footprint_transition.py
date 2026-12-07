@@ -54,6 +54,8 @@ from footprint_conformance_producer import git
 CASES = ("update", "overlap", "legacy")
 # An outgoing service must retire within this budget once its successor is routed.
 RETIRE_SECONDS = 120.0
+RENEW_SECONDS = 10.0
+RENEW_JOIN_SECONDS = 15.0
 LEGACY_SELECTOR = b"legacy\n"
 NEW_SELECTOR = b"new\n"
 
@@ -79,32 +81,33 @@ def is_manager_daemon(command: str) -> bool:
 
 
 @contextmanager
-def held_subscriber(endpoint: Any, root: Path) -> Iterator[None]:
+def held_subscriber(endpoint: Any, root: Path, *, deadline: float | None = None) -> Iterator[None]:
     """Hold consumer demand on one daemon instance across a transition that retires it.
 
     Renewal and release errors are tolerated only once that instance has exited;
-    a failure while it is still alive is a real consumer failure.
+    a failure while it is still alive is a real consumer failure. Renewal only
+    records failures; they are judged on exit, within ``deadline`` (monotonic).
     """
     from work_coalescing_singleton import client
     from worktree_manager.mux_serving_observation import _existing_token
 
     token, _identity = _existing_token(root)
     identity = client.new_client_id()
-    errors: list[Exception] = []
+    failures: list[Exception] = []
     stopped = threading.Event()
 
     def retired() -> bool:
         # A retiring daemon may stop answering shortly before it exits.
+        budget = RETIRE_SECONDS if deadline is None else min(RETIRE_SECONDS, deadline - time.monotonic())
         return bool(endpoint.pid) and guard.wait_until(
-            lambda: not guard.pid_alive(endpoint.pid), timeout=RETIRE_SECONDS, interval=1)
+            lambda: not guard.pid_alive(endpoint.pid), timeout=max(0.0, budget), interval=1)
 
     def renew() -> None:
-        while not stopped.wait(10):
+        while not stopped.wait(RENEW_SECONDS):
             try:
                 client.subscribe(endpoint.client_host, endpoint.port, token, identity)
             except Exception as error:
-                if not retired():
-                    errors.append(error)
+                failures.append(error)
                 return
 
     client.subscribe(endpoint.client_host, endpoint.port, token, identity)
@@ -114,12 +117,17 @@ def held_subscriber(endpoint: Any, root: Path) -> Iterator[None]:
         yield
     finally:
         stopped.set()
-        renewal.join(timeout=5)
+        # Each request is bounded by the client's own dial and completion timeouts.
+        renewal.join(timeout=RENEW_JOIN_SECONDS)
+        errors: list[Exception] = []
+        if renewal.is_alive():
+            errors.append(TimeoutError(f"renewal still running after {RENEW_JOIN_SECONDS:.0f}s"))
         try:
             client.release(endpoint.client_host, endpoint.port, token, identity)
         except Exception as error:
-            if not retired():
-                errors.append(error)
+            failures.append(error)
+        if failures and not retired():
+            errors.extend(failures)
         if errors:
             raise RuntimeError(f"consumer of pid {endpoint.pid} failed while it was alive: {errors}")
 
@@ -139,6 +147,8 @@ class Transition(base.Conformance):
         self.legacy_source: Path | None = None
         self.legacy_endpoint: Any = None
         self.overlap_middle: set[int] = set()
+        self.overlap_endpoint: Any = None
+        self.side_kinds: dict[str, dict[str, str]] = {}
 
     @property
     def mode(self) -> str:
@@ -155,8 +165,9 @@ class Transition(base.Conformance):
             middle = (("stage", self.stage), ("activate", self.activate),
                       ("private-endpoint", self.private_endpoint), ("health", self.health),
                       ("stage-b", self.stage_b))
-            middle += ((("activate-b", self.activate_b), ("repeat", self.repeat), ("reverse", self.reverse),
-                        ("commands", self.commands)) if self.case == "update" else
+            # Probe B's launchers while B is selected, then A's after the reverse.
+            middle += ((("activate-b", self.activate_b), ("repeat", self.repeat), ("commands-b", self.commands),
+                        ("reverse", self.reverse), ("commands", self.commands)) if self.case == "update" else
                        (("overlap", self.overlap),))
         try:
             for name, action in (
@@ -186,7 +197,14 @@ class Transition(base.Conformance):
 
     def produce(self) -> str:
         tree = Path(self.args.tree or REPO).absolute()
-        main = git(tree, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+        resolved: list[str] = []
+
+        def main() -> str:
+            # Only composition and the legacy checkout need Main; prepared footprints do not.
+            if not resolved:
+                resolved.append(git(tree, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"))
+            return resolved[0]
+
         notes = []
         if self.sources["B"] is None:
             self.sources["B"], self.seeds, note = compose(
@@ -197,7 +215,7 @@ class Transition(base.Conformance):
         if self.sources["A"] is None and self.case != "legacy":
             # A candidate B updates from the current Main release; Main B from the release before it.
             candidate = not self.args.main and self.args.b_footprint is None
-            reference = self.args.a_main or (main if candidate else previous_main(tree, main, self.apps[0]))
+            reference = self.args.a_main or (main() if candidate else previous_main(tree, main(), self.apps[0]))
             self.sources["A"], _seeds, note = compose(
                 tree, self.work / "a", self.apps, main_mode=True, commit=None, main_ref=reference,
                 deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
@@ -205,7 +223,7 @@ class Transition(base.Conformance):
             notes.append(f"A {note}")
         if self.case == "legacy":
             self.legacy_source = self.work / "l"
-            reference = self.args.legacy_commit or main
+            reference = self.args.legacy_commit or main()
             git(None, "clone", "--quiet", "--shared", "--no-checkout", str(tree), str(self.legacy_source),
                 timeout=900)
             git(self.legacy_source, "checkout", "--quiet", "--detach", reference, timeout=900)
@@ -223,6 +241,7 @@ class Transition(base.Conformance):
         note = super().plan()
         first = "B" if self.case == "legacy" else "A"
         self.plans[first] = self.applications
+        self.side_kinds[first] = dict(self.kinds)
         if self.case == "legacy":
             if self.apps != ["worktree-manager"]:
                 raise ValueError("the legacy case covers the resident Manager only (--app worktree-manager)")
@@ -234,15 +253,30 @@ class Transition(base.Conformance):
         assert source_b is not None
         footprint, _kept = select_footprint(source_b, self.apps, self.work / "footprint-selected-b")
         self.plans["B"] = plan(footprint, self.home / ".copilot-extensions" / "apps", selected=tuple(self.apps))
+        # B may declare a service A did not, so each side keeps its own classification.
+        self.side_kinds["B"] = {app.name: base.classify(app.name, self._declaration(app))
+                                 for app in self.plans["B"]}
         same = [a.name for a, b in zip(self.plans["A"], self.plans["B"]) if a.version == b.version]
         if same:
             raise StepRefused(f"A and B carry the same version for {same}; nothing to transition")
         return "A " + note + "; B " + ", ".join(f"{app.name}@{app.version}" for app in self.plans["B"])
 
+    def gate(self) -> str:
+        """Gate every side; transitions observe successors only through private routing."""
+        notes = []
+        for side, kinds in sorted(self.side_kinds.items()):
+            unrouted = sorted(name for name, kind in kinds.items() if kind == "unrouted")
+            if unrouted:
+                raise StepRefused(f"{side}: {', '.join(unrouted)} declares a service without proved private "
+                                  f"routing; a transition cannot observe its successor")
+            notes.append(f"{side} " + base.gate(kinds, disposable=False))
+        return "; ".join(notes)
+
     # ----- observation helpers
 
     def _use(self, side: str) -> None:
         self.applications = self.plans[side]
+        self.kinds = dict(self.side_kinds.get(side, self.kinds))
 
     def _versions(self) -> dict[str, str | None]:
         return {app.name: _read(app.root / "current-version") for app in self.applications}
@@ -269,7 +303,7 @@ class Transition(base.Conformance):
 
     def subscriber(self, endpoint: Any, root: Path) -> Any:
         # The daemon a consumer holds legitimately retires when the profile moves on.
-        return held_subscriber(endpoint, root)
+        return held_subscriber(endpoint, root, deadline=self.deadline)
 
     def _hold(self, app: Any) -> Any:
         endpoint = self._manager_endpoint(app)
@@ -278,9 +312,10 @@ class Transition(base.Conformance):
         return endpoint
 
     def _retired(self, pids: set[int]) -> list[int]:
-        """Wait for ``pids`` to exit; return the ones still alive after the budget."""
-        guard.wait_until(lambda: not any(guard.pid_alive(pid) for pid in pids), timeout=RETIRE_SECONDS,
-                         interval=1)
+        """Wait for ``pids`` to exit within the ordinary-work deadline; return those still alive."""
+        if pids:
+            guard.wait_until(lambda: not any(guard.pid_alive(pid) for pid in pids),
+                             timeout=self._remaining(RETIRE_SECONDS), interval=1)
         return sorted(pid for pid in pids if guard.pid_alive(pid))
 
     def _move(self, target: str, *, staged: bool) -> str:
@@ -415,6 +450,7 @@ class Transition(base.Conformance):
             raise AssertionError("first transition neither routed B nor finished in time")
         if "pid" not in reached:
             raise AssertionError(f"first transition finished without ever routing B {b_version}")
+        self._hold_while_alive(cutover.routed_endpoint(app.root), app, b_version)
         overlapped = worker.is_alive() or any(guard.pid_alive(pid) for pid in first_out)
         middle = {reached["pid"]} if reached["pid"] else set()
         self.seen |= middle
@@ -433,25 +469,44 @@ class Transition(base.Conformance):
         except Exception as error:
             # Chained so the recorder still retains any native cleanup custody it carries.
             raise AssertionError(f"second: {type(error).__name__}: {error}") from error
+        # Hold A before joining the first installer so idle grace cannot retire it meanwhile.
+        self.overlap_endpoint = self._hold_while_alive(cutover.routed_endpoint(app.root), app, app.version)
+
+    def _hold_while_alive(self, endpoint: Any, app: Any, version: str) -> Any:
+        """Hold ``endpoint`` if it still routes ``version``; a holder lost to retirement is not a failure."""
+        if endpoint is None or endpoint.version != version or not endpoint.pid:
+            return None
+        try:
+            self.subscribers.enter_context(self.subscriber(endpoint, app.root))
+        except Exception:
+            if guard.pid_alive(endpoint.pid):
+                raise
+            return None
+        self.seen.add(endpoint.pid)
+        return endpoint
 
     def _overlap_converge(self, app: Any, first_out: set[int]) -> str:
         self._expect_versions("A", "after the overlapping transitions")
-        endpoint = self._hold(app)
+        endpoint = self._manager_endpoint(app)
+        if self.overlap_endpoint is None or self.overlap_endpoint.pid != endpoint.pid:
+            endpoint = self._hold(app)
         retiring = (first_out | self.overlap_middle) - {endpoint.pid}
         left = self._retired(retiring)
+        if left:
+            self.seen |= set(left)
+            raise AssertionError(f"no convergence: outgoing {left} still alive (routed {endpoint.pid})")
         state: dict[str, Any] = {}
 
         def single() -> bool:
             state["daemons"] = sorted(self._manager_daemons())
             return bool(state["daemons"] == [endpoint.pid])
 
-        converged = guard.wait_until(single, timeout=RETIRE_SECONDS, interval=2)
+        converged = guard.wait_until(single, timeout=self._remaining(RETIRE_SECONDS), interval=2)
         self.pids[app.name] = {endpoint.pid}
         self.seen |= set(state.get("daemons", []))
         self.evidence["overlap"]["converged"] = {"pid": endpoint.pid, "daemons": state.get("daemons")}
-        if left or not converged:
-            raise AssertionError(f"no convergence: outgoing alive {left}, fixture daemons {state.get('daemons')}"
-                                 f" (routed {endpoint.pid})")
+        if not converged:
+            raise AssertionError(f"no convergence: fixture daemons {state.get('daemons')} (routed {endpoint.pid})")
         return (f"second transition started with first running={self.evidence['overlap']['first-transition-running']}"
                 f" outgoing alive={self.evidence['overlap']['outgoing-alive']}; converged on pid "
                 f"{endpoint.pid} at A with one fixture daemon")
@@ -507,7 +562,7 @@ class Transition(base.Conformance):
             state["daemons"] = sorted(self._manager_daemons())
             return state["daemons"] == [expected]
 
-        if not guard.wait_until(single, timeout=RETIRE_SECONDS, interval=2):
+        if not guard.wait_until(single, timeout=self._remaining(RETIRE_SECONDS), interval=2):
             self.seen |= set(state["daemons"])
             raise AssertionError(f"{when}: fixture Manager daemons {state['daemons']}, expected only {expected}"
                                  f" (duplicate daemon)")
@@ -526,7 +581,7 @@ class Transition(base.Conformance):
         self._selector(LEGACY_SELECTOR)
         endpoint = self._legacy_ensure()
         assert self.legacy_root is not None
-        self.subscribers.enter_context(held_subscriber(endpoint, self.legacy_root))
+        self.subscribers.enter_context(self.subscriber(endpoint, self.legacy_root))
         self._single_daemon(endpoint.pid, "legacy start")
         self.pids["worktree-manager@legacy"] = {endpoint.pid}
         self.legacy_endpoint = endpoint
@@ -554,7 +609,7 @@ class Transition(base.Conformance):
         self._selector(LEGACY_SELECTOR)
         endpoint = self._legacy_ensure()
         assert self.legacy_root is not None
-        self.subscribers.enter_context(held_subscriber(endpoint, self.legacy_root))
+        self.subscribers.enter_context(self.subscriber(endpoint, self.legacy_root))
         daemons = self._single_daemon(endpoint.pid, "new -> legacy")
         self.pids["worktree-manager@legacy"] = {endpoint.pid}
         self.evidence["restored"] = {"pid": endpoint.pid, "version": endpoint.version, "daemons": daemons}
