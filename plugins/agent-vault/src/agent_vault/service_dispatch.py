@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,22 @@ if TYPE_CHECKING:
 
 
 def handle_admitted(
+    service: VaultService, request: dict[str, Any], peer: str, transport: str,
+    resolve_kpdb: Callable[..., str | None], selected_cache: Callable[[], PersistentCache],
+) -> dict[str, Any]:
+    """Dispatch one admitted request and count it in the service's bounded totals."""
+    started = time.monotonic()
+    response: dict[str, Any] | None = None
+    try:
+        response = _dispatch(service, request, peer, transport, resolve_kpdb, selected_cache)
+        return response
+    finally:
+        service._diagnostics.requests.record(
+            request.get("action"), bool(response and response.get("ok")), time.monotonic() - started,
+        )
+
+
+def _dispatch(
     service: VaultService, request: dict[str, Any], peer: str, transport: str,
     resolve_kpdb: Callable[..., str | None], selected_cache: Callable[[], PersistentCache],
 ) -> dict[str, Any]:

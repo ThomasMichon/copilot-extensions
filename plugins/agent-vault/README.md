@@ -420,7 +420,7 @@ Supported built-in command groups:
 | Entries | `get`, `batch-get`, `has`, `search`, `list`/`ls`, `show`, `add`, `set-password`, `set-username`, `remove`/`rm`, `move`/`mv`, `copy`/`cp` |
 | Authenticated HTTP | `curl -- <supported curl arguments>` (explicit URL binding, no caller-visible credential) |
 | SSH keys | `import-key`, `export-key`, `ssh-key prepare --entry SSH/node-a`, `ssh-key install --entry SSH/node-a --directory <absolute-path>` |
-| Service | `ping`, `start`, `stop`, `lock`, `unlock` (`--terminal`/`--here`) |
+| Service | `ping`, `start`, `stop`, `lock`, `unlock` (`--terminal`/`--here`), `diagnostics` |
 | Config | `which`, `vault list`, `vault add`, `vault set-default`, `vault remove` |
 | Git HTTPS credentials | `git-credential get|store|erase` (delegates allowlisted hosts to local Git Credential Manager) |
 | Persistent cache | `cache-populate`, `cache-status`, `cache-clear`, `cache-verify`, `cache-inspect`, `cache-machine-prepare` |
@@ -899,6 +899,22 @@ detach children from their caller or change credential stdin/output handling.
 - Windows updates start the incoming generation independently; the old build preferably settles work and retires itself. A bounded, ownership-checked central retirement handles stuck predecessors, but live credential children retain writer exclusion. Compatible private auth handoff preserves unexpired unlocked state without resetting its lifetime. See [runtime replacement](docs/runtime-replacement.md) for the contract, readiness distinction and remaining POSIX/systemd migration.
 - Disabled task autostart is preserved without skipping explicit service-enabled installation/update or installer `start`. Management success requires the selected generation to accept work, not merely an older daemon's healthy ping. POSIX update/start apply the same generation-readiness requirement; existing unit enrollment is preserved.
 - There is **no** `agent-vault doctor` subcommand today. Use `agent-vault ping`, `agent-vault which`, `agent-vault cache-status`, and the installer `status` action for troubleshooting.
+- `agent-vault diagnostics` reports the running service's resident memory, Python
+  runtime and garbage-collector counts, and cumulative per-action request
+  totals without starting a service. The service keeps no request history: the
+  action label set is bounded, only known built-in or registered extension
+  action names are kept (anything else counts as `(unrecognized)`), and no
+  request values are retained. The CLI first checks that the running service
+  advertises `diagnostics_versions` in its health-only ping and refuses an
+  older service without sending the request. Health-only pings and diagnostics
+  run on a small reserved worker pool, so they still answer while credential
+  requests occupy every shared worker. For memory
+  growth, run `--op trace-start` (optionally `--frames N`), then repeated
+  `--op trace-snapshot --top N` to see allocation sites that grew since the
+  previous snapshot, and `--op trace-stop` when done because tracing adds
+  overhead. `--op trim --collect` runs a full collection and, on Linux, asks
+  glibc to return free heap pages, reporting resident memory before and after.
+  `agent-vault ping` also shows the service's resident memory as `rss=... MiB`.
 
 ## Persistent cache and sealed values
 
