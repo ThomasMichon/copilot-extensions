@@ -193,7 +193,7 @@ def test_status_line_reports_resident_memory_when_service_provides_it() -> None:
 
 
 def _route_sender(route: CommandRoute) -> None:
-    route.sender = lambda request, timeout: None  # type: ignore[assignment]
+    route.sender = lambda request, timeout: None
 
 
 def test_cli_refuses_an_old_service_without_sending_diagnostics(

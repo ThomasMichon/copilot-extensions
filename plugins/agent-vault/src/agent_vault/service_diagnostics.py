@@ -137,7 +137,7 @@ def process_memory(
                 memory["native_threads"] = int(fields[0])
     except OSError:
         pass
-    if "peak_rss_bytes" not in memory:
+    if sys.platform != "win32" and "peak_rss_bytes" not in memory:
         try:
             import resource
 
