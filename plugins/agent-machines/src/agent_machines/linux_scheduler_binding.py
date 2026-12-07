@@ -13,6 +13,8 @@ from . import systemd_manager_reader as reader
 from . import systemd_reload_reader as reload_reader
 from .systemd_referenced_reader import FrozenVariant, ReferencedUnit
 
+_GENERATORS = frozenset(("generator", "generator.early", "generator.late"))
+
 
 def _directory_identity(path: Path) -> tuple[int, ...] | None:
     try:
@@ -48,6 +50,7 @@ def _auxiliary_names(name: str) -> set[str]:
 class _SearchScope:
     ancestors: tuple[tuple[Path, tuple[int, ...] | None], ...]
     absent: tuple[Path, ...]
+    regenerable: frozenset[Path]
 
     @classmethod
     def capture(cls, roots: tuple[str, ...], directory: Path, names: tuple[str, ...]) -> _SearchScope:
@@ -58,19 +61,34 @@ class _SearchScope:
             raise retirement.RetirementRefused("manager search paths are not canonical")
         ancestors = dict.fromkeys(parent for path in paths for parent in (*reversed(path.parents), path))
         identities = tuple((path, _directory_identity(path)) for path in ancestors)
+        generator_roots = {
+            parent / name
+            for parent in {path.parent for path in paths if path.parent.name == "systemd"}
+            if all(parent / name in paths for name in _GENERATORS)
+            for name in _GENERATORS
+        }
+        protected = {*directory.parents, directory}
+        regenerable = frozenset(
+            path for path in ancestors
+            if path not in protected and any(path.is_relative_to(root) for root in generator_roots)
+        )
         auxiliaries = sorted(set().union(*(_auxiliary_names(name) for name in names)))
         absent = tuple(
             path / name for path in paths
             for name in (*(() if path == directory else names), *auxiliaries)
         )
         _require_absent(absent)
-        return cls(identities, absent)
+        return cls(identities, absent, regenerable)
 
-    def verify(self) -> None:
+    def verify(self, *, after_reload: bool = False) -> _SearchScope:
+        current: list[tuple[Path, tuple[int, ...] | None]] = []
         for path, expected in self.ancestors:
-            if _directory_identity(path) != expected:
+            actual = _directory_identity(path)
+            if actual != expected and not (after_reload and path in self.regenerable):
                 raise retirement.RetirementRefused(f"unit search ancestor changed: {path}")
+            current.append((path, actual))
         _require_absent(self.absent)
+        return _SearchScope(tuple(current), self.absent, self.regenerable)
 
 
 @dataclass(frozen=True)
@@ -135,16 +153,17 @@ class _BindingGuard:
     pairs: tuple[RebuiltLinuxPair, ...] | None = None
     scope: _SearchScope | None = None
 
-    def _verify_files(self) -> None:
+    def _verify_files(self, *, after_reload: bool = False) -> None:
         if self.pairs is None or self.scope is None:
             raise retirement.RetirementRefused("canonical file scope was not captured")
-        self.scope.verify()
+        scope = self.scope.verify(after_reload=after_reload)
         for pair in self.pairs:
             pair.files.verify()
         if retirement._single_linux_unit_directory(self.tasks, self.home) != self.directory:
             raise retirement.RetirementRefused("canonical directory changed during rebuild")
         for tier in self.tiers:
             retirement._require_idle_tier_lock(self.kind, tier, self.home)
+        self.scope = scope
 
     def before_reload(self, before: reader.ManagerObservation) -> None:
         try:
@@ -168,7 +187,7 @@ class _BindingGuard:
 
     def after_read(self, result: reload_reader.ReloadedManagerObservation) -> None:
         try:
-            self._verify_files()
+            self._verify_files(after_reload=True)
             if tuple(unit.unit.name for unit in result.definitions.units) != self.names:
                 raise retirement.RetirementRefused("rebuilt observation did not address the captured units")
             for unit in result.definitions.units:
@@ -196,7 +215,11 @@ async def reload_and_bind_linux_definitions(
 
     All pairs must exist and match supported complete renderer bodies before
     submitting Reload. Other exact fragments, type/name/dash-prefix drop-ins
-    and dependency directories refuse, as do linked or replaced search ancestors.
+    and dependency directories refuse, as do links or replaced stable ancestors.
+    The complete generator/generator.early/generator.late sibling layout under
+    a systemd parent in UnitPath may be regenerated only across the completed
+    reload, never by relaxing canonical-file ancestry or relevant-name checks.
+    The returned scope pins the post-reload directory identities again.
     File identities/content and search scope are rechecked before submission
     and after reading the rebuilt, unaliased, non-transient canonical fragments.
     One shared bus deadline covers all tiers, the reload and connection cleanup.
@@ -207,7 +230,8 @@ async def reload_and_bind_linux_definitions(
     property comparison, independent manager defaults, native qualification,
     activity admission and fresh mutation-time protection remain necessary.
     A refusal preserves outgoing registrations and must not veto an incoming
-    installation. No files are created, replaced or removed.
+    installation. This helper directly edits no canonical scheduler file;
+    the explicit manager reload still regenerates its own output files.
     """
     try:
         if (

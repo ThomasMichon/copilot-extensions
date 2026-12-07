@@ -263,7 +263,13 @@ again immediately before the single global reload and after the referenced
 read. Partial pairs refuse before reload; they remain supported only by the
 separate unloaded preflight. Shadow fragments, type/name/dash-prefix drop-ins
 and dependency directories are unsupported in every manager search root.
-Linked or replaced search ancestors refuse; unrelated generator output does
+Links and replaced stable ancestors refuse. The complete
+`generator`/`generator.early`/`generator.late` sibling layout under a `systemd`
+parent, as exposed by the addressed `UnitPath`, may be removed, recreated or
+created across a completed reload. Stable parents and canonical-file ancestry
+stay pinned, and symlink/relevant-name checks never relax. The returned scope
+pins the new directory identities again; replacement before submission or
+after the returned observation is stale input. Unrelated generator output does
 not invalidate a selected name. Rebuilt units must be unaliased, non-transient,
 loaded from the captured fragments and have no source override or drop-ins.
 
@@ -276,7 +282,8 @@ native qualification and fresh mutation-time protection remain separate.
 The released result's `verify_files()` only rechecks files/search entries; it
 does not retain manager references or acquire a lease. Errors and cancellation
 retain whether reload may have been submitted, with no replay. This API has no
-production caller, changes no scheduler file and never gates incoming readiness.
+production caller, directly edits no canonical scheduler file and never gates
+incoming readiness. Its explicit manager reload still regenerates output files.
 The guard boundary receives the reader's existing absolute operation deadline,
 with its cleanup reserve already excluded. Expiry after either synchronous
 pre-submission guard sends no reload and retains `reload_submitted=False`;

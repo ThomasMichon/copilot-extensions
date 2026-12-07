@@ -36,9 +36,14 @@ class BindingBus(ReloadBus):
         self.tiers = tuple(tasks.TIER_SPECS)[:2]
         self.directory = home / ".config" / "systemd" / "user"
         self.directory.mkdir(parents=True)
-        self.paths = (home / "higher", self.directory, home / "lower")
-        for path in (self.paths[0], self.paths[2]):
-            path.mkdir()
+        generated = home / "runtime" / "systemd"
+        self.paths: tuple[Path, ...] = (
+            generated / "generator.early", self.directory,
+            generated / "generator", generated / "generator.late",
+        )
+        for path in self.paths:
+            if path != self.directory:
+                path.mkdir(parents=True)
         self.names = tuple(
             tasks.TIER_SPECS[tier].task_name + suffix
             for tier in self.tiers for suffix in (".service", ".timer")
@@ -180,8 +185,9 @@ def test_mid_interval_changes_discard_binding_without_replay_or_registration_mut
             name = bus.names[0] if change == "shadow" else "service.d"
             (bus.paths[0] / name).mkdir()
         elif change == "ancestor":
-            bus.paths[0].rename(bus.home / "retained-root")
-            bus.paths[0].mkdir()
+            parent = bus.paths[0].parent
+            parent.rename(bus.home / "retained-parent")
+            bus.paths[0].mkdir(parents=True)
         elif change == "lock":
             monkeypatch.setattr(retirement, "live_tier_lock_owner", lambda *args: 12345)
         else:
@@ -229,6 +235,87 @@ def test_unrelated_generator_output_does_not_invalidate_the_selected_names(bus: 
 
     bus.change = change
     assert len(query(bus).pairs) == 2
+
+
+@pytest.mark.parametrize("change", ["replace", "remove", "create"])
+def test_generator_root_regeneration_during_reload_preserves_binding(
+    bus: BindingBus, change: str,
+) -> None:
+    roots = (bus.paths[0], bus.paths[2], bus.paths[3])
+    if change == "create":
+        for path in roots:
+            path.rmdir()
+
+    def regenerate(request: Message, reply: Message) -> Message:
+        if request.member == "Reload":
+            for index, path in enumerate(roots):
+                if change == "replace":
+                    path.rename(bus.home / f"retained-generator-{index}")
+                    path.mkdir()
+                elif change == "remove":
+                    path.rmdir()
+                else:
+                    path.mkdir()
+        return reply
+
+    bus.change = regenerate
+    result = query(bus)
+    assert len(result.pairs) == 2
+    result.verify_files()
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled and not bus.references
+
+
+@pytest.mark.parametrize("change", ["symlink", "shadow", "dropin"])
+def test_regenerated_root_cannot_hide_a_link_or_relevant_generated_entry(
+    bus: BindingBus, change: str,
+) -> None:
+    def regenerate(request: Message, reply: Message) -> Message:
+        if request.member == "Reload":
+            root = bus.paths[0]
+            root.rename(bus.home / "retained-generator")
+            if change == "symlink":
+                root.symlink_to(bus.home / "retained-generator", target_is_directory=True)
+            else:
+                root.mkdir()
+                (root / (bus.names[0] if change == "shadow" else "service.d")).mkdir()
+        return reply
+
+    bus.change = regenerate
+    with pytest.raises(reload_reader.ManagerReloadError, match="file-binding-refused") as raised:
+        query(bus)
+    assert raised.value.reload_submitted
+    assert bus.disconnected and bus.settled and not bus.references
+
+
+def test_generator_replacement_before_submission_is_not_an_owned_reload_effect(bus: BindingBus) -> None:
+    def change(request: Message, reply: Message) -> Message:
+        if request.member == "Subscribe":
+            bus.paths[0].rename(bus.home / "retained-generator")
+            bus.paths[0].mkdir()
+        return reply
+
+    bus.change = change
+    with pytest.raises(reload_reader.ManagerReloadError, match="unit search ancestor changed") as raised:
+        query(bus)
+    assert not raised.value.reload_submitted
+    assert not any(call.member == "Reload" for call in bus.calls)
+
+
+def test_incomplete_generator_layout_keeps_directory_identity_pinned(bus: BindingBus) -> None:
+    bus.paths = (bus.paths[0], bus.directory)
+
+    def regenerate(request: Message, reply: Message) -> Message:
+        if request.member == "Reload":
+            bus.paths[0].rename(bus.home / "retained-generator")
+            bus.paths[0].mkdir()
+        return reply
+
+    bus.change = regenerate
+    with pytest.raises(reload_reader.ManagerReloadError, match="unit search ancestor changed") as raised:
+        query(bus)
+    assert raised.value.reload_submitted
+    assert bus.disconnected and bus.settled and not bus.references
 
 
 def test_type_wide_dropin_in_canonical_root_also_refuses_before_reload(bus: BindingBus) -> None:
@@ -287,9 +374,9 @@ def test_synchronous_guard_expiry_cannot_submit_reload_or_return_success(
     original = binding._BindingGuard._verify_files
     calls = 0
 
-    def slow_guard(guard: binding._BindingGuard) -> None:
+    def slow_guard(guard: binding._BindingGuard, *, after_reload: bool = False) -> None:
         nonlocal calls
-        original(guard)
+        original(guard, after_reload=after_reload)
         calls += 1
         if calls == stage:
             time.sleep(0.82)
@@ -302,7 +389,7 @@ def test_synchronous_guard_expiry_cannot_submit_reload_or_return_success(
     assert bus.disconnected and bus.settled and not bus.references and not bus.subscribed
 
 
-@pytest.mark.parametrize("change", ["canonical", "dropin", "ancestor"])
+@pytest.mark.parametrize("change", ["canonical", "dropin", "ancestor", "generator"])
 def test_released_file_recheck_is_stale_input_detection_not_a_manager_lease(
     bus: BindingBus, change: str,
 ) -> None:
@@ -312,9 +399,13 @@ def test_released_file_recheck_is_stale_input_detection_not_a_manager_lease(
         (bus.directory / bus.names[0]).write_bytes(b"later")
     elif change == "dropin":
         (bus.directory / "service.d").mkdir()
-    else:
+    elif change == "generator":
         bus.paths[0].rename(bus.home / "retained-root")
         bus.paths[0].mkdir()
+    else:
+        parent = bus.paths[0].parent
+        parent.rename(bus.home / "retained-parent")
+        bus.paths[0].mkdir(parents=True)
     with pytest.raises(retirement.RetirementRefused):
         result.verify_files()
     assert len(bus.calls) == calls
