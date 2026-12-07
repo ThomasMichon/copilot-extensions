@@ -1254,12 +1254,89 @@ client, a command target or an elevated relay) under one model:
 - **Write-ahead obligation.** A per-launch cleanup-pending entry, keyed by
   session and launch nonce, is written under an inter-process lease before any
   signal. Relaunch is refused while an entry is unsettled; an unreadable or
-  busy ledger counts as unsettled.
+  busy ledger counts as unsettled. A failed launch's reap also marks an index
+  record that still names the launch `retiring` through the launch fence
+  before signalling. If that marker cannot be committed (unreadable index, busy
+  lock or superseded record), nothing is signalled and the launch stays held
+  for a retry. A failed hosted start (ACP initialization error or timeout)
+  rolls back through this same reap, never through the legacy Host
+  `terminate`, so the Host is stopped only after its intent is durable. A
+  start that fails before its index record exists has only the cleanup hold as
+  durable intent: if the hold cannot be written (write failure or busy
+  ledger), its Host is not signalled and the launch stays pending. The
+  bridge then keeps that launch's custody for the session in memory, and the
+  next launch of the session first retries its reap and is refused until
+  every member is confirmed gone, so an empty ledger never admits a second
+  launch beside it. A bridge exit in that double-failure window drops the
+  in-memory custody, and that is a residual limitation. The Host runs with
+  the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
+  sweep finds a Host that has no index record. That Host and its child keep
+  running until they are stopped manually.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.
 - **Cancellation.** A cancelled spawn keeps awaiting the launch until its result
-  is retained, so a retained Host can always be reaped.
+  is retained, so a retained Host can always be reaped. A cancelled reap joins
+  its worker (marker, hold, signal and settlement) before re-raising, so the
+  caller's launch lock is never released while that worker can still write a
+  hold or signal the Host; its outcome is retained for the retry.
+- **Connection close.** After a reap records its intent, it closes the
+  connector's ACP streams and Host socket (never with `TERMINATE`) and the
+  Host's forwards, even when retirement is deferred, so a cancelled or failed
+  start never keeps the connection open. Closing the connection does not stop
+  the Host (the `acp` lifetime policy has no disconnect reap); the retained
+  custody, the cleanup hold or the `retiring` record drives the stop.
+- **Index reaps use the same stop.** Every teardown that reaps an indexed
+  hosted launch through the launch fence (end, idle reap, recovery, monitoring,
+  reattach and the liveness settle) uses this owner stop, never the pinned
+  `SIGKILL` used for other local launches. The `retiring` marker keeps the
+  record until every member is confirmed gone. The stop admits the cleanup
+  ledger (thread lock, inter-process lease and a disk flush) and waits for
+  exit, so it never runs on the event loop: there it is refused before any
+  marker, hold or signal. A launch-bound reap waits the exit grace in its
+  worker thread. A background pass (startup reattach, the stranded-Host sweep,
+  finishing interrupted retirements) schedules the reap as a task that takes
+  the session's launch lock, re-checks that the record still names the same
+  launch and reaps through that worker thread; the session counts as busy to
+  other passes until it finishes, and a relaunch waits for it. A retry that
+  re-sends the one `SIGTERM` (which a stopping Host ignores) observes once
+  without the grace; the next pass confirms a slower stop.
+- **A dead Host is not a gone launch.** Its child (or a sudo-wrapped tree)
+  can survive a Host crash, and the record is then its only custody. No path
+  drops a hosted record on its Host's death or on a failed attach alone: the
+  dead-Host prune schedules the custody reap, a failed reattach reaps under
+  its launch lock, and a far-side absent verdict never retires a local hosted
+  record. The reap holds every pinned member and keeps the `retiring` record,
+  refusing relaunch, until each is confirmed gone.
+- **A failed attach is not a dead launch either.** A reattach that fails
+  (connection error or ACP initialization timeout) or a far-side absent
+  verdict reaps a hosted launch only when its Host's exit is independently
+  confirmed (PID and pinned start token) or the record is already `retiring`.
+  Otherwise nothing is signalled and the record is kept for a later reattach
+  or sweep, so a transient reconnect failure never stops live work.
+- **An unreadable process is unknown, not dead.** `pid_alive` reads a denied
+  or failed process query as dead on Windows, so a liveness verdict alone
+  never authorizes a hosted reap. The dead-Host prune, the stopped-child
+  verdict of both startup recovery and the stranded sweep, settling a dead
+  child and a resume's liveness check first require `hosted_reap_authorized`
+  (checked in a worker thread): a committed `retiring` record or positive
+  pinned exit evidence for the Host or child. Otherwise the record is neither
+  marked `retiring` nor signalled, and a resume raises recovery-pending
+  instead of spawning a duplicate. `_reap_unless_busy` requires that evidence
+  by default, so a new caller fails closed. Only policy stops opt out: the
+  age-based force reap and an orphan with no adoptable session.
+- **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
+  environment and working directory (plain, sudo-wrapped or the elevated
+  relay) without spawning it. The child starts in the bridge's working
+  directory, as a directly owned child did, so relative script and config
+  paths resolve unchanged; the Host's state directory is separate. It refuses shapes it cannot host: remote ACP
+  endpoints, far-side venues, SSH targets until their hosted auth-hook plan
+  exists, and unknown target types. The child runs under this custody, with
+  `AGENT_BRIDGE_SESSION_ID` in its environment. Its stderr goes to the Host's
+  bounded log; on child exit the client is notified at once and the log tail
+  is read in a worker thread afterwards, so slow storage never stalls the
+  relay. Start and resume do not route
+  through it yet.
 
 Residual limits: a descendant that leaves the Host's process group, or breaks
 away from the Windows job, is invisible to the owner stop; a Host built before
@@ -1292,6 +1369,9 @@ with five rules:
    the event loop and skip a session whose lock is busy, so the operation
    holding it decides; each busy check and its synchronous reap have no await
    between them, so no operation of this bridge can start in between. A
+   locally hosted transport's reap is the exception: it is scheduled off-loop
+   under the launch lock and re-checks its record there (see Hosted transport
+   custody). A
    recovery outcome re-checks, under the lock, that its session is still
    current and not ended, and that no other operation has held the lock since
    its inspection began (the lock's `generation` epoch), before it registers or
@@ -1342,6 +1422,12 @@ with five rules:
    (`asyncio.run`) cannot make it look finished while its thread still runs.
    A background pass's reap waits on the event loop instead (at most 0.5 s,
    typically one 20 ms poll), so its busy check stays atomic with the reap.
+   A hosted transport is stopped only through its Host (see "Hosted transport
+   custody") and writes no bridge lock. A launch-bound operation waits up to
+   the Host's exit grace in its worker thread; a background pass, or a retry
+   of a `retiring` record, observes the Host stop once without waiting and
+   leaves a slower stop to the next pass; on the event loop a busy cleanup
+   ledger defers the stop instead of waiting for it.
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
    session id alone. A background far-side reap settles them after confirmed

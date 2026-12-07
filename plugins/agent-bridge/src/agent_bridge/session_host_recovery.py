@@ -242,7 +242,12 @@ class _SessionHostRecoveryMixin:
                 continue
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                self._reap_unless_busy(rec, plan.reason)
+                # REAP_STOPPED rests on a child-liveness reading, so a hosted
+                # launch needs exit evidence; FORCE_REAP is the age policy.
+                self._reap_unless_busy(
+                    rec, plan.reason,
+                    require_exit=plan.disposition is not HostDisposition.FORCE_REAP,
+                )
                 continue
             if claim_hosts and not self._claim_host_record(rec):
                 # A live different generation still owns this record -- do not
@@ -270,7 +275,10 @@ class _SessionHostRecoveryMixin:
                 # A live host with no adoptable session -- ended out from under
                 # it (its row was deleted) or a pre-#1786 orphan. Reap it rather
                 # than leak the host + child forever.
-                self._reap_unless_busy(rec, "no adoptable session on reattach")
+                # Orphan policy (no session to own it), not a liveness reading.
+                self._reap_unless_busy(
+                    rec, "no adoptable session on reattach", require_exit=False,
+                )
                 continue
 
             remaining = deadline - loop.time()
@@ -609,6 +617,19 @@ class _SessionHostRecoveryMixin:
                 "duplicate Copilot process"
             )
         if not self._rec_host_alive(rec) or not self._rec_child_alive(rec):
+            from .hosted_transport_launch import hosted_reap_authorized, is_hosted_transport
+
+            if not is_hosted_transport(rec):
+                return False
+            # A failed liveness query is not an exit: a hosted launch is
+            # retired only on positive exit evidence, and never respawned
+            # alongside an unknown one.
+            if not await asyncio.to_thread(hosted_reap_authorized, rec):
+                raise RemoteHostRecoveryPendingError(
+                    f"Hosted Session Host for {session.session_id} is not confirmed "
+                    "gone; refusing to spawn a duplicate Copilot process"
+                )
+            await self._reap_launch(rec, "hosted Session Host exited before resume")
             return False
         from .session_host.version_mux import HostDisposition, plan_host
 
