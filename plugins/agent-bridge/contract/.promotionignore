@@ -1,0 +1,12 @@
+# Recorded wire-contract evidence read only by Dev-side contract checkers and
+# evidence tools; the bridge runtime never reads it. The contract README,
+# registry and schemas stay released, and so does the small
+# contract/fixtures/session-host tree that a Driver test reads.
+/fixtures/http
+
+# Recorded wire-contract evidence read only by Dev-side contract checkers and
+# evidence tools; the bridge runtime never reads it. The contract README,
+# registry and schemas stay released.
+/inputs
+/provenance
+/source-blobs

@@ -9,6 +9,7 @@
     ".gitattributes",
     ".github",
     ".gitignore",
+    ".promotionignore",
     ".python-version",
     "AGENTS.md",
     "CONTRIBUTING.md",

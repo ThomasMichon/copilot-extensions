@@ -110,7 +110,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 ### Phase 1 — Derived unit packet ([design](unit-packet-derivation.md))
 - [x] 1a. Unit evidence binds to commits, not per-file digests: the qualifier accepts a Dev commit without the manifest, anchors the packet to the Dev SHA and candidate tree, maps each candidate file read to its Dev origin, and recomputes selection from the reviewed test directory. A local probe composes and qualifies a candidate from a manifest-less Dev commit, and the next real promotion still qualifies on the unchanged path. (A digest-based draft was withdrawn.)
 - [x] 1b. Only after 1a's probe and promotion: the runner selects every case in the test directory minus in-file exclusions (`PROMOTION_UNIT_EXCLUSIONS`, landed first), records the commit and the files it read, and emits no per-file digests; delete `tools/promotion-unit-manifest.json` and move its readers; PR-CI reuse keys on the commit and the derivation profile; update docs and contributor guidance. (Cross-commit reuse by `git diff` is a separate optimization, parked below.)
-- [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
+- [x] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
 ### Phase 2 — Footprint producer digests
 - [x] Remove the `producers` source digests (#15690).
@@ -204,3 +204,10 @@ _Pending._
 - Publication prerequisite: the release publisher read packet files with the listed packet's 192 MiB bound, but a derived `coverage.json` is about 208 MB. Publication runs Main's reviewed helpers, so that fix (#15705, merged to Dev) must reach Main before this change merges. #15705 also had to refresh one manifest digest, the last same-PR pin this change removes.
 - Parked: Windows-native qualification of derived evidence. `--windows-native` widens an explicit development inventory to the native profile; commit-bound runs have none, so the runner refuses it without `--manifest`. Revisit if a native lane needs derived packets.
 - Review: PR reuse checked Main's controller helpers only for membership, which an import satisfies. Main's controllers now reach `verify_helper_coverage`, so those helpers need positive decision coverage like the checkout's own.
+
+### 2026-12-07 — 1b merged; 1c release scope
+- #15703 merged (`b1c3c5282b`). It was rebased twice on manifest modify/delete conflicts from other PRs' digest refreshes (#15705's own and #15701), the class it removes.
+- Release scope now lives in per-directory `.promotionignore` files read by a path-query reader in `tools/promotion_release_scope.py` (a gitignore subset: `*`, `?`, whole-segment `**`, `!`, anchoring; no escapes, character classes or trailing `/`). Three files cover today's scope: the root allowlist with the vendored-copy test shapes, `plugins/.promotionignore` (`/*/tests`) and Agent Bridge's contract evidence folders.
+- The JSON files stay as a mirror for installed readers. New readers evaluate both on every query and refuse a disagreement; the checker compares the reader with Git and the mirror on every tracked path (18,580 paths, 7,931 excluded, no disagreement). The 22 per-plugin mirror patterns collapse to `plugins/*/tests`, which installed readers accept, so a new plugin needs no release-scope edit.
+- Decided: patterns may not end in `/`. Queries name paths that may not exist (generated `apps/` entries), so a directory-only pattern would answer differently for a directory queried as a path; the JSON prefix semantics also match both.
+- Under `.github` only the top-level decision applies, as in the JSON reader; the checker reports a `.promotionignore` there or a pattern Git applies there.

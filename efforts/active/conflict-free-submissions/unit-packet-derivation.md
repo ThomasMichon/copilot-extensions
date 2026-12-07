@@ -45,10 +45,22 @@ conflict.
 ## Release scope as `.promotionignore`
 
 Everything tracked ships unless a `.promotionignore` in its directory or an
-ancestor excludes it, using gitignore syntax and negation. Each pattern carries
-a preceding `#` reason line, which the checker requires. The root file covers
-today's `excluded` entries (`efforts/`, `.changefiles/`); plugin and library
-directories carry their own `tests/` patterns.
+ancestor excludes it, using gitignore syntax and negation. Each block of
+patterns starts with a `#` reason line, which the reader requires. The root
+file keeps today's allowlist: `/*` keeps every top-level entry on Dev, each
+released root is re-included by name (`!/tools`), and `.changefiles` and
+`efforts` are excluded by name; the checker reports a top-level entry that only
+`/*` decides. Repeated shapes are globs where they apply: the root file holds
+the vendored-copy test shapes (`/*/libs/*/tests`, `/*/*/libs/*/tests`), which
+also cover generated `apps/` paths; `plugins/.promotionignore` holds `/*/tests`,
+so a new plugin's suite stays on Dev without an edit; Agent Bridge's contract
+directory names its own evidence folders. A deeper file can re-include what a
+shallower one excludes.
+
+The reader supports `*`, `?` and whole-segment `**`, and refuses escapes,
+character classes and trailing `/`: release-scope queries name paths that may
+not exist, so a pattern must match files and directories alike. Under the
+Main-owned `.github` only the top-level decision applies.
 
 Release scope is queried for paths Git does not track: generated
 `apps/<name>/...` paths before they exist, and extracted source trees without
@@ -63,11 +75,15 @@ git ls-files --cached --ignored --exclude-per-directory=.promotionignore
 Independently installed Manager readers load `tools/promotion-release-scope.json`
 through `promotion_release_scope.load_scope()`, which returns `None` when the
 file is missing; an older reader would then skip materialization filtering and
-source-binding scope checks. The JSON files therefore stay, with a CI check that
-they and the `.promotionignore` files agree, until every supported Manager reader
-selects `.promotionignore`. Their removal is a later step with mixed-version and
-rollback validation. Release scope is not itself a conflict source (one change
-in the measured window), so this window costs little.
+source-binding scope checks. The JSON files therefore stay as a mirror until
+every supported Manager reader selects `.promotionignore`: new readers evaluate
+both on every query and refuse a disagreement, and the CI checker compares them
+on every tracked path. The patterns mirror collapses the 22 per-plugin entries
+into `plugins/*/tests`, which installed readers already accept, so adding a
+plugin needs no mirror edit either. Removing the JSON files is a later step
+with mixed-version and rollback validation. Release scope is not itself a
+conflict source (one change in the measured window), so this window costs
+little.
 
 ## Delivery order
 
