@@ -166,9 +166,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chat-host", action="store_true")
     parser.add_argument("--frozen-seeds", nargs=2, metavar=("MAIN", "DEV"))
     parser.add_argument("--published-applications", action="store_true")
+    parser.add_argument(
+        "--toolchain-source", choices=("governed", "seasoned-public"), default="governed",
+        help="frozen build-toolchain source; seasoned-public is for GitHub-hosted runners only",
+    )
     args = parser.parse_args(argv)
     if args.published_applications and not (args.frozen_seeds and args.component):
         parser.error("--published-applications requires a component roster and --frozen-seeds")
+    if args.toolchain_source != "governed" and not (args.frozen_seeds and args.component):
+        parser.error("--toolchain-source requires a component roster and --frozen-seeds")
+    if args.toolchain_source != "governed" and not (
+        os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    ):
+        parser.error("--toolchain-source seasoned-public is only for GitHub-hosted runners; "
+                     "managed machines keep the governed package feed")
     if args.snapshot and (
         len(args.component or []) != 1 or args.marketplace or args.frozen_seeds
     ):
@@ -221,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
                 checkout, args.commit, args.frozen_seeds[0], args.frozen_seeds[1], output,
                 components=components, uv=uv, deadline=deadline, extras=extras,
                 published_applications=args.published_applications,
+                source_policy=args.toolchain_source,
             )
         else:
             output.mkdir()

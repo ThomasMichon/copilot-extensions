@@ -26,8 +26,13 @@ def prepare_frozen(
     repository: Path, commit: str, main_head: str, dev_head: str, output: Path, *,
     uv: str, deadline: float, components: tuple[str, ...] = ("worktree-manager",),
     extras: dict[str, tuple[str, ...]] | None = None, published_applications: bool = False,
+    source_policy: str = "governed",
 ) -> dict[str, str]:
-    """Prepare an explicitly frozen WIP commit, never mutable working files."""
+    """Prepare an explicitly frozen WIP commit, never mutable working files.
+
+    ``source_policy`` selects the build toolchain's source (``resolve_toolchain_lock``);
+    ``seasoned-public`` is the public-runner policy and never falls back to a governed feed.
+    """
     import local_install_source as preparation
     import prepare_runtime_source as source
     import source_preparation_process as processes
@@ -76,7 +81,8 @@ def prepare_frozen(
             **published,
         )
         with preparation._built_projects(
-            built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
+            built, record, projects=projects, source_policy=source_policy,
+            uv=uv, deadline=deadline, retain_toolchain=True,
         ) as (_record, toolchain):
             snapshots = preparation._prepare_profiles(
                 built, record, output, components, extras or {}, toolchain,
