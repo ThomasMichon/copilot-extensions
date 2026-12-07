@@ -218,6 +218,51 @@ def test_vendored_copy_maps_to_its_dev_origin_and_must_match_it(tmp_path: Path) 
         derived.candidate_origins(dev, candidate, ["tools/composed_only.py"])
 
 
+def test_transitive_library_copies_route_to_their_dev_origins(tmp_path: Path) -> None:
+    dev, candidate = tmp_path / "dev", tmp_path / "candidate"
+    _write(dev, "plugins/demo/pyproject.toml", b'[tool.uv.sources]\nlib = { path = "../../libs/lib", editable = true }\n')
+    _write(candidate, "plugins/demo/pyproject.toml", b'[tool.uv.sources]\nlib = { path = "libs/lib" }\n')
+    # Nested materialization copies each sibling dependency beside its dependent and keeps
+    # its "../<library>" path. A cycle ends the walk; a non-sibling path is not a copy.
+    for name, dependency in (("lib", "leaf"), ("leaf", "deep"), ("deep", "lib")):
+        _write(dev, f"libs/{name}/pyproject.toml", (
+            f'[tool.uv.sources]\n{dependency} = {{ path = "../{dependency}", editable = true }}\n'
+            'other = { path = "../../plugins/other", editable = true }\n'
+        ).encode())
+        _write(candidate, f"plugins/demo/libs/{name}/pyproject.toml", (
+            f'[tool.uv.sources]\n{dependency} = {{ path = "../{dependency}" }}\n'
+            'other = { path = "../../plugins/other", editable = true }\n'
+        ).encode())
+    assert sorted(derived._uv_routes(dev, candidate)) == [
+        ("plugins/demo/libs/deep/", "libs/deep/"),
+        ("plugins/demo/libs/leaf/", "libs/leaf/"),
+        ("plugins/demo/libs/lib/", "libs/lib/"),
+    ]
+    for root in (dev, candidate):
+        _write(root, "libs/deep/core.py", b"Z = 1\n")
+    _write(candidate, "plugins/demo/libs/deep/core.py", b"Z = 1\n")
+    assert derived.candidate_origins(dev, candidate, ["plugins/demo/libs/deep/core.py"]) == {
+        "plugins/demo/libs/deep/core.py": "libs/deep/core.py",
+    }
+
+
+def test_packaged_source_tools_carry_the_qualifier_import_closure() -> None:
+    import promotion_release_helpers as helpers
+
+    # Qualification also runs from the packaged source tools, so every repository tool it
+    # imports, including deferred imports, must ship beside it.
+    root = Path(__file__).resolve().parents[2]
+    sources, _ = helpers.helper_closure(root, entrypoints=("qualify_promotion_candidate",))
+    groups = json.loads((root / "worktree-manager/packaged-assets.json").read_text(encoding="utf-8"))["groups"]
+    packaged = {
+        "tools/" + name for group in groups
+        if group["canonicalDir"] == "tools" and group["payloadDir"] == "scripts/runtime-source-tools/tools"
+        for name in group["files"]
+    }
+    assert "tools/promotion_commit_units.py" in sources
+    assert {name for name in sources if name.startswith("tools/")} - packaged == set()
+
+
 def test_derived_dev_packet_verifies_without_a_manifest_or_digests(tmp_path: Path) -> None:
     root, manifest = _dev_case(tmp_path)
     _packet(tmp_path / "packet", manifest)
@@ -378,6 +423,7 @@ def test_derived_helper_contract_binds_a_copy_through_its_read_origin() -> None:
     manifest["sources"].remove(canonical)
     with pytest.raises(UnitEvidenceError, match="unbound=.*" + re.escape(copied)):
         helpers.verify_helper_contract(root, manifest)
+
 
 def _write_json(path: Path, value: object) -> bytes:
     raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()

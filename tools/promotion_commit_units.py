@@ -126,35 +126,60 @@ def _uv_routes(development_root: Path, candidate_root: Path) -> list[tuple[str, 
     else:  # pragma: no cover - Python 3.10 runners
         import tomli as tomllib
 
-    routes = []
+    def sources(project: Path) -> dict[str, Any]:
+        table = tomllib.loads(project.read_text(encoding="utf-8")).get("tool", {}).get("uv", {}).get("sources", {})
+        return table if isinstance(table, dict) else {}
+
+    development, candidate = development_root.resolve(), candidate_root.resolve()
+    routes: dict[str, str] = {}
     projects = list(candidate_root.glob("plugins/*/pyproject.toml"))
     projects += list(candidate_root.glob("*/pyproject.toml"))
     projects += list(candidate_root.glob("services/*/pyproject.toml"))
-    for project in projects:
-        original = development_root / project.relative_to(candidate_root)
-        if not original.is_file() or original.is_symlink() or project.is_symlink():
+    # (Dev project directory, candidate project directory, materialized library)
+    pending = [
+        (development_root / project.parent.relative_to(candidate_root), project.parent, False)
+        for project in projects
+    ]
+    visited: set[Path] = set()
+    while pending:
+        original_directory, project_directory, library = pending.pop()
+        if project_directory.resolve() in visited:
             continue
-        before = tomllib.loads(original.read_text(encoding="utf-8")).get("tool", {}).get("uv", {}).get("sources", {})
-        after = tomllib.loads(project.read_text(encoding="utf-8")).get("tool", {}).get("uv", {}).get("sources", {})
+        visited.add(project_directory.resolve())
+        original, project = original_directory / "pyproject.toml", project_directory / "pyproject.toml"
+        if (
+            not original.is_file() or not project.is_file()
+            or original.is_symlink() or project.is_symlink()
+        ):
+            continue
+        before, after = sources(original), sources(project)
         for dependency, spec in before.items():
             composed = after.get(dependency)
             if not isinstance(spec, dict) or not isinstance(composed, dict):
                 continue
             src, dst = spec.get("path"), composed.get("path")
-            if not isinstance(src, str) or not isinstance(dst, str) or not dst.startswith("libs/"):
+            if not isinstance(src, str) or not isinstance(dst, str):
                 continue
-            source = (original.parent / src).resolve()
-            destination = (project.parent / dst).resolve()
-            if (
-                not source.is_relative_to(development_root.resolve())
-                or not destination.is_relative_to(candidate_root.resolve())
-            ):
+            source = (original_directory / src).resolve()
+            destination = (project_directory / dst).resolve()
+            if library:
+                # A materialized library's own sibling dependency is copied beside it,
+                # usually with its "../<library>" path unchanged.
+                if (
+                    source.parent != original_directory.resolve().parent
+                    or destination.parent != project_directory.resolve().parent
+                ):
+                    continue
+            elif not dst.startswith("libs/"):
+                continue
+            if not source.is_relative_to(development) or not destination.is_relative_to(candidate):
                 raise UnitEvidenceError("vendor admission escapes the composition roots")
-            routes.append((
-                destination.relative_to(candidate_root.resolve()).as_posix() + "/",
-                source.relative_to(development_root.resolve()).as_posix() + "/",
-            ))
-    return routes
+            prefix = destination.relative_to(candidate).as_posix() + "/"
+            origin = source.relative_to(development).as_posix() + "/"
+            if routes.setdefault(prefix, origin) != origin:
+                raise UnitEvidenceError("composed library has conflicting Dev origins: " + prefix)
+            pending.append((source, destination, True))
+    return list(routes.items())
 
 
 def _installer_engine_origin(development_root: Path, candidate_root: Path, copy: str) -> str | None:
