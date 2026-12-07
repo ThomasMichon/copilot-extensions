@@ -2,7 +2,7 @@
 """Keep the released agent-bridge plugin small and its runtime paths released.
 
 Main is the install form. Bulky Bridge contract evidence and tests stay on Dev
-(``tools/promotion-release-scope-patterns.json``) so a plugin install or update
+(``.promotionignore`` files, mirrored in ``tools/promotion-release-scope-patterns.json``) so a plugin install or update
 downloads only what the runtime uses. This check fails when:
 
   A. one of those dev-only trees is no longer excluded from Main;
@@ -194,6 +194,7 @@ def problems(root: Path, sizes: dict[str, int], composed_refs: set[str] | None =
 
 GATE_INPUTS = (
     f"{BRIDGE}/", "libs/", "worktree-manager/bin/", ".github/workflows/ci.yml",
+    ".promotionignore", "plugins/.promotionignore",
     "tools/check-bridge-release-footprint.py", "tools/promotion-release-scope",
     "tools/promotion_release_scope.py", "tools/materialize_", "tools/application_sources.py",
     "tools/uv_editable_ref.py", "tools/nested_uv_editable_ref.py",

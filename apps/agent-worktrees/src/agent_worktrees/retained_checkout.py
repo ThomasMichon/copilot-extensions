@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import os
 import subprocess
 from collections.abc import Iterator
@@ -152,13 +153,15 @@ def _receiving_repo(
             return None
     elif record.worktree_id != "@anchor" and not (checkout / ".git").is_file():
         return None
-    current = record_cache.cached_load(ledger, tracking._load_record_uncached)
+    # Read-only comparison; only the recovery branch below needs its own copy.
+    current = record_cache.cached_load(ledger, tracking._load_record_uncached, copy_result=False)
     if (
         record.receiving_allocation_present and not current.receiving_allocation_present
         and record.receiving_allocation != current.receiving_allocation
     ):
         from .receiving_allocation import recover_missing, require_record
 
+        current = copy.deepcopy(current)
         if not recover_missing(current, ledger.parent, upgrade_journal=False):
             return None
         require_record(current, config, local_record=True)
@@ -526,7 +529,7 @@ def resolve_owner(
         path = cfg.project_dir(ref.project) / "worktrees" / f"{ref.worktree_id}.yaml"
         if not path.is_file() or path.is_symlink():
             return None
-        record = tracking.load_record(path)
+        record = tracking.load_record(path, copy_result=False)
         if ref.machine != record.execution_machine:
             from .tracking_lookup import local_pair_subjects, original_owned_claim
 

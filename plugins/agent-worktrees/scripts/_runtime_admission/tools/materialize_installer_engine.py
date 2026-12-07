@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -165,8 +166,11 @@ def derived_file_pairs(
         consumers.setdefault(consumer, set()).update(ier.native_files(consumer, canonical_root))
     for plugin in ier.human_output_adopters(canonical_root, ier.ADOPTERS):
         consumer = canonical_root / "plugins" / plugin
-        declaration = ier.human_output_entrypoint(consumer).with_suffix(".human-output.json")
-        if declaration.exists() or declaration.is_symlink():
+        script = ier.human_output_entrypoint(consumer)
+        declaration = script.with_suffix(".human-output.json")
+        if declaration.exists() or declaration.is_symlink() or (
+            script.is_file() and ier.HUMAN_SOURCE_LINE in script.read_text(encoding="utf-8")
+        ):
             consumers.setdefault(consumer, set()).add(ier.HUMAN_HELPER)
     pairs: list[tuple[Path, Path]] = []
     for consumer, names in sorted(consumers.items()):
@@ -469,7 +473,12 @@ def materialize_ref_into(
 def validate_human_output_sources(
     canonical_root: Path, *, consumers: Iterable[Path] | None = None,
 ) -> frozenset[Path]:
-    """Validate original declarations before any owner mutates a same-root tree."""
+    """Validate original declarations before any owner mutates a same-root tree.
+
+    Dev tracks no declaration; an entrypoint that sources the initializer is
+    declared by that line and materialization writes its bound declaration. A
+    present declaration (a materialized tree) must still match its preimage.
+    """
     if consumers is None:
         consumers = (
             canonical_root / "plugins" / name
@@ -479,10 +488,14 @@ def validate_human_output_sources(
     for consumer in consumers:
         script = ier.human_output_entrypoint(consumer)
         declaration = script.with_suffix(".human-output.json")
-        if not declaration.exists() and not declaration.is_symlink():
-            continue
         helper = script.parent / ier.HUMAN_HELPER
         canonical_helper = canonical_root / "libs" / "installer-engine" / ier.HUMAN_HELPER
+        if not declaration.exists() and not declaration.is_symlink():
+            # Dev tracks no declaration: an entrypoint that sources the initializer
+            # declares itself, and materialization writes the bound declaration.
+            if _sources_human_output(script, canonical_root, consumer, canonical_helper):
+                declared.add(consumer.resolve())
+            continue
         for path in (declaration, script, helper, canonical_helper):
             if _find_symlinked_ancestor(path, canonical_root) is not None:
                 raise ValueError(f"{path}: linked human-output source refused")
@@ -505,6 +518,27 @@ def validate_human_output_sources(
             raise ValueError(f"{script}: conflicting native human-output assets") from error
         declared.add(consumer.resolve())
     return frozenset(declared)
+
+
+def _sources_human_output(
+    script: Path, canonical_root: Path, consumer: Path, canonical_helper: Path,
+) -> bool:
+    """Whether an undeclared entrypoint sources the initializer; refuse a malformed one."""
+    if _find_symlinked_ancestor(script, canonical_root) is not None:
+        raise ValueError(f"{script}: linked human-output source refused")
+    if not script.is_file() or ier.HUMAN_SOURCE_LINE not in script.read_text(encoding="utf-8"):
+        return False
+    if _find_symlinked_ancestor(canonical_helper, canonical_root) is not None:
+        raise ValueError(f"{canonical_helper}: linked human-output source refused")
+    for path, root in ((script, consumer), (canonical_helper, canonical_root)):
+        if problem := derived_path_problem(path, root, required=True):
+            raise ValueError(problem)
+    try:
+        digest = hashlib.sha256(canonical_helper.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        ier.human_output_declaration(script, initializer_sha256=digest)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{script}: conflicting native human-output assets") from error
+    return True
 
 
 def _materialize_human_output_into(

@@ -630,7 +630,7 @@ def _enrich_session_dir(
     if ws_file.exists():
         try:
             with open(ws_file, encoding="utf-8") as f:
-                ws_data = yaml.safe_load(f)
+                ws_data = yaml.load(f, Loader=_YamlSafeLoader)
         except Exception:
             ws_data = None
 
@@ -766,7 +766,7 @@ def find_latest_session_id_fast(
         if ws_file.exists():
             try:
                 with open(ws_file, encoding="utf-8") as f:
-                    ws_data = yaml.safe_load(f)
+                    ws_data = yaml.load(f, Loader=_YamlSafeLoader)
                 updated_at = str(ws_data.get("updated_at", "")) if ws_data else ""
             except Exception:
                 updated_at = ""
@@ -917,7 +917,7 @@ def _session_meta(session_dir: Path, session_id: str) -> dict[str, Any] | None:
     if ws_file.exists():
         try:
             with open(ws_file, encoding="utf-8") as f:
-                loaded = yaml.safe_load(f)
+                loaded = yaml.load(f, Loader=_YamlSafeLoader)
             if isinstance(loaded, dict):
                 ws_data = loaded
         except Exception:

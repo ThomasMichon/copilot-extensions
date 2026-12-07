@@ -88,7 +88,9 @@ re-stats the file; a read is shared only when that identity matched before and
 after it, and missing or unreadable files are never shared. Git replaces the
 file by renaming a lock file, which changes the identity. Recomputation, the
 stamps around it and point-refreshed records read the file directly, and the shared reads end with the
-scope. Outside that sharing, packed refs are read on every file-only
+scope. A shared read also carries one scan for `refs/replace/` names, which those
+stamp checks reuse instead of rescanning; they treat the shared map as read-only.
+Outside that sharing, packed refs are read on every file-only
 observation. Their pure parsing is reused, keyed by the complete freshly read
 text, with at most two entries of at most 2,000,000 characters each. Larger inputs parse without
 retention. The thread-safe memo returns a new dictionary per caller and never
@@ -134,6 +136,32 @@ clock advances by `--interval` per sweep; the classification memo keeps real
 time. Session, multiplexer, configuration and publication stages and any
 visible frame are reported unavailable.
 
+The whole active-project sweep (`worktrees_producer._publish_active_project`)
+has its own explicit diagnostic, also not a CI gate. With the same isolated
+interpreter and a **fresh** directory:
+
+```text
+<isolated-python> tools/performance/status_sweep_probe.py --run-dir <new-owned-directory> [--source <checkout>]...
+```
+
+It builds one fixture: a real repository with linked worktrees, extra tags in
+`packed-refs`, tracking records with many resource claims to model large ledger
+records, and Copilot session directories with `workspace.yaml` files. All harness
+state stays under the run directory: the probe drops inherited Git,
+agent-worktrees and installation/cell context variables and refuses to run if
+project state would resolve elsewhere. Each `--source` checkout (default: this
+one) runs the real producer in a fresh interpreter for `--sweeps` sweeps and
+records per-sweep wall time, process CPU, reaped child CPU, Git starts, opens of
+`workspace.yaml` and `packed-refs`, and top-level `copy.deepcopy` calls. Every
+sweep's rows, cold and warm, are compared with the same sweep of the first
+source, ignoring only the sweep's `computed_at` and `observed_at` wall-clock
+stamps. A failed source or a row difference makes the probe exit non-zero. To compare a change with its base,
+extract the base's `plugins/agent-worktrees/src` (for example with `git archive`)
+and pass it as the first `--source`. Multiplexer status is stubbed
+confirmed-absent on every platform, and the host process scan for orphaned
+sessions is stubbed empty. Resident IPC, publication
+and any visible frame are reported unavailable, as is reaped child CPU on
+Windows.
 Selected facts also omit machine/environment naming snapshots. The selected
 record's observation incarnation uses project, exact worktree ID and its required
 creation nonce, not reporter names. Renaming or withdrawing row names therefore

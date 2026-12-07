@@ -247,7 +247,7 @@ def local_claimant_alive(owner_ref: str) -> bool | None:
         if not rec_path.exists():
             return None  # no ledger yet -> unconfirmed, spare (never False)
         try:
-            anchor_rec = tracking.load_record(rec_path)
+            anchor_rec = tracking.load_record(rec_path, copy_result=False)
         except Exception:
             return True  # present but unreadable -> bias to sparing
         if _record_execution_conflicts(anchor_rec, parsed, config):
@@ -265,7 +265,7 @@ def local_claimant_alive(owner_ref: str) -> bool | None:
             return None  # the target project's catalog could not be consulted
         return False  # owner record gone -> claim is stale
     try:
-        owner_rec = tracking.load_record(rec_path)
+        owner_rec = tracking.load_record(rec_path, copy_result=False)
     except Exception:
         return True  # record present but unreadable -> bias to sparing
     if _record_execution_conflicts(owner_rec, parsed, config):

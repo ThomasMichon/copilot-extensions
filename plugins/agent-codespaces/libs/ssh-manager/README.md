@@ -450,7 +450,7 @@ working directory with its returned environment. Its command line must fit
 the Windows limit, or `brokered_command` raises `ValueError`.
 
 The opt-in actual-client visibility and retirement lane is documented in
-[the testing guide](../../TESTING.md#optional-owned-windows-jump-probes).
+[the testing guide](../../docs/testing/optional-owned-windows-jump-probes.md).
 Source contracts and a selected-client lane do not establish an installed rollout.
 
 ## As a Dependency
