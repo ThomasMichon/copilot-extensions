@@ -1,0 +1,25 @@
+{
+  "comment": "The shared SSH manager can now launch a self-contained SSH client over a Windows ProxyCommand or ProxyJump route. A new opt-in brokered launch helper (python -P -m ssh_manager.brokered_launch <spec>) starts the verified client through the managed launcher with its own stdio, so the loopback proxy broker lives in the helper for exactly the client's lifetime. On Windows the helper requires kill-on-close Job containment for the client and every broker child (new opt-in require_job on create_ssh_subprocess), and it reads its stdio from the inherited handles so it also runs under pythonw.exe; direct_stdio_command returns that helper's command line when given broker_python and still refuses such a route without it. The spec carries only the argv and routing fields, never an environment or the broker capability, and malformed specs or launch failures exit with value-free messages.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
