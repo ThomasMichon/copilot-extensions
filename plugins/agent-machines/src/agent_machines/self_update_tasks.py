@@ -25,7 +25,7 @@ from .scheduler_retirement import (
 )
 from .scheduler_retirement import (
     WINDOWS_MUTATION_MARKER, RetirementPartialMutation, RetirementRefused,
-    require_windows_retirement, windows_definition_owned,
+    require_windows_retirement, run_windows_scheduler_command, windows_definition_owned,
     windows_mutation_guard_script, windows_mutation_script,
     windows_retirement_script, windows_task_snapshot,
 )
@@ -184,8 +184,11 @@ def _powershell_binary(resolve_binary: Callable[[str], str | None]) -> str:
     return binary
 
 
-def _run_powershell(script: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None], timeout: int=300) -> CommandOutcome:
-    return runner(
+def _run_powershell(
+    script: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None],
+    timeout: int = 300, mutation: bool = False,
+) -> CommandOutcome:
+    return run_windows_scheduler_command(
         [
             _powershell_binary(resolve_binary),
             "-NoProfile",
@@ -193,7 +196,7 @@ def _run_powershell(script: str, *, runner: SchedulerRunner, resolve_binary: Cal
             "-Command",
             script,
         ],
-        timeout=timeout,
+        runner=runner, timeout=timeout, mutation=mutation,
     )
 
 
@@ -272,7 +275,9 @@ def register_scheduled_task(
     script = windows_registration_script(
         "self", tasks, tier, snapshot, home=home, machine=machine,
     )
-    return _run_powershell(script, runner=runner, resolve_binary=resolve_binary, timeout=300)
+    return _run_powershell(
+        script, runner=runner, resolve_binary=resolve_binary, timeout=300, mutation=True,
+    )
 
 
 def enable_scheduled_task(
@@ -299,7 +304,9 @@ if (-not (Get-Command Enable-ScheduledTask -ErrorAction SilentlyContinue)) {{
 Write-Output '{WINDOWS_MUTATION_MARKER}'
 Enable-ScheduledTask -TaskName {_ps_literal(task_name)} -TaskPath '\\' -ErrorAction Stop | Out-Null
 """.strip())
-    return _run_powershell(script, runner=runner, resolve_binary=resolve_binary, timeout=180)
+    return _run_powershell(
+        script, runner=runner, resolve_binary=resolve_binary, timeout=180, mutation=True,
+    )
 
 
 def unregister_scheduled_task(
@@ -316,7 +323,9 @@ def unregister_scheduled_task(
     script = windows_retirement_script(
         "self", tasks, tier, snapshot, home=home, machine=machine,
     )
-    return _run_powershell(script, runner=runner, resolve_binary=resolve_binary, timeout=180)
+    return _run_powershell(
+        script, runner=runner, resolve_binary=resolve_binary, timeout=180, mutation=True,
+    )
 
 
 def _looks_like_access_denied(text: str) -> bool:

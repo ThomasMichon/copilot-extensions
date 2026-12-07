@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -547,3 +548,73 @@ def test_caller_does_not_record_an_unknown_enabled_state_as_a_successful_noop(
     assert result.status == "error" and not result.changed
     assert "enablement cannot be verified" in result.detail
     assert len(calls) == 1 and records == []
+
+
+@pytest.mark.parametrize(("kind", "operation", "capture"), [
+    ("self", "register", "text"),
+    ("fleet", "register", "bytes"),
+    ("self", "enable", "bytes"),
+    ("fleet", "enable", "text"),
+    ("self", "remove", "missing"),
+    ("fleet", "remove", "bytes"),
+    ("self", "register", "returncode"),
+    ("fleet", "remove", "returncode"),
+])
+def test_caller_mutation_timeout_preserves_possible_effects_without_recording_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    kind: str, operation: str, capture: str,
+) -> None:
+    use_windows(monkeypatch)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    payload = (
+        self_windows_payload(tmp_path, None) if kind == "self" else windows_payload(tmp_path)
+    )
+    if operation == "register":
+        payload["present"] = False
+    elif operation == "enable":
+        payload.update(enabled=False, state="Disabled")
+    records: list[Any] = []
+    mutations: list[str] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        if "Write-Output '" + WINDOWS_MUTATION_MARKER + "'" not in argv[-1]:
+            return fleet_update.CommandResult(argv, 0, json.dumps(payload))
+        mutations.append(argv[-1])
+        receipt = WINDOWS_MUTATION_MARKER + "\n"
+        if capture == "returncode":
+            return fleet_update.CommandResult(argv, 124, "", "controlled timeout")
+        output = receipt.encode("utf-8") if capture == "bytes" else (
+            receipt if capture == "text" else None
+        )
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=output)
+
+    result = tasks.reconcile_scheduled_task(
+        "sweep", desired_present=operation != "remove", home=tmp_path,
+        runner=runner, resolve_binary=lambda name: name,
+        record_task_config=lambda *args, **kwargs: records.append((args, kwargs)),
+    )
+    assert len(mutations) == 1 and result.status == "error" and result.changed
+    assert "timed out" in result.detail and "outcome is unknown" in result.detail
+    assert ("after its start receipt" in result.detail) == (capture in {"text", "bytes"})
+    assert records == []
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_query_timeout_does_not_claim_a_scheduler_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    use_windows(monkeypatch)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    records: list[Any] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    result = tasks.reconcile_scheduled_task(
+        "sweep", desired_present=True, home=tmp_path,
+        runner=runner, resolve_binary=lambda name: name,
+        record_task_config=lambda *args, **kwargs: records.append((args, kwargs)),
+    )
+    assert result.status == "error" and not result.changed and records == []

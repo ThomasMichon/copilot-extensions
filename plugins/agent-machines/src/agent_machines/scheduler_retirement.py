@@ -74,6 +74,33 @@ class RetirementPartialMutation(RetirementRefused):
     changed = True
 
 
+def _windows_mutation_timeout(output: str | bytes | None) -> RetirementPartialMutation:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    receipt = WINDOWS_MUTATION_MARKER in (output or "").splitlines()
+    observed = "after its start receipt" if receipt else "without a complete start receipt"
+    return RetirementPartialMutation(
+        f"Scheduled Task mutation timed out {observed}; effect outcome is unknown; inspect before retry"
+    )
+
+
+def run_windows_scheduler_command(
+    argv: list[str], *, runner: SchedulerRunner, timeout: int, mutation: bool = False,
+) -> CommandOutcome:
+    """Keep mutation timeouts uncertain even when captured output is incomplete."""
+    from .self_update_types import TIMEOUT_RETURNCODE
+
+    try:
+        result = runner(argv, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if not mutation:
+            raise
+        raise _windows_mutation_timeout(exc.stdout) from exc
+    if mutation and result.returncode == TIMEOUT_RETURNCODE:
+        raise _windows_mutation_timeout(result.stdout)
+    return result
+
+
 def _unit_identity(info: os.stat_result) -> tuple[int, ...]:
     return (
         info.st_dev, info.st_ino, info.st_mode, info.st_size,

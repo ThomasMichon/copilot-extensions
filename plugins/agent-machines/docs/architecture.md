@@ -521,7 +521,12 @@ The native invocation emits a mutation-start receipt before its first effect.
 Reconcile retains possible partial changes on failure, including successful
 registration followed by failed enablement or readback; it does not record
 false absence or automatically replay an unknown mutation. Mutex and file
-handles settle in `finally`. Composed PowerShell controls use inert Windows
+handles settle in `finally`. A mutation timeout remains an unknown, possibly
+partial effect whether the runner raises `TimeoutExpired` or returns its
+timeout status. Captured receipts accept text or bytes; missing or incomplete
+output cannot prove the mutation never occurred. Query-only timeouts remain
+inspection failures without a scheduler effect.
+Composed PowerShell controls use inert Windows
 providers and do not establish native COM mapping, lock cost or host acceptance.
 These explicit legacy operations do not enroll a new automatic-update owner
 or gate incoming installation readiness.
