@@ -510,8 +510,11 @@ class _SessionHostConnectionMixin(
     ) -> None:
         """Ensure a remote-boundary Host's frontend ``-L`` forward is up.
 
-        No-op for a local Host (direct loopback, no forward). For a CodeSpace /
-        mesh Host, (re-)establishes the forward so ``rec.port`` resolves before we
+        No-op for a non-mesh local Host (direct loopback, no forward). A record
+        either of whose markers says mesh SSH is checked first, so a ``local``
+        boundary or an empty endpoint never skips the checks and lets a reattach
+        dial ``rec.port`` on this machine. For a CodeSpace / mesh Host,
+        (re-)establishes the forward so ``rec.port`` resolves before we
         dial it -- the ``refresh_endpoint()`` step of the reattach driver, driven
         from the durable ``rec.endpoint`` descriptor so it works even after a
         frontend restart with no live Spawner. Refreshes an existing ``-L``
@@ -523,17 +526,23 @@ class _SessionHostConnectionMixin(
         restart (no in-memory relay) re-supervises it from the descriptor.
         """
         self = cast("SessionManager", self)
+        from .session_host.ssh_endpoint import (
+            boundary_label,
+            checked_mesh_endpoint,
+            is_mesh_ssh,
+        )
+
         boundary = getattr(rec, "boundary", "local")
         endpoint = getattr(rec, "endpoint", None) or {}
-        if boundary == "local" or not endpoint:
+        # Classify before any shortcut: either marker makes a record mesh, so
+        # neither a local boundary nor an empty endpoint alone skips the checks.
+        mesh = is_mesh_ssh(boundary, endpoint)
+        if not mesh and (boundary == "local" or not endpoint):
             return
         from .session_host.endpoints import forward_from_endpoint
-        from .session_host.ssh_endpoint import checked_mesh_endpoint, is_mesh_ssh
 
         sid = rec.session_id
         existing = self._forwards.get(sid)
-        # Either marker makes a record mesh, so neither alone skips the checks.
-        mesh = is_mesh_ssh(boundary, endpoint)
         try:
             # The index stores endpoints unvalidated: a malformed mesh endpoint,
             # or one whose markers disagree, fails this attach as inconclusive
@@ -572,7 +581,7 @@ class _SessionHostConnectionMixin(
         except Exception as exc:  # A mesh failure logs only its type.
             log.warning(
                 "Failed to (re-)establish Session Host forward for %s (boundary=%s, %s)",
-                sid, boundary, type(exc).__name__, exc_info=not mesh,
+                sid, boundary_label(boundary, endpoint), type(exc).__name__, exc_info=not mesh,
             )
             raise
 

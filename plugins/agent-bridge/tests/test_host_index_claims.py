@@ -89,6 +89,7 @@ def test_retained_recovery_settles_only_exact_exited_local_host(
         record.extra = {}
     if boundary == "remote":
         record.boundary = "ssh"
+        record.endpoint = {"kind": "ssh"}  # both markers agree, as a spawner writes them
     idx.register(record)
     if boundary == "changed":
         idx.register(replace(record, nonce="changed"))

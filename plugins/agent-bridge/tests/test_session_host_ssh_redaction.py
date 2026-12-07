@@ -10,6 +10,7 @@ full diagnostics.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import traceback
 from types import SimpleNamespace
@@ -24,10 +25,11 @@ from ssh_manager.relay_channel import SupervisedRelayForward, _SettleResult
 
 from agent_bridge.session_host import endpoints as endpoints_mod
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config
-from agent_bridge.session_host.ssh_destination import pinned_config
+from agent_bridge.session_host.ssh_destination import SshEndpointError, pinned_config
 from agent_bridge.session_host.ssh_endpoint import validate_mesh_endpoint
 from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX
-from agent_bridge.session_manager import Session
+from agent_bridge.session_launch_lock import launch_lock_scope
+from agent_bridge.session_manager import RemoteHostRecoveryPendingError, Session
 from agent_bridge.transport import SpawnTarget
 
 SECRET = "sk-SECRETtoken0123456789"
@@ -269,3 +271,142 @@ async def test_a_strict_mesh_serving_probe_failure_carries_no_chain(
     assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert SECRET not in _chain_text(raised.value)
     assert HOST not in _chain_text(raised.value)
+
+
+# -- every recorded value stays out of mesh diagnostics -------------------------
+
+
+def _mesh_endpoint(destination: dict[str, Any], *, alias: str = "mesh-a") -> dict[str, Any]:
+    config = pinned_config(SSHConfig(host_alias=alias, user=destination["user"]), destination)
+    endpoint = endpoint_from_ssh_config(
+        config, 4242, 0, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"], extra={
+            "mesh_host": alias, "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",
+            "ssh_destination": dict(destination),
+        },
+    )
+    loaded: dict[str, Any] = json.loads(json.dumps(endpoint))
+    return loaded
+
+
+def _secret_in(field: str) -> SimpleNamespace:
+    """A mesh record carrying ``SECRET`` in one recorded field."""
+    record = SimpleNamespace(
+        session_id="s1", boundary="ssh", endpoint=_mesh_endpoint(DESTINATION), port=4242,
+        host_pid=111, child_pid=222, nonce="nonce", state_file="/home/u/state.json",
+        extra={"cwd": "/w"},
+    )
+    endpoint = record.endpoint
+    if field == "boundary":
+        record.boundary = f"x-{SECRET}"
+    elif field == "kind":
+        endpoint["kind"] = f"ssh-{SECRET}"
+    elif field in ("hostname", "user"):
+        record.endpoint = _mesh_endpoint({**DESTINATION, field: SECRET})
+    elif field == "host_alias":
+        record.endpoint = _mesh_endpoint(DESTINATION, alias=f"mesh-{SECRET}")
+    elif field == "machine_id":
+        endpoint["ssh_destination"]["machine_id"] = SECRET
+    elif field in ("proxy_command", "identity_file", "config_file"):
+        endpoint["ssh"][field] = f"/home/u/{SECRET}"
+    elif field == "extra_options":
+        endpoint["ssh"]["extra_options"] = {**endpoint["ssh"]["extra_options"], "HostName": SECRET}
+    elif field == "remote_dir":
+        endpoint["remote_dir"] = f"/home/{SECRET}/{REMOTE_DIR_SUFFIX}"
+    elif field == "reverse_forwards":
+        endpoint["reverse_forwards"] = [f"4100:{SECRET}:4100"]
+    elif field == "remote_port":
+        endpoint["remote_port"] = SECRET
+    elif field == "nonce":
+        record.nonce = SECRET
+    elif field == "state_file":
+        record.state_file = f"/home/u/{SECRET}/state.json"
+    else:
+        record.extra = {"cwd": SECRET}
+    return record
+
+
+_SECRET_FIELDS = [
+    "boundary", "kind", "hostname", "user", "host_alias", "machine_id", "proxy_command",
+    "identity_file", "config_file", "extra_options", "remote_dir", "reverse_forwards",
+    "remote_port", "nonce", "state_file", "extra",
+]
+
+
+class _FailingConnections:
+    async def ensure_connected(self, *_args: Any) -> None:
+        raise ConnectionError(f"ssh said {SECRET} via {HOST}")
+
+    async def disconnect(self, *_args: Any) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", _SECRET_FIELDS)
+async def test_mesh_diagnostics_never_name_a_recorded_value(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, field: str,
+) -> None:
+    """4826143973: forward, reattach, stop, stop-retirement and relay warnings.
+
+    Whether the record is malformed (refused as inconclusive) or well formed
+    (failing on the wire), no warning for a mesh record renders a recorded
+    value: the boundary is named by a closed label, everything else by the
+    stage and exception type, without a traceback.
+    """
+    class _Failing:
+        async def establish(self) -> int:
+            raise ConnectionError(f"ssh said {SECRET} via {HOST}")
+
+        async def cancel(self) -> None:
+            return None
+
+    async def spawn(*_args: Any, **_kwargs: Any) -> _Proc:
+        return _Proc()
+
+    async def settled(_self: SupervisedRelayForward, _proc: Any) -> _SettleResult:
+        return _SettleResult(False, f"Warning: remote port forwarding failed {SECRET}", True)
+
+    async def no_wait(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(endpoints_mod, "forward_from_endpoint", lambda _e: _Failing())
+    monkeypatch.setattr(
+        "agent_remote_driver.session_host.client.SessionHostClient.connect",
+        AsyncMock(side_effect=ConnectionError(f"ssh said {SECRET} via {HOST}")),
+    )
+    monkeypatch.setattr("ssh_manager.ConnectionManager", _FailingConnections)
+    monkeypatch.setattr("agent_bridge.relay_state.get_live_relay_port", lambda: 9857)
+    monkeypatch.setattr(relay_mod, "create_ssh_subprocess", spawn)
+    monkeypatch.setattr(relay_mod, "process_identity", lambda pid: f"id-{pid}")
+    monkeypatch.setattr(SupervisedRelayForward, "_wait_settled", settled)
+    monkeypatch.setattr(SupervisedRelayForward, "_terminate", no_wait)
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", no_wait)
+    caplog.set_level(logging.DEBUG)
+    record = _secret_in(field)
+    session = Session("s1", "one", SpawnTarget(type="command"), "local")
+    session.acp_session_id = "acp-1"
+    session_manager._sessions["s1"] = session
+
+    with pytest.raises((SshEndpointError, ConnectionError)):
+        await session_manager._ensure_forward(record)
+    assert await session_manager._reattach_one(record, session, new_status=session.status) is False
+    assert await session_manager._remote_reap_far_side(record, record.endpoint) is False
+    try:
+        checked = validate_mesh_endpoint(record.endpoint)
+    except SshEndpointError:
+        checked = None
+    if checked is not None:
+        await session_manager._replace_relays_from_endpoint("s1", checked)
+    monkeypatch.setattr(
+        session_manager, "_remote_reap",
+        AsyncMock(side_effect=ConnectionError(f"ssh said {SECRET} via {HOST}")),
+    )
+    async with launch_lock_scope(session):
+        with pytest.raises(RemoteHostRecoveryPendingError):
+            await session_manager._reap_remote_launch(session, record, contain_errors=True)
+
+    rendered = _rendered(caplog)
+    assert "Remote stop retirement failed" in rendered
+    assert SECRET not in rendered
+    assert HOST not in rendered
+    assert not any(entry.exc_info for entry in caplog.records)

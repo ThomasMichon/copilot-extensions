@@ -1648,9 +1648,15 @@ bridge treats such a record.
 - **Either marker makes it mesh.** A mesh launch records `ssh` as both the
   record's boundary and its endpoint kind. Attach, stop, relay rebuild and
   reattach logging all use one classifier, `is_mesh_ssh`: a record is mesh
-  when either marker is `ssh`. A record whose markers disagree is not one the
-  bridge writes; `checked_mesh_endpoint` refuses it as inconclusive, like a
-  malformed endpoint.
+  when either marker is `ssh`. Classification comes before any shortcut, so a
+  `local` boundary or an empty endpoint never skips the mesh checks. A record
+  whose markers disagree is not one the bridge writes:
+  - The host index and inventory readers keep such a stored row as
+    undecodable storage. Admission for its session reports `read`, so resume
+    refuses rather than spawning, and no local path dials its port or signals
+    its pids.
+  - `checked_mesh_endpoint` refuses an in-memory record like it as
+    inconclusive, like a malformed endpoint.
 - **Checked before reuse.** The index stores endpoints unvalidated. Before
   the bridge builds or refreshes a Host's `-L` forward or its credential
   relays, or asks the Host to stop, from a mesh record, `validate_mesh_endpoint`
@@ -1683,9 +1689,11 @@ bridge treats such a record.
   `libs/ssh-manager/README.md`). A mesh serving probe logs a cleanup failure
   by its type only, and a strict probe fails with a value-free
   `RedactedSSHConnectionError` that has no chained cause. The bridge's own
-  forward, relay-start and reattach warnings for a mesh record name the stage
-  and exception type, without a traceback. CodeSpace and container endpoints
-  keep their tracebacks.
+  forward, relay-start, reattach and stop-retirement warnings for a mesh
+  record name the stage and exception type, without a traceback. The forward
+  warning names the boundary from a closed vocabulary (`local`, `codespace`,
+  `container`, `ssh` or `unrecognized`), never the recorded value. CodeSpace
+  and container endpoints keep their tracebacks.
 
 ## Ordinary native startup admission receipts
 

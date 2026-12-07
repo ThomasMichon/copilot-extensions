@@ -12,15 +12,21 @@ the value.
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from ssh_manager import SSHConfig
 
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config, ssh_config_from_endpoint
+from agent_bridge.session_host.host_index import HostIndex, HostIndexFenceError, HostRecord
+from agent_bridge.session_host.host_inventory import HostInventoryError, read_inventory
 from agent_bridge.session_host.ssh_destination import SshEndpointError, pinned_config
 from agent_bridge.session_host.ssh_endpoint import (
+    boundary_label,
     checked_mesh_endpoint,
     is_mesh_ssh,
     validate_mesh_endpoint,
@@ -380,3 +386,134 @@ async def test_stop_with_disagreeing_markers_is_unconfirmed_without_ssh(
     assert connections == []
     assert "malformed mesh endpoint" in caplog.text
     assert _MARK not in caplog.text
+
+
+# -- classification comes before every shortcut ---------------------------------
+
+# A ``local`` boundary or an empty endpoint is the forward no-op only for a
+# non-mesh record; either marker naming ``ssh`` still requires the checks.
+_SHORTCUT_BYPASSES: dict[str, tuple[str, dict[str, Any]]] = {
+    "local-boundary-ssh-kind": ("local", {"kind": "ssh", "remote_port": 4242}),
+    "ssh-boundary-empty-endpoint": ("ssh", {}),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", sorted(_SHORTCUT_BYPASSES))
+async def test_the_local_shortcut_never_skips_mesh_validation(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    def no_forward(endpoint: Any) -> Any:
+        raise AssertionError("an unchecked endpoint must not start a forward")
+
+    monkeypatch.setattr(
+        "agent_bridge.session_host.endpoints.forward_from_endpoint", no_forward,
+    )
+    boundary, endpoint = _SHORTCUT_BYPASSES[case]
+    record = SimpleNamespace(session_id="s1", boundary=boundary, endpoint=endpoint, port=4242)
+
+    with pytest.raises(SshEndpointError):
+        await session_manager._ensure_forward(record)
+
+    assert "s1" not in session_manager._forwards
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", sorted(_SHORTCUT_BYPASSES))
+async def test_reattach_never_dials_the_recorded_port_of_a_mismarked_record(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from agent_bridge.session_manager import Session
+    from agent_bridge.transport import SpawnTarget
+
+    connect = AsyncMock(side_effect=AssertionError("a mismarked record must not be dialled"))
+    monkeypatch.setattr(
+        "agent_remote_driver.session_host.client.SessionHostClient.connect", connect,
+    )
+    boundary, endpoint = _SHORTCUT_BYPASSES[case]
+    session = Session("s1", "one", SpawnTarget(type="command"), "local")
+    session.acp_session_id = "acp-1"
+    record = SimpleNamespace(
+        session_id="s1", boundary=boundary, endpoint=endpoint, port=4242,
+        host_pid=111, child_pid=222, nonce="nonce",
+    )
+
+    attached = await session_manager._reattach_one(record, session, new_status=session.status)
+
+    assert attached is False
+    connect.assert_not_awaited()
+
+
+def _stored(boundary: str, endpoint: dict[str, Any]) -> dict[str, Any]:
+    return asdict(HostRecord(
+        session_id="s2", port=4242, host_pid=10, child_pid=11, nonce="n",
+        boundary=boundary, endpoint=endpoint,
+    ))
+
+
+_STORED_MISMARKED: dict[str, tuple[str, dict[str, Any]]] = {
+    **_SHORTCUT_BYPASSES,
+    "ssh-boundary-codespace-kind": ("ssh", {"kind": "codespace"}),
+    "container-boundary-ssh-kind": ("container", {"kind": "ssh"}),
+}
+
+
+def _index_with(tmp_path: Path, row: dict[str, Any]) -> HostIndex:
+    path = tmp_path / "hosts.json"
+    HostIndex(path).register(HostRecord(session_id="s1", port=5555, host_pid=20, child_pid=21))
+    raw = json.loads(path.read_text())
+    raw["hosts"]["s2"] = row
+    path.write_text(json.dumps(raw))
+    return HostIndex(path)
+
+
+@pytest.mark.parametrize("case", sorted(_STORED_MISMARKED))
+def test_a_stored_row_with_disagreeing_markers_is_unknown_storage(
+    tmp_path: Path, case: str,
+) -> None:
+    row = _stored(*_STORED_MISMARKED[case])
+    index = _index_with(tmp_path, row)
+
+    assert index.get("s2") is None
+    with pytest.raises(HostIndexFenceError) as admitted:
+        index.admit("s2")
+    assert admitted.value.reason == "read"
+    applied: list[str] = []
+    with pytest.raises(HostIndexFenceError) as fenced:
+        index.fenced_launch(
+            "s2", None, retire=True, allow_absent=True, apply=lambda: applied.append("x"),
+        )
+    assert fenced.value.reason == "read" and applied == []
+    index.register(HostRecord(session_id="s3", port=6000, host_pid=60, child_pid=61))
+    assert json.loads(index._path.read_text())["hosts"]["s2"] == row
+    with pytest.raises(HostInventoryError):
+        read_inventory(index._path)
+
+
+@pytest.mark.parametrize(
+    ("boundary", "endpoint"),
+    [("ssh", {"kind": "ssh"}), ("local", {}), ("codespace", {"kind": "codespace"}),
+     ("codespace", {}), ("container", {"kind": "container"})],
+)
+def test_agreeing_and_legacy_rows_still_decode(
+    tmp_path: Path, boundary: str, endpoint: dict[str, Any],
+) -> None:
+    index = _index_with(tmp_path, _stored(boundary, endpoint))
+
+    record = index.get("s2")
+    assert record is not None and record.boundary == boundary
+    assert index.admit("s2") == record
+    assert [rec.session_id for rec in read_inventory(index._path).records] == ["s1", "s2"]
+
+
+@pytest.mark.parametrize(
+    ("boundary", "endpoint", "label"),
+    [
+        ("local", {}, "local"), ("codespace", {"kind": "codespace"}, "codespace"),
+        ("container", {}, "container"), ("ssh", {}, "ssh"),
+        ("local", {"kind": "ssh"}, "ssh"), (f"x-{_MARK}", {"kind": "ssh"}, "ssh"),
+        (f"x-{_MARK}", {}, "unrecognized"), (17, None, "unrecognized"),
+    ],
+)
+def test_boundary_label_is_a_closed_vocabulary(boundary: Any, endpoint: Any, label: str) -> None:
+    assert boundary_label(boundary, endpoint) == label

@@ -7,7 +7,9 @@ boundary or its endpoint ``kind`` says so (:func:`is_mesh_ssh`), so altering
 one marker never bypasses the check. A malformed endpoint, or markers that
 disagree, raises :class:`.SshEndpointError`, which callers treat as an
 inconclusive Host: the record and target ownership are kept and nothing is
-forwarded, launched or stopped from it.
+forwarded, launched or stopped from it. The index and inventory readers also
+refuse a stored row whose markers disagree (:func:`.mesh_markers_disagree`),
+so a local reader never dials or signals a far-side Host's ports and pids.
 """
 
 from __future__ import annotations
@@ -119,6 +121,21 @@ def is_mesh_ssh(boundary: object, endpoint: object) -> bool:
     endpoint ``kind`` disagree is never treated as non-mesh by one path.
     """
     return boundary == "ssh" or (isinstance(endpoint, Mapping) and endpoint.get("kind") == "ssh")
+
+
+_BOUNDARY_LABELS = frozenset({"local", "codespace", "container"})
+
+
+def boundary_label(boundary: object, endpoint: object) -> str:
+    """A closed-vocabulary name for a recorded boundary, safe for diagnostics.
+
+    The index checks only that a boundary is a string, so a mesh record (by
+    either marker) is named ``ssh`` and any boundary outside the known set is
+    ``unrecognized``; the recorded value itself is never logged.
+    """
+    if is_mesh_ssh(boundary, endpoint):
+        return "ssh"
+    return boundary if isinstance(boundary, str) and boundary in _BOUNDARY_LABELS else "unrecognized"
 
 
 def checked_mesh_endpoint(boundary: object, endpoint: object) -> dict[str, Any]:
