@@ -1,0 +1,9 @@
+{
+  "comment": "Install-footprint selector: only the selector directory and file must be ordinary, matching Worktrees and the bootstraps",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
