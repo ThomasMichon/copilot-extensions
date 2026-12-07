@@ -10,6 +10,7 @@ import secrets
 import shutil
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 import weakref
 
 import pytest
@@ -20,12 +21,15 @@ from agent_mcp.config import AuthSpec, BridgeConfig, ServerSpec
 _fixture_spec = importlib.util.spec_from_file_location(
     "mcp_incoming_fixture_diagnostics", Path(__file__).with_name("incoming_diagnostics.py"),
 )
+assert _fixture_spec is not None and _fixture_spec.loader is not None
 fixture = importlib.util.module_from_spec(_fixture_spec)
 _fixture_spec.loader.exec_module(fixture)
 
 
 @pytest.mark.parametrize("difference", ["none", "environment", "config", "cwd"])
-def test_actual_matcher_and_digest_unchanged(tmp_path, monkeypatch, difference):
+def test_actual_matcher_and_digest_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, difference: str,
+) -> None:
     package = tmp_path / "src" / "agent_mcp"
     package.mkdir(parents=True)
     source = Path(execution_context.__file__).read_text(encoding="utf-8")
@@ -34,8 +38,8 @@ def test_actual_matcher_and_digest_unchanged(tmp_path, monkeypatch, difference):
         shutil.copyfile(Path(execution_context.__file__).with_name(name), package / name)
     fixture.instrument_payload(tmp_path, tmp_path / "events", "unit")
     monkeypatch.setitem(sys.modules, "agent_mcp._fixture_diagnostics", fixture)
-    original = ModuleType("agent_mcp._fixture_original")
-    observed = ModuleType("agent_mcp._fixture_observed")
+    original: Any = ModuleType("agent_mcp._fixture_original")
+    observed: Any = ModuleType("agent_mcp._fixture_observed")
     for module, text in (
         (original, source),
         (observed, (package / "execution_context.py").read_text(encoding="utf-8")),
@@ -96,8 +100,8 @@ def test_actual_matcher_and_digest_unchanged(tmp_path, monkeypatch, difference):
 
 
 @pytest.mark.parametrize("failure", ["refused", "unknown", "unavailable", "other", None])
-def test_warm_decision_result_exception_and_no_replay_preserved(failure):
-    records = []
+def test_warm_decision_result_exception_and_no_replay_preserved(failure: str | None) -> None:
+    records: list[dict[str, Any]] = []
     diagnostic = fixture.Diagnostics(records.append)
     errors = {
         "refused": execution_context.SharingUnavailable("synthetic private detail"),
@@ -105,10 +109,10 @@ def test_warm_decision_result_exception_and_no_replay_preserved(failure):
         "unavailable": OSError("synthetic private detail"),
         "other": RuntimeError("synthetic private detail"),
     }
-    calls = []
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     result = {"ok": True, "result": {"identity": "synthetic private result"}}
 
-    async def original(*args, **kwargs):
+    async def original(*args: Any, **kwargs: Any) -> dict[str, object]:
         calls.append((args, kwargs))
         if failure is not None:
             raise errors[failure]
@@ -128,22 +132,22 @@ def test_warm_decision_result_exception_and_no_replay_preserved(failure):
     }[failure]}]
 
 
-def test_pool_reuse_reopen_and_custody_unchanged():
-    records = []
+def test_pool_reuse_reopen_and_custody_unchanged() -> None:
+    records: list[dict[str, Any]] = []
     diagnostic = fixture.Diagnostics(records.append)
 
     class Pool:
-        def __init__(self):
-            self._entries = {}
+        def __init__(self) -> None:
+            self._entries: dict[str, object] = {}
 
     pool = Pool()
-    calls = []
+    calls: list[str] = []
 
-    async def original(pool, key, cfg):
+    async def original(pool: Pool, key: str, cfg: object) -> object:
         calls.append(key)
         return pool._entries.setdefault(key, object())
 
-    async def exercise(subject):
+    async def exercise(subject: Pool) -> None:
         wrapped = diagnostic.pool(original)
         first = await wrapped(subject, "fixture", None)
         assert await wrapped(subject, "fixture", None) is first
@@ -159,12 +163,12 @@ def test_pool_reuse_reopen_and_custody_unchanged():
     assert reference() is None and not diagnostic.seen
 
 
-def test_direct_selection_preserves_sync_async_boundary():
-    records = []
+def test_direct_selection_preserves_sync_async_boundary() -> None:
+    records: list[dict[str, Any]] = []
     diagnostic = fixture.Diagnostics(records.append)
     result = object()
 
-    async def original():
+    async def original() -> object:
         return result
 
     assert diagnostic.attempt(lambda: None)() is None
@@ -179,7 +183,7 @@ def test_direct_selection_preserves_sync_async_boundary():
     )]
 
 
-def test_missing_invalid_or_different_key_is_unknown_and_sink_never_serializes_maps(tmp_path):
+def test_missing_invalid_or_different_key_is_unknown_and_sink_never_serializes_maps(tmp_path: Path) -> None:
     diagnostic = fixture.Diagnostics(fixture.file_sink(tmp_path, "unit"))
     key = secrets.token_hex(32)
     data = json.dumps({"config": {}, "environment": {"TOKEN": "synthetic-secret"}, "cwd": "/fixture"}).encode()
@@ -211,19 +215,19 @@ def test_missing_invalid_or_different_key_is_unknown_and_sink_never_serializes_m
 
 
 @pytest.mark.parametrize("name", ["ProgramFiles(x86)", "CommonProgramFiles(x86)"])
-def test_windows_punctuation_observation_survives_fields_and_sink(tmp_path, name):
+def test_windows_punctuation_observation_survives_fields_and_sink(tmp_path: Path, name: str) -> None:
     diagnostic = fixture.Diagnostics(fixture.file_sink(tmp_path, "unit"))
     key = secrets.token_hex(32)
     original = {"execution_context": {"contract": "fixture", "digest": "unchanged"}}
     environment = {name: "synthetic-sensitive-location"}
 
-    def fields():
+    def fields() -> dict[str, dict[str, str]]:
         diagnostic.capture(json.dumps({
             "config": {}, "environment": environment, "cwd": "/fixture",
         }).encode(), key)
         return original
 
-    async def caller():
+    async def caller() -> Any:
         return await asyncio.to_thread(diagnostic.fields(fields))
 
     request = asyncio.run(caller())
@@ -245,10 +249,11 @@ def test_windows_punctuation_observation_survives_fields_and_sink(tmp_path, name
     assert private_absent
 
 
-def test_private_payload_uses_canonical_producer_owner(tmp_path):
+def test_private_payload_uses_canonical_producer_owner(tmp_path: Path) -> None:
     spec = importlib.util.spec_from_file_location(
         "mcp_incoming_fixture_installer", Path(__file__).with_name("test_incoming_installer.py"),
     )
+    assert spec is not None and spec.loader is not None
     installer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(installer)
 
@@ -258,9 +263,9 @@ def test_private_payload_uses_canonical_producer_owner(tmp_path):
     )
     assert not tripwire.exists()
     assert (payload / "src" / "agent_mcp" / "_fixture_diagnostics.py").is_file()
-    profile = json.loads((payload / "scripts" / "uninstall-profile.json").read_text(encoding="utf-8"))
     owner = sys.modules["fixture_footprint_old"]
-    assert profile["producers"] == {
-        scope: owner.producer_digest(payload, scope) for scope in profile["producers"]
-    }
+    declaration = payload / "scripts" / "uninstall-profile.json"
+    source = installer.REPOSITORY / "plugins/agent-mcp/scripts/uninstall-profile.json"
+    assert declaration.read_bytes() == source.read_bytes()
+    assert owner.load_manifest(declaration, "agent-mcp").producers == ("scripts", "src")
     assert Path(execution_context.__file__).read_bytes() == original

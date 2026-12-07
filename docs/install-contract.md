@@ -3201,11 +3201,12 @@ ordinary daemon adapters retain their owned service-STOP ordering. Finite
 is validated, only declared immediate children and their own bytecode are
 selected, and unknown siblings are retained.
 
-Agent MCP's `scripts/uninstall-profile.json` uses the version-3
+Agent MCP's `scripts/uninstall-profile.json` uses the version-4
 `copilot-extensions.installed-footprint` current-document contract. Its strict
 fields are `version`, `schema`, `plugin`, `revision`, `contract`, `producers`
-and `change`. The serialization version, semantic footprint revision and current
-source hashes describe different facts. `contract` contains `profile`, `effects`
+and `change`. The serialization version and semantic footprint revision describe
+different facts; `producers` is the sorted list of source scopes the contract
+covers. `contract` contains `profile`, `effects`
 and named `recognizers`; its version-1 finite profile is the same inventory
 consumed by the shared helper and MCP's native adapter. There is no second native
 list or runtime source-history ledger. Existing version-1 finite profiles retain
@@ -3213,11 +3214,14 @@ their own path. The canonical provider also reads version-2 histories through
 an adapter that validates them and exports only their effective current contract,
 without rewriting the installed document.
 
-Source-only edits refresh complete `scripts`/`src` producer hashes in place with
-`tools/run-python tools/refresh-install-footprint.py`; they do not change `revision`,
-`change` or the number of compatibility rules. The initial explicit
-`--convert-v2` operation preserves the effective contract and its revision.
-Semantic changes, including producer-scope changes, require the next revision
+Source-only edits to producer code leave the declaration unchanged: they do
+not change `revision`, `change` or the number of compatibility rules, and the
+declaration carries no hash of its producers. Version 3 documents also recorded
+per-scope source digests that every source edit had to refresh in the same pull
+request; version 4 drops them under the repository's no same-PR hash pins rule.
+Readers still accept version-3 digests without comparing them, and converting a
+version-3 document to version 4 preserves the effective contract and its
+revision. Semantic changes, including producer-scope changes, require the next revision
 and a `change` with `from_revision`, an exact introduced/changed/retired `delta`,
 and `dispositions` for every retired identity. Effect entries are assessed
 individually. A retired descriptor must reference an equivalent retained current
@@ -3225,7 +3229,7 @@ descriptor (`action: retained`, `target`, `reason`) or explicitly preserve unkno
 remnants (`action: preserve-unknown`, `reason`). Neither action grants deletion
 authority. Only the current assessment ships; Git owns earlier source assessments.
 The source guard compares normalized contracts against the real published baseline
-and continues to reject omitted producer scopes or stale source hashes.
+and continues to reject omitted or missing producer scopes.
 Producer scope identity remains part of the comparison even though digest values
 do not: retiring `src` cannot claim equivalent retention in the unrelated
 `scripts` scope.
@@ -3246,8 +3250,8 @@ plain v1 profile decoding; it never loads a newer provider from another payload.
 Other source dependency fallbacks retain the existing byte-identical canonical
 owner pairing. Thus frozen older payloads
 keep their older reader/document pair; they are not redirected to the new schema.
-New readers support v2/v3 before the co-packaged declaration switches to v3.
-An old-reader/v3 mismatch is an explicit pre-effect refusal, never an effectful
+New readers support v2/v3/v4 in the same payload whose declaration switches to v4.
+An old-reader/newer-document mismatch is an explicit pre-effect refusal, never an effectful
 probe followed by an older retry. Current, predecessor and rollback fixtures
 exercise these actual loading seams. Trusted declarations are ordinary unshared
 files with a separate 1 MiB read bound accommodating already-produced v2 histories;
@@ -3360,18 +3364,15 @@ This bounded process boundary does not clear disposable control state, remove
 old code/reactivation routes, or qualify installed-host survival. The complete
 manifest-driven reset remains a native lifecycle obligation.
 
-`tools/check-install-contract.py` checks this first adopter's complete
-`scripts` and `src` producer trees, including added/removed files, with
-LF-normalized content digests. The manifest itself and Python bytecode caches
-and generated egg-info metadata are excluded, matching materialization.
-Promotion-owned `__version__`/`_FALLBACK_VERSION` literals in
-`src/*/__init__.py` and `src/*/_build_info.py` are normalized; all surrounding
-code remains covered.
-Coverage cannot be narrowed to selected files to hide a new
-producer. A producer change must carry its manifest revision and delta;
+`tools/check-install-contract.py` requires this first adopter's declaration to
+cover the complete `scripts` and `src` producer trees and both to exist.
+Coverage cannot be narrowed to selected files to hide a new producer. A
+semantic footprint change must carry its manifest revision and delta;
 published history is compared with the local publication merge-base, PR base, or CI push
-parent rather than trusting a rewritten baseline. Source digests are omission
-checks, not a signing or runtime-authorization protocol. The complete append-only
+parent rather than trusting a rewritten baseline. Producer edits are not
+acknowledged by hash: what the producers actually create is checked by behavior,
+through the installer and uninstall tests and the path-gated
+[footprint conformance](../tools/footprint_conformance.md) suite. The complete append-only
 manifest has a separate bounded 1 MiB reader; selectors, deployment evidence and
 completion markers retain their 64 KiB budget. Construction and the source guard
 use the same manifest reader, so valid history is not mistaken for one small

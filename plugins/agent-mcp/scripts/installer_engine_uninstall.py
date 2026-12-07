@@ -141,7 +141,7 @@ def profile_for(payload: Path, plugin: str, path: Path | None = None) -> Profile
         footprint = _load(Path(os.path.abspath(__file__)).with_name("installer_engine_footprint.py"))
         record = footprint.decode(footprint._manifest_text(path))
         if (isinstance(record, dict) and type(record.get("version")) is int
-                and record["version"] in {2, 3}):
+                and record["version"] in {2, 3, 4}):
             record = footprint.parse(record, plugin).profile
         required = {"version", "root_entries", "bin_entries", "script_entries",
                     "local_bin_entries", "module"}
