@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,8 +16,6 @@ from agent_bridge.transport import (
     _ACP_STDIO_LIMIT_BYTES,
     AgentProcess,
     SpawnTarget,
-    _build_remote_cmd as _guarded_remote_cmd,
-    _unguarded_remote_cmd as _build_remote_cmd,
     _extract_json_object,
     _looks_unprovisioned_project,
     _reresolve_stale_interpreter,
@@ -30,6 +29,8 @@ from agent_bridge.transport import (
     spawn_raw,
     spawn_ssh,
 )
+from agent_bridge.transport import _build_remote_cmd as _guarded_remote_cmd
+from agent_bridge.transport import _unguarded_remote_cmd as _build_remote_cmd
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +44,9 @@ def admitted_transport_target(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class TestRemoteCommandAdmission:
     @pytest.mark.parametrize("selection", [{"project": "harness"}, {"cwd": "/workspace"}])
-    def test_guarded_command_requires_both_owner_and_exact_path(self, selection: dict[str, str]) -> None:
+    def test_guarded_command_requires_both_owner_and_exact_path(
+        self, selection: dict[str, Any],
+    ) -> None:
         with pytest.raises(AgentHostingError, match="exact path and owner"):
             _guarded_remote_cmd(SpawnTarget(type="ssh", host="receiver", **selection))
 
@@ -57,21 +60,21 @@ class TestRemoteCommandAdmission:
 
 class TestSpawnTargetSerialization:
 
-    def test_roundtrip_local(self):
+    def test_roundtrip_local(self) -> None:
         target = SpawnTarget(type="local", cwd="/tmp/test")
         restored = SpawnTarget.from_json(target.to_json())
         assert restored.type == "local"
         assert restored.cwd == "/tmp/test"
         assert restored.host is None
 
-    def test_roundtrip_caller_owner_ref(self):
+    def test_roundtrip_caller_owner_ref(self) -> None:
         # Ph3c: the caller's qualified ClaimRef survives DB serialization.
         target = SpawnTarget(type="local", cwd="/c",
                              caller_owner_ref="lc/proj/wt-caller")
         restored = SpawnTarget.from_json(target.to_json())
         assert restored.caller_owner_ref == "lc/proj/wt-caller"
 
-    def test_roundtrip_ssh(self):
+    def test_roundtrip_ssh(self) -> None:
         target = SpawnTarget(
             type="ssh",
             cwd="/home/user/src",
@@ -91,13 +94,13 @@ class TestSpawnTargetSerialization:
         assert restored.env == {"MY_VAR": "hello"}
         assert restored.project == "my-project"
 
-    def test_to_json_produces_valid_json(self):
+    def test_to_json_produces_valid_json(self) -> None:
         target = SpawnTarget(type="ssh", host="test", cwd=".")
         data = json.loads(target.to_json())
         assert data["type"] == "ssh"
         assert data["host"] == "test"
 
-    def test_roundtrip_provider_venue_metadata(self):
+    def test_roundtrip_provider_venue_metadata(self) -> None:
         venue = {
             "schema_version": 1,
             "provider": "agent-containers",
@@ -119,7 +122,7 @@ class TestSpawnTargetSerialization:
 class TestBuildRemoteCmd:
     """Tests for _build_remote_cmd -- remote command string construction."""
 
-    def test_project_uses_binstub(self):
+    def test_project_uses_binstub(self) -> None:
         """With project, should use binstub with --new --no-mux --acp --stdio."""
         target = SpawnTarget(
             type="ssh", host="server-a", user="deploy",
@@ -143,7 +146,7 @@ class TestBuildRemoteCmd:
         # Should NOT contain cd or export (binstub handles setup)
         assert "cd " not in cmd
 
-    def test_no_project_uses_cd_exec(self):
+    def test_no_project_uses_cd_exec(self) -> None:
         """Without project, should use cd + export + exec copilot."""
         target = SpawnTarget(
             type="ssh", cwd="/home/user/src", host="server-a",
@@ -155,7 +158,7 @@ class TestBuildRemoteCmd:
         assert "--acp" in cmd
         assert "--stdio" in cmd
 
-    def test_env_vars_exported(self):
+    def test_env_vars_exported(self) -> None:
         """Without project, should export env vars."""
         target = SpawnTarget(
             type="ssh", cwd=".", host="testhost", user="user",
@@ -165,7 +168,7 @@ class TestBuildRemoteCmd:
         assert "export FOO=" in cmd
         assert "export BAZ=" in cmd
 
-    def test_extra_copilot_args(self):
+    def test_extra_copilot_args(self) -> None:
         """Extra copilot args should be included in the command."""
         target = SpawnTarget(
             type="ssh", cwd=".", host="testhost",
@@ -174,13 +177,13 @@ class TestBuildRemoteCmd:
         cmd = _build_remote_cmd(target)
         assert "--extensions-dir" in cmd
 
-    def test_no_project_requires_cwd(self):
+    def test_no_project_requires_cwd(self) -> None:
         """Without project and without cwd should raise ValueError."""
         target = SpawnTarget(type="ssh", host="testhost")
         with pytest.raises(ValueError, match="requires 'cwd'"):
             _build_remote_cmd(target)
 
-    def test_custom_copilot_path(self):
+    def test_custom_copilot_path(self) -> None:
         """Custom copilot_path should be used in the command."""
         target = SpawnTarget(
             type="ssh", cwd=".", host="testhost",
@@ -189,7 +192,7 @@ class TestBuildRemoteCmd:
         cmd = _build_remote_cmd(target)
         assert "copilot-beta" in cmd
 
-    def test_project_with_worktree_id_uses_resume(self):
+    def test_project_with_worktree_id_uses_resume(self) -> None:
         """SSH session roll: --worktree-id replaces --new."""
         target = SpawnTarget(
             type="ssh", host="server-a", user="deploy",
@@ -208,7 +211,7 @@ class TestBuildRemoteCmd:
         # path too (otherwise the no-TTY SSH spawn aborts before Copilot).
         assert "--json" in cmd
 
-    def test_project_pwsh_skips_bash_breadcrumb(self):
+    def test_project_pwsh_skips_bash_breadcrumb(self) -> None:
         """PowerShell targets must not get the bash breadcrumb -- it
         ParserErrors in pwsh and aborts the whole launch command (#985).
 
@@ -234,7 +237,7 @@ class TestBuildRemoteCmd:
         assert script.startswith("test-chamber")
         assert "'--'" in script and "--acp" in script
 
-    def test_project_posix_keeps_breadcrumb(self):
+    def test_project_posix_keeps_breadcrumb(self) -> None:
         """POSIX targets still get the device-arrival breadcrumb."""
         target = SpawnTarget(
             type="ssh", host="h", project="p", ssh_shell="bash",
@@ -247,7 +250,7 @@ class TestSpawnSsh:
     """Tests for spawn_ssh using ssh-manager's ConnectionManager."""
 
     @pytest.fixture
-    def mock_manager(self):
+    def mock_manager(self) -> MagicMock:
         """Create a mock ConnectionManager."""
         mgr = MagicMock()
         mgr.ensure_connected = AsyncMock()
@@ -271,7 +274,7 @@ class TestSpawnSsh:
         return mgr
 
     @pytest.mark.asyncio
-    async def test_ssh_uses_connection_manager(self, mock_manager):
+    async def test_ssh_uses_connection_manager(self, mock_manager: MagicMock) -> None:
         """spawn_ssh should use ssh-manager's ConnectionManager."""
         target = SpawnTarget(
             type="ssh",
@@ -306,7 +309,7 @@ class TestSpawnSsh:
         assert result.target == target
 
     @pytest.mark.asyncio
-    async def test_ssh_without_user(self, mock_manager):
+    async def test_ssh_without_user(self, mock_manager: MagicMock) -> None:
         """SSH target without user should pass None to SSHProfileSource."""
         target = SpawnTarget(type="ssh", cwd=".", host="myhost")
 
@@ -319,7 +322,7 @@ class TestSpawnSsh:
         assert config.user is None
 
     @pytest.mark.asyncio
-    async def test_ssh_with_project(self, mock_manager):
+    async def test_ssh_with_project(self, mock_manager: MagicMock) -> None:
         """SSH with project should resolve the worktree then resume into it.
 
         The remote resolve binds worktree_id onto the target, so the launch
@@ -361,7 +364,7 @@ class TestSpawnSsh:
         assert "&& exec " not in remote_cmd
 
     @pytest.mark.asyncio
-    async def test_ssh_project_resolve_failure_fails_closed(self, mock_manager):
+    async def test_ssh_project_resolve_failure_fails_closed(self, mock_manager: MagicMock) -> None:
         """If remote resolve fails, the whole connect attempt fails closed.
 
         A direct launch in an unmanaged, bare-home cwd is never an acceptable
@@ -390,7 +393,7 @@ class TestSpawnSsh:
         mock_manager.open_stdio_channel.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_ssh_unprovisioned_project_fails_loud(self, mock_manager):
+    async def test_ssh_unprovisioned_project_fails_loud(self, mock_manager: MagicMock) -> None:
         """#757: an unprovisioned project fails loud, not a degraded launch.
 
         When the remote resolve is a shell "command not found" for the project
@@ -426,7 +429,7 @@ class TestSpawnSsh:
         mock_manager.open_stdio_channel.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_ssh_unprovisioned_project_posix_exit_127(self, mock_manager):
+    async def test_ssh_unprovisioned_project_posix_exit_127(self, mock_manager: MagicMock) -> None:
         """POSIX command-not-found (exit 127) is also treated as unprovisioned."""
         target = SpawnTarget(
             type="ssh", host="dev6", user="deploy", project="test-chamber",
@@ -447,7 +450,7 @@ class TestSpawnSsh:
         mock_manager.open_stdio_channel.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_ssh_generic_resolve_failure_fails_closed(self, mock_manager):
+    async def test_ssh_generic_resolve_failure_fails_closed(self, mock_manager: MagicMock) -> None:
         """A *generic* resolve failure (not command-not-found) also fails closed.
 
         Every resolve failure fails the connect attempt -- not only an
@@ -478,7 +481,9 @@ class TestSpawnSsh:
         mock_manager.open_stdio_channel.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_ssh_resolve_success_without_work_dir_fails_closed(self, mock_manager):
+    async def test_ssh_resolve_success_without_work_dir_fails_closed(
+        self, mock_manager: MagicMock,
+    ) -> None:
         """A resolve that succeeds but omits work_dir also fails closed.
 
         Even when the remote resolve command itself reports success, an
@@ -505,7 +510,9 @@ class TestSpawnSsh:
         mock_manager.open_stdio_channel.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_ssh_resolve_success_without_worktree_id_fails_closed(self, mock_manager):
+    async def test_ssh_resolve_success_without_worktree_id_fails_closed(
+        self, mock_manager: MagicMock,
+    ) -> None:
         """A resolve that succeeds but omits worktree_id also fails closed.
 
         An incomplete plan missing ``worktree_id`` must not silently launch
@@ -533,8 +540,8 @@ class TestSpawnSsh:
 
     @pytest.mark.asyncio
     async def test_ssh_incomplete_plan_fails_closed_despite_preexisting_cwd(
-        self, mock_manager,
-    ):
+        self, mock_manager: MagicMock,
+    ) -> None:
         """A pre-populated ``cwd`` (e.g. a static agent-config ``cwd:``) must
         never substitute for an incomplete resolve plan.
 
@@ -564,7 +571,9 @@ class TestSpawnSsh:
         mock_manager.open_stdio_channel.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_ssh_project_with_existing_worktree_id_skips_resolve(self, mock_manager):
+    async def test_ssh_project_with_existing_worktree_id_skips_resolve(
+        self, mock_manager: MagicMock,
+    ) -> None:
         """A session roll with persisted cwd should not re-resolve."""
         target = SpawnTarget(
             type="ssh", host="server-a", user="deploy", project="my-project",
@@ -581,7 +590,7 @@ class TestSpawnSsh:
         assert "server-a-existing-1234" in remote_cmd
 
     @pytest.mark.asyncio
-    async def test_resolve_remote_existing_cwd_posix(self, mock_manager):
+    async def test_resolve_remote_existing_cwd_posix(self, mock_manager: MagicMock) -> None:
         """The fallback cwd probe returns the target's existing home directory."""
         result = MagicMock()
         result.timed_out = False
@@ -598,14 +607,14 @@ class TestSpawnSsh:
         assert "$HOME" in cmd
 
     @pytest.mark.asyncio
-    async def test_ssh_requires_host(self):
+    async def test_ssh_requires_host(self) -> None:
         """SSH spawn without host should raise ValueError."""
         target = SpawnTarget(type="ssh", cwd=".")
         with pytest.raises(ValueError, match="host"):
             await spawn_ssh(target)
 
     @pytest.mark.asyncio
-    async def test_ssh_connection_error_wrapped(self, mock_manager):
+    async def test_ssh_connection_error_wrapped(self, mock_manager: MagicMock) -> None:
         """ConnectionError from ssh-manager should be wrapped in RuntimeError."""
         target = SpawnTarget(type="ssh", host="badhost", cwd=".")
         mock_manager.ensure_connected = AsyncMock(
@@ -617,7 +626,7 @@ class TestSpawnSsh:
                 await spawn_ssh(target)
 
     @pytest.mark.asyncio
-    async def test_ssh_connection_reused(self, mock_manager):
+    async def test_ssh_connection_reused(self, mock_manager: MagicMock) -> None:
         """Multiple spawns to the same host should call ensure_connected each time."""
         target = SpawnTarget(type="ssh", host="server-a", cwd="/tmp")
 
@@ -633,7 +642,7 @@ class TestSpawnSsh:
 class TestLooksUnprovisionedProject:
     """Tests for _looks_unprovisioned_project -- the command-not-found detector."""
 
-    def test_powershell_not_recognized(self):
+    def test_powershell_not_recognized(self) -> None:
         assert _looks_unprovisioned_project(
             "test-chamber",
             "The term 'test-chamber' is not recognized as a name of a cmdlet, "
@@ -641,54 +650,54 @@ class TestLooksUnprovisionedProject:
             1,
         )
 
-    def test_cmd_not_recognized(self):
+    def test_cmd_not_recognized(self) -> None:
         assert _looks_unprovisioned_project(
             "test-chamber",
             "'test-chamber' is not recognized as an internal or external command",
             1,
         )
 
-    def test_posix_command_not_found(self):
+    def test_posix_command_not_found(self) -> None:
         assert _looks_unprovisioned_project(
             "test-chamber", "bash: test-chamber: command not found", 127,
         )
 
-    def test_posix_exit_127_without_name(self):
+    def test_posix_exit_127_without_name(self) -> None:
         # POSIX 127 is unambiguous command-not-found even if stderr is empty.
         assert _looks_unprovisioned_project("test-chamber", "", 127)
 
-    def test_exit_127_naming_a_different_command_is_not_unprovisioned(self):
+    def test_exit_127_naming_a_different_command_is_not_unprovisioned(self) -> None:
         # A bare 127 whose stderr clearly implicates a *different* missing
         # command (not the project binstub) must not masquerade (review #272).
         assert not _looks_unprovisioned_project(
             "my-project", "bash: git: command not found", 127,
         )
 
-    def test_exit_127_bare_not_found_different_command(self):
+    def test_exit_127_bare_not_found_different_command(self) -> None:
         # dash/ash/busybox report "<cmd>: not found" (no "command"); a different
         # inner command must still not masquerade (review #272 follow-up).
         assert not _looks_unprovisioned_project(
             "my-project", "git: not found", 127,
         )
 
-    def test_exit_127_bare_not_found_project(self):
+    def test_exit_127_bare_not_found_project(self) -> None:
         # The project binstub itself reported bare "not found" is unprovisioned.
         assert _looks_unprovisioned_project(
             "test-chamber", "test-chamber: not found", 127,
         )
 
-    def test_generic_failure_is_not_unprovisioned(self):
+    def test_generic_failure_is_not_unprovisioned(self) -> None:
         assert not _looks_unprovisioned_project(
             "my-project", "fatal: some internal resolve error", 1,
         )
 
-    def test_inner_command_not_found_does_not_masquerade(self):
+    def test_inner_command_not_found_does_not_masquerade(self) -> None:
         # A different command missing (not the project binstub) must not match.
         assert not _looks_unprovisioned_project(
             "my-project", "git: command not found", 1,
         )
 
-    def test_missing_project_name_is_safe(self):
+    def test_missing_project_name_is_safe(self) -> None:
         assert not _looks_unprovisioned_project(
             None, "something is not recognized as a name of a cmdlet", 1,
         )
@@ -697,21 +706,21 @@ class TestLooksUnprovisionedProject:
 class TestExtractJsonObject:
     """Tests for _extract_json_object -- tolerant JSON parsing of remote stdout."""
 
-    def test_clean_json(self):
+    def test_clean_json(self) -> None:
         assert _extract_json_object('{"a": 1}') == {"a": 1}
 
-    def test_json_with_banner_noise(self):
+    def test_json_with_banner_noise(self) -> None:
         noisy = "Welcome to Ubuntu\nLast login: today\n{\"worktree_id\": \"x\"}\n"
         assert _extract_json_object(noisy) == {"worktree_id": "x"}
 
-    def test_empty_returns_none(self):
+    def test_empty_returns_none(self) -> None:
         assert _extract_json_object("") is None
         assert _extract_json_object("   ") is None
 
-    def test_no_object_returns_none(self):
+    def test_no_object_returns_none(self) -> None:
         assert _extract_json_object("no json here") is None
 
-    def test_non_object_json_returns_none(self):
+    def test_non_object_json_returns_none(self) -> None:
         # A bare array is valid JSON but not the object we want.
         assert _extract_json_object("[1, 2, 3]") is None
 
@@ -719,7 +728,7 @@ class TestExtractJsonObject:
 class TestResolveWorktreeRemote:
     """Tests for _resolve_worktree_remote -- the SSH worktree resolve round-trip."""
 
-    def _ok_result(self, plan):
+    def _ok_result(self, plan: dict[str, Any]) -> MagicMock:
         r = MagicMock()
         r.timed_out = False
         r.exit_code = 0
@@ -728,7 +737,7 @@ class TestResolveWorktreeRemote:
         return r
 
     @pytest.mark.asyncio
-    async def test_resolve_uses_new_when_no_worktree_id(self):
+    async def test_resolve_uses_new_when_no_worktree_id(self) -> None:
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         mgr = MagicMock()
         mgr.exec_command = AsyncMock(return_value=self._ok_result(plan))
@@ -743,7 +752,7 @@ class TestResolveWorktreeRemote:
         assert "--worktree-id" not in cmd
 
     @pytest.mark.asyncio
-    async def test_remote_resolve_retries_without_bridge_on_old_remote(self):
+    async def test_remote_resolve_retries_without_bridge_on_old_remote(self) -> None:
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         old = MagicMock()
         old.timed_out = False
@@ -764,7 +773,7 @@ class TestResolveWorktreeRemote:
         assert "--bridge" not in second   # retried without the unknown flag
 
     @pytest.mark.asyncio
-    async def test_resolve_uses_worktree_id_when_set(self):
+    async def test_resolve_uses_worktree_id_when_set(self) -> None:
         plan = {"launch": {"worktree_id": "wt-9", "work_dir": "/d"}}
         mgr = MagicMock()
         mgr.exec_command = AsyncMock(return_value=self._ok_result(plan))
@@ -777,13 +786,13 @@ class TestResolveWorktreeRemote:
         assert "--new" not in cmd
 
     @pytest.mark.asyncio
-    async def test_resolve_raises_without_project(self):
+    async def test_resolve_raises_without_project(self) -> None:
         target = SpawnTarget(type="ssh", host="h")
         with pytest.raises(RuntimeError, match="requires target.project"):
             await _resolve_worktree_remote(MagicMock(), target)
 
     @pytest.mark.asyncio
-    async def test_resolve_raises_on_nonzero_exit(self):
+    async def test_resolve_raises_on_nonzero_exit(self) -> None:
         r = MagicMock()
         r.timed_out = False
         r.exit_code = 2
@@ -796,7 +805,7 @@ class TestResolveWorktreeRemote:
             await _resolve_worktree_remote(mgr, target)
 
     @pytest.mark.asyncio
-    async def test_resolve_raises_on_timeout(self):
+    async def test_resolve_raises_on_timeout(self) -> None:
         r = MagicMock()
         r.timed_out = True
         r.exit_code = -1
@@ -809,7 +818,7 @@ class TestResolveWorktreeRemote:
             await _resolve_worktree_remote(mgr, target)
 
     @pytest.mark.asyncio
-    async def test_resolve_raises_on_unparseable_stdout(self):
+    async def test_resolve_raises_on_unparseable_stdout(self) -> None:
         r = MagicMock()
         r.timed_out = False
         r.exit_code = 0
@@ -824,13 +833,15 @@ class TestResolveWorktreeRemote:
 
 class TestSpawnLocal:
     @pytest.fixture(autouse=True)
-    def owner_command(self, monkeypatch):
+    def owner_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("agent_bridge.transport._agent_worktrees_launch_prefix", lambda: ["owner-command"])
 
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enveloped", [False, True], ids=["direct", "windows-setup"])
-    async def test_local_with_project_resolves_then_execs(self, enveloped, monkeypatch):
+    async def test_local_with_project_resolves_then_execs(
+        self, enveloped: bool, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Local spawn with project should resolve via --json --new, then exec copilot."""
         target = SpawnTarget(
             type="local",
@@ -913,7 +924,9 @@ class TestSpawnLocal:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("enveloped", [False, True], ids=["direct", "windows-setup"])
-    async def test_local_with_project_resume_worktree(self, enveloped, monkeypatch):
+    async def test_local_with_project_resume_worktree(
+        self, enveloped: bool, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Local spawn with worktree_id should resolve with --worktree-id."""
         target = SpawnTarget(
             type="local",
@@ -979,7 +992,7 @@ class TestSpawnLocal:
             assert exec_call[1]["cwd"] == "/tmp/existing"
 
     @pytest.mark.asyncio
-    async def test_local_resolve_failure_raises(self):
+    async def test_local_resolve_failure_raises(self) -> None:
         """Resolve failure should raise RuntimeError."""
         target = SpawnTarget(type="local", project="my-project")
 
@@ -998,7 +1011,7 @@ class TestSpawnLocal:
                 await spawn_local(target)
 
     @pytest.mark.asyncio
-    async def test_local_without_project_uses_copilot_directly(self):
+    async def test_local_without_project_uses_copilot_directly(self) -> None:
         """Local spawn without project should call copilot directly."""
         target = SpawnTarget(type="local", cwd="/tmp/test")
 
@@ -1023,7 +1036,7 @@ class TestSpawnLocal:
 class TestSpawnDispatcher:
 
     @pytest.mark.asyncio
-    async def test_dispatch_local(self):
+    async def test_dispatch_local(self) -> None:
         """spawn() dispatches to spawn_local for local targets."""
         target = SpawnTarget(type="local", cwd=".")
 
@@ -1037,7 +1050,7 @@ class TestSpawnDispatcher:
             assert result == mock_proc
 
     @pytest.mark.asyncio
-    async def test_dispatch_ssh(self):
+    async def test_dispatch_ssh(self) -> None:
         """spawn() dispatches to spawn_ssh for SSH targets."""
         target = SpawnTarget(type="ssh", cwd=".", host="testhost")
 
@@ -1054,14 +1067,14 @@ class TestSpawnDispatcher:
 class TestCwdValidation:
 
     @pytest.mark.asyncio
-    async def test_local_without_project_requires_cwd(self):
+    async def test_local_without_project_requires_cwd(self) -> None:
         """Local spawn without project and without cwd should raise."""
         target = SpawnTarget(type="local")
         with pytest.raises(ValueError, match="requires 'cwd'"):
             await spawn_local(target)
 
     @pytest.mark.asyncio
-    async def test_ssh_without_project_requires_cwd(self):
+    async def test_ssh_without_project_requires_cwd(self) -> None:
         """SSH spawn without project and without cwd should raise."""
         target = SpawnTarget(type="ssh", host="testhost")
 
@@ -1077,7 +1090,7 @@ class TestCwdValidation:
 class TestWrapBatchForWindows:
     """Tests for _wrap_batch_for_windows -- .cmd/.bat wrapping on Windows."""
 
-    def test_wraps_cmd_file_on_windows(self):
+    def test_wraps_cmd_file_on_windows(self) -> None:
         """A resolved .cmd executable should be wrapped with cmd.exe."""
         args = ["my-project.cmd", "--no-mux", "--acp", "--stdio"]
         env = {"PATH": "C:\\Users\\test\\.local\\bin"}
@@ -1096,10 +1109,10 @@ class TestWrapBatchForWindows:
         assert "--no-mux" in result
         assert "--acp" in result
 
-    def test_wraps_bat_file_on_windows(self):
+    def test_wraps_bat_file_on_windows(self) -> None:
         """.bat files should also be wrapped."""
         args = ["launcher.bat", "--stdio"]
-        env = {}
+        env: dict[str, str] = {}
 
         with patch("agent_bridge.transport.sys") as mock_sys, \
              patch("agent_bridge.transport.shutil") as mock_shutil:
@@ -1112,10 +1125,10 @@ class TestWrapBatchForWindows:
         assert result[5] == "%COPILOT_VENUE_BATCH_EXECUTABLE%"
         assert env["COPILOT_VENUE_BATCH_EXECUTABLE"] == '"C:\\tools\\launcher.bat"'
 
-    def test_does_not_wrap_exe_on_windows(self):
+    def test_does_not_wrap_exe_on_windows(self) -> None:
         """.exe files should not be wrapped."""
         args = ["copilot.exe", "--acp", "--stdio"]
-        env = {}
+        env: dict[str, str] = {}
 
         with patch("agent_bridge.transport.sys") as mock_sys, \
              patch("agent_bridge.transport.shutil") as mock_shutil:
@@ -1127,10 +1140,10 @@ class TestWrapBatchForWindows:
         assert result[0] == "C:\\tools\\copilot.exe"
         assert "/d" not in result
 
-    def test_noop_on_non_windows(self):
+    def test_noop_on_non_windows(self) -> None:
         """Non-Windows platforms should return args unchanged."""
         args = ["my-project", "--acp", "--stdio"]
-        env = {}
+        env: dict[str, str] = {}
 
         with patch("agent_bridge.transport.sys") as mock_sys:
             mock_sys.platform = "linux"
@@ -1139,10 +1152,10 @@ class TestWrapBatchForWindows:
 
         assert result == args
 
-    def test_which_returns_none_but_literal_is_cmd(self):
+    def test_which_returns_none_but_literal_is_cmd(self) -> None:
         """If which() fails but the literal arg ends in .cmd, still wrap."""
         args = ["my-project.cmd", "--stdio"]
-        env = {}
+        env: dict[str, str] = {}
 
         with patch("agent_bridge.transport.sys") as mock_sys, \
              patch("agent_bridge.transport.shutil") as mock_shutil:
@@ -1155,7 +1168,7 @@ class TestWrapBatchForWindows:
         assert result[5] == "%COPILOT_VENUE_BATCH_EXECUTABLE%"
         assert env["COPILOT_VENUE_BATCH_EXECUTABLE"] == '"my-project.cmd"'
 
-    def test_which_resolves_bare_name_to_cmd(self):
+    def test_which_resolves_bare_name_to_cmd(self) -> None:
         """A bare project name that resolves to .cmd should be wrapped."""
         args = ["my-control-harness", "--no-mux", "--acp", "--stdio"]
         env = {"PATH": "C:\\Users\\test\\.local\\bin"}
@@ -1172,10 +1185,10 @@ class TestWrapBatchForWindows:
         assert env["COPILOT_VENUE_BATCH_EXECUTABLE"] == '"C:\\Users\\test\\.local\\bin\\my-control-harness.cmd"'
         assert "--no-mux" in result
 
-    def test_uses_comspec_env_var(self):
+    def test_uses_comspec_env_var(self) -> None:
         """Should use COMSPEC if set, not hardcoded cmd.exe."""
         args = ["test.cmd"]
-        env = {}
+        env: dict[str, str] = {}
 
         with patch("agent_bridge.transport.sys") as mock_sys, \
              patch("agent_bridge.transport.shutil") as mock_shutil, \
@@ -1187,7 +1200,7 @@ class TestWrapBatchForWindows:
 
         assert result[0] == "C:\\Windows\\System32\\cmd.exe"
 
-    def test_uses_effective_path_for_resolution(self):
+    def test_uses_effective_path_for_resolution(self) -> None:
         """shutil.which should be called with the env's PATH."""
         args = ["my-project"]
         custom_path = "C:\\custom\\bin"
@@ -1206,7 +1219,7 @@ class TestWrapBatchForWindows:
 class TestSpawnTargetCommandSerialization:
     """Tests for SpawnTarget with spawn_command field."""
 
-    def test_roundtrip_command(self):
+    def test_roundtrip_command(self) -> None:
         target = SpawnTarget(
             type="command",
             spawn_command=["agent-codespaces", "ssh", "--stdio", "my-cs"],
@@ -1217,13 +1230,13 @@ class TestSpawnTargetCommandSerialization:
             "agent-codespaces", "ssh", "--stdio", "my-cs",
         ]
 
-    def test_spawn_command_none_by_default(self):
+    def test_spawn_command_none_by_default(self) -> None:
         target = SpawnTarget(type="local", cwd="/tmp")
         assert target.spawn_command is None
         data = json.loads(target.to_json())
         assert data["spawn_command"] is None
 
-    def test_roundtrip_preserves_env(self):
+    def test_roundtrip_preserves_env(self) -> None:
         target = SpawnTarget(
             type="command",
             spawn_command=["echo", "hello"],
@@ -1237,7 +1250,7 @@ class TestSpawnRaw:
     """Tests for spawn_raw -- raw command spawning."""
 
     @pytest.mark.asyncio
-    async def test_spawn_raw_runs_command(self):
+    async def test_spawn_raw_runs_command(self) -> None:
         target = SpawnTarget(
             type="command",
             spawn_command=["echo", "hello"],
@@ -1260,13 +1273,13 @@ class TestSpawnRaw:
             assert call_args[1]["limit"] == _ACP_STDIO_LIMIT_BYTES
 
     @pytest.mark.asyncio
-    async def test_spawn_raw_requires_spawn_command(self):
+    async def test_spawn_raw_requires_spawn_command(self) -> None:
         target = SpawnTarget(type="command")
         with pytest.raises(ValueError, match="spawn_command"):
             await spawn_raw(target)
 
     @pytest.mark.asyncio
-    async def test_spawn_raw_sets_copilot_args_env_for_container_target(self):
+    async def test_spawn_raw_sets_copilot_args_env_for_container_target(self) -> None:
         """A container-backed target's copilot_args (e.g. a charter overlay,
         ``--agent <charter>``) must reach the launched ``agent-containers
         exec`` invocation via the ``AGENT_CONTAINERS_EXEC_COPILOT_ARGS`` env
@@ -1301,7 +1314,7 @@ class TestSpawnRaw:
     @pytest.mark.asyncio
     async def test_spawn_raw_sets_copilot_args_env_for_restricted_container_target(
         self,
-    ):
+    ) -> None:
         """A restricted-fleet container target carries no ``target.container``
         metadata at all (``ContainerResolver.resolve_spec`` deliberately omits
         it for restricted fleets) -- it is identified only via
@@ -1331,7 +1344,7 @@ class TestSpawnRaw:
     @pytest.mark.asyncio
     async def test_spawn_raw_does_not_set_copilot_args_env_for_non_container_command(
         self,
-    ):
+    ) -> None:
         """A codespace (or other non-agent-containers) command target's own
         spawn wrapper is not assumed to understand this env var -- it is only
         set for a target carrying agent-containers transport metadata, never
@@ -1360,7 +1373,7 @@ class TestSpawnDispatchCommand:
     """Tests for spawn() dispatching to spawn_raw for command targets."""
 
     @pytest.mark.asyncio
-    async def test_spawn_dispatches_command_type(self):
+    async def test_spawn_dispatches_command_type(self) -> None:
         target = SpawnTarget(
             type="command",
             spawn_command=["agent-codespaces", "ssh", "--stdio", "my-cs"],
@@ -1372,7 +1385,7 @@ class TestSpawnDispatchCommand:
             assert mock_raw.call_args[0][0] == target
 
     @pytest.mark.asyncio
-    async def test_spawn_dispatches_spawn_command_field(self):
+    async def test_spawn_dispatches_spawn_command_field(self) -> None:
         """spawn_command field triggers spawn_raw even without type=command."""
         target = SpawnTarget(
             type="local",
@@ -1391,10 +1404,10 @@ class TestLocalResolveBridgeFallback:
     --bridge when the local agent-worktrees runtime is too old for it."""
 
     @pytest.fixture(autouse=True)
-    def owner_command(self, monkeypatch):
+    def owner_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("agent_bridge.transport._agent_worktrees_launch_prefix", lambda: ["owner-command"])
 
-    def _proc(self, returncode, stdout=b"", stderr=b""):
+    def _proc(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> MagicMock:
         p = MagicMock()
         p.returncode = returncode
         p.communicate = AsyncMock(return_value=(stdout, stderr))
@@ -1402,7 +1415,9 @@ class TestLocalResolveBridgeFallback:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("explicit_opt_out", [False, True])
-    async def test_explicit_cwd_bypasses_project_worktree_resolution(self, tmp_path, explicit_opt_out):
+    async def test_explicit_cwd_bypasses_project_worktree_resolution(
+        self, tmp_path: Path, explicit_opt_out: bool,
+    ) -> None:
         executable = tmp_path / "copilot.exe"
         executable.touch()
         target = SpawnTarget(
@@ -1432,12 +1447,12 @@ class TestLocalResolveBridgeFallback:
         assert cwd == "/tmp/wt-review"
 
     @pytest.mark.asyncio
-    async def test_local_new_sends_bridge(self):
+    async def test_local_new_sends_bridge(self) -> None:
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         target = SpawnTarget(type="local", cwd="/c", project="proj")
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(argv)
             return self._proc(0, json.dumps(plan).encode())
 
@@ -1449,16 +1464,16 @@ class TestLocalResolveBridgeFallback:
         assert "--bridge" in calls[0] and "--new" in calls[0]
 
     @pytest.mark.asyncio
-    async def test_local_retries_without_bridge_on_old_runtime(self):
+    async def test_local_retries_without_bridge_on_old_runtime(self) -> None:
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         target = SpawnTarget(type="local", cwd="/c", project="proj")
         results = [
             self._proc(2, b"", b"unrecognized arguments: --bridge"),
             self._proc(0, json.dumps(plan).encode()),
         ]
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(argv)
             return results[len(calls) - 1]
 
@@ -1472,14 +1487,14 @@ class TestLocalResolveBridgeFallback:
         assert "--bridge" not in calls[1]
 
     @pytest.mark.asyncio
-    async def test_local_new_sends_caller_worktree(self):
+    async def test_local_new_sends_caller_worktree(self) -> None:
         # #2178: a caller worktree on the target is recorded on the new worktree.
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         target = SpawnTarget(type="local", cwd="/c", project="proj",
                              caller_worktree="lc-win-caller-1")
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(argv)
             return self._proc(0, json.dumps(plan).encode())
 
@@ -1492,15 +1507,15 @@ class TestLocalResolveBridgeFallback:
         assert "lc-win-caller-1" in calls[0]
 
     @pytest.mark.asyncio
-    async def test_local_new_sends_owner_ref(self):
+    async def test_local_new_sends_owner_ref(self) -> None:
         # resource-obligation-settlement Ph3c: the caller's qualified ClaimRef is
         # passed as --owner-ref so the bridge worktree records its owner.
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         target = SpawnTarget(type="local", cwd="/c", project="proj",
                              caller_owner_ref="lc/proj/wt-caller")
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(argv)
             return self._proc(0, json.dumps(plan).encode())
 
@@ -1513,15 +1528,15 @@ class TestLocalResolveBridgeFallback:
         assert "lc/proj/wt-caller" in calls[0]
 
     @pytest.mark.asyncio
-    async def test_local_rejects_when_owner_ref_unknown(self):
+    async def test_local_rejects_when_owner_ref_unknown(self) -> None:
         target = SpawnTarget(type="local", cwd="/c", project="proj",
                              caller_owner_ref="workstation/proj/wt-caller")
         results = [
             self._proc(2, b"", b"unrecognized arguments: --owner-ref"),
         ]
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(argv)
             return results[len(calls) - 1]
 
@@ -1534,15 +1549,15 @@ class TestLocalResolveBridgeFallback:
         assert "--owner-ref" in calls[0]
 
     @pytest.mark.asyncio
-    async def test_local_rejects_when_caller_flag_unknown(self):
+    async def test_local_rejects_when_caller_flag_unknown(self) -> None:
         target = SpawnTarget(type="local", cwd="/c", project="proj",
                              caller_worktree="wt-caller")
         results = [
             self._proc(2, b"", b"unrecognized arguments: --caller-worktree"),
         ]
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(argv)
             return results[len(calls) - 1]
 
@@ -1562,22 +1577,22 @@ class TestLocalResolvePassesProject:
     outside the repo, so --project is required."""
 
     @pytest.fixture(autouse=True)
-    def owner_command(self, monkeypatch):
+    def owner_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("agent_bridge.transport._agent_worktrees_launch_prefix", lambda: ["owner-command"])
 
-    def _proc(self, returncode, stdout=b"", stderr=b""):
+    def _proc(self, returncode: int, stdout: bytes = b"", stderr: bytes = b"") -> MagicMock:
         p = MagicMock()
         p.returncode = returncode
         p.communicate = AsyncMock(return_value=(stdout, stderr))
         return p
 
     @pytest.mark.asyncio
-    async def test_project_flag_precedes_resolve(self):
+    async def test_project_flag_precedes_resolve(self) -> None:
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         target = SpawnTarget(type="local", cwd="/c", project="test-chamber")
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(list(argv))
             return self._proc(0, json.dumps(plan).encode())
 
@@ -1592,12 +1607,12 @@ class TestLocalResolvePassesProject:
         assert argv.index("--project") < argv.index("resolve")
 
     @pytest.mark.asyncio
-    async def test_no_project_flag_when_projectless(self):
+    async def test_no_project_flag_when_projectless(self) -> None:
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         target = SpawnTarget(type="local", cwd="/c")  # no project -> cwd discovery
-        calls = []
+        calls: list[Any] = []
 
-        async def fake_exec(*argv, **kw):
+        async def fake_exec(*argv: Any, **kw: Any) -> MagicMock:
             calls.append(list(argv))
             return self._proc(0, json.dumps(plan).encode())
 
@@ -1611,7 +1626,7 @@ class TestLocalResolvePassesProject:
 class TestReresolveStaleInterpreter:
     """_reresolve_stale_interpreter -- repoint a pruned versioned interpreter."""
 
-    def test_remaps_pruned_version_to_existing_sibling(self, tmp_path):
+    def test_remaps_pruned_version_to_existing_sibling(self, tmp_path: Path) -> None:
         versions = tmp_path / "versions"
         current = versions / "0.4.0-dev62" / "Scripts"
         current.mkdir(parents=True)
@@ -1623,14 +1638,14 @@ class TestReresolveStaleInterpreter:
 
         assert out == [str(interpreter), "-m", "agent_codespaces", "ssh"]
 
-    def test_noop_when_interpreter_exists(self, tmp_path):
+    def test_noop_when_interpreter_exists(self, tmp_path: Path) -> None:
         interpreter = tmp_path / "python.exe"
         interpreter.write_text("")
         args = [str(interpreter), "-m", "agent_codespaces"]
 
         assert _reresolve_stale_interpreter(args) == args
 
-    def test_noop_when_no_version_segment(self, tmp_path):
+    def test_noop_when_no_version_segment(self, tmp_path: Path) -> None:
         args = [str(tmp_path / "missing.exe"), "-m", "x"]
 
         assert _reresolve_stale_interpreter(args) == args
@@ -1642,7 +1657,9 @@ class TestReresolveStaleInterpreter:
             ("snapshots", "0.4.0-dev70"),
         ],
     )
-    def test_remaps_removed_payload_copy_to_payload_dir(self, tmp_path, retired):
+    def test_remaps_removed_payload_copy_to_payload_dir(
+        self, tmp_path: Path, retired: tuple[str, ...],
+    ) -> None:
         runtime = tmp_path / ".agent-containers"
         stable = tmp_path / "installed" / "agent-containers"
         shim = stable / "bin" / "agent-containers.cmd"
@@ -1657,7 +1674,9 @@ class TestReresolveStaleInterpreter:
         assert out == [str(shim), "session-host-state", "c1"]
 
     @pytest.mark.parametrize("pointer", ["staged", "relative", "missing-tail"])
-    def test_removed_payload_copy_noop_without_valid_payload_dir(self, tmp_path, pointer):
+    def test_removed_payload_copy_noop_without_valid_payload_dir(
+        self, tmp_path: Path, pointer: str,
+    ) -> None:
         runtime = tmp_path / ".agent-containers"
         runtime.mkdir()
         target = {
@@ -1674,7 +1693,7 @@ class TestReresolveStaleInterpreter:
 
         assert _reresolve_stale_interpreter(args) == args
 
-    def test_noop_when_no_sibling_resolves(self, tmp_path):
+    def test_noop_when_no_sibling_resolves(self, tmp_path: Path) -> None:
         versions = tmp_path / "versions"
         (versions / "0.4.0-dev62").mkdir(parents=True)
         stale = str(versions / "0.4.0-dev39" / "Scripts" / "python.exe")
@@ -1683,7 +1702,7 @@ class TestReresolveStaleInterpreter:
         # dev62 dir exists but lacks the Scripts/python.exe tail -> no remap
         assert _reresolve_stale_interpreter(args) == args
 
-    def test_prefers_current_version_marker(self, tmp_path):
+    def test_prefers_current_version_marker(self, tmp_path: Path) -> None:
         # Two resolvable slots; the marker names the older one -> marker wins.
         for v in ("0.4.0-dev40", "0.4.0-dev62"):
             scripts = tmp_path / "versions" / v / "Scripts"
@@ -1698,7 +1717,7 @@ class TestReresolveStaleInterpreter:
             tmp_path / "versions" / "0.4.0-dev40" / "Scripts" / "python.exe"
         )
 
-    def test_natural_order_not_lexicographic(self, tmp_path):
+    def test_natural_order_not_lexicographic(self, tmp_path: Path) -> None:
         # dev9 and dev62 both resolve; no marker -> newest by NUMBER (dev62),
         # not lexicographic ("dev9" > "dev62" as strings).
         for v in ("0.4.0-dev9", "0.4.0-dev62"):
@@ -1713,7 +1732,7 @@ class TestReresolveStaleInterpreter:
             tmp_path / "versions" / "0.4.0-dev62" / "Scripts" / "python.exe"
         )
 
-    def test_empty_args(self):
+    def test_empty_args(self) -> None:
         assert _reresolve_stale_interpreter([]) == []
 
 
@@ -1732,7 +1751,7 @@ class TestAgentProcessKillGracefulWindows:
         return proc
 
     @pytest.mark.asyncio
-    async def test_delegates_to_windows_helper_on_win32(self):
+    async def test_delegates_to_windows_helper_on_win32(self) -> None:
         proc = self._fake_proc()
         proc.wait = AsyncMock(return_value=0)
         agent_proc = AgentProcess(proc, self._target())
@@ -1745,7 +1764,7 @@ class TestAgentProcessKillGracefulWindows:
         mock_win.assert_awaited_once_with(proc)
 
     @pytest.mark.asyncio
-    async def test_posix_unchanged(self):
+    async def test_posix_unchanged(self) -> None:
         proc = self._fake_proc()
         proc.wait = AsyncMock(return_value=0)
         agent_proc = AgentProcess(proc, self._target())
@@ -1760,7 +1779,7 @@ class TestAgentProcessKillGracefulWindows:
         mock_win.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_noop_when_already_dead(self):
+    async def test_noop_when_already_dead(self) -> None:
         proc = self._fake_proc()
         proc.returncode = 0
         agent_proc = AgentProcess(proc, self._target())

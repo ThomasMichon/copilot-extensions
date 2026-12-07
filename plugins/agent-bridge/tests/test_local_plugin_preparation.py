@@ -3,28 +3,30 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
-import pytest
 import plugin_resolve
+import pytest
+from plugin_resolve.registration import atomic_json
 
 from agent_bridge import transport, venue_plugins
 from agent_bridge.spawn_target import PluginRef, SpawnTarget
-from plugin_resolve.registration import atomic_json
 
 
 @pytest.fixture(autouse=True)
-def admitted_target(monkeypatch):
+def admitted_target(monkeypatch: pytest.MonkeyPatch) -> None:
     # These preparation tests start after owner admission; exact-path policy
     # still runs against each disposable checkout after allocation.
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
 
 
-def checkout(root):
+def checkout(root: Path) -> Path:
     subprocess.run(
         ["git", "init", "--quiet", str(root)], check=True, timeout=10,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -32,7 +34,7 @@ def checkout(root):
     return root
 
 
-def marketplace(root, text="selected"):
+def marketplace(root: Path, text: str = "selected") -> Path:
     payload = root / ".ai" / "sample"
     payload.mkdir(parents=True)
     atomic_json(payload / "plugin.json", {"name": "sample", "version": "1.0.0"})
@@ -50,7 +52,7 @@ def marketplace(root, text="selected"):
 
 
 @pytest.fixture
-def isolated_selection(monkeypatch):
+def isolated_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_bridge.related_plugins.control_plane_anchors", lambda: [])
     monkeypatch.setattr(
         "agent_bridge.related_plugins.related_plugins_for_repo",
@@ -58,7 +60,7 @@ def isolated_selection(monkeypatch):
     )
 
 
-def target_for(root, controller=None):
+def target_for(root: Path, controller: Path | None = None) -> SpawnTarget:
     return SpawnTarget(
         cwd=str(root), explicit_cwd=True, project="sample-project",
         caller_worktree=str(controller) if controller else None,
@@ -68,11 +70,11 @@ def target_for(root, controller=None):
     )
 
 
-def test_static_plugin_arguments_survive_typed_runtime_snapshot(tmp_path):
+def test_static_plugin_arguments_survive_typed_runtime_snapshot(tmp_path: Path) -> None:
     from pydantic import TypeAdapter
 
     target = target_for(tmp_path)
-    adapter = TypeAdapter(SpawnTarget)
+    adapter: TypeAdapter[SpawnTarget] = TypeAdapter(SpawnTarget)
     restored = adapter.validate_json(adapter.dump_json(target), strict=True)
     assert restored == target
     assert restored.static_plugin_args == {
@@ -85,8 +87,8 @@ def test_static_plugin_arguments_survive_typed_runtime_snapshot(tmp_path):
 @pytest.mark.parametrize("entry", ["bin", "", "."])
 @pytest.mark.parametrize("checkout_name", ["execution", "execution checkout"])
 async def test_real_launch_resolves_relative_path_from_execution_checkout(
-    tmp_path, monkeypatch, entry, checkout_name,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, checkout_name: str,
+) -> None:
     daemon, execution, fallback = (tmp_path / name for name in ("daemon", checkout_name, "fallback"))
     child_bin = execution / entry if entry else execution
     daemon.mkdir()
@@ -117,8 +119,8 @@ async def test_real_launch_resolves_relative_path_from_execution_checkout(
 
 @pytest.mark.asyncio
 async def test_fresh_repeat_direct_reference_preserves_explicit_flags_and_source(
-    tmp_path, monkeypatch, isolated_selection,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_selection: None,
+) -> None:
     root, controller, anchor = checkout(tmp_path / "target"), tmp_path / "controller", tmp_path / "anchor"
     payload = marketplace(controller, "controller")
     marketplace(anchor, "stale")
@@ -148,20 +150,24 @@ async def test_fresh_repeat_direct_reference_preserves_explicit_flags_and_source
 
 
 @pytest.mark.asyncio
-async def test_real_allocation_and_plan_environment_precede_barrier(tmp_path, monkeypatch):
+async def test_real_allocation_and_plan_environment_precede_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     allocated = tmp_path / "allocated"
     target = target_for(tmp_path / "anchor")
     target.explicit_cwd = False
     target.env = {"CHILD": "target"}
-    observed = []
+    observed: list[str] = []
 
-    async def allocate(received, env):
+    async def allocate(received: SpawnTarget, env: dict[str, str]) -> dict[str, Any]:
         assert not allocated.exists()
         checkout(allocated)
         return {"launch": {"cmd": [sys.executable], "work_dir": str(allocated),
                            "worktree_id": "allocated-id", "env": {"CHILD": "plan"}}}
 
-    async def prepare(received, cwd, env, *, prepared_context=None):
+    async def prepare(
+        received: SpawnTarget, cwd: str, env: dict[str, str], *, prepared_context: Any = None,
+    ) -> list[str]:
         assert Path(cwd).is_dir() and env["CHILD"] == "plan"
         assert received.worktree_id == "allocated-id"
         observed.append(cwd)
@@ -178,9 +184,11 @@ async def test_real_allocation_and_plan_environment_precede_barrier(tmp_path, mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("excluded", ["ssh", "native", "legacy-elevated", "command", "receiver", "legacy"])
-async def test_deferred_paths_do_not_prepare(tmp_path, monkeypatch, excluded):
+async def test_deferred_paths_do_not_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, excluded: str,
+) -> None:
     target = target_for(tmp_path)
-    options = {}
+    options: dict[str, Any] = {}
     if excluded == "ssh":
         target.type = "ssh"
     elif excluded in {"native", "legacy"}:
@@ -199,10 +207,14 @@ async def test_deferred_paths_do_not_prepare(tmp_path, monkeypatch, excluded):
 
 
 @pytest.mark.asyncio
-async def test_gitless_and_opaque_affinity_remain_not_applicable(tmp_path, isolated_selection):
+async def test_gitless_and_opaque_affinity_remain_not_applicable(
+    tmp_path: Path, isolated_selection: None,
+) -> None:
     target = target_for(tmp_path)
     target.caller_worktree = "driver/acquisition:delivery"
-    target = venue_plugins.with_controller_origin(target, "affinity")
+    target = venue_plugins.with_controller_origin(  # type: ignore[no-untyped-call]
+        target, "affinity",
+    )
     args, _, _ = await transport.resolve_local_launch(target)
     assert args[-len(target.copilot_args):] == target.copilot_args
     assert not (tmp_path / ".github").exists()
@@ -210,12 +222,14 @@ async def test_gitless_and_opaque_affinity_remain_not_applicable(tmp_path, isola
 
 
 @pytest.mark.asyncio
-async def test_missing_selected_payload_blocks_before_spawn(tmp_path, monkeypatch, isolated_selection):
+async def test_missing_selected_payload_blocks_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_selection: None,
+) -> None:
     root, controller = checkout(tmp_path / "target"), tmp_path / "controller"
     payload = marketplace(controller)
     (payload / "plugin.json").unlink()
     child = AsyncMock()
-    monkeypatch.setattr(transport.asyncio, "create_subprocess_exec", child)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", child)
     with pytest.raises(ValueError, match="Required local plugin is absent"):
         await transport.spawn_local(target_for(root, controller))
     child.assert_not_awaited()
@@ -223,11 +237,13 @@ async def test_missing_selected_payload_blocks_before_spawn(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_cancel_waits_for_worker_quiescence(tmp_path, monkeypatch, isolated_selection):
+async def test_cancel_waits_for_worker_quiescence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_selection: None,
+) -> None:
     root = checkout(tmp_path / "target")
     entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
 
-    def prepare(request, **kwargs):
+    def prepare(request: Any, **kwargs: Any) -> None:
         entered.set()
         assert release.wait(5)
         try:
@@ -254,10 +270,10 @@ async def test_cancel_waits_for_worker_quiescence(tmp_path, monkeypatch, isolate
     assert stopped.is_set()
 
 
-def test_installer_uses_child_override_not_acp_command(monkeypatch):
+def test_installer_uses_child_override_not_acp_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert transport._find_copilot({"COPILOT_PATH": "child-installer.cmd"}) == "child-installer.cmd"
-    monkeypatch.setattr(transport.sys, "platform", "win32")
-    monkeypatch.setattr(transport.shutil, "which", lambda exe, path: exe)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "which", lambda exe, path: exe)
     environment = {"PATH": "child-path", "COMSPEC": "child-cmd.exe"}
     assert transport._wrap_batch_for_windows(["child-installer.cmd"], environment) == [
         "child-cmd.exe", "/d", "/v:off", "/s", "/c", "%COPILOT_VENUE_BATCH_EXECUTABLE%",
@@ -266,7 +282,9 @@ def test_installer_uses_child_override_not_acp_command(monkeypatch):
 
 
 @pytest.mark.parametrize("admin", [False, True])
-def test_static_base_and_final_binding_provenance(tmp_path, monkeypatch, admin):
+def test_static_base_and_final_binding_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admin: bool,
+) -> None:
     from agent_bridge.agent_registry import AgentConfig, AgentResolver
 
     resolver = AgentResolver({
@@ -298,7 +316,9 @@ def test_static_base_and_final_binding_provenance(tmp_path, monkeypatch, admin):
     ("other", "current", False),
     ("CURRENT", None, False),
 ])
-def test_static_loopback_account_boundary(monkeypatch, login, configured, eligible):
+def test_static_loopback_account_boundary(
+    monkeypatch: pytest.MonkeyPatch, login: str | None, configured: str | None, eligible: bool,
+) -> None:
     from agent_bridge.agent_registry import AgentConfig, AgentResolver
     from agent_bridge.topology import MachineConfig, SshEnvironment
 
@@ -319,12 +339,16 @@ def test_static_loopback_account_boundary(monkeypatch, login, configured, eligib
 
 
 @pytest.mark.asyncio
-async def test_controller_session_qualifier_survives_local_preparation(tmp_path, monkeypatch, isolated_selection):
+async def test_controller_session_qualifier_survives_local_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_selection: None,
+) -> None:
     root, controller = checkout(tmp_path / "target"), tmp_path / "controller"
     payload = marketplace(controller)
     target = target_for(root, controller)
     target.caller_owner_ref = "synthetic/control/controller#caller-session"
-    target = venue_plugins.with_controller_origin(target, "explicit", caller_session_id="caller-session")
+    target = venue_plugins.with_controller_origin(  # type: ignore[no-untyped-call]
+        target, "explicit", caller_session_id="caller-session",
+    )
     owner = AsyncMock(return_value={"worktrees": [{
         "id": "controller", "repo": "control", "machine": "synthetic",
         "path": str(controller), "status": "active",
@@ -336,7 +360,9 @@ async def test_controller_session_qualifier_survives_local_preparation(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_target_disable_and_native_origin_override_are_effective(tmp_path, isolated_selection):
+async def test_target_disable_and_native_origin_override_are_effective(
+    tmp_path: Path, isolated_selection: None,
+) -> None:
     root, controller = checkout(tmp_path / "target"), tmp_path / "controller"
     marketplace(controller)
     native = marketplace(root, "native")
@@ -355,15 +381,15 @@ async def test_target_disable_and_native_origin_override_are_effective(tmp_path,
 
 @pytest.mark.asyncio
 async def test_malformed_overlay_preserves_previous_bytes_and_prevents_child(
-    tmp_path, monkeypatch, isolated_selection,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_selection: None,
+) -> None:
     root = checkout(tmp_path / "target")
     directory = root / ".github" / "copilot"
     directory.mkdir(parents=True)
     path = directory / "settings.local.json"
     path.write_text("{broken")
     child = AsyncMock()
-    monkeypatch.setattr(transport.asyncio, "create_subprocess_exec", child)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", child)
     with pytest.raises(ValueError):
         await transport.spawn_local(target_for(root))
     assert path.read_text() == "{broken"
@@ -376,8 +402,8 @@ async def test_malformed_overlay_preserves_previous_bytes_and_prevents_child(
     "explicit-relative", "path-relative", "managed-relative",
 ])
 async def test_real_child_environment_installer_and_direct_reference_barrier(
-    tmp_path, monkeypatch, isolated_selection, mode,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated_selection: None, mode: str,
+) -> None:
     import shlex
 
     root, controller = checkout(tmp_path / "target"), tmp_path / "controller"
@@ -466,8 +492,8 @@ async def test_real_child_environment_installer_and_direct_reference_barrier(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remote", [False, True])
 async def test_missing_packaging_cli_is_required_only_for_installation(
-    tmp_path, isolated_selection, remote,
-):
+    tmp_path: Path, isolated_selection: None, remote: bool,
+) -> None:
     root, controller = checkout(tmp_path / "target"), tmp_path / "controller"
     payload = marketplace(controller)
     target = target_for(root, controller)
@@ -490,10 +516,13 @@ async def test_missing_packaging_cli_is_required_only_for_installation(
 
 
 @pytest.mark.asyncio
-async def test_real_related_file_selection_from_actual_local_registry_target(tmp_path):
+async def test_real_related_file_selection_from_actual_local_registry_target(
+    tmp_path: Path,
+) -> None:
+    from plugin_resolve.resolve import resolve_repo_plugins
+
     from agent_bridge.agent_registry import AgentConfig, AgentResolver
     from agent_bridge.related_plugins import related_plugins_for_repo
-    from plugin_resolve.resolve import resolve_repo_plugins
 
     root, controller = checkout(tmp_path / "target"), tmp_path / "controller"
     payload = marketplace(controller)
@@ -538,8 +567,8 @@ async def test_real_related_file_selection_from_actual_local_registry_target(tmp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selection", ["own", "related"])
 async def test_existing_installed_fallback_uses_actual_child_inventory(
-    tmp_path, monkeypatch, selection,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str,
+) -> None:
     root = checkout(tmp_path / "target")
     controller = tmp_path / "controller"
     controller.mkdir()
@@ -576,8 +605,8 @@ async def test_existing_installed_fallback_uses_actual_child_inventory(
 
 @pytest.mark.asyncio
 async def test_mixed_physical_reference_origins_reach_local_acp(
-    tmp_path, isolated_selection,
-):
+    tmp_path: Path, isolated_selection: None,
+) -> None:
     root, controller = checkout(tmp_path / "target"), tmp_path / "controller"
     host = marketplace(controller)
     native = root / ".ai" / "native"
@@ -602,8 +631,8 @@ async def test_mixed_physical_reference_origins_reach_local_acp(
 
 @pytest.mark.asyncio
 async def test_local_producer_rebinds_only_proven_target_owned_absolute_catalog(
-    tmp_path, isolated_selection,
-):
+    tmp_path: Path, isolated_selection: None,
+) -> None:
     anchor = checkout(tmp_path / "anchor")
     callee, controller = tmp_path / "callee", tmp_path / "controller"
     original = marketplace(anchor, "anchor")
