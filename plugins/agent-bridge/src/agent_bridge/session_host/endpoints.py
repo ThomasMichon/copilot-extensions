@@ -15,6 +15,7 @@ remote/local ports and a ``kind`` tag.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
@@ -29,9 +30,10 @@ from ssh_manager import (
 )
 from ssh_manager.process import terminate_ssh_process_tree
 from ssh_manager.proxy import create_ssh_subprocess, redaction_kwargs
-from ssh_manager.redaction import describe, redacted_call
+from ssh_manager.redaction import await_task, describe, redacted_body, redacted_call
 
 log = logging.getLogger("agent-bridge.session-host.endpoints")
+_PROBE_CLEANUP = "relay probe cleanup"
 
 
 class CredentialRelayReadinessError(RuntimeError):
@@ -329,8 +331,18 @@ def endpoint_serving_probe_factory(
                 out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             except BaseException as exc:
                 if proc is not None:
+                    # Under the policy the cleanup task's body leaves value-free,
+                    # so what it stores (and asyncio may report at shutdown) is
+                    # too, and its failure is read without raising that object.
+                    cleanup = asyncio.ensure_future(redacted_body(
+                        redact, _PROBE_CLEANUP,
+                        functools.partial(terminate_ssh_process_tree, proc),
+                        passthrough=(Exception,),
+                    ))
                     try:
-                        await asyncio.shield(terminate_ssh_process_tree(proc))
+                        await await_task(
+                            redact, _PROBE_CLEANUP, cleanup, log, passthrough=(Exception,),
+                        )
                     except Exception as cleanup_exc:
                         if redact:
                             log.warning("SSH probe cleanup failed (%s)", describe(cleanup_exc))

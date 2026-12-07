@@ -273,6 +273,62 @@ async def test_a_strict_mesh_serving_probe_failure_carries_no_chain(
     assert HOST not in _chain_text(raised.value)
 
 
+@pytest.mark.parametrize(("kind", "redact"), [("ssh", True), ("codespace", False)])
+def test_runner_shutdown_reports_a_mesh_probe_cleanup_value_free(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    kind: str, redact: bool,
+) -> None:
+    # A probe fails, and the SSH tree cleanup it starts is still pending when
+    # asyncio.run() shuts down, then fails once cancelled. The runner reports
+    # that cleanup task's stored failure on its own, so for a mesh endpoint it
+    # must be value-free.
+    reports: list[dict[str, Any]] = []
+    cleaning: list[asyncio.Event] = []
+
+    async def spawn(*_args: Any, **_kwargs: Any) -> _ProbeProc:
+        return _ProbeProc()
+
+    async def cleanup(_proc: Any) -> None:
+        cleaning[0].set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError(f"cleanup on {HOST} said {SECRET}") from None
+
+    monkeypatch.setattr(endpoints_mod, "create_ssh_subprocess", spawn)
+    monkeypatch.setattr(endpoints_mod, "terminate_ssh_process_tree", cleanup)
+    endpoint = _endpoint(kind)
+    if kind == "ssh":
+        endpoint = validate_mesh_endpoint(endpoint)
+    probe = endpoints_mod.endpoint_serving_probe_factory(
+        endpoint, fail_open=False, timeout=1.0,
+    )(4100)
+    caplog.set_level(logging.DEBUG)
+
+    pending: list[asyncio.Future[Any]] = []
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: reports.append(context))
+        cleaning.append(asyncio.Event())
+        pending.append(asyncio.ensure_future(probe()))
+        await cleaning[0].wait()
+
+    asyncio.run(main())
+
+    assert reports, "the runner reports the cleanup that fails during shutdown"
+    parts = [_rendered(caplog)]
+    for context in reports:
+        parts.append(f"{context.get('message')} {context.get('task')!r}")
+        if context.get("exception") is not None:
+            parts.append(_chain_text(context["exception"]))
+    text = "\n".join(parts)
+    assert (SECRET in text) is not redact
+    if redact:
+        assert HOST not in text
+        assert "RuntimeError" in text
+
+
 # -- every recorded value stays out of mesh diagnostics -------------------------
 
 

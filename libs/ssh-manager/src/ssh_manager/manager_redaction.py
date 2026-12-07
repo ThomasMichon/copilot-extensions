@@ -6,13 +6,20 @@ and :mod:`ssh_manager.redaction` for how a failing exit is made value-free.
 
 from __future__ import annotations
 
+import asyncio
 import builtins
 import functools
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from .redaction import LivePolicy, Policy, RedactedSSHLaunchError, _called, redacted_call
+from .redaction import (
+    LivePolicy,
+    Policy,
+    RedactedSSHLaunchError,
+    _called,
+    redacted_call,
+)
 
 if TYPE_CHECKING:
     from .dial_log import Dial
@@ -23,6 +30,10 @@ if TYPE_CHECKING:
 # every other failure leaves as a RedactedSSHConnectionError.
 PASSTHROUGH: tuple[type[Exception], ...] = (RuntimeError, TimeoutError)
 WITHHELD = "<redacted>"
+# A process termination's failure keeps its own type (callers branch on it),
+# but under the policy leaves as a fresh value-free instance with no chain.
+_TERMINATION = "process termination"
+_TERMINATION_TYPES: tuple[type[Exception], ...] = (Exception,)
 
 _M = TypeVar("_M", bound=Callable[..., Coroutine[Any, Any, Any]])
 
@@ -115,3 +126,33 @@ def policy_exit(stage: str) -> Callable[[_M], _M]:
         return cast(_M, wrapper)
 
     return decorate
+
+
+async def terminate_to_completion(
+    terminate: Callable[[], Awaitable[None]], redact: Policy = False,
+) -> None:
+    """Run ``terminate()`` to completion in its own task, then leave as it did.
+
+    Cancelling this caller (once or repeatedly) never interrupts the
+    termination; the cancellation is raised once it ends, after any failure
+    of its own. Under the policy -- read live, when each exit fails -- that
+    task's body leaves value-free, so the failure it stores carries nothing
+    even when ``asyncio.run()`` reports the task (still pending at shutdown)
+    on its own; and this caller reads that failure without raising the
+    stored object, which would chain the error the caller is handling (an
+    exec's, say) onto what the runner then reports.
+    """
+    cleanup = asyncio.ensure_future(_terminate_value_free(terminate, redact))
+    cancelled = False
+    while not cleanup.done():
+        try:
+            await asyncio.wait({cleanup})
+        except asyncio.CancelledError:
+            cancelled = True
+    await redacted_call(redact, _TERMINATION, cleanup, passthrough=_TERMINATION_TYPES)
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _terminate_value_free(terminate: Callable[[], Awaitable[None]], redact: Policy) -> None:
+    await redacted_call(redact, _TERMINATION, _called(terminate), passthrough=_TERMINATION_TYPES)

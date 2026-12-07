@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -29,7 +30,14 @@ from .command_retry import (  # noqa: F401 -- re-exported for existing importers
 )
 from .config_sources import ConfigSource, SSHConfig
 from .forward_ownership import MULTIPLEX_OFF_OPTIONS, owned_forward_args
-from .manager_redaction import HostPolicy, PolicyDial, launch_retryable, policy_exit, shown
+from .manager_redaction import (
+    HostPolicy,
+    PolicyDial,
+    launch_retryable,
+    policy_exit,
+    shown,
+    terminate_to_completion,
+)
 from .platform import (
     PlatformInfo,
     detect_platform,
@@ -88,21 +96,13 @@ def get_default_manager() -> ConnectionManager:
 
 
 async def _terminate_process_tree(
-    proc: asyncio.subprocess.Process,
-    *,
-    grace: float = TERMINATE_GRACE,
+    proc: asyncio.subprocess.Process, *, grace: float = TERMINATE_GRACE, redact: Policy = False,
 ) -> None:
-    """Terminate an SSH child and any children it spawned."""
-    cleanup = asyncio.create_task(terminate_ssh_process_tree(proc, grace=grace))
-    cancelled = False
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            cancelled = True
-    cleanup.result()
-    if cancelled:
-        raise asyncio.CancelledError
+    """Terminate an SSH child and any children it spawned, deferring a
+    cancellation of this caller until that ends (see :func:`terminate_to_completion`)."""
+    await terminate_to_completion(
+        functools.partial(terminate_ssh_process_tree, proc, grace=grace), redact,
+    )
 
 
 @dataclass
@@ -416,11 +416,11 @@ class ConnectionManager:
         try:
             await asyncio.wait_for(self._wait_for_socket(socket), timeout=15.0)
         except asyncio.CancelledError:
-            await _terminate_process_tree(proc)
+            await _terminate_process_tree(proc, redact=redact)
             raise
         except (TimeoutError, asyncio.TimeoutError):
             if redact:
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 raise RedactedSSHConnectionError(
                     "connect", "ConnectionError",
                     detail="SSH ControlMaster failed to establish; ssh output withheld",
@@ -432,7 +432,7 @@ class ConnectionManager:
                     stderr = raw.decode(errors="replace")
                 except (TimeoutError, Exception):  # noqa: S110
                     pass  # best-effort stderr capture
-            await _terminate_process_tree(proc)
+            await _terminate_process_tree(proc, redact=redact)
             raise ConnectionError(
                 f"ControlMaster failed to establish for {config.ssh_target}: {stderr}"
             ) from None
@@ -563,14 +563,14 @@ class ConnectionManager:
                     )
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(capture, timeout=timeout)
             except (TimeoutError, asyncio.TimeoutError):
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 stdout_bytes, stderr_bytes = await proc.communicate()
                 timed_out = True
             except asyncio.CancelledError:
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 raise
             except Exception:
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 raise
             finally:
                 if proc in info.child_processes and proc.returncode is not None:
@@ -934,7 +934,7 @@ class ConnectionManager:
 
         for child in list(info.child_processes):
             if child.returncode is None:
-                await _terminate_process_tree(child)
+                await _terminate_process_tree(child, redact=redact)
             if child in info.child_processes:
                 info.child_processes.remove(child)
 
@@ -958,7 +958,7 @@ class ConnectionManager:
                 )
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
             except (TimeoutError, asyncio.TimeoutError) as e:
-                await _terminate_process_tree(proc)
+                await _terminate_process_tree(proc, redact=redact)
                 log.warning("Graceful disconnect failed for %s: %s",
                             shown(redact, host), shown(redact, e))
             except OSError as e:
@@ -967,7 +967,7 @@ class ConnectionManager:
 
         # Kill master process if still running
         if info.master_process and info.master_process.returncode is None:
-            await _terminate_process_tree(info.master_process)
+            await _terminate_process_tree(info.master_process, redact=redact)
 
         # Clean up stale socket
         if info.socket_path.exists():

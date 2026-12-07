@@ -15,7 +15,7 @@ import asyncio
 import logging
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -26,6 +26,7 @@ from ssh_manager.config_sources import SSHConfig
 from ssh_manager.manager import ConnectionManager
 from ssh_manager.platform import MultiplexMode, PlatformInfo
 
+_REAL_TERMINATE = manager_mod._terminate_process_tree
 SECRET = "sk-SECRETtoken0123456789"
 HOST = "secret-mesh-host.example"
 KEY = f"mesh:{HOST}:{SECRET}"
@@ -113,7 +114,7 @@ def ssh(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> _S
     fake = _Ssh()
     real_sleep = asyncio.sleep
 
-    async def no_terminate(_proc: Any) -> None:
+    async def no_terminate(_proc: Any, **_kwargs: Any) -> None:
         return None
 
     async def fast_sleep(_delay: float, *args: Any, **kwargs: Any) -> Any:
@@ -431,3 +432,110 @@ async def test_the_default_policy_keeps_full_diagnostics(
     assert COMMAND in rendered
     assert not manager.redacts(KEY)
     assert _dial_entries() != []
+
+
+def _reported(reports: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for context in reports:
+        parts.append(str(context.get("message")))
+        parts.append(repr(context.get("future") or context.get("task")))
+        error = context.get("exception")
+        if error is not None:
+            parts.append("".join(traceback.format_exception(error)))
+    return "\n".join(parts)
+
+
+class _BrokenPipe(_Proc):
+    async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:  # noqa: A002
+        raise OSError(f"pipe to {HOST} closed: {SECRET}")
+
+
+@pytest.mark.parametrize("redact", [True, False], ids=["redacted", "default"])
+def test_runner_shutdown_reports_an_exec_cleanup_failure_value_free(
+    tmp_path: Path, ssh: _Ssh, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, redact: bool,
+) -> None:
+    """4832114906: an exec fails, and the process-tree termination it starts is
+    still pending when ``asyncio.run()`` shuts down, then fails once cancelled.
+
+    The runner reports that cleanup task's stored failure on its own, outside
+    the exec's redacted exit, so the stored object must be value-free and never
+    have the exec's error chained onto it.
+    """
+    reports: list[dict[str, Any]] = []
+    errors: list[BaseException] = []
+    terminating: list[asyncio.Event] = []
+
+    async def spawn(*args: str, **kwargs: Any) -> tuple[_Proc, None]:
+        if "-O" in args or "ControlMaster=yes" in args:
+            return await ssh.spawn(*args, **kwargs)
+        return _BrokenPipe(None), None
+
+    async def terminate(_proc: Any, **_kwargs: Any) -> None:
+        terminating[0].set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError(f"process tree on {HOST} survived: {SECRET}") from None
+
+    monkeypatch.setattr(proxy_mod, "spawn_in_kill_on_close_job", spawn)
+    monkeypatch.setattr(manager_mod, "_terminate_process_tree", _REAL_TERMINATE)
+    monkeypatch.setattr(manager_mod, "terminate_ssh_process_tree", terminate)
+    manager = ConnectionManager(_platform(tmp_path), redact_diagnostics=redact)
+
+    async def run_exec() -> None:
+        try:
+            await manager.exec_command(KEY, COMMAND, timeout=5.0)
+        except BaseException as exc:
+            errors.append(exc)
+            raise
+
+    pending: list[asyncio.Task[None]] = []
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: reports.append(context))
+        terminating.append(asyncio.Event())
+        await manager.ensure_connected(KEY, _Source(_config()), [])
+        pending.append(loop.create_task(run_exec()))
+        await terminating[0].wait()
+
+    asyncio.run(main())
+
+    assert reports, "the runner reports the cleanup that fails during shutdown"
+    text = _reported(reports) + "\n" + _rendered(caplog, *errors)
+    if redact:
+        _assert_value_free(text)
+        assert "RuntimeError" in text
+    else:
+        assert SECRET in text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_termination_stores_and_raises_only_value_free_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The termination task's stored failure keeps its type but no value or
+    chain, and the caller raises a separate copy, never that stored object."""
+    cleanups: list[asyncio.Task[Any]] = []
+
+    async def terminate(_proc: Any, **_kwargs: Any) -> None:
+        cleanups.append(cast("asyncio.Task[Any]", asyncio.current_task()))
+        raise RuntimeError(f"process tree on {HOST} survived: {SECRET}")
+
+    monkeypatch.setattr(manager_mod, "terminate_ssh_process_tree", terminate)
+
+    with pytest.raises(RuntimeError) as caught:
+        try:
+            raise OSError(f"exec on {HOST} failed: {SECRET}")
+        except OSError:
+            await _REAL_TERMINATE(_Proc(None), redact=True)  # type: ignore[arg-type]
+
+    stored = cleanups[0].exception()
+    assert isinstance(stored, RuntimeError)
+    assert stored is not caught.value
+    for error in (stored, caught.value):
+        assert type(error) is RuntimeError
+        assert error.args == ()
+        assert error.__cause__ is None and error.__context__ is None
+        _assert_value_free("".join(traceback.format_exception(error)))

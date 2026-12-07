@@ -100,8 +100,11 @@ Children without a confirmed exit remain registered to their connection.
   fails without reading its stderr, and failures leave as above
   (`RuntimeError` and `TimeoutError` keep their type as fresh, argument-free
   instances, including when the ssh launch itself raised them, so they are
-  not retried as connection failures). Stdio channels and carriers are
-  outside the policy.
+  not retried as connection failures). The ssh process-tree cleanup the
+  manager starts after a failed command is value-free too: its task stores
+  only a fresh, argument-free error, so an event loop that reports it on its
+  own (for example during `asyncio.run()` shutdown) shows no value. Stdio
+  channels and carriers are outside the policy.
 
 ## Usage
 
