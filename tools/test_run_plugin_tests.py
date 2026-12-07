@@ -3438,8 +3438,9 @@ def test_named_plugin_without_released_tests_refuses_clearly(
 
     assert runner.released_without_tests(["kept", "plain"]) == ["kept"]
     (tmp_path / "plugins" / "kept" / "tests").mkdir()
+    (tmp_path / "plugins" / "kept" / "tests" / "test_kept.py").write_text("", encoding="utf-8")
     assert runner.released_without_tests(["kept"]) == []
-    (tmp_path / "plugins" / "kept" / "tests").rmdir()
+    shutil.rmtree(tmp_path / "plugins" / "kept" / "tests")
 
     monkeypatch.setattr(runner.shutil, "which", lambda _name: pytest.fail("uv lookup"))
     assert runner.main(["kept"]) == 2

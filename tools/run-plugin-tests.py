@@ -229,7 +229,7 @@ def released_without_tests(names: list[str]) -> list[str]:
     return [
         name for name, path in tests.items()
         if path.is_relative_to(REPO) and not scope.released(path.relative_to(REPO).as_posix())
-        and not path.is_dir()
+        and not _has_suite(name)
     ]
 
 
