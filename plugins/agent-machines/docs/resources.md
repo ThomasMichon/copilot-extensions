@@ -721,10 +721,14 @@ stopping or deleting anything. A current Manager/external policy does not block
 explicit retirement of an inactive, owned old trigger.
 
 Windows uninstall never calls Stop-ScheduledTask: it rechecks the definition and
-idle state before unregistering. Linux checks both service activity and timer
-dispatch state before disabling/deleting owned units; failed disable retains
-the files and fails retirement. These observations are not a substitute for
-the canonical transaction and post-retirement in-flight verification.
+idle state before unregistering. Linux removal retains the updater flock and
+addressed manager connection, rechecks complete ownership and inactivity before
+each effect, observes timer-stop job completion and narrowly removes only the
+canonical activation link and unit files. It never stops a service or uses broad
+unit-file disablement. A later error retains possible mutation rather than
+claiming no change. See [the architecture](architecture.md) for the source
+composition and outstanding native qualification; these observations do not
+replace canonical transaction and post-retirement in-flight verification.
 
 ### `copilot-cli-update`
 
