@@ -20,7 +20,7 @@ files at or above ``--threshold`` conflicting PRs.
 
 Usage::
 
-    python tools/conflict_hotspots.py                  # last 7 days, prints the report
+    python tools/conflict_hotspots.py                  # 7 complete UTC days before today
     python tools/conflict_hotspots.py --days 14 --until 2026-12-07
     python tools/conflict_hotspots.py --file-issue     # create or update the tracking issue
 
@@ -106,8 +106,14 @@ def is_source(path: str) -> bool:
     return PurePosixPath(path).suffix.lower() in SOURCE_SUFFIXES
 
 
-def window_days(until: date, days: int) -> list[date]:
-    return [until - timedelta(days=offset) for offset in range(days - 1, -1, -1)]
+def window_days(until: date | None, days: int, today: date) -> list[date]:
+    """The ``days`` UTC days ending at ``until``, by default the last complete day.
+
+    Ending before ``today`` keeps consecutive weekly runs contiguous: a merge
+    later on the day of a run falls into the next run's window.
+    """
+    last = until or today - timedelta(days=1)
+    return [last - timedelta(days=offset) for offset in range(days - 1, -1, -1)]
 
 
 def parse_merged(payload: str) -> list[MergedPullRequest]:
@@ -281,13 +287,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--dev-ref", default=DEFAULT_DEV_REF, help="local ref holding dev's history")
     parser.add_argument("--days", type=int, default=7, help="days of merges to replay (default 7)")
-    parser.add_argument("--until", type=date.fromisoformat, help="last UTC day of the window (default today)")
+    parser.add_argument("--until", type=date.fromisoformat, help="last UTC day of the window (default yesterday)")
     parser.add_argument("--threshold", type=int, default=3, help="conflicting PRs that make a non-source hotspot")
     parser.add_argument("--top", type=int, default=40, help="conflicting files to list")
     parser.add_argument("--file-issue", action="store_true", help="create or update the tracking issue")
     args = parser.parse_args(argv)
-    until: date = args.until or datetime.now(timezone.utc).date()
-    days = window_days(until, max(args.days, 1))
+    days = window_days(args.until, max(args.days, 1), datetime.now(timezone.utc).date())
     prs = merged_pull_requests(args.repo, days, run)
     summary = summarize(replay(pr, args.dev_ref, run) for pr in prs)
     report = render(summary, first=days[0], last=days[-1], threshold=args.threshold, top=args.top)

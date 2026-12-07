@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -102,7 +102,7 @@ def test_merged_pull_requests_queries_each_day_and_refuses_a_truncated_search() 
         {"number": 8, "createdAt": "2026-12-01T00:00:00Z", "mergeCommit": None},
     ]
     runner = FakeRunner({("gh", "pr", "list"): ok(json.dumps(rows))})
-    days = hotspots.window_days(date(2026, 12, 7), 2)
+    days = hotspots.window_days(date(2026, 12, 7), 2, date(2026, 12, 9))
 
     assert hotspots.merged_pull_requests("o/r", days, runner) == [MergedPullRequest(9, "2026-12-01T00:00:00Z", "a")]
     assert [call[call.index("--search") + 1] for call in runner.calls] == ["merged:2026-12-06", "merged:2026-12-07"]
@@ -139,3 +139,13 @@ def test_sync_issue_fails_when_the_write_fails() -> None:
     runner = FakeRunner({("gh", "issue", "list"): ok("[]"), ("gh", "issue", "create"): ok("", 1)})
 
     assert hotspots.sync_issue("o/r", "body", True, runner) == 1
+
+
+def test_default_window_ends_on_the_last_complete_day() -> None:
+    monday = date(2026, 12, 14)
+
+    this_run = hotspots.window_days(None, 7, monday)
+    next_run = hotspots.window_days(None, 7, monday + timedelta(days=7))
+
+    assert (this_run[0], this_run[-1]) == (date(2026, 12, 7), date(2026, 12, 13))
+    assert next_run[0] == this_run[-1] + timedelta(days=1)
