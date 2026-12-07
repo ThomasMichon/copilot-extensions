@@ -1,0 +1,9 @@
+{
+  "comment": "Bind canonical scheduler files to one guarded user-manager rebuild without changing production callers",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

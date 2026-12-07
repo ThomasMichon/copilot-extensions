@@ -158,6 +158,7 @@ async def _lookup(bus: MessageBus, owner: str, name: str) -> LoadedUnit | Unload
 
 async def _observe(
     bus: MessageBus, bus_path: Path, uid: int, names: tuple[str, ...],
+    _operation_deadline: float | None = None,
 ) -> ManagerObservation:
     bus_id = await _bus_value(bus, "GetId", "s")
     if not isinstance(bus_id, str) or re.fullmatch(r"[a-fA-F0-9]{32}", bus_id) is None:
@@ -190,9 +191,14 @@ async def read_manager_units(
     )
 
 
+def _require_operation_time(deadline: float) -> None:
+    if asyncio.get_running_loop().time() >= deadline:
+        raise ManagerReadError("deadline-exceeded")
+
+
 async def _read_manager_bus(
     names: tuple[str, ...],
-    operation: Callable[[MessageBus, Path, int, tuple[str, ...]], Awaitable[_T]],
+    operation: Callable[[MessageBus, Path, int, tuple[str, ...], float], Awaitable[_T]],
     *,
     bus_path: Path,
     account_uid: int,
@@ -222,16 +228,19 @@ async def _read_manager_bus(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     reserve = min(0.25, timeout / 5)
+    operation_deadline = deadline - reserve
     try:
         bus = _new_bus("unix:path=" + quote(str(bus_path), safe="/").replace("~", "%7E"))
         connected = False
         try:
-            await asyncio.wait_for(bus.connect(), timeout=deadline - loop.time() - reserve)
+            await asyncio.wait_for(bus.connect(), timeout=operation_deadline - loop.time())
             connected = True
-            return await asyncio.wait_for(
-                operation(bus, bus_path, account_uid, names),
-                timeout=max(0.0, deadline - loop.time() - reserve),
+            result = await asyncio.wait_for(
+                operation(bus, bus_path, account_uid, names, operation_deadline),
+                timeout=max(0.0, operation_deadline - loop.time()),
             )
+            _require_operation_time(operation_deadline)
+            return result
         finally:
             if connected:
                 bus.disconnect()
