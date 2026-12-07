@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -34,7 +33,8 @@ def rotate_live_log(
     the backup bounds the file on both platforms without a restart.
     """
     try:
-        if log_path.stat().st_size < max_bytes:
+        size = log_path.stat().st_size
+        if size < max_bytes:
             return False
     except OSError:
         return False
@@ -58,7 +58,15 @@ def rotate_live_log(
         staged_fd = os.open(staged, flags, 0o600)
         try:
             with os.fdopen(staged_fd, "wb") as dst, log_path.open("rb") as src:
-                shutil.copyfileobj(src, dst)
+                remaining = min(size, max_bytes)
+                if size > remaining:
+                    src.seek(size - remaining)
+                while remaining > 0:
+                    chunk = src.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    remaining -= len(chunk)
         except BaseException:
             try:
                 staged.unlink(missing_ok=True)

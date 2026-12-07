@@ -194,7 +194,8 @@ def test_rotate_live_log_bounds_running_append_handle_without_restart(tmp_path: 
         err_h.write(b"b" * 70)
         err_h.flush()
         assert log_rotation.rotate_live_log(log_path, max_bytes=100, streams=(out_h, err_h)) is True
-        assert backup.read_bytes() == (b"a" * 50) + (b"b" * 70)
+        # Backup retains at most max_bytes (the tail of the snapshot) so huge logs stay bounded.
+        assert backup.read_bytes() == (b"a" * 30) + (b"b" * 70)
         assert log_path.stat().st_size == 0
 
         err_h.write(b"after-rotation\n")
@@ -236,7 +237,7 @@ def test_rotate_live_log_two_cycles_on_inherited_child_stdout_and_stderr(tmp_pat
     final_bytes = log_path.read_bytes()
     backup_bytes = backup.read_bytes()
     assert b"\x00" not in final_bytes and b"\x00" not in backup_bytes
-    assert b"C" * 60 in backup_bytes and b"D" * 60 in backup_bytes
+    assert len(backup_bytes) == 100 and b"D" * 60 in backup_bytes
     assert final_bytes.splitlines() == [b"final-out", b"final-err"]
     assert len(final_bytes) < 100
 
