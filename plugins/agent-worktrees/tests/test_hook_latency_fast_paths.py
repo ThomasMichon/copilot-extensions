@@ -79,6 +79,11 @@ def test_stateless_native_pre_admission_skips_state_lock_but_keeps_deadline_and_
 def test_managed_session_ancestor_cache_clears_between_calls_and_respects_skip_cache(
     tmp_path: Path,
 ) -> None:
+    import shutil
+
+    shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+    if not shell:
+        pytest.skip("PowerShell executable unavailable")
     script = str(SCRIPTS / "managed-session.ps1").replace("'", "''")
     target = tmp_path / "a" / "b" / "c" / "file.txt"
     target.parent.mkdir(parents=True)
@@ -97,7 +102,7 @@ def test_managed_session_ancestor_cache_clears_between_calls_and_respects_skip_c
         "Write-Output 'PASS'\n"
     )
     proc = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps],
+        [shell, "-NoProfile", "-NonInteractive", "-Command", ps],
         capture_output=True, text=True, timeout=20, check=False,
     )
     assert proc.returncode == 0 and "PASS" in proc.stdout, proc.stderr

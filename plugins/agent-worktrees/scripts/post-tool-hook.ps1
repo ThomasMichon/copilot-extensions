@@ -244,9 +244,9 @@ function Invoke-SelectedResidentToolHook {
         [bool]$PreparedMembership = $false,
         [object]$DecodedPayload
     )
-    if (-not $script:hookFactsLoaded) {
+    if ($null -eq $ExecutionContext.InvokeCommand.GetCommand(
+            'Get-PostToolRuntimeRoot', [Management.Automation.CommandTypes]::Function)) {
         . ([IO.Path]::Combine($PSScriptRoot, 'hook-facts.ps1'))
-        $script:hookFactsLoaded = $true
     }
     if ($env:COPILOT_EXTENSIONS_CONTEXT -and -not $PreparedMembership) {
         throw 'Prepared installation-context admission is unavailable'
@@ -283,9 +283,9 @@ function Invoke-PostToolHook {
     $prepared = Test-PreparedManagedWorktreesSession -Raw $Raw
     $factsReader = [IO.Path]::Combine($PSScriptRoot, 'hook-facts.ps1')
     if ($prepared -and [IO.File]::Exists($factsReader)) {
-        if (-not $script:hookFactsLoaded) {
+        if ($null -eq $ExecutionContext.InvokeCommand.GetCommand(
+                'Invoke-PreparedPostToolRead', [Management.Automation.CommandTypes]::Function)) {
             . $factsReader
-            $script:hookFactsLoaded = $true
         }
         $readResult = Invoke-PreparedPostToolRead -Raw $Raw -PreparedMembership $prepared
         if ($null -ne $readResult) {
