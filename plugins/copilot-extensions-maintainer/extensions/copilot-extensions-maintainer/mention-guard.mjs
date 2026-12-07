@@ -130,6 +130,10 @@ function raceDeadline(promise, deadlineMs, fallback) {
 }
 
 async function resolvePhysicalAsync(raw, deadlineMs) {
+  // Let the OS resolve symlinks before collapsing any `..` segments when `raw` exists.
+  const direct = await raceDeadline(fsRealpath(raw).catch(() => undefined), deadlineMs, null);
+  if (direct === null) return null;
+  if (typeof direct === "string") return direct;
   let current = resolve(raw);
   const tail = [];
   for (let depth = 0; depth < 128; depth++) {
@@ -681,10 +685,11 @@ export async function targetRepoFromManifest(pluginRoot, deadlineMs) {
   return null;
 }
 
-function cleanGitEnv(env = process.env) {
+function cleanGitEnv(env = process.env, platform = process.platform) {
   const cleaned = {};
   for (const [key, value] of Object.entries(env)) {
-    if (!GIT_ENV_STRIP.has(key) && value !== undefined) cleaned[key] = value;
+    const normalized = platform === "win32" ? key.toUpperCase() : key;
+    if (!GIT_ENV_STRIP.has(normalized) && value !== undefined) cleaned[key] = value;
   }
   return cleaned;
 }
