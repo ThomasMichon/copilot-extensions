@@ -84,7 +84,10 @@ native-cleanup -> residual -> service-survival -> isolation-guard`.
 - `stop` releases the `daemon_test_lifecycle` lease; `cleanup` requires every
   cleanup receipt to be `settled`; `residual` requires no tracked process,
   listener or fixture-rooted process to remain. Leftovers are reported, never
-  signalled: a command-line match is not proof of ownership.
+  signalled: a command-line match is not proof of ownership. Ordinary work
+  ends up to 180 s (at most a quarter of `--timeout`) before the lease
+  deadline, so `stop` can still expire the daemon records after installation
+  or probes exhaust their own deadline.
 - A step failure that still holds native process custody (an
   `agent_procutil` `OwnedCleanupError`, directly or anywhere in its cause
   chain) is retained as the original error object, not just its text.

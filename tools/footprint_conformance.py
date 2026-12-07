@@ -62,6 +62,9 @@ PRODUCE_PREREQUISITES = "produce skipped: environment prerequisites missing"
 COMMAND_TIMEOUT = 120.0
 # Teardown's own budget per retained native cleanup, independent of the run deadline and lease.
 NATIVE_CLEANUP_SECONDS = 60.0
+# Held back from ordinary work: lifecycle teardown refuses to remove its owner or expire its
+# records once its own deadline has passed, so it must outlast the steps that can exhaust theirs.
+TEARDOWN_RESERVE_SECONDS = 180.0
 # CreateProcess rejects a working directory longer than this (MAX_PATH less separator and NUL).
 WINDOWS_DIRECTORY_LIMIT = 258
 
@@ -351,6 +354,12 @@ def deep_slots(slots: Mapping[str, Path], limit: int = WINDOWS_DIRECTORY_LIMIT) 
     return {name: len(str(slot)) for name, slot in slots.items() if len(str(slot)) > limit}
 
 
+def run_deadlines(started: float, timeout: float) -> tuple[float, float]:
+    """The ordinary-work deadline and the later daemon-lifecycle deadline, both within ``timeout``."""
+    lifecycle = started + timeout
+    return lifecycle - min(TEARDOWN_RESERVE_SECONDS, timeout / 4), lifecycle
+
+
 def _pids(entries: Iterable[str], exclude: set[int]) -> set[int]:
     return guard.owned_pids(entries) - exclude
 
@@ -381,7 +390,7 @@ class Conformance:
         self.pids: dict[str, set[int]] = {}
         self.listeners: set[int] = set()
         self.own = {os.getpid(), os.getppid()}
-        self.deadline = time.monotonic() + float(args.timeout)
+        self.deadline, self.lifecycle_deadline = run_deadlines(time.monotonic(), float(args.timeout))
         self.guard_result: guard.GuardResult | None = None
 
     @property
@@ -521,7 +530,7 @@ class Conformance:
         self.lifecycle = ExitStack()
         lease = self.lifecycle.enter_context(daemon_test_lifecycle(
             owner="footprint-conformance", registry_root=self.fixture / "daemon-instances",
-            deadline=self.deadline, cleanup_results=self.cleanup,
+            deadline=self.lifecycle_deadline, cleanup_results=self.cleanup,
         ))
         os.environ.update(lease)
         # As in the explicit lane: daemons outlive the activation caller under the renewable lease.

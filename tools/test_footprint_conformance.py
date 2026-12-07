@@ -1,7 +1,8 @@
 """Footprint conformance harness: isolation guard, selection and verdict logic (fakes, throwaway git repos)."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -256,6 +257,40 @@ def test_real_owned_cleanup_errors_are_retained_and_retried_with_a_future_deadli
     assert recorder.retained == [error]
     assert conformance.settle_retained(recorder.retained, seconds=30) == []
     assert recorder.retained == [] and len(deadlines) == 1
+
+
+def test_lifecycle_teardown_outlasts_work_that_exhausts_the_run_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    conformance.bootstrap_paths()
+    instances = pytest.importorskip("agent_procutil.daemon_instances")
+    clock = [1000.0]
+    monkeypatch.setattr(conformance, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _s: None))
+
+    @contextlib.contextmanager
+    def lifecycle(*, owner: str, registry_root: Path, deadline: float,
+                  cleanup_results: list[Any]) -> Iterator[dict[str, str]]:
+        yield {}
+        # Like the real teardown: once its own deadline passes, no owner removal or record expiry.
+        if clock[0] >= deadline:
+            raise TimeoutError("original daemon lifecycle deadline exhausted")
+        cleanup_results.append(SimpleNamespace(status="settled"))
+
+    monkeypatch.setattr(instances, "daemon_test_lifecycle", lifecycle)
+    contained = "COPILOT_EXTENSIONS_TEST_CONTAINED"
+    if contained in os.environ:
+        monkeypatch.setenv(contained, os.environ[contained])
+    args = conformance.parser().parse_args(
+        ["run", "--app", "budget-guidance", "--work-root", str(tmp_path), "--timeout", "600"])
+    run = conformance.Conformance(args)
+    monkeypatch.setattr(run, "_install", lambda *, stage: None)
+    run.activate()
+
+    clock[0] = run.deadline  # installation and probes consumed all of ordinary work's time
+    with pytest.raises(TimeoutError):
+        run._remaining()
+    assert run.stop().startswith("lease released")
+    assert run.settled() == "1 cleanup receipt(s) settled"
 
 
 def _task_export(enabled: str = "true", trigger: str = "<LogonTrigger />") -> str:
