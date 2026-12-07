@@ -29,6 +29,13 @@ force-new-footprint option persists `new` before normal setup. This does
 not set a shim or move an active service. Track rollout of the same read
 contract to apps separately from this bootstrap admission change.
 
+Current phase: every roster app is converted and both footprints publish
+side by side. Turn that proof into the committed, repeatable
+[test lanes](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+the [operator adopted](inception-transcript.md#committed-test-strategy) (F5),
+running against the exact promoted bytes. Dogfood on a real machine and the
+default flip stay operator decisions.
+
 > For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
 
 Use the [portfolio manifest](portfolio-manifest.md) as the work queue:
@@ -901,6 +908,12 @@ Existing checked rows below retain only their historical scope.
   owners, alongside the F3 reference. Prove startup and default recovery for
   every applicable manifest row before prioritizing outgoing migration. Retain
   native and authorized installed gates.
+- [ ] F5: Realize the [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+  as reviewed, CI-passing lanes: T0 contract units, T1 per-app conformance
+  harness with a real-profile isolation guard, T2 update/transition matrix and
+  T3 real cold bootstrap. Required PR CI and promotion stay unit-only; the
+  integration lanes are non-required path-filtered, scheduled or manually
+  dispatched. T4 dogfood and the default flip remain operator decisions.
 
 ### Incremental source-install integration
 
@@ -1256,6 +1269,11 @@ independent configuration choice rather than forcing the Manager and suite
 onto one branch.
 
 ## Journal
+
+- 2026-12-07: Every roster app is converted and side-by-side `plugins/` plus
+  `apps/` publication merged (tracked on #12905). The operator adopted the
+  [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+  as the plan forward (F5). No default flip, release claim or rollout is implied.
 
 - [2026-11-21 - Retained legacy fixture source merged; native acceptance open](manager-worktrees-native-consumer.md#2026-11-21---fixture-source-merged-native-acceptance-remains-open).
   #12708 closes its source extension, not W1/W2, P4bD, lifetime qualification or

@@ -504,3 +504,86 @@ existing installation identity, package/feed policy and process custody.
 - [ ] Source, release and authorized installed evidence remain separate.
   Completing one exemplar does not mark the portfolio or parent effort Done,
   authorize a fleet rollout or release another owner's obligation.
+
+### Committed test strategy _(operator-adopted)_
+
+The [operator adopted](inception-transcript.md#committed-test-strategy) this
+plan after every roster app was converted and side-by-side publication merged.
+The conversion's proof lived in scratch runners and hand-run batches, so
+review twice found it covered older commits and onboarding was only emulated.
+Each tier below becomes a committed, repeatable lane that runs against the
+exact bytes promotion ships. One command serves local and CI runs.
+
+Routing follows the [test portfolio discipline](../../../CONTRIBUTING.md#test-portfolio-discipline):
+required pull-request CI and promotion stay unit-only. Multi-process,
+installer and service lanes are non-required specialized workflows gated by
+changed paths, or scheduled and manually dispatched qualification. None is a
+promotion or publication prerequisite. Scheduled runs target the current Main
+(the exact promoted `apps/` bytes); manual dispatch may name a candidate
+revision.
+
+Starting facts: hosted `windows-latest` native workflows already exist
+(`worktrees-roster-native`, `bootstrap-update-native-acceptance`);
+`validate-and-promote` freezes one candidate but only qualifies the installed
+Manager, not the roster from `apps/<app>`; the
+`~/.copilot-extensions/install-footprint` selector is profile-wide, not per app.
+
+- [ ] **T0, contract units on every PR.** Selector parsing (`new`, `legacy`,
+  absent, malformed, symlink or reparse point, line endings). Every published
+  app file is covered by its recorded digest; a mismatch or uncovered file
+  refuses installation. Composed `plugins/` stays byte-identical to the
+  previous output except for intended changes. A static cross-check proves
+  every declared lifecycle step has an implemented receiver; it would have
+  caught the earlier `agent-index`, `agent-chat-service` and
+  `agent-pull-requests-service` gaps.
+- [ ] **T1, committed per-app conformance harness.** Promote the scratch
+  runner to `tools/footprint_conformance.py --app <app> --tree <composed>`:
+  stage, activate, start, health, an idempotent second start that reuses the
+  running process, stop, settled cleanup receipts, then no residual processes,
+  listeners or files. An isolation guard overrides the profile roots and
+  fails when the real profile's `~/.copilot-extensions`, binstubs, scheduled
+  tasks or login items change. Redirected roots do not isolate lifecycle IPC
+  ([shared-host command safety](../../../TESTING.md#shared-host-command-safety)):
+  a start or stop can reach an existing service through a global endpoint
+  without changing any watched file. Lifecycle calls therefore use
+  fixture-private endpoints, and the harness records pre-existing service
+  identities and proves they survive. An app whose private routing cannot be
+  proved runs its lifecycle steps only inside a disposable OS boundary (a
+  hosted runner or container); elsewhere it is reported as skipped, not
+  passed. A non-required, path-filtered PR workflow runs the affected apps on
+  Windows and Linux. A scheduled and manually dispatched workflow runs the
+  full roster, sharded per app.
+- [ ] **T2, update and transition matrix (scheduled and manual).** Version A
+  is the previous Main `apps/` tree and B is the current Main or a dispatched
+  candidate, so no unreleased package is fetched. Cover A->B->A for one
+  resident daemon, one service and one command-only app; legacy->new->legacy
+  on one profile while legacy runs, with no duplicate daemon; and a second
+  transition while the first still retires.
+  Each case holds a subscriber across staging so idle shutdown cannot cause a
+  false failure.
+- [ ] **T3, real cold bootstrap.** Run `install/new-footprint/bootstrap.ps1`
+  and `bootstrap.sh` end to end on a fresh hosted runner and empty profile:
+  refusal without opt-in, explicit opt-in, then a converging rerun. This
+  replaces the emulated onboarding step. Bootstrap has no local-release
+  source, so the lane qualifies the checked-out bootstrap entry and driver
+  against the published Manager release; candidate Manager bytes stay with
+  T1 and T2.
+- [ ] **T4, real-machine dogfood (operator-gated).** Opt one operator-selected
+  machine in, drill rollback to legacy with the legacy installation intact,
+  then soak. Reserve the machine through its current owner first. This tier
+  is outside the current deployment hold and is not started by this plan.
+
+Cross-cutting: diagnose the undiagnosed Windows-local failures before local
+runs are trusted (`test_promotion_unit_checkout_bytes`,
+`test_runtime_application_binstubs`, `test_windows_cutover_identity`, Manager
+`test_registered_checkout_readback`); keep known flakes in #15497, #15498 and
+#11175 with no blind reruns. Pin each test's process tree by identity, start
+helpers without console windows, keep real exit status and honor the test
+containment that ends unowned daemons. Three apps took 776-1,055 s per sample,
+so only the scheduled or manually dispatched lane runs the full roster.
+
+Default-flip exit criteria _(proposal; the flip stays an operator decision)_:
+T1-T3 pass on scheduled runs against several consecutive promoted Main
+revisions on Windows and Linux; the T4 soak finishes with no rollback;
+rollback to legacy is proven on a real machine; no conversion issue remains
+open.

@@ -570,3 +570,13 @@ Footprint selection amendment:
 > - Does it support tracking its outstanding processes and clean shutdown?
 
 > Right. The bootstrap must not set any shims; the apps just need to be updated to support being installed and invoked by the new-footprint bootstrap.
+
+## Committed test strategy
+
+After every roster app was converted and side-by-side publication merged, the
+operator asked for a testing strategy and adopted the proposed tiers as the
+plan forward ([summary](app-footprint-transition.md#committed-test-strategy-operator-adopted)).
+
+> Help come up with a viable testing strategy for the install-footprint conversion
+
+> Great. Get this updated as gthe new plan forward, and resume working toward goal
