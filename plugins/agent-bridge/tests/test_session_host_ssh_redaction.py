@@ -46,7 +46,7 @@ class _Proc:
 
 def _endpoint(kind: str) -> dict[str, Any]:
     if kind == "ssh":
-        config = pinned_config(SSHConfig(host_alias="mesh-a", user="u"), DESTINATION)
+        config = pinned_config(SSHConfig(host_alias="mesh-a"), DESTINATION)
         extra: dict[str, Any] = {
             "mesh_host": "mesh-a", "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",
             "ssh_destination": dict(DESTINATION),
@@ -333,7 +333,7 @@ def test_runner_shutdown_reports_a_mesh_probe_cleanup_value_free(
 
 
 def _mesh_endpoint(destination: dict[str, Any], *, alias: str = "mesh-a") -> dict[str, Any]:
-    config = pinned_config(SSHConfig(host_alias=alias, user=destination["user"]), destination)
+    config = pinned_config(SSHConfig(host_alias=alias), destination)
     endpoint = endpoint_from_ssh_config(
         config, 4242, 0, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"], extra={
             "mesh_host": alias, "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",

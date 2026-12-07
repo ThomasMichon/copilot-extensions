@@ -4,9 +4,9 @@ A restarted bridge rebuilds a mesh Host's ``-L`` forward and credential
 relays from the endpoint stored in the host index, so every field is checked
 at that boundary: ``bool`` is never an ``int``, ports are range-checked, the
 SSH options must be exactly the pins derived from the recorded destination,
-and a malformed value is the inconclusive class (never an uncaught
-``TypeError``/``KeyError``) whose message names the field but never echoes
-the value.
+the SSH target is only a profile alias, and a malformed value is the
+inconclusive class (never an uncaught ``TypeError``/``KeyError``) whose
+message names the field but never echoes the value.
 """
 
 from __future__ import annotations
@@ -24,14 +24,22 @@ from ssh_manager import SSHConfig
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config, ssh_config_from_endpoint
 from agent_bridge.session_host.host_index import HostIndex, HostIndexFenceError, HostRecord
 from agent_bridge.session_host.host_inventory import HostInventoryError, read_inventory
-from agent_bridge.session_host.ssh_destination import SshEndpointError, pinned_config
+from agent_bridge.session_host.ssh_destination import (
+    SshDestinationError,
+    SshEndpointError,
+    pinned_config,
+)
 from agent_bridge.session_host.ssh_endpoint import (
     boundary_label,
     checked_mesh_endpoint,
     is_mesh_ssh,
     validate_mesh_endpoint,
 )
-from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX
+from agent_bridge.session_host.ssh_transport import (
+    REMOTE_DIR_SUFFIX,
+    MeshSshTransport,
+    ssh_transport_from_endpoint,
+)
 
 MACHINE_ID = "0123456789abcdef0123456789abcdef"
 DESTINATION = {
@@ -41,7 +49,7 @@ _MARK = "zz-private-value"
 
 
 def _endpoint() -> dict[str, Any]:
-    config = pinned_config(SSHConfig(host_alias="mesh-a", user="u"), DESTINATION)
+    config = pinned_config(SSHConfig(host_alias="mesh-a"), DESTINATION)
     endpoint = endpoint_from_ssh_config(
         config, 4242, 0, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"],
         extra={
@@ -101,6 +109,7 @@ _BAD_ENDPOINTS: dict[str, tuple[Any, str]] = {
     "remote-dir-list": (_set("remote_dir", ["/home/u"]), "remote_dir"),
     "mesh-host-option": (_set("mesh_host", f"-o{_MARK}"), "mesh_host"),
     "mesh-host-space": (_set("mesh_host", f"a {_MARK}"), "mesh_host"),
+    "mesh-host-user": (_set("mesh_host", f"{_MARK}@mesh-a"), "mesh_host"),
     "forwards-text": (_set("reverse_forwards", f"{_MARK}"), "reverse_forwards"),
     "forwards-mismatched": (_set("reverse_forwards", ["4100:127.0.0.1:4101"]), "reverse_forwards"),
     "forwards-remote-host": (_set("reverse_forwards", [f"4100:{_MARK}:4100"]), "reverse_forwards"),
@@ -110,13 +119,17 @@ _BAD_ENDPOINTS: dict[str, tuple[Any, str]] = {
     "destination-no-machine": (_drop("ssh_destination.machine_id"), "ssh_destination"),
     "destination-bad-port": (_set("ssh_destination.port", "x"), "ssh_destination"),
     "destination-missing": (_drop("ssh_destination"), "ssh_destination"),
+    # OpenSSH may expand ``%`` tokens and ``${VAR}`` in a ``-o`` value.
+    "destination-hostname-token": (_set("ssh_destination.hostname", "%h.x"), "ssh_destination"),
+    "destination-user-variable": (_set("ssh_destination.user", "${USER}"), "ssh_destination"),
     "ssh-list": (_set("ssh", [_MARK]), "ssh"),
     "alias-missing": (_drop("ssh.host_alias"), "ssh.host_alias"),
     "alias-option": (_set("ssh.host_alias", f"-o{_MARK}"), "ssh.host_alias"),
     "alias-bool": (_set("ssh.host_alias", True), "ssh.host_alias"),
+    "alias-user": (_set("ssh.host_alias", f"{_MARK}@mesh-a"), "ssh.host_alias"),
     "user-newline": (_set("ssh.user", f"u\n{_MARK}"), "ssh.user"),
-    "user-missing": (_drop("ssh.user"), "ssh.user"),
     "user-not-destination": (_set("ssh.user", _MARK), "ssh.user"),
+    "user-composed": (_set("ssh.user", f"u@{_MARK}"), "ssh.user"),
     "port-not-destination": (_set("ssh.port", 2222), "ssh.port"),
     "hostname-number": (_set("ssh.hostname", 7), "ssh.hostname"),
     # A mesh launch never records these: every ssh process re-reads the
@@ -133,6 +146,8 @@ _BAD_ENDPOINTS: dict[str, tuple[Any, str]] = {
     "identity-empty": (_set("ssh.identity_file", ""), "ssh.identity_file"),
     "proxy-newline": (_set("ssh.proxy_command", f"nc\n{_MARK}"), "ssh.proxy_command"),
     "config-list": (_set("ssh.config_file", [_MARK]), "ssh.config_file"),
+    # The SSH target is only a profile name: no -F override is ever rebuilt.
+    "config-supplied": (_set("ssh.config_file", f"/home/u/{_MARK}"), "ssh.config_file"),
     "options-list": (_set("ssh.extra_options", [_MARK]), "ssh.extra_options"),
     "options-key-space": (_set("ssh.extra_options", {"Bad Key": "x"}), "ssh.extra_options"),
     "options-value-number": (_set("ssh.extra_options", {"Port": 22}), "ssh.extra_options"),
@@ -193,21 +208,33 @@ def test_non_mesh_endpoints_are_rejected(endpoint: Any) -> None:
         validate_mesh_endpoint(endpoint)
 
 
-def test_validation_normalizes_a_canonical_port_string_without_mutating() -> None:
+@pytest.mark.parametrize("port", [22, "22", None])
+def test_a_legacy_user_and_port_are_accepted_and_never_build_the_target(port: Any) -> None:
+    # A record written before the login user was pinned carries ssh.user (and
+    # possibly ssh.port) and pins without User. Both must equal the recorded
+    # destination; the checked copy drops them and carries the User pin.
     endpoint = _endpoint()
-    endpoint["ssh"]["port"] = "22"
+    endpoint["ssh"]["user"] = "u"
+    endpoint["ssh"]["port"] = port
+    endpoint["ssh"]["extra_options"] = {"HostName": "machine-a.example", "Port": "22"}
 
     checked = validate_mesh_endpoint(endpoint)
 
-    assert checked["ssh"]["port"] == 22
-    assert endpoint["ssh"]["port"] == "22"
+    assert checked["ssh"]["host_alias"] == "mesh-a"
+    assert (checked["ssh"]["user"], checked["ssh"]["port"]) == (None, None)
+    assert checked["ssh"]["config_file"] is None
+    assert checked["ssh"]["extra_options"] == {
+        "HostName": "machine-a.example", "Port": "22", "User": "u",
+    }
+    assert ssh_config_from_endpoint(checked).ssh_target == "mesh-a"
+    assert endpoint["ssh"]["user"] == "u" and endpoint["ssh"]["port"] == port
     assert validate_mesh_endpoint(_endpoint()) == _endpoint()
 
 
 def test_validation_accepts_exactly_the_recorded_pins() -> None:
     destination = {**DESTINATION, "hostkeyalias": "machine-a"}
     config = pinned_config(
-        SSHConfig(host_alias="mesh-a", user="u", extra_options={"hostkeyalias": "x"}),
+        SSHConfig(host_alias="mesh-a", extra_options={"hostkeyalias": "x"}),
         destination,
     )
     endpoint = json.loads(json.dumps(endpoint_from_ssh_config(
@@ -221,7 +248,8 @@ def test_validation_accepts_exactly_the_recorded_pins() -> None:
     checked = validate_mesh_endpoint(endpoint)
 
     assert checked["ssh"]["extra_options"] == {
-        "HostName": "machine-a.example", "Port": "22", "HostKeyAlias": "machine-a",
+        "HostName": "machine-a.example", "Port": "22", "User": "u",
+        "HostKeyAlias": "machine-a",
     }
 
 
@@ -230,14 +258,130 @@ def test_consumers_get_pins_derived_from_the_recorded_destination() -> None:
     # derived from ssh_destination, so a rebuilt forward never reads the
     # serialized copy.
     endpoint = _endpoint()
-    endpoint["ssh"]["extra_options"] = {"port": "22", "hostname": "machine-a.example"}
+    endpoint["ssh"]["extra_options"] = {
+        "port": "22", "hostname": "machine-a.example", "USER": "u",
+    }
 
     checked = validate_mesh_endpoint(endpoint)
 
-    derived = {"HostName": "machine-a.example", "Port": "22"}
+    derived = {"HostName": "machine-a.example", "Port": "22", "User": "u"}
     assert checked["ssh"]["extra_options"] == derived
     assert ssh_config_from_endpoint(checked).extra_options == derived
-    assert endpoint["ssh"]["extra_options"] == {"port": "22", "hostname": "machine-a.example"}
+    assert endpoint["ssh"]["extra_options"] == {
+        "port": "22", "hostname": "machine-a.example", "USER": "u",
+    }
+
+
+# -- profile names only ----------------------------------------------------------
+
+# Every ssh command the bridge runs for a far-side Session Host targets only
+# an SSH profile name, as in ``ssh borealis``: nothing OpenSSH could read as a
+# login user, port, option, token, path or a second argument.
+_FORBIDDEN_ALIASES: dict[str, Any] = {
+    "user-at": f"{_MARK}@mesh-a",
+    "space": f"mesh-a {_MARK}",
+    "tab": f"mesh-a\t{_MARK}",
+    "newline": f"mesh-a\n{_MARK}",
+    "trailing-newline": "mesh-a\n",
+    "leading-dash": f"-o{_MARK}",
+    "leading-dot": f".{_MARK}",
+    "leading-underscore": f"_{_MARK}",
+    "colon-port": f"{_MARK}:22",
+    "percent-token": f"{_MARK}%h",
+    "slash": f"{_MARK}/mesh-a",
+    "dollar": f"${{{_MARK}}}",
+    "empty": "",
+    "bool": True,
+    "number": 7,
+}
+
+
+@pytest.mark.parametrize("alias", list(_FORBIDDEN_ALIASES.values()), ids=list(_FORBIDDEN_ALIASES))
+def test_a_non_profile_alias_is_refused_at_launch(alias: Any) -> None:
+    from agent_bridge.session_host.ssh_transport import far_side_ssh_supported
+    from agent_bridge.transport import SpawnTarget
+
+    with pytest.raises(ValueError) as raised:
+        MeshSshTransport(alias)
+    assert _MARK not in str(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    target = SpawnTarget(type="ssh", host=alias)
+    assert far_side_ssh_supported(target) is False
+    if isinstance(alias, str):
+        with pytest.raises(SshDestinationError) as pinned:
+            pinned_config(SSHConfig(host_alias=alias), DESTINATION)
+        assert _MARK not in str(pinned.value)
+
+
+@pytest.mark.parametrize("alias", list(_FORBIDDEN_ALIASES.values()), ids=list(_FORBIDDEN_ALIASES))
+@pytest.mark.parametrize("field", ["ssh.host_alias", "mesh_host"])
+def test_a_non_profile_alias_is_refused_on_rebuild(alias: Any, field: str) -> None:
+    endpoint = _endpoint()
+    _set(field, alias)(endpoint)
+
+    with pytest.raises(SshEndpointError) as checked:
+        validate_mesh_endpoint(endpoint)
+    assert field in str(checked.value) and _MARK not in str(checked.value)
+    if field == "ssh.host_alias":
+        with pytest.raises(SshEndpointError) as rebuilt:
+            ssh_transport_from_endpoint(endpoint, manager=object())  # type: ignore[arg-type]
+        assert _MARK not in str(rebuilt.value)
+
+
+@pytest.mark.parametrize(
+    "override", [{"user": "u"}, {"port": 22}, {"config_file": "/home/u/.ssh/config"}],
+)
+def test_the_transport_takes_no_user_port_or_config_override(override: dict[str, Any]) -> None:
+    with pytest.raises(TypeError):
+        MeshSshTransport("mesh-a", **override)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        SSHConfig(host_alias="mesh-a", user="u"),
+        SSHConfig(host_alias="mesh-a", port=22),
+        SSHConfig(host_alias="mesh-a", config_file="/home/u/.ssh/config"),
+    ],
+    ids=["user", "port", "config-file"],
+)
+def test_pinned_config_refuses_anything_beyond_the_profile_name(config: SSHConfig) -> None:
+    with pytest.raises(SshDestinationError):
+        pinned_config(config, DESTINATION)
+
+
+def _assert_bare_alias_argv(argv: list[str], alias: str = "mesh-a") -> None:
+    """``argv`` targets ``alias`` alone and pins the login user with ``-o``."""
+    assert alias in argv
+    assert not any("@" in arg for arg in argv)
+    assert not {"-p", "-l", "-F"} & set(argv)
+    assert "User=u" in argv and "HostName=machine-a.example" in argv and "Port=22" in argv
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy-user-port"])
+def test_every_rebuilt_ssh_argv_targets_the_bare_alias(legacy: bool) -> None:
+    from ssh_manager.forward import build_forward_ssh_args, build_remote_exec_args
+
+    endpoint = _endpoint()
+    if legacy:
+        endpoint["ssh"].update(user="u", port="22")
+        endpoint["ssh"]["extra_options"] = {"HostName": "machine-a.example", "Port": "22"}
+    config = ssh_config_from_endpoint(validate_mesh_endpoint(endpoint))
+
+    forward = build_forward_ssh_args(
+        config, 1, 4242, reverse_forwards=["4100:127.0.0.1:4100"],
+    )
+    relay = build_forward_ssh_args(
+        config, None, None, reverse_forwards=["4100:127.0.0.1:4100"],
+        exit_on_forward_failure=True,
+    )
+    probe = build_remote_exec_args(config, "true")
+
+    for argv in (forward, relay):
+        _assert_bare_alias_argv(argv)
+        assert argv[-1] == "mesh-a"
+    _assert_bare_alias_argv(probe)
+    assert probe[probe.index("mesh-a") + 1:] == ["true"]
 
 
 # -- mesh classification -------------------------------------------------------

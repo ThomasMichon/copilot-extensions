@@ -1663,17 +1663,34 @@ bridge treats such a record.
   (`session_host/ssh_endpoint.py`) checks every field:
   - ports are integers in range, and a `bool` is not an integer;
   - the remote directory is an absolute, normalized POSIX path;
-  - the host alias and login user are single tokens;
+  - the host alias is an SSH profile name: ASCII letters, digits, `.`, `_`
+    and `-`, starting with a letter or digit, so it has no `@`, `:`, `%`,
+    `/`, whitespace or leading `-`;
   - each recorded relay spec has the `<port>:127.0.0.1:<port>` form.
+- **Profile names only.** Every ssh command the bridge runs for a far-side
+  Session Host targets only the profile alias, as in `ssh borealis`. That
+  covers its control master and multiplexed commands, the `-L`/`-R`
+  forwards, the relay supervisors and the remote stop. Each runs
+  `ssh ... <alias>`, never `user@alias` and never with `-l`, `-p` or `-F`. The
+  profile's own SSH config decides the user, port and host. The Session Host
+  itself runs no ssh.
+  `MeshSshTransport` takes only the alias, and its profile source must return
+  nothing beyond it (plus the `ssh -G` view). The checked copy of a record
+  carries no login user, port or config file. A record written before the
+  login user was pinned may carry `ssh.user` and `ssh.port`; each must equal
+  the recorded destination and is then ignored. A recorded config file is
+  refused.
 - **One source for the machine.** The recorded `ssh_destination` (host name,
   port, login user and machine id) decides which machine is reached.
-  - The login user and port must agree with it.
   - The endpoint may not carry a host name, identity file or proxy command.
   - `ssh.extra_options` must be exactly the pins derived from the destination
-    (`HostName`, `Port`, and `HostKeyAlias` when recorded), with no second
-    spelling of any keyword. OpenSSH matches keywords case-insensitively and
+    (`HostName`, `Port`, `User`, and `HostKeyAlias` when recorded), with no
+    second spelling of any keyword. A record written before the `User` pin
+    existed may omit it. OpenSSH matches keywords case-insensitively and
     keeps the first value, so a second spelling could steer the forward
-    elsewhere.
+    elsewhere. The `-o` pins precede the profile, so they win over it.
+  - Pinned values may not contain `%` or `$`, which OpenSSH could expand into
+    another value.
   - The forward and relays are built from the checked copy, so they carry the
     derived pins rather than a stored copy.
 - **Inconclusive, never dead.** A malformed endpoint, or one whose markers

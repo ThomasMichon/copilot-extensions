@@ -4,12 +4,14 @@
 :class:`ssh_manager.ConnectionManager`. Here that manager is the real one:
 only the transport effects are faked -- the ``ssh`` launch
 (``spawn_in_kill_on_close_job``), the ControlMaster socket, process-tree
-termination and backoff sleeps. The recorded alias, login user, hostname,
-ssh config file and state file all carry secret-bearing values, and no log
-record from any logger at any level, formatted tracebacks included, nor the
-dial log may name one, whether the stop is confirmed, its connect, command or
-teardown fails, or it ends unconfirmed. A transport's own commands on the
-same real manager keep a timed-out ``ssh`` launch classified as a timeout.
+termination and backoff sleeps. The recorded alias, login user, hostname
+and state file all carry secret-bearing values, and no log record from any
+logger at any level, formatted tracebacks included, nor the dial log may name
+one, whether the stop is confirmed, its connect, command or teardown fails, or
+it ends unconfirmed. Every ``ssh`` it starts targets the bare profile alias,
+also for a record that still carries a login user and port. A transport's own
+commands on the same real manager keep a timed-out ``ssh`` launch classified
+as a timeout.
 """
 
 from __future__ import annotations
@@ -44,19 +46,21 @@ DESTINATION = {
 GONE = STOP_MARKER + json.dumps({"state": "gone", "reason": "host exited", "authority": "kept"})
 
 
-def _record() -> SimpleNamespace:
-    config = pinned_config(
-        SSHConfig(host_alias=ALIAS, user=USER, config_file=f"/home/u/.ssh/{SECRET}/config"),
-        DESTINATION,
-    )
-    endpoint = endpoint_from_ssh_config(
+def _record(*, legacy: bool = False) -> SimpleNamespace:
+    config = pinned_config(SSHConfig(host_alias=ALIAS), DESTINATION)
+    endpoint = json.loads(json.dumps(endpoint_from_ssh_config(
         config, 4242, 0, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"], extra={
             "mesh_host": ALIAS, "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",
             "ssh_destination": dict(DESTINATION),
         },
-    )
+    )))
+    if legacy:
+        # Written before the login user was pinned: ssh.user/ssh.port beside
+        # pins without User.
+        endpoint["ssh"].update(user=USER, port=22)
+        endpoint["ssh"]["extra_options"] = {"HostName": HOST, "Port": "22"}
     return SimpleNamespace(
-        session_id="s1", boundary="ssh", endpoint=json.loads(json.dumps(endpoint)),
+        session_id="s1", boundary="ssh", endpoint=endpoint,
         port=4242, host_pid=111, child_pid=222, nonce="nonce",
         state_file=f"/home/u/{SECRET}/state.json",
     )
@@ -111,7 +115,7 @@ def ssh(
     fake = _Ssh()
     real_sleep = asyncio.sleep
 
-    async def no_terminate(_proc: Any) -> None:
+    async def no_terminate(_proc: Any, **_kwargs: Any) -> None:
         return None
 
     async def fast_sleep(_delay: float, *args: Any, **kwargs: Any) -> Any:
@@ -154,7 +158,18 @@ def _assert_value_free(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> str:
     return rendered
 
 
+def _assert_bare_alias(argv: list[tuple[str, ...]]) -> None:
+    """Every launch is ``ssh ... <alias>``: no user@, -l, -p or -F override."""
+    assert argv
+    for args in argv:
+        assert ALIAS in args
+        assert not any(arg.endswith(f"@{ALIAS}") for arg in args)
+        assert not {"-l", "-p", "-F"} & set(args)
+        assert f"User={USER}" in args and f"HostName={HOST}" in args
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy-user-port"])
 @pytest.mark.parametrize(
     ("case", "confirmed", "expected"),
     [
@@ -168,13 +183,13 @@ def _assert_value_free(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> str:
 async def test_a_mesh_stop_keeps_the_real_manager_value_free(
     session_manager: Any, ssh: _Ssh, caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    case: str, confirmed: bool, expected: str,
+    case: str, confirmed: bool, expected: str, legacy: bool,
 ) -> None:
     """4827239388: the stop's own ``ConnectionManager`` opts in to the policy.
 
     Its connect, ControlMaster argv, command, retries, failures and teardown
-    would otherwise log the recorded alias, user, hostname, ssh config
-    file and state file.
+    would otherwise log the recorded alias, user, hostname and state file.
+    4832114975: each of its launches targets only the profile alias.
     """
     if case == "master_timeout":
         _no_socket(monkeypatch)
@@ -185,7 +200,7 @@ async def test_a_mesh_stop_keeps_the_real_manager_value_free(
     elif case == "exit_launch":
         ssh.fail["exit"] = OSError(f"exit failed for {ALIAS}: {SECRET}")
 
-    record = _record()
+    record = _record(legacy=legacy)
     assert await session_manager._remote_reap_far_side(record, record.endpoint) is confirmed
 
     # The real manager launched ssh with the recorded values...
@@ -193,6 +208,7 @@ async def test_a_mesh_stop_keeps_the_real_manager_value_free(
     assert master and any(SECRET in " ".join(args) for args in master)
     if case != "master_timeout":
         assert any("ControlMaster=no" in args and SECRET in " ".join(args) for args in ssh.argv)
+    _assert_bare_alias(ssh.argv)
     # ...and none of them reached a log record or the dial log.
     rendered = _assert_value_free(caplog, tmp_path)
     assert expected in rendered
@@ -203,7 +219,7 @@ class _Profile:
 
     def get_ssh_config(self) -> SSHConfig:
         resolved = {key: DESTINATION[key] for key in ("hostname", "port", "user")}
-        return SSHConfig(host_alias=ALIAS, user=USER, effective_config=tuple(resolved.items()))
+        return SSHConfig(host_alias=ALIAS, effective_config=tuple(resolved.items()))
 
 
 @pytest.mark.asyncio
@@ -218,7 +234,7 @@ async def test_a_timed_out_ssh_launch_is_a_transport_timeout(
     transport reports a timeout, not a connection failure.
     """
     ssh.fail[stage] = TimeoutError(f"ssh to {USER}@{HOST} timed out: {SECRET}")
-    transport = MeshSshTransport(ALIAS, user=USER, manager=ConnectionManager(), source=_Profile())
+    transport = MeshSshTransport(ALIAS, manager=ConnectionManager(), source=_Profile())
 
     with pytest.raises(SshTransportError) as caught:
         await transport.run("true", timeout=30)
@@ -227,4 +243,5 @@ async def test_a_timed_out_ssh_launch_is_a_transport_timeout(
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert sum("ControlMaster=yes" in args for args in ssh.argv) == 1
+    _assert_bare_alias(ssh.argv)
     _assert_value_free(caplog, tmp_path)
