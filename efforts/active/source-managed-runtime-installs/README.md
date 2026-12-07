@@ -911,8 +911,9 @@ Existing checked rows below retain only their historical scope.
 - [ ] F5: Realize the [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
   as reviewed, CI-passing lanes: T0 contract units, T1 per-app conformance
   harness with a real-profile isolation guard, T2 update/transition matrix and
-  T3 real cold bootstrap, each against the exact promoted bytes. T4 dogfood
-  and the default flip remain operator decisions.
+  T3 real cold bootstrap. Required PR CI and promotion stay unit-only; the
+  integration lanes are non-required path-filtered, scheduled or manually
+  dispatched. T4 dogfood and the default flip remain operator decisions.
 
 ### Incremental source-install integration
 
