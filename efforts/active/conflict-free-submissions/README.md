@@ -9,7 +9,7 @@ to edit the same real source files."
 - **Repo:** copilot-extensions
 - **Branch(es):** independent per-slice PRs into `dev`
 - **Created:** 2026-12-07
-- **Status:** Active
+- **Status:** Done; every Plan and Validation item resolved, the Phase 6 measurement continues in #15725
 - **Vision:** contributor flow; dev-to-main promotion pipeline
 - **Umbrella issue:** #15653
 
@@ -149,7 +149,7 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 
 ## Proposal
 
-_Pending._
+The plan above was the proposal; it is implemented. The [close-out journal entry](<journal/2026/12.07 close-out.md>) lists the delivered PRs.
 
 ## Journal
 
