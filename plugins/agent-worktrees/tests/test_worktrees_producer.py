@@ -1093,7 +1093,7 @@ def test_refreshing_record_invalidation_is_scoped_to_record_project(
             after = owner.publication_epoch("project")
             if isolated:
                 assert after == before
-                assert owner.publication_epoch("other-project")[2] > 0
+                assert owner.snapshot_project_epochs().get("other-project", 0) > 0
             else:
                 assert after[1] == before[1] + 1
     finally:
