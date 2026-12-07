@@ -957,6 +957,15 @@ listing, including no-call files and invalid inputs.
 `tools/run-promotion-unit-tests.py` executes every case collected under
 `tools/promotion_unit_tests/` in one Python process with coverage; see
 [pipelines](../pipelines.md) for selection and in-file exclusions.
+Coverage consults the test-context switcher only during each case's call phase,
+which records the same per-test contexts as consulting it on every call.
+After pytest returns and the effect guards are off, a commit-bound run
+recomputes each read file's statement analysis from the recorded lines. On
+Linux and macOS, up to eight freshly spawned worker processes parse the files;
+Windows parses them in the runner's process. Each worker returns the same
+`Coverage.analysis2` result for its files, and the runner keeps the original
+file order. These post-run workers execute no test and are outside the
+effect-guarded packet.
 The Driver connector-selection packet substitutes storage and native execution.
 It exercises explicit launch binding, old/new capability selection, unchanged
 defaults, provider rollback, immutable retained choice and actual child
