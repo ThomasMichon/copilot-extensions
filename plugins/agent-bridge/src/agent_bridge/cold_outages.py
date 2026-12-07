@@ -355,6 +355,26 @@ def _unconfirmed_reconnect(manager: SessionManager, row: dict[str, Any]) -> bool
     )
 
 
+def _retire_exited(manager: SessionManager, session: Session, rec: Any) -> None:
+    """Retire exactly ``rec``, the launch whose processes were verified to have exited.
+
+    The verified stop names that launch: a replacement indexed since ``rec``
+    was read -- live, or retiring with its own stop unconfirmed -- keeps its
+    record, and settlement is retried instead of proceeding as if none were
+    indexed.
+    """
+    from .session_host_launch_fence import LaunchFencePendingError
+
+    try:
+        manager._fence_launch(
+            session.session_id, rec, retire=True, allow_absent=True, confirmed_stop=True,
+        )
+    except LaunchFencePendingError as exc:
+        raise ValueError(
+            f"cold replacement record changed during settlement ({exc.reason}); retain custody"
+        ) from exc
+
+
 def _record(manager: SessionManager, session: Session, row: dict[str, Any]) -> dict[str, Any] | None:
     """Reconcile a registered replacement, including a registration/claim crash."""
     manager._host_index.refresh()
@@ -390,7 +410,7 @@ def _record(manager: SessionManager, session: Session, row: dict[str, Any]) -> d
     if rec.host_pid != execution["host"]["pid"] or rec.child_pid != execution["child"]["pid"]:
         raise ValueError("cold replacement process identity changed")
     if execution == original and _exited(original):
-        manager._host_index.remove(session.session_id)
+        _retire_exited(manager, session, rec)
         return None
     previous = {
         "generation": row["recovery_generation"],
@@ -425,7 +445,7 @@ def _record(manager: SessionManager, session: Session, row: dict[str, Any]) -> d
     if _exited(execution):
         if _unconfirmed_reconnect(manager, row):
             raise ValueError("reconnect delivery remains unknown after replacement exit")
-        manager._host_index.remove(session.session_id)
+        _retire_exited(manager, session, rec)
         return None
     # An exited child is not a live reference; retain its exact exit evidence
     # while the surviving owned host is settled under the lifecycle lock.

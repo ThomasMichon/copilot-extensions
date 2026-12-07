@@ -1743,8 +1743,8 @@ async def test_resume_finishes_a_retirement_instead_of_reattaching(
 @pytest.mark.parametrize(
     ("outcome", "released"),
     [
-        ("confirmed", True), ("replaced", False), ("relocked", False),
-        ("new-session", False), ("marked", False), ("busy", False), ("unconfirmed", False),
+        ("confirmed", True), ("replaced", False), ("busy", True),
+        ("finished-elsewhere", False), ("unconfirmed", False),
     ],
 )
 async def test_a_background_reap_settles_only_the_retired_launch(
@@ -1752,12 +1752,12 @@ async def test_a_background_reap_settles_only_the_retired_launch(
 ) -> None:
     """4819015270: a confirmed far-side exit releases the retired launch's targets.
 
-    The release runs under the session lock and one launch fence after the far
-    side confirms exit. A launch indexed meanwhile, another operation holding
-    the session lock (one that may have taken the targets), a new session
-    object, a launch-pending marker set since, or a retirement decided while
-    another operation held the lock all keep the targets held, as does an
-    unconfirmed exit.
+    The record stays indexed, marked ``retiring``, until the far side confirms
+    exit, so no replacement launch can take the targets meanwhile; the release
+    then runs under the session lock and one launch fence. A launch indexed
+    meanwhile keeps the targets, as does an unconfirmed exit, and a retirement
+    another operation already finished (and settled) is not settled twice. An
+    operation holding the session lock only delays the release.
     """
     manager = session_manager
     session = _session(manager, SpawnTarget(type="codespace", project="p", cwd="/w", container={}))
@@ -1770,15 +1770,11 @@ async def test_a_background_reap_settles_only_the_retired_launch(
     async def far_side(*_args: object) -> bool:
         if outcome == "replaced":
             manager._host_index.register(_record("replacement", boundary="codespace"))
-        elif outcome == "relocked":
-            async with session._lifecycle_lock:
-                pass
-        elif outcome == "new-session":
-            from agent_bridge.session_manager import Session
-
-            manager._sessions["s1"] = Session("s1", "one", session.target, "codespace:p")
-        elif outcome == "marked":
-            manager._set_container_launch_pending("s1", True)
+        elif outcome == "finished-elsewhere":
+            # Another operation (a resume) confirmed the stop and retired it.
+            current = manager._host_index.get("s1")
+            manager._fence_launch("s1", current, retire=True, confirmed_stop=True)
+            manager._retirement_book().forget(current)
         return outcome != "unconfirmed"
 
     monkeypatch.setattr(manager, "_remote_reap_far_side", far_side)
@@ -1786,13 +1782,15 @@ async def test_a_background_reap_settles_only_the_retired_launch(
         held, done = asyncio.Event(), asyncio.Event()
 
         async def other_operation() -> None:
-            async with session._lifecycle_lock:
+            async with launch_lock_scope(session):
                 held.set()
                 await done.wait()
 
         other = asyncio.create_task(other_operation())
         await held.wait()
         await manager._reap_launch(old, "test")
+        await asyncio.sleep(0)
+        assert releases == []
         done.set()
         await other
     else:
@@ -1802,6 +1800,13 @@ async def test_a_background_reap_settles_only_the_retired_launch(
     assert tasks
     await asyncio.gather(*tasks)
     assert bool(releases) is released
+    stored = HostIndex(manager._host_index._path).get("s1")
+    if outcome == "unconfirmed":
+        assert stored is not None and is_retiring(stored)
+    elif outcome == "replaced":
+        assert stored is not None and stored.nonce == "replacement"
+    else:
+        assert stored is None
 
 
 @pytest.mark.asyncio

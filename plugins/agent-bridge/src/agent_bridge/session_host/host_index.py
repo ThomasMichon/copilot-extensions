@@ -20,6 +20,7 @@ tell whether this frontend can still speak its wire (see ``version_mux``).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import tempfile
@@ -40,7 +41,12 @@ from .host_inventory import (
     strict_index_hosts,
 )
 
-__all__ = ["ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "launch_identity"]
+__all__ = [
+    "ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "is_retiring",
+    "launch_identity",
+]
+
+log = logging.getLogger(__name__)
 
 _LAUNCH_FIELDS = ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
 
@@ -52,18 +58,38 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
     return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
 
 
+def is_retiring(rec: object) -> bool:
+    """Whether ``rec`` carries a committed reap decision.
+
+    A local launch keeps it until its processes have exited; a remote one
+    until its far-side stop is confirmed (see ``session_host_retirement``).
+    The marker is not part of :func:`launch_identity`: a recovery can rebuild
+    the same launch, so the commit-time fence compares it separately: no
+    replacement may clear it, and only a removal bound to that launch that
+    declares its verified stop (``confirmed_stop``) may delete the record.
+    """
+    extra = getattr(rec, "extra", None)
+    return isinstance(extra, dict) and extra.get("retiring") is True
+
+
 class HostIndexFenceError(RuntimeError):
     """A launch-fenced index mutation was not admitted; nothing was changed.
 
     ``reason`` is one of ``lock`` (the cross-process lock timed out),
     ``read`` (fresh durable state could not be read), ``superseded`` (the
-    expected launch is no longer indexed) or ``flush`` (the durable write
-    failed). The message is value-free.
+    expected launch is no longer indexed), ``retiring`` (the indexed launch
+    carries a committed retirement that neither a replacement may clear nor
+    anything but its confirmed stop may remove) or ``flush`` (the durable
+    write failed). ``current`` is the durable record that refused a
+    ``superseded`` or ``retiring`` mutation (``None`` when absent or not
+    read), so a caller can tell a standing retirement from a replacement.
+    The message is value-free.
     """
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, current: HostRecord | None = None) -> None:
         super().__init__(f"Session Host index fence not admitted ({reason})")
         self.reason = reason
+        self.current = current
 
 
 @dataclass
@@ -235,6 +261,8 @@ class HostIndex:
         # Rows the last lenient read could not decode, kept verbatim: they
         # are written back on every flush and fail every launch fence closed.
         self._undecodable: dict[str, Any] = {}
+        # Launches whose refused unconfirmed removal was already logged.
+        self._retiring_refusals: set[tuple[object, ...] | None] = set()
         if load:
             self._load()
 
@@ -448,9 +476,31 @@ class HostIndex:
             self._records[record.session_id] = record
 
     def remove(self, session_id: str) -> bool:
+        """Remove ``session_id``'s record; ``False`` when none was removed.
+
+        A ``retiring`` record (:func:`is_retiring`) is always kept: a
+        verified stop names the launch it proved, so it retires through
+        :meth:`fenced_launch` (``expected``), :meth:`retire_matching` or
+        :meth:`release_exited_local`, never by session id alone, which would
+        also delete a replacement indexed after the stop was verified.
+        """
         with self._locked_reload():
+            current = self._records.get(session_id)
+            if current is not None and is_retiring(current):
+                self._refuse_retiring(current, "a removal")
+                return False
             existed = self._records.pop(session_id, None) is not None
         return existed
+
+    def _refuse_retiring(self, current: HostRecord, operation: str) -> None:
+        """Note, once per launch, that ``operation`` left a retiring record to its stop."""
+        key = launch_identity(current)
+        if key not in self._retiring_refusals:
+            self._retiring_refusals.add(key)
+            log.warning(
+                "Session Host record for %s is retiring; %s without its confirmed "
+                "stop was refused", current.session_id, operation,
+            )
 
     def fenced_launch(
         self,
@@ -462,6 +512,7 @@ class HostIndex:
         allow_absent: bool = False,
         apply: Callable[[], object] | None = None,
         owner: str | None = None,
+        confirmed_stop: bool = False,
     ) -> None:
         """The single commit-time compare-and-set for one launch-bound operation.
 
@@ -470,7 +521,14 @@ class HostIndex:
         launch identity equals ``expected``'s (``None``: still no record) and
         its owner generation is still ``expected``'s or the caller's
         ``owner`` -- a generation that adopted the launch from a proven-dead
-        owner fences out the stale one. With ``allow_absent`` an
+        owner fences out the stale one. A ``replacement`` that would clear the
+        indexed launch's ``retiring`` marker (:func:`is_retiring`) is refused
+        as ``retiring``, whatever ``expected`` says. A ``retire`` of an
+        indexed launch carrying that marker is refused as ``retiring`` unless
+        the caller verified the launch's stop (``confirmed_stop``): a writer
+        that read the launch before another marked it (a recovery finding its
+        authority missing) must not delete the record, or release its targets,
+        while the retirement's stop is unconfirmed. With ``allow_absent`` an
         already-retired launch is admitted too. An admitted ``retire`` or
         ``replacement`` (which keeps the current record's ownership and
         resume flag) is flushed first; only then does ``apply`` run, still
@@ -503,6 +561,7 @@ class HostIndex:
             self._fenced_apply(
                 session_id, expected, retire=retire, replacement=replacement,
                 allow_absent=allow_absent, apply=apply, owner=owner,
+                confirmed_stop=confirmed_stop,
             )
 
     def _fenced_apply(
@@ -515,6 +574,7 @@ class HostIndex:
         allow_absent: bool,
         apply: Callable[[], object] | None,
         owner: str | None,
+        confirmed_stop: bool,
     ) -> None:
         provisioning = expected is None and replacement is not None and not retire
         try:
@@ -530,11 +590,20 @@ class HostIndex:
         current = self._records.get(session_id)
         same = launch_identity(current) == launch_identity(expected)
         if not same and not (allow_absent and current is None):
-            raise HostIndexFenceError("superseded")
+            raise HostIndexFenceError("superseded", current)
         adopter = current.owner_generation if current is not None else ""
         if adopter and adopter not in {getattr(expected, "owner_generation", ""), owner}:
             # Adopted by another generation since ``expected`` was read.
-            raise HostIndexFenceError("superseded")
+            raise HostIndexFenceError("superseded", current)
+        if replacement is not None and is_retiring(current) and not is_retiring(replacement):
+            # A committed reap decision is final: a writer that read the launch
+            # before it was marked (a recovery rebuilding the same identity)
+            # must not clear the marker the retirement is acting on.
+            raise HostIndexFenceError("retiring", current)
+        if retire and current is not None and is_retiring(current) and not confirmed_stop:
+            # Only the retirement's own confirmed stop removes the record.
+            self._refuse_retiring(current, "a retirement")
+            raise HostIndexFenceError("retiring", current)
         remaining: dict[str, HostRecord] | None = None
         # A retired launch is never resurrected; only a first (or still
         # indexed) launch is written.
@@ -565,16 +634,22 @@ class HostIndex:
         if apply is not None:
             apply()
 
-    def retire_matching(self, session_id: str, matches: Callable[[HostRecord], bool]) -> bool | None:
+    def retire_matching(
+        self, session_id: str, matches: Callable[[HostRecord], bool], *,
+        confirmed_stop: bool = False,
+    ) -> bool | None:
         """Remove ``session_id``'s record only while it is still the one ``matches`` chose.
 
         Both the read and the conditional removal use the strict inventory
         under the cross-process mutex: an unreadable index raises rather than
         reading as absent, and a record another generation registered between
         the match and the removal is kept. ``matches`` runs outside the mutex.
-        Neither creates storage: an absent root has no record. Returns
-        ``None`` without a record, ``False`` when it does not match or was
-        replaced, ``True`` once removed. Blocking: run it off the event loop.
+        Neither creates storage: an absent root has no record. A ``retiring``
+        record is kept unless the caller verified the stop of the launch
+        ``matches`` identifies (``confirmed_stop``); the token covers only
+        that exact record. Returns ``None`` without a record, ``False``
+        when it does not match, was replaced or is refused, ``True`` once
+        removed. Blocking: run it off the event loop.
         """
         with self._locked_records(strict=True):
             current = self._records.get(session_id)
@@ -584,6 +659,9 @@ class HostIndex:
             return False
         with self._locked_records(strict=True):
             if self._records.get(session_id) != current:
+                return False
+            if is_retiring(current) and not confirmed_stop:
+                self._refuse_retiring(current, "a removal")
                 return False
             remaining = self._records.copy()
             del remaining[session_id]
@@ -595,7 +673,11 @@ class HostIndex:
         self, expected: HostRecord, *, settle: Callable[[HostRecord], bool] | None = None,
         inherited_by: str | None = None,
     ) -> bool:
-        """Settle only this exact local Host record after both original processes exited."""
+        """Settle only this exact local Host record after both original processes exited.
+
+        The exit check under the lock is itself the verified stop, so a
+        ``retiring`` record is removed here too.
+        """
         from single_instance_lease.supersession import pid_alive
         from zdd.process_exit import observe_original_exit
 
@@ -636,9 +718,16 @@ class HostIndex:
         return True
 
     def prune_dead(self, is_alive: Callable[[int], bool]) -> list[HostRecord]:
-        """Drop records whose host process is gone. Returns the pruned records."""
+        """Drop records whose host process is gone. Returns the pruned records.
+
+        A ``retiring`` record is kept for its retirement: a local pid check
+        proves nothing about a far-side launch.
+        """
         with self._locked_reload():
-            dead = [r for r in self._records.values() if not is_alive(r.host_pid)]
+            dead = [
+                r for r in self._records.values()
+                if not is_retiring(r) and not is_alive(r.host_pid)
+            ]
             for r in dead:
                 self._records.pop(r.session_id, None)
         return dead

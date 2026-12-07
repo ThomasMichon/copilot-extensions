@@ -1,0 +1,9 @@
+{
+  "comment": "Far-side Session Host records are now kept until a verified stop confirms the launch is gone, and an unconfirmed stop is retried by the heartbeat with bounded backoff (six attempts per launch) instead of the record being dropped when the stop was scheduled; a committed retiring marker cannot be cleared by a concurrent recovery and a retiring record is removed only by its confirmed stop, a far-side stop never stops a launch another writer re-adopted, and a retiring launch's container or CodeSpace stays reserved until its stop is confirmed, whether the marker was committed by this daemon (including a startup reap of an orphan) or found after a restart or a concurrent recovery.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

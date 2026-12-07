@@ -692,9 +692,11 @@ class _SessionLifecycleMixin:
                 self._release_container_lock(session_id)
                 self._release_unprotected_codespace_lock(session_id)
 
+            # The original container was removed or recreated, so its Host
+            # is gone: a verified stop even for a record marked retiring.
             self._fence_launch(
                 session_id, rec, retire=True, allow_absent=True,
-                apply=retire_container,
+                apply=retire_container, confirmed_stop=True,
             )
             self._kill_launch_handles_sync(*handles)
         elif rec.boundary == "local":

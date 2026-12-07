@@ -742,9 +742,9 @@ are in [tier-1-local-hosting.md](tier-1-local-hosting.md).
   six pull requests. Only D-S1 edits this record, so D-S5 ticks D-S2 to D-S4
   once they have merged:
   - [x] **D-S1 - elevated relay token**
-  - [ ] **D-S2 - session-owned auth-hook forwards**
-  - [ ] **D-S3 - verified far-side reap**
-  - [ ] **D-S4 - local custody primitives**
+  - [x] **D-S2 - session-owned auth-hook forwards**
+  - [x] **D-S3 - verified far-side reap**
+  - [x] **D-S4 - local custody primitives**
   - [ ] **D-S5 - hosted launch wiring**
   - [ ] **D-S6 - cutover**
 
@@ -1115,6 +1115,14 @@ and does not delay final Copilot exit indefinitely merely to deliver a lifecycle
 notice; the existing bounded/quiet absent-handler contract remains intact.
 
 ## Journal
+
+### 2026-12-07 UTC - D-S2 to D-S4 and their prerequisites merged
+
+D-S2 to D-S4 (#15570, #15571, #15572) merged. The far-side launch fence
+(#15576) merged after 10 review rounds and a hosted Windows qualification,
+and the ssh-manager Windows prerequisites W1a (#15648) and W2a (#15649)
+merged. Remaining: D-S5 and D-S6, the Windows hosted-client slices W1b and
+W2b, and the far-side stop slices that follow the fence.
 
 ### 2026-12-06 UTC - Tier 1 slice D cut into reviewable pull requests
 

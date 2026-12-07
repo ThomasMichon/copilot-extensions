@@ -254,7 +254,10 @@ class _Index:
         self.marks.append((replacement, len(self.world.gated) if self.world else 0))
         self.record = replacement
 
-    def retire_matching(self, session_id: str, matches: Any) -> bool | None:
+    def retire_matching(
+        self, session_id: str, matches: Any, *, confirmed_stop: bool = False,
+    ) -> bool | None:
+        assert confirmed_stop  # only a verified stop retires the record
         self.threads.append(threading.current_thread())
         if not self.readable:
             from agent_bridge.session_host.host_inventory import HostInventoryError
