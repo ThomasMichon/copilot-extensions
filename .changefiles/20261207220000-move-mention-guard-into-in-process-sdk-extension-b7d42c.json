@@ -1,0 +1,9 @@
+{
+  "comment": "Move copilot-extensions-maintainer @copilot mention guard from per-call hooks.json shell scripts into an in-process SDK extension",
+  "changes": [
+    {
+      "plugin": "copilot-extensions-maintainer",
+      "type": "minor"
+    }
+  ]
+}

@@ -46,26 +46,16 @@ if TYPE_CHECKING:
     _guard_contract: GuardModule = guard_source
 
 PLUGIN = Path(__file__).resolve().parents[1]
+EXTENSION_DIR = PLUGIN / "extensions" / "copilot-extensions-maintainer"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SKIPPED = "[copilot-extensions-maintainer] mention guard unavailable; skipped\n"
 
 
-def _hook(variant: str) -> str:
-    return cast(str, json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["preToolUse"][0][variant])
-
-
-def _native_bash() -> str | None:
-    """Return a POSIX bash; on Windows only Git for Windows' bash, never WSL."""
-    if os.name != "nt":
-        return shutil.which("bash")
-    git = shutil.which("git")
-    if not git:
-        return None
-    for parent in Path(git).resolve().parents:
-        candidate = parent / "bin" / "bash.exe"
-        if candidate.is_file():
-            return str(candidate)
-    return None
+def _node_executable() -> str:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is unavailable")
+    return node
 
 
 def _bash_path(path: Path) -> str:
@@ -761,16 +751,6 @@ def test_local_relevance_preserves_file_input_without_literal_mention(
     assert json.loads(capsys.readouterr().out)["permissionDecision"] == "deny"
 
 
-def _native_shell(variant: str) -> str:
-    if variant == "bash":
-        shell = _native_bash()
-    else:
-        shell = shutil.which("pwsh") or shutil.which("powershell")
-    if not shell:
-        pytest.skip(f"No native {variant} shell is available")
-    return shell
-
-
 def _guarded_workspace(root: Path, *, adopted: bool = True, remote: str | None = None) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q"], cwd=root, check=True, timeout=10, creationflags=NO_WINDOW)
@@ -788,32 +768,52 @@ def _guarded_workspace(root: Path, *, adopted: bool = True, remote: str | None =
     (root / "nul-split.txt").write_bytes(b"hello @copilot\x00-extensions")
     (root / "nul-join.txt").write_bytes(b"hello @cop\x00ilot")
     (root / "nul.json").write_bytes(b'{"body": "ok\x00"}')
+    (root / "emoji-body.txt").write_text("\U0001f600" * 100_001, encoding="utf-8")
     return root
 
 
-def _run_native(
-    variant: str, root: Path, event: dict[str, Any], shims: Path, *, plugin: Path = PLUGIN,
+def _run_extension(
+    root: Path,
+    event: dict[str, Any],
+    shims: Path,
+    *,
+    plugin: Path = PLUGIN,
+    include_legacy: bool = True,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    shell = _native_shell(variant)
-    convert = _bash_path if variant == "bash" else str
-    payload = {**event, "cwd": convert(root)}
+    node = _node_executable()
+    payload = {**event, "cwd": str(root)}
     env = {
         **os.environ,
-        "COPILOT_PLUGIN_ROOT": convert(plugin),
-        "PRETOOL_KILLSWITCH_STATE_FILE": convert(root / "pretool.json"),
+        "COPILOT_PLUGIN_ROOT": str(plugin),
+        "PRETOOL_KILLSWITCH_STATE_FILE": str(root / "pretool.json"),
         "PATH": str(shims) + os.pathsep + os.environ.get("PATH", ""),
     }
     env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
     env.pop("COPILOT_PROJECT_DIR", None)
-    if variant == "bash":
-        hook_script = shims / "native-hook.sh"
-        hook_script.write_text(_hook("bash") + "\n", encoding="utf-8", newline="\n")
-        argv = [shell, convert(hook_script)]
-    else:
-        argv = [shell, "-NoProfile", "-NonInteractive", "-Command", _hook("powershell")]
+    if extra_env:
+        env.update(extra_env)
+    module_url = (plugin / "extensions" / "copilot-extensions-maintainer" / "mention-guard.mjs").as_uri()
+    driver = (
+        f"import {{ evaluateMentionGuard }} from {json.dumps(module_url)};\n"
+        "const chunks = [];\n"
+        "for await (const c of process.stdin) chunks.push(c);\n"
+        "const input = JSON.parse(Buffer.concat(chunks).toString('utf8'));\n"
+        f"const res = await evaluateMentionGuard(input, {{ pluginRoot: {json.dumps(str(plugin))}, "
+        f"includeLegacyFields: {'true' if include_legacy else 'false'} }});\n"
+        "if (res && Object.keys(res).length) process.stdout.write(JSON.stringify(res));\n"
+        "process.exit(0);\n"
+    )
     return subprocess.run(
-        argv, input=json.dumps(payload), cwd=root, env=env, capture_output=True,
-        text=True, encoding="utf-8", timeout=15, creationflags=NO_WINDOW,
+        [node, "--input-type=module", "-e", driver],
+        input=json.dumps(payload),
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        creationflags=NO_WINDOW,
     )
 
 
@@ -859,6 +859,8 @@ PARITY_EVENTS: list[tuple[str, str, dict[str, Any]]] = [
         ("adopted", "bash", "gh pr comment 1 --body-file nul-split.txt"),
         ("adopted", "powershell", "gh pr comment 1 --body-file nul-join.txt"),
         ("adopted", "bash", "gh api repos/o/r/issues/1/comments --input nul.json"),
+        ("adopted", "bash", "gh pr comment 1 --body-file emoji-body.txt"),
+        ("adopted", "bash", 'true; # note \\\ngh pr comment 1 --body "@copilot review"'),
         ("adopted", "powershell", "git status --short"),
         ("adopted", "view", 'gh pr comment 1 --body "@copilot review"'),
         ("unadopted", "bash", 'gh pr comment 1 --body "@copilot review"'),
@@ -881,73 +883,99 @@ def parity_workspaces(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Pat
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-@pytest.mark.parametrize("variant", ["powershell", "bash"])
 @pytest.mark.parametrize("case", range(len(PARITY_EVENTS)))
-def test_native_hook_matches_reference_guard_without_python(
-    tmp_path: Path, parity_workspaces: dict[str, Path], variant: str, case: int,
+def test_extension_guard_matches_reference_guard_without_python(
+    tmp_path: Path, parity_workspaces: dict[str, Path], case: int,
 ) -> None:
     workspace, tool, args = PARITY_EVENTS[case]
     root = parity_workspaces[workspace]
     marker = _python_shims(tmp_path / "shims")
-    # Alternate the toolArgs encoding so both forms stay covered without
-    # doubling the process count; the reference result is shared by variants.
     event = {"toolName": tool, "toolArgs": json.dumps(args) if case % 2 else args}
-    # Both guards share a 1.5 s decision budget, so a loaded host can expire
-    # either one; retry a bounded number of times before failing.
     for attempt in range(3):
         if attempt or case not in _REFERENCE_CACHE:
             reference = _run_reference(root, event)
             assert reference.returncode == 0, reference.stderr
             _REFERENCE_CACHE[case] = reference.stdout.strip()
-        actual = _run_native(variant, root, event, marker.parent)
+        actual = _run_extension(root, event, marker.parent)
         assert actual.returncode == 0, actual.stderr
         assert actual.stderr == ""
         if actual.stdout.strip() == _REFERENCE_CACHE[case]:
             break
     assert actual.stdout.strip() == _REFERENCE_CACHE[case], args
-    assert not marker.exists(), "native mention-guard hook started a Python interpreter"
+    assert not marker.exists(), "extension mention-guard started a Python interpreter"
 
 
-@pytest.mark.parametrize("variant", ["powershell", "bash"])
 @pytest.mark.parametrize("name", ["irrelevant", "relevant"])
-def test_native_hook_latency_without_python(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], variant: str, name: str,
+def test_extension_guard_in_process_latency_without_python(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str,
 ) -> None:
-    """Observe the shipped hook at its real CLI boundary without running gh."""
+    """Measure warm in-process latency inside one Node extension process."""
+    node = _node_executable()
     root = _guarded_workspace(tmp_path / "workspace")
     marker = _python_shims(tmp_path / "shims")
     command = "gh pr comment 1 --body-file -" if name == "relevant" else "git status --short"
-    elapsed = []
-    for _ in range(3):
-        started = time.monotonic()
-        result = _run_native(variant, root, {"toolName": variant, "toolArgs": {"command": command}}, marker.parent)
-        elapsed.append(time.monotonic() - started)
-        assert result.returncode == 0, result.stderr
-        assert bool(result.stdout) == (name == "relevant")
-    assert not marker.exists(), "native mention-guard hook started a Python interpreter"
+    module_url = (EXTENSION_DIR / "mention-guard.mjs").as_uri()
+    driver = (
+        f"import {{ performance }} from 'node:perf_hooks';\n"
+        f"import {{ createMentionGuardHook }} from {json.dumps(module_url)};\n"
+        f"const hook = createMentionGuardHook({{ pluginRoot: {json.dumps(str(PLUGIN))} }});\n"
+        f"const input = {json.dumps({'toolName': 'powershell', 'cwd': str(root), 'toolArgs': {'command': command}})};\n"
+        "await hook(input);\n"
+        "const samples = [];\n"
+        "let last = null;\n"
+        "for (let i = 0; i < 10; i++) {\n"
+        "  const t0 = performance.now();\n"
+        "  last = await hook(input);\n"
+        "  samples.push(performance.now() - t0);\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({ samples, denied: last?.permissionDecision === 'deny' }));\n"
+    )
+    env = {
+        **os.environ,
+        "COPILOT_PLUGIN_ROOT": str(PLUGIN),
+        "PRETOOL_KILLSWITCH_STATE_FILE": str(root / "pretool.json"),
+        "PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", ""),
+    }
+    env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+    env.pop("COPILOT_PROJECT_DIR", None)
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", driver],
+        cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
+        timeout=15, creationflags=NO_WINDOW,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    data = json.loads(result.stdout)
+    assert data["denied"] is (name == "relevant")
+    assert not marker.exists(), "extension mention-guard started a Python interpreter"
+    median_ms = round(statistics.median(data["samples"]), 3)
+    if name == "irrelevant":
+        assert median_ms < 5.0, f"irrelevant shell prefilter exceeded 5 ms: {median_ms} ms"
     metrics = {
-        "boundary": f"{variant}_{name}",
-        "samples": len(elapsed),
-        "median_seconds": round(statistics.median(elapsed), 4),
-        "max_seconds": round(max(elapsed), 4),
+        "boundary": f"extension_{name}",
+        "samples": len(data["samples"]),
+        "median_ms": median_ms,
+        "max_ms": round(max(data["samples"]), 3),
     }
     with capsys.disabled():
-        print("\nmention-guard native measurement: " + json.dumps(metrics, sort_keys=True))
+        print("\nmention-guard extension measurement: " + json.dumps(metrics, sort_keys=True))
 
 
-def test_registered_hooks_never_launch_python() -> None:
-    hook = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["preToolUse"][0]
-    for variant in ("bash", "powershell"):
-        assert not re.search(r"python|\bpy\b|\.py\b", hook[variant], re.IGNORECASE), variant
-    assert "copilot-mention-guard.sh" in hook["bash"]
-    assert "copilot-mention-guard.ps1" in hook["powershell"]
+def test_extension_replaces_hooks_json_without_python() -> None:
+    manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
+    assert "hooks" not in manifest
+    assert not (PLUGIN / "hooks.json").exists()
+    ext = (EXTENSION_DIR / "extension.mjs").read_text(encoding="utf-8")
+    guard = (EXTENSION_DIR / "mention-guard.mjs").read_text(encoding="utf-8")
+    assert "onPreToolUse" in ext
+    for source in (ext, guard):
+        assert not re.search(r"\bpython3?\b", source, re.IGNORECASE)
 
 
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-@pytest.mark.parametrize("variant", ["powershell", "bash"])
-def test_native_hook_bounds_a_stalled_body_reader(tmp_path: Path, variant: str) -> None:
+def test_extension_guard_bounds_a_stalled_body_reader(tmp_path: Path) -> None:
     """A body file that never delivers data is denied as unscannable in time."""
     root = _guarded_workspace(tmp_path / "workspace")
     marker = _python_shims(tmp_path / "shims")
@@ -957,8 +985,7 @@ def test_native_hook_bounds_a_stalled_body_reader(tmp_path: Path, variant: str) 
     if sys.platform == "win32":
         import _winapi
 
-        path = rf"\\.\pipe\mention-guard-{os.getpid()}-{variant}"
-        # A byte-mode pipe instance that accepts a client but never writes.
+        path = rf"\\.\pipe\mention-guard-ext-{os.getpid()}"
         handle = _winapi.CreateNamedPipe(
             path, _winapi.PIPE_ACCESS_DUPLEX, _winapi.PIPE_WAIT, _winapi.PIPE_UNLIMITED_INSTANCES,
             65536, 65536, 0, _winapi.NULL,
@@ -969,7 +996,7 @@ def test_native_hook_bounds_a_stalled_body_reader(tmp_path: Path, variant: str) 
     try:
         started = time.monotonic()
         event = {"toolName": "bash", "toolArgs": {"command": f"gh pr comment 1 --body-file '{path}'"}}
-        result = _run_native(variant, root, event, marker.parent)
+        result = _run_extension(root, event, marker.parent)
         elapsed = time.monotonic() - started
     finally:
         if sys.platform == "win32":
@@ -977,173 +1004,137 @@ def test_native_hook_bounds_a_stalled_body_reader(tmp_path: Path, variant: str) 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == expected
     assert elapsed < 10
-    assert not marker.exists(), "native mention-guard hook started a Python interpreter"
+    assert not marker.exists(), "extension mention-guard started a Python interpreter"
 
 
-def _legacy_bash_plugin(directory: Path, *, slow_forks: bool = False) -> Path:
-    """Copy the plugin with the guard forced onto its bash-before-4.4 paths.
+def _pid_is_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
 
-    ``slow_forks`` widens the decision budget for hosts (Windows) where each
-    helper process of the older path costs hundreds of milliseconds.
-    """
-    plugin = directory / "legacy-plugin"
-    shutil.copytree(PLUGIN, plugin, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-    guard = plugin / "scripts" / "copilot-mention-guard.sh"
-    text = guard.read_text(encoding="utf-8")
-    edits = [("    G_44=1\n", "    G_44=0\n")]
-    if slow_forks:
-        edits += [("    G_BUDGET=1500000\n", "    G_BUDGET=15000000\n"), ("    G_BUDGET=2\n", "    G_BUDGET=15\n")]
-    for old, new in edits:
-        assert text.count(old) == 1, old
-        text = text.replace(old, new)
-    guard.write_text(text, encoding="utf-8", newline="\n")
-    return plugin
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(synchronize, False, pid)
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.WaitForSingleObject(handle, 0) == wait_timeout)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-@pytest.mark.parametrize("legacy", [False, True])
-def test_native_bash_hook_kills_and_reaps_a_stalled_git(tmp_path: Path, legacy: bool) -> None:
-    shell = _native_shell("bash")
+def test_extension_guard_kills_stalled_git(tmp_path: Path) -> None:
+    node = _node_executable()
     root = _guarded_workspace(tmp_path / "workspace")
     marker = _python_shims(tmp_path / "shims")
     pidfile = tmp_path / "git.pid"
-    git = marker.parent / "git"
-    git.write_text(
-        f"#!/usr/bin/env bash\necho $$ > '{_bash_path(pidfile)}'\nexec sleep 30\n",
-        encoding="utf-8", newline="\n",
+    module_url = (EXTENSION_DIR / "mention-guard.mjs").as_uri()
+    stall_code = (
+        f"require('node:fs').writeFileSync({json.dumps(str(pidfile))}, String(process.pid));"
+        "setTimeout(() => {}, 30000);"
     )
-    git.chmod(0o755)
-    probe = tmp_path / "probe.sh"
-    probe.write_text(
-        'case $1 in\n'
-        '  ready) (( $3 || BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )) || exit 2\n'
-        '         [ "$(command -v git)" -ef "$2" ] || exit 3 ;;\n'
-        '  alive) kill -0 "$2" 2>/dev/null ;;\n'
-        'esac\n',
-        encoding="utf-8", newline="\n",
+    driver = (
+        f"import {{ performance }} from 'node:perf_hooks';\n"
+        f"import {{ currentRepoCandidates }} from {json.dumps(module_url)};\n"
+        f"const repos = await currentRepoCandidates({json.dumps(str(root))}, {{\n"
+        "  deadlineMs: performance.now() + 250,\n"
+        f"  gitCommand: [{json.dumps(node)}, ['-e', {json.dumps(stall_code)}]],\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify(repos));\n"
     )
-    ready = subprocess.run(
-        [shell, _bash_path(probe), "ready", _bash_path(git), str(int(legacy))], timeout=15,
-        env={**os.environ, "PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")},
-        creationflags=NO_WINDOW,
-    ).returncode
-    if ready == 2:
-        pytest.skip("bash before 4.4 cannot signal a process substitution")
-    if ready != 0:
-        pytest.skip("this bash puts its own git ahead of the caller's PATH")
-    plugin = _legacy_bash_plugin(tmp_path) if legacy else PLUGIN
     started = time.monotonic()
-    result = _run_native("bash", root, {"toolName": "bash", "toolArgs": {
-        "command": 'gh pr comment 1 --body "@copilot review"',
-    }}, marker.parent, plugin=plugin)
-    assert time.monotonic() - started < 10
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", driver],
+        cwd=root,
+        env={**os.environ, "PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+        creationflags=NO_WINDOW,
+    )
+    elapsed = time.monotonic() - started
     assert result.returncode == 0, result.stderr
-    # The repository check failed, so the guard treats the call as out of scope.
-    assert result.stdout == ""
-    pid = pidfile.read_text(encoding="utf-8").strip()
-    assert pid.isdigit()
-    # Older bash reaps from inside the process substitution, so allow it a moment.
-    deadline = time.monotonic() + 3
-    while True:
-        alive = subprocess.run(
-            [shell, _bash_path(probe), "alive", pid], timeout=15, creationflags=NO_WINDOW,
-        ).returncode == 0
-        if not alive or time.monotonic() > deadline:
-            break
-        time.sleep(0.1)
-    assert not alive, "the timed-out git process is still running"
-    assert not marker.exists(), "native mention-guard hook started a Python interpreter"
+    assert json.loads(result.stdout) == []
+    assert elapsed < 5
+    if pidfile.is_file():
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 3
+        while _pid_is_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _pid_is_alive(pid), "the timed-out git process is still running"
+    assert not marker.exists(), "extension mention-guard started a Python interpreter"
 
 
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-@pytest.mark.parametrize("command", [
-    "gh pr comment 1 --body-file body.txt",
-    "gh pr comment 1 --body-file clean.txt",
-    "gh pr comment 1 --body-file nul-split.txt",
-    "gh api repos/o/r/pulls/1/comments --input nul.json",
-    'gh pr comment 1 -R ThomasMichon/copilot-extensions --body "@copilot review"',
-])
-def test_legacy_bash_paths_match_reference(tmp_path: Path, command: str) -> None:
-    """The bash-before-4.4 reader and git paths keep the Python decisions."""
+def test_extension_entrypoint_activates_and_denies_mention(tmp_path: Path) -> None:
+    node = _node_executable()
     root = _guarded_workspace(tmp_path / "workspace")
     marker = _python_shims(tmp_path / "shims")
-    event = {"toolName": "bash", "toolArgs": {"command": command}}
-    expected = _run_reference(root, event).stdout.strip()
-    plugin = _legacy_bash_plugin(tmp_path, slow_forks=True)
-    result = _run_native("bash", root, event, marker.parent, plugin=plugin)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == expected
-    assert not marker.exists(), "native mention-guard hook started a Python interpreter"
-
-
-@pytest.mark.portfolio_tier("T2")
-@pytest.mark.effect("process")
-@pytest.mark.effect("filesystem")
-@pytest.mark.skipif(
-    os.name != "nt" or not os.environ.get("COPILOT_MENTION_PROFILE_BASELINE"),
-    reason="Explicit contained Windows publication-wrapper attribution",
-)
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("event", ["read", "shell-read"])
-def test_windows_wrapper_module_attribution(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], shell: str, event: str,
-) -> None:
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.fail(f"Required profiling shell {shell} is unavailable")
-    git = shutil.which("git")
-    assert git, "Required comparison Git executable is unavailable"
-    revision = os.environ["COPILOT_MENTION_PROFILE_BASELINE"]
-    assert len(revision) == 40 and all(char in "0123456789abcdef" for char in revision)
-    hook = _historical_hook(git, os.environ["COPILOT_MENTION_PROFILE_BASELINE_REPO"], revision)
-    candidate = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["preToolUse"][0]["powershell"]
-    state = tmp_path / "pretool.json"
-    state.write_text('{"active": false}', encoding="utf-8")
-    environment = {
+    plugin_copy = tmp_path / "plugin-copy"
+    ext_copy = plugin_copy / "extensions" / "copilot-extensions-maintainer"
+    ext_copy.mkdir(parents=True)
+    shutil.copy2(PLUGIN / "plugin.json", plugin_copy / "plugin.json")
+    shutil.copy2(EXTENSION_DIR / "extension.mjs", ext_copy / "extension.mjs")
+    shutil.copy2(EXTENSION_DIR / "mention-guard.mjs", ext_copy / "mention-guard.mjs")
+    (ext_copy / "sdk-compat.mjs").write_text(
+        "export async function loadExtensionSdk() {\n"
+        "  return {\n"
+        "    approveAll: () => ({ kind: 'approved' }),\n"
+        "    async joinSession(opts) {\n"
+        "      if (process.env.TEST_REJECT_JOIN === '1') throw new Error('hooks unsupported');\n"
+        "      const hook = opts?.hooks?.onPreToolUse;\n"
+        "      const safe = await hook({ toolName: 'powershell', workingDirectory: process.cwd(), toolArgs: { command: 'git status' } });\n"
+        "      const denied = await hook({ toolName: 'bash', workingDirectory: process.cwd(), toolArgs: { command: 'gh pr comment 1 --body \"@copilot review\"' } });\n"
+        "      process.stdout.write(JSON.stringify({ safe, denied }));\n"
+        "      return { sessionId: 'test-session' };\n"
+        "    },\n"
+        "  };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    env = {
         **os.environ,
-        "COPILOT_PLUGIN_ROOT": str(PLUGIN),
-        "COPILOT_PROJECT_DIR": str(tmp_path),
-        "PRETOOL_KILLSWITCH_STATE_FILE": str(state),
+        "PRETOOL_KILLSWITCH_STATE_FILE": str(root / "pretool.json"),
+        "PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", ""),
     }
-    environment.pop("COPILOT_EXTENSIONS_CONTEXT", None)
-    payload = {"toolName": "view", "cwd": str(tmp_path), "toolArgs": {"path": "example.txt"}}
-    if event == "shell-read":
-        payload.update(toolName="powershell", toolArgs={"command": "git status --short"})
-    samples = []
-    for variant, command in (("baseline", hook), ("candidate", candidate), ("baseline", hook)):
-        assert command.endswith("exit 0")
-        observed = command
-        if "copilot-mention-guard.py" in command:
-            # Python-era wrappers must prove their interpreter child completed.
-            observed = (
-                "$global:LASTEXITCODE=913; "
-                + command.removesuffix("exit 0").replace("exit 0", "throw 'test interpreter unavailable'")
-                + "if ($LASTEXITCODE -ne 0) { throw 'guard child did not complete' }; exit 0"
-            )
-        started = time.monotonic()
-        result = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command", observed],
-            input=json.dumps(payload), cwd=tmp_path, env=environment,
-            capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW,
-        )
-        elapsed = time.monotonic() - started
-        assert result.returncode == 0, result.stderr
-        assert result.stdout == result.stderr == ""
-        samples.append({"variant": variant, "process_seconds": elapsed})
-    with capsys.disabled():
-        print(json.dumps({
-            "shell": shell, "event": event, "baseline_revision": revision,
-            "fixed_fixture_aba": samples,
-        }))
+    env.pop("COPILOT_PLUGIN_ROOT", None)
+    env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+    env.pop("COPILOT_PROJECT_DIR", None)
+    ok = subprocess.run(
+        [node, str(ext_copy / "extension.mjs")],
+        cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
+        timeout=15, creationflags=NO_WINDOW,
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stderr == ""
+    data = json.loads(ok.stdout)
+    assert data["safe"] == {}
+    assert data["denied"]["permissionDecision"] == "deny"
+
+    rejected = subprocess.run(
+        [node, str(ext_copy / "extension.mjs")],
+        cwd=root, env={**env, "TEST_REJECT_JOIN": "1"}, capture_output=True, text=True,
+        encoding="utf-8", timeout=15, creationflags=NO_WINDOW,
+    )
+    assert rejected.returncode == 0, rejected.stderr
+    assert rejected.stderr == SKIPPED
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("tool", ["bash", "powershell", "view", "rg", "glob", "PowerShell", "vendor.bash", None])
-def test_registered_matcher_preserves_original_policy_domain(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tool: str | None,
+def test_extension_preserves_original_policy_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tool: str | None,
 ) -> None:
     guard = _load_guard()
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "fixture")
@@ -1156,100 +1147,60 @@ def test_registered_matcher_preserves_original_policy_domain(
     assert guard.main() == 0
     result = capsys.readouterr()
     assert result.err == ""
-    hook = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["preToolUse"][0]
-    matcher = hook.get("matcher")
-    selected = matcher is None or re.fullmatch(matcher, tool or "") is not None
+    root = _guarded_workspace(tmp_path / "workspace")
+    marker = _python_shims(tmp_path / "shims")
+    ext_result = _run_extension(
+        root,
+        {"toolName": tool, "toolArgs": {"command": 'gh pr comment 1 --body "@copilot review"'}},
+        marker.parent,
+    )
+    assert ext_result.returncode == 0, ext_result.stderr
     if result.out:
         assert json.loads(result.out)["permissionDecision"] == "deny"
-        assert selected, "Registration excluded an event the original evaluator denies"
+        assert json.loads(ext_result.stdout)["permissionDecision"] == "deny"
     else:
-        assert not selected, "Registration still launches the evaluator for its no-op domain"
+        assert ext_result.stdout == ""
 
 
 @pytest.mark.portfolio_tier("T2")
 @pytest.mark.effect("process")
 @pytest.mark.effect("filesystem")
-@pytest.mark.skipif(os.name != "nt", reason="Native Windows publication-wrapper contract")
-@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe"])
-@pytest.mark.parametrize("case", [
-    "read", "mention", "uninspectable", "stop", "malformed-stop",
-    "missing-guard", "child-failed", "echo", "relative-echo",
-])
-def test_windows_wrapper_preserves_policy_and_failure_contract(
-    tmp_path: Path, shell: str, case: str,
-) -> None:
-    executable = shutil.which(shell)
-    if not executable:
-        pytest.fail(f"Required native shell {shell} is unavailable")
-    subprocess.run(
-        ["git", "init", "-q"], cwd=tmp_path, check=True,
-        timeout=10, creationflags=NO_WINDOW,
-    )
-    target = _load_guard().target_repo_from_manifest(PLUGIN)
-    assert target
-    with (tmp_path / ".git" / "config").open("a", encoding="utf-8") as stream:
-        stream.write(f'\n[remote "origin"]\nurl = https://github.com/{target}.git\n')
-    _enable_harness(tmp_path)
-    state = tmp_path / "pretool.json"
-    state.write_text(
-        '{"active":"invalid"}' if case == "malformed-stop"
-        else json.dumps({"active": case == "stop"}),
-        encoding="utf-8",
-    )
-    root = PLUGIN
-    if case in {"missing-guard", "child-failed", "echo", "relative-echo"}:
-        root = tmp_path / "payload space's [literal]"
-        scripts = root / "scripts"
-        scripts.mkdir(parents=True)
-        if case == "child-failed":
-            (scripts / "copilot-mention-guard.ps1").write_text(
-                "'partial-policy'\nthrow 'guard failed'\n", encoding="utf-8",
-            )
-        elif case in {"echo", "relative-echo"}:
-            # The hook passes the decoded raw payload and the plugin root.
-            (scripts / "copilot-mention-guard.ps1").write_text(
-                "param($Raw, $Root)\n[Console]::Out.Write($Raw)\n", encoding="utf-8",
-            )
-    command = 'gh pr comment 1 --body "@copilot review"'
-    if case == "uninspectable":
-        command = "gh pr comment 1 --body-file -"
+@pytest.mark.parametrize("case", ["read", "mention", "uninspectable", "stop", "symlink-stop", "malformed-stop"])
+def test_extension_preserves_policy_and_killswitch_contract(tmp_path: Path, case: str) -> None:
+    root = _guarded_workspace(tmp_path / "workspace")
+    marker = _python_shims(tmp_path / "shims")
+    state = root / "pretool.json"
+    extra_env: dict[str, str] | None = None
+    if case == "symlink-stop":
+        target_state = tmp_path / "real-pretool.json"
+        target_state.write_text('{"active": true}', encoding="utf-8")
+        link_state = tmp_path / "link-pretool.json"
+        try:
+            link_state.symlink_to(target_state)
+        except OSError:
+            pytest.skip("File symlinks require elevated privilege on this Windows host")
+        extra_env = {"PRETOOL_KILLSWITCH_STATE_FILE": str(link_state)}
+    else:
+        state.write_text(
+            '{"active":"invalid"}' if case == "malformed-stop"
+            else json.dumps({"active": case == "stop"}),
+            encoding="utf-8",
+        )
+    command = "gh pr comment 1 --body-file -" if case == "uninspectable" else 'gh pr comment 1 --body "@copilot review"'
     payload = {
         "toolName": "view" if case == "read" else "powershell",
-        "cwd": str(tmp_path),
         "toolArgs": json.dumps({"command": command, "text": "\u00e9\u4e2d\U0001f680\nsecond line"}),
     }
-    environment = {
-        **os.environ,
-        "COPILOT_PLUGIN_ROOT": str(root.relative_to(tmp_path)) if case == "relative-echo" else str(root),
-        "COPILOT_PROJECT_DIR": str(tmp_path),
-        "PRETOOL_KILLSWITCH_STATE_FILE": str(state),
-    }
-    environment.pop("COPILOT_EXTENSIONS_CONTEXT", None)
-    hook = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["preToolUse"][0]["powershell"]
-    deny_expected = case in {"mention", "uninspectable", "malformed-stop"}
-    for attempt in range(3):
-        result = subprocess.run(
-            [executable, "-NoProfile", "-NonInteractive", "-Command",
-             "function Join-Path { throw 'path cmdlet requested' }; "
-             "function Write-Output { throw 'output cmdlet requested' }; " + hook],
-            input=json.dumps(payload, indent=2), cwd=tmp_path, env=environment,
-            capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW,
-        )
-        # A loaded host can expire the 1.5 s decision budget mid-scan (allow).
-        if not deny_expected or result.stdout or attempt == 2:
-            break
+    result = _run_extension(root, payload, marker.parent, include_legacy=False, extra_env=extra_env)
     assert result.returncode == 0, result.stderr
-    if case in {"missing-guard", "child-failed"}:
+    assert result.stderr == ""
+    if case in {"read", "stop", "symlink-stop"}:
         assert result.stdout == ""
-        assert result.stderr == "[copilot-extensions-maintainer] mention guard unavailable; skipped\n"
     else:
-        assert result.stderr == ""
-        if case in {"read", "stop"}:
-            assert result.stdout == ""
-        elif case in {"echo", "relative-echo"}:
-            assert json.loads(result.stdout) == payload
-        else:
-            assert json.loads(result.stdout)["permissionDecision"] == "deny"
+        parsed = json.loads(result.stdout)
+        assert parsed["permissionDecision"] == "deny"
+        assert "permissionDecisionReason" in parsed
+    assert not marker.exists()
 
 
 def test_hook_exits_with_blocked_file_reader(tmp_path: Path) -> None:
@@ -1374,40 +1325,28 @@ def test_unexpected_guard_failure_is_a_successful_noop(
     assert "private exception details" not in captured.err
 
 
-@pytest.mark.parametrize("failure", ["missing", "crash", "caught"])
-@pytest.mark.parametrize("native_shell", ["powershell.exe", "pwsh", "bash"])
-def test_shipped_wrapper_fails_open_on_unavailable_guard(
-    tmp_path: Path, failure: str, native_shell: str,
-) -> None:
-    shell = _native_bash() if native_shell == "bash" else shutil.which(native_shell)
-    if shell is None:
-        pytest.skip(f"{native_shell} is unavailable")
-    payload = tmp_path / "payload"
-    (payload / "scripts").mkdir(parents=True)
-    if failure == "crash":
-        (payload / "scripts" / "copilot-mention-guard.ps1").write_text(
-            "'invalid partial output'\nthrow 'guard crashed'\n", encoding="utf-8")
-        (payload / "scripts" / "copilot-mention-guard.sh").write_text(
-            "echo 'invalid partial output'\nexit 7\n", encoding="utf-8", newline="\n")
-    if failure == "caught":
-        (payload / "scripts" / "copilot-mention-guard.ps1").write_text(
-            "throw 'private exception details'\n", encoding="utf-8")
-        (payload / "scripts" / "copilot-mention-guard.sh").write_text(
-            "echo 'private exception details' >&2\nexit 1\n", encoding="utf-8", newline="\n")
-    command = _hook("bash" if native_shell == "bash" else "powershell")
-    argv = [shell, "-c", command] if native_shell == "bash" else [
-        shell, "-NoProfile", "-NonInteractive", "-Command", command,
-    ]
+def test_extension_hook_fails_open_on_unexpected_error(tmp_path: Path) -> None:
+    node = _node_executable()
     marker = _python_shims(tmp_path / "shims")
-    env = {**os.environ,
-           "COPILOT_PLUGIN_ROOT": _bash_path(payload) if native_shell == "bash" else str(payload),
-           "PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")}
-    event = json.dumps({"toolName": "bash", "toolArgs": {"command": "gh pr comment 1 --body x"}})
-    result = subprocess.run(argv, input=event, capture_output=True, text=True, env=env,
-                            cwd=tmp_path, timeout=10, creationflags=NO_WINDOW)
+    module_url = (EXTENSION_DIR / "mention-guard.mjs").as_uri()
+    driver = (
+        f"import {{ createMentionGuardHook }} from {json.dumps(module_url)};\n"
+        "const reported = [];\n"
+        "const hook = createMentionGuardHook({ pluginRoot: '/nonexistent', report: msg => reported.push(msg) });\n"
+        "const throwing = { get toolName() { throw new Error('private exception details'); } };\n"
+        "const res = await hook(throwing);\n"
+        "process.stdout.write(JSON.stringify({ res, reported }));\n"
+    )
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", driver],
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+        env={**os.environ, "PATH": str(marker.parent) + os.pathsep + os.environ.get("PATH", "")},
+        creationflags=NO_WINDOW,
+    )
     assert result.returncode == 0, result.stderr
-    assert not result.stdout.strip()
-    assert result.stderr == SKIPPED
+    data = json.loads(result.stdout)
+    assert data["res"] == {}
+    assert data["reported"] == [SKIPPED]
     assert not marker.exists()
 
 
