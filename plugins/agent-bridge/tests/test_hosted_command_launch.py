@@ -1,0 +1,392 @@
+"""Command transports prepared for, and connected through, a local Session Host.
+
+A command target's prepared process becomes a local Session Host's child, so a
+bridge restart detaches it like any hosted session. Start and resume do not
+route here yet; these tests drive the hosted connector directly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import signal
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from agent_bridge.hosted_transport_prepare import (
+    HostedLaunch,
+    child_exit_handler,
+    prepare_hosted_launch,
+)
+from agent_bridge.transport import SpawnTarget
+
+
+@pytest.fixture
+def admitted(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[SpawnTarget]:
+    checked: list[SpawnTarget] = []
+
+    async def allow(target: SpawnTarget, **_: Any) -> None:
+        checked.append(target)
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", allow)
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path / "config"))
+    return checked
+
+
+def _split_unset(env: dict[str, str] | None) -> tuple[dict[str, str], list[str]]:
+    from agent_remote_driver.session_host.child_io import CHILD_ENV_UNSET_ENV
+
+    rest = dict(env or {})
+    return rest, json.loads(rest.pop(CHILD_ENV_UNSET_ENV, "[]"))
+
+
+# ---------------------------------------------------------------------------
+# prepare_hosted_launch: the launch description a local Session Host runs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("elevated", "boundary"), [(False, "command"), (True, "elevated")])
+async def test_command_target_prepares_its_spawn_command_child(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, elevated: bool, boundary: str,
+) -> None:
+    argv = ["sudo", "-A", "copilot", "--acp"] if elevated else ["provider", "exec", "--stdio"]
+    env = {"SUDO_ASKPASS": "/askpass"} if elevated else {"PROVIDER": "1"}
+    prepared = AsyncMock(return_value=(argv, env))
+    monkeypatch.setattr("agent_bridge.transport.prepare_command_launch", prepared)
+    monkeypatch.setattr("agent_bridge.transport.spawn_raw", AsyncMock(side_effect=AssertionError))
+    target = SpawnTarget(type="command", spawn_command=list(argv), elevated=elevated)
+
+    launch = await prepare_hosted_launch(target)
+
+    assert (launch.argv, launch.boundary, launch.policy_checked) == (argv, boundary, True)
+    # The prepared environment is complete: every other ambient name is unset.
+    assert _split_unset(launch.env) == (env, sorted(n for n in os.environ if n not in env))
+    assert launch.cwd is not None and os.path.isabs(launch.cwd) and Path(launch.cwd).is_dir()
+    prepared.assert_awaited_once_with(target)
+
+
+@pytest.mark.asyncio
+async def test_command_launch_unsets_the_bridge_virtualenv_in_the_child(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "bridge-venv"))
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "bridge-home"))
+    target = SpawnTarget(type="command", spawn_command=["provider", "exec", "--stdio"])
+
+    launch = await prepare_hosted_launch(target)
+
+    env, unset = _split_unset(launch.env)
+    assert "VIRTUAL_ENV" not in env and "PYTHONHOME" not in env
+    assert {"VIRTUAL_ENV", "PYTHONHOME"} <= set(unset)
+    assert not set(unset) & set(env)
+    assert admitted == [target]
+
+
+@pytest.mark.asyncio
+async def test_elevated_relay_token_stays_off_the_hosted_command_line(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agent_bridge import elevated
+    from agent_bridge.acp_connect import ACP_CONNECT_TOKEN_ENV
+
+    secret = "relay-secret-7f3a"
+    monkeypatch.setattr(elevated, "is_process_elevated", lambda: False)
+    monkeypatch.setattr(elevated, "ensure_running", lambda **_: secret)
+    monkeypatch.setattr(elevated, "discovered_port", lambda **_: 59051)
+    persisted = [sys.executable, "-m", "agent_bridge", "acp-connect",
+                 "ws://127.0.0.1:50000/acp/worker", "--token", "stale-token", "--stdio"]
+    target = SpawnTarget(type="command", spawn_command=persisted, elevated=True)
+
+    with caplog.at_level(logging.DEBUG, logger="agent-bridge"):
+        launch = await prepare_hosted_launch(target)
+
+    assert launch.argv[-3:] == ["acp-connect", "ws://127.0.0.1:59051/acp/worker", "--stdio"]
+    assert not any(secret in arg or "stale-token" in arg for arg in launch.argv)
+    assert launch.env[ACP_CONNECT_TOKEN_ENV] == secret
+    assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unknown_target_shape_fails_loud(admitted: list[SpawnTarget]) -> None:
+    with pytest.raises(RuntimeError, match="no Session Host transport"):
+        await prepare_hosted_launch(SpawnTarget(type="mystery"))
+    with pytest.raises(ValueError, match="Remote ACP"):
+        await prepare_hosted_launch(SpawnTarget(type="remote-acp"))
+    assert admitted == []
+
+
+@pytest.mark.asyncio
+async def test_ssh_target_is_refused_until_its_hosted_plan_lands(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.connect import ConnectError, ConnectStage, ConnectTracker
+
+    monkeypatch.setattr("agent_bridge.transport.prepare_ssh_launch", AsyncMock(side_effect=AssertionError))
+    monkeypatch.setattr("agent_bridge.transport.spawn_ssh", AsyncMock(side_effect=AssertionError))
+    events: list[dict[str, Any]] = []
+    tracker = ConnectTracker(lambda _e, d: events.append(d))
+
+    with pytest.raises(ConnectError) as ei:
+        await prepare_hosted_launch(SpawnTarget(type="ssh", host="mesh-host"), tracker=tracker)
+
+    assert ei.value.stage is ConnectStage.SSH_TO_TARGET and ei.value.retryable is False
+    assert "mesh-host" in str(ei.value)
+    assert any(d["status"] == "failed" and d["retryable"] is False for d in events)
+    assert admitted == []
+
+
+_CODESPACE_COMMAND = ["agent-codespaces", "ssh", "cs-one", "--stdio", "--remote-cmd", "copilot --acp"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [
+    SpawnTarget(type="command", spawn_command=["venue", "exec"], container={"name": "box"}),
+    SpawnTarget(type="command", spawn_command=["venue", "exec"], codespace={"name": "cs-one"}),
+    SpawnTarget(type="command", spawn_command=list(_CODESPACE_COMMAND)),
+], ids=["container", "codespace-metadata", "codespace-command"])
+async def test_far_side_venue_transport_is_never_hosted_locally(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, target: SpawnTarget,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.transport.prepare_command_launch", AsyncMock(side_effect=AssertionError),
+    )
+    with pytest.raises(RuntimeError, match="far-side Session Host"):
+        await prepare_hosted_launch(target)
+    assert admitted == []
+
+
+# ---------------------------------------------------------------------------
+# The child-exit callback surfaces a hosted child's stderr tail
+# ---------------------------------------------------------------------------
+
+
+def test_child_exit_handler_surfaces_the_stderr_tail_once(tmp_path: Path) -> None:
+    log_file = tmp_path / "child.log"
+    log_file.write_text("first line\nssh: connect to host mesh-host: refused\n")
+    client = SimpleNamespace(_connection_loss_error="Session Host child exited (code=255)")
+    exits: list[int] = []
+    client.mark_host_child_exited = exits.append
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    handler = child_exit_handler(client, str(log_file), lambda e, d: events.append((e, d)))
+    handler(255)
+    handler(255)
+
+    assert exits == [255, 255]
+    assert [d["text"] for e, d in events if e == "acp_child_log"] == [
+        "first line", "ssh: connect to host mesh-host: refused",
+    ]
+    assert client._connection_loss_error.endswith("ssh: connect to host mesh-host: refused")
+    # Without a log the client's own callback is used unchanged.
+    assert child_exit_handler(client, None) == client.mark_host_child_exited
+
+
+# ---------------------------------------------------------------------------
+# End to end: a real local Session Host hosting a command transport child
+# ---------------------------------------------------------------------------
+
+
+_FAKE_TRANSPORT_SRC = (
+    "import asyncio, json, os, sys, time, acp\n"
+    "from acp.schema import InitializeResponse, NewSessionResponse, AgentCapabilities\n"
+    "mode = sys.argv[1]\n"
+    "with open(sys.argv[2], 'w') as fh:\n"
+    "    json.dump({k: os.environ.get(k) for k in\n"
+    "               ('AGENT_BRIDGE_SESSION_ID', 'HOSTED_MARK', 'VIRTUAL_ENV')}, fh)\n"
+    "print('transport stderr: ' + mode, file=sys.stderr, flush=True)\n"
+    "if mode == 'exit':\n"
+    "    time.sleep(0.2)\n"
+    "    sys.exit(3)\n"
+    "if mode == 'stall':\n"
+    "    time.sleep(60)\n"
+    "class Agent:\n"
+    "    async def initialize(self, protocol_version, **kw):\n"
+    "        return InitializeResponse(protocol_version=protocol_version, agent_capabilities=AgentCapabilities())\n"
+    "    async def new_session(self, cwd, **kw):\n"
+    "        return NewSessionResponse(session_id='hosted-command-sess')\n"
+    "    def __getattr__(self, name):\n"
+    "        if name.startswith('_') or name == 'on_connect':\n"
+    "            raise AttributeError(name)\n"
+    "        async def _noop(*a, **k):\n"
+    "            return None\n"
+    "        return _noop\n"
+    "asyncio.run(acp.run_agent(Agent()))\n"
+)
+
+
+def _pid_alive(pid: int) -> bool:
+    from agent_bridge.hosted_transport_launch import _process_gone
+
+    return not _process_gone(pid)
+
+
+def _kill(*pids: int | None) -> None:
+    for pid in pids:
+        if not pid:
+            continue
+        with contextlib.suppress(Exception):
+            if sys.platform == "win32":
+                import subprocess
+
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            else:
+                os.kill(pid, signal.SIGKILL)
+
+
+@contextlib.asynccontextmanager
+async def _hosted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Any:
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionManager
+
+    checks: list[SpawnTarget] = []
+
+    async def allow(target: SpawnTarget, **_: Any) -> None:
+        checks.append(target)
+
+    def refuse_local_path(*_: Any, **__: Any) -> None:
+        raise AssertionError("a hosted transport is not a local copilot launch")
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", allow)
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_path_hosting", refuse_local_path)
+    monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", AsyncMock(side_effect=AssertionError))
+    lock_writes = AsyncMock()
+    monkeypatch.setattr("agent_bridge.bridge_lock.write", lock_writes)
+    remembered = MagicMock()
+    monkeypatch.setattr("agent_bridge.privileged_plugins.remember_host_launch", remembered)
+    script = tmp_path / "fake_transport.py"
+    script.write_text(_FAKE_TRANSPORT_SRC)
+    env_file = tmp_path / f"child-env-{mode}.json"
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "bridge-venv"))
+    target = SpawnTarget(
+        type="command", spawn_command=[sys.executable, str(script), mode, str(env_file)],
+        env={"HOSTED_MARK": "1"},
+    )
+    db = Database(tmp_path / "s.db")
+    manager = SessionManager(db, session_host_state_dir=str(tmp_path / "hosts"))
+    session = SimpleNamespace(
+        session_id=f"sid-{mode}", target=target, mcp_servers=[],
+        model_override=None, effort_override=None,
+    )
+    custody = manager._hosted_launch_custody()
+    state = SimpleNamespace(
+        manager=manager, session=session, custody=custody, checks=checks,
+        lock_writes=lock_writes, remembered=remembered, env_file=env_file,
+    )
+    try:
+        yield state
+    finally:
+        spawned = custody.spawned
+        if spawned is not None:
+            _kill(spawned.child_pid, spawned.host_pid)
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_command_transport_runs_as_a_reattachable_host_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _hosted(tmp_path, monkeypatch, "serve") as hosted:
+        client, acp_sid = await asyncio.wait_for(hosted.manager._connect_owned_host(
+            hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+            custody=hosted.custody,
+        ), timeout=30)
+        try:
+            assert acp_sid == "hosted-command-sess"
+            # The policy check ran once, while preparing the launch.
+            assert hosted.checks == [hosted.session.target]
+            child_env = json.loads(hosted.env_file.read_text())
+            assert child_env == {
+                "AGENT_BRIDGE_SESSION_ID": "sid-serve", "HOSTED_MARK": "1", "VIRTUAL_ENV": None,
+            }
+            rec = hosted.manager._host_index.get("sid-serve")
+            assert rec is not None and rec.boundary == "local"
+            assert rec.child_pid == hosted.custody.spawned.child_pid
+            extra = rec.extra or {}
+            assert extra["hosted_transport"] == "command"
+            assert extra["host_process_start"] and extra["child_process_start"]
+            assert Path(extra["stderr_log"]).is_file()
+            # No local copilot evidence or worktree lock describes a transport.
+            hosted.lock_writes.assert_not_called()
+            hosted.remembered.assert_not_called()
+
+            # Detaching leaves the Host and its transport child running.
+            await client.shutdown()
+            await asyncio.sleep(0.2)
+            assert _pid_alive(rec.host_pid) and _pid_alive(rec.child_pid)
+        finally:
+            with contextlib.suppress(Exception):
+                await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_transport_exit_during_startup_reports_its_stderr_and_is_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _hosted(tmp_path, monkeypatch, "exit") as hosted:
+        with pytest.raises(Exception) as ei:
+            await asyncio.wait_for(hosted.manager._connect_owned_host(
+                hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+                custody=hosted.custody,
+            ), timeout=30)
+
+        assert "transport stderr: exit" in str(ei.value)
+        spawned = hosted.custody.spawned
+        assert spawned is not None
+        assert not _pid_alive(spawned.host_pid) and not _pid_alive(spawned.child_pid)
+        assert hosted.manager._host_index.get("sid-exit") is None
+
+
+@pytest.mark.asyncio
+async def test_stalled_transport_timeout_carries_its_stderr_tail_and_is_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.connect import ConnectError
+
+    async with _hosted(tmp_path, monkeypatch, "stall") as hosted:
+        hosted.manager._timeouts.session_start = 3.0
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        with pytest.raises(ConnectError):
+            await asyncio.wait_for(hosted.manager._connect_owned_host(
+                hosted.session, on_acp_event=lambda e, d: events.append((e, d)),
+                permission_callback=None, custody=hosted.custody,
+            ), timeout=30)
+
+        stalls = [d for e, d in events if e == "acp_launch_timeout"]
+        assert len(stalls) == 1 and "transport stderr: stall" in stalls[0]["stderr_tail"]
+        spawned = hosted.custody.spawned
+        assert spawned is not None
+        assert not _pid_alive(spawned.host_pid) and not _pid_alive(spawned.child_pid)
+        assert hosted.manager._host_index.get("sid-stall") is None
+
+
+@pytest.mark.asyncio
+async def test_hosted_launch_carries_its_own_child_and_custody(tmp_path: Path) -> None:
+    from agent_bridge.db import Database
+    from agent_bridge.session_manager import SessionManager
+
+    db = Database(tmp_path / "s.db")
+    try:
+        manager = SessionManager(db, session_host_state_dir=str(tmp_path / "hosts"))
+        with pytest.raises(ValueError, match="carries its own child"):
+            await manager._connect_via_session_host(
+                SpawnTarget(type="command", spawn_command=["provider"]),
+                tracker=None, session_id="sid-mixed", on_acp_event=lambda *_: None,
+                permission_callback=None, mcp_servers=[], spawner=MagicMock(),
+                hosted_launch=HostedLaunch(argv=["provider"]), remote_child_argv=["other"],
+            )
+    finally:
+        db.close()

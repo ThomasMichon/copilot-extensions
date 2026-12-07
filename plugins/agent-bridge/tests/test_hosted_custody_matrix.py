@@ -33,6 +33,7 @@ import pytest
 
 from agent_bridge import hosted_cleanup_pending, hosted_transport_launch
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody, retire_launch, same_launch
+from agent_bridge.session_host.host_index import HostRecord
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 
@@ -220,10 +221,38 @@ def test_an_unlistable_ledger_directory_refuses_every_relaunch(
 
 
 class _Index:
-    def __init__(self, record: Any, *, readable: bool = True) -> None:
-        self.record, self.readable = record, readable
+    def __init__(
+        self, record: Any, *, readable: bool = True, world: _World | None = None,
+        markable: bool = True,
+    ) -> None:
+        self.record, self.readable, self.world, self.markable = record, readable, world, markable
         self.calls: list[bool] = []
         self.threads: list[threading.Thread] = []
+        # Each committed marker, with the Host signals sent before it.
+        self.marks: list[tuple[Any, int]] = []
+
+    def admit(self, session_id: str) -> Any:
+        from agent_bridge.session_host.host_index import HostIndexFenceError
+
+        self.threads.append(threading.current_thread())
+        if not self.readable:
+            raise HostIndexFenceError("read")
+        return self.record
+
+    def fenced_launch(
+        self, session_id: str, expected: Any, *, replacement: Any = None, **_kw: Any,
+    ) -> None:
+        from agent_bridge.session_host.host_index import HostIndexFenceError
+
+        self.threads.append(threading.current_thread())
+        if not self.readable:
+            raise HostIndexFenceError("read")
+        if expected is not self.record:
+            raise HostIndexFenceError("superseded")
+        if not self.markable:
+            raise HostIndexFenceError("lock")
+        self.marks.append((replacement, len(self.world.gated) if self.world else 0))
+        self.record = replacement
 
     def retire_matching(self, session_id: str, matches: Any) -> bool | None:
         self.threads.append(threading.current_thread())
@@ -237,8 +266,8 @@ class _Index:
 
 
 def _record(nonce: str = "launch-1", host_pid: int = _HOST, start: str | None = _HOST_START) -> Any:
-    return SimpleNamespace(
-        session_id="sid-r", boundary="local", nonce=nonce, host_pid=host_pid, child_pid=_CHILD,
+    return HostRecord(
+        session_id="sid-r", port=0, nonce=nonce, host_pid=host_pid, child_pid=_CHILD,
         extra={"hosted_transport": "ssh", "host_process_start": start},
     )
 
@@ -254,37 +283,115 @@ def _custody() -> HostedLaunchCustody:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("record", "readable", "gone", "retired"),
+    ("record", "gone", "retired"),
     [
-        (_record(), True, True, True),
-        (_record(nonce="launch-2"), True, True, False),
-        (_record(start="other-born"), True, True, False),
-        (_record(), False, True, False),
-        (_record(), True, False, None),
+        (_record(), True, True),
+        (_record(nonce="launch-2"), True, False),
+        (_record(start="other-born"), True, False),
+        (_record(), False, None),
     ],
     ids=["same launch", "replacement reusing the Host pid", "Host pid reused",
-         "unreadable index", "launch not confirmed gone"],
+         "launch not confirmed gone"],
 )
 async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
-    world: _World, record: Any, readable: bool, gone: bool, retired: bool | None,
+    world: _World, record: Any, gone: bool, retired: bool | None,
 ) -> None:
     world.host_exits = world.child_exits = gone
-    index = _Index(record, readable=readable)
+    index = _Index(record, world=world)
 
     result = await _custody().reap(cast(Any, SimpleNamespace(_host_index=index)), "sid-r", "test")
 
     assert result is not None and result["reaped"] is gone
     if retired is None:
-        assert index.threads == [] and result["cleanup_pending"] is True
+        assert index.calls == [] and result["cleanup_pending"] is True
     else:
-        assert index.calls == ([retired] if readable else [])
-        assert all(thread is not threading.main_thread() for thread in index.threads)
+        assert index.calls == [retired]
+    assert all(thread is not threading.main_thread() for thread in index.threads)
+
+
+@pytest.mark.asyncio
+async def test_a_matching_record_is_marked_retiring_before_its_host_is_signalled(
+    world: _World,
+) -> None:
+    world.host_exits = world.child_exits = False
+    original = _record()
+    index = _Index(original, world=world)
+    custody = _custody()
+    manager = cast(Any, SimpleNamespace(_host_index=index))
+
+    first = await custody.reap(manager, "sid-r", "test")
+
+    assert first is not None and first["cleanup_pending"] is True
+    assert len(index.marks) == 1
+    marked, signals_before = index.marks[0]
+    assert signals_before == 0 and len(world.gated) == 1
+    assert marked.extra["retiring"] is True and same_launch(marked, "launch-1", _HOST, _HOST_START)
+    assert "retiring" not in original.extra
+
+    # A retry that sends nothing commits nothing; the confirmed exit then
+    # retires the marked record, which still names this launch.
+    world.host_exits = world.child_exits = True
+    second = await custody.reap(manager, "sid-r", "test")
+    assert second is not None and second["reaped"] is True and len(index.marks) == 1
+    assert index.calls == [True] and len(world.gated) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("readable", "markable"), [(False, True), (True, False)],
+    ids=["unreadable index", "marker not committed"],
+)
+async def test_no_signal_is_sent_until_the_retiring_marker_commits(
+    world: _World, readable: bool, markable: bool,
+) -> None:
+    index = _Index(_record(), readable=readable, markable=markable, world=world)
+    custody = _custody()
+    manager = cast(Any, SimpleNamespace(_host_index=index))
+
+    first = await custody.reap(manager, "sid-r", "test")
+
+    # Nothing is signalled, and the launch is held durably for the retry.
+    assert world.gated == [] and world.raw_kills == [] and index.marks == []
+    assert first is not None and first["reaped"] is False and first["cleanup_pending"] is True
+    assert first["index_pending"] is True and custody.reaped is None
+    assert hosted_cleanup_pending._path("sid-r", "launch-1").exists()
+    with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+        hosted_cleanup_pending.require_settled("sid-r")
+
+    # Once the marker commits, the retry signals the Host.
+    index.readable = index.markable = True
+    second = await custody.reap(manager, "sid-r", "test")
+    assert len(index.marks) == 1 and index.marks[0][1] == 0 and len(world.gated) == 1
+    assert second is not None and second["reaped"] is True and custody.reaped is second
+
+
+@pytest.mark.asyncio
+async def test_a_record_replaced_before_the_marker_commits_is_left_to_its_launch(
+    world: _World,
+) -> None:
+    index = _Index(_record(), world=world)
+    replacement = _record(nonce="launch-2")
+    admit = index.admit
+
+    def admit_then_replace(session_id: str) -> Any:
+        current = admit(session_id)
+        index.record = replacement  # Another launch is indexed before the fence.
+        return current
+
+    index.admit = admit_then_replace  # type: ignore[method-assign]
+
+    result = await _custody().reap(cast(Any, SimpleNamespace(_host_index=index)), "sid-r", "test")
+
+    # The re-read no longer names this launch: it is signalled, unmarked, and
+    # the replacement's record stays.
+    assert index.marks == [] and index.record is replacement and len(world.gated) == 1
+    assert result is not None and result["reaped"] is True and index.calls == [False]
 
 
 @pytest.mark.asyncio
 async def test_an_unfinished_reap_is_retried_without_a_second_stop_signal(world: _World) -> None:
     world.host_exits = world.child_exits = False
-    index = _Index(_record(), readable=False)
+    index = _Index(_record(), world=world)
     manager = cast(Any, SimpleNamespace(_host_index=index))
     custody = _custody()
     closed: list[bool] = []
@@ -298,8 +405,10 @@ async def test_an_unfinished_reap_is_retried_without_a_second_stop_signal(world:
     assert first is not None and first["cleanup_pending"] is True and custody.cleanup_pending
     assert custody.reaped is None and len(world.gated) == 1
 
-    # The members exit after the grace; a retry only re-observes them.
+    # The members exit after the grace; a retry only re-observes them, and
+    # the index becomes unreadable before the record can be retired.
     world.host_exits = world.child_exits = True
+    index.readable = False
     second = await custody.reap(manager, "sid-r", "test")
     assert second is not None and second["reaped"] is True and "cleanup_pending" not in second
     assert second["index_pending"] is True and custody.reaped is None

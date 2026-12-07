@@ -23,10 +23,11 @@ Custody model (see ``docs/architecture.md``, "Hosted transport custody"):
   Host, or pending (unknown, failed, refused, unreadable). Only confirmed-gone
   retires anything.
 * **Write-ahead obligation.** A launch's members are held in the durable
-  cleanup ledger before the signal; the Host's index record is retired only
-  once the whole launch is gone, matched by launch nonce plus pinned token,
-  off the event loop. A launch that cannot be confirmed stays held and its
-  session's relaunch is refused.
+  cleanup ledger, and an index record still naming the launch is marked
+  ``retiring``, before the signal; no signal is sent while that marker cannot
+  be committed. The record is retired only once the whole launch is gone,
+  matched by launch nonce plus pinned token, off the event loop. A launch
+  that cannot be confirmed stays held and its session's relaunch is refused.
 * **Shielded launch.** A launch completes and is retained even when its caller
   is cancelled, so a cancelled start never orphans a Host.
 """
@@ -41,7 +42,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from agent_remote_driver.session_host.child_io import (
@@ -258,7 +259,7 @@ class HostedRetirement:
 def retire_launch(
     session_id: str, nonce: str, *, host: tuple[int, str | None],
     child: tuple[int, str | None], group_leader: bool = False, elevated: bool = False,
-    earlier_stop: str | None = None,
+    earlier_stop: str | None = None, grace: float | None = None, signal: bool = True,
 ) -> HostedRetirement:
     """Stop one hosted launch through its Host and confirm what is gone.
 
@@ -273,7 +274,10 @@ def retire_launch(
     ``earlier_stop`` is the outcome of a previous attempt's Host signal. A
     retry after ``"signalled"`` or ``"refused"`` only re-observes the
     members and sends nothing; only a signal that ``"failed"`` (none was
-    delivered) is attempted again.
+    delivered) is attempted again. ``grace`` overrides the exit grace (``0``
+    observes the members once without waiting). ``signal=False`` -- the
+    caller could not commit its retiring marker first -- holds and observes
+    the members once but sends nothing, so a later attempt signals.
     """
     (host_pid, host_start), (child_pid, child_start) = host, child
     group = host_pid if group_leader and host_start else 0
@@ -307,9 +311,12 @@ def retire_launch(
         outcome = "gone"
     elif earlier_stop in {"signalled", "refused"}:
         outcome = earlier_stop
+    elif not signal:
+        outcome = "deferred"
     else:
         outcome = signal_pinned(host_pid, host_start)
-    grace = ELEVATED_EXIT_GRACE_S if elevated else _REAP_GRACE_S
+    if grace is None:
+        grace = 0.0 if outcome == "deferred" else ELEVATED_EXIT_GRACE_S if elevated else _REAP_GRACE_S
     deadline = time.monotonic() + grace
     members = statuses()
     while "pending" in members.values() and time.monotonic() < deadline:
@@ -386,19 +393,20 @@ def _record_identity(rec: Any) -> tuple[tuple[int, str | None], tuple[int, str |
     )
 
 
-def retire_hosted_record(rec: Any) -> HostedRetirement:
+def retire_hosted_record(rec: Any, *, grace: float | None = None) -> HostedRetirement:
     """Retire a hosted transport record's launch by its retained identities.
 
     Uses the creation-pinned tokens and launch nonce the record carries. The
     index record itself is the caller's, and may be retired only when the
     result is :attr:`HostedRetirement.gone` (see :func:`retire_index_record`
-    and :func:`same_launch`). Blocking: call it off the event loop.
+    and :func:`same_launch`). ``grace`` is passed to :func:`retire_launch`.
+    Blocking: call it off the event loop.
     """
     host, child, group_leader = _record_identity(rec)
     extra = getattr(rec, "extra", None) or {}
     return retire_launch(
         rec.session_id, str(getattr(rec, "nonce", "") or ""), host=host, child=child,
-        group_leader=group_leader, elevated=extra.get("elevated") is True,
+        group_leader=group_leader, elevated=extra.get("elevated") is True, grace=grace,
     )
 
 
@@ -429,6 +437,48 @@ def wait_gone(pids: list[int], timeout: float, starts: Mapping[int, str | None] 
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)
+
+
+def mark_index_retiring(index: Any, session_id: str, matches: Callable[[Any], bool]) -> bool:
+    """Commit a ``retiring`` marker on this launch's Host record before a signal.
+
+    The write-ahead step of stopping a launch: a strict read under the index's
+    cross-process lock, then the launch fence rewrites a record that still
+    matches this launch with ``extra["retiring"]``, so a restarted bridge
+    finishes the retirement instead of reattaching a Host being stopped.
+    Returns ``True`` when a signal may be sent: there is no index, no record
+    names this launch (its durable cleanup hold is then the only intent), or
+    the marker is committed. Returns ``False`` when the index cannot be read
+    or the marker cannot be committed; the caller then sends nothing.
+    Blocking (index lock, disk): run it off the event loop.
+    """
+    if index is None:
+        return True
+    from .session_host.host_index import HostIndexFenceError
+
+    for attempt in range(2):
+        try:
+            current = index.admit(session_id)
+            if current is None or not matches(current):
+                return True
+            extra = dict(current.extra or {})
+            if extra.get("retiring") is True:
+                return True
+            extra["retiring"] = True
+            index.fenced_launch(session_id, current, replacement=replace(current, extra=extra))
+            return True
+        except HostIndexFenceError as exc:
+            if exc.reason == "superseded" and attempt == 0:
+                continue  # Re-read: a record that no longer names this launch needs no marker.
+            failure: object = exc.reason
+        except Exception as exc:
+            failure = exc
+        log.warning(
+            "Could not mark session %s's Host record retiring (%s); its Host is not signalled yet",
+            session_id, failure,
+        )
+        return False
+    return False
 
 
 def retire_index_record(index: Any, session_id: str, matches: Callable[[Any], bool]) -> bool | None:
@@ -533,7 +583,14 @@ class HostedLaunchCustody(LocalSpawner):
         record settled) is cached. An unfinished one is returned uncached, so
         a later call re-observes the members and retries the conditional
         index retirement -- without signalling the Host again once it was
-        signalled. The session's bridge lock is never removed here: a marker
+        signalled. Before any signal, an index record still naming this
+        launch is marked ``retiring`` (:func:`mark_index_retiring`); while
+        that cannot be committed nothing is signalled and the result reports
+        ``index_pending``: a later call retries, and meanwhile the durable
+        hold refuses the session's relaunch until every member is seen to
+        exit (the closed frontend leaves the Host to its own
+        unexpected-disconnect reap). The session's bridge lock is never
+        removed here: a marker
         is keyed by session, not launch, so removing it could delete a
         replacement launch's live marker; a dead launch's marker is already
         ignored by its readers.
@@ -548,21 +605,28 @@ class HostedLaunchCustody(LocalSpawner):
             session_id, spawned.host_pid, spawned.child_pid, reason,
         )
         host_start, child_start, group_leader = pinned_identities(spawned)
+        index = getattr(manager, "_host_index", None)
+
+        def matches(record: Any) -> bool:
+            return same_launch(record, spawned.nonce, spawned.host_pid, host_start)
+
         retired = self._retired
+        marked = True
         if retired is None or not retired.gone:
+            earlier = _stop_outcome(retired)
+            if earlier in {None, "failed"}:
+                # A signal may be sent: commit the retiring marker first.
+                marked = await asyncio.to_thread(mark_index_retiring, index, session_id, matches)
             retired = await asyncio.to_thread(
                 retire_launch, session_id, spawned.nonce,
                 host=(spawned.host_pid, host_start), child=(spawned.child_pid, child_start),
                 group_leader=group_leader, elevated=self.elevated,
-                earlier_stop=_stop_outcome(self._retired),
+                earlier_stop=earlier, signal=marked,
             )
             self._retired = retired
         settled: bool | None = None
         if retired.gone:
-            settled = await asyncio.to_thread(
-                retire_index_record, getattr(manager, "_host_index", None), session_id,
-                lambda record: same_launch(record, spawned.nonce, spawned.host_pid, host_start),
-            )
+            settled = await asyncio.to_thread(retire_index_record, index, session_id, matches)
         if not self._closed:
             self._closed = True
             with contextlib.suppress(Exception):
@@ -570,7 +634,7 @@ class HostedLaunchCustody(LocalSpawner):
         result = {
             "pid": spawned.child_pid, "host_pid": spawned.host_pid, "reaped": retired.gone,
             **({} if retired.gone else {"cleanup_pending": True, "members": dict(retired.members)}),
-            **({"index_pending": True} if settled is False else {}),
+            **({"index_pending": True} if (settled is False if retired.gone else not marked) else {}),
             **({"signal_failed": retired.failed} if retired.failed else {}),
             **({"identity_refused": retired.refused} if retired.refused else {}),
         }

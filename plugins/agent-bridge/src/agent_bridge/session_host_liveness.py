@@ -251,8 +251,9 @@ class _HostLivenessMixin:
         start in between; the reap's commit-time compare-and-set fences other
         bridges. Only the launch identity is compared: this bridge claiming
         the record rewrites its ownership, not its launch. The local exit
-        wait blocks the loop for at most 0.5 s. Returns whether the reap was
-        admitted.
+        wait blocks the loop for at most 0.5 s; a hosted transport's Host stop
+        is observed once without waiting, and a slower stop is confirmed by
+        the next pass. Returns whether the reap was admitted.
         """
         self = cast("SessionManager", self)
         from .session_host.host_index import launch_identity

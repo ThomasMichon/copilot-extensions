@@ -1254,12 +1254,32 @@ client, a command target or an elevated relay) under one model:
 - **Write-ahead obligation.** A per-launch cleanup-pending entry, keyed by
   session and launch nonce, is written under an inter-process lease before any
   signal. Relaunch is refused while an entry is unsettled; an unreadable or
-  busy ledger counts as unsettled.
+  busy ledger counts as unsettled. A failed launch's reap also marks an index
+  record that still names the launch `retiring` through the launch fence
+  before signalling. If that marker cannot be committed (unreadable index, busy
+  lock or superseded record), nothing is signalled and the launch stays held
+  for a retry.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.
 - **Cancellation.** A cancelled spawn keeps awaiting the launch until its result
   is retained, so a retained Host can always be reaped.
+- **Index reaps use the same stop.** Every teardown that reaps an indexed
+  hosted launch through the launch fence (end, idle reap, recovery, monitoring,
+  reattach and the liveness settle) uses this owner stop, never the pinned
+  `SIGKILL` used for other local launches. The `retiring` marker keeps the
+  record until every member is confirmed gone. A launch-bound reap waits the
+  exit grace in its worker thread. A reap on the event loop (a background
+  pass), or a retry that re-sends the one `SIGTERM` (which a stopping Host
+  ignores), observes once without the grace; the next pass confirms a slower
+  stop.
+- **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
+  environment and working directory (plain, sudo-wrapped or the elevated
+  relay) without spawning it. It refuses shapes it cannot host: remote ACP
+  endpoints, far-side venues, SSH targets until their hosted auth-hook plan
+  exists, and unknown target types. The child runs under this custody, with
+  `AGENT_BRIDGE_SESSION_ID` in its environment. Start and resume do not route
+  through it yet.
 
 Residual limits: a descendant that leaves the Host's process group, or breaks
 away from the Windows job, is invisible to the owner stop; a Host built before
@@ -1342,6 +1362,11 @@ with five rules:
    (`asyncio.run`) cannot make it look finished while its thread still runs.
    A background pass's reap waits on the event loop instead (at most 0.5 s,
    typically one 20 ms poll), so its busy check stays atomic with the reap.
+   A hosted transport is stopped only through its Host (see "Hosted transport
+   custody") and writes no bridge lock. A launch-bound operation waits up to
+   the Host's exit grace in its worker thread; a background pass, or a retry
+   of a `retiring` record, observes the Host stop once without waiting and
+   leaves a slower stop to the next pass.
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
    session id alone. A background far-side reap settles them after confirmed

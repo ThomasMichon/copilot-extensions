@@ -35,13 +35,16 @@ makes that interleaving impossible:
    lattice bridge-lock: a stale lock is retained, readers prove its liveness
    by its pid and start time, and a later write replaces it, so no removal
    can race a replacement's lock. A local process is signalled only while
-   its pid still carries the recorded start-time token. A process whose
+   its pid still carries the recorded start-time token, and a hosted
+   transport's child only through its Host. A process whose
    identity cannot be observed is never signalled blind and never counted
    as exited: exit is proven only by an OS-level liveness check bound to the
    recorded token (a pidfd or Windows process handle, or ``kill(pid, 0)``
    elsewhere), so "cannot observe" means alive or unknown. A legacy pid
    without a token is signalled as before and must likewise be proven gone.
-   The signal and exit wait block (at most 0.5 s). A launch-bound operation
+   The signal and exit wait block (at most 0.5 s; a hosted transport's Host
+   stop at most its exit grace, observed once without waiting by a background
+   pass). A launch-bound operation
    runs them in a worker thread through :meth:`_reap_launch` while it keeps
    holding the session's launch lock, so other sessions' work continues on
    the event loop; a cancelled operation keeps the lock until that worker
@@ -85,6 +88,7 @@ from dataclasses import is_dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
 from .session_host_recovery_outcomes import capture_launch_handles
 from .session_manager import RemoteHostRecoveryPendingError, log
 
@@ -349,11 +353,12 @@ class _SessionHostLaunchFenceMixin:
 
         A **local** launch follows the durable-intent order: commit a
         ``retiring`` marker -- or re-admit an already-marked record against
-        the fresh index -- (a failure here changes nothing), kill the child
-        then the host -- each only while its pid still carries the recorded
-        start-time token -- and retire the record once both have exited. The
-        exit wait blocks for at most 0.5 s; an async launch-bound caller uses
-        :meth:`_reap_launch` to keep it off the event loop. A failure after
+        the fresh index -- (a failure here changes nothing), stop the launch
+        (:func:`_stop_local_launch`) and retire the record once every process
+        is confirmed gone. A pinned kill waits at most 0.5 s for exit, a
+        hosted transport's Host stop at most its exit grace, or not at all on
+        an event loop thread. An async launch-bound caller uses
+        :meth:`_reap_launch` to keep the wait off the event loop. A failure after
         signalling raises with ``signalled`` set and leaves the marked record
         as the cleanup obligation. A **remote** launch's pids live on the far
         side: its record is retired with the captured
@@ -392,7 +397,7 @@ class _SessionHostLaunchFenceMixin:
             self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
         else:
             self._fence_launch(sid, rec, allow_absent=True)
-        if not _kill_pinned(_pins(rec)):
+        if not _stop_local_launch(rec):
             log.warning("Session Host processes for %s did not exit; keeping the "
                         "retiring record as a cleanup obligation", sid)
             raise LaunchFencePendingError(sid, "exit", signalled=True)
@@ -523,6 +528,38 @@ class _SessionHostLaunchFenceMixin:
                 f"{kind} Session Host reap is inconclusive; "
                 f"retained session {sid} and target ownership"
             )
+
+
+def _stop_local_launch(rec: Any) -> bool:
+    """Stop a local launch; whether every one of its processes is confirmed gone.
+
+    A hosted SSH/command transport is stopped through its Session Host: the
+    one identity-bound SIGTERM :func:`retire_hosted_record` sends makes the
+    Host stop the child tree it owns, which may run as another user (a sudo
+    child the bridge cannot signal), and each member is confirmed by its
+    creation pin; nothing is force-killed. A retry -- the record already
+    marked ``retiring`` -- re-sends that signal, which a stopping Host
+    ignores, and observes once without the exit grace, so a heartbeat that
+    re-checks a slow stop does not wait on it. A stop requested on an event
+    loop thread (a background pass reaping synchronously) likewise observes
+    once, so the loop never blocks for the grace; a later pass confirms a
+    slower stop. Any other local launch has its
+    child then host force-killed, each only while its pid still carries the
+    recorded start-time token.
+    """
+    if is_hosted_transport(rec):
+        quick = is_retiring(rec) or _on_event_loop()
+        return retire_hosted_record(rec, grace=0.0 if quick else None).gone
+    return _kill_pinned(_pins(rec))
+
+
+def _on_event_loop() -> bool:
+    """Whether the caller runs on a thread with a running event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _pins(rec: Any) -> list[tuple[int, str | None]]:

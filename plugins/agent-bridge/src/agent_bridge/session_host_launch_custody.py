@@ -5,11 +5,17 @@ from __future__ import annotations
 import contextlib
 import os
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
 
 
 class _SessionHostLaunchCustodyMixin:
-    def _register_host_launch(self, spawned: Any, session_id: str) -> Any:
+    def _register_host_launch(
+        self, spawned: Any, session_id: str, extra: dict[str, Any] | None = None,
+    ) -> Any:
+        self = cast("SessionManager", self)
         from . import __version__
         from .session_host.host_index import HostRecord
         from zdd.diagnostics import process_start_time
@@ -35,6 +41,8 @@ class _SessionHostLaunchCustodyMixin:
                         "host_process_start": process_start_time(spawned.host_pid),
                         "child_process_start": process_start_time(spawned.child_pid),
                     } if spawned.boundary == "local" else {}),
+                    # A hosted transport's pinned identities and stderr log.
+                    **(extra or {}),
                 },
             )
             self._host_index.register(record)
@@ -51,6 +59,7 @@ class _SessionHostLaunchCustodyMixin:
         result: dict[str, Any] | None,
     ) -> bool:
         """Reap a failed Host launch and remove every local holder."""
+        self = cast("SessionManager", self)
         with contextlib.suppress(Exception):
             await sock.terminate()
         with contextlib.suppress(Exception):
