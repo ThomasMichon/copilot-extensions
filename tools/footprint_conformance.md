@@ -36,7 +36,10 @@ runs independently: its own `run` process, work root, fixture profile and
 `--timeout 1800` deadline, its own receipt and console log. One failing
 application does not stop the rest of the shard; the job exits with the worst
 verdict (failed over incomplete over passed), except that a hosted runner's
-missing governed feed is neutral (see "Hosted-runner prerequisites").
+missing governed feed for a Main source that predates the public-runner
+toolchain option is neutral (see "Hosted-runner prerequisites"). When a shard
+fails, the job also prints the tail of every log its applications wrote inside
+the disposable fixture, where a daemon's own startup failure is recorded.
 
 In Main mode the harness driver comes from the checked-out workflow commit,
 while the composed bytes come from the single source commit recorded by every
@@ -126,8 +129,12 @@ layers four protections.
    (`copilot-extensions/build-python-artifacts` under
    `LOCALAPPDATA` or `XDG_STATE_HOME`).
    Afterwards any difference fails the run, and a tolerated difference still
-   fails when it names the run's work root. Attribution scans each changed
-   file's complete content in bounded chunks, overlapping by the longest
+   fails when it names the run's work root. Only definitions of the
+   operating system's own Scheduled Tasks (under `\Microsoft\Windows\`), which
+   Windows servicing rewrites at any time, are always tolerated on those
+   terms. A new top-level home directory is reported with a bounded listing
+   of what it holds, so the receipt names the writer. Attribution scans each
+   changed file's complete content in bounded chunks, overlapping by the longest
    work-root form, so a mention anywhere in a large log is found;
    daemon-instance records are judged by their decoded field values, not
    their base64 encoding. An unreadable surface, an interrupted registry
@@ -189,21 +196,55 @@ The harness checks both before composing and refuses the step (`produce
 skipped: environment prerequisites missing`, verdict incomplete, exit `2`)
 when either is missing, instead of failing deep inside the producer:
 
-- **A governed package feed.** The producer resolves only from a non-public
-  HTTPS default index and refuses public PyPI by design. GitHub-hosted runners
-  have no such feed and the workflow admits no feed secret, so there
-  `produce` is refused. When that is the only thing that stopped an
-  application (`feed-gap --receipt <receipt>` exits `0`) and the runner is
-  GitHub-hosted, the workflow records it as neutral with the notice
-  `incomplete: no governed feed on hosted runner` instead of failing the
-  job; every other incomplete or failed verdict still fails it. The CLI
-  itself still exits `2`. `--footprint` with an already prepared footprint
-  needs no feed.
+- **A build-toolchain source.** By default the producer resolves its build
+  toolchain only from a non-public HTTPS governed default index and refuses
+  public PyPI by design; the harness checks for that feed first. GitHub-hosted
+  runners have no such feed and the workflow admits no feed secret, so there
+  the workflow passes `--toolchain-source seasoned-public`: the producer then
+  resolves its build toolchain from public PyPI releases at least 7 days old
+  (`tools/public_toolchain_source.py`), the same sanctioned policy the
+  promotion pipeline's frozen candidate uses on public runners, and never
+  falls back to a feed. Third-party runtime dependencies of the composed
+  applications resolve the same seasoned way, from public PyPI, because the
+  runner configures no other default index. With that toolchain the producer
+  needs no feed credentials, so its uv auth directory is private to the work
+  root instead of the captured real one (uv locks its credentials store even
+  to read it). That option is honoured only on
+  a disposable GitHub-hosted runner (`GITHUB_ACTIONS=true` and
+  `RUNNER_ENVIRONMENT=github-hosted`): both the harness and
+  `bootstrap_manager_release.py` refuse it anywhere else, so a managed machine
+  stays governed and fails closed without its feed. Promoted Main sources that
+  predate the option keep the governed policy, and the produce step's detail
+  (passed or refused) records that fallback. When the missing governed feed
+  is then the only thing that stopped an application (`feed-gap --receipt
+  <receipt>` exits `0`) and the runner is GitHub-hosted, the workflow records
+  it as neutral with the notice `incomplete: no governed feed on hosted
+  runner` instead of failing the job; every other incomplete or failed verdict
+  still fails it. The CLI itself still exits `2`. `--footprint` with an
+  already prepared footprint needs no feed. `local_install_source.py
+  --prepare-applications` keeps its governed-only refusal; the harness does
+  not use it.
 - **A privately owned work root.** Every ancestor of `--work-root` must be
   owned by the current user or the system and grant no write, delete or
   ownership rights to other principals. On Windows runners the workflow
   therefore places the work root under the runner user's `LOCALAPPDATA`
   rather than the shared `RUNNER_TEMP` drive.
+
+Staging also downloads the harness interpreter's exact version as a
+uv-managed Python. Linux runners provide a recent source-built 3.11 release
+that older uv download catalogs lack, so the workflow pins a uv release that
+can download it.
+
+On Linux a workflow step runs inside a system unit, so a resident such as the
+Manager's daemon is launched in its own `systemd-run --user` scope, which
+needs the user's service manager. The fixture's private `XDG_RUNTIME_DIR`
+has none, so on a disposable host only the harness binds the existing
+manager's bus into the fixture the way the native-application test lane does
+(`plugin_test_lifecycle.py`); the transient scope is collected when the
+resident ends. The Linux job starts the runner user's manager
+(`user@<uid>.service`) when it is not already active and stops only a manager
+it started. Without that manager `plan` fails with an explicit message rather
+than the resident timing out at `activate`.
 
 `--summary <file>` appends the verdict and every failed or refused step to a
 Markdown file; the workflow points it at `$GITHUB_STEP_SUMMARY`.

@@ -186,6 +186,8 @@ _FEED_REFUSAL = f"{conformance.PRODUCE_PREREQUISITES}: {producer.NO_GOVERNED_FEE
     ("refused", "detail", "later_failure", "unsettled", "neutral"),
     [
         ("produce", _FEED_REFUSAL, False, 0, True),
+        ("produce", f"{_FEED_REFUSAL} toolchain=governed ({'c' * 12} predates --toolchain-source)", False, 0, True),
+        ("produce", f"{_FEED_REFUSAL} toolchain=governed (any reason)", False, 0, False),
         ("produce", f"{_FEED_REFUSAL}; work root or an ancestor is not privately owned", False, 0, False),
         ("produce", f"{conformance.PRODUCE_PREREQUISITES}: work root is not privately owned", False, 0, False),
         ("produce", _FEED_REFUSAL, True, 0, False),
@@ -333,6 +335,65 @@ def test_scheduled_task_definitions_detect_disabled_and_retriggered_tasks() -> N
         guard.task_definitions('<Tasks><Task version="1.2"></Task></Tasks>')
 
 
+def test_an_xml_escaped_run_path_in_a_servicing_task_is_still_attributed(tmp_path: Path) -> None:
+    root = tmp_path / "A & B's" / "run"
+    escaped = str(root).replace("&", "&amp;").replace("'", "&apos;")
+    change = guard.Change("scheduled-tasks", "\\Microsoft\\Windows\\Escaped", "added", f"<Command>{escaped}\\x</Command>")
+
+    result = guard.evaluate([change], allow=conformance.OS_NOISE, isolation_root=root)
+
+    assert result.violations == [change] and not result.tolerated
+
+
+def test_the_added_directory_listing_reads_a_bounded_number_of_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    big = tmp_path / "big"
+    big.mkdir()
+    for index in range(50):
+        (big / f"f{index:02}").write_text("", encoding="utf-8")
+    consumed = []
+    real_scandir = os.scandir
+
+    class Counting:
+        def __init__(self, path: Path) -> None:
+            self.inner = real_scandir(path)
+
+        def __enter__(self) -> Counting:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.inner.close()
+
+        def __iter__(self) -> Counting:
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            entry = next(self.inner)
+            consumed.append(entry.name)
+            return entry
+
+    monkeypatch.setattr(os, "scandir", Counting)
+
+    assert len(guard.directory_sample(big, limit=5)) == 5
+    assert len(consumed) == 5
+
+
+def test_a_directory_added_to_the_real_home_is_reported_with_what_it_holds(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    profile = guard.RealProfile(home=home, daemon_registry=tmp_path / "registry", environment={})
+    isolation = guard.IsolationGuard(profile, providers={"home": profile.providers()["home"]})
+    isolation.start()
+    (home / ".local" / "share" / "tool").mkdir(parents=True)
+    (home / ".local" / "share" / "tool" / "state.db").write_text("x", encoding="utf-8")
+
+    result = isolation.finish(allow=[], isolation_root=tmp_path / "run")
+
+    assert [change.label for change in result.violations] == ["home/.local"]
+    assert result.as_dict()["contents"] == {"home/.local": ["share/", "share/tool/", "share/tool/state.db"]}
+
+
 def test_global_git_config_writes_to_the_real_profile_are_detected(tmp_path: Path) -> None:
     home, config, inherited = tmp_path / "home", tmp_path / "xdg", tmp_path / "inherited.gitconfig"
     home.mkdir()
@@ -381,6 +442,22 @@ def test_the_fixture_routes_global_git_writes_and_repository_selectors_away_from
     assert Path(env["GIT_CONFIG_GLOBAL"]).is_relative_to(tmp_path / "fixture")
     assert "longpaths = true" in Path(env["GIT_CONFIG_GLOBAL"]).read_text(encoding="utf-8")
     assert not {"GIT_DIR", "GIT_WORK_TREE"} & {name.upper() for name in env}
+
+
+def test_only_a_disposable_host_binds_its_user_manager_for_resident_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import plugin_test_lifecycle
+
+    def no_bus(env: dict[str, str]) -> dict[str, str]:
+        raise ValueError("Native application testing requires an existing user-manager bus.")
+
+    monkeypatch.setattr(plugin_test_lifecycle, "_native_scope_environment", no_bus)
+    env = {"XDG_RUNTIME_DIR": str(tmp_path / "run")}
+
+    assert conformance.native_scope_route(env, tmp_path, disposable=False) is env
+    with pytest.raises(ValueError, match="Start this disposable host's user manager"):
+        conformance.native_scope_route(env, tmp_path, disposable=True)
 
 
 def test_git_and_the_producer_ignore_inherited_repository_selectors(
@@ -467,6 +544,22 @@ def test_the_producer_keeps_feed_auth_and_cache_but_moves_its_state_out_of_the_r
     key.write_bytes(b"k" * 32)
     result = isolation.finish(allow=[], isolation_root=work)
     assert [change.label for change in result.violations] == ["producer-state/provenance-key"]
+
+
+def test_the_public_toolchain_never_reads_or_locks_the_real_uv_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_metadata, calls = _fake_uv(monkeypatch, tmp_path)
+    work = tmp_path / "work"
+    environ = {key: value for key, value in os.environ.items() if key.upper() != "UV_CREDENTIALS_DIR"}
+
+    env = producer.producer_environment(
+        environ, work, cold_cache=True, cwd=tmp_path, run_metadata=run_metadata,
+        toolchain_source="seasoned-public",
+    )
+
+    assert calls == []
+    assert Path(env["UV_CREDENTIALS_DIR"]).is_dir() and Path(env["UV_CREDENTIALS_DIR"]).is_relative_to(work)
 
 
 class _RegistryError(OSError):
@@ -701,6 +794,28 @@ def test_produce_prerequisites_name_a_missing_feed_and_a_shared_work_root(
     assert "not privately owned" in missing[0]
     assert "governed package feed" in missing[1]
 
+    # The public-runner toolchain needs no governed feed; the work root must still be private.
+    consulted.clear()
+    public = producer.produce_prerequisites(work, {}, cwd=clone, toolchain_source="seasoned-public")
+    assert len(public) == 1 and "not privately owned" in public[0]
+    assert consulted == []
+
+
+def test_public_toolchain_source_is_refused_off_github_hosted_runners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "self-hosted")
+    work = tmp_path / "work"
+
+    with pytest.raises(SystemExit, match="only for GitHub-hosted runners"):
+        conformance.main([
+            "run", "--app", "worktree-manager", "--work-root", str(work),
+            "--toolchain-source", "seasoned-public",
+        ])
+    assert not work.exists()
+    assert guard.github_hosted({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"})
+
 
 def test_preexisting_services_must_survive_with_their_identity(tmp_path: Path) -> None:
     before = {
@@ -796,11 +911,56 @@ def test_applications_are_discovered_from_the_resolved_source_not_the_working_tr
     monkeypatch.setattr(conformance, "produce", produce)
     run = SimpleNamespace(
         footprint=None, apps=["agent-x"], work=tmp_path / "work", deadline=0.0, real_env={},
-        args=SimpleNamespace(tree=str(tree), main=False, commit=None, cold_cache=False),
+        args=SimpleNamespace(tree=str(tree), main=False, commit=None, cold_cache=False, toolchain_source="governed"),
     )
 
     conformance.Conformance.produce(run)  # type: ignore[arg-type]
     assert produced == {"source": clone, "components": ["agent-x"]}
+
+
+@pytest.mark.parametrize(("supported", "expected"), [(True, "seasoned-public"), (False, "governed")])
+def test_public_toolchain_reaches_the_producer_only_when_its_source_supports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supported: bool, expected: str,
+) -> None:
+    clone = tmp_path / "work" / "src"
+    (clone / "tools").mkdir(parents=True)
+    option = '"--toolchain-source"' if supported else '"--published-applications"'
+    (clone / "tools" / "bootstrap_manager_release.py").write_text(
+        f"parser.add_argument({option})\n", encoding="utf-8",
+    )
+    (clone / "plugins" / "agent-x").mkdir(parents=True)
+    (clone / "plugins" / "agent-x" / "application-source.json").write_text(
+        json.dumps({"schema": roster.SOURCE_SCHEMA, "name": "agent-x"}), encoding="utf-8",
+    )
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(conformance, "resolve_seeds", lambda *args, **kwargs: producer.Seeds(
+        "c" * 40, "a" * 40, "b" * 40, "d" * 40, True,
+    ))
+    monkeypatch.setattr(conformance, "checkout", lambda *args: clone)
+    monkeypatch.setattr(conformance, "produce_prerequisites", lambda *args, toolchain_source, **kwargs: (
+        seen.update(prerequisites=toolchain_source) or []
+    ))
+    monkeypatch.setattr(conformance, "produce", lambda *args, toolchain_source, **kwargs: (
+        seen.update(producer=toolchain_source) or tmp_path / "footprint"
+    ))
+    run = SimpleNamespace(
+        footprint=None, apps=["agent-x"], work=tmp_path / "work", deadline=0.0, real_env={},
+        args=SimpleNamespace(tree=str(tmp_path), main=True, commit=None, cold_cache=False,
+                             toolchain_source="seasoned-public"),
+    )
+
+    detail = conformance.Conformance.produce(run)  # type: ignore[arg-type]
+    assert seen == {"prerequisites": expected, "producer": expected}
+    assert ("predates --toolchain-source" in detail) is not supported
+
+    monkeypatch.setattr(conformance, "produce_prerequisites", lambda *args, **kwargs: [producer.NO_GOVERNED_FEED])
+    run.footprint = None
+    with pytest.raises(conformance.StepRefused) as refused:
+        conformance.Conformance.produce(run)  # type: ignore[arg-type]
+    receipt = {"verdict": "incomplete", "unsettled_native_cleanup": 0,
+               "steps": [{"name": "produce", "status": "refused", "detail": str(refused.value)}]}
+    assert ("toolchain=governed (cccccccccccc predates" in str(refused.value)) is not supported
+    assert conformance.only_governed_feed_missing(receipt)
 
 
 def test_fixture_endpoints_must_be_new_owned_and_off_global_ports() -> None:

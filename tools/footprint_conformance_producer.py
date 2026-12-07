@@ -90,7 +90,15 @@ def checkout(tree: Path, work: Path, seeds: Seeds) -> Path:
     return clone
 
 
-def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) -> list[str]:
+def supports_toolchain_source(clone: Path) -> bool:
+    """Whether the cloned producer accepts ``--toolchain-source`` (older promoted sources do not)."""
+    producer = clone / "tools" / "bootstrap_manager_release.py"
+    return producer.is_file() and '"--toolchain-source"' in producer.read_text(encoding="utf-8")
+
+
+def produce_prerequisites(
+    work: Path, environ: Mapping[str, str], *, cwd: Path, toolchain_source: str = "governed",
+) -> list[str]:
     """Environment the promotion producer refuses without, found before it spends the budget."""
     from agent_procutil import python_cache_permissions
     from governed_feed_trust import _validated_trusted_index_url
@@ -102,6 +110,8 @@ def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) 
     except (OSError, ValueError) as error:
         missing.append(f"work root or an ancestor is not privately owned ({error}); "
                        "use a --work-root under the current user's profile")
+    if toolchain_source != "governed":
+        return missing
     previous = os.getcwd()
     os.chdir(cwd)  # uv's project configuration is discovered from the producer's cwd
     try:
@@ -142,7 +152,7 @@ def uv_cache_directory(
 
 def producer_environment(
     environ: Mapping[str, str], work: Path, *, cold_cache: bool, cwd: Path,
-    run_metadata: Callable[..., Any] | None = None,
+    run_metadata: Callable[..., Any] | None = None, toolchain_source: str = "governed",
 ) -> dict[str, str]:
     """The producer's environment: feed configuration, auth and Git/gh identity kept, state private.
 
@@ -152,6 +162,10 @@ def producer_environment(
     environment and pinned, so moving those roots neither drops credentials nor warms a
     second cache. ``HOME``/``APPDATA``/``XDG_CONFIG_HOME`` stay real: gh and Git read their
     configuration there, and the isolation guard watches what they could write.
+
+    The seasoned-public toolchain resolves from public PyPI and needs no feed credentials, so
+    its uv auth directory is private too: uv locks its credentials store even to read it, and
+    on a fresh runner that lock would create the store's directories in the real profile.
     """
     import plugin_test_environment
 
@@ -159,7 +173,12 @@ def producer_environment(
     capture_auth: Callable[..., dict[str, str]] = plugin_test_environment.capture_preparation_auth
     run_metadata = run_metadata or _metadata_runner()
     uv = shutil.which("uv", path=environ.get("PATH")) or "uv"
-    pinned = capture_auth(uv, environ, cwd, run_metadata=run_metadata)
+    if toolchain_source == "governed":
+        pinned = capture_auth(uv, environ, cwd, run_metadata=run_metadata)
+    else:
+        credentials = work / "state" / "uv-credentials"
+        credentials.mkdir(parents=True, exist_ok=True)
+        pinned = {"UV_CREDENTIALS_DIR": str(credentials)}
     pinned.update(plugin_test_environment.capture_preparation_netrc(environ))
     pinned["UV_CACHE_DIR"] = (
         str(work / "uv-cache") if cold_cache else uv_cache_directory(uv, environ, cwd, run_metadata=run_metadata)
@@ -180,12 +199,12 @@ def producer_environment(
 
 def produce(
     clone: Path, work: Path, components: Sequence[str], seeds: Seeds, *,
-    deadline: float, cold_cache: bool, environ: Mapping[str, str],
+    deadline: float, cold_cache: bool, environ: Mapping[str, str], toolchain_source: str = "governed",
 ) -> Path:
     """Compose the frozen candidate through the promotion producer, from the private clone."""
     from agent_procutil.owned_process import run_owned
 
-    env = producer_environment(environ, work, cold_cache=cold_cache, cwd=clone)
+    env = producer_environment(environ, work, cold_cache=cold_cache, cwd=clone, toolchain_source=toolchain_source)
     argv = [
         sys.executable, "-I", "-B", "-c", _BOOT, str(clone / "tools" / "bootstrap_manager_release.py"),
         "--checkout", str(clone), "--commit", seeds.commit, "--repository", REPOSITORY,
@@ -194,6 +213,8 @@ def produce(
     ]
     if seeds.published:
         argv.append("--published-applications")
+    if toolchain_source != "governed":
+        argv.extend(["--toolchain-source", toolchain_source])
     result = run_owned(
         argv, timeout=max(1.0, deadline - time.monotonic()), cwd=str(clone), env=env, errors="replace",
     )
