@@ -176,6 +176,57 @@ def test_per_build_key_respects_legacy_per_head_record(setup: tuple[Remediator, 
     assert len(fake.writes) == 1
 
 
+@pytest.mark.parametrize("fail", ["", "evaluation"])
+def test_missing_build_id_fallback_respects_per_build_record(
+        setup: tuple[Remediator, Fake, Path], fail: str) -> None:
+    op, fake, _ = setup
+    fake.policies[0]["context"]["buildId"] = 100
+    fake.fail = fail
+    if fail:
+        with pytest.raises(RuntimeError):
+            op.requeue("12", expected_head=HEAD, reason="expired")
+    else:
+        assert op.requeue("12", expected_head=HEAD, reason="expired")["state"] == "verified"
+        fake.policies[0]["status"] = "rejected"
+    fake.fail = ""
+    # The same expired evaluation is observed again without its build ID.
+    del fake.policies[0]["context"]["buildId"]
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert len(fake.writes) == 1
+
+
+def test_per_build_record_fences_older_ledger_readers(setup: tuple[Remediator, Fake, Path]) -> None:
+    op, fake, root = setup
+    _, target, _ = op.active()
+    ledger = Ledger(target, state_dir=root)
+    seen: list[int] = []
+    native = fake.requeue_evaluation
+    def write(evaluation: str) -> None:
+        seen.append(json.loads(ledger.path.read_text())["version"])
+        native(evaluation)
+    fake.requeue_evaluation = write  # type: ignore[method-assign]
+    fake.fail = "evaluation"
+    with pytest.raises(RuntimeError):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    # Per-head records keep the version older runtimes accept.
+    assert seen == [1]
+    ledger.path.unlink()
+    fake.policies[0]["context"]["buildId"] = 100
+    with pytest.raises(RuntimeError):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    # The per-build reservation is fenced before the PATCH, and its unknown
+    # outcome stays readable by the current runtime.
+    assert seen == [1, 2]
+    data = json.loads(ledger.path.read_text())
+    assert data["version"] == 2
+    assert [row["state"] for row in data["records"].values()] == ["unknown"]
+    fake.fail = ""
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert len(fake.writes) == 2
+
+
 @pytest.mark.parametrize("build", ["100", 0, True])
 def test_invalid_build_identity_fails_without_write(setup: tuple[Remediator, Fake, Path], build: object) -> None:
     op, fake, _ = setup

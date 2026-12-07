@@ -312,10 +312,18 @@ class Remediator:
             # under the per-head key; never issue it a second time.
             if per_build and (ledger.records.get(head_key) or {}).get("evaluation_id") == evaluation:
                 raise RemediationError("Requeue consumed locally; outcome requires read-only reconciliation")
+            # An expiry that lost its build ID falls back to the per-head key.
+            # A per-build reservation for this head, policy and evaluation
+            # (including one with an uncertain outcome) still counts.
+            if reason == "expired" and not per_build and any(
+                    "build_id" in row and row.get("head") == head and row.get("policy") == policy
+                    and row.get("evaluation_id") == evaluation for row in ledger.records.values()):
+                raise RemediationError("Requeue consumed locally; outcome requires read-only reconciliation")
             rows = self.threads()
             if self.marker_threads(rows, marker) or self.marker_threads(rows, legacy):
                 raise RemediationError("Cross-venue requeue marker already exists")
-            ledger.consume(key, digest([selected, reason, evidence]), evaluation_id=evaluation)
+            scope = {"build_id": build, "head": head, "policy": policy} if per_build else {}
+            ledger.consume(key, digest([selected, reason, evidence]), evaluation_id=evaluation, **scope)
             try:
                 if reason == "flaky":
                     posted = self.reader.evidence_thread(evidence + "\n\n" + marker + "\n" + legacy)

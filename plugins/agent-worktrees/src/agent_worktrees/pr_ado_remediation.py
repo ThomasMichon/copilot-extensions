@@ -36,7 +36,7 @@ class Ledger:
             if self.path.exists():
                 try:
                     data = json.loads(self.path.read_text(encoding="utf-8"))
-                    if (not isinstance(data, dict) or data.get("version") != 1
+                    if (not isinstance(data, dict) or data.get("version") not in (1, 2)
                             or data.get("target") != self.target
                             or not isinstance(data.get("records"), dict)):
                         raise ValueError()
@@ -53,8 +53,12 @@ class Ledger:
             yield self
 
     def save(self):
+        # Runtimes that predate per-build requeue records read only version 1
+        # and key expiry per head, so they cannot see a per-build reservation.
+        # Version 2 makes them refuse the ledger instead of requeueing again.
+        version = 2 if any("build_id" in row for row in self.records.values()) else 1
         _atomic_write(self.path, json.dumps({
-            "version": 1, "target": self.target, "records": self.records,
+            "version": version, "target": self.target, "records": self.records,
         }, sort_keys=True))
         with self.path.open("r+b") as stream:
             os.fsync(stream.fileno())
