@@ -1055,6 +1055,51 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
     owner.shutdown()
 
 
+@pytest.mark.parametrize("change", ["other-save", "unverified-exit"])
+def test_refreshing_record_invalidation_is_scoped_to_record_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from agent_worktrees import tracking_save_notifications
+
+    observers: list[Any] = []
+
+    def observe(callback: Any) -> Any:
+        observers.append(callback)
+        return lambda: observers.remove(callback)
+
+    monkeypatch.setattr(tracking_save_notifications, "observe_writes", observe)
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    def resolve(path: str) -> str | None:
+        name = Path(path).name
+        return None if name == "unknown" else ("other-project" if name == "other" else "project")
+
+    owner.set_project_resolver(resolve)
+    record_path = tmp_path / "record.json"
+    try:
+        for name, isolated in (("other", True), ("unknown", False)):
+            path = str(tmp_path / name)
+            before = owner.publication_epoch("project")
+            registered = len(observers)
+            with owner.refreshing_record(path, record_path=record_path):
+                assert len(observers) == registered + 1
+                saved = observers[-1]
+                record = SimpleNamespace(worktree_path=path)
+                if change == "other-save":
+                    saved(tmp_path / "elsewhere.json", record)
+                else:
+                    saved(record_path, record)
+                    owner.note_changed(path)
+            after = owner.publication_epoch("project")
+            if isolated:
+                assert after == before
+                assert owner.publication_epoch("other-project")[2] > 0
+            else:
+                assert after[1] == before[1] + 1
+    finally:
+        owner.shutdown()
+
+
 def test_per_project_epoch_isolates_unrelated_project_and_retries_transient_conflict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -743,6 +743,24 @@ class WorktreesRuntime:
 
         scope = _RefreshScope(path, threading.get_ident())
         token = self._refresh_scope.set(scope)
+        project: str | None = None
+        resolver = self._project_resolver
+        if resolver is not None:
+            try:
+                candidate = resolver(path)
+                if isinstance(candidate, str) and candidate:
+                    project = candidate
+            except Exception:
+                project = None
+
+        def invalidate_locked() -> None:
+            # Scope the invalidation to the record's project (and its dependents),
+            # falling back to a global bump only when the project is unknown.
+            if project is not None:
+                for name in self._affected_projects_locked(project):
+                    self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+            else:
+                self._publication_epoch += 1
 
         def saved(saved_path: Path, record: WorktreeRecord) -> None:
             if record.worktree_path != path:
@@ -751,7 +769,7 @@ class WorktreesRuntime:
                 if saved_path == record_path and threading.get_ident() == scope.thread_id:
                     scope.own_save = True
                 else:
-                    self._publication_epoch += 1
+                    invalidate_locked()
 
         def incorporated() -> None:
             with self._lock:
@@ -770,7 +788,7 @@ class WorktreesRuntime:
             self._refresh_scope.reset(token)
             with self._lock:
                 if scope.changed and not scope.verified:
-                    self._publication_epoch += 1
+                    invalidate_locked()
 
     @contextmanager
     def publication_current(
