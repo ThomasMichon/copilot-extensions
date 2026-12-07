@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import json
 import logging
 import os
@@ -43,7 +45,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from agent_remote_driver.session_host.child_io import (
     CHILD_ENV_UNSET_ENV, CHILD_STDERR_LOG_ENV, env_key, stderr_tail as _read_stderr_tail,
@@ -260,7 +262,7 @@ def retire_launch(
     session_id: str, nonce: str, *, host: tuple[int, str | None],
     child: tuple[int, str | None], group_leader: bool = False, elevated: bool = False,
     earlier_stop: str | None = None, grace: float | None = None, signal: bool = True,
-    wait: bool = True,
+    wait: bool = True, record_durable: bool = True,
 ) -> HostedRetirement:
     """Stop one hosted launch through its Host and confirm what is gone.
 
@@ -271,6 +273,13 @@ def retire_launch(
     positive evidence within the exit grace. Only a launch whose every member
     is confirmed gone releases its hold; a failed hold leaves the caller's
     index record as the obligation. Blocking: run it off the event loop.
+
+    ``record_durable=False`` -- no index record names the launch yet (a start
+    that failed before registration) -- makes the cleanup hold the only
+    durable intent: when it cannot be written (the ledger is busy or the
+    write fails) nothing is signalled and the members are observed once, so
+    an inconclusive stop never runs without a durable obligation and the
+    caller keeps its custody pending for a later attempt.
 
     ``earlier_stop`` is the outcome of a previous attempt's Host signal. A
     retry after ``"signalled"`` or ``"refused"`` only re-observes the
@@ -295,7 +304,7 @@ def retire_launch(
         held_durably = True
     except hosted_cleanup_pending.HostedLedgerBusyError:
         held_durably = False
-        if not wait:
+        if not wait or not record_durable:
             signal = False
             log.info("Session %s: hosted cleanup ledger busy; deferring the Host stop",
                      session_id)
@@ -304,11 +313,19 @@ def retire_launch(
                         "with its Host record as the obligation", session_id)
     except OSError:
         held_durably = False
-        log.warning(
-            "Session %s: could not record its hosted launch before stopping it; "
-            "its Host record stays until every member is confirmed gone",
-            session_id, exc_info=True,
-        )
+        if record_durable:
+            log.warning(
+                "Session %s: could not record its hosted launch before stopping it; "
+                "its Host record stays until every member is confirmed gone",
+                session_id, exc_info=True,
+            )
+        else:
+            signal = False
+            log.warning(
+                "Session %s: could not record its unregistered hosted launch; "
+                "its Host is not signalled until a cleanup hold is written",
+                session_id, exc_info=True,
+            )
 
     def statuses() -> dict[str, str]:
         found = {"host": hosted_cleanup_pending.exited(host_pid, host_start)}
@@ -456,34 +473,38 @@ def wait_gone(pids: list[int], timeout: float, starts: Mapping[int, str | None] 
         time.sleep(0.05)
 
 
-def mark_index_retiring(index: Any, session_id: str, matches: Callable[[Any], bool]) -> bool:
+def mark_index_retiring(
+    index: Any, session_id: str, matches: Callable[[Any], bool],
+) -> Literal["marked", "absent"] | None:
     """Commit a ``retiring`` marker on this launch's Host record before a signal.
 
     The write-ahead step of stopping a launch: a strict read under the index's
     cross-process lock, then the launch fence rewrites a record that still
     matches this launch with ``extra["retiring"]``, so a restarted bridge
     finishes the retirement instead of reattaching a Host being stopped.
-    Returns ``True`` when a signal may be sent: there is no index, no record
-    names this launch (its durable cleanup hold is then the only intent), or
-    the marker is committed. Returns ``False`` when the index cannot be read
-    or the marker cannot be committed; the caller then sends nothing.
+    Returns ``"marked"`` once a record naming this launch carries the marker
+    (committed now or earlier) and ``"absent"`` when there is no index or no
+    record names this launch -- its durable cleanup hold is then the only
+    intent, so the caller signals only once that hold is written. Returns
+    ``None`` when the index cannot be read or the marker cannot be
+    committed; the caller then sends nothing.
     Blocking (index lock, disk): run it off the event loop.
     """
     if index is None:
-        return True
+        return "absent"
     from .session_host.host_index import HostIndexFenceError
 
     for attempt in range(2):
         try:
             current = index.admit(session_id)
             if current is None or not matches(current):
-                return True
+                return "absent"
             extra = dict(current.extra or {})
             if extra.get("retiring") is True:
-                return True
+                return "marked"
             extra["retiring"] = True
             index.fenced_launch(session_id, current, replacement=replace(current, extra=extra))
-            return True
+            return "marked"
         except HostIndexFenceError as exc:
             if exc.reason == "superseded" and attempt == 0:
                 continue  # Re-read: a record that no longer names this launch needs no marker.
@@ -494,8 +515,8 @@ def mark_index_retiring(index: Any, session_id: str, matches: Callable[[Any], bo
             "Could not mark session %s's Host record retiring (%s); its Host is not signalled yet",
             session_id, failure,
         )
-        return False
-    return False
+        return None
+    return None
 
 
 def retire_index_record(index: Any, session_id: str, matches: Callable[[Any], bool]) -> bool | None:
@@ -538,6 +559,8 @@ class HostedLaunchCustody(LocalSpawner):
         self._pending_reap: dict[str, Any] | None = None
         self._retired: HostedRetirement | None = None
         self._closed = False
+        # The connector's ACP streams and socket, closed by a reap.
+        self._connection: list[Any] = []
         # A sudo-wrapped child runs as another user and exits on its stdin
         # EOF once its Host is gone; its retirement waits the longer grace.
         self.elevated = False
@@ -606,8 +629,14 @@ class HostedLaunchCustody(LocalSpawner):
         ``index_pending``: a later call retries, and meanwhile the durable
         hold refuses the session's relaunch until every member is seen to
         exit (the closed frontend leaves the Host to its own
-        unexpected-disconnect reap). The session's bridge lock is never
-        removed here: a marker
+        unexpected-disconnect reap). A launch no index record names yet (a
+        start that failed before registration) is signalled only once its
+        cleanup hold is written. The blocking steps run in one worker that a
+        cancelled caller still waits for; its outcome is kept, the retained
+        connection closed, and only then is the cancellation re-raised. The
+        connector's ACP streams and socket (:meth:`retain_connection`) are
+        closed after every attempt, the Host is never sent TERMINATE. The
+        session's bridge lock is never removed here: a marker
         is keyed by session, not launch, so removing it could delete a
         replacement launch's live marker; a dead launch's marker is already
         ignored by its readers.
@@ -627,39 +656,94 @@ class HostedLaunchCustody(LocalSpawner):
         def matches(record: Any) -> bool:
             return same_launch(record, spawned.nonce, spawned.host_pid, host_start)
 
-        retired = self._retired
-        marked = True
-        if retired is None or not retired.gone:
-            earlier = _stop_outcome(retired)
-            if earlier in {None, "failed"}:
-                # A signal may be sent: commit the retiring marker first.
-                marked = await asyncio.to_thread(mark_index_retiring, index, session_id, matches)
-            retired = await asyncio.to_thread(
-                retire_launch, session_id, spawned.nonce,
-                host=(spawned.host_pid, host_start), child=(spawned.child_pid, child_start),
-                group_leader=group_leader, elevated=self.elevated,
-                earlier_stop=earlier, signal=marked,
-            )
-            self._retired = retired
-        settled: bool | None = None
-        if retired.gone:
-            settled = await asyncio.to_thread(retire_index_record, index, session_id, matches)
-        if not self._closed:
-            self._closed = True
-            with contextlib.suppress(Exception):
-                await spawned.aclose()
-        result = {
-            "pid": spawned.child_pid, "host_pid": spawned.host_pid, "reaped": retired.gone,
-            **({} if retired.gone else {"cleanup_pending": True, "members": dict(retired.members)}),
-            **({"index_pending": True} if (settled is False if retired.gone else not marked) else {}),
-            **({"signal_failed": retired.failed} if retired.failed else {}),
-            **({"identity_refused": retired.refused} if retired.refused else {}),
-        }
-        if retired.gone and settled is not False:
-            self.reaped, self._pending_reap = result, None
-        else:
-            self._pending_reap = result
+        def retire() -> tuple[HostedRetirement, bool, bool | None]:
+            # The marker, the hold, the one signal and the index settlement
+            # run in a single worker so a cancelled caller never observes a
+            # half-finished sequence.
+            retired = self._retired
+            marked: bool = True
+            if retired is None or not retired.gone:
+                earlier = _stop_outcome(retired)
+                durable = True
+                if earlier in {None, "failed"}:
+                    # A signal may be sent: commit the retiring marker first.
+                    mark = mark_index_retiring(index, session_id, matches)
+                    marked, durable = bool(mark), mark == "marked"
+                retired = retire_launch(
+                    session_id, spawned.nonce,
+                    host=(spawned.host_pid, host_start), child=(spawned.child_pid, child_start),
+                    group_leader=group_leader, elevated=self.elevated,
+                    earlier_stop=earlier, signal=marked, record_durable=durable,
+                )
+                self._retired = retired
+            settled = retire_index_record(index, session_id, matches) if retired.gone else None
+            return retired, marked, settled
+
+        # A bare executor future, never a Task (see ``_reap_launch``): a
+        # cancelled caller still waits for the worker, so its launch lock is
+        # never released while the worker may write the hold or signal.
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(None, functools.partial(contextvars.copy_context().run, retire))
+        interrupted = False
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                interrupted = True
+        outcome = None if work.cancelled() or work.exception() is not None else work.result()
+        result: dict[str, Any] | None = None
+        if outcome is not None:
+            retired, marked, settled = outcome
+            result = {
+                "pid": spawned.child_pid, "host_pid": spawned.host_pid, "reaped": retired.gone,
+                **({} if retired.gone else {"cleanup_pending": True, "members": dict(retired.members)}),
+                **({"index_pending": True} if (settled is False if retired.gone else not marked) else {}),
+                **({"signal_failed": retired.failed} if retired.failed else {}),
+                **({"identity_refused": retired.refused} if retired.refused else {}),
+            }
+            if retired.gone and settled is not False:
+                self.reaped, self._pending_reap = result, None
+            else:
+                self._pending_reap = result
+        # Only after the intent is recorded are the connector's streams and
+        # socket (never a TERMINATE) and the Host's forwards closed, so a
+        # deferred retirement still disconnects and the Host's own
+        # unexpected-disconnect reap remains the fallback.
+        interrupted = await self._close_connection() or interrupted
+        if interrupted:
+            raise asyncio.CancelledError
+        if result is None:
+            work.result()  # Re-raise the worker's own failure.
         return result
+
+    def retain_connection(self, closeable: Any) -> None:
+        """Keep a connector-owned stream or socket so :meth:`reap` closes it."""
+        self._connection.append(closeable)
+
+    async def _close_connection(self) -> bool:
+        """Close the retained connection (newest first) and the Host's forwards, once.
+
+        Each close runs to completion even if the caller is cancelled
+        meanwhile; returns whether it was.
+        """
+        closers = [getattr(c, "aclose", None) or c.close for c in reversed(self._connection)]
+        self._connection.clear()
+        if not self._closed and self.spawned is not None:
+            self._closed = True
+            closers.append(self.spawned.aclose)
+        interrupted = False
+        for close in closers:
+            task = asyncio.ensure_future(close())
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    interrupted = interrupted or not task.cancelled()
+                except Exception:
+                    break
+            if task.done() and not task.cancelled():
+                task.exception()  # Retrieved: a failed close is best-effort.
+        return interrupted
 
     @property
     def cleanup_pending(self) -> bool:

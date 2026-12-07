@@ -1260,12 +1260,23 @@ client, a command target or an elevated relay) under one model:
   lock or superseded record), nothing is signalled and the launch stays held
   for a retry. A failed hosted start (ACP initialization error or timeout)
   rolls back through this same reap, never through the legacy Host
-  `terminate`, so the Host is stopped only after its intent is durable.
+  `terminate`, so the Host is stopped only after its intent is durable. A
+  start that fails before its index record exists has only the cleanup hold as
+  durable intent: if the hold cannot be written (write failure or busy
+  ledger), its Host is not signalled and the launch stays pending.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.
 - **Cancellation.** A cancelled spawn keeps awaiting the launch until its result
-  is retained, so a retained Host can always be reaped.
+  is retained, so a retained Host can always be reaped. A cancelled reap joins
+  its worker (marker, hold, signal and settlement) before re-raising, so the
+  caller's launch lock is never released while that worker can still write a
+  hold or signal the Host; its outcome is retained for the retry.
+- **Connection close.** After a reap records its intent, it closes the
+  connector's ACP streams and Host socket (never with `TERMINATE`) and the
+  Host's forwards, even when retirement is deferred, so a cancelled or failed
+  start never keeps the connection open and the Host's own disconnect reap
+  remains the fallback.
 - **Index reaps use the same stop.** Every teardown that reaps an indexed
   hosted launch through the launch fence (end, idle reap, recovery, monitoring,
   reattach and the liveness settle) uses this owner stop, never the pinned

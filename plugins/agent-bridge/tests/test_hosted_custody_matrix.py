@@ -741,3 +741,103 @@ def test_a_real_host_stops_its_child_when_its_pinned_identity_is_signalled(
         if handle.proc.poll() is None:
             handle.proc.kill()
         handle.proc.wait(timeout=10)
+
+
+def _fail_hold(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    if failure == "write":
+        def no_write(path: Any, entry: Any) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(hosted_cleanup_pending, "_write", no_write)
+    else:
+        from single_instance_lease import AlreadyRunningError
+
+        def busy(self: Any) -> None:
+            raise AlreadyRunningError(Path("held-elsewhere.lock"), 4242)
+
+        monkeypatch.setattr("single_instance_lease.SingleInstance.acquire", busy)
+        monkeypatch.setattr(hosted_cleanup_pending, "_LEASE_TIMEOUT_S", 0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["write", "busy"], ids=["ledger write fails", "ledger busy"])
+@pytest.mark.parametrize("indexed", [False, True], ids=["no index", "no record yet"])
+async def test_an_unregistered_launch_is_signalled_only_once_its_hold_is_written(
+    world: _World, monkeypatch: pytest.MonkeyPatch, failure: str, indexed: bool,
+) -> None:
+    """A start failing before registration has only its hold as durable intent."""
+    world.host_exits = world.child_exits = False
+    manager = cast(Any, SimpleNamespace(_host_index=_Index(None, world=world) if indexed else None))
+    custody = _custody()
+    with monkeypatch.context() as patched:
+        _fail_hold(patched, failure)
+        first = await custody.reap(manager, "sid-r", "test")
+
+    assert world.gated == [] and world.raw_kills == []
+    assert first is not None and first["reaped"] is False and custody.cleanup_pending
+    assert custody.reaped is None
+
+    # Once the hold is written, the retry stops the launch.
+    world.host_exits = world.child_exits = True
+    second = await custody.reap(manager, "sid-r", "test")
+    assert len(world.gated) == 1 and second is not None and second["reaped"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_reap_waits_for_its_worker_and_keeps_its_outcome(
+    world: _World,
+) -> None:
+    world.host_exits = world.child_exits = False
+    index = _Index(_record(), world=world)
+    entered, release = threading.Event(), threading.Event()
+    admit = index.admit
+
+    def slow_admit(session_id: str) -> Any:
+        entered.set()
+        release.wait(10)
+        return admit(session_id)
+
+    index.admit = slow_admit  # type: ignore[method-assign]
+    custody = _custody()
+    task = asyncio.ensure_future(custody.reap(cast(Any, SimpleNamespace(_host_index=index)), "sid-r", "t"))
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.2)
+
+    # The caller (and so its launch lock) is held until the worker finishes.
+    assert not task.done() and world.gated == []
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(index.marks) == 1 and len(world.gated) == 1
+    assert custody.cleanup_pending and hosted_cleanup_pending._path("sid-r", "launch-1").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_reap_closes_the_connection_after_its_hold_without_terminate(
+    world: _World,
+) -> None:
+    index = _Index(_record(), markable=False, world=world)
+    custody = _custody()
+    events: list[str] = []
+    hold = hosted_cleanup_pending._path("sid-r", "launch-1")
+
+    class _Sock:
+        async def terminate(self) -> None:
+            events.append("terminate")
+
+        async def close(self) -> None:
+            events.append(f"sock closed held={hold.exists()}")
+
+    class _Streams:
+        async def aclose(self) -> None:
+            events.append(f"streams closed held={hold.exists()}")
+
+    custody.retain_connection(_Sock())
+    custody.retain_connection(_Streams())
+
+    result = await custody.reap(cast(Any, SimpleNamespace(_host_index=index)), "sid-r", "test")
+
+    assert result is not None and result["index_pending"] is True and world.gated == []
+    assert events == ["streams closed held=True", "sock closed held=True"]

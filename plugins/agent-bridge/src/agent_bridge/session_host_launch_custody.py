@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import time
@@ -64,16 +65,21 @@ class _SessionHostLaunchCustodyMixin:
         which commits the durable intent (the retiring marker and the cleanup
         hold) before it signals the pinned Host; the Host is never asked to
         terminate over its socket first. Cleanup is confirmed only once every
-        member is seen to exit.
+        member is seen to exit. A cancellation during that reap (which keeps
+        its outcome) still finishes this rollback before it is re-raised.
         """
         from .hosted_transport_launch import HostedLaunchCustody
 
         self = cast("SessionManager", self)
         hosted = isinstance(spawner, HostedLaunchCustody)
         reaped: dict[str, Any] | None = None
+        interrupted = False
         if hosted:
-            with contextlib.suppress(Exception):
-                reaped = await spawner.reap(self, session_id, "hosted launch failed")
+            try:
+                with contextlib.suppress(Exception):
+                    reaped = await spawner.reap(self, session_id, "hosted launch failed")
+            except asyncio.CancelledError:
+                interrupted = True
         else:
             with contextlib.suppress(Exception):
                 await sock.terminate()
@@ -103,4 +109,6 @@ class _SessionHostLaunchCustodyMixin:
                 "forward_removed": session_id not in self._forwards,
                 "relay_removed": session_id not in self._relays,
             })
+        if interrupted:
+            raise asyncio.CancelledError
         return confirmed

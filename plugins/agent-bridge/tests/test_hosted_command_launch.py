@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -395,8 +396,8 @@ async def test_a_failed_hosted_start_commits_its_intent_before_the_host_is_stopp
     index_readable = {"value": False}
     real_mark = hosted_transport_launch.mark_index_retiring
 
-    def mark(*a: Any, **k: Any) -> bool:
-        return real_mark(*a, **k) if index_readable["value"] else False
+    def mark(*a: Any, **k: Any) -> Any:
+        return real_mark(*a, **k) if index_readable["value"] else None
 
     monkeypatch.setattr(hosted_transport_launch, "mark_index_retiring", mark)
     async with _hosted(tmp_path, monkeypatch, "stall") as hosted:
@@ -413,6 +414,55 @@ async def test_a_failed_hosted_start_commits_its_intent_before_the_host_is_stopp
         assert terminated == []
         assert _pid_alive(spawned.host_pid) and _pid_alive(spawned.child_pid)
         # Once it commits, the custody stops the launch through its Host.
+        index_readable["value"] = True
+        result = await hosted.custody.reap(hosted.manager, "sid-stall", "retry")
+        assert result is not None and result["reaped"], result
+        assert terminated == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_start_closes_its_connection_after_recording_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation after attachment, retirement deferred: the connection still closes."""
+    from agent_remote_driver.session_host.client import SessionHostClient
+
+    from agent_bridge import hosted_transport_launch
+
+    terminated: list[bool] = []
+    real_terminate = SessionHostClient.terminate
+
+    async def spy_terminate(self: Any, *a: Any, **k: Any) -> Any:
+        terminated.append(True)
+        return await real_terminate(self, *a, **k)
+
+    monkeypatch.setattr(SessionHostClient, "terminate", spy_terminate)
+    index_readable = {"value": False}
+    real_mark = hosted_transport_launch.mark_index_retiring
+
+    def mark(*a: Any, **k: Any) -> Any:
+        return real_mark(*a, **k) if index_readable["value"] else None
+
+    monkeypatch.setattr(hosted_transport_launch, "mark_index_retiring", mark)
+    async with _hosted(tmp_path, monkeypatch, "stall") as hosted:
+        hosted.manager._timeouts.session_start = 30.0
+        task = asyncio.ensure_future(hosted.manager._connect_owned_host(
+            hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+            custody=hosted.custody,
+        ))
+        deadline = time.monotonic() + 20
+        while len(hosted.custody._connection) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        sock, streams = hosted.custody._connection
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=30)
+
+        # Nothing was signalled (the marker never committed) and no TERMINATE
+        # was sent, yet the streams and socket are closed.
+        assert terminated == [] and hosted.custody.cleanup_pending
+        assert sock._closed and all(t.done() for t in streams._tasks)
+        assert hosted.custody._connection == []
         index_readable["value"] = True
         result = await hosted.custody.reap(hosted.manager, "sid-stall", "retry")
         assert result is not None and result["reaped"], result

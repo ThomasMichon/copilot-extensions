@@ -263,6 +263,8 @@ class _SessionHostConnectionMixin(
             sock = await step(
                 "session-host-connect", SessionHostClient.connect(port=spawned.local_port),
             )
+            if hosted_launch is not None:  # Its custody closes it on any failure.
+                cast("HostedLaunchCustody", spawner).retain_connection(sock)
             if acquisition_launch is not None:
                 acquisition_launch._socket = sock
             if recovery_operation is not None:
@@ -273,6 +275,8 @@ class _SessionHostConnectionMixin(
             timing.add("host_attach", time.monotonic() - step_started)
             step_started = time.monotonic()
             streams = await step("session-host-streams", open_acp_streams(sock))
+            if hosted_launch is not None:
+                cast("HostedLaunchCustody", spawner).retain_connection(streams)
             if acquisition_launch is not None:
                 acquisition_launch._streams = streams
             if recovery_operation is not None:
