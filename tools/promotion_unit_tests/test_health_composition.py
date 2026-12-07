@@ -86,7 +86,7 @@ def owners(monkeypatch):
     )
     modules["task_desktop"] = load(
         machines.__name__ + ".task_desktop",
-        "plugins/agent-machines/tests/native/health_task_desktop.py",
+        "tools/promotion_unit_originals/agent_machines_health_task_desktop.py",
     )
     services = package(machines.__name__ + ".service_reports")
     services.collect = lambda names, hour, **fields: [

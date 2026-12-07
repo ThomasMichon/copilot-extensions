@@ -5,8 +5,8 @@ import importlib.util
 from pathlib import Path
 
 _path = (
-    Path(__file__).resolve().parents[2]
-    / "plugins/agent-index/tests/test_bootstrap_yaml.py"
+    Path(__file__).resolve().parents[1]
+    / "promotion_unit_originals/agent_index_bootstrap_yaml.py"
 )
 _spec = importlib.util.spec_from_file_location("promotion_bootstrap_yaml_units", _path)
 assert _spec is not None and _spec.loader is not None
