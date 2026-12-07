@@ -29,6 +29,8 @@ on:
       - tools/footprint_conformance_producer.py
       - tools/footprint_conformance_roster.py
       - tools/test_footprint_conformance.py
+      - tools/footprint_transition.py
+      - tools/test_footprint_transition.py
       - tools/application_footprint.py
       - tools/bootstrap_manager_release.py
       - tools/runtime_application_project.py
@@ -159,7 +161,7 @@ jobs:
       - name: Install test tooling
         run: python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" packaging pyyaml
       - name: Guard, selection and verdict logic
-        run: python -m pytest -q tools/test_footprint_conformance.py
+        run: python -m pytest -q tools/test_footprint_conformance.py tools/test_footprint_transition.py
 
   conformance-windows:
     name: Conformance (Windows) - ${{ matrix.shard }}
