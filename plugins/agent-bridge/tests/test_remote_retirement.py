@@ -752,3 +752,67 @@ async def test_an_unreadable_index_leaves_the_resumes_handles_and_targets_alone(
     assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
     assert manager._host_index.get("s1") == old
     assert manager.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["admit_relaunch", "reattach"])
+@pytest.mark.parametrize("fresh", ["same_launch", "rebuilt", "still_retiring"])
+async def test_a_resume_never_stops_a_host_another_writer_readopted(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    entry: str, fresh: str,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(manager, "_release_launch_targets", lambda _sid: events.append("release"))
+    session = _session(manager)
+    forward, relay = _install_handles(manager, events, "old")
+    old = _retiring(_record())
+    manager._host_index.register(old)
+    second_writer = {
+        "same_launch": _record(),  # the same launch, its marker cleared
+        "rebuilt": _record(created_at=2000.0),  # the same far-side Host, rebuilt
+        "still_retiring": _retiring(_record()),  # negative: the marker stands
+    }[fresh]
+    far_side["during"] = lambda: events.append("stop")
+
+    if entry == "admit_relaunch":
+        # The re-adoption lands after the resume's first strict read admitted
+        # the retiring row, before the retirement's own read.
+        admit = manager._host_index.admit
+        reads: list[str] = []
+
+        def admit_then_readopt(session_id: str) -> Any:
+            row = admit(session_id)
+            if not reads:
+                _other_writer(manager).register(second_writer)
+            reads.append(session_id)
+            return row
+
+        monkeypatch.setattr(manager._host_index, "admit", admit_then_readopt)
+    else:
+        # Reattach starts from this daemon's cache, which has not seen it.
+        _other_writer(manager).register(second_writer)
+        assert manager._host_index.get("s1") == old
+
+    async def resume() -> None:
+        async with launch_lock_scope(session):
+            if entry == "admit_relaunch":
+                assert await manager._admit_relaunch(session) is None
+            else:
+                assert not await manager._try_reattach_live_host(session)
+
+    if fresh == "still_retiring":
+        await resume()
+        assert events == ["old-relay", "old-forward", "stop", "release"]
+        assert _other_writer(manager).get("s1") is None
+        return
+
+    with pytest.raises(LaunchFencePendingError):
+        await resume()
+
+    assert far_side["commands"] == []
+    assert events == []
+    assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
+    assert _other_writer(manager).get("s1") == second_writer
+    # The resume stays pending; the next one is handed the live launch to reattach.
+    async with launch_lock_scope(session):
+        assert await manager._admit_relaunch(session) == second_writer

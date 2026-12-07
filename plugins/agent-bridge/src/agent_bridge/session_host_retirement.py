@@ -13,7 +13,11 @@ far-side stop is also made for a record another launch has since replaced.
 The marker is final: the commit-time fence refuses any replacement that would
 clear it, so a recovery that read the launch before it was marked cannot
 re-adopt it, and a durable row for the same launch without the marker is
-treated as a re-adoption whose Host is not stopped.
+treated as a re-adoption whose Host is not stopped. Both the heartbeat attempt
+and a resume finishing the retirement are admitted by one check against a
+strict durable read (:meth:`_RemoteRetirementMixin._admit_far_side_stop`): a
+re-adopted row is never torn down, stopped or retired, and a resume then stays
+pending.
 
 Before each stop, the forward and relay supervisors this daemon still holds
 for the launch are torn down: a retirement another writer marked (finished by
@@ -222,18 +226,15 @@ class _RemoteRetirementMixin:
         ``rec``'s own launch, so it also runs when the record is already gone
         or another launch replaced it; only a later re-adoption of the same
         far-side Host -- an unmarked row for it, even one with ``rec``'s own
-        identity (:func:`_readopted`) -- cancels it. That re-adoption is
-        checked against a strict durable read (:meth:`_admitted_record`), not
-        this daemon's cache, so another writer's adoption is seen; an
-        unreadable index leaves the attempt pending. This daemon's forward and
-        relays for the launch are torn down before the stop
-        (:meth:`_stop_retiring_handles`). The session's container and
-        CodeSpace locks are released with the retirement, and only when no
-        other launch is indexed (that launch owns them).
+        identity (:func:`_readopted`) -- cancels it. The attempt is admitted
+        by :meth:`_admit_far_side_stop`, against a strict durable read rather
+        than this daemon's cache, so another writer's adoption is seen; an
+        unreadable index leaves the attempt pending. The session's container
+        and CodeSpace locks are released with the retirement, and only when
+        no other launch is indexed (that launch owns them).
         """
         self = cast("SessionManager", self)
         from .session_host_launch_fence import LaunchFencePendingError
-        from .session_host_recovery_outcomes import reserve_retiring_target
 
         sid = rec.session_id
         done = False
@@ -242,19 +243,16 @@ class _RemoteRetirementMixin:
                 if not self._retirement_book().pending(rec):
                     return  # finished by the operation that held the lock
                 try:
-                    current = self._admitted_record(sid)
+                    admitted = self._admit_far_side_stop(rec)
                 except LaunchFencePendingError as exc:
                     log.warning(
                         "Remote Session Host stop for %s cannot read its launch "
                         "record (%s); retrying", sid, exc.reason,
                     )
                     return
-                if current is not None and _readopted(current, rec):
+                if not admitted:
                     done = True  # a later operation adopted this far-side Host again
                     return
-                # A standing retiring row keeps its venue until the stop confirms.
-                reserve_retiring_target(self, current)
-                self._stop_retiring_handles(rec, current)
                 endpoint = getattr(rec, "endpoint", None) or {}
                 try:
                     stopped = await self._remote_reap_far_side(rec, endpoint)
@@ -293,11 +291,37 @@ class _RemoteRetirementMixin:
                     "an explicit end", sid, abandoned,
                 )
 
+    def _admit_far_side_stop(self, rec: Any) -> bool:
+        """Admit a stop of ``rec``'s far-side launch; ``False`` when re-adopted.
+
+        The one admission for the heartbeat attempt and a resume finishing
+        the retirement, taken from a strict durable read
+        (:meth:`_admitted_record`) before any teardown, stop or retirement.
+        A fresh row that re-adopts ``rec``'s far-side Host (:func:`_readopted`)
+        returns ``False`` and touches nothing: its Host, handles, record and
+        targets belong to the adopting operation. Otherwise a standing
+        retiring row keeps its venue (``reserve_retiring_target``) and this
+        daemon's forward and relays for ``rec``'s launch are torn down
+        (:meth:`_stop_retiring_handles`), both against that same read with no
+        await since. An unreadable index raises
+        :class:`LaunchFencePendingError`.
+        """
+        self = cast("SessionManager", self)
+        from .session_host_recovery_outcomes import reserve_retiring_target
+
+        current = self._admitted_record(rec.session_id)
+        if current is not None and _readopted(current, rec):
+            return False
+        reserve_retiring_target(self, current)
+        self._stop_retiring_handles(rec, current)
+        return True
+
     def _stop_retiring_handles(self, rec: Any, current: Any) -> None:
         """Tear down this daemon's forward and relays for ``rec``'s retiring launch.
 
         ``current`` is the session's row from a strict durable read with no
-        await since. The handles installed now are ``rec``'s only while that
+        await since, already admitted by :meth:`_admit_far_side_stop`. The
+        handles installed now are ``rec``'s only while that
         row is ``rec``'s own launch still marked ``retiring``: a replacement is
         admitted only once that row is retired, and a launch installs its
         handles before its row is indexed. An absent row, a different launch
@@ -330,17 +354,23 @@ class _RemoteRetirementMixin:
 
         For an operation that already holds the session's launch lock (an
         explicit resume), so a session is never left unresumable once the
-        background attempts are exhausted. This daemon's forward and relays
-        for the launch are torn down first (:meth:`_stop_retiring_handles`,
-        against a strict durable read). ``False``: the index is unreadable,
-        the stop is still unconfirmed, or another launch was indexed during
-        the stop (it keeps its record and targets, and the resume must not
-        proceed as if none were indexed). The outstanding retirement is kept
-        unless this one retired ``rec``.
+        background attempts are exhausted. It is admitted by the same check
+        as the heartbeat (:meth:`_admit_far_side_stop`), so a fresh row that
+        re-adopted ``rec``'s far-side Host is never torn down, stopped or
+        retired. ``False``: the index is unreadable, the Host was re-adopted
+        (the next resume reattaches it), the stop is still unconfirmed, or
+        another launch was indexed during the stop (it keeps its record and
+        targets, and the resume must not proceed as if none were indexed).
+        The outstanding retirement is kept unless this one retired ``rec``.
         """
         self = cast("SessionManager", self)
         try:
-            self._stop_retiring_handles(rec, self._admitted_record(rec.session_id))
+            if not self._admit_far_side_stop(rec):
+                log.warning(
+                    "Remote Session Host for %s was adopted again by another "
+                    "writer; leaving the resume pending", rec.session_id,
+                )
+                return False
             if not await self._remote_reap_far_side(rec, getattr(rec, "endpoint", None) or {}):
                 return False
             retired = self._retire_index_launch(
