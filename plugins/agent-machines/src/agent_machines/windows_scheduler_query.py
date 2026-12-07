@@ -71,7 +71,7 @@ if ($matches.Count -eq 1) {{
 
 
 def windows_root_task_presence_script(task_name: str) -> str:
-    """Compile an unwired, local COM presence query for one literal root task."""
+    """Compile a local COM presence query for one literal root task."""
     if (
         not task_name or task_name != task_name.strip() or task_name.endswith(".")
         or any(ord(character) < 32 or character in '<>:"/\\|*?[]`' for character in task_name)
@@ -261,4 +261,36 @@ def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
 & {{
 {_windows_task_definition_script(task_name, ambiguity_error=ambiguity_error)}
 }} | ConvertTo-Json -Compress
+""".strip()
+
+
+def windows_scheduler_observation_script(task_name: str) -> str:
+    """Observe root-task presence, complete definition and the calling principal."""
+    presence = windows_root_task_presence_script(task_name)
+    definition = _windows_task_definition_script(
+        task_name, ambiguity_error="multiple same-name tasks; ownership is ambiguous",
+        require_boolean_enabled=True,
+    )
+    return f"""
+$ErrorActionPreference = 'Stop'
+$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+if ([string]::IsNullOrWhiteSpace($currentUser)) {{
+  throw 'Current scheduler principal cannot be verified'
+}}
+$presence = & {{
+{presence}
+}} | ConvertFrom-Json
+if ($presence.present) {{
+  $observation = & {{
+{definition}
+  }}
+}} else {{
+  $observation = [ordered]@{{
+    present = $false
+    task_name = {_ps_literal(task_name)}
+    task_path = '\\'
+  }}
+}}
+$observation['observed_user'] = $currentUser
+$observation | ConvertTo-Json -Compress
 """.strip()

@@ -591,6 +591,9 @@ manager-wide rebuilds.
 
 The created Windows tasks run only when the user is logged on, matching the
 interactive credential/token needs of the dtssh watchdog and restore sweep.
+Both tiers use the [Windows lifecycle boundary](architecture.md#windows-legacy-scheduler-lifecycle):
+complete definition/principal and inactivity checks precede mutation, and
+failures retain possible partial effects rather than claiming no change.
 
 ### `copilot-cli-update`
 

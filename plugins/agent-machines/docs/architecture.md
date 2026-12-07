@@ -498,8 +498,47 @@ without deleting files or recording success; other transport failures remain err
 These are explicit legacy scheduler operations, not automatic-owner enrollment,
 an installed runtime update, or an incoming-installation readiness gate.
 Private manager fixtures and transport controls do not establish native systemd
-qualification. Windows scheduler bodies and fleet command rendering are
-unchanged by this integration.
+qualification.
+
+## Windows legacy scheduler lifecycle
+
+The self-update and fleet-update query paths combine literal root-task COM
+presence with complete cmdlet definition evidence and an independently observed
+current Windows principal. Query errors become failed reconcile results, never
+false absence. Existing action renderers and fleet command ownership remain
+unchanged; matching retains the supported quoted terminal `--auto` spelling.
+
+Registration, enablement and retirement preserve foreign, busy and unknown
+definitions. Each mutation rechecks presence, complete captured definition,
+principal and recorded lock under the updater's existing tier mutex. A present
+ordinary lock file stays open without write/delete sharing through the effect.
+Absent registration is admitted explicitly; removal does nothing for a verified
+absent task. No operation stops a running task. A self-update machine-selector
+change validates the existing action before constructing the replacement.
+Hourly repetition is supplied to the native trigger constructor.
+
+The native invocation emits a mutation-start receipt before its first effect.
+Reconcile retains possible partial changes on failure, including successful
+registration followed by failed enablement or readback; it does not record
+false absence or automatically replay an unknown mutation. Mutex and file
+handles settle in `finally`. Composed PowerShell controls use inert Windows
+providers and do not establish native COM mapping, lock cost or host acceptance.
+These explicit legacy operations do not enroll a new automatic-update owner
+or gate incoming installation readiness.
+
+The explicit native observation selection is
+`tests/native/test_legacy_scheduler_observation.py`, alongside the existing
+`test_windows_scheduler_presence.py` and `test_scheduler_lock_observation.py`
+controls. It requires Windows and
+`AGENT_MACHINES_NATIVE_SCHEDULER_OBSERVATION=1` under the venue's supervised
+test runner. Both Windows PowerShell and Core must be available. The native
+cases query fresh nonexistent root-task names and measure twenty real
+recorded-lock observations per updater against private fixture files.
+They register no task, run no updater and modify no installed configuration.
+The controlled denial cases remain inert method-boundary tests, not evidence
+that a live service denied this caller. Native measurements and acceptance
+must be recorded separately; this selection is not the Manager handover or
+installation-survival rig.
 
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
 snapshot shape that includes task path, principal identity/run level,
@@ -551,14 +590,13 @@ Only absence for the addressed task name and root task path is reported as
 having no conflicting definition. A different or unknown name/folder scope
 cannot prove that tier absent. The current cmdlet query refuses an empty or
 not-found lookup instead of emitting absence: it cannot establish that an
-unreadable task is not present. Direct absence snapshots require independently
-qualified evidence; permission-aware native absence remains a prerequisite
-before wiring Windows retirement. A present task in another folder remains foreign.
+unreadable task is not present. The lifecycle obtains absence separately through
+the root-task COM reader. A present task in another folder remains foreign.
 A matching present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
-are unwired, execute no scheduler query and change no registration or ownership.
+execute no scheduler query themselves and change no registration or ownership.
 
-`windows_root_task_presence_script()` separately compiles an unwired, local
+`windows_root_task_presence_script()` compiles a local
 Task Scheduler COM query for one literal root-task leaf. On execution it connects
 using the current identity, verifies the root folder, and calls `GetTask` without
 enumerating tasks or subfolders. Only a COM `ERROR_FILE_NOT_FOUND` HRESULT
@@ -570,12 +608,11 @@ but supplies no definition, activity or mutation authority.
 The [Task Scheduler protocol's retrieval contract](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsch/528539ab-2678-4184-9573-cd624916ef9a)
 distinguishes missing tasks from denied reads. Inert PowerShell method-boundary
 tests exercise the compiled script; native Windows COM error mapping and
-observation cost still require qualification before retirement integration.
-The existing cmdlet definition query remains unchanged and still refuses
-empty/not-found results. This compiler introduces no caller, subprocess,
-polling cadence or registration effect.
+observation cost require native qualification; inert providers do not supply it.
+The cmdlet definition reader still refuses empty/not-found results. The combined
+lifecycle observation adds no polling cadence or registration effect.
 
-`windows_present_task_guard_script()` compiles an unwired, present-only
+`windows_present_task_guard_script()` compiles a present-only
 observation guard. Compilation reuses the complete definition matcher with an
 independently trusted principal, and requires a known inactive state and actual
 boolean enablement. Absent, partial, busy, unavailable and foreign captured
@@ -589,12 +626,12 @@ stale-input guard. The definition reader returns partial evidence to its caller
 rather than exiting the containing invocation; existing JSON query contracts
 are preserved.
 
-The guard issues no disable, unregister or other mutation command, and has no
-lifecycle caller. It neither admits absence nor proves an atomic
-compare-and-mutate operation. Future integration still owns lifecycle
-serialization, fresh recorded-lock/activity admission, current generation and
-central-role checks, mutation-time execution, and native Windows behavior/cost
-qualification. Guard compilation does not query the scheduler or observe locks.
+The guard issues no disable, unregister or other mutation command.
+It neither admits absence nor proves an atomic compare-and-mutate operation.
+The lifecycle supplies serialization, fresh recorded-lock/activity admission
+and mutation-time execution. Current-generation/central-role ownership remains
+separate, as does native Windows behavior/cost qualification.
+Guard compilation does not query the scheduler or observe locks.
 Inert PowerShell provider tests are not native Task Scheduler acceptance.
 
 `live_tier_lock_owner()` separately observes the canonical self/fleet tier's
@@ -613,8 +650,8 @@ evidence. No Windows signal-zero call is used.
 The observer acquires or reclaims no lock, removes no stale record and changes
 no scheduler or update owner. A recorded live PID is not proof of lock
 ownership, and PID reuse may conservatively report busy. Callers still need
-their lifecycle serialization and mutation-time admission. This helper remains
-unwired; inert process bindings and fixture files do not qualify native
+their lifecycle serialization and mutation-time admission.
+Inert process bindings and fixture files do not qualify native
 installed-host behavior.
 
 `require_windows_retirement()` combines the recorded-lock observer with supplied
@@ -627,16 +664,14 @@ match the complete definition and independently supplied expected principal,
 retain a known `Ready`/`Disabled`
 state and have observed boolean enablement. Running/queued tasks refuse as busy;
 unknown/incomplete observations refuse instead of becoming inactivity evidence.
-This additive helper performs no scheduler query or mutation and is not called
-by an entrypoint. Its caller still owns fresh observation, lifecycle
+This helper performs no scheduler query or mutation itself.
+Its lifecycle caller owns fresh observation, lifecycle
 serialization and mutation-time admission. The recorded lock is re-observed
 before returning, including for addressed absence; those bounded reads do not
 replace lifecycle serialization.
 
-Linux retirement admission is not provided by these observation primitives.
-A non-loading user-manager lookup with explicit absence/error distinctions,
-effective loaded-definition binding and isolated native qualification remain
-separate prerequisites before Linux handover is enabled.
+Linux retirement admission is not provided by these observation primitives;
+the separate Linux lifecycle above owns its account-manager admission.
 
 ## Inert Manager selection recognition
 

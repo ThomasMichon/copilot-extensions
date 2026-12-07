@@ -80,7 +80,14 @@ class _FakeMutex:
         self.closed = True
 
 
-def _task_snapshot(tier: str, *, present: bool, matching: bool=True, enabled: bool | None=True) -> fleet_update_tasks.ScheduledTaskSnapshot:
+def _task_snapshot(
+    tier: str,
+    *,
+    present: bool,
+    matching: bool = True,
+    enabled: bool | None = True,
+    home: Path | None = None,
+) -> fleet_update_tasks.ScheduledTaskSnapshot:
     return fleet_update_tasks.ScheduledTaskSnapshot(
         task_name=fleet_update_state.TIER_SPECS[tier].task_name,
         present=present,
@@ -88,9 +95,18 @@ def _task_snapshot(tier: str, *, present: bool, matching: bool=True, enabled: bo
         logon_type="Interactive" if present else None,
         description=fleet_update.task_description(tier) if present else None,
         execute="conhost.exe" if present else None,
-        arguments=fleet_update_tasks.task_action_arguments(tier),
-        working_directory=fleet_update_tasks.task_working_directory(),
+        arguments=fleet_update_tasks.task_action_arguments(tier, home=home),
+        working_directory=fleet_update_tasks.task_working_directory(home),
         matching=matching,
+        state="Ready" if present else None,
+        task_path="\\", action_count=1, trigger_count=1, run_level="Limited",
+        trigger_kind=fleet_update_state.TIER_SPECS[tier].schedule_kind,
+        trigger_value=fleet_update_state.TIER_SPECS[tier].schedule_value,
+        observed_user=r"EXAMPLE\User", user_id=r"EXAMPLE\User",
+        start_boundary="2026-01-02T04:00:00", end_boundary="",
+        repetition_seconds=0, execution_limit_seconds=0, random_delay_seconds=0,
+        disallow_start_if_on_batteries=False, stop_if_going_on_batteries=False,
+        start_when_available=True,
     )
 
 
@@ -485,7 +501,12 @@ def test_register_scheduled_task_daily_has_no_repetition_parameters() -> None:
 
     def fake_runner(argv: list[str], *, timeout: float=300) -> fleet_update.CommandResult:
         captured["argv"] = argv
-        return fleet_update.CommandResult(argv, 0, "", "")
+        return fleet_update.CommandResult(
+            argv, 0, json.dumps({
+                "present": False, "task_name": fleet_update_tasks.TIER_SPECS["sweep"].task_name,
+                "task_path": "\\", "observed_user": r"EXAMPLE\User",
+            }) if "ConvertTo-Json" in argv[-1] else "",
+        )
 
     fleet_update_tasks.register_scheduled_task(
         "sweep",
@@ -520,19 +541,7 @@ def test_task_action_arguments_uses_worktree_manager_binstub(
 def test_task_definition_matches_its_own_generated_arguments(monkeypatch: pytest.MonkeyPatch, home: str | Path) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     home = Path(home)
-    snapshot = fleet_update_tasks.ScheduledTaskSnapshot(
-        task_name=fleet_update_state.TIER_SPECS["sweep"].task_name,
-        present=True,
-        enabled=True,
-        state="Ready",
-        logon_type="Interactive",
-        description=fleet_update_tasks.task_description("sweep"),
-        execute="conhost.exe",
-        arguments=fleet_update_tasks.task_action_arguments("sweep", home=home),
-        working_directory=fleet_update_tasks.task_working_directory(home),
-        trigger_kind="daily",
-        trigger_value=1,
-    )
+    snapshot = _task_snapshot("sweep", present=True, home=home)
     assert fleet_update_tasks.task_definition_matches(snapshot, "sweep", home=home)
     assert snapshot.arguments is not None
     from dataclasses import replace
@@ -580,14 +589,16 @@ def test_reconcile_task_removes_opted_out_task_without_retry_prompt(monkeypatch:
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(fleet_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
+    calls: list[str] = []
     monkeypatch.setattr(
         fleet_update_tasks,
         "query_scheduled_task",
-        lambda tier, **kwargs: _task_snapshot(tier, present=True, matching=True, enabled=True),
+        lambda tier, **kwargs: _task_snapshot(
+            tier, present=not calls, matching=True, enabled=True, home=kwargs.get("home"),
+        ),
     )
-    calls: list[str] = []
 
-    def unregister(tier: str, *, runner: SchedulerRunner | None=None, resolve_binary: Callable[[str], str | None] | None=None) -> fleet_update.CommandResult:
+    def unregister(tier: str, *, runner: SchedulerRunner | None=None, resolve_binary: Callable[[str], str | None] | None=None, home: Path | None=None) -> fleet_update.CommandResult:
         calls.append(tier)
         return fleet_update.CommandResult(["pwsh"], 0, "", "")
 

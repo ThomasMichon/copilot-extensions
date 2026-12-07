@@ -1,0 +1,258 @@
+"""Execute composed Windows adapters against inert scheduler boundaries."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from agent_procutil import no_window_kwargs
+
+from agent_machines import fleet_update_state, fleet_update_tasks, self_update_state, self_update_tasks
+from agent_machines import scheduler_retirement as retirement
+from agent_machines.windows_scheduler_query import windows_scheduler_observation_script
+from agent_machines.windows_scheduler_registration import windows_registration_script
+
+from ._scheduler_safety_helpers import powershell_task_provider
+from .test_windows_scheduler_lifecycle import windows_payload
+from .test_windows_scheduler_presence import _PROVIDER
+
+USER = r"EXAMPLE\User"
+_IDENTITY = "[System.Security.Principal.WindowsIdentity]::GetCurrent().Name"
+
+
+@pytest.fixture(scope="module")
+def powershell() -> str:
+    host = shutil.which("pwsh")
+    if host is None:
+        pytest.skip("PowerShell is required for isolated scheduler adapter contracts")
+    return host
+
+
+@pytest.fixture
+def adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    def prepare(kind: str = "fleet", tier: str = "sweep", *, present: bool = True) -> Any:
+        tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+        state = self_update_state if kind == "self" else fleet_update_state
+        monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+        nonce = uuid.uuid4().hex
+        monkeypatch.setattr(state, "mutex_name", lambda tier: "ce-scheduler-test-" + nonce)
+        hourly = tier == "watchdog"
+        boundary = (
+            "2026-01-02T00:05:00" if hourly
+            else f"2026-01-02T0{3 if kind == 'self' else 4}:00:00"
+        )
+        payload = windows_payload(
+            tmp_path, present=present, task_name=tasks.TIER_SPECS[tier].task_name,
+            description=tasks.task_description(tier),
+            arguments=tasks.task_action_arguments(tier, home=tmp_path),
+            working_directory=tasks.task_working_directory(tmp_path),
+            trigger_kind="hourly" if hourly else "daily",
+            start_boundary=boundary, repetition_seconds=315360000 if hourly else 0,
+        )
+        snapshot = retirement.windows_task_snapshot(
+            SimpleNamespace, tasks.TIER_SPECS[tier].task_name, payload,
+        )
+        snapshot.observed_user = USER
+        provider = powershell_task_provider(
+            tasks, tmp_path, tier=tier, trigger_type="time" if hourly else "daily",
+            start_boundary=boundary,
+            repetition_interval="PT1H" if hourly else None,
+            repetition_duration="P3650D" if hourly else None,
+        )
+        return kind, tier, tasks, snapshot, provider
+
+    return prepare
+
+
+def execute(host: str, script: str, provider: str, *, present: bool = True) -> dict[str, Any]:
+    # Native Windows providers are inert; execute the generated control flow
+    # and fixture-file checks without relying on Unix named-mutex semantics.
+    script = script.replace(_IDENTITY, "'" + USER + "'")
+    script = script.replace("[Threading.Mutex]::new", "[SchedulerFixtureMutex]::new")
+    preamble = (
+        _PROVIDER
+        + "\n$stage = " + ("''" if present else "'task'")
+        + "\n$failure = " + ("''" if present else "'-2147024894'")
+        + "\n$returnedPath = '\\'\n"
+        + """
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+public class SchedulerFixtureMutex : IDisposable {
+    public static bool Busy;
+    public static List<string> Calls = new List<string>();
+    public SchedulerFixtureMutex(bool owned, string name) { Calls.Add("construct"); }
+    public bool WaitOne(int timeout) { Calls.Add("wait"); return !Busy; }
+    public void ReleaseMutex() { Calls.Add("release"); }
+    public void Dispose() { Calls.Add("dispose"); }
+}
+'@
+"""
+        + """
+$effects = [Collections.Generic.List[string]]::new()
+function New-ScheduledTaskAction {
+  param($Execute, $Argument, $WorkingDirectory)
+  [pscustomobject]@{ Execute=$Execute; Argument=$Argument; WorkingDirectory=$WorkingDirectory }
+}
+function New-ScheduledTaskTrigger {
+  param([switch]$Once, [switch]$Daily, $At, $RepetitionInterval, $RepetitionDuration, $DaysInterval)
+  [pscustomobject]@{ Once=$Once.IsPresent; Daily=$Daily.IsPresent; At=$At
+    Interval=$RepetitionInterval; Duration=$RepetitionDuration; DaysInterval=$DaysInterval }
+}
+function New-ScheduledTaskSettingsSet {
+  param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries,
+        $ExecutionTimeLimit, [switch]$StartWhenAvailable)
+  [pscustomobject]@{ Limit=$ExecutionTimeLimit }
+}
+function New-ScheduledTaskPrincipal {
+  param($UserId, $LogonType, $RunLevel)
+  [pscustomobject]@{ UserId=$UserId }
+}
+function Register-ScheduledTask {
+  [CmdletBinding()]
+  param($TaskName, $TaskPath, $Action, $Trigger, $Settings, $Principal,
+        [switch]$Force, $Description)
+  $script:registeredTrigger = $Trigger
+  $effects.Add('register')
+}
+function Enable-ScheduledTask {
+  [CmdletBinding()]param($TaskName, $TaskPath)
+  $effects.Add('enable')
+}
+function Unregister-ScheduledTask {
+  [CmdletBinding(SupportsShouldProcess=$true)]param($TaskName, $TaskPath)
+  $effects.Add('unregister')
+}
+$failureDetail = ''
+"""
+        + provider
+    )
+    command = preamble + "\ntry { & {\n" + script + """
+} } catch { $failureDetail = $_.Exception.Message }
+[ordered]@{
+  effects = @($effects.ToArray())
+  failure = $failureDetail
+  mutex = @([SchedulerFixtureMutex]::Calls.ToArray())
+  trigger = $(if (Get-Variable registeredTrigger -ErrorAction SilentlyContinue) {
+    $registeredTrigger
+  } else { $null })
+} | ConvertTo-Json -Depth 5 -Compress
+"""
+    result = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True, timeout=10, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    lines = result.stdout.splitlines()
+    report: dict[str, Any] = json.loads(lines[-1])
+    report["receipts"] = lines[:-1]
+    return report
+
+
+@pytest.mark.parametrize(("kind", "tier"), [
+    ("self", "watchdog"), ("self", "sweep"), ("fleet", "sweep"),
+])
+def test_composed_registration_executes_guard_and_native_constructor(
+    powershell: str, adapter: Any, tmp_path: Path, kind: str, tier: str,
+) -> None:
+    kind, tier, tasks, snapshot, provider = adapter(kind, tier, present=False)
+    script = windows_registration_script(kind, tasks, tier, snapshot, home=tmp_path)
+    result = execute(powershell, script, provider, present=False)
+    assert result["failure"] == ""
+    assert result["effects"] == ["register", "enable"]
+    assert result["receipts"] == [retirement.WINDOWS_MUTATION_MARKER]
+    assert result["mutex"] == ["construct", "wait", "release", "dispose"]
+    trigger = result["trigger"]
+    if tier == "watchdog":
+        assert trigger["Once"] and not trigger["Daily"]
+        assert trigger["Interval"]["TotalSeconds"] == 3600
+        assert trigger["Duration"]["TotalDays"] == 3650
+    else:
+        assert trigger["Daily"] and not trigger["Once"]
+        assert trigger["DaysInterval"] == 1
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_composed_retirement_only_removes_an_unchanged_present_task(
+    powershell: str, adapter: Any, tmp_path: Path, present: bool,
+) -> None:
+    kind, tier, tasks, snapshot, provider = adapter(present=present)
+    script = retirement.windows_retirement_script(kind, tasks, tier, snapshot, home=tmp_path)
+    result = execute(powershell, script, provider, present=present)
+    assert result["failure"] == ""
+    assert result["effects"] == (["unregister"] if present else [])
+    assert result["receipts"] == ([retirement.WINDOWS_MUTATION_MARKER] if present else [])
+    assert result["mutex"] == ["construct", "wait", "release", "dispose"]
+
+
+@pytest.mark.parametrize("change", ["presence", "arguments", "lock", "busy"])
+def test_composed_retirement_refuses_changed_inputs_without_effects(
+    powershell: str, adapter: Any, tmp_path: Path, change: str,
+) -> None:
+    kind, tier, tasks, snapshot, provider = adapter()
+    script = retirement.windows_retirement_script(kind, tasks, tier, snapshot, home=tmp_path)
+    if change == "arguments":
+        provider += "\n$fixture.arguments += ' foreign'\n"
+    elif change == "busy":
+        provider += "\n[SchedulerFixtureMutex]::Busy = $true\n"
+    elif change == "lock":
+        path = fleet_update_state.lock_path(tier, tmp_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"pid":1}', encoding="utf-8")
+    result = execute(powershell, script, provider, present=change != "presence")
+    assert result["failure"]
+    assert {
+        "presence": "Scheduled Task presence changed",
+        "arguments": "Scheduled Task changed or cannot be verified",
+        "lock": "Legacy update lock changed",
+        "busy": "Legacy update tier is busy",
+    }[change] in result["failure"]
+    assert result["effects"] == []
+    assert result["receipts"] == []
+    assert result["mutex"] == (
+        ["construct", "wait", "dispose"] if change == "busy"
+        else ["construct", "wait", "release", "dispose"]
+    )
+
+
+def test_composed_observation_keeps_independent_principal_and_complete_definition(
+    powershell: str, adapter: Any,
+) -> None:
+    _kind, _tier, tasks, snapshot, provider = adapter()
+    script = windows_scheduler_observation_script(snapshot.task_name)
+    result = execute(
+        powershell, "$observed = & {\n" + script
+        + "\n}; $effects.Add($observed)", provider,
+    )
+    assert result["failure"] == ""
+    observed = json.loads(result["effects"][0])
+    assert observed["observed_user"] == USER
+    assert observed["user_id"] == USER
+    assert observed["action_count"] == observed["trigger_count"] == 1
+    assert observed["arguments"] == tasks.task_action_arguments("sweep", home=Path(
+        observed["working_directory"],
+    ).parent)
+
+
+def test_composed_registration_reports_possible_partial_effect_before_enable_failure(
+    powershell: str, adapter: Any, tmp_path: Path,
+) -> None:
+    kind, tier, tasks, snapshot, provider = adapter(present=False)
+    provider += """
+function Enable-ScheduledTask {
+  [CmdletBinding()]param($TaskName, $TaskPath)
+  throw 'controlled enable failure'
+}
+"""
+    script = windows_registration_script(kind, tasks, tier, snapshot, home=tmp_path)
+    result = execute(powershell, script, provider, present=False)
+    assert "controlled enable failure" in result["failure"]
+    assert result["effects"] == ["register"]
+    assert result["receipts"] == [retirement.WINDOWS_MUTATION_MARKER]
+    assert result["mutex"] == ["construct", "wait", "release", "dispose"]
