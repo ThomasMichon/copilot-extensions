@@ -1,10 +1,13 @@
 """The real local facade with injected native roots and owned pipe readers."""
 
 import io
+import platform
 import runpy
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -14,27 +17,29 @@ launch = runpy.run_path(str(
     Path(__file__).resolve().parents[3] / "libs" / "agent-procutil" / "tests"
     / "test_windows_observation_spawn.py"
 ))["launch"]
+_LIMBO_LOCK: Any = getattr(threading, "_active_limbo_lock")
+_LIMBO: Any = getattr(threading, "_limbo")
 
 
 class Root:
-    stdin = None
-    returncode = None
+    stdin: Any = None
+    returncode: int | None = None
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.stdout = io.BytesIO(b"a\r\nb\rc\xff")
         self.stderr = io.BytesIO(b"err\r\n")
         self.closed = False
 
-    def wait(self, timeout):
+    def wait(self, timeout: float) -> int:
         self.returncode = 0
         return 0
 
-    def close(self):
+    def close(self) -> None:
         assert self.returncode == 0 and self.stdout.closed and self.stderr.closed
         self.closed = True
 
 
-def test_real_facade_decoding_and_confirmed_native_close(monkeypatch):
+def test_real_facade_decoding_and_confirmed_native_close(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
     facade.attach(root, object())
@@ -47,7 +52,7 @@ def test_real_facade_decoding_and_confirmed_native_close(monkeypatch):
     assert root.closed and all(not reader.thread.is_alive() for reader in facade.readers)
 
 
-def test_zero_wait_settlement_never_renews_clock_or_starts_unattempted_reader(monkeypatch):
+def test_zero_wait_settlement_never_renews_clock_or_starts_unattempted_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     facade = pt._ObservationProcess(["git"], command_deadline=5, cleanup_deadline=10)
     facade.attach(root, object())
@@ -59,14 +64,14 @@ def test_zero_wait_settlement_never_renews_clock_or_starts_unattempted_reader(mo
     assert root.closed and all(not reader.attempted for reader in facade.readers)
 
 
-def test_partial_reader_start_retains_every_record_and_zero_wait_can_retry(monkeypatch):
+def test_partial_reader_start_retains_every_record_and_zero_wait_can_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
     facade.attach(root, object())
     first = facade.readers[0]
     start = first.thread.start
 
-    def interrupted_start():
+    def interrupted_start() -> None:
         start()
         raise KeyboardInterrupt
 
@@ -82,14 +87,14 @@ def test_partial_reader_start_retains_every_record_and_zero_wait_can_retry(monke
     assert root.closed and len(facade.readers) == 2
 
 
-def test_facade_rejects_unconfirmed_close():
+def test_facade_rejects_unconfirmed_close() -> None:
     facade = pt._ObservationProcess(["git"], command_deadline=5, cleanup_deadline=10)
     facade.attach(Root(), object())
     with pytest.raises(RuntimeError):
         facade.close()
 
 
-def test_reader_join_interruption_keeps_objects_until_actual_completion(monkeypatch):
+def test_reader_join_interruption_keeps_objects_until_actual_completion(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
     facade.attach(root, object())
@@ -109,16 +114,14 @@ def test_reader_join_interruption_keeps_objects_until_actual_completion(monkeypa
     assert root.closed
 
 
-def test_genuine_thread_creation_failure_settles_without_clock_or_retry(monkeypatch):
-    import threading
-
+def test_genuine_thread_creation_failure_settles_without_clock_or_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     root.returncode = 0
     facade = pt._ObservationProcess(["git"], command_deadline=5, cleanup_deadline=10)
     facade.attach(root, object())
     calls = []
 
-    def unavailable(*args, **kwargs):
+    def unavailable(*args: Any, **kwargs: Any) -> None:
         calls.append("creation")
         raise RuntimeError("cannot create thread")
 
@@ -136,9 +139,7 @@ def test_genuine_thread_creation_failure_settles_without_clock_or_retry(monkeypa
     assert error.operation_error is original
 
 
-def test_runtime_error_with_pending_launch_remains_uncertain(monkeypatch):
-    import threading
-
+def test_runtime_error_with_pending_launch_remains_uncertain(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     root.returncode = 0
     facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
@@ -146,9 +147,9 @@ def test_runtime_error_with_pending_launch_remains_uncertain(monkeypatch):
     reader = facade.readers[0]
     start = reader.thread.start
 
-    def pending_launch():
-        with threading._active_limbo_lock:
-            threading._limbo[reader.thread] = reader.thread
+    def pending_launch() -> None:
+        with _LIMBO_LOCK:
+            _LIMBO[reader.thread] = reader.thread
         raise RuntimeError("launch outcome uncertain")
 
     monkeypatch.setattr(reader.thread, "start", pending_launch)
@@ -166,11 +167,11 @@ def test_runtime_error_with_pending_launch_remains_uncertain(monkeypatch):
     finally:
         if reader.thread.ident is not None:
             reader.thread.join(10)
-        with threading._active_limbo_lock:
-            threading._limbo.pop(reader.thread, None)
+        with _LIMBO_LOCK:
+            _LIMBO.pop(reader.thread, None)
 
 
-def test_runtime_error_after_actual_launch_does_not_claim_never_started(monkeypatch):
+def test_runtime_error_after_actual_launch_does_not_claim_never_started(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     root.returncode = 0
     facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
@@ -178,7 +179,7 @@ def test_runtime_error_after_actual_launch_does_not_claim_never_started(monkeypa
     reader = facade.readers[0]
     start = reader.thread.start
 
-    def launched():
+    def launched() -> None:
         start()
         raise RuntimeError("after launch")
 
@@ -196,9 +197,7 @@ def test_runtime_error_after_actual_launch_does_not_claim_never_started(monkeypa
         reader.thread.join(10)
 
 
-def test_creation_failure_proof_is_nonblocking_and_retried_after_registry_unlock(monkeypatch):
-    import threading
-
+def test_creation_failure_proof_is_nonblocking_and_retried_after_registry_unlock(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     root.returncode = 0
     facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
@@ -209,8 +208,8 @@ def test_creation_failure_proof_is_nonblocking_and_retried_after_registry_unlock
         facade.communicate(timeout=10)
     held, release = threading.Event(), threading.Event()
 
-    def hold_registry():
-        with threading._active_limbo_lock:
+    def hold_registry() -> None:
+        with _LIMBO_LOCK:
             held.set()
             assert release.wait(15)
 
@@ -230,7 +229,7 @@ def test_creation_failure_proof_is_nonblocking_and_retried_after_registry_unlock
     assert error.try_settle() is True and root.closed
 
 
-def test_interruption_before_launch_remains_uncertain_until_completion(monkeypatch):
+def test_interruption_before_launch_remains_uncertain_until_completion(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Root()
     root.returncode = 0
     facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
@@ -254,13 +253,13 @@ def test_interruption_before_launch_remains_uncertain_until_completion(monkeypat
 
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_actual_observation_consumer_reaches_atomic_adapter_and_real_facade(
-    launch, monkeypatch, interrupted,
-):
+    launch: Any, monkeypatch: pytest.MonkeyPatch, interrupted: bool,
+) -> None:
     from agent_procutil import owned_process
 
     launch.kernel.interrupt = interrupted
     monkeypatch.setattr(pt, "time", SimpleNamespace(monotonic=lambda: launch.clock[0]))
-    monkeypatch.setattr(pt.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     monkeypatch.setattr(owned_process, "require_caller_owned_support", lambda: None)
     monkeypatch.setattr("agent_procutil.spawn_sync_in_kill_on_close_job", lambda *a, **k: pytest.fail(
         "generic post-create assignment factory was used",
@@ -283,13 +282,13 @@ def test_actual_observation_consumer_reaches_atomic_adapter_and_real_facade(
 
 @pytest.mark.parametrize("cancellation", [KeyboardInterrupt(), SystemExit(2)])
 def test_cleanup_phase_cancellation_survives_atomic_consumer_settlement(
-    launch, monkeypatch, cancellation,
-):
+    launch: Any, monkeypatch: pytest.MonkeyPatch, cancellation: BaseException,
+) -> None:
     from agent_procutil import owned_process
 
     launch.kernel.cancel_cleanup = cancellation
     monkeypatch.setattr(pt, "time", SimpleNamespace(monotonic=lambda: launch.clock[0]))
-    monkeypatch.setattr(pt.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     monkeypatch.setattr(owned_process, "require_caller_owned_support", lambda: None)
     with pytest.raises(pt.ObservationCleanupError) as captured:
         pt._run_observation(["git"], cwd=r"C:\fixture", env={}, timeout=10, deadline=110)
@@ -301,18 +300,18 @@ def test_cleanup_phase_cancellation_survives_atomic_consumer_settlement(
 
 
 @pytest.mark.parametrize("phase", ["attributes", "created"])
-def test_actual_consumer_propagates_command_cutoff_through_native_setup(launch, monkeypatch, phase):
+def test_actual_consumer_propagates_command_cutoff_through_native_setup(launch: Any, monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
     method = "UpdateProcThreadAttribute" if phase == "attributes" else "CreateProcessW"
     original = getattr(launch.kernel, method)
 
-    def consume_budget(*args):
+    def consume_budget(*args: Any) -> Any:
         result = original(*args)
         launch.clock[0] = 106
         return result
 
     monkeypatch.setattr(launch.kernel, method, consume_budget)
     monkeypatch.setattr(pt, "time", SimpleNamespace(monotonic=lambda: launch.clock[0]))
-    monkeypatch.setattr(pt.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     with pytest.raises(subprocess.TimeoutExpired):
         pt._run_observation(["git"], cwd=r"C:\fixture", env={}, timeout=10, deadline=110)
     assert "resume" not in launch.calls
@@ -321,12 +320,15 @@ def test_actual_consumer_propagates_command_cutoff_through_native_setup(launch, 
 
 @pytest.mark.parametrize("created", [False, True])
 @pytest.mark.parametrize("expired", [False, True])
-def test_actual_consumer_retains_uncertain_preparation_close(launch, monkeypatch, created, expired):
+def test_actual_consumer_retains_uncertain_preparation_close(
+    launch: Any, monkeypatch: pytest.MonkeyPatch, created: bool, expired: bool,
+) -> None:
     from agent_procutil import _windows_caller_owned as native
 
-    close, closed = native.os.close, []
+    native_os: Any = getattr(native, "os")
+    close, closed = native_os.close, []
 
-    def interrupted_close(fd):
+    def interrupted_close(fd: int) -> None:
         closed.append(fd)
         close(fd)
         if len(closed) == 1:
@@ -335,9 +337,9 @@ def test_actual_consumer_retains_uncertain_preparation_close(launch, monkeypatch
             raise KeyboardInterrupt("close outcome uncertain")
 
     launch.kernel.deny_attribute = not created
-    monkeypatch.setattr(native.os, "close", interrupted_close)
+    monkeypatch.setattr(native_os, "close", interrupted_close)
     monkeypatch.setattr(pt, "time", SimpleNamespace(monotonic=lambda: launch.clock[0]))
-    monkeypatch.setattr(pt.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     with pytest.raises(pt.ObservationCleanupError) as captured:
         pt._spawn_observation(
             ["git"], cwd=r"C:\fixture", env={}, deadline=110, command_deadline=105,
@@ -352,7 +354,7 @@ def test_actual_consumer_retains_uncertain_preparation_close(launch, monkeypatch
     assert launch.jobs[0].closed
 
 
-def test_creation_refusal_with_uncertain_job_close_settles_through_owned_job(launch, monkeypatch):
+def test_creation_refusal_with_uncertain_job_close_settles_through_owned_job(launch: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     close = launch.kernel.CloseHandle
     launch.kernel.deny_attribute = True
     monkeypatch.setattr(launch.kernel, "CloseHandle", lambda handle: False if handle == 501 else close(handle))
