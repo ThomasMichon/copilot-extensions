@@ -255,12 +255,15 @@ def start_sweep_thread(
     stop = stop_event if stop_event is not None else threading.Event()
 
     def _loop() -> None:
+        from . import git_classification_memo
+
         try:
             while not stop.wait(interval):
                 if activity_event is not None:
                     activity_event.set()
                 try:
-                    cache.sweep_due(refresh=refresh)
+                    with git_classification_memo.fetch_backoff_scope():
+                        cache.sweep_due(refresh=refresh)
                 except Exception:
                     continue
                 finally:

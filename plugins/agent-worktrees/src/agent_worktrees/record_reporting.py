@@ -61,6 +61,14 @@ def _current_context_uncached(project: str) -> LocalExecutionContext:
     )
 
 
+def _resolve_dir(path: Path) -> Path:
+    return path.resolve()
+
+
+def _project_worktrees_dir(project: str) -> Path:
+    return (cfg.project_dir(project) / "worktrees").resolve()
+
+
 def local_context(path: Path, repository: str) -> LocalExecutionContext:
     """Use a receiving project's configuration, never a record's naming fields."""
     candidates = [repository]
@@ -68,10 +76,11 @@ def local_context(path: Path, repository: str) -> LocalExecutionContext:
         candidates.insert(0, cfg.project_name())
     except RuntimeError:
         pass
+    parent = memoize_in_scope(_resolve_dir, path.parent)
     for project in dict.fromkeys(candidates):
         if not isinstance(project, str) or not cfg._PROJECT_NAME_RE.fullmatch(project):
             continue
-        if path.parent.resolve() == (cfg.project_dir(project) / "worktrees").resolve():
+        if parent == memoize_in_scope(_project_worktrees_dir, project):
             return current_context(project)
     if isinstance(repository, str) and cfg._PROJECT_NAME_RE.fullmatch(repository):
         return current_context(repository)

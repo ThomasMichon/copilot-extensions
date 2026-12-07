@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import os
 from pathlib import Path
 import socket
+import shutil
 import sys
 from uuid import uuid4
+from typing import cast
 
 import pytest
 
 from agent_machines import systemd_manager_reader as reader
+from agent_machines import systemd_referenced_reader as referenced
 
 if sys.platform != "linux":
     pytest.skip("Linux abstract UNIX sockets are required", allow_module_level=True)
@@ -98,3 +102,160 @@ def test_cancelled_library_connect_closes_its_created_socket(
         assert len(sockets) == 1 and sockets[0].fileno() == -1
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("outcome", [
+    "success", "denied", "cancel", "cleanup-error", "cleanup-timeout",
+])
+def test_referenced_read_on_a_fixture_bus_releases_its_connection(
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    from dbus_fast import Message, MessageType, Variant
+    from dbus_fast.aio import MessageBus
+
+    daemon_binary = shutil.which("dbus-daemon")
+    if daemon_binary is None:
+        pytest.skip("private D-Bus fixture requires dbus-daemon")
+    processes: list[asyncio.subprocess.Process] = []
+
+    async def exercise() -> None:
+        address = "unix:abstract=ce-referenced-reader-" + uuid4().hex
+        daemon = await asyncio.create_subprocess_exec(
+            daemon_binary, "--session", "--nofork", "--nopidfile",
+            "--address=" + address, "--print-address=1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        processes.append(daemon)
+        service: MessageBus | None = None
+        operation: asyncio.Task[referenced.ReferencedManagerObservation] | None = None
+        calls: list[Message] = []
+        references: set[str] = set()
+        property_read = asyncio.Event()
+        client_gone = asyncio.Event()
+        names = ("example.service", "example.timer")
+        paths = {name: "/org/freedesktop/systemd1/unit/" + name.replace(".", "_2e") for name in names}
+        try:
+            assert daemon.stdout is not None
+            assert await asyncio.wait_for(daemon.stdout.readline(), 2.0)
+            service = await asyncio.wait_for(MessageBus(bus_address=address).connect(), 2.0)
+            await service.request_name(reader._MANAGER)
+
+            def handle(request: Message) -> Message | bool | None:
+                if (
+                    request.message_type == MessageType.SIGNAL
+                    and request.interface == reader._BUS and request.member == "NameOwnerChanged"
+                    and calls and request.body == [calls[0].sender, calls[0].sender, ""]
+                ):
+                    references.clear()
+                    client_gone.set()
+                if request.message_type != MessageType.METHOD_CALL:
+                    return None
+                calls.append(request)
+                if request.member == "Get":
+                    return Message.new_method_return(request, "v", [Variant("as", ["/fixture/units"])])
+                if request.member == "GetUnit":
+                    return Message.new_method_return(request, "o", [paths[request.body[0]]])
+                if request.member in {"RefUnit", "UnrefUnit"}:
+                    if request.member == "RefUnit":
+                        references.add(request.body[0])
+                    else:
+                        references.remove(request.body[0])
+                    return Message.new_method_return(request)
+                if request.member == "GetAll":
+                    assert references == set(names)
+                    property_read.set()
+                    if outcome == "cancel":
+                        return True
+                    if outcome == "denied":
+                        return Message.new_error(
+                            request, "org.freedesktop.DBus.Error.AccessDenied", "Fixture refusal",
+                        )
+                    name = next(name for name, path in paths.items() if path == request.path)
+                    values = (
+                        {"Id": Variant("s", name), "LoadState": Variant("s", "loaded")}
+                        if request.body == [reader._MANAGER + ".Unit"]
+                        else {"Environment": Variant("as", ["A=one two"])}
+                    )
+                    return Message.new_method_return(request, "a{sv}", [values])
+                return None
+
+            service.add_message_handler(handle)
+            match = await service.call(Message(
+                destination=reader._BUS, path=reader._BUS_PATH, interface=reader._BUS,
+                member="AddMatch", signature="s",
+                body=["type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'"],
+            ))
+            assert match is not None and match.message_type == MessageType.METHOD_RETURN
+            original = reader._new_bus
+            monkeypatch.setattr(reader, "_new_bus", lambda selected: original(address))
+            operation = asyncio.create_task(referenced.read_referenced_manager_definitions(
+                names, bus_path=Path("/fixture/explicit-bus"),
+                account_uid=os.getuid(), timeout=2.0,
+            ))
+            await asyncio.wait_for(property_read.wait(), 2.0)
+            if outcome == "cancel":
+                operation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await operation
+            elif outcome == "denied":
+                with pytest.raises(reader.ManagerReadError, match="method-error"):
+                    await operation
+            else:
+                result = await operation
+                assert result.before.manager_owner == service.unique_name
+                assert result.before.manager_pid == os.getpid()
+                assert result.units[0].type_properties == (
+                    ("Environment", referenced.FrozenVariant("as", ("A=one two",))),
+                )
+                assert not references
+            await asyncio.wait_for(client_gone.wait(), 1.0)
+            assert not references
+            client_name = calls[0].sender
+            reply = await service.call(Message(
+                destination=reader._BUS, path=reader._BUS_PATH,
+                interface=reader._BUS, member="NameHasOwner", signature="s", body=[client_name],
+            ))
+            assert reply is not None and reply.body == [False]
+            assert [c.body for c in calls if c.member == "RefUnit"] == [[name] for name in names]
+        finally:
+            try:
+                try:
+                    if operation is not None and not operation.done():
+                        operation.cancel()
+                        await asyncio.gather(operation, return_exceptions=True)
+                finally:
+                    if service is not None:
+                        service.disconnect()
+                        wait_for_disconnect = cast(
+                            Callable[[], Awaitable[None]], service.wait_for_disconnect,
+                        )
+
+                        async def settle_service() -> None:
+                            if outcome == "cleanup-error":
+                                raise OSError("Fixture disconnect wait failed")
+                            if outcome == "cleanup-timeout":
+                                await asyncio.Event().wait()
+                            await wait_for_disconnect()
+
+                        await asyncio.wait_for(settle_service(), 1.0)
+            finally:
+                if daemon.returncode is None:
+                    daemon.terminate()
+                await asyncio.wait_for(daemon.communicate(), 2.0)
+                assert daemon.returncode is not None
+
+    async def control() -> None:
+        try:
+            if outcome in {"cleanup-error", "cleanup-timeout"}:
+                with pytest.raises(OSError if outcome == "cleanup-error" else TimeoutError):
+                    await exercise()
+            else:
+                await exercise()
+            assert processes and all(process.returncode is not None for process in processes)
+        finally:
+            for process in processes:
+                if process.returncode is None:
+                    process.terminate()
+                    await asyncio.wait_for(process.communicate(), 2.0)
+
+    asyncio.run(control())

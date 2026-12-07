@@ -9,7 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 from urllib.parse import quote
 
 if TYPE_CHECKING:
@@ -22,6 +22,7 @@ _MANAGER = "org.freedesktop.systemd1"
 _MANAGER_PATH = "/org/freedesktop/systemd1"
 _MANAGER_INTERFACE = _MANAGER + ".Manager"
 _NO_SUCH_UNIT = _MANAGER + ".NoSuchUnit"
+_T = TypeVar("_T")
 
 
 class ManagerReadError(RuntimeError):
@@ -184,6 +185,19 @@ async def read_manager_units(
     One shared budget covers connect, authentication, Hello, all reads and cleanup.
     This does not establish effective loaded definitions or authorize mutation.
     """
+    return await _read_manager_bus(
+        names, _observe, bus_path=bus_path, account_uid=account_uid, timeout=timeout,
+    )
+
+
+async def _read_manager_bus(
+    names: tuple[str, ...],
+    operation: Callable[[MessageBus, Path, int, tuple[str, ...]], Awaitable[_T]],
+    *,
+    bus_path: Path,
+    account_uid: int,
+    timeout: float,
+) -> _T:
     if sys.platform != "linux":
         raise ManagerReadError("unsupported-platform")
     if (
@@ -215,7 +229,7 @@ async def read_manager_units(
             await asyncio.wait_for(bus.connect(), timeout=deadline - loop.time() - reserve)
             connected = True
             return await asyncio.wait_for(
-                _observe(bus, bus_path, account_uid, names),
+                operation(bus, bus_path, account_uid, names),
                 timeout=max(0.0, deadline - loop.time() - reserve),
             )
         finally:
