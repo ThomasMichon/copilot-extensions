@@ -3042,6 +3042,8 @@ def test_codespaces_functional_profile_budgets_and_caps(
 
     monkeypatch.setattr(runner.shutil, "which", lambda _name: "uv")
     monkeypatch.setattr(runner, "_acquire_admission", lambda *_args: Lease())
+    # Profile budgets only: Main candidates omit agent-codespaces and agent-ssh tests.
+    monkeypatch.setattr(runner, "_has_suite", lambda _name: True)
     observed: list[dict[str, Any]] = []
     monkeypatch.setattr(runner, "run_plugin", lambda *a, **kw: recorded(observed, kw, 0))
     files = [target]
