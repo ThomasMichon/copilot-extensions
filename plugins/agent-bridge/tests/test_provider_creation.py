@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,9 +16,9 @@ from fastapi.testclient import TestClient
 from agent_bridge import workspace_creation
 from agent_bridge.acquisition_contract import AcquisitionRefused
 from agent_bridge.client import BridgeClient, BridgeClientError
-from agent_bridge.models import SessionStatus
 from agent_bridge.routes.sessions import router
 from agent_bridge.session_manager import DaemonDrainingError, ProviderTargetRefreshError, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 from test_acquisition_runtime import rig as _connected_rig
 
@@ -26,7 +27,9 @@ pytestmark = pytest.mark.contract("agent_bridge.provider_creation")
 
 
 @pytest.mark.asyncio
-async def test_original_provider_creation_custody_refuses_ordinary_launch(provider_rig, monkeypatch):
+async def test_original_provider_creation_custody_refuses_ordinary_launch(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge.creation_custody import CreationJournal, CreationRequest
     from agent_bridge.provider_creation import _placement
     from test_runtime_custody import enrolled
@@ -49,7 +52,7 @@ async def test_original_provider_creation_custody_refuses_ordinary_launch(provid
 
 
 @pytest.fixture(autouse=True)
-def synthetic_provider_hosting(monkeypatch):
+def synthetic_provider_hosting(monkeypatch: pytest.MonkeyPatch) -> None:
     # This synthetic provider has no hosting-policy transport. Its independent
     # prerequisite is supplied here; repository-hosting tests cover real refusal.
     monkeypatch.setattr(
@@ -61,7 +64,7 @@ def synthetic_provider_hosting(monkeypatch):
     )
 
 
-def _current_refresh_fixture():
+def _current_refresh_fixture() -> Any:
     # Placement semantics are frozen independently of unrelated HTTP additions.
     path = Path(__file__).resolve().parents[1] / "contract" / "fixtures" / "http" / "current"
     return json.loads(
@@ -69,12 +72,12 @@ def _current_refresh_fixture():
     )
 
 
-async def create(manager, target, **options):
+async def create(manager: SessionManager, target: SpawnTarget, **options: Any) -> Any:
     return await workspace_creation.start(manager, target, provider_instance=True, **options)
 
 
 @pytest.fixture
-def provider_rig(rig):
+def provider_rig(rig: Any) -> Any:
     rig.target = SpawnTarget(
         type="command", spawn_command=["provider", "exec", "original-instance"],
         user="1000", venue={
@@ -89,7 +92,7 @@ def provider_rig(rig):
 
 
 @pytest.mark.asyncio
-async def test_exact_replay_retains_native_without_workspace_or_prompt(provider_rig):
+async def test_exact_replay_retains_native_without_workspace_or_prompt(provider_rig: Any) -> None:
     rig = provider_rig
     first, initial = await create(
         rig.manager, rig.target, key="logical-work", agent_name="container:prepared-original",
@@ -113,7 +116,9 @@ async def test_exact_replay_retains_native_without_workspace_or_prompt(provider_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["non-ascii-\u00e9", "escaped-surrogate-\ud800"])
-async def test_opaque_json_keys_replay_without_encoding_failure(provider_rig, key):
+async def test_opaque_json_keys_replay_without_encoding_failure(
+    provider_rig: Any, key: str,
+) -> None:
     rig = provider_rig
     first, initial = await create(rig.manager, rig.target, key=key)
     second, replay = await create(rig.manager, rig.target, key=key)
@@ -124,7 +129,7 @@ async def test_opaque_json_keys_replay_without_encoding_failure(provider_rig, ke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["instance", "command", "user", "args", "env"])
-async def test_changed_facts_cannot_reuse_same_key(provider_rig, change):
+async def test_changed_facts_cannot_reuse_same_key(provider_rig: Any, change: str) -> None:
     rig = provider_rig
     await create(rig.manager, rig.target, key="logical-work")
     changed = replace(rig.target, venue=dict(rig.target.venue))
@@ -150,7 +155,9 @@ async def test_changed_facts_cannot_reuse_same_key(provider_rig, change):
     "prompt", "worktree", "project", "cwd", "unready", "instance", "scope", "transport",
     "unpinned",
 ])
-async def test_unsupported_request_refuses_before_any_effect(provider_rig, change):
+async def test_unsupported_request_refuses_before_any_effect(
+    provider_rig: Any, change: str,
+) -> None:
     rig = provider_rig
     target = replace(rig.target, venue=dict(rig.target.venue))
     options = {}
@@ -184,7 +191,9 @@ async def test_unsupported_request_refuses_before_any_effect(provider_rig, chang
 
 
 @pytest.mark.asyncio
-async def test_name_only_command_cannot_claim_an_observed_instance(provider_rig, monkeypatch):
+async def test_name_only_command_cannot_claim_an_observed_instance(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = provider_rig
     target = replace(
         rig.target, spawn_command=["provider", "exec", "reused-name"],
@@ -202,12 +211,14 @@ async def test_name_only_command_cannot_claim_an_observed_instance(provider_rig,
 
 
 @pytest.mark.asyncio
-async def test_lost_native_ack_recovers_only_original_session(provider_rig, monkeypatch):
+async def test_lost_native_ack_recovers_only_original_session(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = provider_rig
     original = rig.manager.start_session
     calls = []
 
-    async def interrupted(*args, **kwargs):
+    async def interrupted(*args: Any, **kwargs: Any) -> Any:
         calls.append(kwargs)
         await original(*args, **kwargs)
         raise RuntimeError("lost acknowledgement")
@@ -221,11 +232,13 @@ async def test_lost_native_ack_recovers_only_original_session(provider_rig, monk
 
 
 @pytest.mark.asyncio
-async def test_lost_ack_then_ordinary_send_cannot_recreate_native(provider_rig, monkeypatch):
+async def test_lost_ack_then_ordinary_send_cannot_recreate_native(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = provider_rig
     original = rig.manager.start_session
 
-    async def interrupted(*args, **kwargs):
+    async def interrupted(*args: Any, **kwargs: Any) -> Any:
         await original(*args, **kwargs)
         raise RuntimeError("lost acknowledgement")
 
@@ -251,7 +264,7 @@ async def test_lost_ack_then_ordinary_send_cannot_recreate_native(provider_rig, 
 
 
 @pytest.mark.asyncio
-async def test_unknown_original_native_cannot_be_created_by_resume(provider_rig):
+async def test_unknown_original_native_cannot_be_created_by_resume(provider_rig: Any) -> None:
     rig = provider_rig
     session, _ = await create(rig.manager, rig.target, key="logical-work")
     session.status = SessionStatus.STOPPED
@@ -264,8 +277,8 @@ async def test_unknown_original_native_cannot_be_created_by_resume(provider_rig)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["instance", "command", "workspace", "user"])
 async def test_cold_resume_refuses_provider_placement_drift_before_spawn(
-    provider_rig, monkeypatch, change,
-):
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
     from agent_bridge import session_manager as core
 
     rig = provider_rig
@@ -299,7 +312,7 @@ async def test_cold_resume_refuses_provider_placement_drift_before_spawn(
 
 
 @pytest.mark.asyncio
-async def test_successful_cold_resume_uses_guest_workspace_not_host_cwd(provider_rig):
+async def test_successful_cold_resume_uses_guest_workspace_not_host_cwd(provider_rig: Any) -> None:
     rig = provider_rig
     session, initial = await create(
         rig.manager, rig.target, key="logical-work", agent_name="container:prepared-original",
@@ -316,7 +329,7 @@ async def test_successful_cold_resume_uses_guest_workspace_not_host_cwd(provider
 
 
 @pytest.mark.asyncio
-async def test_caller_handoff_keeps_creation_worktree_scope(provider_rig):
+async def test_caller_handoff_keeps_creation_worktree_scope(provider_rig: Any) -> None:
     rig = provider_rig
     original_ref = "machine/project/worktree#session-one"
     first, _ = await create(
@@ -337,11 +350,13 @@ async def test_caller_handoff_keeps_creation_worktree_scope(provider_rig):
 
 
 @pytest.mark.asyncio
-async def test_uncertain_launch_is_not_retry_permission(provider_rig, monkeypatch):
+async def test_uncertain_launch_is_not_retry_permission(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = provider_rig
     calls = []
 
-    async def interrupted(*args, **kwargs):
+    async def interrupted(*args: Any, **kwargs: Any) -> Any:
         calls.append(kwargs)
         raise RuntimeError("unknown launch result")
 
@@ -357,11 +372,13 @@ async def test_uncertain_launch_is_not_retry_permission(provider_rig, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_proven_drain_before_launch_can_retry_same_key(provider_rig, monkeypatch):
+async def test_proven_drain_before_launch_can_retry_same_key(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = provider_rig
     original = rig.manager.start_session
 
-    async def drained(*args, **kwargs):
+    async def drained(*args: Any, **kwargs: Any) -> Any:
         raise DaemonDrainingError("session")
 
     monkeypatch.setattr(rig.manager, "start_session", drained)
@@ -376,7 +393,9 @@ async def test_proven_drain_before_launch_can_retry_same_key(provider_rig, monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["ended", "native", "missing", "placement"])
-async def test_retired_or_unproven_native_is_never_replaced(provider_rig, change):
+async def test_retired_or_unproven_native_is_never_replaced(
+    provider_rig: Any, change: str,
+) -> None:
     rig = provider_rig
     session, _ = await create(rig.manager, rig.target, key="logical-work")
     if change == "ended":
@@ -395,7 +414,7 @@ async def test_retired_or_unproven_native_is_never_replaced(provider_rig, change
 
 
 @pytest.mark.asyncio
-async def test_concurrent_creation_cannot_launch_twice(provider_rig):
+async def test_concurrent_creation_cannot_launch_twice(provider_rig: Any) -> None:
     rig = provider_rig
     results = await asyncio.gather(*(
         create(rig.manager, rig.target, key="logical-work") for _ in range(2)
@@ -406,7 +425,9 @@ async def test_concurrent_creation_cannot_launch_twice(provider_rig):
 
 
 @pytest.mark.asyncio
-async def test_restarted_manager_replays_original_stopped_native(provider_rig, monkeypatch):
+async def test_restarted_manager_replays_original_stopped_native(
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = provider_rig
     original, first = await create(rig.manager, rig.target, key="logical-work")
     restarted = SessionManager(rig.db)
@@ -420,12 +441,12 @@ async def test_restarted_manager_replays_original_stopped_native(provider_rig, m
     assert not rig.db.execute_read("SELECT * FROM turns")
 
 
-def test_http_keyed_provider_creation_has_no_fabricated_worktree(provider_rig):
+def test_http_keyed_provider_creation_has_no_fabricated_worktree(provider_rig: Any) -> None:
     rig = provider_rig
     app = FastAPI()
     app.state.session_manager = rig.manager
 
-    async def resolve(_name, **_kwargs):
+    async def resolve(_name: str, **_kwargs: Any) -> Any:
         return replace(rig.target)
 
     app.state.resolver = SimpleNamespace(resolve_async=resolve)
@@ -446,10 +467,11 @@ def test_http_keyed_provider_creation_has_no_fabricated_worktree(provider_rig):
 
 @pytest.mark.guard
 def test_current_refresh_fixture_matches_real_http_producer_and_consumer(
-    provider_rig, monkeypatch,
-):
+    provider_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge import creation_custody, protocol, session_start
-    from agent_bridge.models import StartSessionRequest, StartSessionResponse
+    from agent_bridge.models import StartSessionResponse
+    from agent_bridge.session_start_models import StartSessionRequest
 
     fixture = _current_refresh_fixture()
     expected = {**fixture["response"], "protocol_version": protocol.HTTP_PROTOCOL_VERSION}
@@ -489,12 +511,12 @@ def test_current_refresh_fixture_matches_real_http_producer_and_consumer(
     assert StartSessionRequest(creation_key="ordinary").provider_instance == capability["ordinary_provider_instance_default"]
 
 
-def test_http_missing_provider_key_refuses_before_caller_affinity(provider_rig):
+def test_http_missing_provider_key_refuses_before_caller_affinity(provider_rig: Any) -> None:
     rig = provider_rig
     app = FastAPI()
     app.state.session_manager = rig.manager
 
-    async def resolve(_name, **_kwargs):
+    async def resolve(_name: str, **_kwargs: Any) -> Any:
         return replace(rig.target)
 
     app.state.resolver = SimpleNamespace(resolve_async=resolve)
@@ -511,7 +533,7 @@ def test_http_missing_provider_key_refuses_before_caller_affinity(provider_rig):
 
 
 @pytest.mark.asyncio
-async def test_ordinary_keyed_creation_still_refuses_provider_target(provider_rig):
+async def test_ordinary_keyed_creation_still_refuses_provider_target(provider_rig: Any) -> None:
     rig = provider_rig
     with pytest.raises(AcquisitionRefused) as refused:
         await workspace_creation.start(rig.manager, rig.target, key="logical-work")
@@ -520,7 +542,9 @@ async def test_ordinary_keyed_creation_still_refuses_provider_target(provider_ri
     assert not rig.db.execute_read("SELECT * FROM provider_embodiments")
 
 
-def test_client_refuses_older_provider_creation_before_post(monkeypatch):
+def test_client_refuses_older_provider_creation_before_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge.protocol import PROVIDER_CREATION_PROTOCOL_VERSION
 
     client = BridgeClient(base_url="http://127.0.0.1:1", token="test")
@@ -533,11 +557,16 @@ def test_client_refuses_older_provider_creation_before_post(monkeypatch):
         client.start_session(agent="container:prepared", provider_instance=True)
 
 
-def test_client_provider_creation_opt_in_is_explicit(monkeypatch):
+def test_client_provider_creation_opt_in_is_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient(base_url="http://127.0.0.1:1", token="test")
     monkeypatch.setattr(client, "daemon_supports", lambda floor: True)
-    calls = []
-    monkeypatch.setattr(client, "_request", lambda *args, **kwargs: calls.append(args) or {})
+    calls: list[tuple[Any, ...]] = []
+
+    def request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(args)
+        return {}
+
+    monkeypatch.setattr(client, "_request", request)
     client.start_session(agent="container:prepared", creation_key="logical-work")
     client.start_session(agent="container:prepared", creation_key="logical-work", provider_instance=True)
     assert "provider_instance" not in calls[0][2]
@@ -545,20 +574,25 @@ def test_client_provider_creation_opt_in_is_explicit(monkeypatch):
     assert calls[1][2]["provider_instance"] is True
 
 
-def test_cli_provider_creation_without_key_never_falls_back(monkeypatch, capsys):
+def test_cli_provider_creation_without_key_never_falls_back(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_bridge.session_targeting_cli import _cmd_create
 
     with pytest.raises(SystemExit) as refused:
-        _cmd_create(SimpleNamespace(provider_instance=True, creation_key=None))
+        _cmd_create(cast(Any, SimpleNamespace(provider_instance=True, creation_key=None)))
     assert refused.value.code == 2 and "requires --creation-key" in capsys.readouterr().err
 
 
-def test_cli_provider_receipt_has_native_and_venue_not_workspace(monkeypatch, capsys):
+def test_cli_provider_receipt_has_native_and_venue_not_workspace(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_bridge import __main__ as core, session_start_cli, session_targeting_cli
     from agent_bridge.protocol import PROVIDER_CREATION_PROTOCOL_VERSION
     from agent_bridge.workspace_creation_cli import create as cli_create
 
-    floors, calls = [], []
+    floors: list[int] = []
+    calls: list[dict[str, Any]] = []
     venue = {"instance_id": "original-instance", "provider": "fixture-provider"}
     result = {
         "session_id": "bridge-a", "creation": {
@@ -573,13 +607,17 @@ def test_cli_provider_receipt_has_native_and_venue_not_workspace(monkeypatch, ca
     monkeypatch.setattr(core, "_get_caller_session_id", lambda: None)
     monkeypatch.setattr(core, "_worktrees_get", lambda _key: None)
     monkeypatch.setattr(core, "_connection_identity", lambda *a: {"worktree_id": None})
+    def start_session(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return result
+
     client = SimpleNamespace(
-        start_session=lambda **kwargs: calls.append(kwargs) or result,
+        start_session=start_session,
         get_session=lambda _sid: {"status": "idle", "turn_count": 0},
     )
-    cli_create(SimpleNamespace(
+    cli_create(cast(Any, SimpleNamespace(
         target="container:prepared", creation_key="logical-work", provider_instance=True, json=True,
-    ), client, caller_id=None)
+    )), client, caller_id=None)
     output = json.loads(capsys.readouterr().out)
     assert floors == [PROVIDER_CREATION_PROTOCOL_VERSION] and calls[0]["provider_instance"] is True
     assert output["ready"] and output["status"] == "awaiting_first_prompt"
