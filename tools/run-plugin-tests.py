@@ -220,12 +220,10 @@ def _has_pyproject(name: str) -> bool:
 def released_without_tests(names: list[str]) -> list[str]:
     """Named plugins whose test tree the Main release scope removed."""
     from promotion_release_scope import load_scope
-
     try:
-        scope = load_scope(REPO)
+        if (scope := load_scope(REPO)) is None:
+            return []
     except (OSError, ValueError):
-        return []
-    if scope is None:
         return []
     tests = {name: _plugin_dir(name) / "tests" for name in names}
     return [

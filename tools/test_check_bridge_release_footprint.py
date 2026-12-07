@@ -69,7 +69,7 @@ def test_composed_sizes_count_generated_copies_but_not_excluded_bytes(tmp_path: 
         return ["OK generated"]
 
     tracked = [f"{BRIDGE}/src/main.py", f"{BRIDGE}/tests/test_main.py", f"{BRIDGE}/pyproject.toml"]
-    sizes = guard.composed_sizes(root, tracked, compose)
+    sizes, _refs = guard.compose_bridge(root, tracked, compose)
     assert sizes[f"{BRIDGE}/scripts/installer.py"] == 100
     assert sizes[f"{BRIDGE}/src/main.py"] == 10
     assert not any("/tests/" in path for path in sizes)
@@ -78,8 +78,54 @@ def test_composed_sizes_count_generated_copies_but_not_excluded_bytes(tmp_path: 
 def test_composed_sizes_refuse_a_skipped_materialization(tmp_path: Path) -> None:
     root = _fixture(tmp_path)
     try:
-        guard.composed_sizes(root, [f"{BRIDGE}/src/main.py"], lambda _dest: ["SKIP missing asset"])
+        guard.compose_bridge(root, [f"{BRIDGE}/src/main.py"], lambda _dest: ["SKIP missing asset"])
     except RuntimeError as error:
         assert "missing asset" in str(error)
     else:
         raise AssertionError("a SKIP must not produce a size")
+
+
+def _exclude(root: Path, path: str) -> None:
+    policy = root / guard.scope_io.POLICY_PATH
+    data = json.loads(policy.read_text(encoding="utf-8"))
+    data["excluded"][path] = "dev-only"
+    policy.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_excluded_generated_asset_destination_is_reported(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    assets = "src/agent_bridge/receiving_assets/mux"
+    (root / BRIDGE / "launch-wrapper-assets.json").write_text(
+        json.dumps({"payloadDir": assets}), encoding="utf-8")
+    _exclude(root, f"{BRIDGE}/{assets}")
+
+    def compose(dest: Path) -> list[str]:
+        (dest / BRIDGE / assets).mkdir(parents=True)
+        (dest / BRIDGE / assets / "launch.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        return ["OK generated"]
+
+    tracked = [f"{BRIDGE}/{name}" for name in (
+        "src/main.py", "pyproject.toml", "plugin.json", "launch-wrapper-assets.json")]
+    assert f"{BRIDGE}/{assets}" not in guard.manifest_references(root)
+    sizes, refs = guard.compose_bridge(root, tracked, compose)
+    assert f"Bridge runtime path is not released: {BRIDGE}/{assets}" in guard.problems(root, sizes, refs)
+
+
+def test_excluded_vendored_dependency_is_reported(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    (root / "libs" / "zdd").mkdir(parents=True)
+    (root / BRIDGE / "pyproject.toml").write_text(
+        "[tool.uv.sources]\nzdd = { path = \"../../libs/zdd\" }\n", encoding="utf-8")
+    _exclude(root, f"{BRIDGE}/libs/zdd")
+
+    def compose(dest: Path) -> list[str]:
+        (dest / BRIDGE / "libs" / "zdd").mkdir(parents=True)
+        (dest / BRIDGE / "libs" / "zdd" / "zdd.py").write_text("x", encoding="utf-8")
+        (dest / BRIDGE / "pyproject.toml").write_text(
+            "[tool.uv.sources]\nzdd = { path = \"libs/zdd\" }\n", encoding="utf-8")
+        return ["OK vendored"]
+
+    tracked = [f"{BRIDGE}/{name}" for name in ("src/main.py", "pyproject.toml", "plugin.json")]
+    assert guard.problems(root, {}) == []
+    sizes, refs = guard.compose_bridge(root, tracked, compose)
+    assert f"Bridge runtime path is not released: {BRIDGE}/libs/zdd" in guard.problems(root, sizes, refs)
