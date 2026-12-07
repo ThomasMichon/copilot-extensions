@@ -126,7 +126,7 @@ def _expected_discussions(baseline, actual, operation, raw_discussions):
         _, events = thread_evidence([native], principal)
         if (len(events) == 1 and events[0].actor_id == native_identity(principal)
                 and votes[events[0].vote] > 0 and thread["comments"]
-                and all(comment.get("commentType") in (2, "system") for comment in thread["comments"])):
+                and all(comment.get("commentType") in (3, "system") for comment in thread["comments"])):
             expected[identity] = copy.deepcopy(thread)
             votes[events[0].vote] -= 1
     return expected

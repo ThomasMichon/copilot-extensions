@@ -566,6 +566,22 @@ def test_missing_native_discussion_evidence_refuses(setup: tuple[Remediator, Fak
     assert not fake.writes
 
 
+@pytest.mark.parametrize("kind,valid", [("absent", True), (0, True), ("unknown", True), (3, True),
+                                        ("bogus", False), (4, False), (True, False)])
+def test_thread_fingerprint_accepts_every_native_comment_type(kind, valid):
+    row = thread()
+    row["comments"].append({**row["comments"][0], "id": 4, "author": {"id": "bot"}})
+    if kind == "absent":
+        del row["comments"][1]["commentType"]
+    else:
+        row["comments"][1]["commentType"] = kind
+    if valid:
+        assert thread_fingerprint(row)
+    else:
+        with pytest.raises(RemediationError, match="Comment identity"):
+            thread_fingerprint(row)
+
+
 @pytest.mark.parametrize("failure", ["reply", "status"])
 def test_reply_uncertain_partial_reconciles_no_post(setup: tuple[Remediator, Fake, Path], failure: str) -> None:
     op, fake, _ = setup

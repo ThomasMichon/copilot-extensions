@@ -840,6 +840,7 @@ class AzureDevOpsProvider:
                 )
                 for c in t.get("comments", [])
                 if isinstance(c, dict)
+                and c.get("commentType") != 3
                 and str(c.get("commentType", "")).lower() != "system"
                 and str(c.get("content", "")).strip()
             )

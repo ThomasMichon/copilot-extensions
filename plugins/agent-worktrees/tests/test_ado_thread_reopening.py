@@ -69,7 +69,7 @@ def test_inapplicable_incomplete_or_stale_evidence_refuses_without_effect(backen
     elif damage == "deleted":
         row["isDeleted"] = True
     elif damage == "system":
-        row["comments"][0]["commentType"] = 2
+        row["comments"][0]["commentType"] = 3
     elif damage == "vote":
         row["properties"] = {"CodeReviewThreadType": {"$value": "VoteUpdate"}}
     elif damage == "count":

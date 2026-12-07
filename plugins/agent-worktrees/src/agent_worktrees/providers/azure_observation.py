@@ -36,6 +36,21 @@ def property_value(properties, key):
     return value.get("$value") if isinstance(value, dict) else value
 
 
+# Azure DevOps CommentType: unknown=0, text=1, codeChange=2, system=3. The
+# service omits the field for unknown, as on some bot-authored comments. Such
+# a comment is informational: it does not invalidate the read and is not an
+# unresolved discussion.
+COMMENT_TYPE_NAMES = ("unknown", "text", "codeChange", "system")
+
+
+def comment_type_valid(comment) -> bool:
+    """Accept a native comment type, including an absent or unknown type."""
+    kind = comment.get("commentType")
+    if kind is None or isinstance(kind, str):
+        return kind is None or kind in COMMENT_TYPE_NAMES
+    return type(kind) is int and 0 <= kind < len(COMMENT_TYPE_NAMES)
+
+
 def identity(value):
     if not isinstance(value, str) or not value:
         return ""
@@ -80,7 +95,7 @@ def thread_evidence(rows, author_id) -> tuple[tuple[Discussion, ...], tuple[Appr
         comments = row.get("comments") or []
         if not isinstance(comments, list) or any(not isinstance(c, dict) for c in comments):
             raise ValueError("discussion comment evidence is invalid")
-        if any(comment.get("commentType") not in ("text", "system", "codeChange", 1, 2, 3)
+        if any(not comment_type_valid(comment)
                or ("isDeleted" in comment and type(comment["isDeleted"]) is not bool)
                for comment in comments):
             raise ValueError("discussion comment type or deletion evidence is unavailable")

@@ -682,11 +682,27 @@ def test_author_guid_casing_cannot_turn_a_self_vote_into_non_author_approval():
     assert result.author == actor.lower()
 
 
-def test_missing_comment_type_is_incomplete_not_no_unresolved_comments():
+@pytest.mark.parametrize("kind", ["absent", None, 0, "unknown"])
+def test_untyped_bot_comment_is_informational_without_failing_the_read(kind):
     reader = Reader()
-    unknown = thread()
-    del unknown["comments"][0]["commentType"]
-    reader.thread_rows = Collection((unknown,))
+    bot = thread(actor="bot")
+    if kind == "absent":
+        del bot["comments"][0]["commentType"]
+    else:
+        bot["comments"][0]["commentType"] = kind
+    reader.thread_rows = Collection((event(), bot))
+    result = read(reader)
+    assert result.observation.complete
+    assert result.observation.discussions == ()
+    assert gates(result)["comments_resolved"].state == "satisfied"
+
+
+@pytest.mark.parametrize("kind", ["bogus", 4, -1, True, 1.0])
+def test_invalid_comment_type_is_incomplete_not_no_unresolved_comments(kind):
+    reader = Reader()
+    invalid = thread()
+    invalid["comments"][0]["commentType"] = kind
+    reader.thread_rows = Collection((invalid,))
     result = read(reader)
     assert not result.observation.complete
     assert gates(result)["comments_resolved"].state == "unknown"

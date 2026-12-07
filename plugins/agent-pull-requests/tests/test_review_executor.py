@@ -72,7 +72,7 @@ def environment(tmp_path, monkeypatch, request):
         vote_reply = "complete"
         vote_thread_actor = None
         vote_identity_mode = "legacy"
-        system_comment_type = 2
+        system_comment_type = 3
         malformed_author_reply = False
         singleton_continuation = None
         response_ids = None
@@ -901,7 +901,7 @@ def test_unverified_vote_reply_keeps_native_reviewer_id_without_value_based_conf
     assert run(environment)["status"] == "unknown" and len(writes(backend)) == count
 
 
-@pytest.mark.parametrize("identity_mode,system_type", [("indexed", 2), ("indexed", "system"), ("conflict", 2)])
+@pytest.mark.parametrize("identity_mode,system_type", [("indexed", 3), ("indexed", "system"), ("conflict", 3)])
 def test_native_indexed_vote_identity_and_system_enum_are_resolved_before_normalization(environment, identity_mode, system_type):
     _, selected, _, _, backend, _ = environment
     selected["actions"].reverse()
