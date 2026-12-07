@@ -32,12 +32,6 @@ def rotate_live_log(
     writing to the unlinked inode. Truncating the live descriptor after writing
     the backup bounds the file on both platforms without a restart.
     """
-    try:
-        size = log_path.stat().st_size
-        if size < max_bytes:
-            return False
-    except OSError:
-        return False
     active_streams = tuple(
         stream for stream in (streams if streams is not None else (sys.stdout, sys.stderr))
         if stream is not None
@@ -47,6 +41,12 @@ def rotate_live_log(
             stream.flush()
         except OSError:
             pass
+    try:
+        size = log_path.stat().st_size
+        if size < max_bytes:
+            return False
+    except OSError:
+        return False
     backup = log_path.with_name(f"{log_path.name}.1")
     staged = log_path.with_name(f".{log_path.name}.{os.getpid()}.1.tmp")
     try:
