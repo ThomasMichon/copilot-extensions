@@ -6204,7 +6204,7 @@ def _print_boot_provenance() -> None:
 
     # 3. Plugin hook wired
     hook_found = False
-    plugins_root = home / ".copilot" / "installed-plugins"
+    plugins_root = cfg.copilot_home(fallback_home=home) / "installed-plugins"
     if plugins_root.is_dir():
         for hooks_json in plugins_root.rglob("hooks.json"):
             try:

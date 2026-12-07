@@ -10,7 +10,7 @@ const status = tools.find((tool) => tool.name === "handoff_pressure");
 const onPermissionRequest = session.config.permissions?.onRequest ?? session.config.onPermissionRequest;
 const emit = async (type, data = {}) => session.handlers.get(type)?.({ data });
 const sessionId = "fixture-event-log";
-const root = join(process.env.HOME, ".copilot", "session-state", sessionId);
+const root = join(process.env.COPILOT_HOME || join(process.env.HOME, ".copilot"), "session-state", sessionId);
 await mkdir(root, { recursive: true });
 const path = join(root, "events.jsonl");
 const sidecar = join(root, "context-handoff-event-log.json");

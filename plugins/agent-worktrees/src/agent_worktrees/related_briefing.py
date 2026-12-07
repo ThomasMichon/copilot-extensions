@@ -150,7 +150,10 @@ def _find_using_skills(
     if root is None and not override:
         if active_report is _NOT_GIVEN:
             try:
-                report = related.resolve_active_plugins(home=home)
+                from . import config as cfg
+
+                copilot = cfg.copilot_home(fallback_home=Path(home) if home is not None else None)
+                report = related.resolve_active_plugins(home=home, copilot_home=copilot)
             except (OSError, ValueError):
                 return []
         else:
@@ -178,7 +181,7 @@ def _find_using_skills(
                     continue
         return sorted(found_active)
 
-    base = root or Path(override).expanduser()
+    base = root if root is not None else Path(override or "").expanduser()
     try:
         if not base.is_dir():
             return []
@@ -399,7 +402,11 @@ def write_related_briefings(
             scan_failed = False
             if not using_override:
                 try:
-                    using_skills_report = related.resolve_active_plugins()
+                    from . import config as cfg
+
+                    using_skills_report = related.resolve_active_plugins(
+                        copilot_home=cfg.copilot_home(),
+                    )
                 except (OSError, ValueError):
                     scan_failed = True
             # A failed scan must not be retried via installed_plugin_related

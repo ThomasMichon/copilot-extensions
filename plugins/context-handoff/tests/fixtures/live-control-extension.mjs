@@ -85,7 +85,7 @@ assert.match(session.prompts[4], /hard checkpoint boundary reached/);
 
 // The command binds the invocation's session ID, so a pause persists to that
 // session's sidecar even before any tool call initialized state.
-const sessionDir = join(process.env.COPILOT_HOME, ".copilot", "session-state", "live-control-sid");
+const sessionDir = join(process.env.COPILOT_HOME, "session-state", "live-control-sid");
 await mkdir(sessionDir, { recursive: true });
 await command.handler({ args: "pause", sessionId: "live-control-sid" });
 const sidecar = JSON.parse(await readFile(join(sessionDir, "context-handoff-override.json"), "utf-8"));

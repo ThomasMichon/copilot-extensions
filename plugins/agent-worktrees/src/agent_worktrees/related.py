@@ -466,15 +466,15 @@ def _parse_related_pr(raw: Any) -> dict[str, Any]:
 
 def _parse_related_file(path: Path) -> RelatedConfig:
     """Load one related.yaml file, or an empty config when unreadable."""
-    return cast(RelatedConfig, related_acquisition.parse_file(path))
+    return related_acquisition.parse_file(path)
 
 
 def _repo_base_related_path(anchor: Path) -> Path | None:
-    return cast(Path | None, related_acquisition.base_path(anchor))
+    return related_acquisition.base_path(anchor)
 
 
 def _repo_marketplace_overlay_related_path(anchor: Path) -> Path | None:
-    return cast(Path | None, related_acquisition.overlay_path(anchor))
+    return related_acquisition.overlay_path(anchor)
 
 
 def read_related(anchor: str | Path) -> RelatedConfig:
@@ -489,7 +489,7 @@ def read_related(anchor: str | Path) -> RelatedConfig:
     ``.agent-worktrees/related.yaml`` location. Missing, empty, or malformed
     files yield an empty :class:`RelatedConfig`.
     """
-    return cast(RelatedConfig, related_acquisition.read(anchor))
+    return related_acquisition.read(anchor)
 
 
 def _quote(v: str) -> str:
@@ -822,7 +822,9 @@ def installed_plugins_root() -> Path:
     override = os.environ.get(INSTALLED_PLUGINS_ENV)
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".copilot" / "installed-plugins"
+    from . import config as cfg
+
+    return cfg.copilot_home() / "installed-plugins"
 
 
 def _has_plugin_manifest(plugin_dir: Path) -> bool:
@@ -832,7 +834,7 @@ def _has_plugin_manifest(plugin_dir: Path) -> bool:
 
 def _filesystem_plugin_related_anchors(base: Path) -> list[str]:
     """Discover related fragments beneath one explicit plugin payload root."""
-    return cast(list[str], related_acquisition.filesystem_anchors(base))
+    return related_acquisition.filesystem_anchors(base)
 
 
 def installed_plugin_related_anchors(

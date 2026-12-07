@@ -19,7 +19,7 @@ import {
   writeFileSync, readFileSync, existsSync, mkdirSync, renameSync, unlinkSync,
   openSync, closeSync, statSync, readdirSync, linkSync, ftruncateSync, writeSync,
 } from "node:fs";
-import { join, basename, dirname, resolve, posix, win32 } from "node:path";
+import { join, basename, dirname, resolve, isAbsolute, posix, win32 } from "node:path";
 import { execFileSync, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
@@ -2272,9 +2272,15 @@ function cliJson(bin, argv, cwd, timeout = 15000, execute = runCli) {
   }
 }
 
+export function copilotHome() {
+  const override = process.env.COPILOT_HOME?.trim();
+  if (override && isAbsolute(override)) return override;
+  return join(homedir(), ".copilot");
+}
+
 function sessionStateDirFor(sessionId) {
   const safe = safePathSegment(sessionId);
-  return join(homedir(), ".copilot", "session-state", safe);
+  return join(copilotHome(), "session-state", safe);
 }
 
 export function sessionStateHandoffPath(sessionId) {

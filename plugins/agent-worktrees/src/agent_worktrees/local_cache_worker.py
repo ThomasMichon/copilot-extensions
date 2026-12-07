@@ -13,25 +13,29 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import windowless_daemon_kwargs
 from single_instance_lease import AlreadyRunningError, SingleInstance, read_owner_pid
 
 from . import activity, locks
 
+if TYPE_CHECKING:
+    from .local_cache_refresh import RefreshResult
+
 _LOG = logging.getLogger(__name__)
 _MAX_STATE_BYTES = 256 * 1024
 _MAX_LOG_BYTES = 8192
 
 
-def _owner(pid: int) -> dict:
+def _owner(pid: int) -> dict[str, Any]:
     start = locks.process_start_time(pid)
     if start is None:
         raise OSError(f"cannot verify guidance worker process {pid}")
     return {"pid": pid, "start_time": start}
 
 
-def _read(path: Path) -> dict | None:
+def _read(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("rb") as handle:
             raw = handle.read(_MAX_STATE_BYTES + 1)
@@ -68,7 +72,7 @@ def _write(path: Path, text: str) -> None:
         staged.unlink(missing_ok=True)
 
 
-def _save(directory: Path, state: dict) -> None:
+def _save(directory: Path, state: dict[str, Any]) -> None:
     _write(directory / "request.json", json.dumps(state) + "\n")
 
 
@@ -84,7 +88,7 @@ def _gate(directory: Path) -> SingleInstance:
     return SingleInstance(directory, service="local-guidance")
 
 
-def _failed(state: dict, root: Path) -> None:
+def _failed(state: dict[str, Any], root: Path) -> None:
     from .static_preparation import publication_revision
 
     state.update(
@@ -96,7 +100,7 @@ def _failed(state: dict, root: Path) -> None:
     )
 
 
-def _reap(process: subprocess.Popen, root: Path, directory: Path, request_id: str) -> None:
+def _reap(process: subprocess.Popen[Any], root: Path, directory: Path, request_id: str) -> None:
     code = process.wait()
     if code:
         activity.log_event("local_guidance_worker_failed", root=str(root), exit_code=code)
@@ -122,7 +126,7 @@ def _reap(process: subprocess.Popen, root: Path, directory: Path, request_id: st
             gate.release()
 
 
-def queue(root: Path, directory: Path):
+def queue(root: Path, directory: Path) -> RefreshResult:
     import agent_procutil
     cache_arguments = getattr(agent_procutil, "python_cache_policy_args", lambda *a, **k: ["-B"])
 
@@ -303,9 +307,11 @@ def watch_completion(
     """A hook-owned watch lets the next post-tool hook surface late completion."""
     import re
 
+    from . import config as cfg
+
     if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
         return
-    directory = Path.home() / ".copilot" / "session-state" / session_id
+    directory = cfg.copilot_home() / "session-state" / session_id
     if not directory.is_dir() or directory.is_symlink():
         return
     path = directory / "local-guidance-watch.json"

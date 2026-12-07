@@ -38,6 +38,11 @@ def _target(home: Path) -> Path:
     )
 
 
+@pytest.fixture(autouse=True)
+def _clear_copilot_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+
+
 @pytest.mark.parametrize("entrypoint", ["python", "pwsh", "powershell.exe", "bash"])
 def test_cold_writer_preserves_complete_payload(tmp_path: Path, entrypoint: str) -> None:
     from agent_procutil.owned_process import run_caller_owned

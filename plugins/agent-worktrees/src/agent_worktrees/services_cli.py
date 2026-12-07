@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 from . import config as cfg
 from . import git_ops, output, service_sources
@@ -13,13 +14,13 @@ from . import services as svc
 from . import worktree_identity
 
 
-def _core():
+def _core() -> Any:
     from . import __main__ as core
 
     return core
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     sub.add_parser("services", help="Service discovery and management (run 'services' for usage)")
 
 
@@ -156,7 +157,7 @@ def cmd_worktree_dispatch(argv: list[str]) -> int:
     if not handler:
         _worktree_usage()
         return 1
-    return handler(args)
+    return cast(int, handler(args))
 
 
 def cmd_services_dispatch(argv: list[str]) -> int:
@@ -336,7 +337,7 @@ def _resolve_service_source(
 
 def _is_copilot_plugin_name(name: str) -> bool:
     try:
-        root = Path.home() / ".copilot" / "installed-plugins"
+        root = cfg.copilot_home() / "installed-plugins"
         if not root.is_dir():
             return False
         return any((mkt / name).is_dir() for mkt in root.iterdir() if mkt.is_dir())
