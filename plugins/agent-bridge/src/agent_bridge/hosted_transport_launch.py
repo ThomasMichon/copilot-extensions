@@ -192,6 +192,27 @@ def is_hosted_transport(rec: Any) -> bool:
     )
 
 
+def hosted_reap_authorized(rec: Any) -> bool:
+    """Whether a hosted record whose reconnect failed may be reaped now.
+
+    Failing to reach a Host is not evidence that its launch ended: a refused
+    connection or an initialization timeout leaves a live Host and child
+    alive, and its reap would SIGTERM them. Only a committed ``retiring``
+    decision or the pinned Host's confirmed exit (its child then needs
+    custody without any signal) authorizes it. Reads process state, so an
+    async caller runs it off the event loop.
+    """
+    extra = getattr(rec, "extra", None)
+    if not isinstance(extra, dict):
+        return False
+    if extra.get("retiring") is True:
+        return True
+    host_pid = getattr(rec, "host_pid", None)
+    return isinstance(host_pid, int) and hosted_cleanup_pending.exited(
+        host_pid, extra.get("host_process_start"),
+    )
+
+
 def signal_pinned(pid: int, start: str | None) -> str:
     """SIGTERM ``pid`` only while it is the process its creation token pins.
 

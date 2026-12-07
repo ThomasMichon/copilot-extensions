@@ -395,3 +395,83 @@ async def test_an_absent_remote_verdict_keeps_custody_of_a_local_hosted_child(
         async with launch_lock_scope(session):
             await _apply_absent(session_manager, session, rec, "dead")
     _held_until_child_gone(session_manager, world, tmp_path)
+
+
+def _reconnect(session_manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str | None) -> None:
+    """The Host answers (or not) a reattach; ``failure`` is how the attempt fails."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def connect(*_a: object, **_kw: object) -> Any:
+        if failure == "refused":
+            raise ConnectionRefusedError("refused")
+        return SimpleNamespace(
+            attach=AsyncMock(return_value=SimpleNamespace(child_pid=_CHILD)), close=AsyncMock(),
+        )
+
+    async def start_streams(*_a: object, **_kw: object) -> None:
+        if failure == "timeout":
+            raise asyncio.TimeoutError
+
+    streams = SimpleNamespace(reader=object(), writer=object(), child_exit_code=None, aclose=AsyncMock())
+    client = MagicMock(shutdown=AsyncMock(), start_streams=start_streams, pid=_CHILD)
+    monkeypatch.setattr("agent_remote_driver.session_host.client.SessionHostClient.connect", connect)
+    monkeypatch.setattr(
+        "agent_bridge.session_host.acp_adapter.open_acp_streams", AsyncMock(return_value=streams),
+    )
+    monkeypatch.setattr("agent_bridge.session_manager.AcpClient", lambda **_kw: client)
+    monkeypatch.setattr("agent_bridge.privileged_plugins.restore_host_launch", lambda *_a: None)
+    monkeypatch.setattr(session_manager, "_ensure_forward", AsyncMock())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["refused", "timeout"])
+async def test_a_failed_reattach_to_a_live_host_keeps_the_launch_unsignalled(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    failure: str,
+) -> None:
+    """4828189913: a reconnect failure is not the launch's end.
+
+    Startup reattach prunes a failed local attach, but a refused connection or
+    an ACP initialization timeout leaves the Host and child running: nothing
+    is signalled, no cleanup hold is written and the record stays reattachable.
+    """
+    from agent_bridge.session_status import SessionStatus
+
+    rec = _hosted(session_manager)
+    session = session_manager._sessions["s1"]
+    session.acp_session_id = "native-1"
+    _reconnect(session_manager, monkeypatch, failure)
+    async with launch_lock_scope(session):
+        assert await session_manager._reattach_one(
+            rec, session, new_status=SessionStatus.IDLE, prune_on_fail=True,
+        ) is False
+    await _background_reaps(session_manager)
+    stored = _stored(session_manager)
+    assert stored is not None and stored.nonce == "launch-1" and not is_retiring(stored)
+    assert world.signals == [] and world.kills == []
+    assert not list((tmp_path / "ledger").glob("*.json"))
+
+    # The Host answers again: the kept launch is reattached, not replaced.
+    _reconnect(session_manager, monkeypatch, None)
+    async with launch_lock_scope(session):
+        assert await session_manager._reattach_one(
+            rec, session, new_status=SessionStatus.IDLE, prune_on_fail=True,
+        ) is True
+    assert world.signals == [] and _stored(session_manager) is not None
+
+
+@pytest.mark.asyncio
+async def test_an_absent_remote_verdict_never_signals_a_live_local_host(
+    session_manager: Any, world: _World, tmp_path: Path,
+) -> None:
+    from agent_bridge.session_host_recovery_outcomes import _apply_absent
+
+    rec = _hosted(session_manager)
+    session = session_manager._sessions["s1"]
+    async with launch_lock_scope(session):
+        await _apply_absent(session_manager, session, rec, "dead")
+    stored = _stored(session_manager)
+    assert stored is not None and not is_retiring(stored)
+    assert world.signals == [] and not list((tmp_path / "ledger").glob("*.json"))
+    assert "s1" in session_manager._remote_recovery_inconclusive

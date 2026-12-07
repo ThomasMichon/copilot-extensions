@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent_bridge import hosted_transport_prepare
 from agent_bridge.hosted_transport_prepare import (
     HostedLaunch,
     child_exit_handler,
@@ -170,7 +171,12 @@ async def test_far_side_venue_transport_is_never_hosted_locally(
 # ---------------------------------------------------------------------------
 
 
-def test_child_exit_handler_surfaces_the_stderr_tail_once(tmp_path: Path) -> None:
+async def _surfaced() -> None:
+    await asyncio.gather(*list(hosted_transport_prepare._TAIL_READS))
+
+
+@pytest.mark.asyncio
+async def test_child_exit_handler_surfaces_the_stderr_tail_once(tmp_path: Path) -> None:
     log_file = tmp_path / "child.log"
     log_file.write_text("first line\nssh: connect to host mesh-host: refused\n")
     client = SimpleNamespace(_connection_loss_error="Session Host child exited (code=255)")
@@ -181,6 +187,7 @@ def test_child_exit_handler_surfaces_the_stderr_tail_once(tmp_path: Path) -> Non
     handler = child_exit_handler(client, str(log_file), lambda e, d: events.append((e, d)))
     handler(255)
     handler(255)
+    await _surfaced()
 
     assert exits == [255, 255]
     assert [d["text"] for e, d in events if e == "acp_child_log"] == [
@@ -189,6 +196,50 @@ def test_child_exit_handler_surfaces_the_stderr_tail_once(tmp_path: Path) -> Non
     assert client._connection_loss_error.endswith("ssh: connect to host mesh-host: refused")
     # Without a log the client's own callback is used unchanged.
     assert child_exit_handler(client, None) == client.mark_host_child_exited
+
+
+@pytest.mark.asyncio
+async def test_child_exit_notifies_at_once_and_reads_the_tail_off_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exit callback runs in the ACP relay task: slow storage never stalls it.
+
+    The client hears of the exit before the (slow) log read starts, the loop
+    keeps ticking through the read, and the late tail never overwrites an
+    error the client set after the exit.
+    """
+    import threading
+
+    release = threading.Event()
+
+    def slow_tail(_path: str, *_a: Any) -> str:
+        release.wait(5)
+        return "late tail"
+
+    monkeypatch.setattr(hosted_transport_prepare, "_read_stderr_tail", slow_tail)
+    client = SimpleNamespace(_connection_loss_error=None)
+    exits: list[int] = []
+
+    def mark(code: int) -> None:
+        exits.append(code)
+        client._connection_loss_error = f"Session Host child exited (code={code})"
+
+    client.mark_host_child_exited = mark
+    handler = child_exit_handler(client, str(tmp_path / "child.log"))
+    started = time.monotonic()
+    handler(3)
+    assert time.monotonic() - started < 0.5
+    assert exits == [3]
+
+    ticks = 0
+    for _ in range(10):
+        await asyncio.sleep(0.01)
+        ticks += 1
+    assert ticks == 10 and hosted_transport_prepare._TAIL_READS
+    client._connection_loss_error = "a newer error"
+    release.set()
+    await _surfaced()
+    assert client._connection_loss_error == "a newer error"
 
 
 # ---------------------------------------------------------------------------

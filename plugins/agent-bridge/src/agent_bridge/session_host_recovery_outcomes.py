@@ -18,6 +18,7 @@ locks survive.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from .session_manager import log
@@ -110,10 +111,22 @@ def _apply_live(
 async def _apply_absent(
     manager: SessionManager, session: Session, existing: Any, status: str,
 ) -> None:
-    from .hosted_transport_launch import is_hosted_transport
+    from .hosted_transport_launch import hosted_reap_authorized, is_hosted_transport
     from .session_host_launch_fence import LaunchFencePendingError
 
     sid = session.session_id
+    hosted = existing is not None and is_hosted_transport(existing)
+    if hosted and not await asyncio.to_thread(hosted_reap_authorized, existing):
+        # A far-side verdict is no evidence about a local Host: one still
+        # running keeps its launch, unsignalled, and the outcome is held.
+        def hold_live_host() -> None:
+            manager._remote_recovery_skipped.discard(sid)
+            manager._remote_recovery_inconclusive.add(sid)
+
+        if manager._hold_if_current(sid, existing, hold_live_host):
+            log.warning("Session Host %s for %s is not confirmed gone; keeping "
+                        "its local hosted launch", status, sid)
+        return
     # Under the launch lock the installed handles are the inspected launch's
     # whenever the compare-and-set below admits it.
     handles = capture_launch_handles(manager, sid)
@@ -130,9 +143,9 @@ async def _apply_absent(
             manager._disconnected_reattach_failures.pop(sid, None)
 
     try:
-        if existing is not None and is_hosted_transport(existing):
+        if hosted:
             # A local hosted record is its child's only custody; a far-side
-            # verdict never drops it. Its Host stops and observes every pinned
+            # verdict never drops it. Its custody observes every pinned
             # member, retiring the record only once each is confirmed gone.
             await manager._reap_launch(existing, f"Session Host {status}")
             settle()

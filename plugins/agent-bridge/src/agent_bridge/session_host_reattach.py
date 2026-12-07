@@ -189,17 +189,25 @@ class _SessionHostReattachMixin:
         launch when the prune began are stopped.
 
         A local hosted transport's record is never dropped while its Host or
-        child may survive: the caller holds the launch lock, so it is reaped
-        through its custody (:meth:`_reap_launch`), which retires the record
-        only once every pinned member is confirmed gone and otherwise raises
-        pending with the record retained.
+        child may survive. A failed reconnect alone (refused, or an ACP
+        initialization timeout) does not end its launch, so the record is
+        kept and nothing is signalled; a later pass reattaches it. Only once
+        retirement was already committed or the pinned Host is confirmed
+        gone is it reaped through its custody (:meth:`_reap_launch`, the
+        caller holding the launch lock), which retires the record only once
+        every pinned member is confirmed gone and otherwise raises pending
+        with the record retained.
         """
         self = cast("SessionManager", self)
-        from .hosted_transport_launch import is_hosted_transport
+        from .hosted_transport_launch import hosted_reap_authorized, is_hosted_transport
         from .session_manager import log
 
         sid = rec.session_id
         if getattr(rec, "boundary", "local") == "local" and is_hosted_transport(rec):
+            if not await asyncio.to_thread(hosted_reap_authorized, rec):
+                log.warning("Reattach to hosted Session Host for %s failed; its Host "
+                            "is not confirmed gone, so the launch is kept", sid)
+                return
             await self._reap_launch(rec, "failed reattach")
             return
         fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))

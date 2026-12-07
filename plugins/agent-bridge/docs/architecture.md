@@ -1299,6 +1299,12 @@ client, a command target or an elevated relay) under one model:
   its launch lock, and a far-side absent verdict never retires a local hosted
   record. The reap holds every pinned member and keeps the `retiring` record,
   refusing relaunch, until each is confirmed gone.
+- **A failed attach is not a dead launch either.** A reattach that fails
+  (connection error or ACP initialization timeout) or a far-side absent
+  verdict reaps a hosted launch only when its Host's exit is independently
+  confirmed (PID and pinned start token) or the record is already `retiring`.
+  Otherwise nothing is signalled and the record is kept for a later reattach
+  or sweep, so a transient reconnect failure never stops live work.
 - **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
   environment and working directory (plain, sudo-wrapped or the elevated
   relay) without spawning it. The child starts in the bridge's working
@@ -1306,7 +1312,10 @@ client, a command target or an elevated relay) under one model:
   paths resolve unchanged; the Host's state directory is separate. It refuses shapes it cannot host: remote ACP
   endpoints, far-side venues, SSH targets until their hosted auth-hook plan
   exists, and unknown target types. The child runs under this custody, with
-  `AGENT_BRIDGE_SESSION_ID` in its environment. Start and resume do not route
+  `AGENT_BRIDGE_SESSION_ID` in its environment. Its stderr goes to the Host's
+  bounded log; on child exit the client is notified at once and the log tail
+  is read in a worker thread afterwards, so slow storage never stalls the
+  relay. Start and resume do not route
   through it yet.
 
 Residual limits: a descendant that leaves the Host's process group, or breaks

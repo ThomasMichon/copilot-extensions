@@ -138,6 +138,10 @@ def _child_cwd() -> str | None:
         return None
 
 
+# Off-loop stderr-tail reads in flight, held so none is collected mid-read.
+_TAIL_READS: set[asyncio.Task[None]] = set()
+
+
 def child_exit_handler(
     client: Any, stderr_log: str | None, on_event: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> Callable[[int], None]:
@@ -148,25 +152,47 @@ def child_exit_handler(
     ``acp_child_log`` events and folded into the terminal error, as a
     bridge-owned child's was. The Host may report the exit just before its last
     stderr chunk lands, so the tail is best effort.
+
+    The callback runs synchronously in the ACP relay task, so it notifies the
+    client at once and never touches the file there: the tail is read in a
+    worker thread afterwards, and folded into the terminal error only while
+    the client still carries the error this exit set.
     """
     mark_exited = cast("Callable[[int], None]", client.mark_host_child_exited)
     if not stderr_log:
         return mark_exited
+    log_path = stderr_log
     surfaced = False
+
+    async def surface(exit_error: Any) -> None:
+        try:
+            tail = await asyncio.to_thread(_read_stderr_tail, log_path)
+        except Exception:
+            log.debug("Could not read hosted child stderr tail", exc_info=True)
+            return
+        if not tail:
+            return
+        for line in tail.splitlines():
+            log.warning("[child stderr] %s", line)
+            if on_event is not None:
+                with contextlib.suppress(Exception):
+                    on_event("acp_child_log", {"text": line})
+        if getattr(client, "_connection_loss_error", None) == exit_error:
+            client._connection_loss_error = f"{exit_error}\n{tail}"
 
     def exited(exit_code: int) -> None:
         nonlocal surfaced
-        tail = _read_stderr_tail(stderr_log)
-        if tail and not surfaced:
-            surfaced = True
-            for line in tail.splitlines():
-                log.warning("[child stderr] %s", line)
-                if on_event is not None:
-                    with contextlib.suppress(Exception):
-                        on_event("acp_child_log", {"text": line})
         mark_exited(exit_code)
-        if tail:
-            client._connection_loss_error = f"{client._connection_loss_error}\n{tail}"
+        if surfaced:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        surfaced = True
+        task = loop.create_task(surface(getattr(client, "_connection_loss_error", None)))
+        _TAIL_READS.add(task)
+        task.add_done_callback(_TAIL_READS.discard)
 
     return exited
 
