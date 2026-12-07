@@ -9,7 +9,9 @@ downloads only what the runtime uses. This check fails when:
   B. a Bridge manifest or pyproject path dependency names a path that does
      not reach Main (the installed plugin would miss a runtime input). Paths
      are resolved both in Dev and in the composed tree, so generated asset
-     destinations and rewritten vendored dependency paths are checked too;
+     destinations and rewritten vendored dependency paths are checked too.
+     Each asset group member is resolved at its installed ``payloadDir``
+     and its ``canonicalDir``, so excluding one asset file is caught;
   C. the installed Bridge plugin grows past its byte budget. The size is
      measured on a scratch tree composed by Main's own materialization, so
      vendored libs and every generated copy count, with release scope
@@ -111,12 +113,48 @@ def compose_bridge(
         return sizes, manifest_references(dest)
 
 
+def _asset_groups(value: object) -> Iterator[dict[str, object]]:
+    if isinstance(value, dict):
+        if isinstance(value.get("files"), list) and ("payloadDir" in value or "canonicalDir" in value):
+            yield value
+        for item in value.values():
+            yield from _asset_groups(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _asset_groups(item)
+
+
+def _asset_group_references(root: Path, plugin: Path, data: object) -> set[str]:
+    """Group members resolved at their installed (payload) and canonical locations."""
+    refs: set[str] = set()
+    for group in _asset_groups(data):
+        bases = []
+        if isinstance(group.get("payloadDir"), str):
+            bases.append(plugin / str(group["payloadDir"]))
+        if isinstance(group.get("canonicalDir"), str):
+            bases.append(root / str(group["canonicalDir"]))
+        members = group["files"]
+        if not isinstance(members, list):
+            continue
+        for member in members:
+            if not isinstance(member, str) or not member.strip():
+                continue
+            for base in bases:
+                target = base / member.strip()
+                relative = _relative(root, target)
+                if target.exists() and relative is not None:
+                    refs.add(relative)
+    return refs
+
+
 def manifest_references(root: Path) -> set[str]:
     """Existing repository paths named by Bridge manifests and its pyproject."""
     plugin = root / BRIDGE
     refs = set(dependency_roots(root))
     for manifest in sorted(plugin.glob("*.json")):
-        for value in _strings(json.loads(manifest.read_text(encoding="utf-8"))):
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        refs |= _asset_group_references(root, plugin, data)
+        for value in _strings(data):
             value = value.strip().rstrip("/")
             if not value or "://" in value or any(c.isspace() for c in value):
                 continue

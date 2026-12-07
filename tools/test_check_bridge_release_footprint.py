@@ -129,3 +129,26 @@ def test_excluded_vendored_dependency_is_reported(tmp_path: Path) -> None:
     assert guard.problems(root, {}) == []
     sizes, refs = guard.compose_bridge(root, tracked, compose)
     assert f"Bridge runtime path is not released: {BRIDGE}/libs/zdd" in guard.problems(root, sizes, refs)
+
+
+def test_excluded_individual_asset_file_is_reported(tmp_path: Path) -> None:
+    root = _fixture(tmp_path)
+    assets = "src/agent_bridge/receiving_assets/mux"
+    (root / "worktree-manager" / "bin").mkdir(parents=True)
+    (root / "worktree-manager" / "bin" / "pane-wrapper.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (root / BRIDGE / "launch-wrapper-assets.json").write_text(json.dumps({
+        "canonicalDir": "worktree-manager/bin", "payloadDir": assets, "files": ["pane-wrapper.sh"],
+    }), encoding="utf-8")
+    wrapper = f"{BRIDGE}/{assets}/pane-wrapper.sh"
+    _exclude(root, wrapper)
+
+    def compose(dest: Path) -> list[str]:
+        (dest / BRIDGE / assets).mkdir(parents=True)
+        (dest / BRIDGE / assets / "pane-wrapper.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        return ["OK generated"]
+
+    tracked = [f"{BRIDGE}/{name}" for name in (
+        "src/main.py", "pyproject.toml", "plugin.json", "launch-wrapper-assets.json")]
+    assert "worktree-manager/bin/pane-wrapper.sh" in guard.manifest_references(root)
+    sizes, refs = guard.compose_bridge(root, tracked, compose)
+    assert f"Bridge runtime path is not released: {wrapper}" in guard.problems(root, sizes, refs)
