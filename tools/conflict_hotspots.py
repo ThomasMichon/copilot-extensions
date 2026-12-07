@@ -116,8 +116,12 @@ def window_days(until: date | None, days: int, today: date) -> list[date]:
     return [last - timedelta(days=offset) for offset in range(days - 1, -1, -1)]
 
 
-def parse_merged(payload: str) -> list[MergedPullRequest]:
-    """Parse ``gh pr list --json number,createdAt,mergeCommit`` output."""
+def parse_merged(payload: str) -> tuple[int, list[MergedPullRequest]]:
+    """Parse ``gh pr list --json number,createdAt,mergeCommit`` output.
+
+    Returns the number of rows returned, for the search-cap check, and the rows
+    that have a merge commit.
+    """
     rows: object = json.loads(payload or "[]")
     if not isinstance(rows, list):
         raise ValueError("gh pr list did not return a JSON array")
@@ -131,7 +135,7 @@ def parse_merged(payload: str) -> list[MergedPullRequest]:
         oid = commit.get("oid") if isinstance(commit, dict) else None
         if isinstance(number, int) and isinstance(created, str) and isinstance(oid, str) and oid:
             merged.append(MergedPullRequest(number, created, oid))
-    return merged
+    return len(rows), merged
 
 
 def merged_pull_requests(repo: str, days: Iterable[date], gh: Runner) -> list[MergedPullRequest]:
@@ -145,8 +149,8 @@ def merged_pull_requests(repo: str, days: Iterable[date], gh: Runner) -> list[Me
         ])
         if result.returncode != 0:
             raise RuntimeError(f"gh pr list for {day}: {result.stderr.strip()}")
-        rows = parse_merged(result.stdout)
-        if len(rows) >= SEARCH_LIMIT:
+        returned, rows = parse_merged(result.stdout)
+        if returned >= SEARCH_LIMIT:
             raise RuntimeError(f"{day} returned {SEARCH_LIMIT} PRs; the search may be truncated")
         for pr in rows:
             found[pr.number] = pr

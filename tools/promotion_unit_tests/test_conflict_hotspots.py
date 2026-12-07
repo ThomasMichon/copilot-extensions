@@ -107,7 +107,8 @@ def test_merged_pull_requests_queries_each_day_and_refuses_a_truncated_search() 
     assert hotspots.merged_pull_requests("o/r", days, runner) == [MergedPullRequest(9, "2026-12-01T00:00:00Z", "a")]
     assert [call[call.index("--search") + 1] for call in runner.calls] == ["merged:2026-12-06", "merged:2026-12-07"]
 
-    full = [{"number": n, "createdAt": "x", "mergeCommit": {"oid": "a"}} for n in range(hotspots.SEARCH_LIMIT)]
+    full: list[dict[str, object]] = [{"number": 0, "createdAt": "x", "mergeCommit": None}]
+    full += [{"number": n, "createdAt": "x", "mergeCommit": {"oid": "a"}} for n in range(1, hotspots.SEARCH_LIMIT)]
     with pytest.raises(RuntimeError, match="truncated"):
         hotspots.merged_pull_requests("o/r", days, FakeRunner({("gh", "pr", "list"): ok(json.dumps(full))}))
 
