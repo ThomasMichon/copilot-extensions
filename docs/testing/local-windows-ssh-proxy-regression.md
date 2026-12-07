@@ -1,7 +1,7 @@
 # Local Windows SSH proxy regression
 
-After preparing the isolated `agent-bridge` test environment with the turn-key
-runner, the opt-in native smoke test exercises two SSH/proxy cycles from a
+After preparing the isolated `agent-bridge` test environment with the
+[turn-key runner](the-turn-key-runner.md), the opt-in native smoke test exercises two SSH/proxy cycles from a
 consoleless parent with native Windows OpenSSH and, when installed, Git for
 Windows. It checks displayed terminal windows and foreground changes using a
 synthetic proxy, without remote hosts or credentials:
