@@ -103,12 +103,13 @@ layers four protections.
 
 1. **Real-profile guard.** Before anything runs it snapshots the real profile:
    the home directory's top-level entries, `~/.copilot-extensions`,
-   `~/.local/bin` launchers and the per-user daemon-instance registry; on
-   Windows also every Scheduled Task's full definition (actions, triggers,
-   principal, settings including `Enabled`, working directory; from
-   `schtasks /query /xml`, without run-time state) and the HKCU `Run`,
-   `RunOnce` and `Environment` keys; elsewhere the user crontab, systemd user
-   units and autostart entries.
+   `~/.local/bin` launchers, the user's global Git configuration files
+   (installers set options such as `core.longpaths` there) and the per-user
+   daemon-instance registry; on Windows also every Scheduled Task's full
+   definition (actions, triggers, principal, settings including `Enabled`,
+   working directory; from `schtasks /query /xml`, without run-time state) and
+   the HKCU `Run`, `RunOnce` and `Environment` keys; elsewhere the user
+   crontab, systemd user units and autostart entries.
    Afterwards any difference fails the run, and a tolerated difference still
    fails when it names the run's work root. An unreadable surface is an error,
    never treated as clean.

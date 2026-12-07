@@ -248,6 +248,26 @@ def test_scheduled_task_definitions_detect_disabled_and_retriggered_tasks() -> N
         guard.task_definitions('<Tasks><Task version="1.2"></Task></Tasks>')
 
 
+def test_global_git_config_writes_to_the_real_profile_are_detected(tmp_path: Path) -> None:
+    home, config = tmp_path / "home", tmp_path / "xdg"
+    home.mkdir()
+    (home / ".gitconfig").write_text("[user]\n", encoding="utf-8")
+    profile = guard.RealProfile(
+        home=home, daemon_registry=tmp_path / "registry", environment={"XDG_CONFIG_HOME": str(config)},
+    )
+    isolation = guard.IsolationGuard(profile, providers={"git-config": profile.providers()["git-config"]})
+    isolation.start()
+    (home / ".gitconfig").write_text("[user]\n[core]\n\tlongpaths = true\n", encoding="utf-8")
+    (config / "git").mkdir(parents=True)
+    (config / "git" / "config").write_text("[core]\n", encoding="utf-8")
+
+    result = isolation.finish(allow=[], isolation_root=tmp_path / "run")
+
+    assert [(change.label, change.kind) for change in result.violations] == [
+        ("git-config/.gitconfig", "changed"), ("git-config/git/config", "added"),
+    ]
+
+
 def test_git_and_the_producer_ignore_inherited_repository_selectors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

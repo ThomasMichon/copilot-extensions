@@ -90,6 +90,18 @@ def tree_entries(root: Path) -> dict[str, str]:
     return entries
 
 
+def file_entries(files: Mapping[str, Path]) -> dict[str, str]:
+    """Named files fingerprinted by size and mtime; an absent file is omitted."""
+    entries: dict[str, str] = {}
+    for key, path in files.items():
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        entries[key] = f"{info.st_size}:{info.st_mtime_ns}"
+    return entries
+
+
 def top_level_entries(root: Path) -> dict[str, str]:
     try:
         return {entry.name: "dir" if entry.is_dir() else "file" for entry in os.scandir(root)}
@@ -197,8 +209,13 @@ class RealProfile:
 
     def providers(self) -> dict[str, Provider]:
         home = self.home
+        config = Path(self.environment.get("XDG_CONFIG_HOME") or home / ".config")
         providers: dict[str, Provider] = {
             "home": lambda: top_level_entries(home),
+            # Installers set global Git options (for example core.longpaths) in the profile.
+            "git-config": lambda: file_entries({
+                ".gitconfig": home / ".gitconfig", "git/config": config / "git" / "config",
+            }),
             "copilot-extensions": lambda: tree_entries(home / ".copilot-extensions"),
             "local-bin": lambda: tree_entries(home / ".local" / "bin"),
             "daemon-registry": lambda: tree_entries(self.daemon_registry),
