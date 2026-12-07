@@ -60,6 +60,7 @@ from .rendezvous import (
 from .rendezvous import write_endpoint as write_endpoint
 from .service_endpoints import advertised_endpoint as advertised_endpoint
 from .service_connections import Closable as PipeServer, VaultConnections, settle_owned
+from .service_diagnostics import ServiceDiagnostics
 from .service_runtime import serve as _serve
 from . import cache_maintenance, service_cache, service_copy
 from .service_generation import PROCESS_GENERATION, PROTOCOL, ServiceGeneration as ServiceGeneration
@@ -93,7 +94,7 @@ UNLOCK_REQUIRED_ACTIONS = frozenset({
 _DISPATCH_WITHOUT_CREDENTIAL_LOCK = frozenset({
     "ping", "stop", "handoff-export", "git-credential", "seal", "unseal", "kek-list",
     "set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
-    "cache-observation",
+    "cache-observation", "diagnostics",
 })
 
 log = logging.getLogger("agent-vault.service")  # marketplace-isolation: allow logger-namespace
@@ -127,6 +128,7 @@ class VaultService:
         self._last_dismiss: dict[str, bool] = {}
         self._request_ctx = threading.local()  # per-thread request context
         self._cache_warm = CacheWarmQueue(self)
+        self._diagnostics = ServiceDiagnostics()
 
     def keepalive(self) -> None:
         self.last_activity = time.time()
@@ -594,6 +596,8 @@ class VaultService:
             return invalid
         if action == "ping" and request.get("health_only") is True:
             return self._generation_health()
+        if action == "diagnostics":
+            return self._diagnostics.handle(request)
         if action == "cache-observation":
             from .cache_observation import handle as observe_cache
 
@@ -675,6 +679,7 @@ class VaultService:
                     relay.status() if relay else {"state": "disabled", "channel_attached": False}
                 ),
                 "cached": len(self.cache),
+                "memory": self._diagnostics.ping_summary(),
                 "cli": self.cli.status(kpdb or None),
                 "unlocked_vaults": self.cli.unlocked_vaults(),
             }
@@ -1318,7 +1323,7 @@ def main() -> None:
     if args.ensure_selected:
         from .service_generation import ensure_selected
 
-        sys.exit(0 if ensure_selected() else 1)
+        sys.exit(0 if ensure_selected(timeout=300.0) else 1)
 
     if args.ping:
         resp = send_command({"action": "ping"})

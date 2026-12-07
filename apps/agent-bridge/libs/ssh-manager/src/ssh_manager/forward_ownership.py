@@ -51,6 +51,11 @@ MULTIPLEX_OFF_OPTIONS = (
 )
 _FAIL_LOUD = ("-o", "ExitOnForwardFailure=yes")
 _KEEP_FORWARDS = ("-o", "ClearAllForwardings=no")
+# ``LogLevel QUIET`` (printed as ``SILENT``) drops even the fatal message that
+# names a forward the client could not establish, so a client that ends on a
+# failed forward runs at least at ``FATAL``; see :mod:`ssh_manager.forward_failure`.
+_AUDIBLE = ("-o", "LogLevel=FATAL")
+_SILENT = frozenset({"quiet", "silent"})
 # Effective values the client must run with. Keys OpenSSH always prints must be
 # present; the rest are absent on clients that predate them. A forwarding plan
 # may relax the forward-failure and clearing values (see ``ForwardingPlan``).
@@ -272,7 +277,8 @@ class ForwardingPlan:
         return bool(self.forwards)
 
 
-# No declared forwards: the client owns them all and ends if one fails.
+# No declared forwards: the client owns them all and ends if one fails (and
+# logs at ``FATAL`` or above when a quiet configuration would hide why).
 STRICT = ForwardingPlan(_FAIL_LOUD + _KEEP_FORWARDS)
 
 
@@ -366,7 +372,9 @@ def plan_forwarding(
 
     - None declared: the client owns exactly the requested forwards, keeps them
       (``ClearAllForwardings=no``) and ends when one cannot be established
-      (``ExitOnForwardFailure=yes``).
+      (``ExitOnForwardFailure=yes``). When forwards are requested and the
+      configuration silences every log message, it also logs at ``FATAL`` so
+      the refusal that ends it stays readable on stderr.
     - Declared, none requested: the declared forwards run exactly as
       configured, best-effort and unowned, as with a plain ``ssh <alias>``;
       the client does not end when one fails.
@@ -396,9 +404,11 @@ def plan_forwarding(
         return ForwardingPlan(_FAIL_LOUD, forwards=_forward_settings(declared), clears=True)
     _refuse_overlap(host, read.remote_ports, wanted)
     forwards = _forward_settings(declared)
-    if not forwards:
-        return STRICT
-    return ForwardingPlan(_KEEP_FORWARDS, forwards=forwards)
+    if forwards:
+        return ForwardingPlan(_KEEP_FORWARDS, forwards=forwards)
+    if wanted and read.values.get("loglevel") in _SILENT:
+        return ForwardingPlan(STRICT.options + _AUDIBLE)
+    return STRICT
 
 
 def check_effective_launch(
@@ -418,7 +428,9 @@ def check_effective_launch(
     forward may be lost or sit on a requested port, and nothing else may be
     bound. Without declared forwards it must also keep its forwards and exit
     when one fails, unless the plan keeps the configuration's clearing of all
-    forwarding. Raises ``ValueError`` without echoing configuration values.
+    forwarding, and must not silence the message naming a requested forward
+    that failed (``-q`` overrides any ``LogLevel``). Raises ``ValueError``
+    without echoing configuration values.
     """
     effective = tuple(effective)
     read = _read(host, effective)
@@ -441,6 +453,12 @@ def check_effective_launch(
                 f"{' or '.join(sorted(allowed))}"
             )
     wanted = _wanted(requested)
+    if wanted and not plan.profile_forwards and read.values.get("loglevel") in _SILENT:
+        raise ValueError(
+            f"The effective SSH configuration for {host} sets loglevel to a value "
+            "that silences every message; a self-contained client that ends on "
+            "a failed forward must report which one"
+        )
     _refuse_overlap(host, _read(host, plan.forwards).remote_ports, wanted)
     missing = wanted - read.remote_ports
     if missing:

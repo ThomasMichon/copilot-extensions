@@ -1,6 +1,7 @@
 """Manager orchestration uses real slot-local shell boundaries, never Worktrees."""
 from __future__ import annotations
 
+import io
 import json
 import os
 from collections.abc import Callable
@@ -652,6 +653,25 @@ def test_rejected_input_does_not_fence_a_corrected_request_on_the_same_queue(
     assert len(requests) == 1
     assert requests[0].state == "completed" and requests[0].exit_code == 0
     assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
+
+
+def test_main_reports_non_ascii_output_on_a_legacy_codepage_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A redirected Windows stream defaults to the ANSI codepage; relayed setup
+    # output such as a check mark must not escape as UnicodeEncodeError.
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    def relayed(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("\u2713 core install complete.")
+
+    monkeypatch.setattr(footprints, "plan", relayed)
+    assert footprints.main([str(tmp_path / "footprint"), "--apps-root", str(tmp_path / "apps")]) == 1
+    stderr.flush()
+    assert "\u2713 core install complete.".encode() in stderr.buffer.getvalue()
 
 
 @pytest.mark.parametrize("entry,fail_stage", [("console", False), ("console", True), ("module", False)])

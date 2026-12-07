@@ -275,8 +275,15 @@ def _read(path: Path) -> dict[str, str]:
     return read_record(path, plain=_plain, maximum=_MAX_RECORD, identity=_ID)
 
 
-def _write(path: Path, record: dict[str, str]) -> None:
-    write_record(path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private)
+def _write(path: Path, record: dict[str, str], *, deadline: float | None = None) -> None:
+    _remaining(deadline)
+    if deadline is None:
+        write_record(path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private)
+    else:
+        write_record(
+            path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private,
+            remaining=lambda: _remaining(deadline) or 0.0,
+        )
 
 
 def source_provenance(source: Path) -> tuple[Path, str]:
@@ -574,7 +581,7 @@ def test_lifecycle(
 
                         expire_lease(current, bootstrap_monotonic())
                     current["deadline"] = str(min(_wall_clock(), float(current["deadline"])))
-                    _write(path, current)
+                    _write(path, current, deadline=deadline)
                 outcome = cleanup(
                     receipt, **options,
                 )
@@ -891,7 +898,7 @@ def cleanup(
                     ):
                         return result("held", "descendant-settlement-unconfirmed")
                     _remaining(deadline)
-                if not confirm_tree_settled(sys.modules[__name__], path, record):
+                if not confirm_tree_settled(sys.modules[__name__], path, record, deadline):
                     return result("held", "descendant-settlement-unconfirmed")
                 state = identity_state(int(record["pid"]), record["birth"])
                 if state != "dead":
@@ -908,7 +915,7 @@ def cleanup(
                 _remaining(deadline)
             _remaining(deadline)
             record["state"] = "cleaning"
-            _write(path, record)
+            _write(path, record, deadline=deadline)
             for artifact in artifacts:
                 _remaining(deadline)
                 _plain(artifact)
@@ -961,11 +968,17 @@ def _read_cursor(root: Path, runtime_root: str | os.PathLike[str] | None = None)
 
 
 def _write_cursor(
-    root: Path, key: str, runtime_root: str | os.PathLike[str] | None = None,
+    root: Path, key: str, runtime_root: str | os.PathLike[str] | None = None, *,
+    deadline: float | None = None,
 ) -> None:
+    # The cursor records progress already made, so publish it even after the
+    # reconciliation deadline, but never spend sharing retries past it.
+    options = {} if deadline is None else {
+        "remaining": lambda: max(0.0, deadline - _monotonic_clock()),
+    }
     write_cursor(
         _cursor_path(root, runtime_root), key, plain=_plain, header=_CURSOR_HEADER,
-        open_private=open_private,
+        open_private=open_private, **options,
     )
 
 

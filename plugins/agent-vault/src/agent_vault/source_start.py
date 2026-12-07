@@ -61,7 +61,7 @@ def command(args: argparse.Namespace) -> int:
         if not configuration.runtime_enabled():
             print("Agent Vault is inactive; runtime activation requires enabled=true.", file=sys.stderr)
             return 2
-        if not ensure_selected():
+        if not ensure_selected(timeout=300.0):
             print("Error: selected Vault generation is not ready for credential work.", file=sys.stderr)
             return 1
         require_selected_slot()

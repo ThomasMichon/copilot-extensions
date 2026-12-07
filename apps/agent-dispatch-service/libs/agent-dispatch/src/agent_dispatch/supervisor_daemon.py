@@ -46,7 +46,7 @@ from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as _FUTURE_TIMEOUT
 from concurrent.futures import wait as _wait_futures
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
 from plugin_activation import read_json_object, write_json_object_atomic
 
@@ -55,6 +55,7 @@ from .companion import (
     CompanionController,
     CompanionError,
     CompanionIndeterminate,
+    CompanionProcess,
     CompanionResolution,
     DefaultCompanionController,
     ManagedLaunchSnapshot,
@@ -71,6 +72,7 @@ from .loop_governance import LoopGovernance
 from .registrations import RegistrationKind
 from .supervisor_lifecycle import Invocation, daemon_audit
 from .supervisor_reconcile import BoundedReconciliation
+from .supervisor_cycle_reconcile import SupervisorCycleReconciliation
 from .supervisor_native_lifecycle import NativeOwnershipUnconfirmed, native_restart_unit, request_native_restart
 from .supervisor_registration import (  # noqa: F401 -- re-exported below
     DesiredRegistrationSet,
@@ -104,6 +106,14 @@ _GOVERNANCE_BACKOFF_SECONDS = 10.0
 #: successor. Best-effort only; never a correctness guarantee.
 _SHUTDOWN_GRACE_SECONDS = 15.0
 
+
+class _CandidateAcquirer(Protocol):
+    def __call__(
+        self, daemon: SupervisorDaemon, source_admission: Any, *,
+        once: bool, single_instance: bool,
+    ) -> bool: ...
+
+
 def _remaining(deadline: float) -> float:
     """Seconds left until a ``time.monotonic()``-based deadline, never negative.
 
@@ -113,7 +123,13 @@ def _remaining(deadline: float) -> float:
     """
     return max(0.0, deadline - time.monotonic())
 
-class SupervisorDaemon(BoundedReconciliation):
+
+def _companion_process(process: ProcHandle) -> CompanionProcess:
+    """Recover the richer protocol after a companion handle is stored generically."""
+    return cast(CompanionProcess, process)
+
+
+class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
     """The one-per-host master that reconciles the registry into subprocesses.
 
     Drive :meth:`reconcile_once` on a cadence (or call :meth:`serve` to loop).
@@ -136,7 +152,7 @@ class SupervisorDaemon(BoundedReconciliation):
         max_restarts: int | None = None,
         lock: Any | None = None,
         declared_source: Callable[[], Iterable[Any]] | None = None,
-        overrides_source: Callable[[], Mapping[str, dict]] | None = None,
+        overrides_source: Callable[[], Mapping[str, dict[str, Any]]] | None = None,
         client_factory: Callable[[], Any] | None = None,
         target_args: tuple[str, ...] = (),
         companion_controller: CompanionController | None = None,
@@ -207,7 +223,7 @@ class SupervisorDaemon(BoundedReconciliation):
         #: discovery read *errors*, so a transient filesystem/env blip never winds
         #: down live declared units (only a successful read that no longer lists a
         #: unit does). Unconfirmed until the first successful read.
-        self._last_declared: list[dict] | None = None
+        self._last_declared: list[dict[str, Any]] | None = None
         self._published_declared_ids: set[str] = set()
         self._last_merge_diagnostics: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
         self._companion_controller = companion_controller
@@ -224,7 +240,7 @@ class SupervisorDaemon(BoundedReconciliation):
             str, tuple[str, Future[tuple[MaterializedRuntime, ...]]]
         ] = {}
         self._managed_runtime_failures: dict[str, tuple[str, float, int]] = {}
-        self._managed_cleanup_future: Future | None = None
+        self._managed_cleanup_future: Future[Any] | None = None
         self._managed_cleanup_after = 0.0
         #: Every submitted materialize() future stays here until it actually
         #: completes -- unlike ``_managed_runtime_futures``, cancelling a
@@ -232,7 +248,7 @@ class SupervisorDaemon(BoundedReconciliation):
         #: already running, not merely queued) never removes it early, so
         #: the self-update handoff barrier (``_await_runtime_pool_idle``)
         #: keeps seeing it as in flight until it truly finishes.
-        self._managed_runtime_inflight: set[Future] = set()
+        self._managed_runtime_inflight: set[Future[Any]] = set()
         #: Per-managed-companion health-probe and validate()+prepare_managed()
         #: futures. A companion's own health check or (re)launch validation
         #: can block for a long time (a health probe subprocess, or validate()
@@ -242,18 +258,18 @@ class SupervisorDaemon(BoundedReconciliation):
         #: never blocks reconciling every *other* companion in this or later
         #: ticks. See _reconcile_managed's "one stubborn task holds up the
         #: whole reconcile loop" fix.
-        self._managed_health_futures: dict[str, tuple[str, Future]] = {}
-        self._managed_validate_futures: dict[str, tuple[str, Future]] = {}
+        self._managed_health_futures: dict[str, tuple[str, Future[bool | None]]] = {}
+        self._managed_validate_futures: dict[str, tuple[str, Future[None]]] = {}
         #: Same bounded-poll treatment for the _managed_uncertain selected-
         #: state recovery path's own validate() call (recover_live()'s
         #: precondition) -- separate from _managed_validate_futures since
         #: recovery never calls prepare_managed() the way a (re)launch does.
-        self._managed_recovery_validate_futures: dict[str, tuple[str, Future]] = {}
+        self._managed_recovery_validate_futures: dict[str, tuple[str, Future[None]]] = {}
         #: Same off-thread treatment for a *non*-managed companion's health
         #: probe (e.g. agent-ssh-dtssh-host) in reconcile_once's crash-revival
         #: pass -- a stuck probe subprocess must not block noticing/reviving
         #: any other unit that tick.
-        self._unmanaged_health_futures: dict[str, Future] = {}
+        self._unmanaged_health_futures: dict[str, Future[bool | None]] = {}
         #: Every health/validate probe future ever submitted, kept here until
         #: it is actually done() -- unlike the three dicts above, a snapshot
         #: superseding an in-flight probe (or a completed one being popped
@@ -265,7 +281,7 @@ class SupervisorDaemon(BoundedReconciliation):
         #: wait that's supposed to bound how long it can block interpreter
         #: exit. Pruned (entries already done() removed) at each poll and at
         #: shutdown, so it never grows unbounded over a long-running daemon.
-        self._probe_inflight: set[Future] = set()
+        self._probe_inflight: set[Future[Any]] = set()
         #: An owned runtime executor abandoned by a failed self-update spawn
         #: while it still had a genuinely stuck probe/validate worker (see
         #: _maybe_self_update's failure branch): its own reference gets
@@ -287,7 +303,7 @@ class SupervisorDaemon(BoundedReconciliation):
         #: self._runtime_executor itself becomes None), so a repeat call
         #: only pays the grace wait for a genuinely NEW future, never a
         #: second wait on one already accounted for.
-        self._shutdown_waited_futures: set[Future] = set()
+        self._shutdown_waited_futures: set[Future[Any]] = set()
         self._shutdown_drained: bool = True
         self._units: dict[str, ManagedUnit] = {}
         #: Live self-update wiring (see the module-level notes above
@@ -349,7 +365,7 @@ class SupervisorDaemon(BoundedReconciliation):
     def _recheck_governance(self, checkpoint: str) -> dict[str, Any] | None:
         return self._governance.recheck(checkpoint)
 
-    def _desired(self) -> dict[str, dict]:
+    def _desired(self) -> dict[str, dict[str, Any]]:
         """Active registrations scoped to this daemon's (machine, env), minus
         operator overrides.
 
@@ -377,7 +393,7 @@ class SupervisorDaemon(BoundedReconciliation):
             )
         return self._companion_controller
 
-    def _resolve_companion_desired(self, desired: dict[str, dict]) -> None:
+    def _resolve_companion_desired(self, desired: dict[str, dict[str, Any]]) -> None:
         current: dict[str, CompanionResolution] = {}
         self._managed_uncertain.clear()
         present = {
@@ -556,7 +572,7 @@ class SupervisorDaemon(BoundedReconciliation):
             self._managed_runtime_failures.pop(rid, None)
 
     def _materialize_managed_runtime_desired(
-        self, desired: Mapping[str, dict]
+        self, desired: Mapping[str, dict[str, Any]]
     ) -> None:
         """Prepare cells asynchronously; stale completions never authorize a launch."""
         present = {
@@ -607,7 +623,9 @@ class SupervisorDaemon(BoundedReconciliation):
     # -- unit lifecycle ------------------------------------------------------
 
     @staticmethod
-    def _rollback_allowed(snapshot: ManagedLaunchSnapshot, registration: dict) -> bool:
+    def _rollback_allowed(
+        snapshot: ManagedLaunchSnapshot, registration: dict[str, Any],
+    ) -> bool:
         previous = snapshot.to_dict()["registration"]
         keys = ("id", "kind", "source", "owner", "machine", "env")
         if any(previous.get(key) != registration.get(key) for key in keys):
@@ -764,7 +782,7 @@ class SupervisorDaemon(BoundedReconciliation):
         )
 
     def _desired_managed_snapshot(
-        self, rid: str, registration: dict
+        self, rid: str, registration: dict[str, Any],
     ) -> ManagedLaunchSnapshot | None:
         if rid in self._managed_uncertain:
             return None
@@ -784,10 +802,10 @@ class SupervisorDaemon(BoundedReconciliation):
     ] | None:
         record = self._read_transition_group(group_id)
         if record is not None:
-            selected, rollback, pending = record
-            if set(selected) == set(rids):
-                return selected, rollback, pending
-            if pending is None and set(selected) <= set(rids):
+            selected_record, rollback, pending = record
+            if set(selected_record) == set(rids):
+                return selected_record, rollback, pending
+            if pending is None and set(selected_record) <= set(rids):
                 # A newly-declared member joined this transition group (e.g. a
                 # sibling companion that was previously invalid/undeclared and
                 # has now become valid -- the exact sequence that regressed
@@ -910,7 +928,7 @@ class SupervisorDaemon(BoundedReconciliation):
         getattr(summary, "recovered" if launched.recovered else bucket).append(rid)
 
     def _reconcile_transition_groups(
-        self, desired: dict[str, dict], summary: ReconcileSummary, *, deadline: float
+        self, desired: dict[str, dict[str, Any]], summary: ReconcileSummary, *, deadline: float
     ) -> set[str]:
         grouped: dict[str, list[str]] = {}
         for rid, registration in desired.items():
@@ -931,6 +949,11 @@ class SupervisorDaemon(BoundedReconciliation):
                 desired_snapshots = {
                     rid: self._desired_managed_snapshot(rid, desired[rid]) for rid in rids
                 }
+                available_snapshots = {
+                    rid: snapshot
+                    for rid, snapshot in desired_snapshots.items()
+                    if snapshot is not None
+                }
                 wants_transition = any(
                     self._managed_transition_key(
                         (
@@ -945,20 +968,17 @@ class SupervisorDaemon(BoundedReconciliation):
                 if pending is None:
                     if (
                         not wants_transition
-                        and all(snapshot is not None for snapshot in desired_snapshots.values())
+                        and len(available_snapshots) == len(rids)
                         and not any(
-                            desired_snapshots[rid].fingerprint != selected[rid].fingerprint
+                            available_snapshots[rid].fingerprint != selected[rid].fingerprint
                             for rid in rids
                         )
                     ):
                         continue
                     handled.update(rids)
-                    if not all(snapshot is not None for snapshot in desired_snapshots.values()):
+                    if len(available_snapshots) != len(rids):
                         continue
-                    target = {
-                        rid: desired_snapshots[rid]  # type: ignore[index]
-                        for rid in rids
-                    }
+                    target = available_snapshots
                 else:
                     target = pending
                     handled.update(rids)
@@ -1245,7 +1265,7 @@ class SupervisorDaemon(BoundedReconciliation):
 
     def _reconcile_managed(
         self,
-        desired: dict[str, dict],
+        desired: dict[str, dict[str, Any]],
         summary: ReconcileSummary,
         *,
         skip: set[str] | None = None,
@@ -1290,7 +1310,7 @@ class SupervisorDaemon(BoundedReconciliation):
         for rid in managed:
             registration = desired[rid]
             authority = companion_authority_fingerprint(registration)
-            unit = self._units.get(rid)
+            unit: ManagedUnit | None = self._units.get(rid)
             previous = (
                 unit.companion_resolution.managed_snapshot
                 if unit is not None and unit.companion_resolution is not None
@@ -1301,7 +1321,9 @@ class SupervisorDaemon(BoundedReconciliation):
                     unit is not None and unit.companion_resolution is not None
                     and unit.proc is not None and unit.proc.poll() is not None
                 ):
-                    self._companion().retire_crashed(unit.companion_resolution, unit.proc)
+                    self._companion().retire_crashed(
+                        unit.companion_resolution, _companion_process(unit.proc),
+                    )
                     unit.proc = None
                 if previous is None and unit is None:
                     accepted = self._companion_resolutions.get(rid)
@@ -1399,7 +1421,7 @@ class SupervisorDaemon(BoundedReconciliation):
                     unit is not None and unit.proc is None
                     and unit.fingerprint == snapshot.fingerprint
                 )
-                restarts = unit.restarts + 1 if crashed else 0
+                restarts = unit.restarts + 1 if crashed and unit is not None else 0
                 if unit is not None and not self._stop(rid):
                     summary.skipped.append(rid)
                     continue
@@ -1453,7 +1475,7 @@ class SupervisorDaemon(BoundedReconciliation):
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def _materializer(self, reg: dict) -> Callable[[str, dict], str]:
+    def _materializer(self, reg: dict[str, Any]) -> Callable[[str, dict[str, Any]], str]:
         """A per-registration spec writer: persist an inline spec dict to a stable
         file under the run dir so the kind's runtime (a subprocess) can read it.
 
@@ -1462,7 +1484,7 @@ class SupervisorDaemon(BoundedReconciliation):
         """
         rid = reg["id"]
 
-        def materialize(name: str, payload: dict) -> str:
+        def materialize(name: str, payload: dict[str, Any]) -> str:
             safe = "".join(c if c.isalnum() or c in "._-" else "-" for c in rid)
             path = self._spec_dir() / f"{safe}.{name}.json"
             path.write_text(json.dumps(payload), encoding="utf-8")
@@ -1470,9 +1492,10 @@ class SupervisorDaemon(BoundedReconciliation):
 
         return materialize
 
-    def _start(self, reg: dict, summary: ReconcileSummary, *, bucket: str) -> None:
+    def _start(self, reg: dict[str, Any], summary: ReconcileSummary, *, bucket: str) -> None:
         rid = reg["id"]
         resolution = self._companion_resolutions.get(rid)
+        proc: ProcHandle
         if reg.get("kind") == RegistrationKind.PLUGIN_COMPANION:
             if resolution is None:
                 summary.skipped.append(rid)
@@ -1523,7 +1546,7 @@ class SupervisorDaemon(BoundedReconciliation):
             getattr(summary, bucket).append(rid)
 
     def _poll_unmanaged_health(
-        self, rid: str, resolution: CompanionResolution | None, deadline: float
+        self, rid: str, resolution: CompanionResolution, deadline: float
     ) -> bool | None:
         """Non-managed sibling of ``_poll_managed_health`` (see its docstring):
         a stuck or indeterminate probe subprocess for one companion must never
@@ -1567,15 +1590,17 @@ class SupervisorDaemon(BoundedReconciliation):
         proc = unit.proc
         source_withdrawing = self._source_handoff is not None and self._source_handoff["phase"] == "withdrawing"
         if proc is not None and unit.kind == RegistrationKind.PLUGIN_COMPANION:
+            resolution = unit.companion_resolution
+            if resolution is None:
+                log.error("cannot confirm retirement of companion %s without its resolution", rid)
+                return False
+            companion_process = _companion_process(proc)
             try:
-                self._companion().stop(unit.companion_resolution, proc)
+                self._companion().stop(resolution, companion_process)
             except (CompanionError, CompanionIndeterminate, OSError, subprocess.SubprocessError):
                 if source_withdrawing:
                     return False
-                if (
-                    unit.companion_resolution is not None
-                    and unit.companion_resolution.managed_snapshot is not None
-                ):
+                if resolution.managed_snapshot is not None:
                     log.exception("cannot confirm retirement of managed companion %s", rid)
                     return False
                 log.exception("error stopping companion %s; forcing retirement", rid)
@@ -1585,9 +1610,7 @@ class SupervisorDaemon(BoundedReconciliation):
                     OSError,
                     subprocess.SubprocessError,
                 ):
-                    self._companion().retire_crashed(
-                        unit.companion_resolution, proc
-                    )
+                    self._companion().retire_crashed(resolution, companion_process)
         elif proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -1625,140 +1648,6 @@ class SupervisorDaemon(BoundedReconciliation):
             self._reconcile_deadline = None
             self._reconcile_token = None
 
-    def _reconcile_cycle(self, summary: ReconcileSummary, reconcile_deadline: float) -> ReconcileSummary:
-        self._phase("discovery")
-        desired = self._desired()
-        self._phase("units")
-        summary.deduplicated = list(self._deduplicated)
-        summary.conflicts = list(self._conflicts)
-        # 1. stop units no longer desired (removed or paused)
-        for rid in list(self._units):
-            if rid not in desired:
-                unit = self._units[rid]
-                if self._stop(rid):
-                    summary.stopped.append(rid)
-                    if (
-                        unit.companion_resolution is not None
-                        and unit.registration.get("spec", {}).get("managed_runtime")
-                        and rid not in self._managed_uncertain
-                    ):
-                        self._withdraw_stopped_managed(desired)
-
-        # 2. restart units whose definition changed
-        grouped = self._reconcile_transition_groups(desired, summary, deadline=reconcile_deadline)
-        self._phase("managed")
-        managed = self._reconcile_managed(desired, summary, skip=grouped, deadline=reconcile_deadline)
-        self._cleanup_managed_runtimes()
-        for rid, reg in desired.items():
-            if rid in managed or rid in grouped:
-                continue
-            unit = self._units.get(rid)
-            if unit is not None and _spec_fingerprint(reg) != unit.fingerprint:
-                if self._stop(rid):
-                    if unit.registration.get("spec", {}).get("managed_runtime"):
-                        self._companion().forget_managed(rid)
-                    self._start(reg, summary, bucket="restarted")
-
-        # 3. revive crashed units (backoff-gated, cap-bounded)
-        now = self.clock()
-        # Health shares the discovery/receipt/managed phase deadline.
-        health_deadline = reconcile_deadline
-        self._phase("health")
-        for rid, reg in desired.items():
-            if rid in managed or rid in grouped:
-                continue
-            unit = self._units.get(rid)
-            if unit is None or unit.proc is None:
-                continue
-            if (
-                unit.kind == RegistrationKind.PLUGIN_COMPANION
-                and unit.proc.poll() is None
-            ):
-                healthy = self._poll_unmanaged_health(
-                    rid, unit.companion_resolution, health_deadline
-                )
-                if healthy is False:
-                    summary.unhealthy.append(rid)
-                    self._stop(rid)
-                    self._start(reg, summary, bucket="restarted")
-                    continue
-                if healthy is None:
-                    # Probe just submitted or still in flight -- never block;
-                    # treat as healthy for THIS tick and re-check next time --
-                    # UNLESS the process has already exited in the meantime,
-                    # since a probe that will never resolve for an already-
-                    # exited process (e.g. a socket-based check that just
-                    # hangs) must not permanently suppress crash-revival by
-                    # deferring forever. Fall through to the existing crash
-                    # handling below in that case.
-                    if unit.proc.poll() is None:
-                        continue
-            if unit.proc.poll() is None:
-                continue  # still running
-            # crashed
-            if unit.kind == RegistrationKind.PLUGIN_COMPANION:
-                try:
-                    self._companion().retire_crashed(
-                        unit.companion_resolution, unit.proc
-                    )
-                except (
-                    CompanionError,
-                    CompanionIndeterminate,
-                    OSError,
-                    subprocess.SubprocessError,
-                ) as exc:
-                    log.error(
-                        "could not retire crashed companion %s tree: %s",
-                        rid,
-                        exc,
-                    )
-                    summary.skipped.append(rid)
-                    continue
-            if self.max_restarts is not None and unit.restarts >= self.max_restarts:
-                log.error(
-                    "registration %s exceeded max restarts (%d); leaving stopped",
-                    rid, self.max_restarts,
-                )
-                unit.dead = True
-                unit.proc = None
-                summary.skipped.append(rid)
-                continue
-            if unit.restart_after and now < unit.restart_after:
-                continue  # still in backoff
-            unit.restarts += 1
-            self._units.pop(rid, None)
-            # Any in-flight health probe belonged to the crashed process;
-            # never let it linger and have its (stale) result silently
-            # applied to the freshly-revived one on a later tick -- it stays
-            # tracked in _probe_inflight for shutdown() regardless.
-            self._unmanaged_health_futures.pop(rid, None)
-            self._start(reg, summary, bucket="revived")
-            revived = self._units.get(rid)
-            if revived is not None:
-                revived.restarts = unit.restarts
-                revived.restart_after = now + self.restart_backoff
-
-        # 4. start newly-registered units
-        for rid, reg in desired.items():
-            if rid in managed or rid in grouped:
-                continue
-            if rid not in self._units:
-                self._start(reg, summary, bucket="started")
-
-        def _alive(u: ManagedUnit) -> bool:
-            return u.proc is not None and u.proc.poll() is None
-
-        summary.running = sorted(
-            rid for rid, u in self._units.items() if not u.dead and _alive(u)
-        )
-        summary.backing_off = sorted(
-            rid for rid, u in self._units.items() if not u.dead and not _alive(u)
-        )
-        summary.dead = sorted(rid for rid, u in self._units.items() if u.dead)
-        self._phase("complete")
-        summary.progress = self.progress_snapshot()
-        return summary
-
     # -- serve loop ----------------------------------------------------------
 
     def _await_runtime_pool_idle(self, timeout: float) -> bool:
@@ -1780,6 +1669,24 @@ class SupervisorDaemon(BoundedReconciliation):
             return True
         _done, not_done = _wait_futures(pending, timeout=timeout)
         return not not_done
+
+    def _drain_tracked_futures(self, timeout: float) -> None:
+        self._close_pool_metadata_admission()
+        deadline = time.monotonic() + timeout
+        while True:
+            self._prune_probe_inflight()
+            self._track_companion_receipt_futures(self._companion())
+            pending = set(self._managed_runtime_inflight) | self._probe_inflight
+            if self._managed_cleanup_future is not None:
+                pending.add(self._managed_cleanup_future)
+            unseen = pending - self._shutdown_waited_futures
+            if not unseen:
+                return
+            _, not_done = _wait_futures(unseen, timeout=max(0.0, deadline - time.monotonic()))
+            self._shutdown_waited_futures.update(pending)
+            self._shutdown_drained = self._shutdown_drained and not not_done
+            if not_done:
+                return
 
     def shutdown(self) -> bool:
         """Wind down every running unit (best-effort).
@@ -1873,7 +1780,21 @@ class SupervisorDaemon(BoundedReconciliation):
             from .supervisor_source import advance_handoff
 
             state = self._source_handoff
-            return advance_handoff(self, state["root"], state["version"], state["target"])
+            advance = cast(
+                Callable[[SupervisorDaemon, Path, str, Path], bool],
+                advance_handoff,
+            )
+            return advance(self, state["root"], state["version"], state["target"])
+        if (
+            self._self_update_install_dir is None
+            or self._self_update_running_version is None
+            or self._self_update_stale_target is None
+        ):
+            log.error("supervisor self-update is enabled without its selection callbacks")
+            return False
+        install_dir = self._self_update_install_dir
+        running_version = self._self_update_running_version
+        stale_target = self._self_update_stale_target
         now = self.clock()
         if now - self._self_update_last_check < self.self_update_poll_interval:
             return False
@@ -1884,10 +1805,8 @@ class SupervisorDaemon(BoundedReconciliation):
         ):
             return False
         try:
-            root = self._self_update_install_dir()
-            target = self._self_update_stale_target(
-                root, self._self_update_running_version
-            )
+            root = install_dir()
+            target = stale_target(root, running_version)
         except Exception:
             log.debug("supervisor self-update staleness check failed", exc_info=True)
             return False
@@ -1897,8 +1816,13 @@ class SupervisorDaemon(BoundedReconciliation):
         from .supervisor_source import advance_handoff, is_profiled_application
 
         selected = read_current_version(root)
-        if selected and is_profiled_application(root, selected, target):
-            return advance_handoff(self, root, selected, target)
+        is_profiled = cast(Callable[[Path, str, Path], bool], is_profiled_application)
+        advance = cast(
+            Callable[[SupervisorDaemon, Path, str, Path], bool],
+            advance_handoff,
+        )
+        if selected and is_profiled(root, selected, target):
+            return advance(self, root, selected, target)
         if action_inhibited(
             "supervisor-self-update", logger=log, root=root, automatic=True,
         ):
@@ -1935,6 +1859,25 @@ class SupervisorDaemon(BoundedReconciliation):
         except NativeOwnershipUnconfirmed as exc:
             log.warning("supervisor self-update deferred: %s", exc)
             return False
+        if native_unit is None and (
+            self._self_update_spawn is None or self._self_update_argv is None
+        ):
+            log.error("supervisor self-update has no spawned-handoff configuration")
+            return False
+        self_update_spawn = self._self_update_spawn
+        self_update_argv = self._self_update_argv
+        if self._cycle_status_future is not None:
+            _wait_futures([self._cycle_status_future], timeout=_SHUTDOWN_GRACE_SECONDS)
+        if (
+            self._cycle_status_future is not None
+            and not self._cycle_status_future.done()
+        ):
+            daemon_audit(self, "handoff", "status-publication-pending", outcome="deferred")
+            log.warning(
+                "supervisor self-update deferred: cycle status publication "
+                "still owns its generation; retaining singleton"
+            )
+            return False
         if native_unit is None and self._progress_future is not None:
             _wait_futures([self._progress_future], timeout=_SHUTDOWN_GRACE_SECONDS)
         if (
@@ -1958,8 +1901,9 @@ class SupervisorDaemon(BoundedReconciliation):
         if native_unit is not None:
             request_native_restart(self, native_unit)
             return True
+        assert self_update_spawn is not None and self_update_argv is not None
         try:
-            self._self_update_spawn(target, self._self_update_argv)
+            self_update_spawn(target, self_update_argv)
         except Exception:
             daemon_audit(self, "handoff", "spawn-request-returned", outcome="fail")
             log.warning("supervisor self-update: spawn failed at %s; reclaiming singleton lease", target, exc_info=True)
@@ -2026,8 +1970,9 @@ class SupervisorDaemon(BoundedReconciliation):
         single_instance: bool = True,
         on_cycle: Callable[[ReconcileSummary], None] | None = None,
         on_cycle_start: Callable[[int, float], None] | None = None,
-        on_progress: Callable[[dict], None] | None = None,
-        source_admission=None,
+        on_cycle_failure: Callable[[int], None] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        source_admission: Any = None,
     ) -> int:
         """Run the daemon: reconcile each tick until interrupted.
 
@@ -2046,12 +1991,17 @@ class SupervisorDaemon(BoundedReconciliation):
         heartbeat file to be noticed. ``on_cycle_start`` additionally lets a
         caller (the CLI) persist the cycle-start timestamp somewhere queryable
         (e.g. the runtime-status file) for programmatic staleness checks.
+        ``on_cycle_failure`` receives the cycle ID and records a cycle that
+        failed before completion.
         """
         self._progress_callback = on_progress
         if source_admission is not None:
             from .supervisor_source import acquire_candidate
 
-            if not acquire_candidate(self, source_admission, once=once, single_instance=single_instance):
+            candidate_acquirer = cast(_CandidateAcquirer, acquire_candidate)
+            if not candidate_acquirer(
+                self, source_admission, once=once, single_instance=single_instance,
+            ):
                 return 3
         if source_admission is None and single_instance and not self.acquire_singleton():
             daemon_audit(self, "selection", "singleton-held-by-peer", outcome="skipped")
@@ -2083,6 +2033,9 @@ class SupervisorDaemon(BoundedReconciliation):
                         break
                     self.sleep(_GOVERNANCE_BACKOFF_SECONDS)
                     continue
+                cycle_started = False
+                cycle_finished = False
+                cycle_id: int | None = None
                 try:
                     before_reconcile = self._recheck_governance("pre-mutation:reconcile")
                     if (
@@ -2102,6 +2055,7 @@ class SupervisorDaemon(BoundedReconciliation):
                     self._cycle_count += 1
                     cycle_id = self._cycle_count
                     cycle_started_at = self.clock()
+                    cycle_started = True
                     log.info("supervisor reconcile cycle %d starting", cycle_id)
                     if on_cycle_start is not None:
                         with contextlib.suppress(Exception):
@@ -2119,14 +2073,37 @@ class SupervisorDaemon(BoundedReconciliation):
                     )
                     if on_cycle is not None:
                         on_cycle(summary)
+                    cycle_finished = True
                     if self._maybe_self_update():
                         self.self_update_triggered = True
                         break
                 except KeyboardInterrupt:
                     break
                 except CompanionIndeterminate:
+                    if (
+                        on_cycle_failure is not None and cycle_id is not None
+                        and cycle_started and not cycle_finished
+                    ):
+                        try:
+                            on_cycle_failure(cycle_id)
+                        except Exception as failure_error:
+                            log.error(
+                                "supervisor cycle failure status could not be published (%s)",
+                                type(failure_error).__name__,
+                            )
                     log.warning("supervisor reconcile cycle is indeterminate")
                 except Exception as exc:  # pragma: no cover -- never die on a blip
+                    if (
+                        on_cycle_failure is not None and cycle_id is not None
+                        and cycle_started and not cycle_finished
+                    ):
+                        try:
+                            on_cycle_failure(cycle_id)
+                        except Exception as failure_error:
+                            log.error(
+                                "supervisor cycle failure status could not be published (%s)",
+                                type(failure_error).__name__,
+                            )
                     log.exception("supervisor reconcile cycle failed")
                     # A connection-level failure most likely means the coordinator
                     # restarted onto a new ephemeral port; re-resolve its endpoint

@@ -3770,11 +3770,13 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         interval: float = 30.0,
         on_cycle: Callable[[list[str]], None] | None = None,
         on_cycle_start: Callable[[], None] | None = None,
+        on_cycle_failure: Callable[[], None] | None = None,
     ) -> None:
         """Run :meth:`poll_once` each cycle, waiting between cycles.
 
         Push delivery changes latency only; the timeout always preserves ordinary
-        fixed-interval reconciliation as the correctness floor.
+        fixed-interval reconciliation as the correctness floor. ``on_cycle_failure``
+        publishes a cycle that ended before completion.
         """
         from .diagnostic_logs import maintain_file_logging
 
@@ -3799,6 +3801,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                             return
                         continue
                     try:
+                        cycle_started = True
+                        cycle_finished = False
                         if on_cycle_start is not None:
                             on_cycle_start()
                         spawned = self.poll_once()
@@ -3807,9 +3811,18 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
 
                             with SpawnDiagnostics(supervisor_id=self.supervisor_id).stage("on_cycle"):
                                 on_cycle(spawned)
+                        cycle_finished = True
                     except KeyboardInterrupt:
                         return
                     except Exception as exc:
+                        if on_cycle_failure is not None and cycle_started and not cycle_finished:
+                            try:
+                                on_cycle_failure()
+                            except Exception as failure_error:
+                                log.error(
+                                    "supervision cycle failure status could not be published (%s)",
+                                    type(failure_error).__name__,
+                                )
                         # The causal stage already recorded the filtered error. Rendering
                         # its traceback here would reintroduce credentials and prompts.
                         log.error("supervision cycle failed (%s); inspect spawn stage records",

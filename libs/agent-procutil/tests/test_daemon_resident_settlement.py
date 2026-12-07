@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+import time
 from typing import NoReturn
 from unittest.mock import Mock
 
@@ -104,6 +106,75 @@ def test_reconcile_holds_finished_resident_until_supervised_tree_settles(
     result = store.reconcile(root, 128, 5)[0]
     assert (result.status, result.removed) == ("settled", (str(witness),))
     assert not receipt.record_path.exists() and not witness.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows staging-file sharing")
+def test_reconcile_deadline_bounds_tree_settlement_publication(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import _daemon_instance_io as record_io
+
+    root, runtime = instance_store
+    receipt, _ = _finished_resident(
+        runtime, supervisor_pid="4322", supervisor_birth="supervisor",
+    )
+    witness = receipt.record_path.with_suffix(".settled")
+    store._write(witness, {**store._read(receipt.record_path), "tree_settled": "1"})
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    replace = record_io._replace_snapshot
+
+    def held(
+        staging: Path, target: Path, *, remaining: Callable[[], float] | None = None,
+    ) -> None:
+        if target == receipt.record_path:
+            with staging.open("rb"):
+                replace(staging, target, remaining=remaining)
+        else:
+            replace(staging, target, remaining=remaining)
+
+    monkeypatch.setattr(record_io, "_replace_snapshot", held)
+    started = time.monotonic()
+    result = store.reconcile(root, 128, .1)
+    assert time.monotonic() - started < 1
+    assert (result[0].status, result[0].reason) == ("held", "TimeoutError")
+    assert receipt.record_path.exists() and witness.exists()
+    assert store._read(receipt.record_path).get("tree_settled") is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows staging-file sharing")
+def test_reconcile_deadline_bounds_cleanup_record_publication(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import _daemon_instance_io as record_io
+
+    root, runtime = instance_store
+    receipt = store.reserve(DaemonInstanceSpec(
+        "expired", runtime, Path(__file__).resolve(), purpose="unattended-test",
+    ))
+    with store._locked(receipt) as path:
+        record = store._read(path)
+        record.update(pid="4321", birth="fixture", state="running")
+        store._write(path, record)
+    wall_clock = store._wall_clock
+    monkeypatch.setattr(store, "_wall_clock", lambda: wall_clock() + 20000)
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    replace = record_io._replace_snapshot
+
+    def held(
+        staging: Path, target: Path, *, remaining: Callable[[], float] | None = None,
+    ) -> None:
+        if target == receipt.record_path:
+            with staging.open("rb"):
+                replace(staging, target, remaining=remaining)
+        else:
+            replace(staging, target, remaining=remaining)
+
+    monkeypatch.setattr(record_io, "_replace_snapshot", held)
+    started = time.monotonic()
+    result = store.reconcile(root, 128, .1)
+    assert time.monotonic() - started < 1
+    assert (result[0].status, result[0].reason) == ("held", "TimeoutError")
+    assert store._read(receipt.record_path)["state"] == "running"
 
 
 def test_reconcile_retries_after_interruption_following_witness_removal(

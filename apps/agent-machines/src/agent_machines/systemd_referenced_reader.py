@@ -89,6 +89,7 @@ async def _reference(bus: MessageBus, owner: str, member: str, name: str) -> Non
 
 async def _observe(
     bus: MessageBus, bus_path: Path, uid: int, names: tuple[str, ...],
+    _operation_deadline: float,
 ) -> ReferencedManagerObservation:
     before = await reader._observe(bus, bus_path, uid, names)
     return await _observe_units(bus, before, names)

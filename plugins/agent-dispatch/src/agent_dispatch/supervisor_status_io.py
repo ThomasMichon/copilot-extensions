@@ -2,70 +2,253 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import json
 import math
 import os
+import threading
 import time
 from pathlib import Path
+from typing import Any, cast
+
+_STATUS_WRITE_LOCK = threading.Lock()
+_STATUS_PROCESS_START_LOCK = threading.Lock()
+_STATUS_PROCESS_START_PID: int | None = None
+_STATUS_PROCESS_START_PROVIDER: Callable[[int], str | None] | None = None
+_STATUS_PROCESS_START_TOKEN: str | None = None
 
 
-def write_runtime_status(scope: str, summary) -> None:
+@contextmanager
+def serialized_status_write() -> Iterator[None]:
+    """Serialize short, same-process status-file read/replace operations."""
+    with _STATUS_WRITE_LOCK:
+        yield
+
+
+def write_runtime_status(
+    scope: str, summary: Any, *, cycle_id: int | None = None,
+    started_at: float | None = None,
+) -> None:
     from . import __version__
 
+    if (cycle_id is None) != (started_at is None):
+        raise RuntimeError("supervisor completion cycle metadata is incomplete")
     path = runtime_status_path(scope)
     path.parent.mkdir(parents=True, exist_ok=True)
-    previous, _error = read_status(path)
-    payload = {
-        "runtime_version": __version__,
-        "updated_at": getattr(summary, "completed_at", time.time()),
-        "cycle_started_at": (previous or {}).get("cycle_started_at"),
-        "cycle_id": (previous or {}).get("cycle_id"),
-        "generation": (previous or {}).get("generation"),
-        "progress": getattr(summary, "progress", None),
-        "running": summary.running,
-        "backing_off": summary.backing_off,
-        "dead": getattr(summary, "dead", []),
-    }
-    for key in ("owner", "lane_readiness"):
-        if key in (previous or {}):
-            payload[key] = previous[key]
-    payload["completed_cycle"] = {
-        "cycle_id": payload["cycle_id"], "started_at": payload["cycle_started_at"],
-        "completed_at": payload["updated_at"], "generation": payload["generation"],
-        "runtime_version": __version__,
-    }
-    temporary = path.with_suffix(f".{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(temporary, path)
+    with serialized_status_write():
+        previous, _error = read_status(path)
+        published_cycle_id = (
+            cycle_id if cycle_id is not None else (previous or {}).get("cycle_id")
+        )
+        published_started_at = (
+            started_at if started_at is not None else (previous or {}).get("cycle_started_at")
+        )
+        payload = {
+            "runtime_version": __version__,
+            "updated_at": getattr(summary, "completed_at", time.time()),
+            "cycle_state": "completed",
+            "first_cycle_failed": False,
+            "cycle_started_at": published_started_at,
+            "cycle_id": published_cycle_id,
+            "generation": (previous or {}).get("generation"),
+            "progress": getattr(summary, "progress", None),
+            "running": summary.running,
+            "backing_off": summary.backing_off,
+            "dead": getattr(summary, "dead", []),
+        }
+        for key in ("owner", "lane_readiness", "profile_binding"):
+            if previous is not None and key in previous:
+                payload[key] = previous[key]
+        payload["completed_cycle"] = {
+            "cycle_id": published_cycle_id, "started_at": published_started_at,
+            "completed_at": payload["updated_at"], "generation": payload["generation"],
+            "runtime_version": __version__,
+        }
+        temporary = path.with_suffix(f".{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(temporary, path)
 
 
-def completed_cycle_ready(payload: dict) -> bool:
-    cycle = payload.get("completed_cycle")
+def status_process_start_token(pid: int) -> str | None:
+    from .companion import process_start_token
+
+    if pid != os.getpid():
+        return process_start_token(pid)
+    global _STATUS_PROCESS_START_PID, _STATUS_PROCESS_START_PROVIDER, _STATUS_PROCESS_START_TOKEN
+    with _STATUS_PROCESS_START_LOCK:
+        if (
+            _STATUS_PROCESS_START_PID == pid
+            and _STATUS_PROCESS_START_PROVIDER is process_start_token
+            and _STATUS_PROCESS_START_TOKEN is not None
+        ):
+            return _STATUS_PROCESS_START_TOKEN
+        token = process_start_token(pid)
+        if isinstance(token, str) and token:
+            _STATUS_PROCESS_START_PID = pid
+            _STATUS_PROCESS_START_PROVIDER = process_start_token
+            _STATUS_PROCESS_START_TOKEN = token
+        else:
+            _STATUS_PROCESS_START_PID = None
+            _STATUS_PROCESS_START_PROVIDER = None
+            _STATUS_PROCESS_START_TOKEN = None
+        return token
+
+
+def write_cycle_start(
+    path: Path, cycle_id: int, started_at: float, *,
+    runtime_version: str, pid: int, start_token: str | None,
+    authority_target: str | None = None, readiness_identity: str | None = None,
+    first_cycle_failed: bool = False, profile_binding: dict[str, str] | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    generation = {"pid": pid, "start_token": start_token}
+    with serialized_status_write():
+        previous, _err = read_status(path)
+        payload = dict(previous or {})
+        payload["cycle_started_at"] = started_at
+        payload["cycle_id"] = cycle_id
+        payload["cycle_state"] = "running"
+        payload["runtime_version"] = runtime_version
+        payload["generation"] = generation
+        payload["progress"] = {"phase": "starting", "observed_at": started_at, "cycle_id": cycle_id}
+        if authority_target is not None:
+            payload["owner"] = {"pid": pid, "authority_target": authority_target}
+        if readiness_identity is not None:
+            from .supervisor_lane_status import CAPABILITY
+
+            payload["lane_readiness"] = {
+                "capability": CAPABILITY, "settings_identity": readiness_identity,
+            }
+        else:
+            payload.pop("lane_readiness", None)
+        if profile_binding is None:
+            payload.pop("profile_binding", None)
+        else:
+            payload["profile_binding"] = dict(profile_binding)
+        generation_changed = any((previous or {}).get(key) != payload.get(key) for key in (
+            "generation", "runtime_version", "lane_readiness", "profile_binding",
+        ))
+        if generation_changed:
+            payload["updated_at"] = None
+            payload.pop("completed_cycle", None)
+            payload["first_cycle_failed"] = first_cycle_failed
+        else:
+            payload["updated_at"] = (previous or {}).get("updated_at")
+            if first_cycle_failed:
+                payload["first_cycle_failed"] = True
+            elif type(payload.get("first_cycle_failed")) is not bool:
+                payload["first_cycle_failed"] = "completed_cycle" not in payload
+        temporary = path.with_suffix(f".{pid}.tmp")
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(temporary, path)
+
+
+def completed_cycle_ready(payload: dict[str, Any]) -> bool:
+    if "completed_cycle" not in payload and (
+        payload.get("cycle_state") in {"running", "failed"}
+        or payload.get("first_cycle_failed") is True
+    ):
+        return False
+    cycle_value = payload.get("completed_cycle")
     if "completed_cycle" not in payload:
-        cycle = {
+        cycle_data: dict[str, Any] = {
             "cycle_id": payload.get("cycle_id"), "started_at": payload.get("cycle_started_at"),
             "completed_at": payload.get("updated_at"),
         }
-    elif (
-        not isinstance(cycle, dict) or cycle.get("generation") != payload.get("generation")
-        or cycle.get("runtime_version") != payload.get("runtime_version")
-    ):
+    elif not isinstance(cycle_value, dict):
         return False
-    if "completed_cycle" in payload and (
-        type(payload.get("cycle_id")) is not int or type(cycle.get("cycle_id")) is not int
-        or payload["cycle_id"] < cycle["cycle_id"]
-        or (payload.get("updated_at") is not None and (
-            type(payload["updated_at"]) not in (int, float) or not math.isfinite(payload["updated_at"])
-        ))
-    ):
-        return False
-    started, completed = cycle.get("started_at"), cycle.get("completed_at")
+    else:
+        cycle_data = cast(dict[str, Any], cycle_value)
+        if (
+            cycle_data.get("generation") != payload.get("generation")
+            or cycle_data.get("runtime_version") != payload.get("runtime_version")
+        ):
+            return False
+    if "completed_cycle" in payload:
+        current_cycle_id = payload.get("cycle_id")
+        completed_cycle_id = cycle_data.get("cycle_id")
+        updated_at = payload.get("updated_at")
+        if (
+            type(current_cycle_id) is not int or type(completed_cycle_id) is not int
+            or current_cycle_id < completed_cycle_id
+            or (
+                updated_at is not None and (
+                    not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool)
+                    or not math.isfinite(updated_at)
+                )
+            )
+        ):
+            return False
+    started, completed = cycle_data.get("started_at"), cycle_data.get("completed_at")
     return (
-        type(cycle.get("cycle_id")) is int and cycle["cycle_id"] > 0
-        and type(started) in (int, float) and type(completed) in (int, float)
+        type(cycle_data.get("cycle_id")) is int and cycle_data["cycle_id"] > 0
+        and isinstance(started, (int, float)) and not isinstance(started, bool)
+        and isinstance(completed, (int, float)) and not isinstance(completed, bool)
         and math.isfinite(started) and math.isfinite(completed)
         and started <= completed <= time.time()
     )
+
+
+def first_cycle_pending(payload: dict[str, Any]) -> bool:
+    if (
+        "completed_cycle" in payload
+        or payload.get("cycle_state") != "running"
+        or payload.get("first_cycle_failed") is not False
+        or "updated_at" not in payload
+    ):
+        return False
+    cycle_id = payload.get("cycle_id")
+    started = payload.get("cycle_started_at")
+    progress = payload.get("progress")
+    if (
+        isinstance(progress, dict)
+        and type(progress.get("cycle_id")) is int
+        and progress.get("cycle_id") == cycle_id
+        and progress.get("generation") == payload.get("generation")
+        and progress.get("phase") == "failed"
+    ):
+        return False
+    return (
+        type(cycle_id) is int and cycle_id > 0
+        and isinstance(started, (int, float)) and not isinstance(started, bool)
+        and math.isfinite(started)
+        and started <= time.time()
+        and payload["updated_at"] is None
+    )
+
+
+def write_cycle_failure(
+    scope: str, expected_cycle_id: int, *, start_token: str | None = None,
+) -> None:
+    path = runtime_status_path(scope)
+    pid = os.getpid()
+    if start_token is None:
+        from .companion import process_start_token
+
+        start_token = process_start_token(pid)
+    with serialized_status_write():
+        payload, error = read_status(path)
+        if error is not None or payload is None:
+            raise RuntimeError("supervisor failure status is unavailable")
+        generation = payload.get("generation")
+        if (
+            not isinstance(generation, dict)
+            or generation.get("pid") != pid
+            or not isinstance(start_token, str) or not start_token
+            or generation.get("start_token") != start_token
+        ):
+            raise RuntimeError("supervisor progress generation is superseded")
+        cycle_id = payload.get("cycle_id")
+        if type(cycle_id) is not int or cycle_id <= 0:
+            raise RuntimeError("supervisor progress cycle is unavailable")
+        if type(expected_cycle_id) is not int or cycle_id != expected_cycle_id:
+            raise RuntimeError("supervisor progress cycle is superseded")
+        payload["cycle_state"] = "failed"
+        payload["first_cycle_failed"] = "completed_cycle" not in payload
+        temporary = path.with_suffix(f".{pid}.tmp")
+        temporary.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        os.replace(temporary, path)
 
 
 def runtime_status_path(scope: str, *, directory: Path | None = None) -> Path:
@@ -75,7 +258,7 @@ def runtime_status_path(scope: str, *, directory: Path | None = None) -> Path:
     return lock_path_for(run_dir() if directory is None else directory, scope).with_suffix(".status.json")
 
 
-def read_status(path: Path) -> tuple[dict | None, str | None]:
+def read_status(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -86,23 +269,26 @@ def read_status(path: Path) -> tuple[dict | None, str | None]:
         return None, "status-json-invalid"
     if not isinstance(payload, dict):
         return None, "status-object-required"
-    return payload, None
+    return cast(dict[str, Any], payload), None
 
 
-def write_progress(path: Path, progress: dict, *, pid: int, start_token: str | None) -> None:
-    payload, error = read_status(path)
-    if error is not None or payload is None:
-        raise RuntimeError("supervisor progress snapshot is unavailable")
-    if payload.get("cycle_id") != progress.get("cycle_id"):
-        raise RuntimeError("supervisor progress cycle is superseded")
-    generation = payload.get("generation")
-    if (
-        not isinstance(generation, dict) or generation.get("pid") != pid
-        or not isinstance(start_token, str) or not start_token
-        or generation.get("start_token") != start_token
-    ):
-        raise RuntimeError("supervisor progress generation is superseded")
-    payload["progress"] = {**progress, "generation": generation}
-    temporary = path.with_suffix(f".{pid}.tmp")
-    temporary.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(temporary, path)
+def write_progress(
+    path: Path, progress: dict[str, Any], *, pid: int, start_token: str | None,
+) -> None:
+    with serialized_status_write():
+        payload, error = read_status(path)
+        if error is not None or payload is None:
+            raise RuntimeError("supervisor progress snapshot is unavailable")
+        if payload.get("cycle_id") != progress.get("cycle_id"):
+            raise RuntimeError("supervisor progress cycle is superseded")
+        generation = payload.get("generation")
+        if (
+            not isinstance(generation, dict) or generation.get("pid") != pid
+            or not isinstance(start_token, str) or not start_token
+            or generation.get("start_token") != start_token
+        ):
+            raise RuntimeError("supervisor progress generation is superseded")
+        payload["progress"] = {**progress, "generation": generation}
+        temporary = path.with_suffix(f".{pid}.tmp")
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(temporary, path)

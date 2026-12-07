@@ -115,6 +115,7 @@ def test_internal_owner_receipts_preserve_custody_and_transaction_flags(
     namespace: dict[str, Any] = {
         "__name__": PACKAGE + ".service_dispatch", "__package__": PACKAGE,
         "contextlib": SimpleNamespace(ExitStack=forbidden),
+        "time": SimpleNamespace(monotonic=lambda: 0.0),
         "cache_warm_selection": warm_selection,
         "service_cache": SimpleNamespace(
             custody=forbidden, ServiceCacheUnavailable=RuntimeError, UNAVAILABLE="fixture-unavailable",
@@ -123,15 +124,19 @@ def test_internal_owner_receipts_preserve_custody_and_transaction_flags(
     body: list[ast.stmt] = [
         node for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "__future__"
-        or isinstance(node, ast.FunctionDef) and node.name == "handle_admitted"
+        or isinstance(node, ast.FunctionDef) and node.name in {"handle_admitted", "_dispatch"}
     ]
-    assert len(body) == 2
+    assert len(body) == 3
     exec(compile(ast.Module(body=body, type_ignores=[]), str(dispatch_source), "exec"), namespace)
     context = local()
     context.kpdb, context.group = "fixture-database", "Example"
     selected = warm_selection.WarmSelection(str(Path(ROOT.anchor) / "selected"), False)
     statuses: list[object] = []
     dispatches: list[object] = []
+    recorded: list[tuple[object, bool, float]] = []
+    diagnostics = SimpleNamespace(requests=SimpleNamespace(
+        record=lambda action, ok, seconds: recorded.append((action, ok, seconds)),
+    ))
 
     def status(_kpdb: str, _group: str, *, selection: object) -> dict[str, object]:
         statuses.append(selection)
@@ -155,7 +160,7 @@ def test_internal_owner_receipts_preserve_custody_and_transaction_flags(
         service = SimpleNamespace(
             _request_ctx=context, _credential_lock=None, _check_password_ttl=forbidden,
             _cache_warm=SimpleNamespace(foreground=nullcontext, status=status),
-            _dispatch_request=dispatch,
+            _dispatch_request=dispatch, _diagnostics=diagnostics,
         )
         for offered in offers:
             request: dict[str, Any] = {"action": action}
@@ -174,6 +179,13 @@ def test_internal_owner_receipts_preserve_custody_and_transaction_flags(
                 assert receipt["state"] == ("queued" if offered else "not-queued")
     assert statuses == [selected] * (4 * len(responses))
     assert len(dispatches) == 4 * 3 * len(responses)
+    assert recorded == [
+        (action, bool(response["ok"]), 0.0)
+        for action, response in product(
+            ("set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read"), responses,
+        )
+        for _offered in offers
+    ]
 
 
 def test_ssh_root_anchor_is_validated_before_the_internal_owner(

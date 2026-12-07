@@ -6,12 +6,19 @@ import copy
 import logging
 import time
 import threading
+from collections import deque
 from collections.abc import Callable
-from concurrent.futures import CancelledError, Executor, Future, ThreadPoolExecutor, TimeoutError
-from typing import Any
+from concurrent.futures import (
+    CancelledError, Executor, Future, ThreadPoolExecutor, TimeoutError,
+)
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .companion import CompanionIndeterminate
 from .supervisor_sources import SupervisorSources
+
+if TYPE_CHECKING:
+    from .companion import CompanionController, CompanionResolution
+    from .supervisor_registration import ManagedUnit
 
 log = logging.getLogger("agent-dispatch.supervisor-daemon")
 
@@ -19,32 +26,56 @@ log = logging.getLogger("agent-dispatch.supervisor-daemon")
 class BoundedReconciliation(SupervisorSources):
     """Internal master mixin; futures remain in the existing shutdown accounting."""
 
+    if TYPE_CHECKING:
+        _cycle_count: int
+        _companion_controller: CompanionController | None
+        _companion_resolutions: dict[str, CompanionResolution]
+        _managed_uncertain: set[str]
+        _managed_runtime_inflight: set[Future[Any]]
+        _managed_cleanup_future: Future[Any] | None
+        _shutdown_waited_futures: set[Future[Any]]
+        _shutdown_drained: bool
+        _units: dict[str, ManagedUnit]
+
+        def _companion(self) -> CompanionController: ...
+
     def _init_bounded_reconciliation(self) -> None:
-        self._reconcile_deadline = None
-        self._reconcile_token = None
-        self._receipt_reconcile_future = None
-        self._receipt_executor = None
-        self._read_executor = None
-        self._publication_executor = None
-        self._provider_executor = None
-        self._inventory_executor = None
-        self._progress_executor = None
-        self._progress_future = None
-        self._progress_worker_active = False
-        self._progress_latest = None
-        self._progress_cache = None
-        self._status_callback = None
-        self._status_latest = None
-        self._status_start_latest = None
+        self._reconcile_deadline: float | None = None
+        self._reconcile_token: object | None = None
+        self._receipt_reconcile_future: Future[Any] | None = None
+        self._receipt_executor: Executor | None = None
+        self._read_executor: Executor | None = None
+        self._publication_executor: Executor | None = None
+        self._provider_executor: Executor | None = None
+        self._inventory_executor: Executor | None = None
+        self._progress_executor: ThreadPoolExecutor | None = None
+        self._progress_future: Future[None] | None = None
+        self._progress_worker_active: bool = False
+        self._cycle_status_executor: ThreadPoolExecutor | None = None
+        self._cycle_status_future: Future[None] | None = None
+        self._cycle_status_worker_active: bool = False
+        self._progress_latest: dict[str, Any] | None = None
+        self._progress_cache: dict[str, Any] | None = None
+        self._status_callback: Callable[[dict[str, Any]], None] | None = None
+        self._status_latest: tuple[Any, Callable[[Any], None], int] | None = None
+        self._runtime_status_latest: tuple[Any, Callable[[Any], None], int] | None = None
+        self._status_start_latest: tuple[int, float, Callable[[int, float], None]] | None = None
+        self._cycle_status_events: deque[
+            tuple[int, Literal["start", "failure"], Callable[[int], None]]
+        ] = deque(maxlen=2)
+        self._cycle_start_latest: tuple[int, float] | None = None
+        self._first_cycle_failed = False
+        self._first_cycle_completed = False
         self._progress_lock = threading.Lock()
-        self._retired_bounded_executors = []
-        self._declaration_publisher = None
-        self._resolution_futures = {}
-        self._selection_futures = {}
-        self._discovery_futures = {}
+        self._retired_bounded_executors: list[Executor] = []
+        self._declaration_publisher: Any | None = None
+        self._resolution_futures: dict[str, tuple[str | None, Future[Any]]] = {}
+        self._selection_futures: dict[str, tuple[str | None, Future[Any]]] = {}
+        self._discovery_futures: dict[str, Future[Any]] = {}
+        self._discovery_attempts: dict[str, int] = {}
         self._init_source_collection()
-        self._progress_callback = None
-        self._phase_name = "idle"
+        self._progress_callback: Callable[[dict[str, Any]], None] | None = None
+        self._phase_name: str = "idle"
         self._progress_warning_after: dict[str, float] = {}
 
     def _shutdown_bounded_pools(self, drained: bool) -> None:
@@ -55,6 +86,7 @@ class BoundedReconciliation(SupervisorSources):
         for field in (
             "_receipt_executor", "_read_executor", "_publication_executor",
             "_provider_executor", "_inventory_executor", "_progress_executor",
+            "_cycle_status_executor",
         ):
             pool = getattr(self, field)
             if pool is not None:
@@ -99,64 +131,267 @@ class BoundedReconciliation(SupervisorSources):
                 return
             self._probe_inflight.add(self._progress_future)
 
-    def queue_final_status(self, summary, callback: Callable) -> None:
+    def _start_cycle_status_worker(self) -> None:
+        with self._progress_lock:
+            previous = self._cycle_status_future
+            if self._cycle_status_worker_active:
+                if previous is None or not previous.done():
+                    return
+                self._cycle_status_worker_active = False
+            if previous is not None and previous.done() and not previous.cancelled():
+                try:
+                    previous.result()
+                except Exception as exc:
+                    self._warn_progress_failure("status-worker-unavailable", exc)
+            try:
+                if self._cycle_status_executor is None:
+                    self._cycle_status_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="dispatch-status",
+                    )
+                self._cycle_status_worker_active = True
+                self._cycle_status_future = self._cycle_status_executor.submit(
+                    self._publish_cycle_status,
+                )
+            except RuntimeError as exc:
+                self._cycle_status_worker_active = False
+                if self._cycle_status_executor is not None:
+                    self._cycle_status_executor.shutdown(wait=False, cancel_futures=True)
+                    self._cycle_status_executor = None
+                self._warn_progress_failure("status-worker-unavailable", exc)
+                return
+            self._probe_inflight.add(self._cycle_status_future)
+
+    @property
+    def first_cycle_failed(self) -> bool:
+        with self._progress_lock:
+            return self._first_cycle_failed
+
+    def queue_final_status(self, summary: Any, callback: Callable[[Any], None]) -> None:
+        self._queue_final_status(
+            summary, lambda _cycle_id, _started_at: callback,
+        )
+
+    def queue_final_runtime_status(
+        self, summary: Any, callback: Callable[[Any, int, float | None], None],
+    ) -> None:
         summary.completed_at = self.clock()
         with self._progress_lock:
-            self._status_latest = (summary, callback, self._cycle_count)
+            cycle_id = self._cycle_count
+            cycle_start = self._cycle_start_latest
+            started_at = cycle_start[1] if cycle_start is not None and cycle_start[0] == cycle_id else None
+
+            def publish(completed: Any) -> None:
+                callback(completed, cycle_id, started_at)
+
+            self._runtime_status_latest = (summary, publish, cycle_id)
             self._progress_latest = {
                 "phase": "complete", "observed_at": summary.completed_at,
-                "cycle_id": self._cycle_count,
+                "cycle_id": cycle_id,
+            }
+        self._start_cycle_status_worker()
+        self._start_progress_worker()
+
+    def _queue_final_status(
+        self, summary: Any,
+        callback_factory: Callable[[int, float | None], Callable[[Any], None]],
+    ) -> None:
+        summary.completed_at = self.clock()
+        with self._progress_lock:
+            cycle_id = self._cycle_count
+            cycle_start = self._cycle_start_latest
+            started_at = cycle_start[1] if cycle_start is not None and cycle_start[0] == cycle_id else None
+            self._status_latest = (
+                summary, callback_factory(cycle_id, started_at), cycle_id,
+            )
+            self._progress_latest = {
+                "phase": "complete", "observed_at": summary.completed_at,
+                "cycle_id": cycle_id,
             }
         self._start_progress_worker()
 
-    def queue_cycle_start(self, cycle_id: int, started_at: float, callback: Callable) -> None:
+    def queue_cycle_start(
+        self, cycle_id: int, started_at: float,
+        callback: Callable[[int, float], None],
+    ) -> None:
+        def publish_start(event_cycle_id: int) -> None:
+            callback(event_cycle_id, started_at)
+
         with self._progress_lock:
-            self._status_start_latest = (cycle_id, started_at, callback)
+            self._cycle_start_latest = (cycle_id, started_at)
+            self._queue_cycle_status_event(cycle_id, "start", publish_start)
             self._progress_latest = {"phase": "starting", "observed_at": started_at, "cycle_id": cycle_id}
+        self._start_cycle_status_worker()
         self._start_progress_worker()
+
+    def queue_cycle_failure(
+        self, cycle_id: int, callback: Callable[[int], None],
+    ) -> None:
+        """Publish failure after the matching cycle start."""
+        with self._progress_lock:
+            if not self._first_cycle_completed:
+                self._first_cycle_failed = True
+            self._queue_cycle_status_event(cycle_id, "failure", callback)
+            self._progress_latest = {
+                "phase": "failed", "observed_at": self.clock(), "cycle_id": cycle_id,
+            }
+        self._start_cycle_status_worker()
+        self._start_progress_worker()
+
+    def _queue_cycle_status_event(
+        self, cycle_id: int, kind: Literal["start", "failure"],
+        callback: Callable[[int], None],
+    ) -> None:
+        if any(event[0] > cycle_id for event in self._cycle_status_events):
+            return
+        pending = [
+            event for event in self._cycle_status_events
+            if event[0] == cycle_id and event[1] != kind
+        ]
+        pending.append((cycle_id, kind, callback))
+        pending.sort(key=lambda event: (event[0], event[1] != "start"))
+        self._cycle_status_events.clear()
+        self._cycle_status_events.extend(pending)
 
     def _publish_progress(self) -> None:
         while True:
+            status_future = self._cycle_status_future
+            if status_future is not None:
+                try:
+                    status_future.result()
+                except Exception as exc:
+                    self._warn_progress_failure("status-worker-unavailable", exc)
             with self._progress_lock:
+                pending_status = self._status_latest
+                queued_start = self._status_start_latest
+                if pending_status is not None and pending_status[2] < self._cycle_count:
+                    self._status_latest = None
+                    pending_status = None
+                status = (
+                    pending_status
+                    if pending_status is not None
+                    and queued_start is None
+                    else None
+                )
+                if status is not None:
+                    self._status_latest = None
+                    start = None
+                elif queued_start is not None:
+                    start = queued_start
+                    self._status_start_latest = None
+                else:
+                    start = None
                 snapshot = self._progress_latest
-                if snapshot is None:
+                ordered_cycle = (
+                    status[2] if status is not None
+                    else start[0] if start is not None
+                    else None
+                )
+                if (
+                    snapshot is not None and ordered_cycle is not None
+                    and ordered_cycle < snapshot["cycle_id"]
+                ):
+                    snapshot = None
+                elif snapshot is not None:
+                    self._progress_latest = None
+                if snapshot is None and status is None and start is None:
                     self._progress_worker_active = False
                     return
-                self._progress_latest = None
-                status = self._status_latest
-                self._status_latest = None
-                start = self._status_start_latest
-                self._status_start_latest = None
             if start is not None:
                 try:
-                    cycle_id, started_at, callback = start
-                    callback(cycle_id, started_at)
+                    cycle_id, started_at, start_callback = start
+                    start_callback(cycle_id, started_at)
                 except (OSError, ValueError, TypeError, RuntimeError) as exc:
                     self._warn_progress_failure("publication-unavailable", exc)
-            try:
-                controller = self._companion_controller
-                operations = getattr(controller, "receipt_operation_progress", None)
-                if controller is None:
-                    snapshot.update(receipt_operations=None, observation_error="receipt-progress-pending")
-                elif not callable(operations):
-                    snapshot.update(receipt_operations=None, observation_error="receipt-progress-unsupported")
+            if snapshot is not None:
+                try:
+                    controller = self._companion_controller
+                    operations = getattr(controller, "receipt_operation_progress", None)
+                    if controller is None:
+                        snapshot.update(receipt_operations=None, observation_error="receipt-progress-pending")
+                    elif not callable(operations):
+                        snapshot.update(receipt_operations=None, observation_error="receipt-progress-unsupported")
+                    else:
+                        snapshot["receipt_operations"] = operations()
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    self._warn_progress_failure("receipt-progress-unavailable", exc)
+                    snapshot.update(receipt_operations=None, observation_error="receipt-progress-unavailable")
+                self._progress_cache = snapshot
+                if self._progress_callback is not None:
+                    try:
+                        self._progress_callback(snapshot)
+                    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                        self._warn_progress_failure("publication-unavailable", exc)
+            if status is not None:
+                try:
+                    summary, status_callback, cycle_id = status
+                    status_callback(summary)
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    self._warn_progress_failure("publication-unavailable", exc)
                 else:
-                    snapshot["receipt_operations"] = operations()
-            except (OSError, ValueError, TypeError, RuntimeError) as exc:
-                self._warn_progress_failure("receipt-progress-unavailable", exc)
-                snapshot.update(receipt_operations=None, observation_error="receipt-progress-unavailable")
-            self._progress_cache = snapshot
-            if self._progress_callback is not None:
+                    if cycle_id > 0:
+                        with self._progress_lock:
+                            self._first_cycle_completed = True
+                            self._first_cycle_failed = False
+
+    def _publish_cycle_status(self) -> None:
+        while True:
+            with self._progress_lock:
+                pending_status = self._runtime_status_latest
+                queued_event = self._cycle_status_events[0] if self._cycle_status_events else None
+                status = (
+                    pending_status
+                    if pending_status is not None
+                    and (queued_event is None or pending_status[2] < queued_event[0])
+                    else None
+                )
+                if status is not None:
+                    self._runtime_status_latest = None
+                    status_event = None
+                else:
+                    status_event = (
+                        self._cycle_status_events.popleft()
+                        if self._cycle_status_events else None
+                    )
+                if status is None and status_event is None:
+                    self._cycle_status_worker_active = False
+                    break
+            if status_event is not None:
+                event_cycle_id, event_kind, event_callback = status_event
                 try:
-                    self._progress_callback(snapshot)
+                    event_callback(event_cycle_id)
+                except OSError as exc:
+                    if event_kind != "failure":
+                        self._warn_progress_failure("publication-unavailable", exc)
+                        continue
+                    log.warning(
+                        "supervisor cycle failure status write failed; retrying once "
+                        "(cycle_id=%d, error_type=%s)",
+                        event_cycle_id, type(exc).__name__,
+                    )
+                    try:
+                        event_callback(event_cycle_id)
+                    except (OSError, ValueError, TypeError, RuntimeError) as retry_error:
+                        self._warn_progress_failure("publication-unavailable", retry_error)
+                    else:
+                        log.warning(
+                            "supervisor cycle failure status write recovered on retry "
+                            "(cycle_id=%d)",
+                            event_cycle_id,
+                        )
+                except (ValueError, TypeError, RuntimeError) as exc:
+                    self._warn_progress_failure("publication-unavailable", exc)
+            if status is not None:
+                try:
+                    summary, status_callback, cycle_id = status
+                    status_callback(summary)
                 except (OSError, ValueError, TypeError, RuntimeError) as exc:
                     self._warn_progress_failure("publication-unavailable", exc)
-            if status is not None and status[2] == snapshot["cycle_id"]:
-                try:
-                    summary, callback, _cycle_id = status
-                    callback(summary)
-                except (OSError, ValueError, TypeError, RuntimeError) as exc:
-                    self._warn_progress_failure("publication-unavailable", exc)
+                else:
+                    if cycle_id > 0:
+                        with self._progress_lock:
+                            self._first_cycle_completed = True
+                            self._first_cycle_failed = False
+        self._start_progress_worker()
 
     def _warn_progress_failure(self, reason: str, exc: Exception) -> None:
         now = time.monotonic()
@@ -173,7 +408,7 @@ class BoundedReconciliation(SupervisorSources):
             reason, error_type,
         )
 
-    def progress_snapshot(self) -> dict:
+    def progress_snapshot(self) -> dict[str, Any]:
         snapshot = {
             "phase": self._phase_name, "observed_at": self.clock(),
             "cycle_id": self._cycle_count,
@@ -202,33 +437,19 @@ class BoundedReconciliation(SupervisorSources):
         except (OSError, ValueError, RuntimeError) as exc:
             log.warning("receipt inventory unavailable: error_type=%s", type(exc).__name__)
 
-    def _drain_tracked_futures(self, timeout: float) -> None:
-        from .supervisor_daemon import _wait_futures
+    def _track_companion_receipt_futures(self, controller: Any) -> None:
+        inventory = getattr(controller, "receipt_futures", None)
+        if callable(inventory):
+            self._probe_inflight.update(inventory())
 
-        self._close_pool_metadata_admission()
-        deadline = time.monotonic() + timeout
-        while True:
-            self._prune_probe_inflight()
-            inventory = getattr(self._companion(), "receipt_futures", None)
-            if callable(inventory):
-                self._probe_inflight.update(inventory())
-            pending = set(self._managed_runtime_inflight) | self._probe_inflight
-            if self._managed_cleanup_future is not None:
-                pending.add(self._managed_cleanup_future)
-            unseen = pending - self._shutdown_waited_futures
-            if not unseen:
-                return
-            _, not_done = _wait_futures(unseen, timeout=max(0.0, deadline - time.monotonic()))
-            self._shutdown_waited_futures.update(pending)
-            self._shutdown_drained = self._shutdown_drained and not not_done
-            if not_done:
-                return
-
-    def _publish_declarations(self, registrations: list[dict]) -> set[str]:
+    def _publish_declarations(self, registrations: list[dict[str, Any]]) -> set[str]:
         from .supervisor_daemon_registration_publish import BoundedDeclarationPublisher
 
         if self._declaration_publisher is None:
-            self._declaration_publisher = BoundedDeclarationPublisher()
+            publisher_factory = cast(
+                Callable[[], BoundedDeclarationPublisher], BoundedDeclarationPublisher,
+            )
+            self._declaration_publisher = publisher_factory()
         if self._publication_executor is None:
             self._publication_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="dispatch-publication",
@@ -269,7 +490,9 @@ class BoundedReconciliation(SupervisorSources):
                 else:
                     cache[rid] = (None, future)
 
-    def _resolve_companion(self, rid: str, registration: dict, authority: str) -> Any:
+    def _resolve_companion(
+        self, rid: str, registration: dict[str, Any], authority: str,
+    ) -> Any:
         return self._bounded_companion_read(
             self._resolution_futures, rid, authority,
             lambda: self._companion().resolve(
@@ -286,7 +509,7 @@ class BoundedReconciliation(SupervisorSources):
         )
 
     def _bounded_companion_read(
-        self, cache: dict[str, tuple[str | None, Future]], rid: str, authority: str,
+        self, cache: dict[str, tuple[str | None, Future[Any]]], rid: str, authority: str,
         read: Callable[[], Any], *, subject: str,
     ) -> Any:
         if self._reconcile_deadline is None:
@@ -332,7 +555,7 @@ class BoundedReconciliation(SupervisorSources):
                     availability_executor=self._provider_pool(),
                 ))
             finally:
-                self._probe_inflight.update(controller.receipt_futures())
+                self._track_companion_receipt_futures(controller)
             return
         bounded = getattr(controller, "reconcile_receipts_bounded", None)
         if callable(bounded):
@@ -342,7 +565,7 @@ class BoundedReconciliation(SupervisorSources):
                     deadline=deadline,
                 ))
             finally:
-                self._probe_inflight.update(controller.receipt_futures())
+                self._track_companion_receipt_futures(controller)
             return
         if self._receipt_reconcile_future is None:
             self._receipt_reconcile_future = self._receipt_pool().submit(
@@ -361,7 +584,7 @@ class BoundedReconciliation(SupervisorSources):
             if self._receipt_reconcile_future.done():
                 self._receipt_reconcile_future = None
 
-    def _withdraw_stopped_managed(self, desired: dict) -> None:
+    def _withdraw_stopped_managed(self, desired: dict[str, dict[str, Any]]) -> None:
         from .registrations import RegistrationKind
 
         adopted = set(self._companion_resolutions) | {

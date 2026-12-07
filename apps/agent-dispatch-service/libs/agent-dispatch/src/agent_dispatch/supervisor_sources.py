@@ -6,11 +6,12 @@ import copy
 import logging
 import time
 import threading
+from copy import deepcopy as _deepcopy
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import CancelledError, Executor, Future, TimeoutError
 from contextvars import ContextVar
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .companion import CompanionIndeterminate
 from .pool_source_snapshot import (
@@ -21,30 +22,33 @@ from .supervisor_pool_publication import SupervisorPoolPublication
 from .supervisor_registration import merge_registration_sources, registration_override_ids
 
 if TYPE_CHECKING:
+    from .client import DispatchClient
     from .supervisor_daemon_registration_publish import BoundedDeclarationPublisher
 
 log = logging.getLogger("agent-dispatch.supervisor-daemon")
+_ReadResult = TypeVar("_ReadResult")
 
 
 class SupervisorSources(SupervisorPoolPublication):
     """Internal mixin; snapshots add no publisher, allocator or execution owner."""
 
     if TYPE_CHECKING:
-        client: Any
+        client: DispatchClient
         machine: str | None
         env: str
         clock: Callable[[], float]
         declared_source: Callable[[], Iterable[Any]] | None
-        overrides_source: Callable[[], Mapping[str, dict]] | None
+        overrides_source: Callable[[], Mapping[str, dict[str, Any]]] | None
         _reconcile_deadline: float | None
-        _discovery_futures: dict[str, Future]
-        _probe_inflight: set[Future]
+        _discovery_futures: dict[str, Future[Any]]
+        _discovery_attempts: dict[str, int]
+        _probe_inflight: set[Future[Any]]
         _declaration_publisher: BoundedDeclarationPublisher | None
-        _last_declared: list[dict] | None
+        _last_declared: list[dict[str, Any]] | None
         _published_declared_ids: set[str]
         _last_merge_diagnostics: tuple[tuple[str, ...], tuple[str, ...]]
         _read_pool: Callable[[], Executor]
-        _publish_declarations: Callable[[list[dict]], set[str]]
+        _publish_declarations: Callable[[list[dict[str, Any]]], set[str]]
 
     def _init_source_collection(self) -> None:
         self._source_collection_lock = threading.RLock()
@@ -54,11 +58,11 @@ class SupervisorSources(SupervisorPoolPublication):
         self._local_source_inputs: dict[str, object] = {}
         self._last_override_veto: set[str] | None = None
         self._init_pool_publication()
-        self._last_store_registrations: list[dict] | None = None
+        self._last_store_registrations: list[dict[str, Any]] | None = None
         self._source_attempt = 0
         self._source_observations: dict[str, SourceObservation] = {}
         self._last_pool_source_reasons: tuple[str, ...] | None = None
-        self._pool_source_snapshot = collect_pool_sources(
+        self._pool_source_snapshot: PoolSourceSnapshot = collect_pool_sources(
             {}, machine=self.machine, env=self.env, attempt=0, observed_at=self.clock(),
             observations=(), reasons=("collection-pending",),
         )
@@ -74,13 +78,14 @@ class SupervisorSources(SupervisorPoolPublication):
         captured = self._pool_capture_deadline.get()
         return self._reconcile_deadline if captured is None else captured
 
-    def _bounded_read(self, key: str, read: Callable[[], Any]) -> Any:
+    def _bounded_read(self, key: str, read: Callable[[], _ReadResult]) -> _ReadResult:
         self._observe_source(key, "pending")
         deadline = self._source_read_deadline()
         if deadline is None:
             # A new synchronous observation supersedes the cached result, not
             # the original operation's tracked lifetime in _probe_inflight.
             self._discovery_futures.pop(key, None)
+            self._discovery_attempts.pop(key, None)
             try:
                 result = read()
             except Exception:
@@ -89,11 +94,11 @@ class SupervisorSources(SupervisorPoolPublication):
             self._observe_source(key, "fresh")
             return result
         future = self._discovery_futures.get(key)
-        delayed = future is not None
         if future is None:
-            future = self._read_pool().submit(read)
-            self._discovery_futures[key] = future
-            self._probe_inflight.add(future)
+            future = self._start_bounded_read(key, read)
+            delayed = False
+        else:
+            delayed = self._discovery_attempts.get(key) != self._source_attempt
         self._track_pool_metadata_future(future)
         try:
             result = future.result(timeout=max(0.0, deadline - time.monotonic()))
@@ -104,8 +109,9 @@ class SupervisorSources(SupervisorPoolPublication):
             self._observe_source(key, "delayed" if delayed else "fresh")
             return result
         finally:
-            if future.done():
+            if future.done() and self._discovery_futures.get(key) is future:
                 self._discovery_futures.pop(key, None)
+                self._discovery_attempts.pop(key, None)
 
     def _read_source_declarations(self, read: Callable[[], Iterable[Any]]) -> Iterable[Any]:
         with self._declaration_reader_lock:
@@ -113,7 +119,7 @@ class SupervisorSources(SupervisorPoolPublication):
             values = tuple(source)
             return replace(source, declarations=values) if isinstance(source, DeclarationRead) else values
 
-    def _read_source_overrides(self) -> Mapping[str, dict]:
+    def _read_source_overrides(self) -> Mapping[str, dict[str, Any]]:
         from . import overrides as ov
 
         with self._override_reader_lock:
@@ -126,12 +132,27 @@ class SupervisorSources(SupervisorPoolPublication):
                 data = ov.load_overrides(overrides_path(), strict=True)
             return {key: dict(record) for key, record in data.items()}
 
-    def _store_registrations(self) -> list[dict]:
+    def _start_bounded_read(self, key: str, read: Callable[[], Any]) -> Future[Any]:
+        future = self._read_pool().submit(read)
+        self._discovery_futures[key] = future
+        self._discovery_attempts[key] = self._source_attempt
+        self._probe_inflight.add(future)
+        self._track_pool_metadata_future(future)
+        return future
+
+    def _prefetch_bounded_read(self, key: str, read: Callable[[], Any]) -> None:
+        if self._source_read_deadline() is None or key in self._discovery_futures:
+            return
+        self._start_bounded_read(key, read)
+
+    def _store_registrations(self) -> list[dict[str, Any]]:
         publisher = self._declaration_publisher
         epoch = publisher.withdrawal_epoch if publisher is not None else 0
         client = self.client
 
-        def read() -> tuple[int, list[dict], list[dict]]:
+        def read() -> tuple[
+            int, list[dict[str, Any]], list[dict[str, Any]],
+        ]:
             registrations = client.list_registrations(
                 machine=self.machine, env=self.env, include_paused=False,
             )
@@ -162,7 +183,7 @@ class SupervisorSources(SupervisorPoolPublication):
         self._last_store_registrations = snapshot
         return registrations
 
-    def _declared(self) -> list[dict]:
+    def _declared(self) -> list[dict[str, Any]]:
         declared_source = self.declared_source
         if declared_source is None:
             self._observe_source("declarations", "fresh")
@@ -170,7 +191,7 @@ class SupervisorSources(SupervisorPoolPublication):
             return []
         from .registrar_reconcile import declared_registrations
 
-        def read() -> tuple[list[dict], bool, str, Iterable[Any]]:
+        def read() -> tuple[list[dict[str, Any]], bool, str, Iterable[Any]]:
             source = self._read_source_declarations(declared_source)
             registrations = declared_registrations(list(source), machine=self.machine, env=self.env)
             return (
@@ -206,7 +227,8 @@ class SupervisorSources(SupervisorPoolPublication):
         self._last_declared = registrations
         self._published_declared_ids = self._publish_declarations(registrations)
         if (
-            complete and self._source_observations["declarations"].state == "fresh"
+            isinstance(source, DeclarationRead) and complete
+            and self._source_observations["declarations"].state == "fresh"
             and self._pool_capture_deadline.get() is None
         ):
             self._reconcile_standing_sources(source)
@@ -296,13 +318,13 @@ class SupervisorSources(SupervisorPoolPublication):
             return set()
         self._last_override_veto = ov.overridden_off_ids(data)
         try:
-            self._local_source_inputs["overrides"] = copy.deepcopy(data)
+            self._local_source_inputs["overrides"] = _deepcopy(data)
         except Exception as exc:
             self._observe_source("overrides", "unconfirmed", "override-input-revision-unavailable")
             log.warning("override input revision unavailable; retaining vetoes: error_type=%s", type(exc).__name__)
         return set(self._last_override_veto)
 
-    def _effective_registrations(self) -> dict[str, dict]:
+    def _effective_registrations(self) -> dict[str, dict[str, Any]]:
         deadline = self._source_read_deadline()
         acquired = (
             self._source_collection_lock.acquire()
@@ -317,7 +339,7 @@ class SupervisorSources(SupervisorPoolPublication):
         finally:
             self._source_collection_lock.release()
 
-    def _collect_effective_registrations(self) -> dict[str, dict]:
+    def _collect_effective_registrations(self) -> dict[str, dict[str, Any]]:
         self._source_attempt += 1
         self._local_source_inputs = {}
         observed_at = self.clock()
@@ -325,7 +347,8 @@ class SupervisorSources(SupervisorPoolPublication):
             key: SourceObservation(key, "pending")
             for key in ("declarations", "registrations", "overrides")
         }
-        desired: dict[str, dict] = {}
+        self._prefetch_bounded_read("overrides", self._read_source_overrides)
+        desired: dict[str, dict[str, Any]] = {}
         reasons = ["collection-incomplete"]
         try:
             declared = self._declared()
