@@ -2154,9 +2154,15 @@ session.on("assistant.usage", async (event) => {
   state.fusionPhaseUsage = usage;
   if (state.fusionNudgeSent) return;
   await refreshHandoffConfig();
-  if (!automaticPressureHandlingEnabled(handoffConfig.mode) || currentOverride().paused) return;
+  const fusionHandlingAllowed = () =>
+    automaticPressureHandlingEnabled(handoffConfig.mode) && !currentOverride().paused;
+  if (!fusionHandlingAllowed()) return;
+  const settings = liveSettingsRevision;
   const observation = await observeNativeContext();
   if (revision !== state.windowRevision || !observation.native) return;
+  // A pause or mode change during observation must win over this evaluation.
+  if (settings !== liveSettingsRevision && !fusionHandlingAllowed()) return;
+  if (state.fusionNudgeSent) return;
   const decision = fusionPressureDecision(usage, currentEffectiveThresholds(), {
     alreadyNudged: state.fusionNudgeSent,
   });
@@ -2171,14 +2177,22 @@ session.on("assistant.usage", async (event) => {
   );
   try {
     await session.send({ prompt, source: "system", mode: "immediate" });
+    return;
   } catch (error) {
+    // Never carry this window's rollover instruction into a fresh window.
+    if (revision !== state.windowRevision) return;
     session.log(
       `[Context Handoff] Immediate multi-model nudge failed (${error.message}); queueing it instead.`,
       { level: "warning" },
     );
-    session.send({ prompt, source: "system" }).catch((e) =>
-      session.log(`[Context Handoff] nudge send failed: ${e.message}`, { level: "warning" })
-    );
+  }
+  try {
+    await session.send({ prompt, source: "system" });
+  } catch (error) {
+    session.log(`[Context Handoff] Multi-model nudge send failed: ${error.message}`, { level: "warning" });
+    // Undelivered: re-arm so a later phase measurement can retry, without
+    // touching a newer window's latch.
+    if (revision === state.windowRevision) state.fusionNudgeSent = false;
   }
 });
 

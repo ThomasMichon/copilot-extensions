@@ -228,6 +228,10 @@ test("native-selected sessions defer automatic pressure nudges to the host by de
   await runExtensionFixture("native-defer-extension.mjs", "mode: auto\n");
 });
 
+test("multi-model phase pressure nudges once per window and survives send and pause races", async () => {
+  await runExtensionFixture("fusion-extension.mjs", "mode: auto\n");
+});
+
 test("live config reload re-arms tiers, rejects live-window misordering, and reports status", async () => {
   await runExtensionFixture("live-control-extension.mjs", "mode: auto\nnative_pressure: nudge\n");
 });
