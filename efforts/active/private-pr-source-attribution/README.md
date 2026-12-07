@@ -253,12 +253,12 @@ Agent-recommended maintenance of that existing required-context contract.
 ### Phase 7 - Public short-ID disambiguation (#15534)
 
 - [x] Review the [bounded design and compatibility plan](short-identifiers.md) before implementation; retain existing independent parent gates. Proposal #15536 merged after current-head approval and passing checks.
-- [x] Pair producer/root codenames with their validated short IDs at initial preparation and later managed updates, without publishing private identifier components or changing assigned tracking-store codenames. Source implementation and focused validation complete; review, release and installed acceptance remain below.
-- [ ] Preserve bare-codename and old-token compatibility in normal lookup paths, qualify ambiguous/colliding names, and deliver through review, required CI and promotion.
+- [x] Pair producer/root codenames with their validated short IDs at initial preparation and later managed updates, without publishing private identifier components or changing assigned tracking-store codenames. Source #15546, promotion #15600 and permitted installed preparation/lookup are verified.
+- [x] Preserve bare-codename and old-token compatibility in normal lookup paths, qualify ambiguous/colliding names, and deliver through review, required CI and promotion.
 
 ## Validation Plan
 
-- [ ] **S15534:** Resolve the focused publication, root-snapshot, lookup,
+- [x] **S15534:** Resolve the focused publication, root-snapshot, lookup,
   privacy and version-skew cases in [short-identifiers.md](short-identifiers.md).
   Verify release and permitted ordinary installed publication/lookup separately;
   source completion does not close the existing shared-key multi-installation,
@@ -310,6 +310,31 @@ obligations, not a preselected encryption implementation or a deployment action.
 No production secret is read or written by the planning slice.
 
 ## Journal
+
+### 2026-12-06 - Short-ID release and installed acceptance
+
+Source #15546 merged as `1cf6a1e13a44eb6129bc2d37dd0cb3c2ada1f5ad`
+after current-head approval, resolution of both compatibility findings and
+passing required checks. Promotion #15600 merged as
+`0ad620df2cf1eec1e1fcec06f81888ae4d285300`; workflow run 47715839890
+completed successfully on its second attempt. A failed merge job was retried
+through the supported failed-job path, retaining successful qualification and
+without changing branch protection or using an administrator override.
+All seven changed behavior blobs in the release matched the reviewed source.
+
+A permitted native Windows installation updated normally to Worktrees
+`1.32.25-dev1`. Fresh-process ordinary preparation emitted the correct
+four-character suffixes for both the producer and originating root, without a
+full private identifier. Ordinary lookup resolved both compound and legacy
+bare handles for each identity. These real-consumer observations complement
+the focused publication, root-snapshot, compatibility and privacy tests already
+recorded below; they are not a fleet-adoption claim.
+
+Phase 7 and S15534 are satisfied. The parent remains Active with 17 unresolved
+items, including configured-Vault consumption, shared-key multi-installation
+proof and the independent metadata-workflow obligations. No key was generated,
+rotated or exported, no other author's metadata was rewritten, and no existing
+owner's resources or unfinished acceptance were transferred.
 
 ### 2026-12-06 - Complete compound collision inventory
 
