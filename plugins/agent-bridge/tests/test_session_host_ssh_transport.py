@@ -120,8 +120,12 @@ class _ScriptedManager:
         self.guards: list[str] = []
         self.refused: list[str] = []
         self.far_side: tuple[str, str] = (MACHINE_ID, "/home/u")
+        self.policies: list[bool] = []
 
-    async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
+    async def ensure_connected(
+        self, name: str, source: Any, forwards: Any, *, redact_diagnostics: bool = False,
+    ) -> None:
+        self.policies.append(redact_diagnostics)
         self.connected.append((name, forwards))
         self.sources.append(source)
         if self.connect_error is not None:
@@ -129,8 +133,9 @@ class _ScriptedManager:
 
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
-        input_bytes: bytes | None = None,
+        input_bytes: bytes | None = None, redact_diagnostics: bool = False,
     ) -> SimpleNamespace:
+        self.policies.append(redact_diagnostics)
         guard, command = _split_guard(command)
         self.commands.append((name, command, input_bytes))
         if guard is not None:
@@ -160,12 +165,14 @@ class _LocalShellManager:
     def __init__(self, home: str = "/home/u") -> None:
         self.home = home
 
-    async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
+    async def ensure_connected(
+        self, name: str, source: Any, forwards: Any, *, redact_diagnostics: bool = False,
+    ) -> None:
         return None
 
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
-        input_bytes: bytes | None = None,
+        input_bytes: bytes | None = None, redact_diagnostics: bool = False,
     ) -> SimpleNamespace:
         _guard, command = _split_guard(command)
         if HOME_END_MARKER in command:
@@ -249,6 +256,8 @@ async def test_transport_uses_private_master_and_login_free_commands() -> None:
     identity = pinned_config(SSHConfig(host_alias="mesh-a"), DESTINATION).connection_identity
     key = f"session-host-ssh:u@mesh-a:{identity}:port=profile"
     assert all(entry == (key, []) for entry in manager.connected)
+    # Every connect and command keeps ssh-manager's own diagnostics value-free.
+    assert manager.policies and all(manager.policies)
     home_commands = [c for _n, c, _i in manager.commands if "$HOME" in c]
     assert len(home_commands) == 1
     assert manager.commands[-1][1:] == ("sh -s", b"echo hi")
@@ -1123,7 +1132,9 @@ class _FailingManager(_ScriptedManager):
         self.timed_out = timed_out
         self.exec_timeouts: list[float] = []
 
-    async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
+    async def ensure_connected(
+        self, name: str, source: Any, forwards: Any, *, redact_diagnostics: bool = False,
+    ) -> None:
         await asyncio.to_thread(source.get_ssh_config)
         if self.stall == "connect":
             await asyncio.sleep(3600)
@@ -1132,7 +1143,7 @@ class _FailingManager(_ScriptedManager):
 
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
-        input_bytes: bytes | None = None,
+        input_bytes: bytes | None = None, redact_diagnostics: bool = False,
     ) -> SimpleNamespace:
         self.exec_timeouts.append(timeout)
         if self.stall == "exec":
@@ -1481,7 +1492,7 @@ class _LostConnectionManager(_ScriptedManager):
 
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
-        input_bytes: bytes | None = None,
+        input_bytes: bytes | None = None, redact_diagnostics: bool = False,
     ) -> SimpleNamespace:
         self.commands.append((name, command, input_bytes))
         return SimpleNamespace(
@@ -1550,7 +1561,7 @@ class _SlowCleanupManager(_ScriptedManager):
 
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
-        input_bytes: bytes | None = None,
+        input_bytes: bytes | None = None, redact_diagnostics: bool = False,
     ) -> SimpleNamespace:
         home_read = HOME_END_MARKER in command and _split_guard(command)[0] is None
         if home_read and self.answer_home:
@@ -1927,7 +1938,7 @@ class _ShortReadManager(_LocalShellManager):
 
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
-        input_bytes: bytes | None = None,
+        input_bytes: bytes | None = None, redact_diagnostics: bool = False,
     ) -> SimpleNamespace:
         if input_bytes is not None:
             if self.damage == "truncated":
@@ -2192,7 +2203,7 @@ class _TwoMachineManager(_ScriptedManager):
 
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
-        input_bytes: bytes | None = None,
+        input_bytes: bytes | None = None, redact_diagnostics: bool = False,
     ) -> SimpleNamespace:
         machine_id, home = _REACHES.get()
         if HOME_END_MARKER in command and _split_guard(command)[0] is None:

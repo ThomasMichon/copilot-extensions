@@ -327,7 +327,7 @@ async def test_a_malformed_mesh_endpoint_leaves_the_stop_unconfirmed_without_ssh
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     connections: list[object] = []
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: connections.append(1))
+    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: connections.append(1))
     endpoint = _endpoint()
     _options({"HostName": _MARK})(endpoint)
     record = SimpleNamespace(
@@ -373,7 +373,7 @@ async def test_stop_with_disagreeing_markers_is_unconfirmed_without_ssh(
     caplog: pytest.LogCaptureFixture, case: str,
 ) -> None:
     connections: list[object] = []
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: connections.append(1))
+    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: connections.append(1))
     boundary, endpoint = _mismatched(case)
     record = SimpleNamespace(
         session_id="s1", boundary=boundary, nonce="n", state_file="/home/u/state.json",

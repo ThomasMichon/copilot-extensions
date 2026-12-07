@@ -333,10 +333,13 @@ _SECRET_FIELDS = [
 
 
 class _FailingConnections:
-    async def ensure_connected(self, *_args: Any) -> None:
+    def __init__(self, **_kwargs: Any) -> None:
+        return None
+
+    async def ensure_connected(self, *_args: Any, **_kwargs: Any) -> None:
         raise ConnectionError(f"ssh said {SECRET} via {HOST}")
 
-    async def disconnect(self, *_args: Any) -> None:
+    async def disconnect(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
 

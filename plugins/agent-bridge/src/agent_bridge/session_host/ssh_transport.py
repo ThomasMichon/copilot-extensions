@@ -281,10 +281,15 @@ class MeshSshTransport:
             home, machine_id = self._identity
             command = f"{identity_guard(machine_id, home)}\n{command}"
         # ensure_connected is idempotent and replaces a dead master, so a
-        # long-lived recovery transport keeps working across master loss.
-        await self._manager.ensure_connected(self._key, self._source, [])
+        # long-lived recovery transport keeps working across master loss. The
+        # shared manager's own logs, launches and errors for this key stay
+        # value-free (its ``redact_diagnostics`` policy, sticky for the key).
+        await self._manager.ensure_connected(
+            self._key, self._source, [], redact_diagnostics=True,
+        )
         result = await self._manager.exec_command(
             self._key, command, timeout=_remaining(deadline), input_bytes=input_bytes,
+            redact_diagnostics=True,
         )
         if getattr(result, "timed_out", False):
             raise TimeoutError

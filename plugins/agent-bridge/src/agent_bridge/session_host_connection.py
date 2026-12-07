@@ -890,7 +890,8 @@ class _SessionHostConnectionMixin(
         from .session_host.ssh_endpoint import checked_mesh_endpoint, is_mesh_ssh
 
         boundary = getattr(rec, "boundary", None)
-        if is_mesh_ssh(boundary, endpoint):
+        mesh = is_mesh_ssh(boundary, endpoint)
+        if mesh:
             from .session_host.ssh_destination import SshEndpointError
 
             # An unvalidated mesh endpoint could name another machine: an
@@ -922,7 +923,9 @@ class _SessionHostConnectionMixin(
                 pids=(int(rec.host_pid), int(rec.child_pid)),
                 wait_seconds=10.0,
             )
-            mgr = ConnectionManager()
+            # A mesh stop's own manager withholds every recorded value from its
+            # logs, ssh launches and errors (ssh-manager's redaction policy).
+            mgr = ConnectionManager(redact_diagnostics=mesh)
             await mgr.ensure_connected(host, _StaticSource(cfg), [])
             result = await mgr.exec_command(host, command, timeout=20.0)
             verdict = parse_stop_verdict(result.exit_code, result.stdout)

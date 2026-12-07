@@ -1686,8 +1686,13 @@ bridge treats such a record.
 - **Value-free diagnostics.** An ssh error can carry the destination and raw
   stderr. Forwards, relays and relay serving probes rebuilt from an `ssh`
   endpoint opt in to ssh-manager's `redact_diagnostics` policy (see
-  `libs/ssh-manager/README.md`). A mesh serving probe logs a cleanup failure
-  by its type only, and a strict probe fails with a value-free
+  `libs/ssh-manager/README.md`). So do the ssh-manager `ConnectionManager`
+  calls behind a mesh record: the launch transport's `ensure_connected` and
+  `exec_command`, and the stop path's private manager, which is built with
+  the policy whenever either marker classifies the record as mesh. The
+  manager's own connect, retry, command and teardown records then show
+  `<redacted>` and skip the dial log. A mesh serving probe logs a cleanup
+  failure by its type only, and a strict probe fails with a value-free
   `RedactedSSHConnectionError` that has no chained cause. The bridge's own
   forward, relay-start, reattach and stop-retirement warnings for a mesh
   record name the stage and exception type, without a traceback. The forward
