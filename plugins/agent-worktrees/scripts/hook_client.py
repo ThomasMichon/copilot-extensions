@@ -741,25 +741,24 @@ _RUNTIME = cast(ModuleType, _load_sibling("hook_runtime.py"))
 
 
 def _merge_pre_decisions(current: Payload, new: Payload) -> Payload:
+    merge = getattr(_RUNTIME, "merge_pre_decisions", None)
+    if callable(merge):
+        return cast(Payload, merge(current, new))
+    rank = {"allow": 0, "ask": 1, "deny": 2}
     result = dict(current)
-    contexts = [
-        str(value)
-        for value in (
-            current.get("additionalContext"),
-            new.get("additionalContext"),
-        )
-        if value
-    ]
+    old, upd = (str(item.get("permissionDecision") or "").lower() for item in (current, new))
+    if rank.get(upd, 0) > rank.get(old, 0):
+        result["permissionDecision"] = new["permissionDecision"]
+        if new.get("permissionDecisionReason"):
+            result["permissionDecisionReason"] = new["permissionDecisionReason"]
+    contexts = [str(item["additionalContext"]) for item in (current, new) if item.get("additionalContext")]
     if contexts:
         result["additionalContext"] = "\n\n".join(contexts)
-    rank = {"": 0, "allow": 0, "ask": 1, "deny": 2}
-    current_decision = str(current.get("permissionDecision") or "").lower()
-    new_decision = str(new.get("permissionDecision") or "").lower()
-    if rank.get(new_decision, 0) > rank.get(current_decision, 0):
-        result["permissionDecision"] = new.get("permissionDecision")
-        reason = new.get("permissionDecisionReason")
-        if reason:
-            result["permissionDecisionReason"] = reason
+    if old == upd == "ask":
+        reason = "\n\n".join(dict.fromkeys(paragraph for item in (current, new)
+                            for paragraph in str(item.get("permissionDecisionReason") or "").split("\n\n") if paragraph))
+        result.update(permissionDecision="ask" if len(reason) <= 4096 else "deny",
+                      permissionDecisionReason=reason if len(reason) <= 4096 else "Too many confirmation requests to show every protected action. Use separate tool calls.")
     return result
 
 
