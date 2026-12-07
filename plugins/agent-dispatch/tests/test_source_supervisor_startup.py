@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 from agent_dispatch.source_start import prepare_scheduled_launchers as prepare_owner_launchers
 
 
 @pytest.fixture(autouse=True)
-def isolated_windows_scheduling(monkeypatch):
+def isolated_windows_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import installation_policy, source_start
 
     monkeypatch.setattr(installation_policy, "windows_policy", lambda *_, **__: {
@@ -19,13 +21,22 @@ def isolated_windows_scheduling(monkeypatch):
     monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_, **__: None)
 
 
-def _sources(monkeypatch, *, declarations=(), complete=True):
+def _sources(
+    monkeypatch: pytest.MonkeyPatch, *, declarations: Iterable[Any] = (),
+    complete: bool = True,
+) -> None:
     from agent_dispatch import pool_source_snapshot, remote_dispatch
 
-    monkeypatch.setattr(pool_source_snapshot, "read_supervisor_declarations", lambda _: (
-        pool_source_snapshot.DeclarationRead(tuple(declarations), complete, "" if complete else "unconfirmed")
-    ))
-    monkeypatch.setattr(remote_dispatch, "is_peer_machine", lambda _: False)
+    def read_declarations(_root: Path) -> pool_source_snapshot.DeclarationRead:
+        return pool_source_snapshot.DeclarationRead(
+            tuple(declarations), complete, "" if complete else "unconfirmed",
+        )
+
+    def is_peer_machine(_machine: str) -> bool:
+        return False
+
+    monkeypatch.setattr(pool_source_snapshot, "read_supervisor_declarations", read_declarations)
+    monkeypatch.setattr(remote_dispatch, "is_peer_machine", is_peer_machine)
 
 
 @pytest.mark.parametrize("values", [
@@ -34,7 +45,7 @@ def _sources(monkeypatch, *, declarations=(), complete=True):
     {"AGENT_DISPATCH_SUPERVISE_LABELS": "fixture",
      "AGENT_DISPATCH_SUPERVISE_EXTRA_ARGS": "--no-reactive --headless-agent worker --max-active-processes 3"},
 ])
-def test_profile_preflight_uses_the_same_supervisor_grammar(values):
+def test_profile_preflight_uses_the_same_supervisor_grammar(values: dict[str, str]) -> None:
     from agent_dispatch import __main__ as cli
     from agent_dispatch.supervise_registration_cli import build_profile_parser
     from agent_dispatch.supervisor_lane_status import profile_arguments
@@ -45,15 +56,22 @@ def test_profile_preflight_uses_the_same_supervisor_grammar(values):
     assert parsed == {key: expected[key] for key in parsed}
 
 
-def test_source_start_early_entry_retains_task_worker_dispatch(monkeypatch):
+def test_source_start_early_entry_retains_task_worker_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import os
     from agent_dispatch import early_cli, source_start
 
     for key in tuple(os.environ):
         if key.startswith("AGENT_DISPATCH_TASK_"):
             monkeypatch.delenv(key)
-    calls = []
-    monkeypatch.setattr(source_start, "command", lambda args: calls.append(args.json) or 71)
+    calls: list[bool] = []
+
+    def command(args: argparse.Namespace) -> int:
+        calls.append(args.json)
+        return 71
+
+    monkeypatch.setattr(source_start, "command", command)
     assert early_cli.dispatch(["__source-start", "--json"]) == 71
     assert calls == [True]
     monkeypatch.setenv("AGENT_DISPATCH_TASK_ID", "fixture")
@@ -61,7 +79,9 @@ def test_source_start_early_entry_retains_task_worker_dispatch(monkeypatch):
     assert calls == [True]
 
 
-def test_source_candidate_early_entry_retains_native_handler_and_task_fallback(monkeypatch):
+def test_source_candidate_early_entry_retains_native_handler_and_task_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import os
     from agent_dispatch import early_cli, supervise_cli
     from agent_dispatch.supervise_registration_cli import parse_supervisor_arguments
@@ -69,8 +89,13 @@ def test_source_candidate_early_entry_retains_native_handler_and_task_fallback(m
     for key in tuple(os.environ):
         if key.startswith("AGENT_DISPATCH_TASK_"):
             monkeypatch.delenv(key)
-    calls = []
-    monkeypatch.setattr(supervise_cli, "_cmd_supervise", lambda args: calls.append(args.source_candidate) or 71)
+    calls: list[str | None] = []
+
+    def supervise(args: argparse.Namespace) -> int:
+        calls.append(args.source_candidate)
+        return 71
+
+    monkeypatch.setattr(supervise_cli, "_cmd_supervise", supervise)
     arguments = ["supervise", "serve", "--source-candidate", "fixture", "--env", "primary"]
     assert early_cli.dispatch(arguments) == 71
     assert calls == ["fixture"]
@@ -81,24 +106,32 @@ def test_source_candidate_early_entry_retains_native_handler_and_task_fallback(m
     assert calls == ["fixture"]
 
 
-def _command(monkeypatch, tmp_path):
+def _command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> Callable[[], int]:
     from agent_dispatch import coordinator_cli, source_start
 
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
-    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda *_args, **_kwargs: (
+
+    def reject_cutover(*_args: Any, **_kwargs: Any) -> NoReturn:
         pytest.fail("supervisor preflight must precede coordinator mutation")
-    ))
+
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", reject_cutover)
     return lambda: source_start.command(argparse.Namespace(json=True))
 
 
-def test_unknown_supervisor_source_preflight_preserves_coordinator(monkeypatch, tmp_path):
+def test_unknown_supervisor_source_preflight_preserves_coordinator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     _sources(monkeypatch, complete=False)
     command = _command(monkeypatch, tmp_path)
     with pytest.raises(RuntimeError, match="declaration source is unconfirmed"):
         command()
 
 
-def test_foreign_supervisor_preflight_preserves_coordinator(monkeypatch, tmp_path):
+def test_foreign_supervisor_preflight_preserves_coordinator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import remote_dispatch
 
     _sources(monkeypatch, declarations=[object()])
@@ -112,7 +145,9 @@ def test_foreign_supervisor_preflight_preserves_coordinator(monkeypatch, tmp_pat
         command()
 
 
-def test_classic_child_profile_preflight_cannot_silently_disable_work(monkeypatch, tmp_path):
+def test_classic_child_profile_preflight_cannot_silently_disable_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import source_start
 
     _sources(monkeypatch)
@@ -129,8 +164,8 @@ def test_classic_child_profile_preflight_cannot_silently_disable_work(monkeypatc
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_master_preflight_preserves_actual_modern_and_legacy_source_selection(
-    monkeypatch, tmp_path, legacy,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: bool,
+) -> None:
     from agent_dispatch import source_start
 
     _sources(monkeypatch, declarations=[object()])
@@ -142,12 +177,15 @@ def test_master_preflight_preserves_actual_modern_and_legacy_source_selection(
         encoding="utf-8",
     )
     plan = source_start.supervisor_plan(tmp_path)
+    assert isinstance(plan, source_start.SupervisorStartupPlan)
     assert plan.args.legacy_env is legacy
     assert plan.args.interval == 2.5
     assert plan.machine == "fixture-host"
 
 
-def test_primary_source_profile_captures_supported_extra_scope_and_discovery_intent(tmp_path, monkeypatch):
+def test_primary_source_profile_captures_supported_extra_scope_and_discovery_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_dispatch import pool_source_snapshot, source_start
 
     _sources(monkeypatch)
@@ -160,6 +198,7 @@ def test_primary_source_profile_captures_supported_extra_scope_and_discovery_int
         "AGENT_DISPATCH_SUPERVISE_EXTRA_ARGS=--no-declared --env primary-fixture\n",
     )
     plan = source_start.supervisor_plan(tmp_path)
+    assert isinstance(plan, source_start.SupervisorStartupPlan)
     assert plan.args.no_declared is True and plan.args.legacy_env is False
     assert (plan.machine, plan.env) == ("fixture-host", "primary-fixture")
     assert plan.scope == "supervisor:fixture-host:primary-fixture"
@@ -171,8 +210,8 @@ def test_primary_source_profile_captures_supported_extra_scope_and_discovery_int
     "--source-candidate fixture", "--interval not-a-number",
 ])
 def test_primary_source_profile_rejects_unsupported_or_nonresident_extras_before_mutation(
-    tmp_path, monkeypatch, extra,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str,
+) -> None:
     _sources(monkeypatch)
     (tmp_path / "supervisor.env").write_text(
         "AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_SUPERVISE_EXTRA_ARGS=" + extra + "\n",
@@ -183,8 +222,8 @@ def test_primary_source_profile_rejects_unsupported_or_nonresident_extras_before
 
 @pytest.mark.parametrize("interval", ["0", "-1", "nan", "inf"])
 def test_invalid_supervisor_interval_preflight_refuses_before_mutation(
-    monkeypatch, tmp_path, interval,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, interval: str,
+) -> None:
     _sources(monkeypatch, declarations=[object()])
     (tmp_path / "supervisor.env").write_text(
         f"AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_SUPERVISE_INTERVAL={interval}\n",
@@ -195,23 +234,41 @@ def test_invalid_supervisor_interval_preflight_refuses_before_mutation(
         command()
 
 
-def test_startup_uses_one_captured_supervisor_plan(monkeypatch, tmp_path):
+def test_startup_uses_one_captured_supervisor_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import coordinator_cli, source_start
 
-    calls = []
+    calls: list[str | tuple[str, object]] = []
     plan = object()
-    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
-    monkeypatch.setattr(source_start, "supervisor_plan", lambda root: calls.append("preflight") or plan)
-    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda *_args, **_kwargs: calls.append("coordinator") or 0)
-    monkeypatch.setattr(source_start, "ensure_supervisor", lambda root, **kwargs: (
-        calls.append(("supervisor", kwargs["plan"]))
-    ))
+
+    def require_source() -> Path:
+        return tmp_path
+
+    def supervisor_plan(_root: Path) -> object:
+        calls.append("preflight")
+        return plan
+
+    def cutover(*_args: Any, **_kwargs: Any) -> int:
+        calls.append("coordinator")
+        return 0
+
+    def ensure_supervisor(_root: Path, **options: Any) -> dict[str, object]:
+        calls.append(("supervisor", options["plan"]))
+        return {"status": "ready"}
+
+    monkeypatch.setattr(source_start, "require_selected_source", require_source)
+    monkeypatch.setattr(source_start, "supervisor_plan", supervisor_plan)
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", cutover)
+    monkeypatch.setattr(source_start, "ensure_supervisor", ensure_supervisor)
     assert source_start.command(argparse.Namespace(json=True)) == 0
     assert calls == ["preflight", "coordinator", ("supervisor", plan)]
 
 
 @pytest.mark.parametrize("kind", ["primary-read", "primary-directory", "profiles-file", "profiles-list", "profile-read", "profile-malformed"])
-def test_supervisor_intent_io_failure_refuses_before_coordinator_mutation(monkeypatch, tmp_path, kind):
+def test_supervisor_intent_io_failure_refuses_before_coordinator_mutation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str,
+) -> None:
     _sources(monkeypatch)
     primary = tmp_path / "supervisor.env"
     profiles = tmp_path / "supervisors"
@@ -231,19 +288,19 @@ def test_supervisor_intent_io_failure_refuses_before_coordinator_mutation(monkey
         (profiles / "fixture.env").write_text("unsupported-line\n", encoding="utf-8")
     original_read, original_bytes, original_iterdir = Path.read_text, Path.read_bytes, Path.iterdir
 
-    def read(path, *args, **kwargs):
+    def read(path: Path, *args: Any, **kwargs: Any) -> str:
         if (kind == "primary-read" and path == primary) or (
             kind == "profile-read" and path == profiles / "fixture.env"
         ):
             raise PermissionError("fixture configuration read denied")
         return original_read(path, *args, **kwargs)
 
-    def iterdir(path):
+    def iterdir(path: Path) -> Iterator[Path]:
         if kind == "profiles-list" and path == profiles:
             raise PermissionError("fixture profile enumeration denied")
         return original_iterdir(path)
 
-    def read_bytes(path):
+    def read_bytes(path: Path) -> bytes:
         if kind == "primary-read" and path == primary:
             raise PermissionError("fixture configuration read denied")
         return original_bytes(path)
@@ -257,7 +314,9 @@ def test_supervisor_intent_io_failure_refuses_before_coordinator_mutation(monkey
         _command(monkeypatch, tmp_path)()
 
 
-def test_primary_plan_binds_the_bytes_actually_parsed_not_a_racing_second_read(tmp_path, monkeypatch):
+def test_primary_plan_binds_the_bytes_actually_parsed_not_a_racing_second_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import hashlib
     from agent_dispatch import registrar_discovery, source_start
 
@@ -267,7 +326,7 @@ def test_primary_plan_binds_the_bytes_actually_parsed_not_a_racing_second_read(t
     primary.write_bytes(content)
     original = registrar_discovery._parse_env_file
 
-    def racing_read(path, **options):
+    def racing_read(path: Path, **options: Any) -> dict[str, Any]:
         if path != primary:
             return original(path, **options)
         path.write_bytes(content.replace(b"=5", b"=9"))
@@ -278,19 +337,23 @@ def test_primary_plan_binds_the_bytes_actually_parsed_not_a_racing_second_read(t
 
     monkeypatch.setattr(registrar_discovery, "_parse_env_file", racing_read)
     plan = source_start.supervisor_plan(tmp_path)
+    assert isinstance(plan, source_start.SupervisorStartupPlan)
     assert plan.args.interval == 5
     assert plan.profile == primary
     assert plan.profile_generation == hashlib.sha256(content).hexdigest()
 
 
 @pytest.mark.parametrize("change", ["changed", "missing", "unreadable"])
-def test_captured_primary_binding_refuses_drift_before_candidate_creation(tmp_path, monkeypatch, change):
+def test_captured_primary_binding_refuses_drift_before_candidate_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
     from agent_dispatch import source_start, supervisor_source
 
     _sources(monkeypatch)
     primary = tmp_path / "supervisor.env"
     primary.write_text("AGENT_DISPATCH_SUPERVISE_MODE=serve\n")
     plan = source_start.supervisor_plan(tmp_path)
+    assert isinstance(plan, source_start.SupervisorStartupPlan)
     if change == "changed":
         primary.write_text(primary.read_text() + "# later generation\n")
     elif change == "missing":
@@ -298,7 +361,7 @@ def test_captured_primary_binding_refuses_drift_before_candidate_creation(tmp_pa
     else:
         original = Path.read_bytes
 
-        def denied(path):
+        def denied(path: Path) -> bytes:
             if path == primary:
                 raise PermissionError("fixture binding read refused")
             return original(path)
@@ -309,7 +372,9 @@ def test_captured_primary_binding_refuses_drift_before_candidate_creation(tmp_pa
         source_start.ensure_supervisor(tmp_path, plan=plan)
 
 
-def test_missing_optional_supervisor_configuration_is_absent(monkeypatch, tmp_path):
+def test_missing_optional_supervisor_configuration_is_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import source_start
 
     _sources(monkeypatch)
@@ -318,24 +383,51 @@ def test_missing_optional_supervisor_configuration_is_absent(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize("coordinator,supervisor", [(False, False), (True, False), (False, True), (True, True)])
 def test_scheduling_absence_does_not_disable_independent_source_readiness(
-    monkeypatch, tmp_path, coordinator, supervisor,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, coordinator: bool, supervisor: bool,
+) -> None:
     from agent_dispatch import coordinator_cli, installation_policy, source_start
 
-    calls = []
-    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
-    monkeypatch.setattr(installation_policy, "windows_policy", lambda *_, **__: {
-        "windows_scheduled_task": "absent", "start_coordinator": coordinator,
-        "start_supervisor": supervisor, "primary_start_supervisor": supervisor,
-    })
-    monkeypatch.setattr(source_start, "supervisor_plan", lambda _: "captured")
-    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda *_, **__: calls.append("coordinator") or 0)
-    monkeypatch.setattr(source_start, "ensure_supervisor", lambda *_, **__: calls.append("supervisor"))
+    calls: list[str] = []
+    pending_options: list[bool] = []
+
+    def require_source() -> Path:
+        return tmp_path
+
+    def windows_policy(*_args: Any, **_options: Any) -> dict[str, object]:
+        return {
+            "windows_scheduled_task": "absent", "start_coordinator": coordinator,
+            "start_supervisor": supervisor, "primary_start_supervisor": supervisor,
+        }
+
+    def supervisor_plan(_root: Path) -> str:
+        return "captured"
+
+    def cutover(*_args: Any, **_kwargs: Any) -> int:
+        calls.append("coordinator")
+        return 0
+
+    monkeypatch.setattr(source_start, "require_selected_source", require_source)
+    monkeypatch.setattr(installation_policy, "windows_policy", windows_policy)
+    monkeypatch.setattr(source_start, "supervisor_plan", supervisor_plan)
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", cutover)
+
+    def ensure_supervisor(
+        _root: Path, *, plan: str, pending_on_timeout: bool = False,
+    ) -> dict[str, object]:
+        assert plan == "captured"
+        pending_options.append(pending_on_timeout)
+        calls.append("supervisor")
+        return {"status": "ready"}
+
+    monkeypatch.setattr(source_start, "ensure_supervisor", ensure_supervisor)
     assert source_start.command(argparse.Namespace(json=True)) == 0
     assert calls == (["coordinator"] if coordinator else []) + (["supervisor"] if supervisor else [])
+    assert pending_options == ([True] if supervisor else [])
 
 
-def test_explicit_native_scheduling_prepares_only_missing_owner_launchers(monkeypatch, tmp_path):
+def test_explicit_native_scheduling_prepares_only_missing_owner_launchers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import source_start
 
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
@@ -352,7 +444,9 @@ def test_explicit_native_scheduling_prepares_only_missing_owner_launchers(monkey
     assert "Register-ScheduledTask" not in supervisor
 
 
-def test_native_classic_startup_retains_independent_disabled_profile_intent(monkeypatch, tmp_path):
+def test_native_classic_startup_retains_independent_disabled_profile_intent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import coordinator_cli, installation_policy, source_start, supervisor_lane_status
 
     _sources(monkeypatch)
@@ -362,7 +456,8 @@ def test_native_classic_startup_retains_independent_disabled_profile_intent(monk
     (profiles / "child.env").write_text(
         "AGENT_DISPATCH_SUPERVISE_LABELS=child\nAGENT_DISPATCH_SUPERVISE_EXTRA_ARGS=--no-reactive\n",
     )
-    calls = []
+    coordinator_calls: list[str] = []
+    supervisor_calls: list[tuple[str, list[str], str]] = []
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(installation_policy, "windows_policy", lambda *_, **options: {
         "windows_scheduled_task": "preserve", "start_coordinator": True,
@@ -372,21 +467,35 @@ def test_native_classic_startup_retains_independent_disabled_profile_intent(monk
             or options.get("supervisor_profile") == "child"
         ),
     })
-    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda *_, **__: calls.append("coordinator") or 0)
-    monkeypatch.setattr(supervisor_lane_status, "ensure", lambda root, profile, arguments, **options: (
-        calls.append((profile.name, arguments, options["generation"]))
-    ))
+    def cutover(*_args: Any, **_kwargs: Any) -> int:
+        coordinator_calls.append("coordinator")
+        return 0
+
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", cutover)
+
+    def ensure(
+        _root: Path, profile: Path, arguments: list[str], **options: Any,
+    ) -> dict[str, object]:
+        generation = options.get("generation")
+        assert isinstance(generation, str)
+        supervisor_calls.append((profile.name, arguments, generation))
+        return {"status": "ready"}
+
+    monkeypatch.setattr(supervisor_lane_status, "ensure", ensure)
     assert source_start.command(argparse.Namespace(json=True)) == 0
-    assert calls[0] == "coordinator"
-    assert len(calls) == 2
-    assert calls[1][0] == "child.env"
-    assert "--no-reactive" in calls[1][1]
-    assert calls[1][1][0] == "supervise"
-    assert calls[1][1][1] != "serve"
-    assert len(calls[1][2]) == 64
+    assert coordinator_calls == ["coordinator"]
+    assert len(supervisor_calls) == 1
+    profile_name, arguments, generation = supervisor_calls[0]
+    assert profile_name == "child.env"
+    assert "--no-reactive" in arguments
+    assert arguments[0] == "supervise"
+    assert arguments[1] != "serve"
+    assert len(generation) == 64
 
 
-def test_native_classic_extra_flags_cannot_bypass_the_environment_label_gate(monkeypatch, tmp_path):
+def test_native_classic_extra_flags_cannot_bypass_the_environment_label_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from agent_dispatch import source_start
 
     _sources(monkeypatch)

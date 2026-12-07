@@ -1,29 +1,34 @@
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import os
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 
 @pytest.fixture
-def native(monkeypatch, tmp_path):
-    from agent_dispatch import companion, config, self_update, supervisor_lane_status as lane
+def native(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, ...]:
+    from agent_dispatch import __version__, companion, config, self_update, supervisor_lane_status as lane
     from agent_procutil import _daemon_instance_identity as identity, daemon_instances
 
     root = tmp_path
     monkeypatch.setattr(config, "run_dir", lambda: root / "run")
     monkeypatch.setattr(lane, "require_selected_runtime", lambda _: None)
-    monkeypatch.setattr(self_update, "read_current_version", lambda _: lane.__version__)
+    monkeypatch.setattr(self_update, "read_current_version", lambda _: __version__)
     monkeypatch.setattr(identity, "birth_identity", lambda _: "fixture-birth")
     monkeypatch.setattr(identity, "identity_state", lambda *_: "matching")
     monkeypatch.setattr(companion, "process_start_token", lambda _: "fixture-start")
     receipt = SimpleNamespace(instance_id="a" * 32, registry_root=root / "registry")
-    records = []
-    calls = []
+    records: list[dict[str, str]] = []
+    calls: list[Path] = []
 
-    def artifact(path):
+    def artifact(path: Path) -> None:
         device, inode = identity.path_identity(path)
         calls.append(path)
         records[:] = [{
@@ -41,14 +46,20 @@ def native(monkeypatch, tmp_path):
     return lane, root, profile, arguments, guard, calls, records
 
 
-def test_native_life_or_started_cycle_is_not_completed_readiness(native):
+def test_native_life_or_started_cycle_is_not_completed_readiness(native: Any) -> None:
     lane, root, profile, argv, guard, calls, _ = native
     with lane.LaneStatus(root, profile, argv, guard) as status:
         assert lane.observation(root, profile, argv)["status"] == "starting"
         status.start()
-        assert lane.observation(root, profile, argv)["status"] == "starting"
+        observation = lane.observation(root, profile, argv)
+        assert observation is not None
+        assert observation["status"] == "starting"
+        assert observation["first_cycle_pending"] is True
         status.complete()
-        assert lane.observation(root, profile, argv)["status"] == "ready"
+        observation = lane.observation(root, profile, argv)
+        assert observation is not None
+        assert observation["status"] == "ready"
+        assert observation["first_cycle_pending"] is False
         status.start()
         assert lane.observation(root, profile, argv)["status"] == "ready"
         for _ in range(40):
@@ -57,7 +68,7 @@ def test_native_life_or_started_cycle_is_not_completed_readiness(native):
         assert len(calls) == 1, "native artifact custody must not grow each cycle"
 
 
-def test_repeated_clean_incarnations_reclaim_only_their_own_status(native):
+def test_repeated_clean_incarnations_reclaim_only_their_own_status(native: Any) -> None:
     lane, root, profile, argv, guard, _, _ = native
     for number in range(130):
         guard.receipt.instance_id = f"{number:032x}"
@@ -69,7 +80,7 @@ def test_repeated_clean_incarnations_reclaim_only_their_own_status(native):
     assert not list((root / "run").glob("lane-*.status.json"))
 
 
-def test_clean_exit_refuses_replaced_status_artifact_but_releases_lease(native):
+def test_clean_exit_refuses_replaced_status_artifact_but_releases_lease(native: Any) -> None:
     lane, _, profile, argv, guard, _, _ = native
     from agent_dispatch.single_instance import is_locked
 
@@ -84,7 +95,9 @@ def test_clean_exit_refuses_replaced_status_artifact_but_releases_lease(native):
     assert not is_locked(status.lock.lock_path)
 
 
-def test_dead_crash_records_are_pruned_before_profile_and_installation_bounds(native, monkeypatch):
+def test_dead_crash_records_are_pruned_before_profile_and_installation_bounds(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, guard, _, records = native
     from agent_dispatch import supervisor_processes
     from agent_procutil import _daemon_instance_identity as identity
@@ -133,7 +146,9 @@ def test_dead_crash_records_are_pruned_before_profile_and_installation_bounds(na
 
 
 @pytest.mark.parametrize("change", ["settings", "version", "profile-generation", "birth", "custody", "nonfinite", "no-cycle"])
-def test_readiness_binds_profile_settings_cycle_and_native_generation(native, change, monkeypatch):
+def test_readiness_binds_profile_settings_cycle_and_native_generation(
+    native: Any, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, guard, _, records = native
     with lane.LaneStatus(root, profile, argv, guard) as status:
         status.start()
@@ -162,7 +177,9 @@ def test_readiness_binds_profile_settings_cycle_and_native_generation(native, ch
             assert lane.observation(root, profile, argv)["status"] != "ready"
 
 
-def test_supersession_leaves_classic_loop_at_boundary_without_worker_retirement(native, monkeypatch):
+def test_supersession_leaves_classic_loop_at_boundary_without_worker_retirement(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, guard, _, _ = native
     from agent_dispatch import self_update
     monkeypatch.setattr(self_update, "stale_target", lambda *_: root / "incoming-python")
@@ -172,26 +189,71 @@ def test_supersession_leaves_classic_loop_at_boundary_without_worker_retirement(
         assert not status.path.exists()
 
 
-def test_failed_classic_cycle_never_publishes_completion(monkeypatch):
+def test_failed_classic_cycle_never_publishes_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_dispatch import diagnostic_logs
     from agent_dispatch.supervisor import Supervisor
+
+    def clear_governance(
+        _self: Supervisor, _checkpoint: str,
+    ) -> dict[str, Any] | None:
+        return None
+
+    def fail_poll(_self: Supervisor, *, now: float | None = None) -> list[str]:
+        del now
+        raise RuntimeError("fixture failed cycle")
+
+    def interrupt_wait(
+        _self: Supervisor, timeout: float, *, sleep: Callable[[float], None] | None = None,
+    ) -> bool:
+        del timeout, sleep
+        raise KeyboardInterrupt
 
     monkeypatch.setattr(diagnostic_logs, "maintain_file_logging", lambda: None)
     supervisor = Supervisor.__new__(Supervisor)
     supervisor.event_wake = None
-    supervisor._recheck_governance = lambda _: None
-    supervisor.poll_once = lambda: (_ for _ in ()).throw(RuntimeError("fixture failed cycle"))
-    supervisor.wait_for_turn_end = lambda _: (_ for _ in ()).throw(KeyboardInterrupt())
-    starts, completions = [], []
+    supervisor.placement_audit = None
+    monkeypatch.setattr(Supervisor, "_recheck_governance", clear_governance)
+    monkeypatch.setattr(Supervisor, "poll_once", fail_poll)
+    monkeypatch.setattr(Supervisor, "wait_for_turn_end", interrupt_wait)
+    starts, completions, failures = [], [], []
+
+    def fail_status_publication() -> None:
+        failures.append(1)
+        raise OSError("fixture status write failed")
+
     supervisor.serve(
         interval=0, on_cycle_start=lambda: starts.append(1),
         on_cycle=lambda _: completions.append(1),
+        on_cycle_failure=fail_status_publication,
     )
     assert starts == [1]
     assert completions == []
+    assert failures == [1]
 
 
-def test_unavailable_cycle_observation_never_clears_a_hold_to_spawn(native, monkeypatch):
+def test_classic_failure_flag_survives_an_unavailable_status_write(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, root, profile, arguments, guard, _, _ = native
+    with lane.LaneStatus(root, profile, arguments, guard) as status:
+        status.start()
+
+        def fail_write(_completed: float | None) -> None:
+            raise OSError("fixture status path unavailable")
+
+        monkeypatch.setattr(status, "_write", fail_write)
+        with pytest.raises(OSError, match="status path unavailable"):
+            status.fail()
+
+        assert status.cycle_state == "failed"
+        assert status.first_cycle_failed is True
+
+
+def test_unavailable_cycle_observation_never_clears_a_hold_to_spawn(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, _, _, _ = native
     from agent_dispatch import action_controls, procutil
 
@@ -208,8 +270,408 @@ def test_unavailable_cycle_observation_never_clears_a_hold_to_spawn(native, monk
         lane.ensure(root, profile, argv, timeout=0)
 
 
+def test_installer_accepts_native_supervisor_with_first_cycle_pending(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, root, profile, argv, _, _, _ = native
+    from agent_dispatch import action_controls, procutil
+
+    monkeypatch.setattr(action_controls, "action_decision", lambda *_, **__: (
+        SimpleNamespace(inhibited=False, error=None)
+    ))
+    monkeypatch.setattr(lane, "observation", lambda *_, **__: (
+        {
+            "status": "starting", "pid": 123, "native_observed": True,
+            "first_cycle_pending": True,
+        }
+    ))
+    monkeypatch.setattr(procutil, "spawn_dispatch_daemon", lambda *_, **__: (
+        pytest.fail("an observed successor must not be started again")
+    ))
+
+    assert lane.ensure(root, profile, argv, timeout=0, pending_on_timeout=True) == {
+        "status": "first-cycle-pending", "pid": 123,
+    }
+
+
+def test_failed_classic_cycle_is_not_reported_as_pending(native: Any) -> None:
+    lane, root, profile, argv, guard, _, _ = native
+
+    with lane.LaneStatus(root, profile, argv, guard) as status:
+        status.start()
+        status.fail()
+        observed = lane.observation(root, profile, argv)
+
+    assert observed is not None
+    assert observed["status"] == "starting"
+    assert observed["first_cycle_pending"] is False
+    assert observed["first_cycle_failed"] is True
+
+
+def test_failed_classic_cycle_write_retries_before_pending_readiness(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, root, profile, arguments, guard, _, _ = native
+    status = lane.LaneStatus(root, profile, arguments, guard)
+    original_open = Path.open
+    write_attempts = 0
+
+    def fail_first_status_open(
+        path: Path, mode: str = "r", *args: Any, **kwargs: Any,
+    ) -> Any:
+        nonlocal write_attempts
+        if path == status.path and mode == "w":
+            write_attempts += 1
+            if write_attempts == 1:
+                raise OSError("transient status open failure")
+        return original_open(path, mode, *args, **kwargs)
+
+    with status:
+        status.start()
+        monkeypatch.setattr(Path, "open", fail_first_status_open)
+        status.fail()
+
+        observed = lane.observation(root, profile, arguments)
+        assert write_attempts == 2
+        assert observed is not None
+        assert observed["first_cycle_pending"] is False
+        assert observed["first_cycle_failed"] is True
+        with pytest.raises(RuntimeError, match="first cycle failed before readiness"):
+            lane.ensure(root, profile, arguments, timeout=0, pending_on_timeout=True)
+
+
+def test_classic_source_start_reports_pending_first_cycle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_dispatch import installation_policy, source_start, supervisor_lane_status
+
+    profiles = tuple(
+        (tmp_path / f"{name}.env", ["supervise"], "fixture-generation")
+        for name in ("first", "second")
+    )
+    plan = source_start.ClassicStartupPlan(
+        tmp_path, profiles,
+    )
+
+    def allow_start(
+        _root: Path, *, supervisor_profile: str | None = None,
+    ) -> dict[str, bool]:
+        return {"start_supervisor": True}
+
+    def pending(
+        _root: Path, _profile: Path, _arguments: list[str], *,
+        generation: str | None = None, pending_on_timeout: bool = False,
+    ) -> dict[str, object]:
+        assert generation == "fixture-generation"
+        assert pending_on_timeout
+        return {"status": "first-cycle-pending"}
+
+    monkeypatch.setattr(installation_policy, "windows_policy", allow_start)
+    monkeypatch.setattr(supervisor_lane_status, "ensure", pending)
+
+    assert source_start.ensure_supervisor(
+        tmp_path, plan=plan, pending_on_timeout=True,
+    ) == {
+        "status": "first-cycle-pending", "profiles": 2,
+    }
+    assert capsys.readouterr().err.count("first cycle is not complete yet") == 1
+
+
+def test_classic_source_start_checks_pending_readiness_support_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import installation_policy, source_start, supervisor_lane_status
+
+    profiles = tuple(
+        (tmp_path / f"{name}.env", ["supervise"], "fixture-generation")
+        for name in ("first", "second")
+    )
+    plan = source_start.ClassicStartupPlan(tmp_path, profiles)
+    signature_calls: list[Any] = []
+    original_signature = inspect.signature
+    ensure_calls: list[dict[str, Any]] = []
+
+    def signature(value: Any) -> Any:
+        signature_calls.append(value)
+        return original_signature(value)
+
+    def ensure(
+        _root: Path, _profile: Path, _arguments: list[str], *,
+        generation: str | None = None, pending_on_timeout: bool = False,
+    ) -> dict[str, object]:
+        ensure_calls.append({
+            "generation": generation, "pending_on_timeout": pending_on_timeout,
+        })
+        return {"status": "ready"}
+
+    monkeypatch.setattr(source_start, "inspect", SimpleNamespace(signature=signature))
+    monkeypatch.setattr(
+        installation_policy, "windows_policy",
+        lambda *_args, **_kwargs: {"start_supervisor": True},
+    )
+    monkeypatch.setattr(supervisor_lane_status, "ensure", ensure)
+
+    assert source_start.ensure_supervisor(
+        tmp_path, plan=plan, pending_on_timeout=True,
+    ) == {
+        "status": "ready", "profiles": 2,
+    }
+    assert len(signature_calls) == 1
+    assert [call.get("pending_on_timeout") for call in ensure_calls] == [True, True]
+
+
+def test_classic_source_start_keeps_legacy_readiness_call_strict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import installation_policy, source_start, supervisor_lane_status
+
+    profile = tmp_path / "supervisor.env"
+    plan = source_start.ClassicStartupPlan(
+        tmp_path, ((profile, ["supervise", "--all-repos"], "fixture-generation"),),
+    )
+    calls: list[str | None] = []
+
+    def allow_start(
+        _root: Path, *, supervisor_profile: str | None = None,
+    ) -> dict[str, bool]:
+        return {"start_supervisor": True}
+
+    def legacy_ensure(
+        _root: Path, _profile: Path, _arguments: list[str], *,
+        generation: str | None = None,
+    ) -> dict[str, object]:
+        calls.append(generation)
+        return {"status": "ready"}
+
+    monkeypatch.setattr(installation_policy, "windows_policy", allow_start)
+    monkeypatch.setattr(supervisor_lane_status, "ensure", legacy_ensure)
+
+    assert source_start.ensure_supervisor(tmp_path, plan=plan) == {
+        "status": "ready", "profiles": 1,
+    }
+    assert calls == ["fixture-generation"]
+
+
+def test_classic_source_start_is_strict_without_installer_opt_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import installation_policy, source_start, supervisor_lane_status
+
+    profile = tmp_path / "supervisor.env"
+    plan = source_start.ClassicStartupPlan(
+        tmp_path, ((profile, ["supervise"], "fixture-generation"),),
+    )
+    pending_options: list[bool] = []
+
+    def allow_start(
+        _root: Path, *, supervisor_profile: str | None = None,
+    ) -> dict[str, bool]:
+        return {"start_supervisor": True}
+
+    def ensure(
+        _root: Path, _profile: Path, _arguments: list[str], *,
+        generation: str | None = None, pending_on_timeout: bool = False,
+    ) -> dict[str, object]:
+        pending_options.append(pending_on_timeout)
+        return {"status": "ready"}
+
+    monkeypatch.setattr(installation_policy, "windows_policy", allow_start)
+    monkeypatch.setattr(supervisor_lane_status, "ensure", ensure)
+
+    assert source_start.ensure_supervisor(tmp_path, plan=plan) == {
+        "status": "ready", "profiles": 1,
+    }
+    assert pending_options == [False]
+
+
+def test_classic_source_start_rejects_pending_without_installer_opt_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import installation_policy, source_start, supervisor_lane_status
+
+    profile = tmp_path / "supervisor.env"
+    plan = source_start.ClassicStartupPlan(
+        tmp_path, ((profile, ["supervise"], "fixture-generation"),),
+    )
+    monkeypatch.setattr(
+        installation_policy, "windows_policy",
+        lambda *_args, **_kwargs: {"start_supervisor": True},
+    )
+    monkeypatch.setattr(
+        supervisor_lane_status, "ensure",
+        lambda *_args, **_kwargs: {"status": "first-cycle-pending"},
+    )
+
+    with pytest.raises(RuntimeError, match="cannot accept a pending first cycle"):
+        source_start.ensure_supervisor(tmp_path, plan=plan)
+
+
+def test_installer_does_not_accept_malformed_completed_cycle_as_pending(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, root, profile, argv, guard, _, _ = native
+    from agent_dispatch import action_controls, procutil
+
+    monkeypatch.setattr(action_controls, "action_decision", lambda *_, **__: (
+        SimpleNamespace(inhibited=False, error=None)
+    ))
+    monkeypatch.setattr(procutil, "spawn_dispatch_daemon", lambda *_, **__: (
+        pytest.fail("an observed successor must not be started again")
+    ))
+
+    with lane.LaneStatus(root, profile, argv, guard) as status:
+        status.start()
+        status.complete()
+        payload = json.loads(status.path.read_text())
+        payload["updated_at"] = float("nan")
+        status.path.write_text(json.dumps(payload))
+        observed = lane.observation(root, profile, argv)
+        assert observed is not None
+        assert observed["status"] == "starting"
+        assert observed["first_cycle_pending"] is False
+        from agent_dispatch.supervisor_status_io import first_cycle_pending
+        assert first_cycle_pending({
+            "cycle_id": 1, "cycle_started_at": 1.0, "cycle_state": "running",
+            "first_cycle_failed": False,
+        }) is False
+        with pytest.raises(RuntimeError, match="readiness remains unconfirmed"):
+            lane.ensure(root, profile, argv, timeout=0, pending_on_timeout=True)
+
+
+def test_failed_master_cycle_is_not_reported_as_pending(native: Any) -> None:
+    from agent_dispatch import supervise_cli, supervisor_status_io
+
+    scope = "failed-cycle-fixture"
+    supervise_cli._write_supervisor_cycle_start(scope, 1, 1.0)
+    supervise_cli._write_supervisor_cycle_failure(scope, 1)
+
+    payload, error = supervise_cli._read_supervisor_runtime_status(scope)
+    assert error is None and payload is not None
+    assert payload["cycle_state"] == "failed"
+    assert payload["first_cycle_failed"] is True
+    assert not supervisor_status_io.completed_cycle_ready(payload)
+    assert not supervisor_status_io.first_cycle_pending(payload)
+
+
+def test_failed_cycle_progress_invalidates_pending_after_failure_replace_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import config, supervise_cli, supervisor_status_io
+
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path)
+    scope = "failed-progress-write-fixture"
+    supervise_cli._write_supervisor_cycle_start(scope, 1, 1.0, readiness_identity="selected")
+    path = supervisor_status_io.runtime_status_path(scope)
+    payload, error = supervisor_status_io.read_status(path)
+    assert error is None and payload is not None
+    assert supervisor_status_io.first_cycle_pending(payload)
+
+    original_replace = os.replace
+    replace_calls = 0
+
+    def fail_first_replace(*args: Any, **kwargs: Any) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 1:
+            raise OSError("transient status replacement failure")
+        original_replace(*args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_first_replace)
+    with pytest.raises(OSError, match="transient status replacement failure"):
+        supervise_cli._write_supervisor_cycle_failure(scope, 1)
+
+    payload, error = supervisor_status_io.read_status(path)
+    assert error is None and payload is not None
+    assert payload["first_cycle_failed"] is False
+    assert supervisor_status_io.first_cycle_pending(payload)
+    generation = payload["generation"]
+    assert isinstance(generation, dict)
+    pid = generation.get("pid")
+    start_token = generation.get("start_token")
+    assert type(pid) is int and isinstance(start_token, str)
+    supervisor_status_io.write_progress(
+        path, {"phase": "failed", "observed_at": 2.0, "cycle_id": 1},
+        pid=pid, start_token=start_token,
+    )
+
+    payload, error = supervisor_status_io.read_status(path)
+    assert error is None and payload is not None
+    assert payload["progress"]["phase"] == "failed"
+    assert payload["first_cycle_failed"] is False
+    assert not supervisor_status_io.first_cycle_pending(payload)
+
+
+def test_failure_transition_cannot_be_overwritten_by_progress_publication(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from threading import Event, Thread, current_thread
+
+    from agent_dispatch import supervise_cli, supervisor_status_io
+
+    scope = "failed-cycle-progress-fixture"
+    supervise_cli._write_supervisor_cycle_start(scope, 1, 1.0)
+    path = supervisor_status_io.runtime_status_path(scope)
+    original_read = supervisor_status_io.read_status
+    progress_read = Event()
+    release_progress = Event()
+    failure_read = Event()
+    failure_started = Event()
+    errors: list[Exception] = []
+
+    def paused_read(status_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+        result = original_read(status_path)
+        name = current_thread().name
+        if name == "progress-writer":
+            progress_read.set()
+            if not release_progress.wait(5):
+                raise RuntimeError("progress writer fixture timed out")
+        elif name == "failure-writer":
+            failure_read.set()
+        return result
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", paused_read)
+
+    def write_progress() -> None:
+        try:
+            supervisor_status_io.write_progress(
+                path, {"phase": "starting", "cycle_id": 1},
+                pid=os.getpid(), start_token="fixture-start",
+            )
+        except Exception as error:
+            errors.append(error)
+
+    def write_failure() -> None:
+        failure_started.set()
+        try:
+            supervisor_status_io.write_cycle_failure(scope, 1)
+        except Exception as error:
+            errors.append(error)
+
+    progress_thread = Thread(target=write_progress, name="progress-writer")
+    failure_thread = Thread(target=write_failure, name="failure-writer")
+    progress_thread.start()
+    assert progress_read.wait(5)
+    failure_thread.start()
+    assert failure_started.wait(5)
+    failure_read_before_release = failure_read.wait(1)
+    release_progress.set()
+    progress_thread.join(5)
+    failure_thread.join(5)
+
+    assert not failure_read_before_release
+    assert not progress_thread.is_alive()
+    assert not failure_thread.is_alive()
+    assert errors == []
+    payload, error = original_read(path)
+    assert error is None and payload is not None
+    assert payload["cycle_state"] == "failed"
+    assert payload["first_cycle_failed"] is True
+
+
 @pytest.mark.parametrize("identity", [None, "fixture-settings"])
-def test_optional_readiness_extension_preserves_existing_master_status(native, identity):
+def test_optional_readiness_extension_preserves_existing_master_status(
+    native: Any, identity: str | None,
+) -> None:
     from agent_dispatch import supervise_cli
 
     supervise_cli._write_supervisor_cycle_start(
@@ -220,7 +682,7 @@ def test_optional_readiness_extension_preserves_existing_master_status(native, i
         "master-fixture", SimpleNamespace(completed_at=2.0, running=[], backing_off=[]),
     )
     payload, error = supervise_cli._read_supervisor_runtime_status("master-fixture")
-    assert error is None
+    assert error is None and payload is not None
     assert payload["cycle_id"] == 1
     assert payload["cycle_started_at"] == 1.0
     assert payload["updated_at"] == 2.0
@@ -238,8 +700,10 @@ def test_optional_readiness_extension_preserves_existing_master_status(native, i
         assert payload["lane_readiness"]["settings_identity"] == identity
 
 
-def test_downlevel_master_status_is_not_claimed_as_new_readiness(native, monkeypatch):
-    lane, root, _, _, _, _, records = native
+def test_downlevel_master_status_is_not_claimed_as_new_readiness(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, root, profile, _, _, _, records = native
     from agent_dispatch import config, supervisor_registration
     from agent_dispatch.single_instance import SingleInstance, lock_path_for
     from agent_dispatch.supervisor_status_io import runtime_status_path
@@ -261,13 +725,18 @@ def test_downlevel_master_status_is_not_claimed_as_new_readiness(native, monkeyp
             "cycle_id": 1, "cycle_started_at": 1.0, "updated_at": 2.0,
         }))
         with pytest.raises(RuntimeError, match="support is unavailable"):
-            lane.master_observation(root, ["supervise", "serve"])
+            lane.master_observation(
+                root, ["supervise", "serve"], profile,
+                hashlib.sha256(profile.read_bytes()).hexdigest(),
+            )
     finally:
         lock.release()
 
 
-def test_master_observation_does_not_refuse_a_starting_native_owner(native, monkeypatch):
-    lane, root, _, _, _, _, _ = native
+def test_master_observation_does_not_refuse_a_starting_native_owner(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, root, profile, _, _, _, _ = native
     from agent_dispatch import config, single_instance, supervisor_registration
 
     monkeypatch.setattr(supervisor_registration, "registration_scope", lambda _: ("fixture", "default"))
@@ -275,53 +744,190 @@ def test_master_observation_does_not_refuse_a_starting_native_owner(native, monk
         config.run_dir(), "supervisor:fixture:default",
     ))
     refusals = []
-    original_sync = single_instance.os.fsync
+    original_sync = os.fsync
 
-    def competing_start(fd):
+    def competing_start(fd: int) -> None:
         # A slow observer write must not hold the daemon's startup singleton.
         original_sync(fd)
         admitted = lock.acquire()
         refusals.append(not admitted)
         lock.release()
 
-    monkeypatch.setattr(single_instance.os, "fsync", competing_start)
-    assert lane.master_observation(root, ["supervise", "serve"]) is None
+    monkeypatch.setattr(os, "fsync", competing_start)
+    assert lane.master_observation(
+        root, ["supervise", "serve"], profile,
+        hashlib.sha256(profile.read_bytes()).hexdigest(),
+    ) is None
     assert not any(refusals), "the readiness observer refused the real singleton acquisition"
     assert not lock.lock_path.exists(), "an absent owner requires no singleton mutation"
 
 
-def test_master_completion_survives_next_cycle_but_not_generation_or_settings_change(native):
+def test_master_observation_reports_pending_and_failed_serve_cycles(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, root, profile, _, _, _, _ = native
+    records: list[dict[str, str]] = []
+    from agent_dispatch import config, supervise_cli, supervisor_registration
+    from agent_dispatch.single_instance import SingleInstance, lock_path_for
+    from agent_procutil import daemon_instances
+
+    def registration_scope(_arguments: Any) -> tuple[str, str]:
+        return "fixture", "default"
+
+    def inspect_instances(*_args: Any) -> list[dict[str, str]]:
+        return records
+
+    monkeypatch.setattr(supervisor_registration, "registration_scope", registration_scope)
+    monkeypatch.setattr(daemon_instances, "inspect_instances", inspect_instances)
+    records[:] = [{
+        "state": "running", "pid": str(os.getpid()), "birth": "fixture-birth",
+        "runtime_root": str(root),
+    }]
+    scope = "supervisor:fixture:default"
+    lock = SingleInstance(lock_path_for(config.run_dir(), scope))
+    assert lock.acquire()
+    try:
+        arguments = ["supervise", "serve"]
+        profile_generation = hashlib.sha256(profile.read_bytes()).hexdigest()
+        supervise_cli._write_supervisor_cycle_start(
+            scope, 1, 1.0, readiness_identity=lane.settings_identity(arguments),
+            profile_binding={"path": str(profile), "generation": profile_generation},
+        )
+        observed = lane.master_observation(root, arguments, profile, profile_generation)
+        assert observed is not None
+        assert observed["status"] == "starting"
+        assert observed["native_observed"] is True
+        assert observed["first_cycle_pending"] is True
+        assert "first_cycle_failed" not in observed
+
+        supervise_cli._write_supervisor_cycle_failure(scope, 1)
+        observed = lane.master_observation(root, arguments, profile, profile_generation)
+        assert observed is not None
+        assert observed["status"] == "starting"
+        assert observed["first_cycle_pending"] is False
+        assert observed["first_cycle_failed"] is True
+    finally:
+        lock.release()
+
+
+@pytest.mark.parametrize("change", ["path", "generation"])
+def test_master_pending_is_bound_to_the_requested_profile(
+    native: Any, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    lane, root, profile, _, _, _, records = native
+    from agent_dispatch import config, procutil, supervise_cli, supervisor_registration
+    from agent_dispatch.single_instance import SingleInstance, lock_path_for
+    from agent_procutil import daemon_instances
+
+    monkeypatch.setattr(supervisor_registration, "registration_scope", lambda _: ("fixture", "default"))
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda *args: records)
+    records[:] = [{
+        "state": "running", "pid": str(os.getpid()), "birth": "fixture-birth",
+        "runtime_root": str(root),
+    }]
+    scope = "supervisor:fixture:default"
+    lock = SingleInstance(lock_path_for(config.run_dir(), scope))
+    assert lock.acquire()
+    try:
+        arguments = ["supervise", "serve"]
+        current_generation = hashlib.sha256(profile.read_bytes()).hexdigest()
+        supervise_cli._write_supervisor_cycle_start(
+            scope, 1, 1.0, readiness_identity=lane.settings_identity(arguments),
+            profile_binding={"path": str(profile), "generation": current_generation},
+        )
+        if change == "path":
+            requested_profile = root / "replacement-supervisor.env"
+            requested_profile.write_bytes(profile.read_bytes())
+        else:
+            requested_profile = profile
+            requested_profile.write_text(
+                "AGENT_DISPATCH_SUPERVISE_LABELS=changed\n", encoding="utf-8",
+            )
+        requested_generation = hashlib.sha256(requested_profile.read_bytes()).hexdigest()
+        monkeypatch.setattr(
+            procutil, "spawn_dispatch_daemon",
+            lambda *_args, **_kwargs: pytest.fail("stale master must not start a successor"),
+        )
+
+        with pytest.raises(RuntimeError, match="readiness remains unconfirmed"):
+            lane.ensure(
+                root, requested_profile, arguments, timeout=0,
+                generation=requested_generation, pending_on_timeout=True,
+            )
+    finally:
+        lock.release()
+
+
+def test_master_completion_survives_next_cycle_but_not_generation_or_settings_change() -> None:
     from agent_dispatch import supervise_cli, supervisor_status_io
 
     scope = "completed-fixture"
-    supervise_cli._write_supervisor_cycle_start(scope, 1, 1.0, readiness_identity="first")
+    first_binding = {"path": "fixture/first.env", "generation": "a" * 64}
+    next_binding = {"path": "fixture/next.env", "generation": "b" * 64}
+    supervise_cli._write_supervisor_cycle_start(
+        scope, 1, 1.0, readiness_identity="first", profile_binding=first_binding,
+    )
     supervise_cli._write_supervisor_runtime_status(
         scope, SimpleNamespace(completed_at=2.0, running=[], backing_off=[]),
     )
-    supervise_cli._write_supervisor_cycle_start(scope, 2, 3.0, readiness_identity="first")
+    supervise_cli._write_supervisor_cycle_start(
+        scope, 2, 3.0, readiness_identity="first", profile_binding=first_binding,
+    )
     path = supervisor_status_io.runtime_status_path(scope)
     payload, error = supervisor_status_io.read_status(path)
-    assert error is None and payload["updated_at"] < payload["cycle_started_at"]
+    assert error is None and payload is not None
+    assert payload["updated_at"] == 2.0
+    assert payload["cycle_state"] == "running"
     assert supervisor_status_io.completed_cycle_ready(payload)
     assert payload["completed_cycle"]["cycle_id"] == 1
-    supervise_cli._write_supervisor_cycle_start(scope, 3, 4.0, readiness_identity="changed")
+    assert payload["profile_binding"] == first_binding
+    supervise_cli._write_supervisor_cycle_start(
+        scope, 3, 4.0, readiness_identity="changed", profile_binding=next_binding,
+    )
     payload, _ = supervisor_status_io.read_status(path)
+    assert payload is not None
+    assert payload["profile_binding"] == next_binding
     assert "completed_cycle" not in payload
     assert not supervisor_status_io.completed_cycle_ready(payload)
     supervise_cli._write_supervisor_runtime_status(
         scope, SimpleNamespace(completed_at=5.0, running=[], backing_off=[]),
     )
     payload, _ = supervisor_status_io.read_status(path)
+    assert payload is not None
     payload["generation"]["start_token"] = "previous-incarnation"
     path.write_text(json.dumps(payload))
     supervise_cli._write_supervisor_cycle_start(scope, 1, 6.0, readiness_identity="changed")
     payload, _ = supervisor_status_io.read_status(path)
+    assert payload is not None
     assert "completed_cycle" not in payload
     assert not supervisor_status_io.completed_cycle_ready(payload)
 
 
-def test_unmarked_master_restart_does_not_inherit_predecessor_settings(native, monkeypatch):
-    lane, root, _, _, _, _, records = native
+def test_new_generation_preserves_first_cycle_failure_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import supervise_cli, supervisor_status_io
+
+    scope = "failed-first-cycle-initialization"
+    path = tmp_path / "supervisor.status.json"
+    monkeypatch.setattr(supervise_cli, "_supervisor_runtime_status_path", lambda _scope: path)
+
+    supervise_cli._write_supervisor_cycle_start(
+        scope, 1, 1.0, readiness_identity="selected", first_cycle_failed=True,
+    )
+
+    payload, error = supervisor_status_io.read_status(path)
+    assert error is None and payload is not None
+    assert payload["updated_at"] is None
+    assert payload["first_cycle_failed"] is True
+    assert not supervisor_status_io.first_cycle_pending(payload)
+    assert not supervisor_status_io.completed_cycle_ready(payload)
+
+
+def test_unmarked_master_restart_does_not_inherit_predecessor_settings(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lane, root, profile, _, _, _, records = native
     from agent_dispatch import config, supervise_cli, supervisor_registration
     from agent_dispatch.single_instance import SingleInstance, lock_path_for
     from agent_dispatch.supervisor_status_io import runtime_status_path
@@ -351,12 +957,17 @@ def test_unmarked_master_restart_does_not_inherit_predecessor_settings(native, m
         assert current["generation"]["pid"] == os.getpid()
         assert "lane_readiness" not in current
         with pytest.raises(RuntimeError, match="support is unavailable"):
-            lane.master_observation(root, ["supervise", "serve", "--interval", "17"])
+            lane.master_observation(
+                root, ["supervise", "serve", "--interval", "17"], profile,
+                hashlib.sha256(profile.read_bytes()).hexdigest(),
+            )
     finally:
         lock.release()
 
 
-def test_corrupt_predecessor_does_not_poison_valid_current_discovery(native, monkeypatch):
+def test_corrupt_predecessor_does_not_poison_valid_current_discovery(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     lane, root, profile, argv, guard, _, _ = native
     from agent_dispatch import supervisor_processes
 
@@ -365,7 +976,7 @@ def test_corrupt_predecessor_does_not_poison_valid_current_discovery(native, mon
         status.complete()
         status.path.with_name(status.path.name.replace("a" * 32, "b" * 32)).write_text("{")
         assert lane.observation(root, profile, argv)["status"] == "ready"
-        monkeypatch.setattr(lane, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr("agent_dispatch.supervisor_lane_status.os", SimpleNamespace(name="nt"))
         monkeypatch.setattr(supervisor_processes, "iter_windows_processes", lambda: [
             SimpleNamespace(pid=os.getpid()),
         ])
@@ -378,7 +989,9 @@ def test_corrupt_predecessor_does_not_poison_valid_current_discovery(native, mon
             lane.require_observed_incumbents(root)
 
 
-def test_corrupt_current_record_keeps_held_lease_unknown_not_absent(native, monkeypatch):
+def test_corrupt_current_record_keeps_held_lease_unknown_not_absent(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     lane, root, profile, argv, guard, _, _ = native
     from agent_dispatch import supervisor_processes
 
@@ -391,7 +1004,7 @@ def test_corrupt_current_record_keeps_held_lease_unknown_not_absent(native, monk
         result = lane.observation(root, profile, argv)
         assert result["status"] == "starting"
         assert not result.get("native_observed")
-        monkeypatch.setattr(lane, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr("agent_dispatch.supervisor_lane_status.os", SimpleNamespace(name="nt"))
         monkeypatch.setattr(supervisor_processes, "iter_windows_processes", lambda: [
             SimpleNamespace(pid=os.getpid()),
         ])
@@ -401,11 +1014,13 @@ def test_corrupt_current_record_keeps_held_lease_unknown_not_absent(native, monk
 
 
 @pytest.mark.parametrize("ready", [False, True])
-def test_nonwindows_classic_refuses_unprovable_absence_but_reuses_observed_owner(native, monkeypatch, ready):
+def test_nonwindows_classic_refuses_unprovable_absence_but_reuses_observed_owner(
+    native: Any, monkeypatch: pytest.MonkeyPatch, ready: bool,
+) -> None:
     lane, root, profile, argv, _, _, _ = native
     from agent_dispatch import action_controls, procutil
 
-    monkeypatch.setattr(lane, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr("agent_dispatch.supervisor_lane_status.os", SimpleNamespace(name="posix"))
     monkeypatch.setattr(action_controls, "action_decision", lambda *_, **__: (
         SimpleNamespace(inhibited=False, error=None)
     ))
@@ -422,7 +1037,9 @@ def test_nonwindows_classic_refuses_unprovable_absence_but_reuses_observed_owner
             lane.ensure(root, profile, argv, timeout=0)
 
 
-def test_unobserved_classic_incumbent_prevents_duplicate_without_retirement(native, monkeypatch):
+def test_unobserved_classic_incumbent_prevents_duplicate_without_retirement(
+    native: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     lane, root, _, _, _, _, _ = native
     from agent_dispatch import supervisor_processes
 
@@ -436,11 +1053,11 @@ def test_unobserved_classic_incumbent_prevents_duplicate_without_retirement(nati
 @pytest.mark.skipif(os.name != "nt", reason="Windows startup policy")
 @pytest.mark.parametrize("automatic,allowed,expected", [(True, True, False), (False, True, True), (False, False, False)])
 def test_automatic_inhibition_is_separate_from_explicit_start_and_disabled_intent(
-    native, monkeypatch, automatic, allowed, expected,
-):
+    native: Any, monkeypatch: pytest.MonkeyPatch, automatic: bool, allowed: bool, expected: bool,
+) -> None:
     from agent_dispatch import __main__ as cli, action_controls, config, installation_policy
 
-    alive = []
+    alive: list[bool] = []
     monkeypatch.setattr(config, "has_live_local_coordinator", lambda: bool(alive))
     monkeypatch.setattr(action_controls, "action_decision", lambda *_, **options: (
         SimpleNamespace(inhibited=options["automatic"], error=None)

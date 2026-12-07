@@ -149,10 +149,10 @@ it does not require migrating those profiles into a master.
 For installer-owned profiles only, the existing classic lane publishes an
 optional `lane_readiness` extension through `supervisor_status_io`: profile and
 settings identities, profile-content generation, runtime version, native
-PID/birth/custody and a finite completed cycle. The per-profile lease prevents
-duplicate new-style lanes. Native admission, process liveness, cycle start or
-failure cannot establish readiness; stale versions/settings and unconfirmed
-custody are not ready.
+PID/birth/custody, current cycle state and a finite completed cycle. The
+per-profile lease prevents duplicate new-style lanes. Native admission,
+process liveness, cycle start or failure cannot establish readiness;
+stale versions/settings and unconfirmed custody are not ready.
 The profile marker is consumed before worker spawning, not inherited by workers.
 
 The optional `completed_cycle` record retains a successful cycle's finite
@@ -160,7 +160,13 @@ timestamps, cycle ID, runtime version and native generation while the next
 cycle publishes its current progress. A new generation or settings identity
 cannot inherit that proof. Readers retain compatibility with older completed
 status records; an invalid new record cannot fall back to older fields.
-This is startup completion evidence, not a fresh health/progress claim.
+Pending first-cycle evidence is accepted only when the current runtime marks
+the cycle as running, explicitly records `updated_at: null`, and has no failed
+first-cycle attempt. A failed poll writes a failure transition. The supervisor
+may become ready after a later cycle completes, but a failed first attempt is
+never reported as pending. Older writers without these fields cannot supply
+pending evidence. This is startup completion evidence, not a fresh
+health/progress claim.
 Installer preflight reuses the supervisor's canonical parser without loading
 unrelated queue commands. Source startup observes configured and primary-native
 intent together, then keeps its separate admission-time policy check.
@@ -169,8 +175,16 @@ the existing unsupported-probe fallback without treating startup-action failures
 as permission to start a classic lane.
 
 A classic lane observes selected-version/profile supersession at a cycle
-boundary and leaves its loop without stopping its workers. The incoming ensure
-waits for its own completed cycle. There is no migration to a master daemon.
+boundary and leaves its loop without stopping its workers. An ordinary ensure
+waits for its own completed cycle. The installer and Source startup wait up to
+60 seconds. If either observes a live native owner with a valid, incomplete
+first-cycle record when that wait ends, it continues with a warning. The
+warning does not mean the lane is ready; malformed completion evidence still
+fails readiness. The internal installer-only `__source-start` path may report
+the same pending outcome for a validated live Source supervisor; ordinary
+readiness calls remain strict. A failed first cycle is reported as an
+unconfirmed readiness failure, not as pending. There is no migration to a
+master daemon.
 Existing `serve` mode retains its own role and singleton contract.
 Generated scheduled activation uses that same profile-bound ensure and lease,
 not an unmarked classic loop. Admission output has a separate log so the

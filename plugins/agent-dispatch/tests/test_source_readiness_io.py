@@ -1,34 +1,144 @@
 from __future__ import annotations
 
+import argparse
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests.test_source_supervisor_startup import _sources
+if TYPE_CHECKING:
+    from agent_dispatch.source_start import SupervisorStartupPlan
+
+
+def _configured_plan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> SupervisorStartupPlan:
+    from agent_dispatch import pool_source_snapshot, remote_dispatch, source_start, supervisor_source
+
+    def read_declarations(_root: Path) -> pool_source_snapshot.DeclarationRead:
+        return pool_source_snapshot.DeclarationRead((), True, "")
+
+    def is_peer_machine(_machine: str) -> bool:
+        return False
+
+    monkeypatch.setattr(pool_source_snapshot, "read_supervisor_declarations", read_declarations)
+    monkeypatch.setattr(remote_dispatch, "is_peer_machine", is_peer_machine)
+    (tmp_path / "supervisor.env").write_text(
+        "AGENT_DISPATCH_SUPERVISE_MODE=serve\n", encoding="utf-8",
+    )
+    plan = source_start.supervisor_plan(tmp_path)
+    assert isinstance(plan, source_start.SupervisorStartupPlan)
+    settings: dict[str, Any] = {"fixture": "settings"}
+
+    def effective_settings(_arguments: argparse.Namespace) -> dict[str, Any]:
+        return settings
+
+    def read_prepared(
+        _root: Path, *_args: Any, **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return {"generation": {"pid": 41}, "settings": settings}
+
+    monkeypatch.setattr(supervisor_source, "effective_settings", effective_settings)
+    monkeypatch.setattr(supervisor_source, "read_prepared", read_prepared)
+    return plan
+
+
+def test_completed_prefetch_is_recorded_as_fresh_source_read() -> None:
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    daemon = SupervisorDaemon(SimpleNamespace(), "fixture")
+    daemon._reconcile_deadline = time.monotonic() + 5.0
+    read_started = Event()
+    release_read = Event()
+
+    def read_overrides() -> dict[str, dict[str, Any]]:
+        read_started.set()
+        assert release_read.wait(2)
+        return {"fixture": {"enabled": False}}
+
+    try:
+        daemon._prefetch_bounded_read("overrides", read_overrides)
+        future = daemon._discovery_futures["overrides"]
+        assert read_started.wait(1)
+        assert not future.done()
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            read = calls.submit(daemon._bounded_read, "overrides", read_overrides)
+            release_read.set()
+            assert read.result(timeout=2) == {"fixture": {"enabled": False}}
+        assert daemon._source_observations["overrides"].state == "fresh"
+    finally:
+        release_read.set()
+        daemon.shutdown()
+
+
+def test_completed_prefetch_from_an_older_collection_stays_delayed() -> None:
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    daemon = SupervisorDaemon(SimpleNamespace(), "fixture")
+    daemon._source_attempt = 1
+    daemon._reconcile_deadline = time.monotonic() + 5.0
+    read_started = Event()
+    release_read = Event()
+
+    def read_overrides() -> dict[str, dict[str, Any]]:
+        read_started.set()
+        assert release_read.wait(2)
+        return {"fixture": {"enabled": False}}
+
+    try:
+        daemon._prefetch_bounded_read("overrides", read_overrides)
+        future = daemon._discovery_futures["overrides"]
+        assert read_started.wait(1)
+        daemon._reconcile_deadline = time.monotonic()
+        with pytest.raises(TimeoutError):
+            daemon._bounded_read("overrides", read_overrides)
+
+        release_read.set()
+        future.result(timeout=2)
+        daemon._source_attempt += 1
+        daemon._reconcile_deadline = time.monotonic() + 5.0
+
+        assert daemon._bounded_read("overrides", read_overrides) == {
+            "fixture": {"enabled": False},
+        }
+        assert daemon._source_observations["overrides"].state == "delayed"
+    finally:
+        release_read.set()
+        daemon.shutdown()
 
 
 @pytest.mark.parametrize("observation", ["transient", "persistent", "corrupt"])
-def test_readiness_retains_unavailable_observation_until_valid_or_deadline(tmp_path, monkeypatch, observation):
-    from agent_dispatch import companion, config, single_instance, source_start, supervisor_source, supervisor_status_io
+def test_readiness_retains_unavailable_observation_until_valid_or_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observation: str,
+) -> None:
+    from agent_dispatch import companion, config, single_instance, source_start, supervisor_source
+    from agent_dispatch import supervisor_status_io
+    from agent_dispatch import __version__
 
-    _sources(monkeypatch)
-    (tmp_path / "supervisor.env").write_text("AGENT_DISPATCH_SUPERVISE_MODE=serve\n", encoding="utf-8")
-    plan = source_start.supervisor_plan(tmp_path)
+    plan = _configured_plan(monkeypatch, tmp_path)
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
     monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
     monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 41)
     monkeypatch.setattr(companion, "process_start_token", lambda _: "birth")
-    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_args, **_kwargs: {
-        "generation": {"pid": 41}, "settings": supervisor_source.effective_settings(plan.args),
-    })
-    monkeypatch.setattr(supervisor_source, "spawn_candidate", lambda *_args, **_kwargs: pytest.fail("unknown I/O is not absence"))
-    clock, calls = [0.0], []
+    monkeypatch.setattr(
+        supervisor_source, "spawn_candidate",
+        lambda *_args, **_kwargs: pytest.fail("unknown I/O is not absence"),
+    )
+    clock = [0.0]
+    calls: list[bool] = []
     monkeypatch.setattr(source_start, "time", SimpleNamespace(
-        monotonic=lambda: clock[0], sleep=lambda duration: clock.__setitem__(0, clock[0] + duration),
+        monotonic=lambda: clock[0],
+        sleep=lambda duration: clock.__setitem__(0, clock[0] + duration),
     ))
 
-    def read(_path):
+    def read_status(
+        _path: Path,
+    ) -> tuple[dict[str, Any] | None, str | None]:
         calls.append(True)
         if observation == "corrupt":
             return None, "status-json-invalid"
@@ -36,18 +146,83 @@ def test_readiness_retains_unavailable_observation_until_valid_or_deadline(tmp_p
             return None, "status-read-unavailable"
         return {
             "generation": {"pid": 41, "start_token": "birth"},
-            "runtime_version": source_start.__version__, "cycle_id": 1,
+            "runtime_version": __version__, "cycle_id": 1,
             "updated_at": 2, "cycle_started_at": 1,
         }, None
 
-    monkeypatch.setattr(supervisor_status_io, "read_status", read)
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
     if observation == "transient":
-        assert source_start.ensure_supervisor(tmp_path, plan=plan) == {"status": "ready", "pid": 41}
+        assert source_start.ensure_supervisor(tmp_path, plan=plan) == {
+            "status": "ready", "pid": 41,
+        }
         assert len(calls) == 3 and clock[0] > 0
     else:
-        with pytest.raises(RuntimeError, match="status-json-invalid" if observation == "corrupt" else "status-read-unavailable"):
+        message = "status-json-invalid" if observation == "corrupt" else "status-read-unavailable"
+        with pytest.raises(RuntimeError, match=message):
             source_start.ensure_supervisor(tmp_path, plan=plan)
         if observation == "persistent":
             assert 60 <= clock[0] < 61
         else:
             assert len(calls) == 1 and clock[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("cycle_state", "first_cycle_failed", "allow_pending", "expected"),
+    [
+        ("running", False, True, "pending"),
+        ("running", False, False, "strict"),
+        ("failed", True, True, "failed"),
+    ],
+)
+def test_source_start_pending_requires_a_current_running_first_cycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cycle_state: str,
+    first_cycle_failed: bool,
+    allow_pending: bool,
+    expected: str,
+) -> None:
+    from agent_dispatch import companion, config, single_instance, source_start
+    from agent_dispatch import supervisor_status_io
+    from agent_dispatch import __version__
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 41)
+    monkeypatch.setattr(companion, "process_start_token", lambda _: "birth")
+    clock = [0.0]
+
+    def sleep(_duration: float) -> None:
+        clock[0] = 60.0
+
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
+    )
+    monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
+        "generation": {"pid": 41, "start_token": "birth"},
+        "runtime_version": __version__,
+        "cycle_id": 1,
+        "cycle_started_at": 1.0,
+        "updated_at": None,
+        "cycle_state": cycle_state,
+        "first_cycle_failed": first_cycle_failed,
+    }, None))
+
+    if expected == "pending":
+        assert source_start.ensure_supervisor(
+            tmp_path, plan=plan, pending_on_timeout=allow_pending,
+        ) == {"status": "first-cycle-pending", "pid": 41}
+        assert "first cycle is not complete yet" in capsys.readouterr().err
+    else:
+        message = (
+            "first cycle failed before readiness was confirmed"
+            if expected == "failed" else "native application readiness remains unconfirmed"
+        )
+        with pytest.raises(RuntimeError, match=message):
+            source_start.ensure_supervisor(
+                tmp_path, plan=plan, pending_on_timeout=allow_pending,
+            )
