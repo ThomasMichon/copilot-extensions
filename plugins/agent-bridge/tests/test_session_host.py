@@ -19,19 +19,36 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from unittest.mock import MagicMock
 
 import pytest
+from agent_remote_driver import winjob
+from agent_remote_driver.session_host import launcher as core_launcher
+from agent_remote_driver.session_host import protocol as proto
+from agent_remote_driver.session_host.client import SessionHostClient
+from agent_remote_driver.session_host.host import ChildProcess, SessionHost
 
-from agent_bridge import winjob
 from agent_bridge.session_host import launcher
-from agent_bridge.session_host import protocol as proto
 from agent_bridge.session_host.acp_adapter import open_acp_streams
-from agent_bridge.session_host.client import SessionHostClient
-from agent_bridge.session_host.host import SessionHost
+from agent_bridge.session_manager import SessionManager
+
+if TYPE_CHECKING:
+    from acp.schema import InitializeResponse, NewSessionResponse
+
+    from agent_bridge.transport import SpawnTarget
+
+_T = TypeVar("_T")
 
 
-def _write_hosting_policy(checkout, *, allowed):
+def _present(value: _T | None) -> _T:
+    """Narrow an optional value the test has just established."""
+    assert value is not None
+    return value
+
+
+def _write_hosting_policy(checkout: Path, *, allowed: bool) -> None:
     (checkout / ".git").mkdir(exist_ok=True)
     policy = checkout / ".copilot-extensions" / "agent-worktrees" / "config.yaml"
     policy.parent.mkdir(parents=True, exist_ok=True)
@@ -39,7 +56,7 @@ def _write_hosting_policy(checkout, *, allowed):
 
 
 @pytest.fixture
-def hosted_workspace(tmp_path, monkeypatch):
+def hosted_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Real local hosts execute only inside this explicitly eligible checkout."""
     _write_hosting_policy(tmp_path, allowed=True)
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
@@ -48,7 +65,9 @@ def hosted_workspace(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def mocked_codespace_admission(tmp_path, monkeypatch):
+def mocked_codespace_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, list[tuple[Any, str]]]:
     """Only the synthetic cs-one guest replaces its remote policy transport."""
     from repository_policy import require_agent_hosting
 
@@ -59,7 +78,7 @@ def mocked_codespace_admission(tmp_path, monkeypatch):
     _write_hosting_policy(guest, allowed=True)
     checks = []
 
-    async def query(target, *, operation):
+    async def query(target: Any, *, operation: str) -> dict[str, Any]:
         metadata = target.codespace or parse_codespace_target(target.spawn_command)
         assert metadata is not None and metadata["name"] == "cs-one"
         checks.append((target, operation))
@@ -70,7 +89,7 @@ def mocked_codespace_admission(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _stub_tree_kill(monkeypatch):
+def _stub_tree_kill(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, bool]]:
     """Stub the in-host reap's tree-kill so a ``_FakeChild`` pid never reaches a
     real ``taskkill``/``os.kill``.
 
@@ -79,11 +98,11 @@ def _stub_tree_kill(monkeypatch):
     recorder -- NOT ``osutil.kill_pid`` itself -- so tests that reap real host
     processes through the session manager keep the real reaper.
     """
-    from agent_bridge.session_host import host as host_mod
+    from agent_remote_driver.session_host import host as host_mod
 
     calls: list[tuple[int, bool]] = []
 
-    def _record(pid, *, force=False):
+    def _record(pid: int, *, force: bool = False) -> None:
         calls.append((pid, force))
 
     monkeypatch.setattr(host_mod, "_tree_kill", _record)
@@ -93,18 +112,18 @@ def _stub_tree_kill(monkeypatch):
 # --------------------------------------------------------------------------
 # protocol
 # --------------------------------------------------------------------------
-def test_pack_unpack_u64():
+def test_pack_unpack_u64() -> None:
     assert proto.unpack_u64(proto.pack_u64(0)) == 0
     assert proto.unpack_u64(proto.pack_u64(2**63)) == 2**63
 
 
-def test_pack_unpack_frame():
+def test_pack_unpack_frame() -> None:
     seq, data = proto.unpack_frame(proto.pack_frame(42, b'{"x":1}\n'))
     assert seq == 42
     assert data == b'{"x":1}\n'
 
 
-def test_pack_unpack_attach():
+def test_pack_unpack_attach() -> None:
     # No nonce (legacy): trailing bytes empty; last_acked round-trips.
     assert proto.unpack_attach(proto.pack_attach(7)) == (7, b"")
     # With nonce: cursor + token both survive.
@@ -114,10 +133,10 @@ def test_pack_unpack_attach():
     assert proto.unpack_u64(proto.pack_attach(9, b"tok3n")[:8]) == 9
 
 
-def test_child_preexec_and_pdeathsig_platform():
+def test_child_preexec_and_pdeathsig_platform() -> None:
     import sys
 
-    from agent_bridge.session_host.osutil import child_preexec, set_pdeathsig
+    from agent_remote_driver.session_host.osutil import child_preexec, set_pdeathsig
 
     fn = child_preexec()
     if sys.platform == "win32":
@@ -126,16 +145,16 @@ def test_child_preexec_and_pdeathsig_platform():
         assert callable(fn)
     # set_pdeathsig is a best-effort no-op (no raise, returns None) off-Linux.
     if not sys.platform.startswith("linux"):
-        assert set_pdeathsig() is None
+        set_pdeathsig()
 
 
-def test_pack_unpack_liveness():
+def test_pack_unpack_liveness() -> None:
     assert proto.unpack_liveness(proto.pack_liveness(True)) == (True, 0)
     assert proto.unpack_liveness(proto.pack_liveness(False, 7)) == (False, 7)
 
 
 @pytest.mark.asyncio
-async def test_message_roundtrip():
+async def test_message_roundtrip() -> None:
     r = asyncio.StreamReader()
     r.feed_data(proto.encode(proto.MsgType.FRAME, proto.pack_frame(3, b"hi\n")))
     r.feed_eof()
@@ -149,7 +168,7 @@ async def test_message_roundtrip():
 
 
 @pytest.mark.asyncio
-async def test_message_partial_eof_is_clean():
+async def test_message_partial_eof_is_clean() -> None:
     r = asyncio.StreamReader()
     r.feed_data(b"\x00\x00")  # truncated header
     r.feed_eof()
@@ -157,7 +176,7 @@ async def test_message_partial_eof_is_clean():
 
 
 @pytest.mark.asyncio
-async def test_oversized_message_raises():
+async def test_oversized_message_raises() -> None:
     r = asyncio.StreamReader()
     import struct
     r.feed_data(struct.pack(">I", proto.MAX_MESSAGE_BYTES + 1))
@@ -167,14 +186,16 @@ async def test_oversized_message_raises():
 
 
 @pytest.mark.asyncio
-async def test_unknown_type_skipped():
+async def test_unknown_type_skipped() -> None:
     # Forward-compat (#51): a well-formed message whose type this build does not
     # know is reported as (None, payload) -- consumed and skipped, NOT raised --
     # so a version-skewed peer's additive control message can't drop the link.
     r = asyncio.StreamReader()
     r.feed_data(proto._U32.pack(1) + b"Z")
     r.feed_eof()
-    mtype, payload = await proto.read_message(r)
+    message = await proto.read_message(r)
+    assert message is not None
+    mtype, payload = message
     assert mtype is None
     assert payload == b""
 
@@ -233,13 +254,18 @@ class _FakeChild:
         return self._returncode or 0
 
 
+def _as_child(child: object) -> ChildProcess:
+    """Test children duck-type ChildProcess without real asyncio stdio streams."""
+    return cast(ChildProcess, child)
+
+
 async def _serve(child: _FakeChild) -> tuple[SessionHost, int]:
-    host = SessionHost(child)
+    host = SessionHost(_as_child(child))
     port = await host.serve(port=0)
     return host, port
 
 
-def _host_instance_row(receipt):
+def _host_instance_row(receipt: Any) -> Any:
     from agent_procutil.daemon_instances import inspect_instances
 
     return next(
@@ -249,16 +275,18 @@ def _host_instance_row(receipt):
 
 
 @pytest.mark.asyncio
-async def test_direct_serve_retains_admission_until_cross_task_close_finishes(monkeypatch):
+async def test_direct_serve_retains_admission_until_cross_task_close_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     child = _FakeChild()
-    host = SessionHost(child)
+    host = SessionHost(_as_child(child))
     reader_stopping = asyncio.Event()
     finish_reader = asyncio.Event()
     real_reader = host._reader_loop
     observed = []
 
-    async def reader():
-        observed.append(_host_instance_row(host._instance_guard.receipt)["state"])
+    async def reader() -> None:
+        observed.append(_host_instance_row(_present(host._instance_guard).receipt)["state"])
         try:
             await real_reader()
         finally:
@@ -270,7 +298,7 @@ async def test_direct_serve_retains_admission_until_cross_task_close_finishes(mo
     closing = None
     try:
         port = await asyncio.create_task(host.serve())
-        receipt = host._instance_guard.receipt
+        receipt = _present(host._instance_guard).receipt
         client = await SessionHostClient.connect(port=port)
         assert (await client.attach(0)).child_pid == child.pid
         assert observed == ["running"]
@@ -284,9 +312,9 @@ async def test_direct_serve_retains_admission_until_cross_task_close_finishes(mo
         assert _host_instance_row(receipt)["state"] == "running"
         finish_reader.set()
         await asyncio.wait_for(asyncio.create_task(host.close()), timeout=5)
-        assert host._reader_task.done()
+        assert _present(host._reader_task).done()
         assert not host._connections
-        assert not host._server.is_serving()
+        assert not _present(host._server).is_serving()
         assert _host_instance_row(receipt)["state"] == "finished"
         await host.close()
         assert _host_instance_row(receipt)["state"] == "finished"
@@ -300,7 +328,7 @@ async def test_direct_serve_retains_admission_until_cross_task_close_finishes(mo
 
 
 @pytest.mark.asyncio
-async def test_direct_serve_borrows_launcher_admission_without_duplicate_record():
+async def test_direct_serve_borrows_launcher_admission_without_duplicate_record() -> None:
     from agent_procutil.daemon_instances import admit_daemon_instance, inspect_instances
 
     guard = admit_daemon_instance(
@@ -308,10 +336,10 @@ async def test_direct_serve_borrows_launcher_admission_without_duplicate_record(
     )
     receipt = guard.receipt
     before = {row["instance_id"] for row in inspect_instances(receipt.registry_root)}
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     try:
         await asyncio.create_task(host.serve())
-        assert host._instance_guard.receipt == receipt
+        assert _present(host._instance_guard).receipt == receipt
         assert {row["instance_id"] for row in inspect_instances(receipt.registry_root)} == before
         await asyncio.create_task(host.close())
         assert _host_instance_row(receipt)["state"] == "running"
@@ -322,21 +350,23 @@ async def test_direct_serve_borrows_launcher_admission_without_duplicate_record(
 
 
 @pytest.mark.asyncio
-async def test_direct_serve_bind_failure_finishes_admission_without_reader(monkeypatch):
+async def test_direct_serve_bind_failure_finishes_admission_without_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import socket
 
-    from agent_bridge.session_host import host as host_module
+    from agent_remote_driver.session_host import host as host_module
 
-    real_admit = host_module.admit_daemon_instance
+    real_admit = cast(Any, host_module).admit_daemon_instance
     receipts = []
 
-    def admit(*args, **kwargs):
+    def admit(*args: Any, **kwargs: Any) -> Any:
         guard = real_admit(*args, **kwargs)
         receipts.append(guard.receipt)
         return guard
 
     monkeypatch.setattr(host_module, "admit_daemon_instance", admit)
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -349,17 +379,19 @@ async def test_direct_serve_bind_failure_finishes_admission_without_reader(monke
 
 
 @pytest.mark.asyncio
-async def test_direct_serve_admission_refusal_precedes_listener_and_reader(monkeypatch):
+async def test_direct_serve_admission_refusal_precedes_listener_and_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock, Mock
 
-    from agent_bridge.session_host import host as host_module
+    from agent_remote_driver.session_host import host as host_module
 
     monkeypatch.setattr(
         host_module, "admit_daemon_instance", Mock(side_effect=ValueError("admission refused")),
     )
     listener = AsyncMock()
     monkeypatch.setattr(asyncio, "start_server", listener)
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     with pytest.raises(ValueError, match="admission refused"):
         await host.serve()
     listener.assert_not_awaited()
@@ -367,7 +399,7 @@ async def test_direct_serve_admission_refusal_precedes_listener_and_reader(monke
     await host.close()
 
 
-async def _read_n(gen, n: int, client: SessionHostClient) -> list[int]:
+async def _read_n(gen: Any, n: int, client: SessionHostClient) -> list[int]:
     seqs: list[int] = []
     for _ in range(n):
         seq, _data = await asyncio.wait_for(gen.__anext__(), timeout=5)
@@ -380,7 +412,7 @@ async def _read_n(gen, n: int, client: SessionHostClient) -> list[int]:
 # host reattach semantics
 # --------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_reattach_no_gap_no_restream():
+async def test_reattach_no_gap_no_restream() -> None:
     child = _FakeChild(pid=1234)
     host, port = await _serve(child)
     try:
@@ -412,7 +444,7 @@ async def test_reattach_no_gap_no_restream():
 
 
 @pytest.mark.asyncio
-async def test_ack_trims_buffer():
+async def test_ack_trims_buffer() -> None:
     child = _FakeChild()
     host, port = await _serve(child)
     try:
@@ -431,7 +463,7 @@ async def test_ack_trims_buffer():
 
 
 @pytest.mark.asyncio
-async def test_write_relays_to_child_stdin():
+async def test_write_relays_to_child_stdin() -> None:
     child = _FakeChild()
     host, port = await _serve(child)
     try:
@@ -446,7 +478,7 @@ async def test_write_relays_to_child_stdin():
 
 
 @pytest.mark.asyncio
-async def test_liveness_on_child_exit():
+async def test_liveness_on_child_exit() -> None:
     child = _FakeChild()
     host, port = await _serve(child)
     try:
@@ -468,7 +500,7 @@ async def test_liveness_on_child_exit():
 
 
 @pytest.mark.asyncio
-async def test_reattach_replays_buffer_before_dead_liveness():
+async def test_reattach_replays_buffer_before_dead_liveness() -> None:
     """A dead child still yields its final unacknowledged frames on reattach."""
     child = _FakeChild()
     host, port = await _serve(child)
@@ -493,7 +525,7 @@ async def test_reattach_replays_buffer_before_dead_liveness():
 
 
 @pytest.mark.asyncio
-async def test_reader_exit_flushes_final_frame_before_dead_liveness():
+async def test_reader_exit_flushes_final_frame_before_dead_liveness() -> None:
     """Child exit cannot overtake a final frame on an attached frontend."""
     child = _FakeChild()
     host, port = await _serve(child)
@@ -514,7 +546,7 @@ async def test_reader_exit_flushes_final_frame_before_dead_liveness():
 
 
 @pytest.mark.asyncio
-async def test_terminate_reaps_child():
+async def test_terminate_reaps_child() -> None:
     child = _FakeChild()
     host, port = await _serve(child)
     try:
@@ -529,7 +561,7 @@ async def test_terminate_reaps_child():
 
 
 @pytest.mark.asyncio
-async def test_terminate_tree_kills_child_subtree(_stub_tree_kill):
+async def test_terminate_tree_kills_child_subtree(_stub_tree_kill: list[tuple[int, bool]]) -> None:
     """The reap tree-kills the copilot subtree (via osutil.kill_pid) so
     descendant MCP-bridge / sub-agent processes are not orphaned (#911), in
     addition to driving the transport reap (child.killed)."""
@@ -548,7 +580,7 @@ async def test_terminate_tree_kills_child_subtree(_stub_tree_kill):
 
 
 @pytest.mark.asyncio
-async def test_host_survives_front_reset():
+async def test_host_survives_front_reset() -> None:
     """A front crashing (abrupt close) must not take the host down."""
     child = _FakeChild()
     host, port = await _serve(child)
@@ -573,13 +605,13 @@ async def test_host_survives_front_reset():
 # front-lost auto-reap (#51)
 # --------------------------------------------------------------------------
 async def _serve_reap(child: _FakeChild, secs: float) -> tuple[SessionHost, int]:
-    host = SessionHost(child, unexpected_reap_seconds=secs)
+    host = SessionHost(_as_child(child), unexpected_reap_seconds=secs)
     port = await host.serve(port=0)
     return host, port
 
 
 @pytest.mark.asyncio
-async def test_graceful_detach_reaps_reapable_child():
+async def test_graceful_detach_reaps_reapable_child() -> None:
     """A graceful DETACH with reapable=True reaps the idle child promptly."""
     child = _FakeChild()
     host, port = await _serve_reap(child, 60.0)
@@ -596,7 +628,7 @@ async def test_graceful_detach_reaps_reapable_child():
 
 
 @pytest.mark.asyncio
-async def test_graceful_detach_keeps_busy_child():
+async def test_graceful_detach_keeps_busy_child() -> None:
     """A graceful DETACH while NOT reapable (mid-turn) leaves the child alive."""
     child = _FakeChild()
     host, port = await _serve_reap(child, 0.1)
@@ -620,14 +652,14 @@ async def test_graceful_detach_keeps_busy_child():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recoverable", [False, True])
 async def test_frontend_stop_preserves_idle_host_only_for_recovery(
-    tmp_path, monkeypatch, recoverable,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recoverable: bool,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     import agent_bridge.session_manager as sm
     from agent_bridge.db import Database
-    from agent_bridge.models import SessionStatus
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
@@ -641,10 +673,10 @@ async def test_frontend_stop_preserves_idle_host_only_for_recovery(
     await control.send_status(True)
     session = sm.Session("s1", "s1", SpawnTarget(type="local", cwd=str(tmp_path)))
     session.status = SessionStatus.IDLE
-    session.client = SimpleNamespace(
+    session.client = cast(Any, SimpleNamespace(
         session_host_client=control, is_running=True, has_active_background_tasks=False,
         shutdown=AsyncMock(side_effect=control.close),
-    )
+    ))
     manager._sessions["s1"] = session
     try:
         await manager.stop_session(
@@ -665,7 +697,7 @@ async def test_frontend_stop_preserves_idle_host_only_for_recovery(
 
 
 @pytest.mark.asyncio
-async def test_unexpected_drop_reaps_idle_child_after_grace():
+async def test_unexpected_drop_reaps_idle_child_after_grace() -> None:
     """A bare EOF (no DETACH) with last-known reapable reaps after the grace."""
     child = _FakeChild()
     host, port = await _serve_reap(child, 0.15)
@@ -684,7 +716,7 @@ async def test_unexpected_drop_reaps_idle_child_after_grace():
 
 
 @pytest.mark.asyncio
-async def test_unexpected_drop_keeps_busy_child():
+async def test_unexpected_drop_keeps_busy_child() -> None:
     """A bare EOF while last-known NOT reapable never self-reaps."""
     child = _FakeChild()
     host, port = await _serve_reap(child, 0.1)
@@ -706,7 +738,7 @@ async def _serve_active(
     child: _FakeChild, active_secs: float, unexpected_secs: float = 60.0,
 ) -> tuple[SessionHost, int]:
     host = SessionHost(
-        child, unexpected_reap_seconds=unexpected_secs,
+        _as_child(child), unexpected_reap_seconds=unexpected_secs,
         active_reap_seconds=active_secs,
     )
     port = await host.serve(port=0)
@@ -714,7 +746,7 @@ async def _serve_active(
 
 
 @pytest.mark.asyncio
-async def test_active_child_held_then_reaped_on_unexpected_drop():
+async def test_active_child_held_then_reaped_on_unexpected_drop() -> None:
     """An unexpected drop mid-turn HOLDS the active child, then lets it go once
     the active window elapses with no reattach (the 30-min bound; #145)."""
     child = _FakeChild()
@@ -733,7 +765,7 @@ async def test_active_child_held_then_reaped_on_unexpected_drop():
 
 
 @pytest.mark.asyncio
-async def test_active_child_streaming_output_is_not_reaped_then_reaped_when_quiet():
+async def test_active_child_streaming_output_is_not_reaped_then_reaped_when_quiet() -> None:
     """A severed active child that keeps STREAMING frames is never reaped
     mid-task -- the progress-aware hold re-arms while output flows -- and is
     reclaimed only once it goes quiet for a full window with no reattach."""
@@ -758,7 +790,7 @@ async def test_active_child_streaming_output_is_not_reaped_then_reaped_when_quie
 
 
 @pytest.mark.asyncio
-async def test_inflight_prompt_turn_held_through_silence_then_reaped_at_boundary():
+async def test_inflight_prompt_turn_held_through_silence_then_reaped_at_boundary() -> None:
     """A severed child with a genuine ``session/prompt`` turn in flight is held
     even while it falls SILENT (a slow test emitting no output) -- never reaped
     mid-task -- and is reclaimed only once the turn's response closes the
@@ -790,12 +822,12 @@ async def test_inflight_prompt_turn_held_through_silence_then_reaped_at_boundary
 
 
 @pytest.mark.asyncio
-async def test_observe_frame_is_tolerant_of_unclassifiable_bytes():
+async def test_observe_frame_is_tolerant_of_unclassifiable_bytes() -> None:
     """The turn-state observer never raises and only moves on real prompt
     request/response frames -- notifications, unknown methods, non-JSON, and
     partial bytes leave the state unchanged (fail-safe)."""
     child = _FakeChild()
-    host = SessionHost(child)
+    host = SessionHost(_as_child(child))
     # Noise that must NOT start a turn.
     for junk in (
         b"not json at all",
@@ -817,10 +849,10 @@ async def test_observe_frame_is_tolerant_of_unclassifiable_bytes():
 
 
 @pytest.mark.asyncio
-async def test_turnstate_multiple_concurrent_prompts_need_all_responses():
+async def test_turnstate_multiple_concurrent_prompts_need_all_responses() -> None:
     """Two overlapping prompt turns stay in flight until BOTH are answered; only
     the response that empties the set reports a boundary."""
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     host._observe_frame(b'{"jsonrpc":"2.0","id":1,"method":"session/prompt"}', to_child=True)
     host._observe_frame(b'{"jsonrpc":"2.0","id":2,"method":"session/prompt"}', to_child=True)
     assert host._turn_in_flight is True
@@ -831,10 +863,10 @@ async def test_turnstate_multiple_concurrent_prompts_need_all_responses():
 
 
 @pytest.mark.asyncio
-async def test_turnstate_string_id_and_error_response_close_turn():
+async def test_turnstate_string_id_and_error_response_close_turn() -> None:
     """A string JSON-RPC id is tracked, and an ERROR response (not ``result``)
     still closes the turn."""
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     host._observe_frame(b'{"jsonrpc":"2.0","id":"abc","method":"session/prompt"}', to_child=True)
     assert host._turn_in_flight is True
     boundary = host._observe_frame(
@@ -844,10 +876,10 @@ async def test_turnstate_string_id_and_error_response_close_turn():
 
 
 @pytest.mark.asyncio
-async def test_turnstate_multiple_messages_in_one_payload():
+async def test_turnstate_multiple_messages_in_one_payload() -> None:
     """A single relayed payload may carry several newline-delimited frames; each
     is observed independently."""
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     host._observe_frame(
         b'{"jsonrpc":"2.0","id":5,"method":"session/prompt"}\n'
         b'{"jsonrpc":"2.0","method":"session/update","params":{}}\n',
@@ -861,11 +893,11 @@ async def test_turnstate_multiple_messages_in_one_payload():
 
 
 @pytest.mark.asyncio
-async def test_turnstate_server_request_is_not_a_response():
+async def test_turnstate_server_request_is_not_a_response() -> None:
     """A server->client REQUEST during a turn (``method`` + ``id``, e.g. a
     permission ask) must not be mistaken for the prompt response -- even if its
     id collides."""
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     host._observe_frame(b'{"jsonrpc":"2.0","id":7,"method":"session/prompt"}', to_child=True)
     host._observe_frame(
         b'{"jsonrpc":"2.0","id":7,"method":"session/request_permission"}', to_child=False)
@@ -875,16 +907,16 @@ async def test_turnstate_server_request_is_not_a_response():
 
 
 @pytest.mark.asyncio
-async def test_turnstate_response_for_unknown_id_is_noop():
+async def test_turnstate_response_for_unknown_id_is_noop() -> None:
     """A response to an id we never saw as a prompt neither crashes nor reports a
     boundary."""
-    host = SessionHost(_FakeChild())
+    host = SessionHost(_as_child(_FakeChild()))
     assert host._observe_frame(b'{"jsonrpc":"2.0","id":99,"result":{}}', to_child=False) is False
     assert host._turn_in_flight is False
 
 
 @pytest.mark.asyncio
-async def test_turn_boundary_with_front_present_does_not_self_reap():
+async def test_turn_boundary_with_front_present_does_not_self_reap() -> None:
     """Observing a turn boundary while a front is still attached never triggers a
     front-less self-reap -- the attached front owns the child's lifetime."""
     child = _FakeChild()
@@ -904,7 +936,7 @@ async def test_turn_boundary_with_front_present_does_not_self_reap():
 
 
 @pytest.mark.asyncio
-async def test_inflight_child_exit_frontless_is_not_killed():
+async def test_inflight_child_exit_frontless_is_not_killed() -> None:
     """A front-less child mid-turn that EXITS on its own is never 'reaped'
     (killed) by the hold timer -- child liveness gates the reap."""
     child = _FakeChild()
@@ -924,7 +956,7 @@ async def test_inflight_child_exit_frontless_is_not_killed():
 
 
 @pytest.mark.asyncio
-async def test_reattach_cancels_active_hold_timer():
+async def test_reattach_cancels_active_hold_timer() -> None:
     """A reattach during the active-hold window cancels the pending reap so the
     in-flight turn survives and can be resumed."""
     child = _FakeChild()
@@ -946,7 +978,7 @@ async def test_reattach_cancels_active_hold_timer():
 
 
 @pytest.mark.asyncio
-async def test_active_reap_disabled_keeps_child_indefinitely():
+async def test_active_reap_disabled_keeps_child_indefinitely() -> None:
     """With active_reap_seconds=0 (legacy), an unexpected drop mid-turn never
     reaps the active child (it lives until its own stop)."""
     child = _FakeChild()
@@ -963,7 +995,7 @@ async def test_active_reap_disabled_keeps_child_indefinitely():
 
 
 @pytest.mark.asyncio
-async def test_reattach_cancels_unexpected_reap_timer():
+async def test_reattach_cancels_unexpected_reap_timer() -> None:
     """A reattach before the grace elapses cancels the pending self-reap."""
     child = _FakeChild()
     host, port = await _serve_reap(child, 0.2)
@@ -983,7 +1015,7 @@ async def test_reattach_cancels_unexpected_reap_timer():
 
 
 @pytest.mark.asyncio
-async def test_status_false_supersedes_earlier_reapable():
+async def test_status_false_supersedes_earlier_reapable() -> None:
     """A later STATUS(False) (a new turn) vetoes reaping on an unexpected drop."""
     child = _FakeChild()
     host, port = await _serve_reap(child, 0.1)
@@ -1017,7 +1049,7 @@ async def test_status_false_supersedes_earlier_reapable():
 
 
 @pytest.mark.asyncio
-async def test_unexpected_reap_disabled_when_zero():
+async def test_unexpected_reap_disabled_when_zero() -> None:
     """unexpected_reap_seconds=0 disables the unexpected-grace timer entirely."""
     child = _FakeChild()
     host, port = await _serve_reap(child, 0.0)
@@ -1043,13 +1075,13 @@ async def test_unexpected_reap_disabled_when_zero():
 # --------------------------------------------------------------------------
 # crash-tail capture (#5384)
 # --------------------------------------------------------------------------
-def test_crash_tail_capture_decodes_output():
+def test_crash_tail_capture_decodes_output() -> None:
     r, w = os.pipe()
     stream = os.fdopen(r, "rb")
     os.write(w, b"hello from the crashed process\n")
     os.close(w)
 
-    tail = launcher._CrashTailCapture(stream)
+    tail = core_launcher._CrashTailCapture(stream)
     # Give the background drain thread a moment to read EOF.
     for _ in range(50):
         if tail.tail_text():
@@ -1058,14 +1090,14 @@ def test_crash_tail_capture_decodes_output():
     assert tail.tail_text() == "hello from the crashed process\n"
 
 
-def test_crash_tail_capture_closes_stream_on_eof():
+def test_crash_tail_capture_closes_stream_on_eof() -> None:
     """The drain thread must close its own stream once it reaches EOF, or
     a successful launch (whose HostHandle keeps the Popen object, and so
     this stream, alive for the host's full lifetime) leaks a frontend file
     descriptor per launch."""
     r, w = os.pipe()
     stream = os.fdopen(r, "rb")
-    launcher._CrashTailCapture(stream)
+    core_launcher._CrashTailCapture(stream)
     os.close(w)
 
     for _ in range(50):
@@ -1075,10 +1107,10 @@ def test_crash_tail_capture_closes_stream_on_eof():
     assert stream.closed
 
 
-def test_crash_tail_capture_is_bounded():
+def test_crash_tail_capture_is_bounded() -> None:
     r, w = os.pipe()
     stream = os.fdopen(r, "rb")
-    tail = launcher._CrashTailCapture(stream, cap_bytes=16)
+    tail = core_launcher._CrashTailCapture(stream, cap_bytes=16)
     os.write(w, b"0123456789" * 10)  # 100 bytes, well over the 16-byte cap
     os.close(w)
 
@@ -1092,17 +1124,17 @@ def test_crash_tail_capture_is_bounded():
     assert text == ("0123456789" * 10)[-16:]
 
 
-def test_crash_tail_capture_never_blocks_a_chatty_child():
+def test_crash_tail_capture_never_blocks_a_chatty_child() -> None:
     """The drain thread must keep draining even past the OS pipe buffer size
     (commonly 64KiB) so a host that writes a lot of startup noise never
     deadlocks waiting on a full pipe that nobody is reading (#5384)."""
     r, w = os.pipe()
     stream = os.fdopen(r, "rb")
-    tail = launcher._CrashTailCapture(stream, cap_bytes=4096)
+    tail = core_launcher._CrashTailCapture(stream, cap_bytes=4096)
 
     big_chunk = b"x" * 70_000  # larger than a typical 64KiB pipe buffer
 
-    def _writer():
+    def _writer() -> None:
         with os.fdopen(w, "wb") as out:
             out.write(big_chunk)
 
@@ -1118,14 +1150,14 @@ def test_crash_tail_capture_never_blocks_a_chatty_child():
     assert tail.tail_text() == "x" * 4096
 
 
-def test_crash_tail_capture_wait_until_drained_blocks_for_final_bytes():
+def test_crash_tail_capture_wait_until_drained_blocks_for_final_bytes() -> None:
     """``wait_until_drained`` must block until the drain thread has actually
     consumed a delayed final write + EOF, not return based on ``poll()``
     alone -- otherwise a reader could observe the process as exited while
     its last (often most diagnostic) bytes are still in flight."""
     r, w = os.pipe()
     stream = os.fdopen(r, "rb")
-    tail = launcher._CrashTailCapture(stream)
+    tail = core_launcher._CrashTailCapture(stream)
 
     def _delayed_writer() -> None:
         time.sleep(0.2)
@@ -1141,7 +1173,9 @@ def test_crash_tail_capture_wait_until_drained_blocks_for_final_bytes():
     assert tail.tail_text() == "final traceback line\n"
 
 
-def test_launch_session_host_surfaces_crash_tail(tmp_path, monkeypatch):
+def test_launch_session_host_surfaces_crash_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An early-exiting host surfaces its own stdout/stderr tail in the
     raised RuntimeError instead of only a bare exit code (#5384)."""
     crash_script = tmp_path / "crash.py"
@@ -1154,7 +1188,7 @@ def test_launch_session_host_surfaces_crash_tail(tmp_path, monkeypatch):
 
     real_popen = subprocess.Popen
 
-    def _fake_popen(argv, **kwargs):
+    def _fake_popen(argv: Any, **kwargs: Any) -> subprocess.Popen[Any]:
         if "--support-json" in argv:
             return real_popen(argv, **kwargs)
         # Run the crash script instead of the real
@@ -1163,7 +1197,7 @@ def test_launch_session_host_surfaces_crash_tail(tmp_path, monkeypatch):
         # exactly as launch_session_host set them up.
         return real_popen([sys.executable, str(crash_script)], **kwargs)
 
-    monkeypatch.setattr(launcher.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
 
     with pytest.raises(RuntimeError) as exc_info:
         launcher.launch_session_host(
@@ -1179,8 +1213,8 @@ def test_launch_session_host_surfaces_crash_tail(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("cleanup_outcome", ["settled", "held", "error"])
 def test_launch_session_host_fallback_scratch_is_labeled_and_removed_on_crash(
-    tmp_path, monkeypatch, cleanup_outcome,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_outcome: str,
+) -> None:
     """Without ``state_dir`` the fallback lives in labeled scratch and a
     failed launch leaves no ``agbridge-host-*`` directory behind."""
     crash_script = tmp_path / "crash.py"
@@ -1191,7 +1225,7 @@ def test_launch_session_host_fallback_scratch_is_labeled_and_removed_on_crash(
     seen: list[str] = []
     real_popen = subprocess.Popen
 
-    def _fake_popen(argv, **kwargs):
+    def _fake_popen(argv: Any, **kwargs: Any) -> subprocess.Popen[Any]:
         seen.extend(
             entry.name for entry in scratch_root.iterdir()
             if (entry / "scratch-owner.json").is_file()
@@ -1200,11 +1234,11 @@ def test_launch_session_host_fallback_scratch_is_labeled_and_removed_on_crash(
             return real_popen(argv, **kwargs)
         return real_popen([sys.executable, str(crash_script)], **kwargs)
 
-    monkeypatch.setattr(launcher.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
     if cleanup_outcome != "settled":
         from agent_procutil import daemon_instances
 
-        def cleanup(*args, **kwargs):
+        def cleanup(*args: Any, **kwargs: Any) -> Any:
             if cleanup_outcome == "error":
                 raise OSError("cleanup unavailable")
             return types.SimpleNamespace(status="held")
@@ -1227,15 +1261,15 @@ def test_launch_session_host_fallback_scratch_is_labeled_and_removed_on_crash(
 
 @pytest.mark.parametrize("refusal", ["cwd", "environment"])
 def test_launch_session_host_fallback_scratch_removed_when_creation_refused(
-    tmp_path, monkeypatch, refusal,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str,
+) -> None:
     scratch_root = tmp_path / "scratch"
     scratch_root.mkdir()
     monkeypatch.setenv("AGENT_SCRATCH_ROOT", str(scratch_root))
     real_popen = subprocess.Popen
-    refused = []
+    refused: list[Path] = []
 
-    def refusing_popen(argv, **kwargs):
+    def refusing_popen(argv: Any, **kwargs: Any) -> subprocess.Popen[Any]:
         if "--support-json" in argv:
             return real_popen(argv, **kwargs)
         refused.extend(scratch_root.iterdir())
@@ -1245,7 +1279,7 @@ def test_launch_session_host_fallback_scratch_removed_when_creation_refused(
             kwargs["env"] = {**kwargs["env"], "INVALID": "embedded\0null"}
         return real_popen(argv, **kwargs)
 
-    monkeypatch.setattr(launcher.subprocess, "Popen", refusing_popen)
+    monkeypatch.setattr(subprocess, "Popen", refusing_popen)
     with pytest.raises((FileNotFoundError, NotADirectoryError, ValueError)):
         launcher.launch_session_host(["irrelevant-child-argv"], ready_timeout=5.0)
     assert len(refused) == 1
@@ -1254,8 +1288,8 @@ def test_launch_session_host_fallback_scratch_removed_when_creation_refused(
 
 
 def test_launch_session_host_fallback_scratch_kept_when_interrupted_after_spawn(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An interruption while a spawned host may still be running keeps the
     labeled fallback directory, since that host may still use its records."""
     hang_script = tmp_path / "hang.py"
@@ -1264,21 +1298,21 @@ def test_launch_session_host_fallback_scratch_kept_when_interrupted_after_spawn(
     scratch_root.mkdir()
     monkeypatch.setenv("AGENT_SCRATCH_ROOT", str(scratch_root))
     real_popen = subprocess.Popen
-    spawned: dict[str, subprocess.Popen] = {}
+    spawned: dict[str, subprocess.Popen[Any]] = {}
 
-    def _fake_popen(argv, **kwargs):
+    def _fake_popen(argv: Any, **kwargs: Any) -> subprocess.Popen[Any]:
         if "--support-json" in argv:
             return real_popen(argv, **kwargs)
         spawned["proc"] = real_popen([sys.executable, str(hang_script)], **kwargs)
         return spawned["proc"]
 
-    def _interrupt(_seconds):
+    def _interrupt(_seconds: float) -> None:
         if "proc" in spawned:
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(launcher.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(
-        launcher._core, "time", types.SimpleNamespace(time=time.time, sleep=_interrupt),
+        core_launcher, "time", types.SimpleNamespace(time=time.time, sleep=_interrupt),
     )
     try:
         with pytest.raises(KeyboardInterrupt):
@@ -1292,7 +1326,9 @@ def test_launch_session_host_fallback_scratch_kept_when_interrupted_after_spawn(
             proc.wait(timeout=10)
 
 
-def test_launch_session_host_timeout_kills_hung_process(tmp_path, monkeypatch):
+def test_launch_session_host_timeout_kills_hung_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A host that neither becomes ready nor exits within ``ready_timeout``
     must be killed rather than left running (leaking a hung process, its
     capture thread, and its pipe file descriptor)."""
@@ -1305,16 +1341,16 @@ def test_launch_session_host_timeout_kills_hung_process(tmp_path, monkeypatch):
     )
 
     real_popen = subprocess.Popen
-    spawned: dict[str, subprocess.Popen] = {}
+    spawned: dict[str, subprocess.Popen[Any]] = {}
 
-    def _fake_popen(argv, **kwargs):
+    def _fake_popen(argv: Any, **kwargs: Any) -> subprocess.Popen[Any]:
         if "--support-json" in argv:
             return real_popen(argv, **kwargs)
         proc = real_popen([sys.executable, str(hang_script)], **kwargs)
         spawned["proc"] = proc
         return proc
 
-    monkeypatch.setattr(launcher.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
 
     with pytest.raises(TimeoutError):
         launcher.launch_session_host(
@@ -1343,7 +1379,9 @@ def test_launch_session_host_timeout_kills_hung_process(tmp_path, monkeypatch):
         "below for the (mocked, platform-independent) guard-logic coverage"
     ),
 )
-def test_kill_host_process_tree_kills_whole_posix_group(tmp_path, monkeypatch):
+def test_kill_host_process_tree_kills_whole_posix_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """``_kill_host_process_tree`` must reach an already-spawned grandchild
     too, not just the host pid -- ``PR_SET_PDEATHSIG`` (used elsewhere to tie
     a copilot child to its host) is Linux-only, so macOS/other POSIX would
@@ -1378,8 +1416,8 @@ def test_kill_host_process_tree_kills_whole_posix_group(tmp_path, monkeypatch):
             pytest.fail("grandchild never reported its pid")
         child_pid = int(marker.read_text().strip())
 
-        monkeypatch.setattr(launcher._core, "contained_test_mode", lambda: False)
-        launcher._kill_host_process_tree(proc, expected_identity)
+        monkeypatch.setattr(core_launcher, "contained_test_mode", lambda: False)
+        core_launcher._kill_host_process_tree(proc, expected_identity)
         proc.wait(timeout=5)
 
         for _ in range(100):
@@ -1406,7 +1444,7 @@ class TestKillHostProcessTreeIdentityGuard:
     the happy identity path)."""
 
     def test_refuses_to_signal_without_an_established_baseline(
-        self, monkeypatch,
+        self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """``expected_identity is None`` must fail closed -- the universal
         case on any POSIX platform with no identity backend at all (macOS:
@@ -1417,17 +1455,17 @@ class TestKillHostProcessTreeIdentityGuard:
             os, "killpg", lambda pgid, sig: killpg_calls.append(pgid),
         )
         monkeypatch.setattr(
-            launcher._core, "contained_test_mode", lambda: False,
+            core_launcher, "contained_test_mode", lambda: False,
         )
         monkeypatch.setattr(
-            launcher._core, "process_start_time", lambda pid: None,
+            core_launcher, "process_start_time", lambda pid: None,
         )
 
         proc = MagicMock()
         proc.pid = 4321
         proc.kill = MagicMock()
 
-        launcher._kill_host_process_tree(proc, None)
+        core_launcher._kill_host_process_tree(proc, None)
 
         assert killpg_calls == [], (
             "os.killpg was called with no established identity baseline -- "
@@ -1436,7 +1474,7 @@ class TestKillHostProcessTreeIdentityGuard:
         proc.kill.assert_called_once()
 
     def test_refuses_to_signal_on_a_confirmed_identity_mismatch(
-        self, monkeypatch,
+        self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A live, differing identity at the same numeric pid means the pid
         has been recycled by an unrelated process -- refuse the signal
@@ -1446,10 +1484,10 @@ class TestKillHostProcessTreeIdentityGuard:
             os, "killpg", lambda pgid, sig: killpg_calls.append(pgid),
         )
         monkeypatch.setattr(
-            launcher._core, "contained_test_mode", lambda: False,
+            core_launcher, "contained_test_mode", lambda: False,
         )
         monkeypatch.setattr(
-            launcher._core, "process_start_time",
+            core_launcher, "process_start_time",
             lambda pid: "a-different-identity",
         )
 
@@ -1457,7 +1495,7 @@ class TestKillHostProcessTreeIdentityGuard:
         proc.pid = 4321
         proc.kill = MagicMock()
 
-        launcher._kill_host_process_tree(proc, "the-original-identity")
+        core_launcher._kill_host_process_tree(proc, "the-original-identity")
 
         assert killpg_calls == [], (
             "os.killpg was called despite a confirmed identity mismatch"
@@ -1465,19 +1503,21 @@ class TestKillHostProcessTreeIdentityGuard:
         proc.kill.assert_called_once()
 
     def test_signals_when_identity_is_established_and_not_contradicted(
-        self, monkeypatch,
+        self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The common, expected-to-succeed case: a real baseline was
         captured and the current occupant of that pid still matches it."""
+        if sys.platform == "win32":  # the class is skipped there; narrows for mypy
+            pytest.skip("POSIX process-group semantics only")
         killpg_calls = []
         monkeypatch.setattr(
             os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)),
         )
         monkeypatch.setattr(
-            launcher._core, "contained_test_mode", lambda: False,
+            core_launcher, "contained_test_mode", lambda: False,
         )
         monkeypatch.setattr(
-            launcher._core, "process_start_time",
+            core_launcher, "process_start_time",
             lambda pid: "the-original-identity",
         )
 
@@ -1485,13 +1525,13 @@ class TestKillHostProcessTreeIdentityGuard:
         proc.pid = 4321
         proc.kill = MagicMock()
 
-        launcher._kill_host_process_tree(proc, "the-original-identity")
+        core_launcher._kill_host_process_tree(proc, "the-original-identity")
 
         assert killpg_calls == [(4321, signal.SIGKILL)]
         proc.kill.assert_not_called()
 
 
-def test_detach_stdio_from_frontend_closes_frontend_pipe(tmp_path):
+def test_detach_stdio_from_frontend_closes_frontend_pipe(tmp_path: Path) -> None:
     """Once the host calls ``_detach_stdio_from_frontend``, the frontend's
     crash-tail pipe must see EOF (its write end closed) instead of staying
     open for the host's full lifetime -- a host that outlives a later
@@ -1530,7 +1570,7 @@ def test_detach_stdio_from_frontend_closes_frontend_pipe(tmp_path):
         result: dict[str, bytes] = {}
 
         def _read() -> None:
-            result["data"] = proc.stdout.read()
+            result["data"] = _present(proc.stdout).read()
 
         reader = threading.Thread(target=_read, daemon=True)
         reader.start()
@@ -1551,7 +1591,7 @@ def test_detach_stdio_from_frontend_closes_frontend_pipe(tmp_path):
 # --------------------------------------------------------------------------
 # winjob breakaway flags
 # --------------------------------------------------------------------------
-def test_breakaway_flag_composition():
+def test_breakaway_flag_composition() -> None:
     with_ba = winjob._kill_on_close_limit_flags(True)
     without = winjob._kill_on_close_limit_flags(False)
     kill = winjob._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -1563,7 +1603,7 @@ def test_breakaway_flag_composition():
     assert not (without & breakaway)
 
 
-def test_create_breakaway_flag_value():
+def test_create_breakaway_flag_value() -> None:
     # documented Win32 constant
     assert winjob.CREATE_BREAKAWAY_FROM_JOB == 0x01000000
 
@@ -1571,21 +1611,21 @@ def test_create_breakaway_flag_value():
 # --------------------------------------------------------------------------
 # host index (durable session -> host endpoint map)
 # --------------------------------------------------------------------------
-def test_host_index_register_get_remove(tmp_path):
+def test_host_index_register_get_remove(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostIndex, HostRecord
 
     idx = HostIndex(tmp_path / "hosts.json")
     rec = HostRecord(session_id="s1", port=9000, host_pid=111, child_pid=222)
     idx.register(rec)
     assert "s1" in idx
-    assert idx.get("s1").child_pid == 222
+    assert _present(idx.get("s1")).child_pid == 222
     assert len(idx) == 1
     assert idx.remove("s1") is True
     assert idx.remove("s1") is False
     assert len(idx) == 0
 
 
-def test_host_index_persists_across_reload(tmp_path):
+def test_host_index_persists_across_reload(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostIndex, HostRecord
 
     path = tmp_path / "hosts.json"
@@ -1596,11 +1636,11 @@ def test_host_index_persists_across_reload(tmp_path):
     # fresh instance reads the same file
     idx2 = HostIndex(path)
     assert len(idx2) == 2
-    assert idx2.get("s1").host_version == "0.4.0-dev78"
-    assert idx2.get("s2").port == 9001
+    assert _present(idx2.get("s1")).host_version == "0.4.0-dev78"
+    assert _present(idx2.get("s2")).port == 9001
 
 
-def test_host_index_prune_and_live(tmp_path):
+def test_host_index_prune_and_live(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostIndex, HostRecord
 
     idx = HostIndex(tmp_path / "hosts.json")
@@ -1617,7 +1657,7 @@ def test_host_index_prune_and_live(tmp_path):
     assert "dead" not in idx and "alive" in idx
 
 
-def test_host_index_from_state_file(tmp_path):
+def test_host_index_from_state_file(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostRecord
 
     state = tmp_path / "host.json"
@@ -1631,7 +1671,7 @@ def test_host_index_from_state_file(tmp_path):
     assert rec.state_file == str(state)
 
 
-def test_host_index_from_remote_authority_state(tmp_path):
+def test_host_index_from_remote_authority_state(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostRecord
 
     state = tmp_path / "host.json"
@@ -1658,10 +1698,12 @@ def test_host_index_from_remote_authority_state(tmp_path):
     assert rec.extra["cwd"] == "/workspaces/repo"
 
 
-def test_remote_authority_state_is_atomic_and_private(tmp_path):
+def test_remote_authority_state_is_atomic_and_private(tmp_path: Path) -> None:
     catalog = tmp_path / "hosts"
     state = catalog / "host-s1.json"
-    launcher._write_host_state(state, {"session_id": "s1", "nonce": "secret"})
+    from agent_remote_driver.session_host.host_state import write_host_state
+
+    write_host_state(state, {"session_id": "s1", "nonce": "secret"})
 
     assert json.loads(state.read_text())["session_id"] == "s1"
     if os.name != "nt":
@@ -1669,7 +1711,7 @@ def test_remote_authority_state_is_atomic_and_private(tmp_path):
         assert catalog.stat().st_mode & 0o777 == 0o700
 
 
-def test_host_index_rejects_state_session_mismatch(tmp_path):
+def test_host_index_rejects_state_session_mismatch(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostRecord
 
     state = tmp_path / "host.json"
@@ -1685,9 +1727,9 @@ def test_host_index_rejects_state_session_mismatch(tmp_path):
 
 @pytest.mark.asyncio
 async def test_manager_recovers_missing_index_from_remote_authority(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge.session_host.host_index import HostRecord
     from agent_bridge.session_manager import Session
     from agent_bridge.transport import SpawnTarget
@@ -1716,10 +1758,10 @@ async def test_manager_recovers_missing_index_from_remote_authority(
     )
 
     class FakeSpawner:
-        async def can_inspect_without_wake(self):
+        async def can_inspect_without_wake(self) -> bool:
             return True
 
-        async def recover_record(self, session_id):
+        async def recover_record(self, session_id: str) -> Any:
             assert session_id == "s1"
             return recovered
 
@@ -1734,9 +1776,9 @@ async def test_manager_recovers_missing_index_from_remote_authority(
 
 @pytest.mark.asyncio
 async def test_startup_recovery_does_not_wake_stopped_codespace(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge.session_manager import Session
     from agent_bridge.transport import SpawnTarget
 
@@ -1749,10 +1791,10 @@ async def test_startup_recovery_does_not_wake_stopped_codespace(
     session_manager._sessions["s1"] = session
 
     class StoppedSpawner:
-        async def can_inspect_without_wake(self):
+        async def can_inspect_without_wake(self) -> bool:
             return False
 
-        async def recover_record(self, session_id):
+        async def recover_record(self, session_id: str) -> None:
             pytest.fail("stopped CodeSpace must not be inspected over SSH")
 
     monkeypatch.setattr(
@@ -1766,14 +1808,14 @@ async def test_startup_recovery_does_not_wake_stopped_codespace(
 
 @pytest.mark.asyncio
 async def test_startup_reattach_skips_failed_remote_session(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_host.host_index import HostRecord
     from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     target = SpawnTarget(
@@ -1811,12 +1853,12 @@ async def test_startup_reattach_skips_failed_remote_session(
 
 @pytest.mark.asyncio
 async def test_explicit_recovery_can_inspect_failed_remote_session(
-    session_manager,
-    monkeypatch,
-):
-    from agent_bridge.models import SessionStatus
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge.session_host.host_index import HostRecord
     from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     target = SpawnTarget(
@@ -1839,10 +1881,10 @@ async def test_explicit_recovery_can_inspect_failed_remote_session(
     )
 
     class FakeSpawner:
-        async def can_inspect_without_wake(self):
+        async def can_inspect_without_wake(self) -> bool:
             return True
 
-        async def recover_record(self, session_id):
+        async def recover_record(self, session_id: str) -> Any:
             assert session_id == "s1"
             return recovered
 
@@ -1857,9 +1899,9 @@ async def test_explicit_recovery_can_inspect_failed_remote_session(
 
 @pytest.mark.asyncio
 async def test_startup_recovery_timeout_is_bounded_below_watchdog(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import asyncio
 
     from agent_bridge.session_manager import Session
@@ -1874,7 +1916,7 @@ async def test_startup_recovery_timeout_is_bounded_below_watchdog(
     session_manager._sessions["s1"] = session
 
     class SlowSpawner:
-        async def can_inspect_without_wake(self):
+        async def can_inspect_without_wake(self) -> bool:
             await asyncio.sleep(60)
             return True
 
@@ -1895,9 +1937,9 @@ async def test_startup_recovery_timeout_is_bounded_below_watchdog(
 
 @pytest.mark.asyncio
 async def test_startup_reattach_timeout_covers_attach_work(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import asyncio
     import os
     from unittest.mock import AsyncMock
@@ -1925,7 +1967,7 @@ async def test_startup_reattach_timeout_covers_attach_work(
         AsyncMock(return_value=0),
     )
 
-    async def slow_attach(*_args, **_kwargs):
+    async def slow_attach(*_args: Any, **_kwargs: Any) -> bool:
         await asyncio.sleep(60)
         return True
 
@@ -1943,9 +1985,9 @@ async def test_startup_reattach_timeout_covers_attach_work(
 
 @pytest.mark.asyncio
 async def test_startup_reattach_clamps_negative_budget(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     recover = AsyncMock(return_value=0)
@@ -1958,14 +2000,14 @@ async def test_startup_reattach_clamps_negative_budget(
     assert await session_manager.reattach_session_hosts(
         remote_recovery_timeout=-1,
     ) == 0
-    assert recover.await_args.kwargs["timeout_seconds"] == 0.0
+    assert _present(recover.await_args).kwargs["timeout_seconds"] == 0.0
 
 
 @pytest.mark.asyncio
 async def test_reattach_cancellation_closes_partial_transport(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -1976,10 +2018,10 @@ async def test_reattach_cancellation_closes_partial_transport(
     closed = {"sock": False, "streams": False, "client": False}
 
     class FakeSock:
-        async def attach(self, *_args, **_kwargs):
+        async def attach(self, *_args: Any, **_kwargs: Any) -> None:
             return None
 
-        async def close(self):
+        async def close(self) -> None:
             closed["sock"] = True
 
     class FakeStreams:
@@ -1987,23 +2029,23 @@ async def test_reattach_cancellation_closes_partial_transport(
         writer = object()
         on_transport_lost = None
 
-        async def aclose(self):
+        async def aclose(self) -> None:
             closed["streams"] = True
 
     class FakeClient:
-        def __init__(self, **_kwargs):
+        def __init__(self, **_kwargs: Any) -> None:
             self.session_host_client = None
 
-        def mark_transport_lost(self):
+        def mark_transport_lost(self) -> None:
             pass
 
-        def mark_host_child_exited(self, _exit_code):
+        def mark_host_child_exited(self, _exit_code: int | None) -> None:
             pass
 
-        async def start_streams(self, *_args, **_kwargs):
+        async def start_streams(self, *_args: Any, **_kwargs: Any) -> None:
             await asyncio.sleep(60)
 
-        async def shutdown(self):
+        async def shutdown(self) -> None:
             closed["client"] = True
 
     sock = FakeSock()
@@ -2047,19 +2089,19 @@ async def test_reattach_cancellation_closes_partial_transport(
 
 @pytest.mark.asyncio
 async def test_new_forward_cancellation_stops_untracked_process(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import asyncio
     from types import SimpleNamespace
 
     cancelled = False
 
     class SlowForward:
-        async def establish(self):
+        async def establish(self) -> None:
             await asyncio.sleep(60)
 
-        async def cancel(self):
+        async def cancel(self) -> None:
             nonlocal cancelled
             cancelled = True
 
@@ -2085,16 +2127,16 @@ async def test_new_forward_cancellation_stops_untracked_process(
 
 @pytest.mark.asyncio
 async def test_end_failed_launch_pending_recovers_after_restart(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_manager import (
         RemoteHostRecoveryPendingError,
         Session,
     )
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     target = SpawnTarget(
@@ -2108,7 +2150,7 @@ async def test_end_failed_launch_pending_recovers_after_restart(
     session.status = SessionStatus.FAILED
     session_manager._sessions["s1"] = session
 
-    async def inconclusive_recovery(**_kwargs):
+    async def inconclusive_recovery(**_kwargs: Any) -> int:
         session_manager._remote_recovery_inconclusive.add("s1")
         return 0
 
@@ -2124,14 +2166,15 @@ async def test_end_failed_launch_pending_recovers_after_restart(
 
     recover.assert_awaited_once()
     assert session_manager._sessions["s1"] is session
+    assert session.target.container is not None
     assert session.target.container["launch_pending_session_id"] == "s1"
 
 
 @pytest.mark.asyncio
 async def test_end_inconclusive_remote_session_requires_authority(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge.session_manager import (
@@ -2149,7 +2192,7 @@ async def test_end_inconclusive_remote_session_requires_authority(
     session_manager._sessions["s1"] = session
     session_manager._remote_recovery_inconclusive.add("s1")
 
-    async def inconclusive_recovery(**_kwargs):
+    async def inconclusive_recovery(**_kwargs: Any) -> int:
         session_manager._remote_recovery_inconclusive.add("s1")
         return 0
 
@@ -2169,9 +2212,9 @@ async def test_end_inconclusive_remote_session_requires_authority(
 
 @pytest.mark.asyncio
 async def test_startup_reattach_skips_existing_stopped_codespace_record(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge.session_host.host_index import HostRecord
@@ -2197,10 +2240,10 @@ async def test_startup_reattach_skips_existing_stopped_codespace_record(
     ))
 
     class StoppedSpawner:
-        async def can_inspect_without_wake(self):
+        async def can_inspect_without_wake(self) -> bool:
             return False
 
-        async def recover_record(self, session_id):
+        async def recover_record(self, session_id: str) -> None:
             pytest.fail("stopped CodeSpace must not be inspected over SSH")
 
     monkeypatch.setattr(
@@ -2217,9 +2260,9 @@ async def test_startup_reattach_skips_existing_stopped_codespace_record(
 
 @pytest.mark.asyncio
 async def test_startup_reattach_skips_when_state_check_fails(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge.session_host.host_index import HostRecord
@@ -2245,7 +2288,7 @@ async def test_startup_reattach_skips_when_state_check_fails(
     ))
 
     class UnknownSpawner:
-        async def can_inspect_without_wake(self):
+        async def can_inspect_without_wake(self) -> None:
             raise RuntimeError("control plane unavailable")
 
     monkeypatch.setattr(
@@ -2262,14 +2305,14 @@ async def test_startup_reattach_skips_when_state_check_fails(
 
 @pytest.mark.asyncio
 async def test_startup_attach_failure_retains_remote_authority(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_host.host_index import HostRecord
     from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     target = SpawnTarget(type="command", venue={"kind": "container"})
@@ -2297,15 +2340,15 @@ async def test_startup_attach_failure_retains_remote_authority(
 
     assert await session_manager.reattach_session_hosts() == 0
     assert session_manager._host_index.get("s1") is not None
-    assert attach.await_args.kwargs["new_status"] is SessionStatus.IDLE
-    assert attach.await_args.kwargs["prune_on_fail"] is False
+    assert _present(attach.await_args).kwargs["new_status"] is SessionStatus.IDLE
+    assert _present(attach.await_args).kwargs["prune_on_fail"] is False
 
 
 @pytest.mark.asyncio
 async def test_confirmed_dead_remote_authority_is_pruned(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge.session_host.host_index import HostRecord
@@ -2332,10 +2375,10 @@ async def test_confirmed_dead_remote_authority_is_pruned(
     ))
 
     class DeadSpawner:
-        async def can_inspect_without_wake(self):
+        async def can_inspect_without_wake(self) -> bool:
             return True
 
-        async def recover_record(self, session_id):
+        async def recover_record(self, session_id: str) -> None:
             raise RemoteHostDeadError(session_id)
 
     monkeypatch.setattr(
@@ -2352,9 +2395,9 @@ async def test_confirmed_dead_remote_authority_is_pruned(
 
 @pytest.mark.asyncio
 async def test_resume_refuses_duplicate_after_inconclusive_remote_attach(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge.session_host.host_index import HostRecord
@@ -2394,9 +2437,9 @@ async def test_resume_refuses_duplicate_after_inconclusive_remote_attach(
 
 @pytest.mark.asyncio
 async def test_resume_revalidates_skipped_v2_remote_authority(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge.session_host.host_index import HostRecord
@@ -2426,7 +2469,7 @@ async def test_resume_revalidates_skipped_v2_remote_authority(
     ))
     session_manager._remote_recovery_skipped.add("s1")
 
-    async def recover(*, allow_wake=False, session_ids=None):
+    async def recover(*, allow_wake: bool = False, session_ids: Any = None) -> int:
         assert allow_wake is True
         assert session_ids == {"s1"}
         session_manager._host_index.remove("s1")
@@ -2447,9 +2490,9 @@ async def test_resume_revalidates_skipped_v2_remote_authority(
 
 @pytest.mark.asyncio
 async def test_legacy_remote_record_keeps_fresh_spawn_fallback(
-    session_manager,
-    monkeypatch,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from unittest.mock import AsyncMock
 
     from agent_bridge.session_host.host_index import HostRecord
@@ -2482,7 +2525,7 @@ async def test_legacy_remote_record_keeps_fresh_spawn_fallback(
     assert await session_manager._try_reattach_live_host(session) is False
 
 
-def _persist_stopped_remote_session(manager, target):
+def _persist_stopped_remote_session(manager: SessionManager, target: SpawnTarget) -> None:
     manager.db.create_session(
         session_id="s1", name="one", agent_name=None, target_dir=target.cwd,
         target_type=target.type, status="stopped", now=time.time(),
@@ -2494,17 +2537,18 @@ def _persist_stopped_remote_session(manager, target):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("policy_allowed", [True, False])
 async def test_codespace_resume_replacement_uses_new_session_host(
-    session_manager,
-    monkeypatch,
-    mocked_codespace_admission,
-    policy_allowed,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_codespace_admission: tuple[Path, list[tuple[Any, str]]],
+    policy_allowed: bool,
+) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
-    from agent_bridge.models import SessionStatus
-    from agent_bridge.session_manager import Session
-    from agent_bridge.transport import SpawnTarget
     from repository_policy import AgentHostingError
+
+    from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.transport import SpawnTarget
 
     guest, checks = mocked_codespace_admission
     _write_hosting_policy(guest, allowed=policy_allowed)
@@ -2558,17 +2602,18 @@ async def test_codespace_resume_replacement_uses_new_session_host(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("policy_allowed", [True, False])
 async def test_legacy_codespace_resume_replacement_uses_session_host(
-    session_manager,
-    monkeypatch,
-    mocked_codespace_admission,
-    policy_allowed,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_codespace_admission: tuple[Path, list[tuple[Any, str]]],
+    policy_allowed: bool,
+) -> None:
     from unittest.mock import AsyncMock, MagicMock
 
-    from agent_bridge.models import SessionStatus
-    from agent_bridge.session_manager import Session
-    from agent_bridge.transport import SpawnTarget
     from repository_policy import AgentHostingError
+
+    from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.transport import SpawnTarget
 
     guest, checks = mocked_codespace_admission
     _write_hosting_policy(guest, allowed=policy_allowed)
@@ -2631,7 +2676,7 @@ async def test_legacy_codespace_resume_replacement_uses_session_host(
     assert checks and all(checked == target and operation == "resume" for checked, operation in checks)
 
 
-def test_host_index_corrupt_file_is_ignored(tmp_path):
+def test_host_index_corrupt_file_is_ignored(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostIndex
 
     path = tmp_path / "hosts.json"
@@ -2643,14 +2688,14 @@ def test_host_index_corrupt_file_is_ignored(tmp_path):
 # --------------------------------------------------------------------------
 # Phase 3: cursor-stable event identity across a front cycle / resync
 # --------------------------------------------------------------------------
-def _mk_session(db, sid="s1"):
+def _mk_session(db: Any, sid: str = "s1") -> None:
     import time as _t
     db.create_session(session_id=sid, name="n", agent_name=None, caller_id=None,
                       target_dir=".", target_type="local", status="idle",
                       now=_t.time(), target_json="{}")
 
 
-def test_reattach_preserves_event_ids_and_cursor(tmp_path):
+def test_reattach_preserves_event_ids_and_cursor(tmp_path: Path) -> None:
     """A frontend restart (rehydrate) must NOT renumber events or orphan the
     delivery cursor -- the identity is append-only and stable."""
     import time as _t
@@ -2680,7 +2725,7 @@ def test_reattach_preserves_event_ids_and_cursor(tmp_path):
         db.close()
 
 
-def test_rebuild_resets_delivery_cursors(tmp_path):
+def test_rebuild_resets_delivery_cursors(tmp_path: Path) -> None:
     """resync's rebuild renumbers from 1; the monotonic cursor must be reset so
     a consumer re-reads the rebuilt log instead of stalling past its end."""
     import time as _t
@@ -2732,7 +2777,9 @@ _FAKE_AGENT_SRC = (
 
 
 @pytest.mark.asyncio
-async def test_start_session_host_mode_end_to_end(tmp_path, monkeypatch, hosted_workspace):
+async def test_start_session_host_mode_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
+) -> None:
     import os
     import sys
 
@@ -2744,7 +2791,9 @@ async def test_start_session_host_mode_end_to_end(tmp_path, monkeypatch, hosted_
     agent_script.write_text(_FAKE_AGENT_SRC)
     fake_argv = [sys.executable, str(agent_script)]
 
-    async def _fake_resolve(target, *, tracker=None, session_id=""):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
         return fake_argv, str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
@@ -2769,7 +2818,7 @@ async def test_start_session_host_mode_end_to_end(tmp_path, monkeypatch, hosted_
         assert osutil_pid_alive(host_pid)
 
         # host-mode teardown DETACHES -- the child survives (goal 1).
-        await session.client.shutdown()
+        await _present(session.client).shutdown()
         await asyncio.sleep(0.2)
         assert osutil_pid_alive(host_pid)  # host + child untouched by detach
     finally:
@@ -2787,7 +2836,7 @@ async def test_start_session_host_mode_end_to_end(tmp_path, monkeypatch, hosted_
         db.close()
 
 
-def _retain_manual_recovery_permission(db, session):
+def _retain_manual_recovery_permission(db: Any, session: Any) -> None:
     from agent_bridge.creation_worktree_writer import JOURNAL_KEY
     from agent_bridge.models import RetainedRecoveryRequest
 
@@ -2806,7 +2855,7 @@ def _retain_manual_recovery_permission(db, session):
     )
 
 
-async def _assert_reattached_permission_waits(client, native):
+async def _assert_reattached_permission_waits(client: Any, native: Any) -> None:
     from acp.schema import PermissionOption, ToolCallUpdate
 
     assert client.auto_approve is False
@@ -2829,21 +2878,24 @@ async def _assert_reattached_permission_waits(client, native):
 @pytest.mark.parametrize("late_identity", [False, True])
 @pytest.mark.parametrize("retained_permission_hold", [False, True])
 async def test_reattach_session_hosts_on_restart(
-    tmp_path, monkeypatch, hosted_workspace, late_identity, retained_permission_hold,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path, late_identity: bool,
+    retained_permission_hold: bool,
+) -> None:
     import os
     import sys
 
     from agent_bridge.db import Database
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     agent_script = tmp_path / "fake_agent.py"
     agent_script.write_text(_FAKE_AGENT_SRC)
     fake_argv = [sys.executable, str(agent_script)]
 
-    async def _fake_resolve(target, *, tracker=None, session_id=""):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
         return fake_argv, str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
@@ -2866,7 +2918,7 @@ async def test_reattach_session_hosts_on_restart(
         assert osutil_pid_alive(host_pid)
 
         # simulate a frontend restart: detach (host survives) + drop generation 1
-        await session.client.shutdown()
+        await _present(session.client).shutdown()
         db1.close()
         # A real restart's outgoing generation releases its session-host claims
         # as part of its own /api/v1/shutdown exit contract (Phase 3) -- this
@@ -2878,11 +2930,11 @@ async def test_reattach_session_hosts_on_restart(
         # --- frontend generation 2: reattach to the surviving host ---
         db2 = Database(dbpath)
         if late_identity:
-            db2.update_session_acp_id(sid, None)
+            db2.update_session_acp_id(sid, cast(Any, None))
         mgr2 = SessionManager(db2, session_host_state_dir=statedir)
         assert mgr2.get_session(sid) is not None  # rehydrated (STOPPED)
         if late_identity:
-            waiting = mgr2.get_session(sid)
+            waiting = _present(mgr2.get_session(sid))
             waiting.subscriber_count = 1
             event_log = waiting.event_log
             db2.update_session_acp_id(sid, "host-mode-sess")
@@ -2894,7 +2946,7 @@ async def test_reattach_session_hosts_on_restart(
 
         n = await asyncio.wait_for(mgr2.reattach_session_hosts(), timeout=30)
         assert n == 1
-        s2 = mgr2.get_session(sid)
+        s2 = _present(mgr2.get_session(sid))
         assert s2.status == SessionStatus.IDLE
         assert s2.client is not None
         assert s2.acp_session_id == "host-mode-sess"      # session adopted, not re-created
@@ -2918,7 +2970,7 @@ async def test_reattach_session_hosts_on_restart(
 
 
 @pytest.mark.asyncio
-async def test_adapter_fires_transport_lost_on_socket_drop():
+async def test_adapter_fires_transport_lost_on_socket_drop() -> None:
     """A dropped host->front socket (child still alive) fires on_transport_lost.
 
     This is the in-session ``disconnected`` signal the liveness-driven reattach
@@ -2947,7 +2999,7 @@ async def test_adapter_fires_transport_lost_on_socket_drop():
 
 
 @pytest.mark.asyncio
-async def test_adapter_no_transport_lost_on_child_exit():
+async def test_adapter_no_transport_lost_on_child_exit() -> None:
     """A clean child exit (LIVENESS(dead)) must NOT fire on_transport_lost.
 
     Reattaching a genuinely-ended child would be wrong; the driver keys on
@@ -2959,10 +3011,15 @@ async def test_adapter_no_transport_lost_on_child_exit():
     await client.attach(0)
     transport_lost = asyncio.Event()
     child_exited = asyncio.Event()
-    exit_codes = []
+    exit_codes: list[int] = []
     streams = await open_acp_streams(client)
     streams.on_transport_lost = transport_lost.set
-    streams.on_child_exit = lambda code: (exit_codes.append(code), child_exited.set())
+
+    def _on_child_exit(code: int) -> None:
+        exit_codes.append(code)
+        child_exited.set()
+
+    streams.on_child_exit = _on_child_exit
     try:
         child.feed_frame(b'{"jsonrpc":"2.0"}')
         await asyncio.sleep(0.05)
@@ -2979,15 +3036,15 @@ async def test_adapter_no_transport_lost_on_child_exit():
 
 @pytest.mark.asyncio
 async def test_recovery_settles_attached_client_after_child_exit(
-    session_manager, monkeypatch
-):
+    session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A latched child exit is terminal, not a reattach-loop candidate."""
     import os
     from unittest.mock import AsyncMock, MagicMock
 
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_host.host_index import HostRecord
     from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     session = Session("s1", "one", SpawnTarget(type="command"), "local")
@@ -3018,8 +3075,9 @@ async def test_recovery_settles_attached_client_after_child_exit(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retained_permission_hold", [False, True])
 async def test_recover_disconnected_hosts_reattaches_in_session(
-    tmp_path, monkeypatch, hosted_workspace, retained_permission_hold,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
+    retained_permission_hold: bool,
+) -> None:
     """In-session liveness-driven reattach: a RUNNING host-backed session whose
     transport dropped (host + child alive) is redialed and resumed by cursor by
     ``recover_disconnected_hosts`` -- no restart, same child, same ACP session.
@@ -3028,15 +3086,17 @@ async def test_recover_disconnected_hosts_reattaches_in_session(
     import sys
 
     from agent_bridge.db import Database
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     agent_script = tmp_path / "fake_agent.py"
     agent_script.write_text(_FAKE_AGENT_SRC)
     fake_argv = [sys.executable, str(agent_script)]
 
-    async def _fake_resolve(target, *, tracker=None, session_id=""):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
         return fake_argv, str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
@@ -3060,12 +3120,12 @@ async def test_recover_disconnected_hosts_reattaches_in_session(
         # Simulate a mid-turn transport drop: mark the session RUNNING and flip
         # the host-mode client's transport dead (host + child untouched).
         session.status = SessionStatus.RUNNING
-        session.client.mark_transport_lost()
+        _present(session.client).mark_transport_lost()
         assert session.liveness_state() == "disconnected"
 
         n = await asyncio.wait_for(mgr.recover_disconnected_hosts(), timeout=30)
         assert n == 1
-        s = mgr.get_session(sid)
+        s = _present(mgr.get_session(sid))
         assert s.client is not None and s.client.is_running   # transport restored
         assert s.acp_session_id == "host-mode-sess"           # adopted, not re-created
         assert s.client.pid == child_pid                      # same surviving child
@@ -3096,8 +3156,8 @@ async def test_recover_disconnected_hosts_reattaches_in_session(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state_selection", ["absolute", "parent"])
 async def test_launch_session_host_process_owns_child(
-    tmp_path, hosted_workspace, monkeypatch, state_selection,
-):
+    tmp_path: Path, hosted_workspace: Path, monkeypatch: pytest.MonkeyPatch, state_selection: str,
+) -> None:
     import signal
     import sys
 
@@ -3141,7 +3201,9 @@ async def test_launch_session_host_process_owns_child(
                 _os.kill(handle.child_pid, signal.SIGKILL)
 
 
-def test_launch_session_host_linked_state_root_refuses_before_spawn(tmp_path, monkeypatch):
+def test_launch_session_host_linked_state_root_refuses_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import sys
 
     from agent_bridge.session_host import launcher
@@ -3155,11 +3217,11 @@ def test_launch_session_host_linked_state_root_refuses_before_spawn(tmp_path, mo
         pytest.skip(f"native directory symlink unavailable: {error}")
     spawned = []
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> None:
         spawned.append(args)
         raise AssertionError("linked state root reached process creation")
 
-    monkeypatch.setattr(launcher.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
     with pytest.raises((OSError, ValueError, RuntimeError)):
         launcher.launch_session_host(
             [sys.executable, "-c", "pass"], state_dir=str(linked),
@@ -3168,11 +3230,11 @@ def test_launch_session_host_linked_state_root_refuses_before_spawn(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_host_rejects_wrong_nonce():
+async def test_host_rejects_wrong_nonce() -> None:
     """A host launched with a nonce accepts the matching token and rejects
     a wrong or absent one (connect-auth, P2a)."""
     child = _FakeChild()
-    host = SessionHost(child, nonce="s3cret")
+    host = SessionHost(_as_child(child), nonce="s3cret")
     port = await host.serve(port=0)
     try:
         good = await SessionHostClient.connect(port=port)
@@ -3194,7 +3256,7 @@ async def test_host_rejects_wrong_nonce():
 
 
 @pytest.mark.asyncio
-async def test_local_spawner_secures_with_nonce(tmp_path, hosted_workspace):
+async def test_local_spawner_secures_with_nonce(tmp_path: Path, hosted_workspace: Path) -> None:
     """LocalSpawner mints a connect nonce; only a client presenting it can drive
     the spawned host (the P2a Spawner-seam + nonce, end to end)."""
     import signal
@@ -3236,12 +3298,12 @@ async def test_local_spawner_secures_with_nonce(tmp_path, hosted_workspace):
                 _os.kill(spawned.child_pid, signal.SIGKILL)
 
 
-async def _ready_host_state(state_file):
+async def _ready_host_state(state_file: Any) -> dict[str, Any]:
     import json
     last_error = None
     for _ in range(200):
         try:
-            data = json.loads(state_file.read_text())
+            data: dict[str, Any] = json.loads(state_file.read_text())
         except (FileNotFoundError, PermissionError, json.JSONDecodeError) as exc:
             last_error = exc
         else:
@@ -3252,19 +3314,22 @@ async def _ready_host_state(state_file):
 
 
 @pytest.mark.asyncio
-async def test_startup_poll_observes_readable_state_not_only_existence(monkeypatch):
+async def test_startup_poll_observes_readable_state_not_only_existence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import json
     outcomes = iter([PermissionError("writer still owns the file"), FileNotFoundError(),
                      json.JSONDecodeError("partial", "", 0), '{"port":123,"child_pid":456}'])
 
     class State:
-        def read_text(self):
+        def read_text(self) -> str:
             value = next(outcomes)
             if isinstance(value, Exception):
                 raise value
+            assert isinstance(value, str)
             return value
 
-    async def yield_once(_delay):
+    async def yield_once(_delay: float) -> None:
         return None
 
     monkeypatch.setattr(asyncio, "sleep", yield_once)
@@ -3272,7 +3337,9 @@ async def test_startup_poll_observes_readable_state_not_only_existence(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_far_side_runner_resolves_and_hosts(tmp_path, monkeypatch, hosted_workspace):
+async def test_far_side_runner_resolves_and_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
+) -> None:
     """The far-side runner resolves an agent locally, hosts it in a Session Host,
     and secures the endpoint with the nonce -- the program every boundary Spawner
     launches (elevation / ssh / CodeSpace), validated in-process."""
@@ -3280,7 +3347,6 @@ async def test_far_side_runner_resolves_and_hosts(tmp_path, monkeypatch, hosted_
     import signal
     import sys
 
-    from agent_bridge.session_host import launcher
     from agent_bridge.session_host.agent_runner import run_agent_session_host
     from agent_bridge.transport import SpawnTarget
 
@@ -3290,16 +3356,19 @@ async def test_far_side_runner_resolves_and_hosts(tmp_path, monkeypatch, hosted_
     # Injected resolver: name -> a local target. resolve_local_launch is faked to
     # yield the ACP fake-agent argv (so we exercise orchestration, not copilot).
     class _Resolver:
-        async def resolve_async(self, name, sender_repo=None):
+        async def resolve_async(self, name: str, sender_repo: str | None = None) -> SpawnTarget:
             return SpawnTarget(type="local", cwd=str(tmp_path))
 
-    async def _fake_resolve(target, *, tracker=None, session_id="", prepare_plugins=True):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+        prepare_plugins: bool = True,
+    ) -> tuple[list[str], str, dict[str, str]]:
         assert prepare_plugins is False
         return [sys.executable, str(agent_script)], str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
     # Don't arm a kill-on-close job on the pytest process for an in-process host.
-    monkeypatch.setattr(launcher._core, "apply_host_survival", lambda: None)
+    monkeypatch.setattr(core_launcher, "apply_host_survival", lambda: None)
 
     state_file = tmp_path / "state.json"
     task = asyncio.create_task(run_agent_session_host(
@@ -3337,26 +3406,33 @@ async def test_far_side_runner_resolves_and_hosts(tmp_path, monkeypatch, hosted_
                     _os.kill(child_pid, signal.SIGKILL)
 
 
-def test_session_host_bundle_preserves_procutil_and_portable_receiver_closures(tmp_path):
+def test_session_host_bundle_preserves_procutil_and_portable_receiver_closures(
+    tmp_path: Path,
+) -> None:
     import ast
     import zipfile
     from pathlib import Path
+
+    import agent_procutil
+    import agent_remote_driver
     from agent_procutil import no_window_kwargs
+    from agent_remote_driver.session_host.bundle import _PROCUTIL_MODULES
+
     from agent_bridge.session_host import bundle
 
     archive, _digest = bundle.build_session_host_bundle(tmp_path / "bundle")
     with zipfile.ZipFile(archive) as contents:
         names = set(contents.namelist())
         assert "agent_procutil/_daemon_instance_records.py" in names
-        for module in bundle._PROCUTIL_MODULES:
+        for module in _PROCUTIL_MODULES:
             assert "agent_procutil/" + module in names
         assert contents.read("agent_bridge/hosting_policy.py") == (
-            Path(bundle.agent_remote_driver.__file__).parent.joinpath(
+            Path(agent_remote_driver.__file__).parent.joinpath(
                 "session_host", "receiver_policy.py",
             ).read_bytes()
         )
-        procutil_root = Path(bundle.agent_procutil.__file__).resolve().parent
-        for module in bundle._PROCUTIL_MODULES:
+        procutil_root = Path(agent_procutil.__file__).resolve().parent
+        for module in _PROCUTIL_MODULES:
             for node in ast.walk(ast.parse((procutil_root / module).read_text(encoding="utf-8"))):
                 if isinstance(node, ast.ImportFrom) and node.level == 1:
                     dependencies = [node.module.split(".")[0]] if node.module else [
@@ -3364,7 +3440,7 @@ def test_session_host_bundle_preserves_procutil_and_portable_receiver_closures(t
                     ]
                     for dependency in dependencies:
                         if (procutil_root / (dependency + ".py")).is_file():
-                            assert dependency + ".py" in bundle._PROCUTIL_MODULES
+                            assert dependency + ".py" in _PROCUTIL_MODULES
     result = subprocess.run(
         [
             sys.executable, "-I", "-S", "-c",
@@ -3382,9 +3458,13 @@ def test_session_host_bundle_preserves_procutil_and_portable_receiver_closures(t
     assert result.stdout.strip() == "both-closures-ok"
 
 
-def test_session_host_bundle_optional_legacy_adapter_refuses_without_full_installation(tmp_path):
+def test_session_host_bundle_optional_legacy_adapter_refuses_without_full_installation(
+    tmp_path: Path,
+) -> None:
     import zipfile
+
     from agent_procutil import no_window_kwargs
+
     from agent_bridge.session_host import bundle
 
     archive, _digest = bundle.build_session_host_bundle(tmp_path / "bundle")
@@ -3411,7 +3491,9 @@ def test_session_host_bundle_optional_legacy_adapter_refuses_without_full_instal
     assert result.stdout.strip() == "optional-adapter-refused"
 
 
-def _bundle_policy_owner(tmp_path, monkeypatch, *, allowed=True):
+def _bundle_policy_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, allowed: bool = True,
+) -> Path:
     """Supply only the guest policy-owner contract, not an admission bypass."""
     import json
     import os
@@ -3451,7 +3533,9 @@ def _bundle_policy_owner(tmp_path, monkeypatch, *, allowed=True):
     return workspace
 
 
-def test_session_host_bundle_policy_refuses_denial(tmp_path, monkeypatch):
+def test_session_host_bundle_policy_refuses_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import subprocess
     import sys
 
@@ -3474,7 +3558,9 @@ def test_session_host_bundle_policy_refuses_denial(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_session_host_bundle_runs_and_secures(tmp_path, monkeypatch):
+async def test_session_host_bundle_runs_and_secures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The content-hashed zipapp bundle builds with a stable hash, runs as a host
     owning a child, and is nonce-gated -- the version-alignment mechanism for the
     CodeSpace/mesh far side (it runs the host's exact bytes)."""
@@ -3556,7 +3642,7 @@ class _FakeAcpAgent:
         self.initialized = False
         self.new_session_calls = 0
 
-    async def initialize(self, protocol_version, **kwargs):
+    async def initialize(self, protocol_version: int, **kwargs: Any) -> InitializeResponse:
         from acp.schema import AgentCapabilities, InitializeResponse
         self.initialized = True
         return InitializeResponse(
@@ -3564,12 +3650,12 @@ class _FakeAcpAgent:
             agent_capabilities=AgentCapabilities(),
         )
 
-    async def new_session(self, cwd, **kwargs):
+    async def new_session(self, cwd: str, **kwargs: Any) -> NewSessionResponse:
         from acp.schema import NewSessionResponse
         self.new_session_calls += 1
         return NewSessionResponse(session_id="fake-sess-1")
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         # route_request binds getattr(agent, <method>) for every ACP method at
         # build time; provide async no-ops for the ones this test never calls.
         # Raise for dunders / on_connect so the library's optional-hook probe
@@ -3577,7 +3663,7 @@ class _FakeAcpAgent:
         if name.startswith("_") or name == "on_connect":
             raise AttributeError(name)
 
-        async def _noop(*a, **k):
+        async def _noop(*a: Any, **k: Any) -> None:
             return None
 
         return _noop
@@ -3586,26 +3672,28 @@ class _FakeAcpAgent:
 class _SockChild:
     """A child whose stdio is one end of a socketpair (the agent is the other)."""
 
-    def __init__(self, reader, writer, pid) -> None:
+    def __init__(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pid: int,
+    ) -> None:
         self.stdout = reader
         self.stdin = writer
         self._pid = pid
 
     @property
-    def pid(self):
+    def pid(self) -> int:
         return self._pid
 
     @property
-    def returncode(self):
+    def returncode(self) -> int | None:
         return None  # stays alive for the test
 
-    async def wait(self):
+    async def wait(self) -> int:
         await asyncio.sleep(3600)
         return 0
 
 
 @pytest.mark.asyncio
-async def test_full_stack_acp_handshake_through_host():
+async def test_full_stack_acp_handshake_through_host() -> None:
     import socket as _socket
 
     from acp.agent.connection import AgentSideConnection
@@ -3620,10 +3708,10 @@ async def test_full_stack_acp_handshake_through_host():
 
     fake_agent = _FakeAcpAgent()
     # AgentSideConnection(input_stream=writer, output_stream=reader)
-    _agent_conn = AgentSideConnection(fake_agent, agent_writer, agent_reader)
+    _agent_conn = AgentSideConnection(cast(Any, fake_agent), agent_writer, agent_reader)
 
     child = _SockChild(host_reader, host_writer, pid=54321)
-    host = SessionHost(child)
+    host = SessionHost(_as_child(child))
     port = await host.serve(port=0)
 
     client = await SessionHostClient.connect(port=port)
@@ -3661,10 +3749,13 @@ async def test_full_stack_acp_handshake_through_host():
 
 
 @pytest.mark.asyncio
-async def test_bridge_picks_up_relocated_core_without_recreating_conversation(tmp_path):
+async def test_bridge_picks_up_relocated_core_without_recreating_conversation(
+    tmp_path: Path,
+) -> None:
     from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
     from agent_procutil._interpreter import physical_executable
     from agent_remote_driver.session_host.bundle import build_session_host_bundle
+
     from agent_bridge.acp_client import AcpClient
 
     interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
@@ -3724,7 +3815,7 @@ for line in sys.stdin:
     seed = 'original input\n"quoted" & literal $value'
     steering = "later Bridge input"
 
-    def observed_exit():
+    def observed_exit() -> Any:
         if os.name == "nt":
             return proc.poll()
         from agent_procutil.owned_process import _observe_unreaped
@@ -3759,7 +3850,7 @@ for line in sys.stdin:
         streams = await open_acp_streams(wire, start_from=cursor)
         bridge = AcpClient()
 
-        async def close_frontend():
+        async def close_frontend() -> None:
             await streams.aclose()
             await wire.close()
 
@@ -3789,7 +3880,7 @@ for line in sys.stdin:
             await asyncio.sleep(.025)
         else:
             pytest.fail("The copied Core did not stop after explicit termination")
-        if os.name == "nt":
+        if sys.platform == "win32":
             assert exit_code == 0
         else:
             assert exit_code.si_code == os.CLD_EXITED and exit_code.si_status == 0
@@ -3820,7 +3911,7 @@ for line in sys.stdin:
 # ACP stream adapter (Phase 2 bridge): host <-> asyncio streams, byte-exact
 # --------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_acp_adapter_relays_both_directions_byte_exact():
+async def test_acp_adapter_relays_both_directions_byte_exact() -> None:
     child = _FakeChild()
     host, port = await _serve(child)
     c1 = await SessionHostClient.connect(port=port)
@@ -3846,7 +3937,7 @@ async def test_acp_adapter_relays_both_directions_byte_exact():
 
 
 @pytest.mark.asyncio
-async def test_acp_adapter_auto_acks_frames():
+async def test_acp_adapter_auto_acks_frames() -> None:
     child = _FakeChild()
     host, port = await _serve(child)
     c1 = await SessionHostClient.connect(port=port)
@@ -3871,9 +3962,9 @@ async def test_acp_adapter_auto_acks_frames():
 # --------------------------------------------------------------------------
 # launcher: survival adapter selection + real end-to-end via run_host
 # --------------------------------------------------------------------------
-def test_host_spawn_kwargs_per_os(monkeypatch):
+def test_host_spawn_kwargs_per_os(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("COPILOT_EXTENSIONS_TEST_CONTAINED", raising=False)
-    kw = launcher.host_spawn_kwargs()
+    kw = core_launcher.host_spawn_kwargs()
     import subprocess
     import sys
     if sys.platform == "win32":
@@ -3886,9 +3977,9 @@ def test_host_spawn_kwargs_per_os(monkeypatch):
         assert "creationflags" not in kw
 
 
-def test_host_spawn_kwargs_stay_owned_when_contained(monkeypatch):
+def test_host_spawn_kwargs_stay_owned_when_contained(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
-    kw = launcher.host_spawn_kwargs()
+    kw = core_launcher.host_spawn_kwargs()
     import subprocess
     import sys
     if sys.platform == "win32":
@@ -3900,30 +3991,32 @@ def test_host_spawn_kwargs_stay_owned_when_contained(monkeypatch):
         assert kw == {}
 
 
-def test_apply_host_survival_skips_when_contained(monkeypatch):
+def test_apply_host_survival_skips_when_contained(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
     called = False
 
     if sys.platform == "win32":
-        def _record(*, allow_breakaway):
+        def _record(*, allow_breakaway: bool) -> None:
             nonlocal called
             called = True
 
         monkeypatch.setattr(winjob, "setup_kill_on_close_job", _record)
     else:
-        def _record():
+        def _record() -> None:
             nonlocal called
             called = True
 
-        monkeypatch.setattr(launcher.os, "setsid", _record)
+        monkeypatch.setattr(os, "setsid", _record)
 
-    launcher.apply_host_survival()
+    core_launcher.apply_host_survival()
     assert not called
 
 
-def test_containment_reaps_real_session_host_tree(tmp_path, capfd, hosted_workspace):
+def test_containment_reaps_real_session_host_tree(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], hosted_workspace: Path,
+) -> None:
     import sys
     import time
     from pathlib import Path
@@ -3991,7 +4084,7 @@ _STREAMER = (
 
 
 @pytest.mark.asyncio
-async def test_run_host_end_to_end_reattach(tmp_path, hosted_workspace):
+async def test_run_host_end_to_end_reattach(tmp_path: Path, hosted_workspace: Path) -> None:
     """run_host spawns a real child process; a front reattaches mid-stream."""
     import sys
 
@@ -4046,7 +4139,7 @@ async def test_run_host_end_to_end_reattach(tmp_path, hosted_workspace):
 
 
 @pytest.mark.asyncio
-async def test_run_host_persists_child_exit_state(tmp_path, hosted_workspace):
+async def test_run_host_persists_child_exit_state(tmp_path: Path, hosted_workspace: Path) -> None:
     """The host authority record stops claiming a dead child is running."""
     import sys
 
@@ -4077,7 +4170,7 @@ async def test_run_host_persists_child_exit_state(tmp_path, hosted_workspace):
 # --------------------------------------------------------------------------
 # Phase 4 -- host version-mux (protocol-version routing + stranded hosts)
 # --------------------------------------------------------------------------
-def test_version_mux_is_compatible():
+def test_version_mux_is_compatible() -> None:
     from agent_bridge.session_host import version_mux as vm
 
     assert vm.is_compatible(proto.PROTOCOL_VERSION) is True
@@ -4085,9 +4178,11 @@ def test_version_mux_is_compatible():
     assert proto.PROTOCOL_VERSION in vm.SUPPORTED_PROTOCOL_VERSIONS
 
 
-def test_plan_host_dispositions():
+def test_plan_host_dispositions() -> None:
     from agent_bridge.session_host.version_mux import (
         HostDisposition as D,
+    )
+    from agent_bridge.session_host.version_mux import (
         plan_host,
     )
 
@@ -4119,7 +4214,7 @@ def test_plan_host_dispositions():
             is D.STRAND)
 
 
-def test_host_record_protocol_version_persists(tmp_path):
+def test_host_record_protocol_version_persists(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostIndex, HostRecord
 
     path = tmp_path / "hosts.json"
@@ -4129,11 +4224,11 @@ def test_host_record_protocol_version_persists(tmp_path):
     # Legacy record with no explicit protocol_version defaults to the baseline 1.
     idx.register(HostRecord(session_id="s2", port=9001, host_pid=3, child_pid=4))
     idx2 = HostIndex(path)
-    assert idx2.get("s1").protocol_version == 7
-    assert idx2.get("s2").protocol_version == 1
+    assert _present(idx2.get("s1")).protocol_version == 7
+    assert _present(idx2.get("s2")).protocol_version == 1
 
 
-def test_host_record_from_state_file_protocol_version(tmp_path):
+def test_host_record_from_state_file_protocol_version(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostRecord
 
     with_pv = tmp_path / "with.json"
@@ -4148,22 +4243,26 @@ def test_host_record_from_state_file_protocol_version(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reattach_strands_then_reaps_incompatible_host(tmp_path, monkeypatch, hosted_workspace):
+async def test_reattach_strands_then_reaps_incompatible_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
+) -> None:
     """An incompatible-protocol host is left running while its child lives
     (goal 1), then reaped once the child stops -- the Phase-4 version-mux."""
     import os
     import sys
 
     from agent_bridge.db import Database
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     agent_script = tmp_path / "fake_agent.py"
     agent_script.write_text(_FAKE_AGENT_SRC)
     fake_argv = [sys.executable, str(agent_script)]
 
-    async def _fake_resolve(target, *, tracker=None, session_id=""):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
         return fake_argv, str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
@@ -4187,7 +4286,7 @@ async def test_reattach_strands_then_reaps_incompatible_host(tmp_path, monkeypat
         # Rewrite the record as an incompatible future protocol generation.
         rec.protocol_version = proto.PROTOCOL_VERSION + 1
         mgr1._host_index.register(rec)
-        await session.client.shutdown()  # detach; host + child survive
+        await _present(session.client).shutdown()  # detach; host + child survive
         db1.close()
         assert osutil_pid_alive(host_pid)
 
@@ -4201,11 +4300,11 @@ async def test_reattach_strands_then_reaps_incompatible_host(tmp_path, monkeypat
         assert sid in mgr2._host_index                  # record kept
         stranded = mgr2.stranded_host_records()
         assert [r.session_id for r in stranded] == [sid]
-        assert mgr2.get_session(sid).status == SessionStatus.STOPPED
+        assert _present(mgr2.get_session(sid)).status == SessionStatus.STOPPED
         db2.close()
 
         # The child reaches its own stop -> the stranded host is now reapable.
-        from agent_bridge.session_host.osutil import kill_pid, pid_alive
+        from agent_remote_driver.session_host.osutil import kill_pid, pid_alive
         kill_pid(child_pid)
         for _ in range(100):
             if not pid_alive(child_pid):
@@ -4240,7 +4339,7 @@ async def test_reattach_strands_then_reaps_incompatible_host(tmp_path, monkeypat
                         _os.kill(pid, signal.SIGKILL)
 
 
-def test_config_stale_reap_default_is_disabled():
+def test_config_stale_reap_default_is_disabled() -> None:
     from agent_bridge.models import ServiceConfig
 
     cfg = ServiceConfig()
@@ -4248,7 +4347,9 @@ def test_config_stale_reap_default_is_disabled():
 
 
 @pytest.mark.asyncio
-async def test_sweep_strands_then_force_reaps_over_bound(tmp_path, monkeypatch, hosted_workspace):
+async def test_sweep_strands_then_force_reaps_over_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
+) -> None:
     """The periodic sweep leaves an incompatible host with a live child alone
     under the bound (goal 1), then force-reaps it once it outlives the bound."""
     import os
@@ -4263,7 +4364,9 @@ async def test_sweep_strands_then_force_reaps_over_bound(tmp_path, monkeypatch, 
     agent_script.write_text(_FAKE_AGENT_SRC)
     fake_argv = [sys.executable, str(agent_script)]
 
-    async def _fake_resolve(target, *, tracker=None, session_id=""):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
         return fake_argv, str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
@@ -4281,7 +4384,7 @@ async def test_sweep_strands_then_force_reaps_over_bound(tmp_path, monkeypatch, 
         session = await asyncio.wait_for(mgr.start_session(target), timeout=30)
         rec = mgr._host_index.all()[0]
         host_pid, child_pid = rec.host_pid, rec.child_pid
-        await session.client.shutdown()  # detach; host + child survive
+        await _present(session.client).shutdown()  # detach; host + child survive
 
         # Make the host an incompatible generation with a live child.
         rec.protocol_version = proto.PROTOCOL_VERSION + 1
@@ -4298,7 +4401,7 @@ async def test_sweep_strands_then_force_reaps_over_bound(tmp_path, monkeypatch, 
         mgr._host_index.register(rec)
         assert mgr.sweep_stranded_hosts() == 1
         assert rec.session_id not in mgr._host_index
-        from agent_bridge.session_host.osutil import pid_alive
+        from agent_remote_driver.session_host.osutil import pid_alive
         for _ in range(100):
             if not pid_alive(host_pid):
                 break
@@ -4323,32 +4426,32 @@ async def test_sweep_strands_then_force_reaps_over_bound(tmp_path, monkeypatch, 
 # --------------------------------------------------------------------------
 # Graceful cancel + resume-on-reattach (redeploy protocol)
 # --------------------------------------------------------------------------
-def test_host_record_resume_flag_persists(tmp_path):
+def test_host_record_resume_flag_persists(tmp_path: Path) -> None:
     from agent_bridge.session_host.host_index import HostIndex, HostRecord
 
     path = tmp_path / "hosts.json"
     idx = HostIndex(path)
     idx.register(HostRecord(session_id="s1", port=1, host_pid=1, child_pid=1))
-    assert idx.get("s1").resume_on_reattach is False
+    assert _present(idx.get("s1")).resume_on_reattach is False
     assert idx.set_resume_flag("s1", True) is True
     assert idx.set_resume_flag("s1", True) is False        # idempotent no-op
     assert idx.set_resume_flag("missing", True) is False
     # persists across reload
-    assert HostIndex(path).get("s1").resume_on_reattach is True
+    assert _present(HostIndex(path).get("s1")).resume_on_reattach is True
     assert idx.set_resume_flag("s1", False) is True
-    assert HostIndex(path).get("s1").resume_on_reattach is False
+    assert _present(HostIndex(path).get("s1")).resume_on_reattach is False
 
 
 @pytest.mark.asyncio
-async def test_graceful_cancel_for_redeploy(tmp_path):
+async def test_graceful_cancel_for_redeploy(tmp_path: Path) -> None:
     """Opt-in legacy path (cancel_turns_on_redeploy=True): cancels only in-flight
     (RUNNING) turns, spares the excluded caller, flags host-backed mid-turn
     sessions for resume, and waits for settle. (The DEFAULT is detach-only --
     see test_redeploy_detach_not_cancel.py, dotfiles#1661.)"""
     from agent_bridge.db import Database
-    from agent_bridge.models import SessionStatus
     from agent_bridge.session_host.host_index import HostRecord
     from agent_bridge.session_manager import Session, SessionManager
+    from agent_bridge.session_status import SessionStatus
     from agent_bridge.transport import SpawnTarget
 
     db = Database(tmp_path / "s.db")
@@ -4360,10 +4463,10 @@ async def test_graceful_cancel_for_redeploy(tmp_path):
         cancels: list[str] = []
 
         class _FakeClient:
-            def __init__(self, sess):
+            def __init__(self, sess: Any) -> None:
                 self._sess = sess
 
-            async def cancel_prompt(self):
+            async def cancel_prompt(self) -> None:
                 cancels.append(self._sess.session_id)
                 self._sess.status = SessionStatus.IDLE  # turn settles at once
 
@@ -4373,7 +4476,7 @@ async def test_graceful_cancel_for_redeploy(tmp_path):
                             ("idle-c", SessionStatus.IDLE)]:
             s = Session(sid, sid, target)
             s.status = status
-            s.client = _FakeClient(s)
+            s.client = cast(Any, _FakeClient(s))
             mgr._sessions[sid] = s
             mgr._host_index.register(
                 HostRecord(session_id=sid, port=1, host_pid=1, child_pid=1))
@@ -4391,18 +4494,20 @@ async def test_graceful_cancel_for_redeploy(tmp_path):
         db.close()
 
 
-def test_cli_drain_excludes_self_from_env(monkeypatch):
+def test_cli_drain_excludes_self_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """The CLI drain passes AGENT_BRIDGE_SESSION_ID as exclude_session_id so an
     agent updating its own bridge doesn't cancel the turn driving the update."""
     from agent_bridge.client import BridgeClient
 
-    captured = {}
+    captured: dict[str, Any] = {}
 
     class _C(BridgeClient):
-        def __init__(self):
+        def __init__(self) -> None:
             pass
 
-        def _request(self, method, path, *, body=None, request_timeout=None):
+        def _request(
+            self, method: str, path: str, body: dict[str, Any] | None = None, **kwargs: Any,
+        ) -> dict[str, Any] | None:
             captured["body"] = body
             return {}
 
@@ -4422,16 +4527,16 @@ def test_cli_drain_excludes_self_from_env(monkeypatch):
 class _QuietLog:
     """Fake EventLog whose wait always times out empty (a quiet stream)."""
 
-    async def wait_for_events(self, after, timeout=2.0):
+    async def wait_for_events(self, after: int, timeout: float = 2.0) -> list[Any]:
         await asyncio.sleep(min(timeout, 0.02))
         return []
 
-    def active_tool_call(self):
+    def active_tool_call(self) -> Any:
         return None
 
 
 class _FakeSession:
-    def __init__(self):
+    def __init__(self) -> None:
         self.event_log = _QuietLog()
 
 
@@ -4439,26 +4544,26 @@ class _FakeServer:
     should_exit = False
 
 
-async def _drain_stream(gen):
+async def _drain_stream(gen: Any) -> None:
     async for _chunk in gen:
         pass
 
 
 @pytest.mark.asyncio
-async def test_sse_stream_closes_on_shutdown():
+async def test_sse_stream_closes_on_shutdown() -> None:
     """The SSE generator must return once uvicorn's should_exit flips, so it
     never pins the daemon's graceful shutdown open (#1789)."""
     from agent_bridge.routes.sessions import _sse_event_stream
 
     server = _FakeServer()
 
-    async def _connected():
+    async def _connected() -> bool:
         return False
 
     gen = _sse_event_stream(_FakeSession(), 0, server=server,
                             is_disconnected=_connected)
 
-    async def _flip():
+    async def _flip() -> None:
         await asyncio.sleep(0.1)
         server.should_exit = True
 
@@ -4468,18 +4573,18 @@ async def test_sse_stream_closes_on_shutdown():
 
 
 @pytest.mark.asyncio
-async def test_sse_stream_closes_on_client_disconnect():
+async def test_sse_stream_closes_on_client_disconnect() -> None:
     from agent_bridge.routes.sessions import _sse_event_stream
 
     state = {"disconnected": False}
 
-    async def _is_disc():
+    async def _is_disc() -> bool:
         return state["disconnected"]
 
     gen = _sse_event_stream(_FakeSession(), 0, server=_FakeServer(),
                             is_disconnected=_is_disc)
 
-    async def _flip():
+    async def _flip() -> None:
         await asyncio.sleep(0.1)
         state["disconnected"] = True
 
@@ -4488,15 +4593,15 @@ async def test_sse_stream_closes_on_client_disconnect():
 
 
 @pytest.mark.asyncio
-async def test_sse_stream_yields_events_before_shutdown():
+async def test_sse_stream_yields_events_before_shutdown() -> None:
     """A stream still delivers queued events, then closes on shutdown."""
     from agent_bridge.routes.sessions import _sse_event_stream
 
     class _OneShotLog:
-        def __init__(self):
+        def __init__(self) -> None:
             self._sent = False
 
-        async def wait_for_events(self, after, timeout=2.0):
+        async def wait_for_events(self, after: int, timeout: float = 2.0) -> list[Any]:
             if not self._sent:
                 self._sent = True
 
@@ -4509,26 +4614,26 @@ async def test_sse_stream_yields_events_before_shutdown():
             await asyncio.sleep(min(timeout, 0.02))
             return []
 
-        def active_tool_call(self):
+        def active_tool_call(self) -> Any:
             return None
 
     class _S:
-        def __init__(self):
+        def __init__(self) -> None:
             self.event_log = _OneShotLog()
 
     server = _FakeServer()
 
-    async def _connected():
+    async def _connected() -> bool:
         return False
 
     chunks = []
 
-    async def _collect():
+    async def _collect() -> None:
         async for c in _sse_event_stream(_S(), 0, server=server,
                                          is_disconnected=_connected):
             chunks.append(c)
 
-    async def _flip():
+    async def _flip() -> None:
         await asyncio.sleep(0.1)
         server.should_exit = True
 
@@ -4539,7 +4644,7 @@ async def test_sse_stream_yields_events_before_shutdown():
 # --------------------------------------------------------------------------
 # Explicit end/destroy reaps the host-backed child (#1786)
 # --------------------------------------------------------------------------
-def _kill_pids(pids):
+def _kill_pids(pids: Any) -> None:
     import os as _os
     import signal
     import subprocess
@@ -4555,7 +4660,7 @@ def _kill_pids(pids):
                 _os.kill(pid, signal.SIGKILL)
 
 
-async def _wait_dead(pid, timeout=5.0):
+async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
     for _ in range(int(timeout / 0.05)):
         if not osutil_pid_alive(pid):
             return True
@@ -4564,7 +4669,9 @@ async def _wait_dead(pid, timeout=5.0):
 
 
 @pytest.mark.asyncio
-async def test_end_session_reaps_host(tmp_path, monkeypatch, hosted_workspace):
+async def test_end_session_reaps_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
+) -> None:
     """end_session (the CLI `end` / DELETE) must REAP the host-backed child and
     drop the index record -- not detach-and-orphan like stop (#1786)."""
     import os
@@ -4578,7 +4685,9 @@ async def test_end_session_reaps_host(tmp_path, monkeypatch, hosted_workspace):
     agent_script.write_text(_FAKE_AGENT_SRC)
     fake_argv = [sys.executable, str(agent_script)]
 
-    async def _fake_resolve(target, *, tracker=None, session_id=""):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
         return fake_argv, str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
@@ -4608,7 +4717,9 @@ async def test_end_session_reaps_host(tmp_path, monkeypatch, hosted_workspace):
 
 
 @pytest.mark.asyncio
-async def test_reattach_reaps_orphaned_host(tmp_path, monkeypatch, hosted_workspace):
+async def test_reattach_reaps_orphaned_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
+) -> None:
     """A live host whose session is gone (row deleted / pre-#1786 orphan) is
     reaped on reattach instead of leaking forever."""
     import os
@@ -4622,7 +4733,9 @@ async def test_reattach_reaps_orphaned_host(tmp_path, monkeypatch, hosted_worksp
     agent_script.write_text(_FAKE_AGENT_SRC)
     fake_argv = [sys.executable, str(agent_script)]
 
-    async def _fake_resolve(target, *, tracker=None, session_id=""):
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
         return fake_argv, str(tmp_path), dict(os.environ)
 
     monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
@@ -4642,7 +4755,7 @@ async def test_reattach_reaps_orphaned_host(tmp_path, monkeypatch, hosted_worksp
         host_pid, child_pid = rec.host_pid, rec.child_pid
         # Simulate the pre-fix orphan: drop the session row + detach, but leave
         # the host running and its index record in place.
-        await session.client.shutdown()
+        await _present(session.client).shutdown()
         db1.delete_session(sid)
         db1.close()
         # Simulate generation 1's own /api/v1/shutdown exit-contract release
@@ -4671,7 +4784,7 @@ async def test_reattach_reaps_orphaned_host(tmp_path, monkeypatch, hosted_worksp
 # systemd --user PATH -- the Session Host must resolve against the CHILD's
 # PATH, not the host process's own PATH)
 # --------------------------------------------------------------------------
-def _make_exe(dir_path, name):
+def _make_exe(dir_path: Path, name: str) -> Path:
     # _resolve_child_exe() resolves via shutil.which(), which on Windows needs a
     # PATHEXT extension to recognize an executable (POSIX resolves the bare
     # name). Lay the file down the way the real target OS exposes `copilot` so
@@ -4686,17 +4799,19 @@ def _make_exe(dir_path, name):
     return exe
 
 
-def test_resolve_child_exe_uses_given_path(tmp_path):
+def test_resolve_child_exe_uses_given_path(tmp_path: Path) -> None:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     exe = _make_exe(bindir, "copilot")
-    out = launcher._resolve_child_exe(["copilot", "--acp"], str(bindir))
+    out = core_launcher._resolve_child_exe(["copilot", "--acp"], str(bindir))
     # normcase: shutil.which returns the PATHEXT-cased extension on Windows
     # (copilot.CMD), so compare case-insensitively; identity on POSIX.
     assert [os.path.normcase(out[0]), out[1]] == [os.path.normcase(str(exe)), "--acp"]
 
 
-def test_resolve_child_exe_ignores_host_path(tmp_path, monkeypatch):
+def test_resolve_child_exe_ignores_host_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The child PATH resolves even when the host's own PATH lacks the dir --
     the exact copilot-not-found regression on the minimal --user service PATH.
     """
@@ -4705,18 +4820,18 @@ def test_resolve_child_exe_ignores_host_path(tmp_path, monkeypatch):
     exe = _make_exe(bindir, "copilot")
     # Host process PATH deliberately excludes bindir.
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    out = launcher._resolve_child_exe(["copilot", "--stdio"], str(bindir))
+    out = core_launcher._resolve_child_exe(["copilot", "--stdio"], str(bindir))
     assert os.path.normcase(out[0]) == os.path.normcase(str(exe))
     assert out[1] == "--stdio"
 
 
-def test_resolve_child_exe_unresolvable_is_unchanged(tmp_path):
-    out = launcher._resolve_child_exe(["definitely-not-a-real-exe-xyz"], str(tmp_path))
+def test_resolve_child_exe_unresolvable_is_unchanged(tmp_path: Path) -> None:
+    out = core_launcher._resolve_child_exe(["definitely-not-a-real-exe-xyz"], str(tmp_path))
     assert out == ["definitely-not-a-real-exe-xyz"]
 
 
-def test_resolve_child_exe_empty_argv():
-    assert launcher._resolve_child_exe([], "/usr/bin") == []
+def test_resolve_child_exe_empty_argv() -> None:
+    assert core_launcher._resolve_child_exe([], "/usr/bin") == []
 
 
 # --------------------------------------------------------------------------
@@ -4728,7 +4843,7 @@ def test_resolve_child_exe_empty_argv():
 # closed"), which reliably failed reviews of PRs with large diffs.)
 # --------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_large_acp_frame_survives_relay():
+async def test_large_acp_frame_survives_relay() -> None:
     child = _FakeChild()
     host, port = await _serve(child)
     client = await SessionHostClient.connect(port=port)

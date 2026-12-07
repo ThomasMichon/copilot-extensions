@@ -1,0 +1,9 @@
+{
+  "comment": "Type-annotate the Session Host test module for the strict typecheck ratchet; no runtime change.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
