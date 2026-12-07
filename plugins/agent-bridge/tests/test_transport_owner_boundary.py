@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -24,13 +25,13 @@ PLUGIN = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
-def admitted_workspace(monkeypatch):
+def admitted_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
     """Workspace-owner contracts start after independent hosting admission."""
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
 
 
 @pytest.fixture
-def installed_owner(tmp_path, monkeypatch):
+def installed_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -45,7 +46,7 @@ def installed_owner(tmp_path, monkeypatch):
     ):
         shutil.copy2(PLUGIN / "scripts" / name, scripts)
     monkeypatch.setattr(lifecycle, "_agent_bridge_owner_root", lambda: own)
-    monkeypatch.setattr(lifecycle.shutil, "which", Mock(return_value=None))
+    monkeypatch.setattr(shutil, "which", Mock(return_value=None))
     monkeypatch.setenv("AGENT_RT_ROOT", str(own))
     peer = tmp_path / ".agent-worktrees"
     slot = peer / "versions" / "1.0.0"
@@ -87,7 +88,9 @@ def installed_owner(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [False, True])
-async def test_real_managed_launch_uses_owner_not_bridge_interpreter(installed_owner, resume):
+async def test_real_managed_launch_uses_owner_not_bridge_interpreter(
+    installed_owner: tuple[Path, Path, Path], resume: bool,
+) -> None:
     own, call_log, workspace = installed_owner
     assert importlib.util.find_spec("agent_worktrees") is None
     negative = subprocess.run(
@@ -119,7 +122,9 @@ async def test_real_managed_launch_uses_owner_not_bridge_interpreter(installed_o
 
 
 @pytest.mark.asyncio
-async def test_real_cleanup_uses_owner_and_only_exact_workspace(installed_owner):
+async def test_real_cleanup_uses_owner_and_only_exact_workspace(
+    installed_owner: tuple[Path, Path, Path],
+) -> None:
     _, call_log, _ = installed_owner
     await session_manager._cleanup_worktree(
         transport.SpawnTarget(project="project-a", worktree_id="workspace-a"), 0,
@@ -132,14 +137,16 @@ async def test_real_cleanup_uses_owner_and_only_exact_workspace(installed_owner)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refused", [False, True])
-async def test_managed_workspace_missing_or_refused_owner_never_spawns(monkeypatch, refused):
+async def test_managed_workspace_missing_or_refused_owner_never_spawns(
+    monkeypatch: pytest.MonkeyPatch, refused: bool,
+) -> None:
     prefix = Mock(
         side_effect=ContextRefused("owner provenance refused") if refused else None,
         return_value=None,
     )
     monkeypatch.setattr(transport, "_agent_worktrees_launch_prefix", prefix)
     spawn = Mock(side_effect=AssertionError("must not start a worker without its owner"))
-    monkeypatch.setattr(transport.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     with pytest.raises(RuntimeError, match="owner provenance refused|owner capability is unavailable"):
         await transport.resolve_local_launch(
             transport.SpawnTarget(project="project-a", worktree_id="workspace-a"),
@@ -148,7 +155,9 @@ async def test_managed_workspace_missing_or_refused_owner_never_spawns(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_real_codespace_singleton_spawn_and_resume_need_no_worktree_owner(tmp_path, monkeypatch):
+async def test_real_codespace_singleton_spawn_and_resume_need_no_worktree_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert importlib.util.find_spec("agent_worktrees") is None
     unavailable = Mock(side_effect=AssertionError("singleton must not ask Worktrees"))
     monkeypatch.setattr(transport, "_agent_worktrees_launch_prefix", unavailable)
@@ -178,12 +187,14 @@ async def test_real_codespace_singleton_spawn_and_resume_need_no_worktree_owner(
 
 
 @pytest.mark.asyncio
-async def test_codespace_singleton_still_refuses_provider_policy(monkeypatch):
+async def test_codespace_singleton_still_refuses_provider_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         venue_launch_policy, "codespace_launch_refusal", lambda name: "provider fence held",
     )
     child = Mock(side_effect=AssertionError("provider refusal must precede spawn"))
-    monkeypatch.setattr(transport.asyncio, "create_subprocess_exec", child)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", child)
     with pytest.raises(venue_launch_policy.LaunchRefusedError, match="provider fence held"):
         await transport.spawn(transport.SpawnTarget(
             type="command", spawn_command=["unreachable"],
@@ -194,7 +205,9 @@ async def test_codespace_singleton_still_refuses_provider_policy(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["pending", "retrying", "unused"])
-async def test_zero_turn_cleanup_crosses_actual_owner_harness(tmp_path, monkeypatch, caplog, state):
+async def test_zero_turn_cleanup_crosses_actual_owner_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, state: str,
+) -> None:
     owner_python = os.environ.get("COPILOT_EXTENSIONS_WORKTREE_OWNER_TEST_PYTHON")
     if not owner_python:
         pytest.skip("explicit independent Worktrees test interpreter required")
@@ -228,11 +241,13 @@ async def test_zero_turn_cleanup_crosses_actual_owner_harness(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_cleanup_never_retries_without_automatic_protection(monkeypatch, caplog):
+async def test_cleanup_never_retries_without_automatic_protection(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     monkeypatch.setattr(session_manager, "_agent_worktrees_launch_prefix", lambda: ["owner"])
-    calls = []
+    calls: list[tuple[Any, ...]] = []
 
-    async def reject(*args, **kwargs):
+    async def reject(*args: Any, **kwargs: Any) -> Any:
         calls.append(args)
         return type("Process", (), {
             "returncode": 2,
@@ -241,7 +256,7 @@ async def test_cleanup_never_retries_without_automatic_protection(monkeypatch, c
             ),
         })()
 
-    monkeypatch.setattr(session_manager.asyncio, "create_subprocess_exec", reject)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", reject)
     await session_manager._cleanup_worktree(
         transport.SpawnTarget(project="project-a", worktree_id="workspace-a"), 0,
     )
