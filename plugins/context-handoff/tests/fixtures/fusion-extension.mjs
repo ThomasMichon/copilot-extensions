@@ -67,6 +67,19 @@ failSend = null;
 await emit("assistant.usage", phase(960));
 assert.equal(delivered(), 2);
 
+// A tools/cwd revision bump during a failed delivery does not strand the latch.
+await newWindow();
+failSend = async () => {
+  await emit("session.tools_updated", { model: "synthetic" });
+  throw new Error("send rejected");
+};
+const beforeBump = attempts.length;
+await emit("assistant.usage", phase(950));
+assert.equal(attempts.length, beforeBump + 2);
+failSend = null;
+await emit("assistant.usage", phase(960));
+assert.equal(delivered(), 3);
+
 // A pause that lands while native observation is pending wins.
 await newWindow();
 const sessionDir = join(process.env.COPILOT_HOME, "session-state", "fusion-sid");
@@ -88,3 +101,21 @@ const beforePause = attempts.length;
 await emit("assistant.usage", phase(950));
 assert.equal(pausedDuringObservation, true);
 assert.equal(attempts.length, beforePause);
+// A pause that lands while the immediate send is pending blocks the fallback,
+// and resuming lets a later measurement nudge.
+session.rpc.tools.getCurrentMetadata = getMetadata;
+await command.handler({ args: "resume", sessionId: "fusion-sid" });
+await newWindow();
+failSend = async (message) => {
+  failSend = null;
+  assert.equal(message.mode, "immediate");
+  await command.handler({ args: "pause", sessionId: "fusion-sid" });
+  throw new Error("send rejected");
+};
+const beforeSendPause = attempts.length;
+await emit("assistant.usage", phase(950));
+assert.equal(attempts.length, beforeSendPause + 1);
+await command.handler({ args: "resume", sessionId: "fusion-sid" });
+await emit("assistant.usage", phase(960));
+assert.equal(attempts.length, beforeSendPause + 2);
+assert.equal(delivered(), 4);

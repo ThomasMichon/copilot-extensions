@@ -2146,6 +2146,9 @@ session.on("session.usage_info", async (event) => {
 // during the phase, so this is the only signal before emergency truncation.
 // Delivered in immediate mode because the phase usually runs inside one long
 // turn, where an idle-boundary nudge would arrive too late.
+// The attempt token is cleared only on a real rollover (compaction or
+// context clear), so tool/cwd revision bumps never strand the latch.
+let fusionNudgeAttempt = null;
 session.on("assistant.usage", async (event) => {
   if (event.agentId) return;
   const usage = fusionPhaseUsage(event.data);
@@ -2168,6 +2171,13 @@ session.on("assistant.usage", async (event) => {
   });
   if (!decision.nudge) return;
   state.fusionNudgeSent = true;
+  const attempt = {};
+  fusionNudgeAttempt = attempt;
+  const rearm = () => {
+    if (fusionNudgeAttempt !== attempt) return;
+    fusionNudgeAttempt = null;
+    state.fusionNudgeSent = false;
+  };
   const prompt = fusionNewContextPrompt(usage);
   const phase = describeFusionPhaseUsage(usage);
   session.log(
@@ -2180,7 +2190,12 @@ session.on("assistant.usage", async (event) => {
     return;
   } catch (error) {
     // Never carry this window's rollover instruction into a fresh window.
-    if (revision !== state.windowRevision) return;
+    if (fusionNudgeAttempt !== attempt) return;
+    // A pause or mode change while the send was pending also wins.
+    if (!fusionHandlingAllowed()) {
+      rearm();
+      return;
+    }
     session.log(
       `[Context Handoff] Immediate multi-model nudge failed (${error.message}); queueing it instead.`,
       { level: "warning" },
@@ -2188,11 +2203,12 @@ session.on("assistant.usage", async (event) => {
   }
   try {
     await session.send({ prompt, source: "system" });
+    if (fusionNudgeAttempt === attempt) fusionNudgeAttempt = null;
   } catch (error) {
     session.log(`[Context Handoff] Multi-model nudge send failed: ${error.message}`, { level: "warning" });
     // Undelivered: re-arm so a later phase measurement can retry, without
     // touching a newer window's latch.
-    if (revision === state.windowRevision) state.fusionNudgeSent = false;
+    rearm();
   }
 });
 
@@ -2236,6 +2252,7 @@ session.on("session.compaction_complete", (event) => {
     nativeDeferralNoticeShown = false;
     state.fusionPhaseUsage = null;
     state.fusionNudgeSent = false;
+    fusionNudgeAttempt = null;
     nativeObserver.invalidate();
     session.log(
       `[Context Handoff] Compaction complete. ` +
@@ -2269,6 +2286,7 @@ session.on("session.context_cleared", (event) => {
   state.lastUtilization = 0;
   state.fusionPhaseUsage = null;
   state.fusionNudgeSent = false;
+  fusionNudgeAttempt = null;
   pendingNudge = null;
   nativeObserver.invalidate();
   persistState();
