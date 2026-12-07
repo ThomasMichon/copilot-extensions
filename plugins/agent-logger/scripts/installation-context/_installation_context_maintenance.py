@@ -223,7 +223,7 @@ def enter_maintenance(
     )
     plugin_root: Path | None = None
     metadata: dict[str, Any] = {}
-    resolved_durable_home = canonical_path(durable_home or profile / ".copilot-extensions")
+    resolved_durable_home = canonical_path(_default_durable_home(durable_home, profile, environment))
     if scope == "plugin":
         if context is None or expected_marketplace_id is None or expected_plugin_id is None:
             _fail(
@@ -340,7 +340,7 @@ def release_maintenance(
         wsl_distro=wsl_distro,
     )
     plugin_root: Path | None = None
-    resolved_durable_home = canonical_path(durable_home or profile / ".copilot-extensions")
+    resolved_durable_home = canonical_path(_default_durable_home(durable_home, profile, environment))
     if scope == "plugin":
         if context is None or expected_marketplace_id is None or expected_plugin_id is None:
             _fail(
@@ -599,7 +599,7 @@ def recheck_loop_governance(
     now = _coerce_current_time(current_time)
     current_host = host or socket.gethostname()
     liveness = pid_is_live or _pid_is_live
-    durable = canonical_path(durable_home or profile / ".copilot-extensions")
+    durable = canonical_path(_default_durable_home(durable_home, profile, environment))
     validated = validate_context_receipt(
         context,
         durable,

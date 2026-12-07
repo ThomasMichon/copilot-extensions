@@ -451,7 +451,8 @@ function Invoke-RecoveryLaunch {
         $candidates += $env:AGENT_WORKTREES_LAUNCH_RECOVERY_ANCHOR
     }
     if ($script:LaunchProject -and -not $env:COPILOT_EXTENSIONS_CONTEXT) {
-        $cfgPath = Join-Path $env:USERPROFILE ".$($script:LaunchProject)\config.yaml"
+        $cfgHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }
+        $cfgPath = Join-Path $cfgHome ".$($script:LaunchProject)\config.yaml"
         if (Test-Path $cfgPath) {
             $anchorLine = Select-String -Path $cfgPath -Pattern '^\s+anchor:\s+(.+)$' | Select-Object -First 1
             if ($anchorLine) {
@@ -519,7 +520,8 @@ if ($env:COPILOT_EXTENSIONS_CONTEXT) {
     # already honors (see below); defaulting here too keeps this pre-check
     # (which locates resolve-runtime.ps1 itself) consistent with it, rather
     # than hardcoding the legacy path regardless of an active override.
-    $RuntimeDir = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Join-Path $env:USERPROFILE '.agent-worktrees' }
+    $agentHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }
+    $RuntimeDir = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Join-Path $agentHome '.agent-worktrees' }
 }
 $AwPy = $null
 $runtimeResolver = Join-Path $RuntimeDir 'bin\resolve-runtime.ps1'

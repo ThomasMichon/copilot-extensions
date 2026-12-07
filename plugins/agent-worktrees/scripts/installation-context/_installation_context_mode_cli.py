@@ -78,7 +78,7 @@ def resolve_installation_mode(
         "legacy probe",
     )
     resolved_durable_home = canonical_path(
-        durable_home or profile / ".copilot-extensions"
+        _default_durable_home(durable_home, profile, environment)
     )
     trusted_plugin_id = _trusted_plugin_id(
         plugin_id=plugin_id,
@@ -760,7 +760,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _fail("validate requires --context or COPILOT_EXTENSIONS_CONTEXT.")
             result = validate_context_receipt(
                 pointer,
-                arguments.durable_home or Path.home() / ".copilot-extensions",
+                _default_durable_home(arguments.durable_home, Path.home()),
                 expected_marketplace_id=arguments.expected_marketplace_id,
                 expected_plugin_id=arguments.expected_plugin_id,
                 expected_payload_root=(
@@ -837,7 +837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 validated = validate_context_receipt(
                     arguments.context,
-                    arguments.durable_home or profile / ".copilot-extensions",
+                    _default_durable_home(arguments.durable_home, profile),
                     expected_marketplace_id=arguments.expected_marketplace_id,
                     expected_plugin_id=arguments.expected_plugin_id,
                     environment={},

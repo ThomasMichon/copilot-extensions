@@ -328,7 +328,8 @@ run_recovery() {
         CANDIDATES+=("$AGENT_WORKTREES_LAUNCH_RECOVERY_ANCHOR")
     fi
     if [[ -n "$LAUNCH_PROJECT" && -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
-        CONFIG="$HOME/.$LAUNCH_PROJECT/config.yaml"
+        case "${AGENT_HOME:-}" in /*) _CFG_HOME="$AGENT_HOME" ;; *) _CFG_HOME="$HOME" ;; esac
+        CONFIG="$_CFG_HOME/.$LAUNCH_PROJECT/config.yaml"
         if [[ -f "$CONFIG" ]]; then
             CONFIG_ANCHOR=$(sed -nE 's/^[[:space:]]+anchor:[[:space:]]+["'"'"']?([^"'"'"']+)["'"'"']?[[:space:]]*$/\1/p' "$CONFIG" | head -n 1)
             [[ -n "$CONFIG_ANCHOR" ]] && CANDIDATES+=("$CONFIG_ANCHOR")
@@ -371,7 +372,8 @@ else
     # specific install-folder override every plugin's own resolve-runtime.sh
     # already honors (see below); default here too so this pre-check (which
     # locates resolve-runtime.sh itself) stays consistent with it.
-    RUNTIME_DIR="${AGENT_RT_ROOT:-$HOME/.agent-worktrees}"
+    case "${AGENT_HOME:-}" in /*) _AGENT_HOME="$AGENT_HOME" ;; *) _AGENT_HOME="$HOME" ;; esac
+    RUNTIME_DIR="${AGENT_RT_ROOT:-$_AGENT_HOME/.agent-worktrees}"
 fi
 AW_PY=""
 if [[ -f "$RUNTIME_DIR/bin/resolve-runtime.sh" ]]; then
@@ -1204,7 +1206,7 @@ print(str(leg.get('state', '')) if isinstance(leg, dict) and leg.get('provider')
         # global ~/.tmux.conf; instead we stamp these onto each session we
         # create/join, scoped to that session (`tmux set -t`, no -g), leaving
         # your personal config and any ad-hoc tmux sessions untouched.
-        _AW_SESSION_OPTS="$HOME/.agent-worktrees/bin/session-options.sh"
+        _AW_SESSION_OPTS="${RUNTIME_DIR:-$HOME/.agent-worktrees}/bin/session-options.sh"
         if [[ -r "$_AW_SESSION_OPTS" ]]; then
             # shellcheck source=/dev/null
             source "$_AW_SESSION_OPTS"
