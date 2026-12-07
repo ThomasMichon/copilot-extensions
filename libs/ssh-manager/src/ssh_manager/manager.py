@@ -682,6 +682,7 @@ class ConnectionManager:
         *,
         port_forwards: Sequence[str] = (),
         cwd: str | os.PathLike[str] | None = None,
+        broker_python: str | None = None,
     ) -> tuple[list[str], dict[str, str] | None]:
         """Argv and env for a self-contained stdio SSH client owned elsewhere.
 
@@ -713,10 +714,14 @@ class ConnectionManager:
         ControlMaster that :meth:`disconnect_all` closes. A ``ProxyCommand``
         body is not parsed (see :mod:`ssh_manager.self_contained_launch`). On
         Windows a route through a ``ProxyCommand`` or ``ProxyJump`` needs a
-        proxy broker owned by the launching process, which this command
-        cannot provide, so it raises
+        proxy broker owned by the launching process. With ``broker_python``
+        (an interpreter that can import ``ssh_manager``) the command runs the
+        brokered helper (:mod:`ssh_manager.brokered_launch`), which launches
+        the verified client behind a broker it owns for the client's
+        lifetime; without it such a route raises
         :class:`~ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError`
-        (a ``ValueError``); ``proxy_command="none"`` disables a profile route.
+        (a ``ValueError``). ``proxy_command="none"`` disables a profile route,
+        and ``broker_python`` is ignored for any route that needs no broker.
         The final command line is checked against the configuration OpenSSH
         resolves for it (``ssh -G``): missing requested forwards,
         multiplexing, or a launch that cannot be prepared or resolved raises
@@ -753,6 +758,7 @@ class ConnectionManager:
         return await self_contained_launch(
             host, args, config, info.env, port_forwards,
             socket_dir=self._platform.socket_dir, cwd=cwd,
+            broker_python=broker_python,
         )
 
     async def close_stdio_channel(

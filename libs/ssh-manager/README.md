@@ -196,9 +196,11 @@ directory.
 On Windows, a `ProxyCommand` or `ProxyJump` must run behind a loopback proxy
 broker owned by the process that launches the SSH client, never as a program
 OpenSSH starts itself (see `create_ssh_subprocess`). A self-contained client is
-spawned by another owner that hosts no such broker, so a Windows route whose
-effective configuration selects a `ProxyCommand` or `ProxyJump` raises
-`ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError` (a
+spawned by another owner that hosts no such broker. Given `broker_python`, a
+Windows route whose effective configuration selects a `ProxyCommand` or
+`ProxyJump` returns the brokered helper's command line instead (see
+[Windows proxy lifecycle](#windows-proxy-lifecycle)); without it such a route
+raises `ssh_manager.self_contained_launch.ProxiedRouteUnsupportedError` (a
 `ValueError`). On every platform an explicit programmatic `proxy_command` is
 passed to OpenSSH ahead of the configuration, unless `extra_options` selects a
 `ProxyCommand` or `ProxyJump`; `none` therefore disables a route the profile
@@ -399,6 +401,26 @@ Renamed or relocated physical GUI targets are accepted based on that selection
 intent, not a filename check; an unavailable GUI interpreter is refused rather
 than substituting the ordinary console fallback.
 POSIX transports retain native ProxyCommand execution.
+
+A self-contained client (`direct_stdio_command`) is spawned by an owner that
+hosts no broker. On Windows, passing `broker_python` -- an interpreter that can
+import `ssh_manager` -- makes a proxied route return
+`<python> -P -m ssh_manager.brokered_launch <spec>`
+(`ssh_manager.brokered_launch.brokered_command`). That helper launches the
+verified client through `create_ssh_subprocess` with its own stdin, stdout
+and stderr, so the broker lives in the helper for exactly the client's
+lifetime and the owner exchanges bytes with it as with `ssh`. The helper never
+writes to stdout and exits with the client's status (`128 + N` for a signal);
+a malformed spec exits 2 and a launch failure 255, each with a value-free
+message on stderr. On cancellation, or a POSIX SIGTERM, SIGINT or SIGHUP, it
+stops the client's process tree and closes the broker first. On Windows the
+client and broker children run in kill-on-close Jobs the helper holds, so
+ending the helper ends them; closing the client's stdin ends the session
+gracefully. The spec carries only the argv and routing fields: no
+environment (the helper and its children inherit the owner's) and no broker
+capability, which the helper generates. Spawn the helper in the launch's
+working directory with its returned environment. Its command line must fit
+the Windows limit, or `brokered_command` raises `ValueError`.
 
 The opt-in actual-client visibility and retirement lane is documented in
 [the testing guide](../../TESTING.md#optional-owned-windows-jump-probes).
