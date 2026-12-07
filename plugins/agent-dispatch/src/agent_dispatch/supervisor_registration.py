@@ -657,3 +657,5 @@ class ReconcileSummary:
     backing_off: list[str] = field(default_factory=list)
     #: Units retained after exhausting their restart budget.
     dead: list[str] = field(default_factory=list)
+    #: Latest supervisor progress frame for the runtime-status publisher.
+    progress: dict[str, Any] = field(default_factory=dict)
