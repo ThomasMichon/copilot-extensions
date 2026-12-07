@@ -2,8 +2,8 @@ name: Historical cleanup native acceptance
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["pr/**"]
+  pull_request:
+    branches: [dev]
     paths:
       - ".github/workflows/historical-cleanup-native-acceptance.yml"
       - "plugins/agent-worktrees/src/agent_worktrees/historical_daemons*.py"
@@ -20,8 +20,8 @@ on:
       - "worktree-manager/tests/native/test_historical_index_registration_native.py"
 
 concurrency:
-  group: historical-cleanup-native-acceptance-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: historical-cleanup-native-acceptance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -40,13 +40,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
       - name: Prove selected legacy drain and original native exit
         env:
           AGENT_WORKTREES_NATIVE_RECOVERY: "1"
@@ -65,13 +67,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
       - name: Prove selected legacy drain and original native exit
         env:
           AGENT_WORKTREES_NATIVE_RECOVERY: "1"
@@ -90,13 +94,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
       - name: Qualify native files and selected component adapters
         env:
           TEMP: ${{ runner.temp }}

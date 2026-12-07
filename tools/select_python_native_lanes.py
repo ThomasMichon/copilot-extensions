@@ -75,9 +75,33 @@ _PAYLOAD_TEST_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-# Release metadata paths that accompany normal plugin PRs and do not affect
-# native Python selection on their own.
-_IGNORED_METADATA_PREFIXES: tuple[str, ...] = (".changefiles/",)
+# Non-executable repository metadata and documentation paths that frequently
+# accompany normal single-plugin PRs and do not affect native Python selection.
+_IGNORED_METADATA_PREFIXES: tuple[str, ...] = (
+    ".changefiles/",
+    "docs/",
+    "efforts/",
+    "visions/",
+)
+
+_IGNORED_METADATA_PATHS: frozenset[str] = frozenset({
+    "tools/module-size-baseline.json",
+    "tools/periodic-integration-inventory.json",
+    "tools/promotion-unit-manifest.json",
+    "tools/typecheck-projects.json",
+})
+
+_WORKFLOW_PATH = ".github/workflows/python-selection-native.yml"
+
+
+def _is_ignored_metadata(path: str) -> bool:
+    if path.startswith(_IGNORED_METADATA_PREFIXES):
+        return True
+    if path in _IGNORED_METADATA_PATHS:
+        return True
+    if path.startswith(".github/workflows/") and path != _WORKFLOW_PATH:
+        return True
+    return False
 
 # Shared multi-plugin test files that exercise cross-lane behavior and must
 # fail closed to all lanes even when their filename starts with a plugin prefix.
@@ -107,7 +131,7 @@ def classify_paths(changed_paths: Sequence[str], *, trigger_paths: Sequence[str]
         raw.replace("\\", "/").strip()
         for raw in changed_paths
         if raw.replace("\\", "/").strip()
-        and not raw.replace("\\", "/").strip().startswith(_IGNORED_METADATA_PREFIXES)
+        and not _is_ignored_metadata(raw.replace("\\", "/").strip())
     ]
     if not effective:
         selected["all"] = True

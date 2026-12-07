@@ -82,6 +82,55 @@ def test_plugin_change_with_changefile_stays_scoped() -> None:
     assert all(result[name] is False for name in lanes.SUBSYSTEMS if name != "ssh")
 
 
+def test_plugin_change_with_inert_metadata_docs_or_other_workflow_stays_scoped() -> None:
+    vault = lanes.classify_paths([
+        "plugins/agent-vault/scripts/install.sh",
+        ".changefiles/20261206-vault-fix.json",
+        ".github/workflows/vault-generation-management.yml",
+        "tools/promotion-unit-manifest.json",
+        "tools/typecheck-projects.json",
+        "docs/pipelines.md",
+    ])
+    assert vault["all"] is False
+    assert vault["vault"] is True
+    assert vault["command_bootstrap"] is True
+    assert all(
+        vault[name] is False
+        for name in lanes.SUBSYSTEMS
+        if name not in ("vault", "command_bootstrap")
+    )
+
+    dispatch = lanes.classify_paths([
+        "plugins/agent-dispatch/scripts/install.ps1",
+        "tools/module-size-baseline.json",
+        "tools/promotion-unit-manifest.json",
+        "efforts/active/sample/README.md",
+        "visions/sample/README.md",
+    ])
+    assert dispatch["all"] is False
+    assert dispatch["dispatch"] is True
+    assert dispatch["command_bootstrap"] is True
+    assert all(
+        dispatch[name] is False
+        for name in lanes.SUBSYSTEMS
+        if name not in ("dispatch", "command_bootstrap")
+    )
+
+
+def test_github_actions_and_own_workflow_still_fail_closed() -> None:
+    for path in (
+        ".github/workflows/python-selection-native.yml",
+        ".github/actions/pin-uv-python/action.yml",
+        "tools/select_python_native_lanes.py",
+    ):
+        result = lanes.classify_paths([
+            "plugins/agent-vault/scripts/install.sh",
+            path,
+        ])
+        assert result["all"] is True, path
+        assert all(result[name] is True for name in lanes.SUBSYSTEMS), path
+
+
 def test_shared_cross_lane_test_files_fail_closed_to_all() -> None:
     for path in (
         "libs/payload-invocation/tests/test_bridge_service_source.py",
@@ -96,7 +145,11 @@ def test_shared_cross_lane_test_files_fail_closed_to_all() -> None:
 
 
 def test_empty_diff_fails_closed_to_all() -> None:
-    for paths in ([], [".changefiles/20261206-only.json"]):
+    for paths in (
+        [],
+        [".changefiles/20261206-only.json"],
+        ["tools/promotion-unit-manifest.json", ".github/workflows/ci.yml", "docs/pipelines.md"],
+    ):
         result = lanes.classify_paths(paths)
         assert result["all"] is True
         assert all(result[name] is True for name in lanes.SUBSYSTEMS)

@@ -2,8 +2,8 @@ name: MCP owner exec source controls
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["pr/**"]
+  pull_request:
+    branches: [dev]
     paths:
       - ".github/workflows/mcp-owner-exec.yml"
       - "libs/agent-procutil/src/agent_procutil/__init__.py"
@@ -79,8 +79,8 @@ on:
       - "plugins/agent-mcp/tests/native/generation_headed_transport.py"
 
 concurrency:
-  group: mcp-owner-exec-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: mcp-owner-exec-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -92,12 +92,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
       - name: Preserve headed defaults, auth custody and receiving closure
         run: >-
           python tools/run-plugin-tests.py agent-remote-driver
@@ -213,12 +215,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          enable-cache: true
       - name: Preserve headed defaults, auth custody and receiving closure
         run: >-
           python tools/run-plugin-tests.py agent-remote-driver

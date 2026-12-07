@@ -26,7 +26,10 @@ spawn path (that is Phase 2's reattach work). It ships tested and dormant.
 
 from __future__ import annotations
 
-from .protocol import (
+# ``protocol`` is a ``sys.modules`` alias of the canonical driver module, which
+# static checkers cannot follow; import the names from their real home and keep
+# the alias loaded so ``agent_bridge.session_host.protocol`` stays importable.
+from agent_remote_driver.session_host.protocol import (
     MsgType,
     ProtocolError,
     pack_frame,
@@ -38,6 +41,8 @@ from .protocol import (
     unpack_u64,
     write_message,
 )
+
+from . import protocol as protocol  # noqa: F401 -- eager compatibility alias
 
 __all__ = [
     "MsgType",
