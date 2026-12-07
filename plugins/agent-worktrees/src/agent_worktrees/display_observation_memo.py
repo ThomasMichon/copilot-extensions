@@ -175,7 +175,7 @@ class _Entry:
     value: Any
     stored_at: float
     verified_at: float
-    provisional_max_age: float | None = None
+    provisional_ttl: float | None = None
 
 
 _SCOPE: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar(
@@ -379,9 +379,7 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
         ):
             _store(
                 memo_key, before, dataclasses.replace(info),
-                provisional_max_age=None if verdict.reusable else _provisional_max_age(
-                    selected, verdict.provisional_ttl,
-                ),
+                provisional_ttl=None if verdict.reusable else verdict.provisional_ttl,
             )
         return info
 
@@ -394,6 +392,7 @@ def _provisional_max_age(tier: Tier, provisional_ttl: float | None) -> float | N
     The fallback must survive at least the tier's dirty-recheck window.
     Otherwise a roster pass longer than the probe backoff expires every
     fallback before the next pass, and each pass repeats its slow probes.
+    Lookups apply the current tier, so a tier change rebounds the entry.
     """
     if provisional_ttl is None:
         return None
@@ -455,8 +454,9 @@ def _lookup(
         if entry is None:
             return None
         effective_max = tier.max_age if max_age is None else max_age
-        if entry.provisional_max_age is not None:
-            effective_max = min(effective_max, entry.provisional_max_age)
+        provisional_max_age = _provisional_max_age(tier, entry.provisional_ttl)
+        if provisional_max_age is not None:
+            effective_max = min(effective_max, provisional_max_age)
         if now - entry.stored_at >= effective_max:
             del _entries[memo_key]
             return None
@@ -480,11 +480,11 @@ def _lookup(
 
 def _store(
     memo_key: tuple[Any, ...], stamp: _Stamp, value: Any,
-    *, provisional_max_age: float | None = None,
+    *, provisional_ttl: float | None = None,
 ) -> None:
     now = _clock()
     with _lock:
-        _entries[memo_key] = _Entry(stamp, value, now, now, provisional_max_age=provisional_max_age)
+        _entries[memo_key] = _Entry(stamp, value, now, now, provisional_ttl=provisional_ttl)
         _entries.move_to_end(memo_key)
         while len(_entries) > MAX_ENTRIES:
             _entries.popitem(last=False)

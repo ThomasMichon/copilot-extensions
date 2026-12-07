@@ -612,12 +612,12 @@ def test_provisional_fallback_outlives_cherry_backoff_until_the_tier_dirty_windo
     clock.now += memo.DORMANT.dirty_ttl - backoff - 1
     assert "merge-base" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
 
-    # A hot record keeps the shorter cherry backoff bound.
-    memo.clear()
-    git_classification_memo.clear()
-    assert _classify(worktree, tier=memo.HOT).state == WorktreeState.WIP
+    # Expiry follows the tier of each lookup, not the tier at store time.
     clock.now += backoff
     assert "merge-base" in _calls(fake, lambda: _classify(worktree, tier=memo.HOT))
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.HOT)) == []
+    clock.now += backoff + 1
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
 
 
 def _counted_packed_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
