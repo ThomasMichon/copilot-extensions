@@ -339,15 +339,65 @@ def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) 
     return missing
 
 
-def producer_environment(environ: Mapping[str, str], work: Path, *, cold_cache: bool) -> dict[str, str]:
+def _metadata_runner() -> Callable[..., Any]:
+    from agent_procutil.owned_process import OwnedExecutionBudget, run_caller_owned
+
+    def run(argv: list[str], **options: Any) -> Any:
+        return run_caller_owned(argv, **options, budget=OwnedExecutionBudget.from_timeout(20, cleanup_reserve=5))
+
+    return run
+
+
+def uv_cache_directory(
+    uv: str, environ: Mapping[str, str], cwd: Path, *, run_metadata: Callable[..., Any],
+) -> str:
+    """The cache directory uv resolves for ``environ`` and ``cwd`` (environment, then configuration)."""
+    import installer_dependency_policy as dependencies
+
+    result = run_metadata(
+        [dependencies._select_uv_executable(uv), "cache", "dir"], env=dict(environ), cwd=cwd,
+        timeout=15, capture=True, binary=True, input_text=None,
+        max_stdout_bytes=32768, max_stderr_bytes=16384,
+    )
+    value = result.stdout.decode("utf-8", "replace").strip() if result.returncode == 0 else ""
+    if not value or "\n" in value or not Path(value).is_absolute():
+        raise RuntimeError("uv did not report one absolute cache directory")
+    return value
+
+
+def producer_environment(
+    environ: Mapping[str, str], work: Path, *, cold_cache: bool, cwd: Path,
+    run_metadata: Callable[..., Any] | None = None,
+) -> dict[str, str]:
+    """The producer's environment: feed configuration, auth and Git/gh identity kept, state private.
+
+    Producer-owned state (the governed-feed provenance key, uv's default Windows cache) lives
+    under ``LOCALAPPDATA``/``XDG_STATE_HOME``, so both move into the work root. uv's auth
+    directory, the netrc location and the uv cache are first captured from the original
+    environment and pinned, so moving those roots neither drops credentials nor warms a
+    second cache. ``HOME``/``APPDATA``/``XDG_CONFIG_HOME`` stay real: gh and Git read their
+    configuration there, and the isolation guard watches what they could write.
+    """
+    from plugin_test_environment import capture_preparation_auth, capture_preparation_netrc
+
+    run_metadata = run_metadata or _metadata_runner()
+    uv = shutil.which("uv", path=environ.get("PATH")) or "uv"
+    pinned = capture_preparation_auth(uv, environ, cwd, run_metadata=run_metadata)
+    pinned.update(capture_preparation_netrc(environ))
+    pinned["UV_CACHE_DIR"] = (
+        str(work / "uv-cache") if cold_cache else uv_cache_directory(uv, environ, cwd, run_metadata=run_metadata)
+    )
     temporary = work / "tmp"
     temporary.mkdir(parents=True, exist_ok=True)
     env = repository_neutral(environ)
+    env.update(pinned)
     env.update({name: str(temporary) for name in ("TMP", "TEMP", "TMPDIR")})
+    for name in ("LOCALAPPDATA", "XDG_STATE_HOME"):
+        state = work / "state" / name.lower()
+        state.mkdir(parents=True, exist_ok=True)
+        env[name] = str(state)
     # Keep uv from writing interpreter shims or registry entries into the real profile.
     env.update({"UV_PYTHON_INSTALL_BIN": "0", "UV_PYTHON_INSTALL_REGISTRY": "0"})
-    if cold_cache:
-        env["UV_CACHE_DIR"] = str(work / "uv-cache")
     return env
 
 
@@ -358,7 +408,7 @@ def produce(
     """Compose the frozen candidate through the promotion producer, from the private clone."""
     from agent_procutil.owned_process import run_owned
 
-    env = producer_environment(environ, work, cold_cache=cold_cache)
+    env = producer_environment(environ, work, cold_cache=cold_cache, cwd=clone)
     argv = [
         sys.executable, "-I", "-B", "-c", _BOOT, str(clone / "tools" / "bootstrap_manager_release.py"),
         "--checkout", str(clone), "--commit", seeds.commit, "--repository", REPOSITORY,
@@ -387,7 +437,10 @@ def produce(
 
 
 def bootstrap_paths(repo: Path = REPO) -> None:
-    roots = [repo / "worktree-manager" / "src", *sorted((repo / "libs").glob("*/src")), repo / "tools"]
+    roots = [
+        repo / "worktree-manager" / "src", *sorted((repo / "libs").glob("*/src")),
+        repo / "libs" / "installer-engine", repo / "tools",
+    ]
     for path in reversed(roots):
         if str(path) not in sys.path:
             sys.path.insert(0, str(path))

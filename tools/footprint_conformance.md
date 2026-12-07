@@ -57,7 +57,12 @@ native-cleanup -> residual -> service-survival -> isolation-guard`.
   inherited repository selectors (`GIT_DIR`, `GIT_WORK_TREE`,
   `GIT_INDEX_FILE`, ...) removed through worktree-manager's
   `checkout_environment`, so a caller's hook or worktree environment cannot
-  redirect them; credential configuration is kept.
+  redirect them; credential configuration is kept. The producer's state roots
+  (`LOCALAPPDATA`, `XDG_STATE_HOME`) and temporary directories move into the
+  work root; uv's auth directory, the netrc location and the uv cache are
+  captured from the original environment first (through
+  `plugin_test_environment`'s capture helpers and `uv cache dir`) and pinned,
+  so feed authentication and a warm cache survive the move.
 - `plan` projects the prepared footprint onto the selected applications and
   their declared IPC dependencies. Dependencies composed only for resolution
   are not installed: some applications share one install root by design, and
@@ -109,10 +114,15 @@ layers four protections.
    definition (actions, triggers, principal, settings including `Enabled`,
    working directory; from `schtasks /query /xml`, without run-time state) and
    the HKCU `Run`, `RunOnce` and `Environment` keys; elsewhere the user
-   crontab, systemd user units and autostart entries.
+   crontab, systemd user units and autostart entries; and the producer's
+   per-user state directory (`copilot-extensions/build-python-artifacts` under
+   `LOCALAPPDATA` or `XDG_STATE_HOME`).
    Afterwards any difference fails the run, and a tolerated difference still
-   fails when it names the run's work root. An unreadable surface is an error,
-   never treated as clean.
+   fails when it names the run's work root (daemon-instance records are
+   judged by their decoded field values, not their base64 encoding). An
+   unreadable surface, an interrupted registry enumeration or a changed file
+   that cannot be read is an error, never treated as clean; only a file
+   removed since the snapshot is skipped.
 2. **Fixture-private routing.** Inherited routing overrides
    (`WORKTREE_MANAGER_ROOT`, `AGENT_DISPATCH_*`, ...) are removed. For
    applications with proved root-relative routing (`worktree-manager`,

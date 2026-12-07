@@ -1,12 +1,14 @@
 """Footprint conformance harness: isolation guard, selection and verdict logic (fakes, throwaway git repos)."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -290,9 +292,140 @@ def test_git_and_the_producer_ignore_inherited_repository_selectors(
 
     assert conformance.git(clone, "rev-parse", "HEAD") == commit
     assert not stray.exists()
-    env = conformance.producer_environment(os.environ, work, cold_cache=False)
+    env = conformance.producer_environment(
+        {key: value for key, value in os.environ.items() if key.upper() != "UV_CREDENTIALS_DIR"},
+        work, cold_cache=True, cwd=clone, run_metadata=_fake_uv(monkeypatch, tmp_path)[0],
+    )
     assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} & {name.upper() for name in env}
     assert env["GIT_CONFIG_COUNT"] == "0" and Path(env["TEMP"]) == work / "tmp"
+
+
+def _fake_uv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> tuple[Callable[..., subprocess.CompletedProcess[bytes]], list[tuple[str, str | None]]]:
+    """uv metadata answering ``auth dir``/``cache dir`` and recording the state root each call saw."""
+    conformance.bootstrap_paths()
+    dependencies = pytest.importorskip("installer_dependency_policy")
+    monkeypatch.setattr(dependencies, "_select_uv_executable", lambda uv: uv)
+    answers = {"auth": tmp_path / "roaming" / "uv" / "credentials", "cache": tmp_path / "local" / "uv" / "cache"}
+    calls: list[tuple[str, str | None]] = []
+
+    def run(argv: list[str], **options: Any) -> subprocess.CompletedProcess[bytes]:
+        calls.append((argv[1], options["env"].get("LOCALAPPDATA")))
+        return subprocess.CompletedProcess(argv, 0, f"{answers[argv[1]]}\n".encode(), b"")
+
+    return run, calls
+
+
+def test_the_producer_keeps_feed_auth_and_cache_but_moves_its_state_out_of_the_real_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_metadata, calls = _fake_uv(monkeypatch, tmp_path)
+    home, real_local, real_state, work = (tmp_path / name for name in ("home", "local", "state", "work"))
+    environ = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {"UV_CACHE_DIR", "UV_CREDENTIALS_DIR", "NETRC"}
+    }
+    environ.update({
+        "HOME": str(home), "USERPROFILE": str(home), "LOCALAPPDATA": str(real_local),
+        "XDG_STATE_HOME": str(real_state), "UV_DEFAULT_INDEX": "https://feed.example.invalid/simple",
+    })
+
+    env = conformance.producer_environment(environ, work, cold_cache=False, cwd=tmp_path, run_metadata=run_metadata)
+
+    assert calls == [("auth", str(real_local)), ("cache", str(real_local))]  # captured before the move
+    assert env["UV_CREDENTIALS_DIR"] == str((tmp_path / "roaming" / "uv" / "credentials").resolve())
+    assert env["NETRC"] == str((home / ".netrc").resolve())
+    assert env["UV_CACHE_DIR"] == str(tmp_path / "local" / "uv" / "cache")
+    assert env["UV_DEFAULT_INDEX"] == environ["UV_DEFAULT_INDEX"] and env["HOME"] == str(home)
+    import governed_feed_trust
+
+    for name in ("LOCALAPPDATA", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, env[name])
+    assert governed_feed_trust._provenance_key_dir().is_relative_to(work)
+    cold = conformance.producer_environment(environ, work, cold_cache=True, cwd=tmp_path, run_metadata=run_metadata)
+    assert cold["UV_CACHE_DIR"] == str(work / "uv-cache") and [call[0] for call in calls[2:]] == ["auth"]
+
+    profile = guard.RealProfile(home=home, daemon_registry=tmp_path / "registry", environment=environ)
+    isolation = guard.IsolationGuard(profile, providers={"producer-state": profile.providers()["producer-state"]})
+    isolation.start()
+    key = profile.state_root / "copilot-extensions" / "build-python-artifacts" / "provenance-key"
+    key.parent.mkdir(parents=True)
+    key.write_bytes(b"k" * 32)
+    result = isolation.finish(allow=[], isolation_root=work)
+    assert [change.label for change in result.violations] == ["producer-state/provenance-key"]
+
+
+class _RegistryError(OSError):
+    def __init__(self, code: int) -> None:
+        super().__init__(f"registry error {code}")
+        self.winerror = code
+
+
+def test_registry_enumeration_stops_only_at_its_end_and_never_passes_a_partial_read() -> None:
+    def registry(failure: int) -> SimpleNamespace:
+        class Key:
+            def __enter__(self) -> Key:
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        def enum_value(key: Key, index: int) -> tuple[str, str, int]:
+            if index == 0:
+                return ("Agent", "agent.exe", 1)
+            raise _RegistryError(failure)
+
+        return SimpleNamespace(
+            HKEY_CURRENT_USER=0, KEY_READ=0, OpenKey=lambda *args: Key(), EnumValue=enum_value,
+        )
+
+    assert guard.registry_values(["Run"], registry=registry(259)) == {"Run\\Agent": "1:'agent.exe'"}
+    with pytest.raises(_RegistryError):
+        guard.registry_values(["Run"], registry=registry(5))
+
+
+def test_an_unreadable_changed_file_fails_the_guard_but_a_vanished_one_is_tolerated(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    (home / ".copilot-extensions" / "logs" / "unreadable").mkdir(parents=True)
+    read = guard.file_reader(guard.RealProfile(home=home, daemon_registry=tmp_path / "registry", environment={}))
+    unreadable = guard.Change("copilot-extensions", "logs/unreadable", "changed")
+    vanished = guard.Change("copilot-extensions", "logs/rotated.log", "added")
+
+    result = guard.evaluate(
+        [unreadable, vanished], allow=["copilot-extensions/logs/*"], isolation_root=tmp_path / "run",
+        read_file=read,
+    )
+
+    assert not result.ok and result.violations == [unreadable] and result.tolerated == [vanished]
+    assert len(result.errors) == 1 and result.errors[0].startswith("copilot-extensions/logs/unreadable:")
+
+
+def test_daemon_instance_records_are_attributed_by_their_decoded_fields(tmp_path: Path) -> None:
+    conformance.bootstrap_paths()
+    records = pytest.importorskip("agent_procutil._daemon_instance_io")
+    registry, run = tmp_path / "registry", tmp_path / "run"
+    registry.mkdir()
+
+    def write(instance: str, runtime_root: Path) -> guard.Change:
+        records.write_record(
+            registry / f"{instance}.instance",
+            {"schema": "2", "instance_id": instance, "runtime_root": str(runtime_root)},
+            plain=os.lstat, maximum=65536,
+            open_private=lambda path, flags, mode: os.open(path, flags | getattr(os, "O_BINARY", 0), mode),
+        )
+        return guard.Change("daemon-registry", f"{instance}.instance", "added")
+
+    escaped, unrelated = write("escaped", run / "f" / "runtime"), write("other", tmp_path / "elsewhere")
+    raw = (registry / "escaped.instance").read_text(encoding="utf-8")
+    assert not any(needle in raw.casefold() for needle in guard.root_needles(run))  # only encoded on disk
+
+    result = guard.evaluate(
+        [escaped, unrelated], allow=["daemon-registry/*"], isolation_root=run,
+        read_file=guard.file_reader(guard.RealProfile(home=tmp_path / "home", daemon_registry=registry, environment={})),
+    )
+
+    assert result.violations == [escaped] and result.tolerated == [unrelated] and result.ok is False
 
 
 @pytest.mark.parametrize(("name", "declaration", "kind"), [

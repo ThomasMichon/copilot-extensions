@@ -9,6 +9,8 @@ instead of silently mutating the operator's machine.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 import fnmatch
@@ -20,11 +22,13 @@ import socket
 import subprocess
 import sys
 import time
+from typing import Any
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 Snapshot = dict[str, dict[str, str]]
 Provider = Callable[[], dict[str, str]]
 _CONTENT_LIMIT = 4 << 20
+_ERROR_NO_MORE_ITEMS = 259
 
 
 @dataclass(frozen=True)
@@ -149,24 +153,28 @@ def scheduled_tasks(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return task_definitions(run_text(["schtasks", "/query", "/xml", "ONE"], env=env))
 
 
-def registry_values(subkeys: Iterable[str]) -> dict[str, str]:
+def registry_values(subkeys: Iterable[str], *, registry: Any = None) -> dict[str, str]:
     values: dict[str, str] = {}
-    if sys.platform != "win32":
-        return values
-    import winreg
+    if registry is None:
+        if sys.platform != "win32":
+            return values
+        import winreg
 
+        registry = winreg
     for subkey in subkeys:
         try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ)
+            key = registry.OpenKey(registry.HKEY_CURRENT_USER, subkey, 0, registry.KEY_READ)
         except FileNotFoundError:
             continue
         with key:
             index = 0
             while True:
                 try:
-                    name, value, value_type = winreg.EnumValue(key, index)
-                except OSError:
-                    break
+                    name, value, value_type = registry.EnumValue(key, index)
+                except OSError as error:
+                    if getattr(error, "winerror", None) == _ERROR_NO_MORE_ITEMS:
+                        break
+                    raise  # a partial enumeration must not pass as a complete snapshot
                 values[f"{subkey}\\{name}"] = f"{value_type}:{value!r}"
                 index += 1
     return values
@@ -207,6 +215,13 @@ class RealProfile:
             registry = home / ".local" / "state" / "copilot-extensions" / "daemon-instances"
         return cls(home=home, daemon_registry=registry, environment=environ)
 
+    @property
+    def state_root(self) -> Path:
+        """The per-user state root repository tooling keys its machine-local state under."""
+        if sys.platform == "win32":
+            return Path(self.environment.get("LOCALAPPDATA") or self.home / "AppData" / "Local")
+        return Path(self.environment.get("XDG_STATE_HOME") or self.home / ".local" / "state")
+
     def providers(self) -> dict[str, Provider]:
         home = self.home
         config = Path(self.environment.get("XDG_CONFIG_HOME") or home / ".config")
@@ -219,6 +234,10 @@ class RealProfile:
             "copilot-extensions": lambda: tree_entries(home / ".copilot-extensions"),
             "local-bin": lambda: tree_entries(home / ".local" / "bin"),
             "daemon-registry": lambda: tree_entries(self.daemon_registry),
+            # The producer's governed-feed provenance key; created once per profile, never by a run.
+            "producer-state": lambda: tree_entries(
+                self.state_root / "copilot-extensions" / "build-python-artifacts"
+            ),
         }
         if sys.platform == "win32":
             providers["scheduled-tasks"] = lambda: scheduled_tasks(self.environment)
@@ -286,9 +305,31 @@ def evaluate(
             continue
         content = change.value
         if read_file is not None and change.kind != "removed":
-            content += "\n" + (read_file(change) or "")
+            try:
+                content += "\n" + (read_file(change) or "")
+            except Exception as error:  # unread content cannot prove the change is unrelated
+                result.errors.append(f"{change.label}: {type(error).__name__}: {error}")
+                result.violations.append(change)
+                continue
         (result.violations if _mentions(content, needles) else result.tolerated).append(change)
     return result
+
+
+def decoded_record(data: str) -> str:
+    """A daemon-instance record's base64 field values decoded, or ``""`` for other content.
+
+    Records are ``field<TAB>base64`` lines; attribution must see the decoded paths.
+    """
+    fields = []
+    for line in data.splitlines():
+        name, separator, value = line.partition("\t")
+        if not separator or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name):
+            return ""
+        try:
+            fields.append(f"{name}\t{base64.b64decode(value, validate=True).decode('utf-8', 'surrogateescape')}")
+        except (binascii.Error, ValueError):
+            return ""
+    return "\n".join(fields)
 
 
 def file_reader(profile: RealProfile) -> Callable[[Change], str | None]:
@@ -301,14 +342,20 @@ def file_reader(profile: RealProfile) -> Callable[[Change], str | None]:
     }
 
     def read(change: Change) -> str | None:
+        """The changed file's text; only a file removed since the snapshot reads as empty."""
         root = roots.get(change.surface)
         if root is None or change.key.endswith("/"):
             return None
         try:
             with open(root / change.key, "rb") as handle:
-                return handle.read(_CONTENT_LIMIT).decode("utf-8", "replace")
-        except OSError:
+                text = handle.read(_CONTENT_LIMIT).decode("utf-8", "replace")
+        except FileNotFoundError:
             return None
+        if change.surface == "daemon-registry":
+            decoded = decoded_record(text)
+            if decoded:
+                text += "\n" + decoded
+        return text
 
     return read
 
