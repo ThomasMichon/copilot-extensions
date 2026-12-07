@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -45,6 +46,12 @@ def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "ag
 
     monkeypatch.setattr(run, "_install", install, raising=False)
     monkeypatch.setattr(transition, "RETIRE_SECONDS", 0.1)
+    # A private successor publishes one listening, fixture-private endpoint unless a test says otherwise.
+    run.listeners, run.before, run.ports = set(), {}, {}
+    monkeypatch.setattr(run, "_scan", lambda root=None: [], raising=False)
+    monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: [SimpleNamespace(port=5, version=None)])
+    monkeypatch.setattr(guard, "port_open", lambda port: True)
+    monkeypatch.setattr(guard, "private_endpoint_problems", lambda *args, **kwargs: [])
     return run
 
 
@@ -52,7 +59,6 @@ def test_move_proves_the_outgoing_service_retires(tmp_path: Path, monkeypatch: p
     run = _harness(tmp_path, monkeypatch)
     live = {"agent-dispatch-service": {11}}
     monkeypatch.setattr(run, "_current_pids", lambda app: live[app.name], raising=False)
-    monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: [])
     alive = {11}
     monkeypatch.setattr(guard, "pid_alive", lambda pid: pid in alive)
 
@@ -81,7 +87,6 @@ def test_move_fails_when_the_outgoing_service_keeps_running(
     run = _harness(tmp_path, monkeypatch)
     live = {"agent-dispatch-service": {11}}
     monkeypatch.setattr(run, "_current_pids", lambda app: live[app.name], raising=False)
-    monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: [])
     monkeypatch.setattr(guard, "pid_alive", lambda pid: pid in alive)
     original = run._install
 
@@ -92,6 +97,26 @@ def test_move_fails_when_the_outgoing_service_keeps_running(
     monkeypatch.setattr(run, "_install", install, raising=False)
 
     with pytest.raises(AssertionError, match=message.replace("[", r"\[").replace("]", r"\]")):
+        run._move("B", staged=True)
+
+
+def test_move_fails_when_the_private_successor_is_not_listening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _harness(tmp_path, monkeypatch)
+    live = {"agent-dispatch-service": {11}}
+    monkeypatch.setattr(run, "_current_pids", lambda app: live[app.name], raising=False)
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: pid in live["agent-dispatch-service"])
+    monkeypatch.setattr(guard, "port_open", lambda port: False)
+    original = run._install
+
+    def install(*, stage: bool, applications: Any = None) -> None:
+        original(stage=stage, applications=applications)
+        live["agent-dispatch-service"] = {22}
+
+    monkeypatch.setattr(run, "_install", install, raising=False)
+
+    with pytest.raises(AssertionError, match=r"successor is not listening after activating B: \[5\]"):
         run._move("B", staged=True)
 
 
@@ -120,35 +145,55 @@ def test_staging_b_must_leave_a_selected_and_serving(tmp_path: Path, monkeypatch
         run.stage_b()
 
 
-def test_overlap_is_refused_when_the_first_transition_already_finished(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+class _Finished:
+    """A first transition that completes synchronously when started."""
+
+    def __init__(self, target: Any, daemon: bool) -> None:
+        self.target = target
+
+    def start(self) -> None:
+        self.target()
+
+    def is_alive(self) -> bool:
+        return False
+
+    def join(self, timeout: float | None = None) -> None:
+        pass
+
+
+def _overlap_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, routed: str) -> transition.Transition:
     run = _harness(tmp_path, monkeypatch, name="worktree-manager")
+    run.recorder = conformance.Recorder()
+    run.lifecycle_deadline = time.monotonic() + 5
     monkeypatch.setattr(run, "_live", lambda: {"worktree-manager": {11}}, raising=False)
     monkeypatch.setattr(run, "_remaining", lambda cap=None: 5.0, raising=False)
     monkeypatch.setattr(guard, "pid_alive", lambda pid: False)
     from worktree_manager import mux_daemon_cutover as cutover
 
-    monkeypatch.setattr(cutover, "routed_endpoint", lambda root: SimpleNamespace(pid=22, version="2.0"))
+    monkeypatch.setattr(cutover, "routed_endpoint", lambda root: SimpleNamespace(pid=22, version=routed))
+    monkeypatch.setattr(threading, "Thread", _Finished)
+    return run
 
-    class Finished:
-        def __init__(self, target: Any, daemon: bool) -> None:
-            self.target = target
 
-        def start(self) -> None:
-            self.target()
-
-        def is_alive(self) -> bool:
-            return False
-
-        def join(self, timeout: float | None = None) -> None:
-            pass
-
-    monkeypatch.setattr(threading, "Thread", Finished)
+def test_overlap_is_refused_when_the_first_transition_already_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _overlap_harness(tmp_path, monkeypatch, routed="2.0")
 
     with pytest.raises(conformance.StepRefused, match="overlap not achieved"):
         run.overlap()
 
+
+def test_overlap_fails_when_the_first_transition_never_reached_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A successful but no-op first installation leaves A routed; its live daemon must not count as overlap.
+    run = _overlap_harness(tmp_path, monkeypatch, routed="1.0")
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(run, "_install", lambda *, stage, applications=None: None, raising=False)
+
+    with pytest.raises(AssertionError, match="without ever routing B 2.0"):
+        run.overlap()
 
 def test_a_duplicate_manager_daemon_fails_with_every_pid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run = _harness(tmp_path, monkeypatch, name="worktree-manager")
@@ -158,6 +203,16 @@ def test_a_duplicate_manager_daemon_fails_with_every_pid(tmp_path: Path, monkeyp
     with pytest.raises(AssertionError, match=r"daemons \[11, 22\], expected only 22 \(duplicate daemon\)"):
         run._single_daemon(22, "legacy -> new")
     assert run.seen == {11, 22}
+
+
+def test_legacy_must_survive_staging_the_new_footprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _harness(tmp_path, monkeypatch, name="worktree-manager")
+    run.legacy_root = tmp_path / "legacy"
+    run.legacy_endpoint = SimpleNamespace(client_host="127.0.0.1", port=5, version="L")
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: False)
+
+    with pytest.raises(AssertionError, match=r"legacy Manager \[11\] exited before activation"):
+        run._legacy_still_serving({11}, "after staging new")
 
 
 def test_manager_daemon_command_lines_are_recognised() -> None:
@@ -194,6 +249,7 @@ def test_previous_main_is_the_last_release_that_changed_the_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, ...]] = []
+
     def git(cwd: Path, *args: str, **_: Any) -> str:
         calls.append(args)
         return "a" * 40
@@ -201,8 +257,19 @@ def test_previous_main_is_the_last_release_that_changed_the_app(
     monkeypatch.setattr(transition, "git", git)
 
     assert transition.previous_main(tmp_path, "b" * 40, "budget-guidance") == "a" * 40
-    assert calls == [("rev-list", "--first-parent", "-n", "1", "b" * 40 + "^", "--",
-                      "apps/budget-guidance/runtime-source.json")]
+    path = "apps/budget-guidance/runtime-source.json"
+    assert calls == [("rev-list", "--first-parent", "-n", "1", "b" * 40, "--", path),
+                     ("rev-list", "--first-parent", "-n", "1", "a" * 40 + "^", "--", path)]
+
+
+def test_previous_main_searches_before_the_release_supplying_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Main's tip (t) did not change the app; B comes from release s, so A is the release before s.
+    answers = {"t": "s" * 40, "s" * 40 + "^": "r" * 40}
+    monkeypatch.setattr(transition, "git", lambda cwd, *args, **_: answers[args[4]])
+
+    assert transition.previous_main(tmp_path, "t", "budget-guidance") == "r" * 40
 
 
 def test_transition_requires_exactly_one_application(tmp_path: Path) -> None:

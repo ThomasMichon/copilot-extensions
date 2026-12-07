@@ -59,9 +59,14 @@ NEW_SELECTOR = b"new\n"
 
 
 def previous_main(tree: Path, main: str, app: str) -> str:
-    """The last first-parent Main commit before ``main`` that changed ``app``'s promoted bytes."""
-    found = git(tree, "rev-list", "--first-parent", "-n", "1", f"{main}^", "--",
-                f"apps/{app}/runtime-source.json")
+    """The Main release of ``app`` before the one ``main`` currently carries.
+
+    Main's tip need not have changed ``app``: first find the promotion supplying B, then search
+    before it for A.
+    """
+    path = f"apps/{app}/runtime-source.json"
+    current = git(tree, "rev-list", "--first-parent", "-n", "1", main, "--", path)
+    found = current and git(tree, "rev-list", "--first-parent", "-n", "1", f"{current}^", "--", path)
     if not found:
         raise ValueError(f"no earlier Main commit promoted {app} before {main[:12]}")
     return found
@@ -132,6 +137,8 @@ class Transition(base.Conformance):
         self.evidence: dict[str, Any] = {}
         self.legacy_root: Path | None = None
         self.legacy_source: Path | None = None
+        self.legacy_endpoint: Any = None
+        self.overlap_middle: set[int] = set()
 
     @property
     def mode(self) -> str:
@@ -299,10 +306,12 @@ class Transition(base.Conformance):
                 incoming = self._current_pids(app)
                 if not incoming or not all(guard.pid_alive(pid) for pid in incoming):
                     raise AssertionError(f"{app.name}: no live service after activating {target}")
-                stale = [item for item in base.fixture_endpoints(app.name, app.root, os.environ)
-                         if item.version and item.version != app.version]
+                endpoints = base.fixture_endpoints(app.name, app.root, os.environ)
+                stale = [item for item in endpoints if item.version and item.version != app.version]
                 if stale:
                     raise AssertionError(f"{app.name}: endpoint still publishes the outgoing version {stale}")
+                if kind == "private":
+                    self._private_successor(app, endpoints, target)
             previous = outgoing.get(app.name, set())
             if previous and previous == incoming:
                 raise AssertionError(f"{app.name}: outgoing process {sorted(previous)} still serves {target}")
@@ -315,6 +324,21 @@ class Transition(base.Conformance):
             notes.append(f"{app.name}: {sorted(previous)} -> {sorted(incoming)} healthy, outgoing retired")
         self.evidence[f"to-{target}"] = notes
         return "; ".join(notes)
+
+    def _private_successor(self, app: Any, endpoints: list[Any], target: str) -> None:
+        """The incoming private service must listen and stay fixture-private, like the first activation."""
+        if not endpoints:
+            raise AssertionError(f"{app.name}: no lifecycle endpoint published after activating {target}")
+        closed = [item.port for item in endpoints if not item.port or not guard.port_open(item.port)]
+        if closed:
+            raise AssertionError(f"{app.name}: successor is not listening after activating {target}: {closed}")
+        self.listeners.update(item.port for item in endpoints)
+        problems = guard.private_endpoint_problems(
+            endpoints, preexisting=self.before or {}, global_ports=self.ports,
+            owned=base._pids(self._scan(), self.own),
+        )
+        if problems:
+            raise AssertionError(f"{app.name} after activating {target}: " + "; ".join(problems))
 
     # ----- update and overlap steps
 
@@ -356,43 +380,60 @@ class Transition(base.Conformance):
 
         worker = threading.Thread(target=first, daemon=True)
         worker.start()
+        try:
+            self._overlap_second(app, first_out, worker)
+        finally:
+            # Teardown must not inspect records or restore the environment while the first leg can
+            # still publish slots or start daemons; its installer is bounded by the run deadline.
+            worker.join(timeout=max(0.0, self.lifecycle_deadline - time.monotonic()))
+            for error in failures:
+                self.recorder.retained.extend(base.retained_cleanup(error))
+            if worker.is_alive():
+                raise AssertionError("first transition did not finish before the teardown reserve")
+        if failures:
+            raise AssertionError("; ".join(f"first: {type(error).__name__}: {error}" for error in failures))
+        return self._overlap_converge(app, first_out)
+
+    def _overlap_second(self, app: Any, first_out: set[int], worker: threading.Thread) -> None:
         from worktree_manager import mux_daemon_cutover as cutover
+
+        b_version = self.plans["B"][0].version
+        reached: dict[str, int | None] = {}
 
         def routed_b() -> bool:
             route = cutover.routed_endpoint(app.root)
-            return not worker.is_alive() or (route is not None and route.version == self.plans["B"][0].version)
+            if route is not None and route.version == b_version:
+                reached["pid"] = route.pid
+                return True
+            return not worker.is_alive()
 
-        guard.wait_until(routed_b, timeout=self._remaining(600), interval=0.2)
+        if not guard.wait_until(routed_b, timeout=self._remaining(600), interval=0.2):
+            raise AssertionError("first transition neither routed B nor finished in time")
+        if "pid" not in reached:
+            raise AssertionError(f"first transition finished without ever routing B {b_version}")
         overlapped = worker.is_alive() or any(guard.pid_alive(pid) for pid in first_out)
-        route = cutover.routed_endpoint(app.root)
-        middle = {route.pid} if route is not None and route.pid else set()
+        middle = {reached["pid"]} if reached["pid"] else set()
         self.seen |= middle
+        self.overlap_middle = middle
         self.evidence["overlap"] = {
             "first-transition-running": worker.is_alive(),
             "outgoing-alive": sorted(pid for pid in first_out if guard.pid_alive(pid)),
-            "routed-at-second-start": route.version if route is not None else None,
+            "routed-at-second-start": b_version,
         }
         if not overlapped:
-            worker.join()
             raise StepRefused("first transition and its retirement finished before the second could start; "
                               "overlap not achieved")
         self._use("A")
-        second_error: BaseException | None = None
         try:
             self._install(stage=False)
-        except BaseException as error:
-            second_error = error
-        worker.join(timeout=self._remaining(600))
-        if worker.is_alive():
-            raise AssertionError("first transition did not finish")
-        problems = [f"first: {type(error).__name__}: {error}" for error in failures]
-        if second_error is not None:
-            problems.append(f"second: {type(second_error).__name__}: {second_error}")
-        if problems:
-            raise AssertionError("; ".join(problems))
+        except Exception as error:
+            # Chained so the recorder still retains any native cleanup custody it carries.
+            raise AssertionError(f"second: {type(error).__name__}: {error}") from error
+
+    def _overlap_converge(self, app: Any, first_out: set[int]) -> str:
         self._expect_versions("A", "after the overlapping transitions")
         endpoint = self._hold(app)
-        retiring = (first_out | middle) - {endpoint.pid}
+        retiring = (first_out | self.overlap_middle) - {endpoint.pid}
         left = self._retired(retiring)
         state: dict[str, Any] = {}
 
@@ -443,6 +484,17 @@ class Transition(base.Conformance):
         self.seen.add(endpoint.pid)
         return endpoint
 
+    def _legacy_still_serving(self, legacy: set[int], when: str) -> None:
+        from worktree_manager import mux_daemon_cutover as cutover
+
+        exited = sorted(pid for pid in legacy if not guard.pid_alive(pid))
+        if exited:
+            raise AssertionError(f"{when}: legacy Manager {exited} exited before activation")
+        endpoint = self.legacy_endpoint
+        if not cutover._health_check(endpoint.client_host, endpoint.port, root=self.legacy_root,
+                                     generation=endpoint.version):
+            raise AssertionError(f"{when}: legacy Manager stopped serving on port {endpoint.port}")
+
     def _single_daemon(self, expected: int, when: str) -> list[int]:
         state: dict[str, list[int]] = {}
 
@@ -462,7 +514,7 @@ class Transition(base.Conformance):
         self.lifecycle = ExitStack()
         lease = self.lifecycle.enter_context(daemon_test_lifecycle(
             owner="footprint-transition", registry_root=self.fixture / "daemon-instances",
-            deadline=self.deadline, cleanup_results=self.cleanup,
+            deadline=self.lifecycle_deadline, cleanup_results=self.cleanup,
         ))
         os.environ.update(lease)
         os.environ.pop("COPILOT_EXTENSIONS_TEST_CONTAINED", None)
@@ -472,6 +524,7 @@ class Transition(base.Conformance):
         self.subscribers.enter_context(held_subscriber(endpoint, self.legacy_root))
         self._single_daemon(endpoint.pid, "legacy start")
         self.pids["worktree-manager@legacy"] = {endpoint.pid}
+        self.legacy_endpoint = endpoint
         self.evidence["legacy"] = {"pid": endpoint.pid, "version": endpoint.version}
         return f"legacy Manager pid={endpoint.pid} version={endpoint.version} serving; consumer held"
 
@@ -479,7 +532,8 @@ class Transition(base.Conformance):
         legacy = self.pids["worktree-manager@legacy"]
         self._selector(NEW_SELECTOR)
         self._install(stage=True)
-        alive = sorted(pid for pid in legacy if guard.pid_alive(pid))
+        self._legacy_still_serving(legacy, "after staging new")
+        alive = sorted(legacy)
         self._install(stage=False)
         self._expect_versions("B", "after legacy -> new")
         app = self.applications[0]

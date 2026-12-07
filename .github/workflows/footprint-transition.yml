@@ -47,20 +47,17 @@ permissions:
   contents: read
 
 jobs:
-  transition:
-    name: Transition (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  transition-windows:
+    name: Transition (Windows)
+    # Literal runner labels per job (tools/check-trusted-ci.py); the Linux job reuses these steps.
+    runs-on: windows-latest
     timeout-minutes: 300
-    env:
+    env: &transition-env
       PYTHONUTF8: "1"
       MATRIX: >-
         update:worktree-manager update:agent-dispatch-service
         update:budget-guidance overlap:worktree-manager legacy:worktree-manager
-    steps:
+    steps: &transition-steps
       - id: enabled
         name: Honour the requested runner family
         shell: bash
@@ -150,3 +147,10 @@ jobs:
             ${{ env.FT_ROOT }}/*/logs/
           if-no-files-found: warn
           retention-days: 14
+
+  transition-linux:
+    name: Transition (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env: *transition-env
+    steps: *transition-steps
