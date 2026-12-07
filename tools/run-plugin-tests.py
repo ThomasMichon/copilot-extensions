@@ -217,6 +217,22 @@ def _has_pyproject(name: str) -> bool:
     return (_plugin_dir(name) / "pyproject.toml").is_file()
 
 
+def released_without_tests(names: list[str]) -> list[str]:
+    """Named plugins whose test tree the Main release scope removed."""
+    from promotion_release_scope import load_scope
+    try:
+        if (scope := load_scope(REPO)) is None:
+            return []
+    except (OSError, ValueError):
+        return []
+    tests = {name: _plugin_dir(name) / "tests" for name in names}
+    return [
+        name for name, path in tests.items()
+        if path.is_relative_to(REPO) and not scope.released(path.relative_to(REPO).as_posix())
+        and not path.is_dir()
+    ]
+
+
 def all_plugins_with_suites() -> list[str]:
     if not PLUGINS.is_dir():
         return []
@@ -573,19 +589,7 @@ def run_plugin(
             )
     if test_files and prepare_only:
         raise ValueError("--test-file cannot be combined with --prepare-only")
-    groups = _test_file_groups(
-        name, max_files_per_subsuite, filtered=bool(guards or kexpr or selection),
-        test_files=test_files,
-    )
-    plan = (
-        [(group, None) for group in groups]
-        if selection is not None else _test_group_plan(name, groups)
-    )
-    partitioned_plan = any(selector is not None for _, selector in plan)
-    if not _has_suite(name) and selection is None:
-        print(f"[SKIP] {name}: no test suite")
-        return 0
-    if prepare_only:
+    if prepare_only and (_has_pyproject(name) or _has_suite(name)):
         # Builds/updates the venv ONLY -- never imports a single test
         # module or conftest.py, unlike `--collect-only` (which still
         # runs pytest's own collection, executing module-level code and
@@ -599,6 +603,18 @@ def run_plugin(
         )
         _ensure_venv(name, uv, reinstall=reinstall, **preparation_options)
         print(f"[PASS] {name} (prepared)")
+        return 0
+    groups = _test_file_groups(
+        name, max_files_per_subsuite, filtered=bool(guards or kexpr or selection),
+        test_files=test_files,
+    )
+    plan = (
+        [(group, None) for group in groups]
+        if selection is not None else _test_group_plan(name, groups)
+    )
+    partitioned_plan = any(selector is not None for _, selector in plan)
+    if not _has_suite(name) and selection is None:
+        print(f"[SKIP] {name}: no test suite")
         return 0
     plugin_started = time.monotonic()
     try:
@@ -840,6 +856,16 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         print("No plugin suites to run.")
         return 0
+
+    absent = released_without_tests(targets) if args.plugins and not args.prepare_only else []
+    if absent:
+        print(
+            f"[ERROR] This checkout has no test suite for: {', '.join(absent)}. "
+            "tools/promotion-release-scope.json keeps it off Main; run from dev or a published "
+            "candidate branch (for example: gh workflow run <workflow> --ref dev).",
+            file=sys.stderr,
+        )
+        return 2
 
     uv = shutil.which("uv")
     if not uv:

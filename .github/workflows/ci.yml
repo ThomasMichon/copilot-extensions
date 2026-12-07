@@ -229,6 +229,20 @@ jobs:
       run: python tools/check-docs-consistency.py
     - name: Main release scope classification
       run: python tools/check-promotion-release-scope.py
+    - id: bridge-footprint-impact
+      name: Detect Bridge release footprint inputs
+      if: >-
+        github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/dev')
+      env:
+        EVENT: ${{ github.event_name }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+      run: python tools/check-bridge-release-footprint.py --needed >> "$GITHUB_OUTPUT"
+    - name: Bridge release footprint
+      # Main's tree is already released, so rematerializing it would skip.
+      if: steps.bridge-footprint-impact.outputs.run == 'true'
+      run: python tools/check-bridge-release-footprint.py
     - name: Runbook references
       run: python tools/check-runbook-references.py
     - name: Trusted self-hosted CI contract
