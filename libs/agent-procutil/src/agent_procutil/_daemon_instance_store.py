@@ -277,10 +277,13 @@ def _read(path: Path) -> dict[str, str]:
 
 def _write(path: Path, record: dict[str, str], *, deadline: float | None = None) -> None:
     _remaining(deadline)
-    options = {} if deadline is None else {"remaining": lambda: _remaining(deadline)}
-    write_record(
-        path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private, **options,
-    )
+    if deadline is None:
+        write_record(path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private)
+    else:
+        write_record(
+            path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private,
+            remaining=lambda: _remaining(deadline) or 0.0,
+        )
 
 
 def source_provenance(source: Path) -> tuple[Path, str]:
@@ -895,7 +898,7 @@ def cleanup(
                     ):
                         return result("held", "descendant-settlement-unconfirmed")
                     _remaining(deadline)
-                if not confirm_tree_settled(sys.modules[__name__], path, record):
+                if not confirm_tree_settled(sys.modules[__name__], path, record, deadline):
                     return result("held", "descendant-settlement-unconfirmed")
                 state = identity_state(int(record["pid"]), record["birth"])
                 if state != "dead":

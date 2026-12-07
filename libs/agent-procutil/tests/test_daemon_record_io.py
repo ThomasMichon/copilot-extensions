@@ -1,6 +1,7 @@
 """Registry snapshots must not deny a concurrent canonical record replacement."""
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 import threading
 
@@ -154,9 +155,11 @@ def test_record_write_caps_the_staging_wait_to_the_lifecycle_deadline(
     store._write(path, record)
     replace = record_io._replace_snapshot
 
-    def held(staging: Path, target: Path, **options: float) -> None:
+    def held(
+        staging: Path, target: Path, *, remaining: Callable[[], float] | None = None,
+    ) -> None:
         with staging.open("rb"):
-            replace(staging, target, **options)
+            replace(staging, target, remaining=remaining)
 
     monkeypatch.setattr(record_io, "_replace_snapshot", held)
     started = store._monotonic_clock()
@@ -182,9 +185,11 @@ def test_record_write_refuses_publication_when_the_holder_releases_after_the_dea
     monkeypatch.setattr(store, "_monotonic_clock", lambda: clock[0])
     replace = record_io._replace_snapshot
 
-    def slow_staging(staging: Path, target: Path, **options: object) -> None:
+    def slow_staging(
+        staging: Path, target: Path, *, remaining: Callable[[], float] | None = None,
+    ) -> None:
         clock[0] += 10  # staging and fsync consumed the whole budget
-        replace(staging, target, **options)
+        replace(staging, target, remaining=remaining)
 
     monkeypatch.setattr(record_io, "_replace_snapshot", slow_staging)
     with pytest.raises(TimeoutError):
@@ -200,9 +205,11 @@ def test_cursor_write_does_not_retry_past_the_reconciliation_deadline(
     store._write_cursor(tmp_path, "a" * 32)
     replace = record_io._replace_snapshot
 
-    def held(staging: Path, target: Path, **options: object) -> None:
+    def held(
+        staging: Path, target: Path, *, remaining: Callable[[], float] | None = None,
+    ) -> None:
         with staging.open("rb"):
-            replace(staging, target, **options)
+            replace(staging, target, remaining=remaining)
 
     monkeypatch.setattr(record_io, "_replace_snapshot", held)
     started = store._monotonic_clock()

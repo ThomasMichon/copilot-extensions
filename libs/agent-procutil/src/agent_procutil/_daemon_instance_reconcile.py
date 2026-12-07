@@ -37,7 +37,9 @@ class _Store(Protocol):
         self, path: Path, *, guard: _CustodyLock, nonblocking: bool,
     ) -> AbstractContextManager[None]: ...
     def _read(self, path: Path) -> dict[str, str]: ...
-    def _write(self, path: Path, record: dict[str, str]) -> None: ...
+    def _write(
+        self, path: Path, record: dict[str, str], *, deadline: float | None = None,
+    ) -> None: ...
     def _plain(self, path: Path) -> os.stat_result: ...
     def identity_state(self, pid: int, birth: str) -> str: ...
     def _remaining(self, deadline: float | None) -> float | None: ...
@@ -45,7 +47,7 @@ class _Store(Protocol):
     def cleanup(
         self, receipt: DaemonInstanceReceipt, *, stop_timeout: float, terminate: bool,
         runtime_root: str | os.PathLike[str] | None, _caller_pid: int | None = None,
-        _collection: bool = False,
+        _collection: bool = False, deadline: float | None = None,
     ) -> InstanceCleanupResult: ...
 
 
@@ -55,6 +57,7 @@ class _CleanupOptions(TypedDict, total=False):
     runtime_root: str | os.PathLike[str] | None
     _caller_pid: int
     _collection: bool
+    deadline: float
 
 
 def reconcile(
@@ -130,7 +133,7 @@ def reconcile(
                     continue
                 options: _CleanupOptions = {
                     "stop_timeout": min(5, remaining), "terminate": terminate,
-                    "runtime_root": runtime_root, "_collection": True,
+                    "runtime_root": runtime_root, "_collection": True, "deadline": deadline,
                 }
                 if _caller_pid is not None:
                     options["_caller_pid"] = _caller_pid
@@ -140,7 +143,9 @@ def reconcile(
                 store._write_cursor(registry, visited, runtime_root, deadline=deadline)
     return results
 
-def confirm_tree_settled(store: _Store, path: Path, record: dict[str, str]) -> bool:
+def confirm_tree_settled(
+    store: _Store, path: Path, record: dict[str, str], deadline: float | None = None,
+) -> bool:
     """Validate the settlement witness and persist its proof on the record first."""
     if record.get("tree_settled") == "1":
         return True
@@ -155,7 +160,7 @@ def confirm_tree_settled(store: _Store, path: Path, record: dict[str, str]) -> b
     ):
         return False
     record["tree_settled"] = "1"
-    store._write(path, record)
+    store._write(path, record, deadline=deadline)
     return True
 
 def settle_resident(
@@ -185,7 +190,7 @@ def settle_resident(
             return "live", "resident-supervisor-running"
         if supervisor_state != "dead":
             return "held", "supervisor-" + supervisor_state
-        if not confirm_tree_settled(store, path, record):
+        if not confirm_tree_settled(store, path, record, deadline):
             return "held", "descendant-settlement-unconfirmed"
         store._remaining(deadline)
         try:

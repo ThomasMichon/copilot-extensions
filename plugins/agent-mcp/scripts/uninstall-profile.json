@@ -158,7 +158,7 @@
     }
   },
   "producers": {
-    "scripts": "4bb42621163eac62702c68292a39d24b030a0318e137cd531d710e9436ffcdf7",
+    "scripts": "ec77bc73e80cc6a06b255f622efcc8ccf440ab7c49d6424215d6a0252514210b",
     "src": "b3739ceca09f77ea622209675c6b90afec09f39f9cfa1fef6a0481c0688e2a55"
   },
   "change": null
