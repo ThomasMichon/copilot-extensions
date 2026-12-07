@@ -114,7 +114,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Phase 2 — Footprint producer digests
 - [x] Remove the `producers` source digests (#15690).
-- [ ] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this.
+- [x] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this. Transferred to #15721: it is installer coverage, not a PR-conflict source, and #12905 retires this legacy layout ([journal](<journal/2026/12.07 inline-digest-constants.md>)).
 
 ### Phase 3 — Central lists
 - [x] Workflow path filters and installer asset lists use globs or per-directory declarations. Dropped ([journal](<journal/2026/12.07 replay-residual-and-validation.md>)): the only such conflicts left in the replay were 2 PRs on a deliberately narrow native-lane path filter. Human-output declarations were hash pins (below). `tools/typecheck-projects.json` stays: it holds per-project settings, not an enumeration, and caused 2 of 942 replayed conflicts.
@@ -137,7 +137,7 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 - [x] `# payload-command-catalog-sha256:` headers (41 files) — not a contributor step: Dev CI only source-checks them and release materialization regenerates them.
 - [ ] `plugins/copilot-extensions-maintainer/python-emitted-inputs.json` digests.
 - [x] Agent Bridge wire-contract evidence (`plugins/agent-bridge/contract/`) and captured test fixtures (`plugins/agent-bridge/tests/fixtures/`): classify whether captures are contributor steps. Captures, provenance and test fixtures are commit-bound or frozen; the `registry.json` source-fingerprint refresh for implementation-only changes was a contributor step and moves to the evidence owner as a change trigger ([journal](<journal/2026/12.07 bridge-contract-evidence.md>)).
-- [ ] Inline digest constants in source (for example `plugins/agent-mcp/scripts/installer_dependency_policy.py`).
+- [x] Inline digest constants in source (for example `plugins/agent-mcp/scripts/installer_dependency_policy.py`). None is a contributor step: the policy copies pin PyPI's published digest of a vendored wheel, and three tests pin frozen historical fixtures ([journal](<journal/2026/12.07 inline-digest-constants.md>)).
 - [x] Installer human-output declarations (`*.human-output.json`: entrypoint and initializer digests, 51 rehash commits in 14 days) — generated at materialization; Dev tracks none.
 
 ## Validation Plan
