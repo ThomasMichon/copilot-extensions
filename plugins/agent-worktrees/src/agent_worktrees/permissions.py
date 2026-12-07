@@ -15,15 +15,15 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import tempfile
 import warnings
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar, cast
 
 
 _PERMISSION_LOCK_TIMEOUT = 2.0
+_F = TypeVar("_F", bound=Callable[..., Any])
 
 
 class FolderTrustError(RuntimeError):
@@ -32,7 +32,7 @@ class FolderTrustError(RuntimeError):
 
 def _serialized(
     path_for_lock: Callable[[], Path], *, merge: bool = False, strict: bool = False,
-) -> Callable:
+) -> Callable[[_F], _F]:
     """Serialize each user-wide file's entire RMW, including first creation.
 
     Reuse the persistent ``config.lock`` / ``permissions-config.lock`` sidecars
@@ -40,7 +40,7 @@ def _serialized(
     atomic JSON replacement must not change the inode carrying the lock.
     Best-effort acquisition failures warn; strict entry failures raise.
     """
-    def decorate(mutator: Callable) -> Callable:
+    def decorate(mutator: _F) -> _F:
         @wraps(mutator)
         def locked(*args: Any, **kwargs: Any) -> Any:
             from .tracking import _RecordLock
@@ -78,17 +78,15 @@ def _serialized(
             finally:
                 lock.__exit__()
 
-        return locked
+        return cast(_F, locked)
     return decorate
 
 
 def _copilot_dir() -> Path:
-    """Return the path to the ~/.copilot directory."""
-    if platform.system() == "Windows":
-        home = os.environ.get("USERPROFILE", str(Path.home()))
-    else:
-        home = str(Path.home())
-    return Path(home) / ".copilot"
+    """Return the path to the Copilot CLI home directory."""
+    from . import config as cfg
+
+    return cfg.copilot_home()
 
 
 def _permissions_path() -> Path:

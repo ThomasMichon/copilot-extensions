@@ -116,7 +116,9 @@ def _resolve_activation() -> ActivationReport:
             authority=ScanAuthority.COMPLETE,
             decisions={},
         )
-    return resolve_active_plugins()
+    from .. import config as cfg
+
+    return resolve_active_plugins(copilot_home=cfg.copilot_home(fallback_home=cfg._home()))
 
 
 @dataclass(frozen=True)
@@ -308,7 +310,7 @@ class PivotRegistryReport:
 
     @property
     def findings(self) -> tuple[Finding, ...]:
-        return self.snapshot.findings
+        return tuple(self.snapshot.findings)
 
     @property
     def contributions(self) -> list[PivotContribution]:
@@ -708,7 +710,7 @@ def _parse_columns(raw: object) -> tuple[Column, ...]:
     return tuple(cols)
 
 
-def parse_list_payload(data: object) -> tuple[list[dict], dict]:
+def parse_list_payload(data: object) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Normalize a registered pivot's ``list`` output into ``(rows, summary)`` (D1).
 
     Two accepted shapes, so the summary/header line (D1) is expressible without
@@ -869,5 +871,5 @@ def installed_plugins_dir(base: str | os.PathLike[str] | None = None) -> Path:
         return Path(env)
     from .. import config
 
-    return config._home() / ".copilot" / "installed-plugins"
+    return config.copilot_home(fallback_home=config._home()) / "installed-plugins"
 

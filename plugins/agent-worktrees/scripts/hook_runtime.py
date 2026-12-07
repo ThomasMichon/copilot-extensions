@@ -257,9 +257,28 @@ def is_link_or_reparse(path: Path) -> bool:
     )
 
 
+def _copilot_root_for(home: Path) -> Path | None:
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and home == Path.home():
+        if not os.path.isabs(override):
+            return None
+        copilot_root = Path(override)
+        cursor = copilot_root
+        while True:
+            if cursor.exists() and is_link_or_reparse(cursor):
+                return None
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+        return copilot_root
+    return home / ".copilot"
+
+
 def guidance_target(home: Path, session_id: str) -> Path | None:
-    copilot_root = home / ".copilot"
-    copilot_root.mkdir(exist_ok=True)
+    copilot_root = _copilot_root_for(home)
+    if copilot_root is None:
+        return None
+    copilot_root.mkdir(parents=True, exist_ok=True)
     if is_link_or_reparse(copilot_root):
         return None
     unresolved_state_root = copilot_root / "session-state"

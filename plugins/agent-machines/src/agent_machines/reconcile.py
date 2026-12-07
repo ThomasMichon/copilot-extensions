@@ -21,7 +21,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from agent_procutil import no_window_kwargs
 
@@ -39,8 +39,8 @@ from .authority import (
 )
 from .discover import current_platform
 from .manifest import RequirementPackage, resolve_for_machine
-from .surfaces import SurfaceResult, apply_surfaces, collect_contributions
-from .surfaces._common import merge_enforce
+from .surfaces import apply_surfaces, collect_contributions
+from .surfaces._common import SurfaceResult, merge_enforce
 
 
 @dataclass
@@ -91,6 +91,9 @@ def _repo_paths(resolved: list[RequirementPackage]) -> dict[str, Path]:
 
 
 def _runtime_payload_root(home: Path) -> Path:
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override) and home == Path.home():
+        return Path(override) / "installed-plugins" / "copilot-extensions"
     return home / ".copilot" / "installed-plugins" / "copilot-extensions"
 
 
@@ -161,12 +164,16 @@ def _runtime_detail(outcome: _resources.RunOutcome | None, error: Exception | No
     return (outcome.stderr or outcome.stdout).strip()[:200]
 
 
+class _RuntimeCommandRunner(Protocol):
+    def __call__(self, argv: list[str], *, timeout: int) -> _resources.RunOutcome: ...
+
+
 def runtime_spot_check_results(
     *,
     home: Path,
     plat: str,
     dry_run: bool,
-    runner=_runtime_command_runner,
+    runner: _RuntimeCommandRunner = _runtime_command_runner,
 ) -> list[_resources.ResourceResult]:
     """Spot-check installed runtime plugins during maintenance-safe restores.
 
@@ -478,12 +485,13 @@ def plan(
         for pkg, mod in _modules.resolve_modules(resolved, machine, plat)
     ]
     resolved_resources, _ = _resources.resolve_resources(resolved, machine, plat)
-    resource_list = []
+    resource_list: list[dict[str, Any]] = []
     for res in resolved_resources:
-        entry = {
+        summary = res.summary()
+        entry: dict[str, Any] = {
             "type": res.type,
             "id": res.id,
-            "summary": res.summary(),
+            "summary": summary,
             "contributors": res.contributors,
             "contributor_details": res.contributor_details,
             "authority_decisions": res.authority_decisions,
@@ -492,14 +500,14 @@ def plan(
             observed = _self_update_state.observed_plan_fields(res.id)
             entry["observed"] = observed
             entry["summary"] = _self_update.format_plan_summary(
-                entry["summary"],
+                summary,
                 observed,
             )
         if res.type == "fleet-update":
             observed = _fleet_update_state.observed_plan_fields(res.id)
             entry["observed"] = observed
             entry["summary"] = _fleet_update.format_plan_summary(
-                entry["summary"],
+                summary,
                 observed,
             )
         resource_list.append(entry)

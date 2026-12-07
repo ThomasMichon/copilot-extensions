@@ -172,7 +172,7 @@ def test_wrapper_writes_exact_session_file(tmp_path: Path) -> None:
     home.mkdir()
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
            "COPILOT_PLUGIN_ROOT": str(PLUGIN)}
-    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "COPILOT_HOME"):
         env.pop(name, None)
     result = subprocess.run(
         command, input='{"sessionId":"session-1"}', text=True,

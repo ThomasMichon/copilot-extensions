@@ -11,6 +11,11 @@ import pytest
 from agent_worktrees import copilot_launch_prefs as prefs
 
 
+@pytest.fixture(autouse=True)
+def _clear_copilot_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+
+
 def _write_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: dict[str, object]) -> None:
     home = tmp_path / "home"
     (home / ".copilot").mkdir(parents=True)

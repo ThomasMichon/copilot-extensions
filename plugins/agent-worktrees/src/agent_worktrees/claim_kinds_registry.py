@@ -69,7 +69,7 @@ def installed_plugins_dir(base: str | os.PathLike[str] | None = None) -> Path:
     env = os.environ.get(PLUGINS_ROOT_ENV)
     if env:
         return Path(env)
-    return cfg._home() / ".copilot" / "installed-plugins"
+    return cfg.copilot_home(fallback_home=cfg._home()) / "installed-plugins"
 
 
 def _classify(path: Path) -> EntryDecision[ClaimKindContribution]:

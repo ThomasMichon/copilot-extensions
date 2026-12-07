@@ -485,7 +485,7 @@ def cmd_picker_paths(args: argparse.Namespace) -> int:
     payload = {
         "version": 1,
         "install_dir": str(cfg.install_dir()),
-        "installed_plugins_dir": str(cfg._home() / ".copilot" / "installed-plugins"),
+        "installed_plugins_dir": str(cfg.copilot_home(fallback_home=cfg._home()) / "installed-plugins"),
     }
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2))

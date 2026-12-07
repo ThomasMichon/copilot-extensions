@@ -312,6 +312,7 @@ def test_real_payload_writer_and_wrappers_do_not_provision_or_emit_context(tmp_p
         **(managed_cue_environment() if platform != "python" else os.environ),
         "HOME": str(tmp_path), "USERPROFILE": str(tmp_path),
     }
+    env.pop("COPILOT_HOME", None)
     root = tmp_path / "payload"
     for name in ("scripts", "src"):
         shutil.copytree(
@@ -352,6 +353,22 @@ def test_real_payload_writer_and_wrappers_do_not_provision_or_emit_context(tmp_p
         assert _data(written)["error"] == "configuration not found"
         assert entries() == before
     assert not (tmp_path / ".budget-guidance").exists()
+
+
+def test_copilot_home_redirects_budget_session_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom = tmp_path / "q-copilot"
+    monkeypatch.setenv("COPILOT_HOME", str(custom))
+    written = write_session_guidance(_payload(tmp_path))
+    assert written == (
+        custom / "session-state" / "test-session"
+        / "instructions" / "budget-guidance" / "session-guidance.instructions.md"
+    )
+    assert written.is_file()
+    monkeypatch.setenv("COPILOT_HOME", "relative/copilot")
+    with pytest.raises(ModelError):
+        write_session_guidance(_payload(tmp_path))
 
 
 def test_writer_failure_envelope_is_single_and_redacted(tmp_path: Path) -> None:

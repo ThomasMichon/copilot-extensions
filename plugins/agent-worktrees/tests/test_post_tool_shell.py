@@ -27,6 +27,11 @@ if TYPE_CHECKING:
     from agent_worktrees.worktrees_runtime import WorktreesRuntime
 
 
+@pytest.fixture(autouse=True)
+def _clear_copilot_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+
+
 class PreparedReadEvent(TypedDict):
     env: dict[str, str]
     harness: Path

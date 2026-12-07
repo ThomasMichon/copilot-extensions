@@ -129,7 +129,8 @@ def _process_start_time(pid: int) -> str | None:
         return f"darwin:{value!r}"
     from zdd.diagnostics import process_start_time
 
-    return process_start_time(pid)
+    result: str | None = process_start_time(pid)
+    return result
 
 
 def _render_result(stdout: str, returncode: int) -> RefreshResult:
@@ -214,8 +215,13 @@ def _select_global_root(home: Path) -> Path | None:
     try:
         from plugin_activation import resolve_active_plugins
 
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        copilot_home = (
+            Path(override) if override and os.path.isabs(override) else home / ".copilot"
+        )
         report = resolve_active_plugins(
-            home=home, include_projects=False, plugin_names=(_SIBLING_PLUGIN_NAME,),
+            home=home, copilot_home=copilot_home,
+            include_projects=False, plugin_names=(_SIBLING_PLUGIN_NAME,),
         )
     except Exception as exc:
         log.warning("Global projection renderer discovery failed: %s", exc)
@@ -394,7 +400,9 @@ async def _run_bounded_result(
         # asyncio exposes no public close for captured subprocess pipes.
         # Close only this owned transport; never signal an unverified group.
         with contextlib.suppress(Exception):
-            proc._transport.close()
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
         with contextlib.suppress(Exception):
             await asyncio.wait_for(proc.wait(), timeout=_CLEANUP_GRACE_S)
         return _RunResult(
@@ -427,7 +435,9 @@ async def _run_bounded_result(
                 )
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            status = "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "failed"
+            status: Literal["failed", "timeout"] = (
+                "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "failed"
+            )
             return _RunResult(status, detail=f"subprocess {status}: {exc}")
         return _RunResult(
             "completed",
@@ -478,7 +488,7 @@ async def _resolve_cli_script(
         else:
             run = await _run_bounded_result(argv, timeout=timeout, env=dict(os.environ))
             if run.status != "completed" or run.returncode != 0:
-                status = "timeout" if run.status == "timeout" else "failed"
+                status: RefreshStatus = "timeout" if run.status == "timeout" else "failed"
                 outcomes.append(RefreshResult(
                     status, detail=f"renderer discovery: {run.detail or run.returncode}"
                 ))
@@ -667,7 +677,13 @@ async def refresh_local_cache(
             str(repo_root),
             "--json",
             "--installed-root",
-            str(home / ".copilot" / "installed-plugins"),
+            str(
+                (Path(os.environ["COPILOT_HOME"].strip())
+                 if os.environ.get("COPILOT_HOME", "").strip()
+                 and os.path.isabs(os.environ["COPILOT_HOME"].strip())
+                 else home / ".copilot")
+                / "installed-plugins"
+            ),
         ]
         agent_worktrees_command, must_skip_render = _resolve_agent_worktrees_path()
         if must_skip_render:

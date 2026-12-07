@@ -21,9 +21,10 @@ import { captureHandoffIdentity } from "../extensions/context-handoff/handoff-id
 
 function fixture(run) {
   const home = mkdtempSync(join(tmpdir(), "handoff-identity-"));
-  const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, COPILOT_HOME: process.env.COPILOT_HOME };
   process.env.HOME = home;
   process.env.USERPROFILE = home;
+  process.env.COPILOT_HOME = join(home, ".copilot");
   const stateDir = join(home, "state");
   const worktreeDir = join(home, "checkout", "wt-example");
   const activation = {

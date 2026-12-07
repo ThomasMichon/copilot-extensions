@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from plugin_resolve import RepoPluginSettings, read_repo_settings
@@ -13,9 +14,10 @@ from .update_auth import Source, source
 
 
 def settings(context: Path | None) -> RepoPluginSettings:
-    enabled, marketplaces = {}, {}
+    enabled: dict[str, bool] = {}
+    marketplaces: dict[str, dict[str, Any]] = {}
     for filename in ("settings.json", "settings.local.json"):
-        path = Path.home() / ".copilot" / filename
+        path = cfg.copilot_home() / filename
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:

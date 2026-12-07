@@ -56,6 +56,7 @@ def managed_cue_environment() -> dict[str, str]:
             "UV_NO_MANAGED_PYTHON", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME",
             "PYTHONPATH", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY", "UV_ISOLATED",
             "UV_ENV_FILE", "UV_PROJECT", "UV_FROZEN", "UV_LOCKED", "UV_NO_SYNC",
+            "COPILOT_HOME",
         }
     }
     environment.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")

@@ -265,11 +265,13 @@ def _isolate_agent_worktrees_home(tmp_path_factory: pytest.TempPathFactory) -> I
     saved_agent_home = os.environ.get("AGENT_HOME")
     saved_userprofile = os.environ.get("USERPROFILE")
     saved_home = os.environ.get("HOME")
+    saved_copilot_home = os.environ.get("COPILOT_HOME")
     saved_path_home = pathlib.Path.__dict__.get("home")
 
     os.environ["AGENT_HOME"] = str(fake_home)
     os.environ["USERPROFILE"] = str(fake_home)
     os.environ["HOME"] = str(fake_home)
+    os.environ.pop("COPILOT_HOME", None)
     # ``repos.py`` and several helpers call ``Path.home()`` directly, so the env
     # vars alone are not enough -- patch the resolver on the class too.
     setattr(pathlib.Path, "home", classmethod(lambda cls: fake_home))
@@ -304,6 +306,7 @@ def _isolate_agent_worktrees_home(tmp_path_factory: pytest.TempPathFactory) -> I
             ("AGENT_HOME", saved_agent_home),
             ("USERPROFILE", saved_userprofile),
             ("HOME", saved_home),
+            ("COPILOT_HOME", saved_copilot_home),
         ):
             if val is None:
                 os.environ.pop(key, None)

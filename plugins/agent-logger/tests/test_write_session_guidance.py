@@ -164,7 +164,7 @@ def test_powershell_wrapper_writes_bounded_session_file(
         "USERPROFILE": str(home),
         "COPILOT_PLUGIN_ROOT": str(_PLUGIN),
     }
-    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "COPILOT_HOME"):
         env.pop(name, None)
     result = subprocess.run(
         [
@@ -204,3 +204,22 @@ def test_hook_and_rule_contracts() -> None:
     assert "instructions/agent-logger/session-guidance.instructions.md" in pointer
     assert ".local/bin/agent-logger" in pointer
     assert "~/.copilot/session-state" not in pointer
+
+
+def test_copilot_home_env_redirects_session_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom = tmp_path / "q-copilot"
+    monkeypatch.setenv("COPILOT_HOME", str(custom))
+    assert writer.write_session_guidance({"sessionId": "session-ch"})
+    target = (
+        custom
+        / "session-state"
+        / "session-ch"
+        / "instructions"
+        / "agent-logger"
+        / "session-guidance.instructions.md"
+    )
+    assert target.is_file()
+    monkeypatch.setenv("COPILOT_HOME", "relative/copilot")
+    assert not writer.write_session_guidance({"sessionId": "session-rel"})

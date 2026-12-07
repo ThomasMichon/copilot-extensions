@@ -47,6 +47,7 @@ import {
   collectAdvisoryGitFacts,
   consumeDispatchHandoffTask,
   consumeFileHandoff,
+  copilotHome,
   findHandoffFile,
   findHandoffTask,
   findTaskDeliveryCheckpoint,
@@ -229,7 +230,7 @@ const nativeWarnings = new Set();
 // Session-only pressure override (pause or replacement thresholds), backed by
 // a sidecar in this session's state folder so a module refork keeps it. It is
 // never written to any config file. See live-control.mjs.
-const SESSION_STATE_ROOT = join(homedir(), ".copilot", "session-state");
+const SESSION_STATE_ROOT = join(copilotHome(), "session-state");
 let sessionOverride = null;
 let sessionOverrideFor = undefined;
 let overrideWarningShown = false;
@@ -329,7 +330,7 @@ function persistState() {
   try {
     const sid = state.sessionId;
     if (!sid) return;
-    const dir = join(homedir(), ".copilot", "session-state", sid);
+    const dir = join(copilotHome(), "session-state", sid);
     // Don't create the dir -- an active session already owns it; a missing
     // dir means there's nothing meaningful to associate the sidecar with.
     if (!existsSync(dir)) return;

@@ -529,7 +529,12 @@ function Invoke-PreparedPostToolRead {
         else { $session = $env:COPILOT_AGENT_SESSION_ID }
         if ($session -isnot [string] -or
             $session -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { return ,@{} }
-        $sessionHome = [IO.Path]::Combine($env:USERPROFILE, '.copilot', 'session-state', $session)
+        $copilotHome = if ($env:COPILOT_HOME -and $env:COPILOT_HOME.Trim()) {
+            Get-PreparedWorktreesPath $env:COPILOT_HOME.Trim()
+        } else {
+            [IO.Path]::Combine($env:USERPROFILE, '.copilot')
+        }
+        $sessionHome = [IO.Path]::Combine($copilotHome, 'session-state', $session)
         if (-not $PreparedMembership -and -not (Test-PreparedManagedWorktreesSession -Raw $Raw)) {
             if ($env:COPILOT_EXTENSIONS_CONTEXT) { return $null }
             return ,@{}
