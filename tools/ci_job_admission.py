@@ -62,12 +62,13 @@ def select_jobs(paths: Iterable[str], *, event: str) -> Admission:
             manager = True
             if path.startswith("plugins/agent-dispatch/"):
                 dispatch = True
+        elif path == "TESTING.md" or (path.startswith("docs/testing/") and path.endswith(".md")):
+            # TESTING and its topic pages govern the harnesses even when no implementation changed.
+            return Admission(True, True, True, "shared-test-contract", chat=True)
         elif path.startswith(("docs/", "efforts/", "visions/")) and path.endswith(".md"):
             continue
         elif "/" not in path and path.endswith(".md"):
-            # TESTING governs the harnesses even when no implementation changed.
-            if path == "TESTING.md":
-                return Admission(True, True, True, "shared-test-contract", chat=True)
+            continue
         elif path.startswith("services/index/"):
             continue
         else:
@@ -85,7 +86,7 @@ def changed_paths(repo: Path, base: str, head: str) -> list[str]:
         ["git", "-C", str(repo), "diff", "--no-ext-diff", "--no-textconv",
          "--name-only", "--no-renames", "-z", f"{base}...{head}", "--"],
         env=env, capture_output=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()

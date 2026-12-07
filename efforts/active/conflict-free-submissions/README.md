@@ -120,7 +120,8 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 - [ ] Workflow path filters, typecheck projects, human-output declarations and installer asset lists use globs or per-directory declarations.
 
 ### Phase 4 — Monolithic docs
-- [ ] Split `TESTING.md` and `docs/pipelines.md` into per-component documents behind an index.
+- [x] `TESTING.md`: one page per topic under `docs/testing/` behind an index (#15700).
+- [ ] `docs/pipelines.md`: per-component documents behind an index.
 
 ### Phase 5 — Vendored copies
 - [ ] Materialize shared-library copies at build or package time instead of checking them in.
@@ -142,7 +143,7 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 
 - [ ] Each phase keeps its derived file's objective: tests prove the same refusals (missing/skipped/extra tests, unadmitted imports, changed bytes during a run, unreleased closure, stale reuse evidence).
 - [ ] A PR that edits only production source in the packet's closure needs no other file change and passes required CI.
-- [ ] Promotion qualifies and publishes a candidate end to end after Phase 1.
+- [x] Promotion qualifies and publishes a candidate end to end after Phase 1.
 - [ ] Re-run the conflict replay on PRs merged after Phase 1 and after Phase 6; the non-source conflict share falls toward zero.
 
 ## Proposal
@@ -211,3 +212,10 @@ _Pending._
 - The JSON files stay as a mirror for installed readers. New readers evaluate both on every query and refuse a disagreement; the checker compares the reader with Git and the mirror on every tracked path (18,580 paths, 7,931 excluded, no disagreement). The 22 per-plugin mirror patterns collapse to `plugins/*/tests`, which installed readers accept, so a new plugin needs no release-scope edit.
 - Decided: patterns may not end in `/`. Queries name paths that may not exist (generated `apps/` entries), so a directory-only pattern would answer differently for a directory queried as a path; the JSON prefix semantics also match both.
 - Under `.github` only the top-level decision applies, as in the JSON reader; the checker reports a `.promotionignore` there or a pattern Git applies there.
+
+### 2026-12-07 — First derived promotion; 1c merged; TESTING.md split
+- The first promotion after 1b (Dev `b1c3c5282b`) ran the derived packet (`copilot-extensions.promotion-derived-candidate-units/v1`, 11,829 cases in 226 s hosted), published and read back its evidence, and landed on Main as #15712. Validation Plan item 3 is met.
+- #15711 (1c) merged with no review findings. Phase 1 is complete.
+- Decided: Phase 4's `TESTING.md` split goes before the rest of Phase 2 and Phase 3. The file was 1,047,829 bytes, under 1 KiB from the 1 MiB `check-large-files` cap (#15700), so the next substantial testing note anywhere would have failed CI.
+- Each of the 78 sections is now `docs/testing/<anchor>.md` with headings promoted one level and relative links rebased; the untitled 87 KB preamble, where contributors prepended notes, is `docs/testing/component-notes.md`. `TESTING.md` keeps the plugin test links and an index (8 KB). Links to `TESTING.md` anchors in 11 other documents point at the pages; a link checker over the index, the pages and those documents finds no new broken target. CI job admission still treats the pages as the shared test contract.
+- The split is generated from Dev's `TESTING.md` by a script kept outside the repository, so a rebase conflict is resolved by regenerating rather than hand-merging.

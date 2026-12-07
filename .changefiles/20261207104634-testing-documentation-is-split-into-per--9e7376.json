@@ -1,0 +1,9 @@
+{
+  "comment": "Testing documentation is split into per-topic pages under docs/testing; CI job admission treats those pages as the shared test contract.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
