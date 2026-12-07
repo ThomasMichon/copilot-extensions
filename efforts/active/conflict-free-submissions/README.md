@@ -108,7 +108,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 - [x] "No same-PR hash pins" is repository guidance (`CONTRIBUTING.md`, `.github/copilot-instructions.md`, `REVIEW.md`), with the exceptions below tracked here.
 
 ### Phase 1 — Derived unit packet ([design](unit-packet-derivation.md))
-- [ ] 1a. Unit evidence binds to commits, not per-file digests: the qualifier accepts a Dev commit without the manifest, checks Dev-to-candidate equality with Git, and recomputes selection from the reviewed test directory and in-file exclusions. A promotion qualifies with it. (The digest-based draft #15661 is on hold.)
+- [ ] 1a. Unit evidence binds to commits, not per-file digests: the qualifier accepts a Dev commit without the manifest, checks Dev-to-candidate equality with Git, and recomputes selection from the reviewed test directory and in-file exclusions. A promotion qualifies with it. (A digest-based draft was withdrawn.)
 - [ ] 1b. Only after a promotion qualifies with 1a: the runner selects every case in the test directory minus in-file exclusions, records the commit and the files it read, and emits no per-file digests; delete `tools/promotion-unit-manifest.json` and move its readers; PR-CI reuse compares the evidence commit to the new head with `git diff` over the files read and the whole test directory, so an added test forces a fresh run; update docs and contributor guidance.
 - [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
@@ -157,7 +157,7 @@ _Pending._
 ### 2026-12-07 — No same-PR hash pins
 - Plan landed in #15654.
 - Operator steers 7–8: no system may require a PR to commit hashes of its own files; lock-in happens after merge and only triggers refreshes. Added as Phase 0 guidance; scanned and listed existing exceptions.
-- Phase 1 redesigned around commit identity and `git diff`. The digest-based 1a draft (#15661) is held: it rebuilt the template from per-file digests the runner records, which this rule rules out. Its Copilot review also asked whether packet-provided selection is acceptable; recomputing selection from the reviewed directory answers that.
+- Phase 1 redesigned around commit identity and `git diff`. A digest-based 1a draft was withdrawn: it rebuilt the template from per-file digests the runner records, which this rule rules out. Its Copilot review also asked whether packet-provided selection is acceptable; recomputing selection from the reviewed directory answers that.
 - The qualifier and publisher run from the promoted Dev commit and Main's workflow only passes the manifest path, so Phase 1 needs no controller change while that argument stays.
 - Editing `tools/qualify_promotion_candidate.py` turns on the whole-file strict type check (143 existing errors), so new qualifier logic goes in a new, fully typed module.
 - Collecting the test directory finds 82 cases the manifest does not admit (14 of them in `test_candidate_workflow.py` and `test_unittest_lifecycle.py`, which are never collected), so 1b needs in-file exclusions or moves.
