@@ -48,21 +48,25 @@ def addressed_process(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class BindingBus(ReloadBus):
-    def __init__(self, home: Path, kind: str = "self") -> None:
+    def __init__(
+        self, home: Path, kind: str = "self", *,
+        create_files: bool = True, tiers: tuple[str, ...] | None = None,
+    ) -> None:
         super().__init__()
         self.home = home
         self.kind = kind
         tasks = self_update_tasks if kind == "self" else fleet_update_tasks
-        self.tiers = tuple(tasks.TIER_SPECS)[:2]
+        self.tiers = tuple(tasks.TIER_SPECS)[:2] if tiers is None else tiers
         self.directory = home / ".config" / "systemd" / "user"
-        self.directory.mkdir(parents=True)
+        if create_files:
+            self.directory.mkdir(parents=True)
         generated = home / "runtime" / "systemd"
         self.paths: tuple[Path, ...] = (
             generated / "generator.early", self.directory,
             generated / "generator", generated / "generator.late",
         )
         for path in self.paths:
-            if path != self.directory:
+            if create_files and path != self.directory:
                 path.mkdir(parents=True)
         self.names = tuple(
             tasks.TIER_SPECS[tier].task_name + suffix
@@ -72,7 +76,7 @@ class BindingBus(ReloadBus):
         self.loaded = set(self.names)
         self.change: Callable[[Message, Message], Message] = lambda request, reply: reply
         self.intercept = self._binding_reply
-        for tier in self.tiers:
+        for tier in self.tiers if create_files else ():
             stem = tasks.TIER_SPECS[tier].task_name
             (self.directory / f"{stem}.service").write_bytes(
                 tasks.render_linux_service_unit(tier, home=home).encode("utf-8"),
@@ -80,7 +84,10 @@ class BindingBus(ReloadBus):
             (self.directory / f"{stem}.timer").write_bytes(
                 tasks.render_linux_timer_unit(tier).encode("utf-8"),
             )
-        self.bodies = {name: (self.directory / name).read_text() for name in self.names}
+        self.bodies = {
+            name: (self.directory / name).read_text()
+            for name in self.names if (self.directory / name).is_file()
+        }
 
     async def call(self, request: Message) -> Message:
         if request.member == "GetAll" and request.path == reader._MANAGER_PATH:

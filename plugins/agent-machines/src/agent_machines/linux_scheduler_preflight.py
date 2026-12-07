@@ -1,12 +1,16 @@
-"""Unwired, unloaded-only scheduler observations; never a retirement lease."""
+"""Non-loading scheduler observations; never a retirement lease."""
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import sys
 
 from . import scheduler_retirement as retirement
+from .linux_scheduler_binding import _SearchScope
+from .linux_scheduler_links import LinuxActivationLinks
 from .systemd_manager_reader import (
     LoadedUnit,
     ManagerObservation,
@@ -25,6 +29,109 @@ def _require_absent(paths: tuple[Path, ...]) -> None:
 
 
 @dataclass(frozen=True)
+class LinuxSchedulerPresence:
+    """Files and loaded-name presence, without claiming cached-definition ownership."""
+
+    directory: Path
+    files: retirement.LinuxUnitProof
+    shadow_paths: tuple[Path, ...]
+    manager: ManagerObservation
+    _scope: _SearchScope
+    _links: LinuxActivationLinks | None = None
+
+    @property
+    def definition_present(self) -> bool:
+        return any(item.contents is not None for item in self.files.files.values())
+
+    @property
+    def loaded(self) -> bool:
+        return any(isinstance(item, LoadedUnit) for item in self.manager.units)
+
+    @property
+    def activation_present(self) -> bool:
+        return self._links is not None and self._links.link is not None
+
+    def verify_files(self) -> None:
+        try:
+            _require_absent(self.shadow_paths)
+            self._scope.verify()
+            self.files.verify()
+            if self._links is not None:
+                self._links.verify()
+        except (OSError, retirement.RetirementRefused) as exc:
+            self.files._refuse(f"unit search path cannot be verified: {exc}")
+
+
+async def inspect_linux_scheduler_presence(
+    kind: str,
+    tier: str,
+    *,
+    home: Path,
+    bus_path: Path,
+    account_uid: int,
+    timeout: float = 5.0,
+) -> LinuxSchedulerPresence:
+    """Observe files and GetUnit on the selected manager without loading a unit."""
+    if sys.platform != "linux":
+        raise retirement.RetirementRefused("Linux scheduler preflight requires Linux")
+    if not isinstance(home, Path) or not home.is_absolute() or ".." in home.parts:
+        raise retirement.RetirementRefused("Linux scheduler home must be absolute")
+    tasks = retirement._retirement_tasks(kind)
+    if tier not in tasks.TIER_SPECS:
+        raise retirement.RetirementRefused(f"unsupported scheduler tier: {tier}")
+    directory = retirement._single_linux_unit_directory(tasks, home)
+    unit = tasks.TIER_SPECS[tier].task_name
+    names = (f"{unit}.service", f"{unit}.timer")
+    try:
+        files = retirement.LinuxUnitProof.capture(tuple(directory / name for name in names))
+        manager = await read_manager_units(
+            names, bus_path=bus_path, account_uid=account_uid, timeout=timeout,
+        )
+        if (
+            tuple(item.name for item in manager.units) != names
+            or manager.bus_path != bus_path or manager.account_uid != account_uid
+        ):
+            raise retirement.RetirementRefused("manager did not address the exact unit pair")
+        if str(directory) not in manager.unit_path:
+            raise retirement.RetirementRefused("legacy directory is outside the manager search path")
+        shadows = tuple(
+            Path(path) / name
+            for path in dict.fromkeys(manager.unit_path)
+            if Path(path) != directory
+            for name in names
+        )
+        _require_absent(shadows)
+        scope = _SearchScope.capture(manager.unit_path, directory, names)
+        links = LinuxActivationLinks.capture(manager.unit_path, directory, names)
+        result = LinuxSchedulerPresence(directory, files, shadows, manager, scope, links)
+        result.verify_files()
+        if retirement._single_linux_unit_directory(tasks, home) != directory:
+            raise retirement.RetirementRefused("legacy unit directory changed during preflight")
+        return result
+    except OSError as exc:
+        raise retirement.RetirementRefused(f"Linux scheduler files are unavailable: {exc}") from exc
+
+
+def read_linux_scheduler_presence(
+    kind: str, tier: str, *, home: Path | None,
+) -> LinuxSchedulerPresence:
+    """Synchronous CLI boundary; select this account's manager, not ambient bus routing."""
+    if sys.platform != "linux":
+        raise retirement.RetirementRefused("Linux scheduler preflight requires Linux")
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise retirement.RetirementRefused("synchronous scheduler inspection needs a CLI context")
+    uid = os.getuid()
+    return asyncio.run(inspect_linux_scheduler_presence(
+        kind, tier, home=home if home is not None else Path.home(),
+        bus_path=Path("/run/user") / str(uid) / "bus", account_uid=uid,
+    ))
+
+
+@dataclass(frozen=True)
 class UnloadedLinuxDefinition:
     """A point-in-time file/manager binding, not permission to change a scheduler."""
 
@@ -34,11 +141,13 @@ class UnloadedLinuxDefinition:
     files: retirement.LinuxUnitProof
     shadow_paths: tuple[Path, ...]
     manager: ManagerObservation
+    _scope: _SearchScope
 
     def verify_files(self) -> None:
         """Check only captured files and other search-path names, not manager state."""
         try:
             _require_absent(self.shadow_paths)
+            self._scope.verify()
             self.files.verify()
         except (OSError, retirement.RetirementRefused) as exc:
             self.files._refuse(f"unit search path cannot be verified: {exc}")
@@ -61,46 +170,24 @@ async def inspect_unloaded_linux_definition(
     and fresh mutation-time manager/lock checks. No existing entrypoint calls
     this function; its result must never gate incoming installation readiness.
     """
-    if sys.platform != "linux":
-        raise retirement.RetirementRefused("Linux scheduler preflight requires Linux")
-    if not isinstance(home, Path) or not home.is_absolute() or ".." in home.parts:
-        raise retirement.RetirementRefused("Linux scheduler home must be absolute")
-    tasks = retirement._retirement_tasks(kind)
-    if tier not in tasks.TIER_SPECS:
-        raise retirement.RetirementRefused(f"unsupported scheduler tier: {tier}")
     retirement._require_idle_tier_lock(kind, tier, home)
-    directory = retirement._single_linux_unit_directory(tasks, home)
-    unit = tasks.TIER_SPECS[tier].task_name
-    names = (f"{unit}.service", f"{unit}.timer")
-    try:
-        proof = retirement.LinuxUnitProof.capture(tuple(directory / name for name in names))
-        present, _, body = retirement._inspect_linux_definition_proof(
-            kind, tasks, tier, proof, directory=directory, home=home, machine=machine,
+    observation = await inspect_linux_scheduler_presence(
+        kind, tier, home=home, bus_path=bus_path, account_uid=account_uid, timeout=timeout,
+    )
+    if observation.loaded:
+        raise retirement.RetirementRefused(
+            "loaded unit definition is not proved; preserve the registration",
         )
-        observation = await read_manager_units(
-            names, bus_path=bus_path, account_uid=account_uid, timeout=timeout,
-        )
-        if any(isinstance(item, LoadedUnit) for item in observation.units):
-            raise retirement.RetirementRefused(
-                "loaded unit definition is not proved; preserve the registration",
-            )
-        if observation.units != tuple(UnloadedUnit(name) for name in names):
-            raise retirement.RetirementRefused("manager did not address the exact unit pair")
-        if str(directory) not in observation.unit_path:
-            raise retirement.RetirementRefused("legacy directory is outside the manager search path")
-        shadows = tuple(
-            Path(path) / name
-            for path in dict.fromkeys(observation.unit_path)
-            if Path(path) != directory
-            for name in names
-        )
-        result = UnloadedLinuxDefinition(
-            directory, present, body, proof, shadows, observation,
-        )
-        result.verify_files()
-        if retirement._single_linux_unit_directory(tasks, home) != directory:
-            raise retirement.RetirementRefused("legacy unit directory changed during preflight")
-        retirement._require_idle_tier_lock(kind, tier, home)
-        return result
-    except OSError as exc:
-        raise retirement.RetirementRefused(f"Linux scheduler files are unavailable: {exc}") from exc
+    if not all(isinstance(item, UnloadedUnit) for item in observation.manager.units):
+        raise retirement.RetirementRefused("manager did not address the exact unloaded unit pair")
+    present, _, body = retirement._inspect_linux_definition_proof(
+        kind, retirement._retirement_tasks(kind), tier, observation.files,
+        directory=observation.directory, home=home, machine=machine,
+    )
+    result = UnloadedLinuxDefinition(
+        observation.directory, present, body, observation.files,
+        observation.shadow_paths, observation.manager, observation._scope,
+    )
+    result.verify_files()
+    retirement._require_idle_tier_lock(kind, tier, home)
+    return result

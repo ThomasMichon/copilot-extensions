@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
+from collections.abc import Callable
 
 import pytest
 
@@ -57,10 +58,14 @@ def put_units(home: Path, kind: str = "self") -> tuple[Path, Path]:
     tasks = self_update_tasks if kind == "self" else fleet_update_tasks
     directory = home / ".config" / "systemd" / "user"
     directory.mkdir(parents=True)
+    for parent in (home / ".config", home / ".config/systemd", directory):
+        parent.chmod(0o700)
     stem = f"agent-machines-{kind}-update-sweep"
     service, timer = directory / f"{stem}.service", directory / f"{stem}.timer"
     service.write_bytes(tasks.render_linux_service_unit("sweep", home=home).encode("utf-8"))
     timer.write_bytes(tasks.render_linux_timer_unit("sweep").encode("utf-8"))
+    service.chmod(0o600)
+    timer.chmod(0o600)
     return service, timer
 
 
@@ -71,6 +76,33 @@ def test_absent_pair_does_not_create_any_scheduler_path(
     assert not result.definition_present and result.service_body == ""
     assert result.manager is observation and not result.files.mutated
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("change", ["remove", "replace"])
+def test_presence_revalidates_leftover_activation_links_without_loading_names(
+    tmp_path: Path, observation: ManagerObservation, monkeypatch: pytest.MonkeyPatch,
+    kind: str, change: str,
+) -> None:
+    tasks: Any = self_update_tasks if kind == "self" else fleet_update_tasks
+    stem = tasks.TIER_SPECS["sweep"].task_name
+    observation = replace(
+        observation, units=tuple(UnloadedUnit(stem + suffix) for suffix in (".service", ".timer")),
+    )
+    parent = tmp_path / ".config/systemd/user/timers.target.wants"
+    parent.mkdir(parents=True)
+    link = parent / (stem + ".timer")
+    link.symlink_to("../" + link.name)
+    monkeypatch.setattr(preflight, "read_manager_units", AsyncMock(return_value=observation))
+    result = asyncio.run(preflight.inspect_linux_scheduler_presence(
+        kind, "sweep", home=tmp_path,
+        bus_path=observation.bus_path, account_uid=observation.account_uid,
+    ))
+    link.rename(tmp_path / "retained-link")
+    if change == "replace":
+        link.symlink_to("../" + link.name)
+    with pytest.raises(retirement.RetirementRefused, match="activation"):
+        result.verify_files()
 
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])
@@ -239,3 +271,184 @@ def test_file_verification_preserves_an_already_started_mutation(
         result.verify_files()
     assert caught.value.changed
     assert service.read_text() == "explicit fixture replacement"
+
+
+@pytest.fixture
+def adapter_reader(
+    observation: ManagerObservation, monkeypatch: pytest.MonkeyPatch,
+) -> AsyncMock:
+    async def read(
+        names: tuple[str, ...], *, bus_path: Path, account_uid: int, timeout: float,
+    ) -> ManagerObservation:
+        return replace(
+            observation, bus_path=bus_path, account_uid=account_uid,
+            units=tuple(UnloadedUnit(name) for name in names),
+        )
+
+    reader = AsyncMock(side_effect=read)
+    monkeypatch.setattr(preflight, "read_manager_units", reader)
+    monkeypatch.setattr(preflight, "os", SimpleNamespace(getuid=lambda: 1234))
+    for tasks in (fleet_update_tasks, self_update_tasks):
+        monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="linux"))
+    return reader
+
+
+def no_scheduler_command(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("an observation must not invoke a loading scheduler command")
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("shape", ["absent", "service-only", "pair", "loaded"])
+def test_real_status_adapters_never_load_or_infer_cached_ownership(
+    tmp_path: Path, observation: ManagerObservation, adapter_reader: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch, kind: str, shape: str,
+) -> None:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    if shape in {"pair", "service-only"}:
+        _, timer = put_units(tmp_path, kind)
+        if shape == "service-only":
+            timer.unlink()
+    if shape == "loaded":
+        name = tasks.TIER_SPECS["sweep"].task_name
+        adapter_reader.side_effect = None
+        adapter_reader.return_value = replace(
+            observation, bus_path=Path("/run/user/1234/bus"), account_uid=1234,
+            units=(
+                LoadedUnit(name + ".service", "/org/freedesktop/systemd1/unit/example"),
+                UnloadedUnit(name + ".timer"),
+            ),
+        )
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/unrelated/bus")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/unrelated/runtime")
+    snapshot = tasks.query_systemd_timer(
+        "sweep", runner=no_scheduler_command, resolve_binary=lambda name: name, home=tmp_path,
+    )
+    assert snapshot.present is (shape != "absent")
+    assert not snapshot.unavailable
+    assert snapshot.definition_verified is (shape == "absent")
+    assert not snapshot.matching
+    assert snapshot.enabled is (False if shape == "absent" else None)
+    assert snapshot.execute is None and snapshot.arguments is None
+    assert adapter_reader.await_args is not None
+    assert adapter_reader.await_args.kwargs == {
+        "bus_path": Path("/run/user/1234/bus"), "account_uid": 1234, "timeout": 5.0,
+    }
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_status_adapter_does_not_convert_transport_failure_to_absence(
+    tmp_path: Path, adapter_reader: AsyncMock, kind: str,
+) -> None:
+    adapter_reader.side_effect = ManagerReadError("transport-error")
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    snapshot = tasks.query_systemd_timer(
+        "sweep", runner=no_scheduler_command, resolve_binary=lambda name: name, home=tmp_path,
+    )
+    assert snapshot.present and snapshot.unavailable and not snapshot.matching
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_real_retirement_adapter_refuses_loaded_names_before_any_command(
+    tmp_path: Path, observation: ManagerObservation, adapter_reader: AsyncMock,
+    kind: str, private_retirement_manager: Callable[..., list[Any]],
+) -> None:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    paths = put_units(tmp_path, kind)
+    original = {path: path.read_bytes() for path in paths}
+    name = tasks.TIER_SPECS["sweep"].task_name
+    adapter_reader.side_effect = None
+    adapter_reader.return_value = replace(
+        observation, bus_path=Path("/run/user/1234/bus"), account_uid=1234,
+        units=(
+            UnloadedUnit(name + ".service"),
+            LoadedUnit(name + ".timer", "/org/freedesktop/systemd1/unit/example"),
+        ),
+    )
+    def unproved(request: Any, reply: Any) -> Any:
+        if request.member == "GetAll" and request.path != "/org/freedesktop/systemd1":
+            reply.body = [{}]
+        return reply
+
+    buses = private_retirement_manager(tmp_path, kind, change=unproved)
+    with pytest.raises(retirement.RetirementRefused, match="invalid-unit-properties"):
+        tasks.unregister_systemd_timer(
+            "sweep", runner=no_scheduler_command, resolve_binary=lambda name: name, home=tmp_path,
+        )
+    assert {path: path.read_bytes() for path in paths} == original
+    assert buses and not any(
+        call.member in {"Reload", "StopUnit", "RefUnit"} for bus in buses for call in bus.calls
+    )
+
+
+def test_sync_cli_adapter_refuses_nested_event_loop_without_leaking_a_coroutine(
+    tmp_path: Path, adapter_reader: AsyncMock,
+) -> None:
+    async def call() -> None:
+        with pytest.raises(retirement.RetirementRefused, match="CLI context"):
+            preflight.read_linux_scheduler_presence("self", "sweep", home=tmp_path)
+
+    asyncio.run(call())
+    adapter_reader.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("desired_present", [False, True])
+def test_real_reconciler_preserves_loaded_pair_without_recording_success(
+    tmp_path: Path, observation: ManagerObservation, adapter_reader: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch, kind: str, desired_present: bool,
+    private_retirement_manager: Callable[..., list[Any]],
+) -> None:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    paths = put_units(tmp_path, kind)
+    original = {path: path.read_bytes() for path in paths}
+    name = tasks.TIER_SPECS["sweep"].task_name
+    adapter_reader.side_effect = None
+    adapter_reader.return_value = replace(
+        observation, bus_path=Path("/run/user/1234/bus"), account_uid=1234,
+        units=(
+            LoadedUnit(name + ".service", "/org/freedesktop/systemd1/unit/example"),
+            UnloadedUnit(name + ".timer"),
+        ),
+    )
+    monkeypatch.setattr(tasks, "linux_systemd_user_available", lambda **kwargs: True)
+    def unproved(request: Any, reply: Any) -> Any:
+        if request.member == "GetAll" and request.path != "/org/freedesktop/systemd1":
+            reply.body = [{}]
+        return reply
+
+    buses = private_retirement_manager(tmp_path, kind, change=unproved)
+    result = tasks.reconcile_scheduled_task(
+        "sweep", desired_present=desired_present, home=tmp_path,
+        runner=no_scheduler_command, resolve_binary=lambda name: name,
+        record_task_config=no_scheduler_command,
+    )
+    assert not result.changed and not result.ok
+    assert result.status == "error" and "invalid-unit-properties" in result.detail
+    assert buses
+    assert not any(
+        call.member in {"Reload", "StopUnit", "RefUnit"} for bus in buses for call in bus.calls
+    )
+    assert {path: path.read_bytes() for path in paths} == original
+
+
+@pytest.mark.parametrize("root", [0, 1, 2])
+@pytest.mark.parametrize("auxiliary", ["service.d", "agent-.service.d", "timer.wants"])
+def test_unloaded_preflight_rejects_auxiliary_definitions_in_every_search_root(
+    tmp_path: Path, observation: ManagerObservation, monkeypatch: pytest.MonkeyPatch,
+    root: int, auxiliary: str,
+) -> None:
+    put_units(tmp_path)
+    path = Path(observation.unit_path[root]) / auxiliary
+    path.mkdir(parents=True)
+    with pytest.raises(retirement.RetirementRefused, match="unsupported unit search entry"):
+        inspect(tmp_path, observation, monkeypatch)
+
+
+def test_presence_file_verification_rejects_replaced_search_ancestor(
+    tmp_path: Path, adapter_reader: AsyncMock,
+) -> None:
+    observed = preflight.read_linux_scheduler_presence("self", "sweep", home=tmp_path)
+    directory = Path(observed.manager.unit_path[0])
+    directory.mkdir()
+    with pytest.raises(retirement.RetirementRefused, match="ancestor changed"):
+        observed.verify_files()

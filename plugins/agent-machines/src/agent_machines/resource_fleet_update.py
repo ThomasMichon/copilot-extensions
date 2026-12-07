@@ -8,6 +8,7 @@ so a requirement package can opt a machine into the scheduled
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from . import fleet_update as _fleet_update
@@ -25,7 +26,7 @@ from .resources import (
 class FleetUpdateResourceHandler(ResourceHandler):
     TYPE = "fleet-update"
 
-    def identity(self, decl: dict[str, Any]) -> tuple:
+    def identity(self, decl: dict[str, Any]) -> tuple[str, str]:
         return (self.TYPE, str(decl.get("tier")))
 
     def display_id(self, decl: dict[str, Any]) -> str:
@@ -61,6 +62,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
             )
         if decision:
             decisions.append(decision)
+            assert info is not None
             findings.append(info)
         return {
             "tier": ident[1],
@@ -74,8 +76,13 @@ class FleetUpdateResourceHandler(ResourceHandler):
         self, resolved: ResolvedResource, ctx: ResourceContext, dry_run: bool
     ) -> ResourceResult:
         desired_present = str(resolved.desired.get("state", "present")) != "absent"
+        backend_label = (
+            "systemd --user timer" if ctx.platform in ("linux", "wsl") else "Scheduled Task"
+        )
 
-        def runner(argv: list[str], *, cwd=None, timeout=1800):
+        def runner(
+            argv: list[str], *, cwd: Path | None = None, timeout: int = 1800,
+        ) -> _fleet_update.CommandResult:
             _ = cwd, timeout
             outcome = ctx.runner(argv)
             return _fleet_update.CommandResult(
@@ -87,6 +94,22 @@ class FleetUpdateResourceHandler(ResourceHandler):
 
         if dry_run:
             task = _fleet_update.query_task_state(resolved.id, runner=runner, home=ctx.home)
+            if task.unavailable:
+                return ResourceResult(
+                    self.TYPE, resolved.id, False, True, "none",
+                    detail=f"{backend_label} inspection is unavailable; no action is verified",
+                    skipped_reason="scheduler inspection unavailable",
+                )
+            if task.present and not task.definition_verified:
+                action = "refresh" if desired_present else "remove"
+                return ResourceResult(
+                    self.TYPE, resolved.id, True, True,
+                    "install" if desired_present else "uninstall",
+                    detail=(
+                        f"would {action} the {backend_label} if admitted by lifecycle checks; "
+                        "its definition is unverified"
+                    ),
+                )
             if desired_present and not task.present:
                 return ResourceResult(
                     self.TYPE,
@@ -94,7 +117,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
                     True,
                     True,
                     "install",
-                    detail="would register the Scheduled Task",
+                    detail=f"would register the {backend_label}",
                 )
             if desired_present and task.enabled is False:
                 return ResourceResult(
@@ -103,7 +126,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
                     True,
                     True,
                     "install",
-                    detail="would enable the existing Scheduled Task",
+                    detail=f"would enable the existing {backend_label}",
                 )
             if desired_present and not task.matching:
                 return ResourceResult(
@@ -112,7 +135,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
                     True,
                     True,
                     "install",
-                    detail="would refresh the Scheduled Task definition",
+                    detail=f"would refresh the {backend_label} definition",
                 )
             if (not desired_present) and task.present:
                 return ResourceResult(
@@ -121,7 +144,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
                     True,
                     True,
                     "uninstall",
-                    detail="would remove the Scheduled Task",
+                    detail=f"would remove the {backend_label}",
                 )
             return ResourceResult(
                 self.TYPE,
@@ -130,9 +153,9 @@ class FleetUpdateResourceHandler(ResourceHandler):
                 True,
                 "none",
                 detail=(
-                    "Scheduled Task is already registered"
+                    f"{backend_label} is already registered"
                     if desired_present
-                    else "Scheduled Task is already absent"
+                    else f"{backend_label} is already absent"
                 ),
             )
 
