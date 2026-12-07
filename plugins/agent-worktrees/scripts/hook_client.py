@@ -7,10 +7,7 @@ import importlib.util
 import json
 import os
 import re
-import signal
-import shutil
 import socket
-import subprocess
 import sys
 import time
 from functools import cache
@@ -523,15 +520,16 @@ def _fallback_legacy_session_start(
     payload: Payload, *, skip_reconcile: bool = False, report_only: bool = False,
 ) -> Payload:
     """Run non-install hooks; the legacy skip argument has no remaining install work."""
+    import shutil
+    import signal
+    import subprocess
     scripts = Path(__file__).resolve().parent
     if os.name == "nt":
         shell = shutil.which("pwsh") or shutil.which("powershell.exe")
-        suffix = ".ps1"
-        prefix = [shell, "-NoLogo", "-NoProfile", "-File"] if shell else []
+        suffix, prefix = ".ps1", ([shell, "-NoLogo", "-NoProfile", "-File"] if shell else [])
     else:
         shell = shutil.which("bash")
-        suffix = ".sh"
-        prefix = [shell] if shell else []
+        suffix, prefix = ".sh", ([shell] if shell else [])
     if not prefix:
         return {}
     specs = (

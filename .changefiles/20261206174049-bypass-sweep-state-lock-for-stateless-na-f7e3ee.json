@@ -1,0 +1,9 @@
+{
+  "comment": "Bypass sweep state_lock for stateless native preToolUse and trim PowerShell/Python hook startup overhead",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
