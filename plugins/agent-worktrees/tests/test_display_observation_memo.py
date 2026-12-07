@@ -750,6 +750,41 @@ def test_shared_packed_reads_admit_only_stable_successful_reads(
     assert len(reads) == 3
 
 
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_shared_packed_reads_scan_replace_refs_once_per_stable_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packed = tmp_path / "packed-refs"
+    packed.write_text(f"{_BASE} refs/tags/v1\n", encoding="utf-8")
+    scans: list[int] = []
+    real_scan = memo._has_replace_refs
+    monkeypatch.setattr(memo, "_has_replace_refs", lambda refs: scans.append(len(refs)) or real_scan(refs))
+    shared = memo._PackedReads()
+
+    assert shared.shared(tmp_path) == ({"refs/tags/v1": _BASE}, False)
+    assert shared.shared(tmp_path) == ({"refs/tags/v1": _BASE}, False)
+    assert scans == [1]
+
+    packed.write_text(f"{_BASE} refs/tags/v1\n{_MOVED} refs/replace/{_BASE}\n", encoding="utf-8")
+    _touch(packed, 5)
+    assert shared.shared(tmp_path) is not None and shared.shared(tmp_path)[1] is True
+    assert scans == [1, 2]
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+@pytest.mark.parametrize("shared", [True, False])
+def test_packed_replace_refs_leave_the_layout_unmodelled(
+    layout: tuple[Path, Path, Path], shared: bool,
+) -> None:
+    common, _git_dir, worktree = layout
+    reads = memo._PackedReads() if shared else None
+    assert memo._layout(worktree, reads) is not None
+    (common / "packed-refs").write_text(f"{_MOVED} refs/replace/{_BASE}\n", encoding="utf-8")
+    assert memo._layout(worktree, reads) is None
+
+
 def _git(cwd: Path, *args: str) -> None:
     result = _REAL_GIT(*args, cwd=str(cwd), check=False)
     assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"

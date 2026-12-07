@@ -435,6 +435,11 @@ def test_journal_recovered_receipt_keeps_readonly_local_proof(local_worktree, mo
     owner = tracking.format_claim_ref(record.execution_machine, record.repo, record.worktree_id)
     assert tracking_producer_write._owned_record({"owner_ref": owner}, fixture.ledger)[0].receiving_allocation_present
     assert fixture.ledger.read_bytes() == before
+    # Recovery works on its own copy; the shared cached ledger load stays unrecovered.
+    from agent_worktrees import record_cache
+
+    cached = record_cache.cached_load(fixture.ledger, tracking._load_record_uncached, copy_result=False)
+    assert not cached.receiving_allocation_present
     record.receiving_allocation["token"] = "b" * 32
     assert not retained_checkout.is_local(record, config)
 
