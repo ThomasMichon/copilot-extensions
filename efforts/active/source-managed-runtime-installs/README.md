@@ -30,11 +30,12 @@ not set a shim or move an active service. Track rollout of the same read
 contract to apps separately from this bootstrap admission change.
 
 Current phase: every roster app is converted and both footprints publish
-side by side. Turn that proof into the committed, repeatable
+side by side, and the committed
 [test lanes](app-footprint-transition.md#committed-test-strategy-operator-adopted)
-the [operator adopted](inception-transcript.md#committed-test-strategy) (F5),
-running against the exact promoted bytes. Dogfood on a real machine and the
-default flip stay operator decisions.
+the [operator adopted](inception-transcript.md#committed-test-strategy) (F5)
+are merged (T0-T3). Next, their scheduled runs against consecutive promoted
+Main revisions feed the default-flip exit criteria. Dogfood on a real machine
+and the default flip stay operator decisions.
 
 > For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
 
@@ -908,7 +909,7 @@ Existing checked rows below retain only their historical scope.
   owners, alongside the F3 reference. Prove startup and default recovery for
   every applicable manifest row before prioritizing outgoing migration. Retain
   native and authorized installed gates.
-- [ ] F5: Realize the [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+- [x] F5: Realize the [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
   as reviewed, CI-passing lanes: T0 contract units, T1 per-app conformance
   harness with a real-profile isolation guard, T2 update/transition matrix and
   T3 real cold bootstrap. Required PR CI and promotion stay unit-only; the
@@ -1269,6 +1270,13 @@ independent configuration choice rather than forcing the Manager and suite
 onto one branch.
 
 ## Journal
+
+- 2026-12-07: F5 complete: the T0-T3
+  [committed test lanes](app-footprint-transition.md#committed-test-strategy-operator-adopted)
+  merged with required review and CI (#15635, #15665, #15645, #15685, #15682,
+  #15695, #15638). T2 found #15681 (two daemons after legacy->new),
+  which stays open and blocks the "no conversion issue open" exit criterion.
+  T4 dogfood, the default flip and rollout remain operator decisions.
 
 - 2026-12-07: Every roster app is converted and side-by-side `plugins/` plus
   `apps/` publication merged (tracked on #12905). The operator adopted the
