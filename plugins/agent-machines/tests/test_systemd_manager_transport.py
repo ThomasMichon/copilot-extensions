@@ -16,6 +16,7 @@ import pytest
 
 from agent_machines import systemd_manager_reader as reader
 from agent_machines import systemd_referenced_reader as referenced
+from agent_machines import systemd_reload_reader as reload_reader
 
 if sys.platform != "linux":
     pytest.skip("Linux abstract UNIX sockets are required", allow_module_level=True)
@@ -104,11 +105,14 @@ def test_cancelled_library_connect_closes_its_created_socket(
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("outcome", [
-    "success", "denied", "cancel", "cleanup-error", "cleanup-timeout",
+@pytest.mark.parametrize("mode,outcome", [
+    ("read", outcome)
+    for outcome in ("success", "denied", "cancel", "cleanup-error", "cleanup-timeout")
+] + [
+    ("reload", outcome) for outcome in ("success", "ack-only", "denied", "cancel")
 ])
 def test_referenced_read_on_a_fixture_bus_releases_its_connection(
-    monkeypatch: pytest.MonkeyPatch, outcome: str,
+    monkeypatch: pytest.MonkeyPatch, mode: str, outcome: str,
 ) -> None:
     from dbus_fast import Message, MessageType, Variant
     from dbus_fast.aio import MessageBus
@@ -127,7 +131,10 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
         )
         processes.append(daemon)
         service: MessageBus | None = None
-        operation: asyncio.Task[referenced.ReferencedManagerObservation] | None = None
+        operation: asyncio.Task[
+            referenced.ReferencedManagerObservation | reload_reader.ReloadedManagerObservation
+        ] | None = None
+        signal_sends: list[Awaitable[None]] = []
         calls: list[Message] = []
         references: set[str] = set()
         property_read = asyncio.Event()
@@ -151,6 +158,15 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                 if request.message_type != MessageType.METHOD_CALL:
                     return None
                 calls.append(request)
+                if request.member == "Reload":
+                    assert service is not None
+                    if outcome != "ack-only":
+                        for state in (True, False):
+                            signal_sends.append(service.send(Message.new_signal(
+                                reader._MANAGER_PATH, reader._MANAGER_INTERFACE,
+                                "Reloading", "b", [state],
+                            )))
+                    return Message.new_method_return(request)
                 if request.member == "Get":
                     return Message.new_method_return(request, "v", [Variant("as", ["/fixture/units"])])
                 if request.member == "GetUnit":
@@ -188,12 +204,31 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
             assert match is not None and match.message_type == MessageType.METHOD_RETURN
             original = reader._new_bus
             monkeypatch.setattr(reader, "_new_bus", lambda selected: original(address))
-            operation = asyncio.create_task(referenced.read_referenced_manager_definitions(
-                names, bus_path=Path("/fixture/explicit-bus"),
-                account_uid=os.getuid(), timeout=2.0,
-            ))
-            await asyncio.wait_for(property_read.wait(), 2.0)
-            if outcome == "cancel":
+
+            async def observe() -> (
+                referenced.ReferencedManagerObservation | reload_reader.ReloadedManagerObservation
+            ):
+                if mode == "reload":
+                    return await reload_reader.reload_and_read_manager_definitions(
+                        names, bus_path=Path("/fixture/explicit-bus"),
+                        account_uid=os.getuid(), timeout=2.0,
+                    )
+                return await referenced.read_referenced_manager_definitions(
+                    names, bus_path=Path("/fixture/explicit-bus"),
+                    account_uid=os.getuid(), timeout=2.0,
+                )
+
+            operation = asyncio.create_task(observe())
+            if outcome != "ack-only":
+                await asyncio.wait_for(property_read.wait(), 2.0)
+            if outcome == "ack-only":
+                with pytest.raises(
+                    reload_reader.ManagerReloadError, match="reload-cycle-unverified",
+                ) as raised:
+                    await operation
+                assert raised.value.reload_submitted
+                assert not property_read.is_set()
+            elif outcome == "cancel":
                 operation.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await operation
@@ -202,9 +237,14 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                     await operation
             else:
                 result = await operation
-                assert result.before.manager_owner == service.unique_name
-                assert result.before.manager_pid == os.getpid()
-                assert result.units[0].type_properties == (
+                if isinstance(result, reload_reader.ReloadedManagerObservation):
+                    assert result.reload_cycles == 1
+                    observed = result.definitions
+                else:
+                    observed = result
+                assert observed.before.manager_owner == service.unique_name
+                assert observed.before.manager_pid == os.getpid()
+                assert observed.units[0].type_properties == (
                     ("Environment", referenced.FrozenVariant("as", ("A=one two",))),
                 )
                 assert not references
@@ -216,7 +256,11 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                 interface=reader._BUS, member="NameHasOwner", signature="s", body=[client_name],
             ))
             assert reply is not None and reply.body == [False]
-            assert [c.body for c in calls if c.member == "RefUnit"] == [[name] for name in names]
+            assert [c.body for c in calls if c.member == "RefUnit"] == (
+                [] if outcome == "ack-only" else [[name] for name in names]
+            )
+            assert sum(c.member == "Reload" for c in calls) == int(mode == "reload")
+            await asyncio.gather(*signal_sends)
         finally:
             try:
                 try:
