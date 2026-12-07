@@ -1268,8 +1268,10 @@ client, a command target or an elevated relay) under one model:
   next launch of the session first retries its reap and is refused until
   every member is confirmed gone, so an empty ledger never admits a second
   launch beside it. A bridge exit in that double-failure window drops the
-  in-memory custody; the frontend's connection is already closed, so the
-  Host's own unexpected-disconnect reap remains the fallback.
+  in-memory custody, and that is a residual limitation. The Host runs with
+  the `acp` lifetime policy, which never self-reaps on a lost frontend, and no
+  sweep finds a Host that has no index record. That Host and its child keep
+  running until they are stopped manually.
 - **Conditional retirement.** Only a confirmed-gone launch retires its index
   record, off the event loop, and only when the record still holds the same
   launch nonce, Host PID and pinned token. An unreadable index retires nothing.
@@ -1281,8 +1283,9 @@ client, a command target or an elevated relay) under one model:
 - **Connection close.** After a reap records its intent, it closes the
   connector's ACP streams and Host socket (never with `TERMINATE`) and the
   Host's forwards, even when retirement is deferred, so a cancelled or failed
-  start never keeps the connection open and the Host's own disconnect reap
-  remains the fallback.
+  start never keeps the connection open. Closing the connection does not stop
+  the Host (the `acp` lifetime policy has no disconnect reap); the retained
+  custody, the cleanup hold or the `retiring` record drives the stop.
 - **Index reaps use the same stop.** Every teardown that reaps an indexed
   hosted launch through the launch fence (end, idle reap, recovery, monitoring,
   reattach and the liveness settle) uses this owner stop, never the pinned

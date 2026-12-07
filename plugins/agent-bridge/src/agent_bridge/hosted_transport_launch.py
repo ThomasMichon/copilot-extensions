@@ -650,8 +650,8 @@ class HostedLaunchCustody(LocalSpawner):
         that cannot be committed nothing is signalled and the result reports
         ``index_pending``: a later call retries, and meanwhile the durable
         hold refuses the session's relaunch until every member is seen to
-        exit (the closed frontend leaves the Host to its own
-        unexpected-disconnect reap). A launch no index record names yet (a
+        exit. Closing the frontend does not stop the Host: under the ``acp``
+        lifetime policy it never self-reaps on a lost frontend. A launch no index record names yet (a
         start that failed before registration) is signalled only once its
         cleanup hold is written. The blocking steps run in one worker that a
         cancelled caller still waits for; its outcome is kept, the retained
@@ -729,8 +729,9 @@ class HostedLaunchCustody(LocalSpawner):
                 self._pending_reap = result
         # Only after the intent is recorded are the connector's streams and
         # socket (never a TERMINATE) and the Host's forwards closed, so a
-        # deferred retirement still disconnects and the Host's own
-        # unexpected-disconnect reap remains the fallback.
+        # deferred retirement still disconnects. Disconnecting does not stop
+        # the Host (the acp lifetime policy has no disconnect reap); the
+        # recorded intent drives the retried stop.
         interrupted = await self._close_connection() or interrupted
         if interrupted:
             raise asyncio.CancelledError
