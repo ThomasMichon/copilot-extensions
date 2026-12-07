@@ -1,0 +1,9 @@
+{
+  "comment": "Add an unwired complete Timer-interface comparison for canonical scheduler renderings",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

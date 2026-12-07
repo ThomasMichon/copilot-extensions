@@ -228,6 +228,23 @@ retirement integration. It never vetoes incoming installation readiness.
 Private-bus controls exercise the real transport, not native systemd semantics
 or installed-manager acceptance.
 
+`systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
+comparison of the complete supported `Timer` interface against a supplied
+canonical timer rendering. It compares the target service, hourly or daily
+recurrence, persistence and timing options; the implicit accuracy must come
+from the addressed manager's `DefaultTimerAccuracyUSec`. Actual renderer output
+retains the different self-update and fleet-update daily times.
+Next-elapse/last-trigger timestamps and the last result are typed observations,
+not recurrence. Missing, duplicate, unknown or malformed properties and
+unsupported renderer forms refuse instead of silently omitting options.
+The supported property schema corresponds to systemd 255; an additional
+property on another release requires explicit support, not an ignored field.
+This covers only the type-specific `Timer` interface. Common `Unit` properties,
+the `Service` interface, file/manager binding, inactivity, mutation freshness
+and native qualification remain separate requirements. A matching timer is
+neither complete owned-definition recognition nor retirement admission, and
+an unmatched timer must not veto an incoming installation.
+
 `linux_scheduler_preflight.inspect_unloaded_linux_definition()` combines that
 reader with the existing exact file recognizer and recorded-lock observations
 for one self/fleet tier. Its caller explicitly selects the account and bus
