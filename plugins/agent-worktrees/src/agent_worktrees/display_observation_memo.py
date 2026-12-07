@@ -379,11 +379,25 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
         ):
             _store(
                 memo_key, before, dataclasses.replace(info),
-                provisional_max_age=None if verdict.reusable else verdict.provisional_ttl,
+                provisional_max_age=None if verdict.reusable else _provisional_max_age(
+                    selected, verdict.provisional_ttl,
+                ),
             )
         return info
 
     return classify
+
+
+def _provisional_max_age(tier: Tier, provisional_ttl: float | None) -> float | None:
+    """Reuse bound for a display fallback whose capped probe did not finish.
+
+    The fallback must survive at least the tier's dirty-recheck window.
+    Otherwise a roster pass longer than the probe backoff expires every
+    fallback before the next pass, and each pass repeats its slow probes.
+    """
+    if provisional_ttl is None:
+        return None
+    return max(provisional_ttl, tier.dirty_ttl)
 
 
 def snapshot(path: str, worktree_id: str, compute: Callable[[str], dict[str, str]]) -> dict[str, str]:

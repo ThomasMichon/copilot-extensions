@@ -1,0 +1,9 @@
+{
+  "comment": "Keep provisional display fallbacks for far-behind WIP worktrees until the tier dirty backstop, so roster passes longer than the cherry backoff stop repeating slow merge-base and tree-diff probes",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
