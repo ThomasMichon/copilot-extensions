@@ -18,6 +18,7 @@ seam operations:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -28,7 +29,7 @@ import subprocess
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from functools import wraps
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import quote
 
@@ -499,8 +500,15 @@ def codespace_session_operation(function: _Operation) -> _Operation:
 async def codespace_provider_call(
     function: Callable[..., Any], *args: Any, **kwargs: Any,
 ) -> AsyncIterator[Any]:
-    """Settle one bounded provider call and its local receipt before cancellation."""
-    operation = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    """Settle one bounded provider call and its local receipt before cancellation.
+
+    The worker is a bare executor future, never a Task: a shutdown cancels every
+    Task at once, and a cancelled wrapper reads as done while its thread still
+    runs. Nothing cancels this future; it completes only when the call returns.
+    """
+    operation = asyncio.get_running_loop().run_in_executor(None, partial(
+        contextvars.copy_context().run, function, *args, **kwargs,
+    ))
     cancellation: asyncio.CancelledError | None = None
     try:
         while not operation.done():

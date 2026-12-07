@@ -45,6 +45,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from agent_bridge import session_cold_drain as cold_drain
+from agent_bridge.session_host.codespace_transport import codespace_provider_call
 from agent_bridge.session_host.host_index import (
     HostIndex,
     HostIndexFenceError,
@@ -1458,6 +1459,42 @@ async def test_a_shutdown_cancelling_every_task_still_waits_for_the_reap_worker(
         await task
     assert not session._lifecycle_lock.locked()
     assert HostIndex(session_manager._host_index._path).get("s1") is None
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_cancelling_every_task_still_settles_a_provider_call() -> None:
+    """4820429128's class, outside the fence: a launch-lock-held provider call.
+
+    A CodeSpace provider call's receipt must persist before cancellation
+    unwinds custody. Were its worker a Task, the shutdown that cancels every
+    Task at once would read it as finished while the provider thread still
+    ran, skipping the receipt and releasing the launch lock early.
+    """
+    entered, proceed = threading.Event(), threading.Event()
+    receipts: list[str] = []
+
+    def provider_call() -> str:
+        entered.set()
+        assert proceed.wait(timeout=5)
+        return "created"
+
+    async def operation() -> None:
+        async with codespace_provider_call(provider_call) as result:
+            receipts.append(result)
+
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(operation())
+    assert await asyncio.to_thread(entered.wait, 5)
+    for pending in asyncio.all_tasks() - before:
+        pending.cancel()
+    await asyncio.sleep(0.05)
+    try:
+        assert not task.done()
+    finally:
+        proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert receipts == ["created"]
 
 
 # -- (e) durable intent before signalling -------------------------------------------
