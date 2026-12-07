@@ -309,3 +309,107 @@ jobs:
     )
     errors = MODULE.check_workflow(wf)
     assert bool(errors) is rejected
+
+
+def test_pr_push_with_paths_and_fanout_and_dynamic_matrix_are_flagged(tmp_path: Path) -> None:
+    push_paths = _write(
+        tmp_path,
+        "push-paths.yml",
+        """
+name: Push paths
+on:
+  push:
+    branches: ["pr/**"]
+    paths: ["plugins/a/**"]
+concurrency:
+  group: pp-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    steps:
+      - run: echo ok
+""",
+    )
+    errors = MODULE.check_workflow(push_paths)
+    assert any("path-filtered push on pr/**" in err for err in errors)
+    assert any("expanded PR jobs" in err for err in errors)
+
+    ungated_dynamic = _write(
+        tmp_path,
+        "dynamic-ungated.yml",
+        """
+name: Dynamic ungated
+on:
+  pull_request:
+    branches: [dev]
+concurrency:
+  group: dyn-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - run: echo ok
+""",
+    )
+    assert any("fromJson" in err for err in MODULE.check_workflow(ungated_dynamic))
+
+    gated_dynamic = _write(
+        tmp_path,
+        "dynamic-gated.yml",
+        """
+name: Dynamic gated
+on:
+  pull_request:
+    branches: [dev]
+concurrency:
+  group: dyn-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+  run:
+    needs: plan
+    if: needs.plan.outputs.shards != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - run: echo ok
+""",
+    )
+    assert MODULE.check_workflow(gated_dynamic) == []
+
+
+def test_validate_directory_skips_lock_yaml_files(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "compiled.lock.yaml",
+        """
+name: Compiled
+on:
+  pull_request:
+    branches: [dev]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+""",
+    )
+    assert MODULE.validate_directory(tmp_path) == []

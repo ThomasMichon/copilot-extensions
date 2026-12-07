@@ -29,6 +29,12 @@ CONCURRENCY_ALLOWLIST: dict[str, str] = {
     "vault-generation-management.yml": "deferred to avoid conflicting with open PR #15484",
 }
 
+# Path-filtered pr/** push workflows temporarily deferred while an open PR edits
+# them. Prefer pull_request (branches: [dev]) so rebases do not fire on dev commits.
+PR_BRANCH_PUSH_PATHS_ALLOWLIST: dict[str, str] = {
+    "owned-budget-native-acceptance.yml": "deferred to avoid conflicting with open PR #14650",
+}
+
 # Scheduled workflows allowed to run more often than every 6 hours.
 FREQUENT_SCHEDULE_ALLOWLIST: dict[str, str] = {
     "maintainer-approval.yml": (
@@ -38,6 +44,7 @@ FREQUENT_SCHEDULE_ALLOWLIST: dict[str, str] = {
 }
 
 _MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
+_DYNAMIC_MATRIX_RE = re.compile(r"fromjson\s*\(", re.IGNORECASE)
 
 
 def _load_workflow(path: Path) -> tuple[dict[str, Any] | None, list[str]]:
@@ -72,6 +79,28 @@ def _is_pr_branch_push(events: dict[str, Any]) -> bool:
     if not isinstance(branches, list):
         return False
     return any(str(branch).startswith("pr/") for branch in branches)
+
+
+def _is_pr_branch_push_with_paths(events: dict[str, Any]) -> bool:
+    if not _is_pr_branch_push(events):
+        return False
+    push = events.get("push")
+    return isinstance(push, dict) and bool(push.get("paths"))
+
+
+def _has_dynamic_matrix(job: dict[str, Any]) -> bool:
+    strategy = job.get("strategy")
+    if not isinstance(strategy, dict):
+        return False
+    matrix = strategy.get("matrix")
+    if isinstance(matrix, str):
+        return bool(_DYNAMIC_MATRIX_RE.search(matrix))
+    if isinstance(matrix, dict):
+        return any(
+            isinstance(value, str) and bool(_DYNAMIC_MATRIX_RE.search(value))
+            for value in matrix.values()
+        )
+    return False
 
 
 def _cancel_enabled(concurrency: Any) -> bool:
@@ -316,11 +345,17 @@ def check_workflow(path: Path) -> list[str]:
                 "concurrency with cancel-in-progress enabled"
             )
 
-    if is_pr:
+    if _is_pr_branch_push_with_paths(events) and path.name not in PR_BRANCH_PUSH_PATHS_ALLOWLIST:
+        errors.append(
+            f"{path.name}: path-filtered push on pr/** triggers false positives on PR rebases "
+            "(before..after includes merged dev commits); use pull_request (branches: [dev]) instead"
+        )
+
+    if is_pr or is_pr_push:
         total_expanded = 0
         unscoped_expanded = 0
         unscoped_macos_expanded = 0
-        for job in jobs.values():
+        for job_name, job in jobs.items():
             runners = _expanded_runners(job)
             count = len(runners)
             total_expanded += count
@@ -329,6 +364,11 @@ def check_workflow(path: Path) -> list[str]:
                 unscoped_macos_expanded += sum(
                     1 for labels in runners if _is_macos_labels(labels)
                 )
+                if _has_dynamic_matrix(job):
+                    errors.append(
+                        f"{path.name}: job '{job_name}' uses an ungated dynamic fromJson(...) "
+                        "matrix on PR trigger; add an explicit needs.<job>.outputs.* guard"
+                    )
         if total_expanded > MAX_UNSCOPED_PR_JOBS and unscoped_expanded > MAX_UNSCOPED_PR_JOBS:
             errors.append(
                 f"{path.name}: {total_expanded} expanded PR jobs ({unscoped_expanded} ungated) "
@@ -357,7 +397,7 @@ def check_workflow(path: Path) -> list[str]:
 def validate_directory(workflows_dir: Path = WORKFLOWS_DIR) -> list[str]:
     errors: list[str] = []
     for path in sorted(workflows_dir.glob("*.y*ml")):
-        if path.name.endswith(".lock.yml"):
+        if path.name.endswith((".lock.yml", ".lock.yaml")):
             continue
         errors.extend(check_workflow(path))
     return errors
