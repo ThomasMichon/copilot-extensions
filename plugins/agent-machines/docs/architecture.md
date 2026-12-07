@@ -204,6 +204,30 @@ policy, lifecycle serialization and fresh mutation-time checks. No entrypoint
 calls this reader yet; isolated-systemd qualification, effective loaded-definition
 binding and Linux retirement admission remain separate work.
 
+`systemd_referenced_reader.read_referenced_manager_definitions()` is a separate,
+explicitly effectful API: `RefUnit` may load an initially absent or disappeared
+unit. It never substitutes for the non-loading reader or unloaded preflight.
+One dedicated connection references all addressed units before reading their
+complete `Unit` and `Service`/`Timer` property dictionaries. Exact `Id` and
+`LoadState=loaded` are required; returned D-Bus signatures and nested values
+are retained in immutable snapshots. Initial loaded/unloaded observations,
+manager identity and search scope remain attributable, and a changed manager
+owner or search path discards the result.
+
+Success requires explicit reverse-order `UnrefUnit` replies and disconnect
+settlement. Failure, timeout or cancellation disconnects the dedicated
+connection, whose references are tracked by systemd against that connection.
+The existing shared deadline covers the entire sequence, including cleanup;
+there is no unbounded asynchronous unref in a cancellation handler.
+References prevent garbage collection, not concurrent reload or mutation.
+The released result is not a lease, complete owned-definition recognition,
+inactivity proof or retirement admission. This API has no existing caller:
+effect authority, lifecycle serialization, complete property/file recognition,
+activity/recorded-lock checks and fresh mutation-time protection still precede
+retirement integration. It never vetoes incoming installation readiness.
+Private-bus controls exercise the real transport, not native systemd semantics
+or installed-manager acceptance.
+
 `linux_scheduler_preflight.inspect_unloaded_linux_definition()` combines that
 reader with the existing exact file recognizer and recorded-lock observations
 for one self/fleet tier. Its caller explicitly selects the account and bus

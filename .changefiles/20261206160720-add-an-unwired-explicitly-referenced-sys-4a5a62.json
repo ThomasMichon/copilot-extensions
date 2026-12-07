@@ -1,0 +1,9 @@
+{
+  "comment": "Add an unwired, explicitly referenced systemd property reader with bounded connection cleanup",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
