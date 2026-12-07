@@ -35,7 +35,8 @@ does not start one VM per application. Inside a shard every application still
 runs independently: its own `run` process, work root, fixture profile and
 `--timeout 1800` deadline, its own receipt and console log. One failing
 application does not stop the rest of the shard; the job exits with the worst
-verdict (failed over incomplete over passed).
+verdict (failed over incomplete over passed), except that a hosted runner's
+missing governed feed is neutral (see "Hosted-runner prerequisites").
 
 In Main mode the harness driver comes from the checked-out workflow commit,
 while the composed bytes come from the single source commit recorded by every
@@ -186,11 +187,14 @@ when either is missing, instead of failing deep inside the producer:
 
 - **A governed package feed.** The producer resolves only from a non-public
   HTTPS default index and refuses public PyPI by design. GitHub-hosted runners
-  have no such feed, so hosted lanes end incomplete at `produce` until a
-  maintainer provisions one (for example a feed secret admitted the way
-  `windows-qualification.yml` admits its own) or runs the lanes on a runner
-  that has one. `--footprint` with an already prepared footprint needs no
-  feed.
+  have no such feed and the workflow admits no feed secret, so there
+  `produce` is refused. When that is the only thing that stopped an
+  application (`feed-gap --receipt <receipt>` exits `0`) and the runner is
+  GitHub-hosted, the workflow records it as neutral with the notice
+  `incomplete: no governed feed on hosted runner` instead of failing the
+  job; every other incomplete or failed verdict still fails it. The CLI
+  itself still exits `2`. `--footprint` with an already prepared footprint
+  needs no feed.
 - **A privately owned work root.** Every ancestor of `--work-root` must be
   owned by the current user or the system and grant no write, delete or
   ownership rights to other principals. On Windows runners the workflow

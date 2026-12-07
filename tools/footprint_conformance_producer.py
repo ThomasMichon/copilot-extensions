@@ -18,6 +18,8 @@ from typing import Any
 import footprint_conformance_guard as guard
 
 REPOSITORY = "ThomasMichon/copilot-extensions"
+NO_GOVERNED_FEED = ("no non-public HTTPS governed package feed is configured "
+                    "(the producer refuses public PyPI by design)")
 _BOOT = (
     "import runpy,sys;from pathlib import Path;p=Path(sys.argv.pop(1));"
     "sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name='__main__')"
@@ -104,8 +106,7 @@ def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) 
     finally:
         os.chdir(previous)
     if feed is None:
-        missing.append("no non-public HTTPS governed package feed is configured "
-                       "(the producer refuses public PyPI by design)")
+        missing.append(NO_GOVERNED_FEED)
     return missing
 
 

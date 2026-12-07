@@ -28,6 +28,7 @@ from typing import Any
 
 import footprint_conformance_guard as guard
 from footprint_conformance_producer import (
+    NO_GOVERNED_FEED,
     Seeds,
     checkout,
     produce,
@@ -750,6 +751,16 @@ def summary_markdown(receipt: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n\n"
 
 
+def only_governed_feed_missing(receipt: Mapping[str, Any]) -> bool:
+    """Whether the run stopped solely because no governed package feed is configured."""
+    blocking = [step for step in receipt["steps"] if step["status"] in {FAILED, REFUSED}]
+    return (
+        receipt["verdict"] == "incomplete" and not receipt["unsettled_native_cleanup"]
+        and [(step["name"], step["detail"]) for step in blocking]
+        == [("produce", f"{PRODUCE_PREREQUISITES}: {NO_GOVERNED_FEED}")]
+    )
+
+
 def run_command(args: argparse.Namespace) -> int:
     if args.footprint and (args.tree or args.main or args.commit):
         raise SystemExit("--footprint excludes --tree, --main and --commit")
@@ -826,11 +837,19 @@ def parser() -> argparse.ArgumentParser:
     select.add_argument("--limit", type=int, default=4)
     select.add_argument("--os", action="append", choices=sorted(RUNNERS))
     select.add_argument("--github-output")
+    feed_gap = commands.add_parser(
+        "feed-gap", allow_abbrev=False,
+        help="exit 0 when a receipt is incomplete solely for want of a governed package feed",
+    )
+    feed_gap.add_argument("--receipt", required=True)
     return root
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.command == "feed-gap":
+        receipt = json.loads(Path(args.receipt).read_text(encoding="utf-8"))
+        return 0 if only_governed_feed_missing(receipt) else 1
     return run_command(args) if args.command == "run" else select_command(args)
 
 

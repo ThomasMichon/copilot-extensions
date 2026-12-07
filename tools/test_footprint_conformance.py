@@ -167,6 +167,42 @@ def test_a_refused_step_makes_the_run_incomplete_never_passed() -> None:
     assert conformance.EXIT_CODES[recorder.verdict] == 2
 
 
+_FEED_REFUSAL = f"{conformance.PRODUCE_PREREQUISITES}: {producer.NO_GOVERNED_FEED}"
+
+
+@pytest.mark.parametrize(
+    ("refused", "detail", "later_failure", "unsettled", "neutral"),
+    [
+        ("produce", _FEED_REFUSAL, False, 0, True),
+        ("produce", f"{_FEED_REFUSAL}; work root or an ancestor is not privately owned", False, 0, False),
+        ("produce", f"{conformance.PRODUCE_PREREQUISITES}: work root is not privately owned", False, 0, False),
+        ("produce", _FEED_REFUSAL, True, 0, False),
+        ("produce", _FEED_REFUSAL, False, 1, False),
+        ("gate", conformance.NO_PRIVATE_ROUTING, False, 0, False),
+    ],
+)
+def test_feed_gap_is_only_a_produce_refusal_naming_nothing_but_the_missing_feed(
+    tmp_path: Path, refused: str, detail: str, later_failure: bool, unsettled: int, neutral: bool,
+) -> None:
+    def refuse() -> None:
+        raise conformance.StepRefused(detail)
+
+    def guard_fails() -> None:
+        raise AssertionError("real profile changed")
+
+    recorder = conformance.Recorder()
+    recorder.run(refused, refuse)
+    recorder.run("activate", lambda: "unreached")
+    recorder.run("isolation-guard", guard_fails if later_failure else (lambda: "unchanged"), always=True)
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps({
+        "steps": [vars(step) for step in recorder.steps], "verdict": recorder.verdict,
+        "unsettled_native_cleanup": unsettled,
+    }), encoding="utf-8")
+
+    assert conformance.main(["feed-gap", "--receipt", str(receipt)]) == (0 if neutral else 1)
+
+
 class _CustodyError(RuntimeError):
     """Shape of ``agent_procutil.OwnedCleanupError``: unsettled custody with a bounded retry."""
 

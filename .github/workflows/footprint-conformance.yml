@@ -12,9 +12,11 @@
 # promoted apps/ bytes; a dispatch with `ref` runs that candidate instead.
 #
 # Producing a footprint needs a non-public governed package feed (the
-# producer refuses public PyPI by design). Hosted runners have none, so
-# lanes there end "incomplete" at the produce step until a maintainer
-# provisions one; see "Hosted-runner prerequisites" in the doc above.
+# producer refuses public PyPI by design). Hosted runners have none, so an
+# application that stops only for that reason ends neutral there with the
+# notice "incomplete: no governed feed on hosted runner"; any other
+# incomplete or failed verdict stays red. See "Hosted-runner prerequisites"
+# in the doc above.
 name: Footprint conformance
 
 on:
@@ -214,6 +216,13 @@ jobs:
               --work-root "$root/$index" --receipt "$root/receipts/$app.json" \
               --timeout 1800 --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$root/console/$app.log"
             code=${PIPESTATUS[0]}
+            # Hosted runners have no governed feed by policy: that one gap is neutral, not red.
+            if [ "$code" -eq 2 ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] \
+              && python tools/footprint_conformance.py feed-gap --receipt "$root/receipts/$app.json"; then
+              echo "::notice title=$app::incomplete: no governed feed on hosted runner"
+              echo "- \`$app\`: incomplete: no governed feed on hosted runner (neutral)" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
             echo "::notice title=$app::exit $code (0 passed, 1 failed, 2 incomplete)"
             case "$code" in
               0) ;;
