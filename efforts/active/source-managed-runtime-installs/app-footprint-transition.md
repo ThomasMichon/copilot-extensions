@@ -669,10 +669,20 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
 4. **Quiesce** legacy services except SSH. The legacy Manager daemon retires
    the way an in-footprint version change retires the outgoing daemon, so
    hosted sessions keep running (#15681).
-5. **Copy** durable state legacy to new: an online backup for each database
+5. **Drain writers.** Stopping services does not stop CLI commands already
+   holding app state: Worktrees' `run` keeps its owner state across its child
+   process and saves it afterward, and a standby notice cannot pause an
+   in-flight command. While the maintenance record is present, each app's
+   state-changing commands refuse to start (read-only commands still run),
+   and every state-changing command records a writer lease (its process
+   identity) for as long as it holds state. Apply waits a bounded time for
+   live leases to end; a writer that outlives the wait, such as a `run`
+   hosting a long child, makes apply stop before copying and report the
+   writer, with nothing changed.
+6. **Copy** durable state legacy to new: an online backup for each database
    and a hash for each file, with every pair recorded in a journal under the
    suite root. Legacy files stay in place, unchanged.
-6. **Switch.** Write the selector `new`, run each app's full setup (global
+7. **Switch.** Write the selector `new`, run each app's full setup (global
    launchers and services) except the SSH carriers, and route both legacy
    launcher kinds to the new root while the selector is `new`. The SSH
    carriers (`agent-ssh` and `agent-ssh-service`) keep their legacy
@@ -683,7 +693,7 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    a protected-connectivity exception that update and the launchers honor.
    They move only through their own qualified non-disruptive path, validated
    in both directions with a held SSH stream and a fresh connection.
-7. **Verify** each app's status and the session command catalog against the
+8. **Verify** each app's status and the session command catalog against the
    new roots, release maintenance and write a receipt.
 
 Releasing maintenance removes the install-contract marker but does not delete
@@ -692,7 +702,8 @@ change and stay paused. Release rewrites it as the matching completion notice
 (`status: complete` with the same `ownerSessionId` and `startedAt`) after both
 apply and rollback, and the next entry into maintenance overwrites it.
 
-Rollback reverses steps 6 and 5: quiesce new services, copy changed durable
+Rollback reverses steps 7 and 6: enter maintenance, quiesce new services,
+drain writers in the new footprint as in step 5, copy changed durable
 state back by the journal (so work done during the soak is kept), restore the
 selector and legacy launchers, and restart legacy services. The SSH carriers
 never left legacy, so rollback leaves them running. Removing the new roots is
@@ -710,10 +721,15 @@ update performs it.
 - [ ] The selector's protected-connectivity exception keeps the SSH carriers
   on legacy; their own non-disruptive migration (held stream and fresh
   connection, legacy->new and new->legacy, relay-backed included) follows.
+- [ ] State-changing app commands refuse to start under the maintenance
+  record and hold a writer lease while they hold state.
 - [ ] `footprint migrate` with plan, apply, rollback, journal and the combined
   maintenance record, tested in isolated roots with a legacy->new->legacy
   state round trip that includes the agent-worktrees registries and project
-  state roots, and a check that the completion notice resumes standby
-  sessions after both apply and rollback.
+  state roots, a check that the completion notice resumes standby
+  sessions after both apply and rollback, and a held-writer case in each
+  direction: a state-changing command held open across apply and across
+  rollback either finishes before the copy or stops it, and no write is
+  lost.
 - [ ] Dogfood: apply, use, rollback drill, re-apply, soak.
 - [ ] Fleet migration.
