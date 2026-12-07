@@ -8,8 +8,9 @@ release the original Host's record while that Host still runs.
 
 So the launch records the destination OpenSSH resolved (``ssh -G``) and every
 connection made for that Host pins it on the command line (``-o HostName``,
-``-o Port``, plus ``HostKeyAlias`` when the profile sets one), so forwards and
-control commands keep reaching the original machine. A transport rebuilt from
+``-o Port``, ``-o User``, plus ``HostKeyAlias`` when the profile sets one), so
+forwards and control commands keep reaching the original machine as the
+original login user. A transport rebuilt from
 an endpoint also re-resolves the profile and compares: any drift, a missing or
 invalid record, or a resolution failure raises :class:`SshDestinationError`, an
 inconclusive ``ConnectionError`` that keeps the record and target ownership.
@@ -35,14 +36,23 @@ smuggle a second value past that check). It removes only forced and decided
 keywords: options OpenSSH accumulates (``IdentityFile``, ``CertificateFile``,
 forwardings, ``SendEnv``) keep every spelling, in order.
 
-Supported profile surface: the far-side transport only takes the alias, an
-explicit login user and port, and an ``ssh_config`` file. Its profile source
-must return exactly those (plus the ``ssh -G`` view); a source that also
-supplies a ``HostName``, identity file, proxy command, ``-o`` options or a
-process environment is refused, value-free, by :class:`PinnedProfileSource`,
-because the exported config and endpoint could not carry them to the ``-L``
-forward and relay supervisors. Those processes read the same profile
-themselves (alias plus config file), so nothing they need is lost.
+Supported profile surface: the far-side transport only takes an SSH profile
+name (:func:`profile_alias`), and every ``ssh`` process it starts targets that
+bare alias, as in ``ssh borealis``: never ``user@alias``, and never a ``-l``,
+``-p`` or ``-F`` override. The profile decides the user, port and host; the
+``-o`` pins above only hold later connections to what it resolved at launch.
+Its profile source must return exactly the alias (plus the ``ssh -G`` view); a
+source that also supplies a login user, port, config file, ``HostName``,
+identity file, proxy command, ``-o`` options or a process environment is
+refused, value-free, by :class:`PinnedProfileSource`, because the exported
+config and endpoint could not carry them to the ``-L`` forward and relay
+supervisors. Those processes read the same profile themselves (by alias), so
+nothing they need is lost.
+
+Pinned values are passed back to OpenSSH as ``-o`` options, which it may
+expand (``%`` tokens, and ``${VAR}`` references in newer releases), so a
+resolved or recorded ``HostName``, ``User`` or ``HostKeyAlias`` containing
+``%`` or ``$`` is malformed rather than re-expanded into another value.
 """
 
 from __future__ import annotations
@@ -64,8 +74,17 @@ MACHINE_ID_KEY = "machine_id"
 #: Fields every recorded destination must carry.
 RECORD_REQUIRED_KEYS = (*REQUIRED_KEYS, MACHINE_ID_KEY)
 _MACHINE_ID = re.compile(r"[0-9a-f]{32}")
-_PIN_OPTIONS = (("hostname", "HostName"), ("port", "Port"), ("hostkeyalias", "HostKeyAlias"))
+_PIN_OPTIONS = (
+    ("hostname", "HostName"), ("port", "Port"), ("user", "User"),
+    ("hostkeyalias", "HostKeyAlias"),
+)
 _TOKEN = re.compile(r"[^\s\x00-\x1f\x7f]+")
+#: An SSH profile name: what ``ssh <alias>`` takes, and nothing OpenSSH could
+#: read as a user (``@``), port (``:``), option (leading ``-``), token (``%``),
+#: path (``/``) or a second argument (whitespace).
+_PROFILE_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: Characters OpenSSH may expand in a ``-o`` value (``%h``, ``${VAR}``).
+_EXPANDED = ("%", "$")
 _CASELESS_KEYS = frozenset({"hostname", "hostkeyalias"})
 #: ``-o`` options for a connection that must carry no forwarding at all.
 #: OpenSSH applies ``ClearAllForwardings`` to command-line ``-L``/``-R`` too,
@@ -85,8 +104,7 @@ ADDITIVE_OPTIONS = frozenset({
 })
 #: Keywords :func:`pinned_config` decides (or deliberately leaves unset).
 PINNED_KEYWORDS = (
-    *(option for _key, option in _PIN_OPTIONS),
-    "User", "ClearAllForwardings", *CONTROL_OPTIONS,
+    *(option for _key, option in _PIN_OPTIONS), "ClearAllForwardings", *CONTROL_OPTIONS,
 )
 _KEYWORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 
@@ -142,6 +160,26 @@ def safe_token(value: object) -> bool:
     return isinstance(value, str) and _TOKEN.fullmatch(value) is not None
 
 
+def profile_alias(value: object) -> bool:
+    """Whether ``value`` is a bare SSH profile name, as in ``ssh borealis``.
+
+    ASCII letters and digits, then also ``.``, ``_`` or ``-``. That refuses
+    anything OpenSSH would read as more than a ``Host`` name: ``user@alias``,
+    ``alias:port``, a leading ``-`` (an option), ``%`` tokens, ``/`` and
+    whitespace. Every ssh command the bridge runs for a far-side mesh Session
+    Host targets only such a name.
+    """
+    return isinstance(value, str) and _PROFILE_ALIAS.fullmatch(value) is not None
+
+
+def pin_value(value: object) -> bool:
+    """A destination value OpenSSH gets back verbatim as a ``-o`` option.
+
+    A :func:`safe_token` without ``%`` or ``$``, which OpenSSH may expand.
+    """
+    return safe_token(value) and not any(char in str(value) for char in _EXPANDED)
+
+
 def checked_remote_path(path: object) -> str:
     """``path`` if it is an absolute, normalized POSIX path below ``/``.
 
@@ -183,7 +221,7 @@ def destination_of(config: SSHConfig) -> dict[str, str]:
 
     Values are returned exactly as resolved (an ``int`` port as its decimal
     string); a port that is not a canonical TCP port becomes ``""``. Callers
-    validate them with :func:`safe_token` before recording anything.
+    validate them with :func:`pin_value` before recording anything.
     """
     resolved = {key.casefold(): value for key, value in config.effective_config}
     fallback = {"hostname": config.hostname, "port": config.port, "user": config.user}
@@ -208,7 +246,8 @@ def parse_destination(value: object) -> dict[str, str] | None:
     ``hostname``, ``port``, ``user`` and a well-formed ``machine_id`` are all
     mandatory; only ``hostkeyalias`` is optional (recorded when the profile
     sets one). Every value is a string without whitespace or control
-    characters; the port is canonical decimal.
+    characters, ``%`` or ``$`` (see :func:`pin_value`); the port is canonical
+    decimal.
     """
     if not isinstance(value, Mapping):
         return None
@@ -217,7 +256,7 @@ def parse_destination(value: object) -> dict[str, str] | None:
         item = value.get(key)
         if item is None:
             continue
-        if not safe_token(item):
+        if not pin_value(item):
             return None
         destination[key] = str(item)
     if any(not destination.get(key) for key in RECORD_REQUIRED_KEYS):
@@ -301,12 +340,19 @@ def forced_options(
 
 
 def pin_options(destination: Mapping[str, str]) -> dict[str, str]:
-    """``-o`` options that force every connection onto ``destination``."""
-    return {
+    """``-o`` options that force every connection onto ``destination``.
+
+    A value that is not a :func:`pin_value` raises a value-free
+    :class:`SshDestinationError`: OpenSSH could expand it into another one.
+    """
+    pins = {
         option: destination[key]
         for key, option in _PIN_OPTIONS
         if destination.get(key)
     }
+    if not all(pin_value(value) for value in pins.values()):
+        raise SshDestinationError("the mesh SSH destination cannot be pinned verbatim")
+    return pins
 
 
 def _malformed_endpoint(field: str) -> SshEndpointError:
@@ -330,13 +376,15 @@ def checked_pin_options(options: object, destination: Mapping[str, str]) -> dict
     An endpoint serializes its pins in ``ssh.extra_options`` for generic
     readers, but they duplicate ``ssh_destination``. Every mesh consumer uses
     the pins this returns, derived from the recorded destination, never the
-    stored copy. The stored copy must still be exactly that pin map: each of
-    the derived pins present once in any letter case (OpenSSH matches option
-    names case-insensitively and keeps the first value, so ``hostname`` beside
-    ``HostName`` is ambiguous), as a single-line string equal to the derived
-    value, and no other option. Anything else raises a value-free
-    :class:`SshEndpointError`; a stored pin naming another machine than the
-    recorded destination is refused, never followed.
+    stored copy. The stored copy must still be exactly that pin map, or that
+    map without ``User`` (a record written before the login user was pinned,
+    which carried it as ``ssh.user`` instead): each pin present once in any
+    letter case (OpenSSH matches option names case-insensitively and keeps the
+    first value, so ``hostname`` beside ``HostName`` is ambiguous), as a
+    single-line string equal to the derived value, and no other option.
+    Anything else raises a value-free :class:`SshEndpointError`; a stored pin
+    naming another machine or user than the recorded destination is refused,
+    never followed. The returned map always includes the ``User`` pin.
     """
     derived = pin_options(destination)
     expected = {option.casefold(): value for option, value in derived.items()}
@@ -351,17 +399,51 @@ def checked_pin_options(options: object, destination: Mapping[str, str]) -> dict
         ):
             raise _malformed_endpoint("ssh.extra_options")
         stored[keyword] = value
-    if stored != expected:
+    legacy = {keyword: value for keyword, value in expected.items() if keyword != "user"}
+    if stored not in (expected, legacy):
         raise _malformed_endpoint("ssh.extra_options")
     return derived
+
+
+#: Recorded ``ssh`` fields outside the supported profile surface: the
+#: transport refuses a profile that supplies them (see
+#: :func:`supported_profile`), so no mesh launch records one.
+UNSUPPORTED_SSH_FIELDS = ("hostname", "identity_file", "proxy_command", "config_file")
+
+
+def checked_profile_name(ssh: Mapping[str, Any], destination: Mapping[str, str]) -> str:
+    """The profile alias of a recorded endpoint's ``ssh`` section.
+
+    ``ssh.host_alias`` must be a :func:`profile_alias`. A mesh endpoint
+    records no login user, port or config file: the profile decides them and
+    the ``-o`` pins hold them. A record written before that change carries
+    ``ssh.user`` (and possibly ``ssh.port``); each is accepted only when it
+    equals the recorded destination's value, and never used to build an SSH
+    target. Anything else raises a value-free :class:`SshEndpointError`.
+    """
+    alias = ssh.get("host_alias")
+    if not profile_alias(alias):
+        raise _malformed_endpoint("ssh.host_alias")
+    user = ssh.get("user")
+    if user is not None and user != destination["user"]:
+        raise _malformed_endpoint("ssh.user")
+    port = ssh.get("port")
+    if port is not None:
+        checked = strict_port(port)
+        if checked is None or str(checked) != destination["port"]:
+            raise _malformed_endpoint("ssh.port")
+    for name in UNSUPPORTED_SSH_FIELDS:
+        if ssh.get(name) is not None:
+            raise _malformed_endpoint(f"ssh.{name}")
+    return str(alias)
 
 
 def supported_profile(resolved: SSHConfig, requested: SSHConfig) -> bool:
     """Whether a profile source returned only what the transport supports.
 
-    The supported surface is a whitelist: ``host_alias``, ``user``, ``port``
-    and ``config_file`` exactly as ``requested``, plus the ``ssh -G`` view
-    (``effective_config``) that :func:`destination_of` reads. A ``hostname``,
+    The supported surface is a whitelist: the requested ``host_alias`` and the
+    ``ssh -G`` view (``effective_config``) that :func:`destination_of` reads.
+    A login ``user``, ``port``, ``config_file``, ``hostname``,
     ``identity_file``, ``proxy_command``, any ``extra_options`` or a
     ``process_env`` would reach the control master but not
     :meth:`~.ssh_transport.MeshSshTransport.ssh_config` or its endpoint, so a
@@ -370,9 +452,9 @@ def supported_profile(resolved: SSHConfig, requested: SSHConfig) -> bool:
     """
     return (
         resolved.host_alias == requested.host_alias
-        and resolved.user == requested.user
-        and resolved.port == requested.port
-        and resolved.config_file == requested.config_file
+        and resolved.user is None
+        and resolved.port is None
+        and resolved.config_file is None
         and resolved.hostname is None
         and resolved.identity_file is None
         and resolved.proxy_command is None
@@ -428,8 +510,8 @@ class PinnedProfileSource:
 
         ``ConfigSource`` requires this name: ssh-manager calls it before a
         reconnect. Re-running ``ssh -G`` there could not move the connection
-        anyway, because the pinned ``HostName``/``Port`` options override the
-        profile. Profile drift is instead detected when a transport is rebuilt
+        anyway, because the pinned ``HostName``/``Port``/``User`` options
+        override the profile. Profile drift is instead detected when a transport is rebuilt
         from its endpoint (the first resolution compares against ``expected``)
         and the far side's home and machine id are re-checked by
         ``MeshSshTransport`` in every command (``identity_guard``), whichever
@@ -462,7 +544,7 @@ class PinnedProfileSource:
             raise SshDestinationError(
                 f"the mesh SSH profile resolves no {', '.join(missing)}"
             )
-        malformed = [key for key, value in destination.items() if not safe_token(value)]
+        malformed = [key for key, value in destination.items() if not pin_value(value)]
         if malformed:
             raise SshDestinationError(
                 f"the mesh SSH profile resolves a malformed {', '.join(malformed)}"
@@ -489,27 +571,28 @@ class PinnedProfileSource:
 
 
 def pinned_config(config: SSHConfig, destination: Mapping[str, Any]) -> SSHConfig:
-    """``config`` (alias level) with the login user and destination pins applied.
+    """``config`` (a bare profile alias) with the destination pins applied.
 
-    The pins replace every spelling of ``HostName``, ``Port`` and
+    The pins replace every spelling of ``HostName``, ``Port``, ``User`` and
     ``HostKeyAlias`` in ``config.extra_options`` (see :func:`forced_options`);
-    ``User``, ``ClearAllForwardings`` and the ssh-manager control options are
-    dropped, so the login user is ``config.user`` (``user@alias``) and the
-    config can feed ``-L``/``-R`` supervisors. An explicit ``port`` or ``user``
-    that disagrees with ``destination`` would precede the pin on the command
-    line, so it raises a value-free :class:`SshDestinationError` instead.
+    ``ClearAllForwardings`` and the ssh-manager control options are dropped,
+    so the config can feed ``-L``/``-R`` supervisors. Its SSH target is the
+    alias alone: OpenSSH keeps the first value it obtains for an option, so
+    the command-line ``-o User``/``-o Port`` pins win over the profile without
+    composing ``user@alias`` or adding ``-l``/``-p``. A ``config`` that is not
+    a :func:`profile_alias` or that carries a login user, port or config file
+    raises a value-free :class:`SshDestinationError` instead.
     """
-    user = config.user or str(destination["user"])
-    if user != destination["user"] or (
-        config.port is not None and str(config.port) != destination.get("port")
+    if (
+        not profile_alias(config.host_alias)
+        or config.user is not None or config.port is not None
+        or config.config_file is not None
     ):
         raise SshDestinationError(
-            "the mesh SSH profile's explicit login user or port disagrees with "
-            "its resolved destination"
+            "a mesh SSH connection takes only an SSH profile name"
         )
     return replace(
         config,
-        user=user,
         extra_options=forced_options(
             config.extra_options, pin_options(destination), decided=PINNED_KEYWORDS,
         ),

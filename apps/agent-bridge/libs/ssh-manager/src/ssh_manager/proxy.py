@@ -460,11 +460,12 @@ def _redirected_environment(
     return redirected_ssh_env(environment, windows=_is_windows())
 
 
-def redaction_kwargs(redact: bool) -> dict[str, bool]:
+def redaction_kwargs(redact: object) -> dict[str, bool]:
     """``create_ssh_subprocess`` keywords for a redaction policy.
 
     Empty when off, so default-policy callers pass exactly what they did
-    before the policy existed.
+    before the policy existed. A live policy is read once, here: the launch
+    keeps that mode.
     """
     return {"redact_diagnostics": True} if redact else {}
 

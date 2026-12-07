@@ -15,6 +15,7 @@ remote/local ports and a ``kind`` tag.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
@@ -28,9 +29,11 @@ from ssh_manager import (
     build_remote_exec_args,
 )
 from ssh_manager.process import terminate_ssh_process_tree
-from ssh_manager.proxy import create_ssh_subprocess
+from ssh_manager.proxy import create_ssh_subprocess, redaction_kwargs
+from ssh_manager.redaction import await_task, describe, redacted_body, redacted_call
 
 log = logging.getLogger("agent-bridge.session-host.endpoints")
+_PROBE_CLEANUP = "relay probe cleanup"
 
 
 class CredentialRelayReadinessError(RuntimeError):
@@ -60,8 +63,8 @@ def _probe_result(rc: int | None, out: bytes | str | None, *, fail_open: bool) -
 
 
 def transport_serving_probe(
-    transport, relay_port: int, *, fail_open: bool = True, timeout: float = 60.0,
-):
+    transport: Any, relay_port: int, *, fail_open: bool = True, timeout: float = 60.0,
+) -> Callable[[], Awaitable[bool]]:
     """Use the selected transport for the existing relay-protocol round trip."""
     async def probe() -> bool:
         try:
@@ -158,14 +161,17 @@ def forward_from_endpoint(endpoint: dict[str, Any]) -> LocalForward:
     """Build a :class:`LocalForward` (not yet established) from a descriptor.
 
     Pins the previously-advertised ``local_port`` so a cached ``HostRecord.port``
-    still resolves after the forward is re-established on reattach.
+    still resolves after the forward is re-established on reattach. A mesh
+    ``ssh`` endpoint's forward keeps its diagnostics value-free.
     """
     config = ssh_config_from_endpoint(endpoint)
-    return LocalForward(
-        config,
-        int(endpoint["remote_port"]),
-        local_port=int(endpoint["local_port"]),
-    )
+    remote_port = int(endpoint["remote_port"])
+    local_port = int(endpoint["local_port"])
+    if endpoint.get("kind") == "ssh":
+        return LocalForward(
+            config, remote_port, local_port=local_port, redact_diagnostics=True
+        )
+    return LocalForward(config, remote_port, local_port=local_port)
 
 
 def relay_ports_from_reverse_forwards(reverse_forwards: Iterable[str]) -> list[int]:
@@ -197,6 +203,7 @@ def relay_forwards_from_ssh_config(
     | None = None,
     host_port_resolver: Callable[[], int] | None = None,
     reconnect_gate: Callable[[], Awaitable[bool]] | None = None,
+    redact_diagnostics: bool = False,
 ) -> list[SupervisedRelayForward]:
     """Build dedicated credential-relay supervisors from persisted ``-R`` specs.
 
@@ -204,22 +211,32 @@ def relay_forwards_from_ssh_config(
     host-side ``-R`` target follows a relay that rebinds a new port across a
     daemon restart, while the CodeSpace-listen port stays stable (#855).
     ``reconnect_gate`` (when given) stops a supervisor from reconnecting --
-    and so re-waking -- a venue that has been stopped.
+    and so re-waking -- a venue that has been stopped. ``redact_diagnostics``
+    keeps every supervisor's logs and errors value-free (mesh SSH).
     """
     relays: list[SupervisedRelayForward] = []
     for relay_port in relay_ports_from_reverse_forwards(reverse_forwards):
         serving_probe = (
             serving_probe_for_port(relay_port) if serving_probe_for_port else None
         )
-        relays.append(
-            SupervisedRelayForward(
+        if redact_diagnostics:
+            relay = SupervisedRelayForward(
+                config,
+                relay_port,
+                serving_probe=serving_probe,
+                host_port_resolver=host_port_resolver,
+                reconnect_gate=reconnect_gate,
+                redact_diagnostics=True,
+            )
+        else:
+            relay = SupervisedRelayForward(
                 config,
                 relay_port,
                 serving_probe=serving_probe,
                 host_port_resolver=host_port_resolver,
                 reconnect_gate=reconnect_gate,
             )
-        )
+        relays.append(relay)
     return relays
 
 
@@ -255,6 +272,7 @@ def relay_forwards_from_endpoint(
         serving_probe_for_port=serving_probe_for_port,
         host_port_resolver=host_port_resolver,
         reconnect_gate=codespace_reconnect_gate(endpoint),
+        redact_diagnostics=endpoint.get("kind") == "ssh",
     )
 
 
@@ -283,8 +301,15 @@ def endpoint_serving_probe_factory(
     block ACP delivery. Failed or cancelled probes reap their owned SSH tree
     before returning; cancellation is never a healthy hint. Mirrors
     ``spawner._serving_probe_for_port`` for the restart path.
+
+    A mesh ``ssh`` endpoint's probes, like its forward and relays, launch ssh
+    under ssh-manager's redaction policy (no raw proxy stderr or traceback in
+    logs), log a cleanup failure by its type only, and raise a
+    ``fail_open=False`` failure as a value-free
+    :class:`~ssh_manager.redaction.RedactedSSHConnectionError` with no chain.
     """
     config = ssh_config_from_endpoint(endpoint)
+    redact = endpoint.get("kind") == "ssh"
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)
@@ -292,7 +317,7 @@ def endpoint_serving_probe_factory(
             config, wrap_login_shell(probe), connect_timeout=timeout,
         )
 
-        async def _probe() -> bool:
+        async def _round_trip() -> bool:
             proc = None
             try:
                 proc = await create_ssh_subprocess(
@@ -301,18 +326,35 @@ def endpoint_serving_probe_factory(
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
+                    **redaction_kwargs(redact),
                 )
                 out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             except BaseException as exc:
                 if proc is not None:
+                    # Under the policy the cleanup task's body leaves value-free,
+                    # so what it stores (and asyncio may report at shutdown) is
+                    # too, and its failure is read without raising that object.
+                    cleanup = asyncio.ensure_future(redacted_body(
+                        redact, _PROBE_CLEANUP,
+                        functools.partial(terminate_ssh_process_tree, proc),
+                        passthrough=(Exception,),
+                    ))
                     try:
-                        await asyncio.shield(terminate_ssh_process_tree(proc))
-                    except Exception:
-                        log.warning("SSH probe cleanup failed", exc_info=True)
+                        await await_task(
+                            redact, _PROBE_CLEANUP, cleanup, log, passthrough=(Exception,),
+                        )
+                    except Exception as cleanup_exc:
+                        if redact:
+                            log.warning("SSH probe cleanup failed (%s)", describe(cleanup_exc))
+                        else:
+                            log.warning("SSH probe cleanup failed", exc_info=True)
                 if fail_open and isinstance(exc, Exception):
                     return True
                 raise
             return _probe_result(proc.returncode, out or b"", fail_open=fail_open)
+
+        async def _probe() -> bool:
+            return await redacted_call(redact, "relay probe", _round_trip())
 
         return _probe
 

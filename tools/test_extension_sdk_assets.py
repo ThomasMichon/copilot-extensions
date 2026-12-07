@@ -14,7 +14,8 @@ _REPO = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("plugin", [
-    "agent-bridge", "agent-remote-driver", "agent-worktrees", "budget-guidance", "context-handoff",
+    "agent-bridge", "agent-remote-driver", "agent-worktrees", "budget-guidance",
+    "context-handoff", "copilot-extensions-maintainer",
 ])
 def test_extension_payload_carries_its_canonical_sdk_adapter(tmp_path: Path, plugin: str) -> None:
     destination = tmp_path / "release" / "plugins" / plugin

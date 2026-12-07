@@ -85,6 +85,26 @@ Children without a confirmed exit remain registered to their connection.
   starts shows `<redacted>`, and an agent-procutil Job-helper failure record
   carries only a fresh, argument-free instance of its exception type. Use it
   when the destination or its ssh configuration must stay out of logs.
+  `ConnectionManager(redact_diagnostics=True)` applies the same policy to
+  every host it manages; `ensure_connected`, `exec_command` and `disconnect`
+  also accept it per call, and once used for a host key it stays on for that
+  key, so a later reconnect, retry, `disconnect` or `disconnect_all` by
+  another caller stays value-free too. The policy is read as each diagnostic
+  is written, so a call already running when another caller opts the key in
+  is value-free from then on, including its retry warnings and its exit; an
+  ssh launch already under way keeps the mode it started with, and records
+  written before the opt-in are not rewritten. Under it the manager's own log records
+  show `<redacted>` for the host key, destination, ControlPath, argv, command
+  and ssh output, the dial log is not written, its ssh launches use the
+  `create_ssh_subprocess` redaction, a ControlMaster that never comes up
+  fails without reading its stderr, and failures leave as above
+  (`RuntimeError` and `TimeoutError` keep their type as fresh, argument-free
+  instances, including when the ssh launch itself raised them, so they are
+  not retried as connection failures). The ssh process-tree cleanup the
+  manager starts after a failed command is value-free too: its task stores
+  only a fresh, argument-free error, so an event loop that reports it on its
+  own (for example during `asyncio.run()` shutdown) shows no value. Stdio
+  channels and carriers are outside the policy.
 
 ## Usage
 
