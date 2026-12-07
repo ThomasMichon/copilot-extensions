@@ -5,7 +5,6 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass, field
 import hashlib
-from importlib import import_module
 from itertools import product
 import json
 import os
@@ -189,7 +188,8 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
 
 
 def _import_directory(root: Path, relative: str, *, declared: bool = False) -> Path:
-    if declared and not os.path.lexists(root / relative) and import_module("tools.promotion_release_scope").omits(root, relative):
+    from tools.promotion_release_scope import omits
+    if declared and not os.path.lexists(root / relative) and omits(root, relative):
         return root / relative  # a promoted tree omits release-excluded Dev-only roots; checked projects revalidate
     _import_identity(root, directory=True)
     directory = root
