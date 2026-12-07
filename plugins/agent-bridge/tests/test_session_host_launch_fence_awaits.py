@@ -1847,19 +1847,21 @@ async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
         ("mismatched", "reattach"), ("mistyped", "reattach"), ("mistyped", "cold"),
         ("overflowing", "reattach"), ("retiring", "no-acp"), ("retiring", "cold"),
         ("duplicated", "reattach"), ("duplicated", "cold"),
+        ("local-ssh-kind", "reattach"), ("ssh-no-kind", "reattach"), ("ssh-no-kind", "cold"),
     ],
 )
 async def test_resume_admits_the_stored_launch_before_any_respawn(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     stored: str, path: str,
 ) -> None:
-    """4820355400 / 4820355425 / 4821219798 / 4821811249 / 4822279075 / 4822792349: every resume reads the index strictly first.
+    """4820355400 / 4820355425 / 4821219798 / 4821811249 / 4822279075 / 4822792349 / 4826143903: every resume reads the index strictly first.
 
     An undecodable row (written by a newer bridge), one filed under this
     session's key that names another session, or one with a field of the
     wrong type or out of range (which would only fail later, at the
     reattach, or raise while the index loads), like an envelope whose
-    repeated ``hosts`` key would hide the launch from a plain JSON read, is
+    repeated ``hosts`` key would hide the launch from a plain JSON read, or
+    whose boundary and endpoint kind disagree about being a mesh SSH Host, is
     unknown storage, not an absent launch or that other session's Host, and a
     ``retiring`` row is a
     committed reap whose Host may still run. Whether the resume would reattach, recreate a session that
@@ -1881,6 +1883,8 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
         "mismatched": {**asdict(old), "session_id": "s2"},
         "mistyped": {**asdict(old), "nonce": 17},
         "overflowing": {**asdict(old), "created_at": 10**400},
+        "local-ssh-kind": {**asdict(old), "endpoint": {"kind": "ssh"}},
+        "ssh-no-kind": {**asdict(old), "boundary": "ssh"},
     }.get(stored, {})
     live = json.dumps({"s1": asdict(old)})
     duplicated = f'{{"version": 1, "hosts": {live}, "hosts": {{}}}}'

@@ -70,7 +70,7 @@ def far_side(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             during()
         return _verdict(sent["state"])
 
-    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: SimpleNamespace(
+    monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: SimpleNamespace(
         ensure_connected=AsyncMock(), disconnect=AsyncMock(), exec_command=exec_command,
     ))
     monkeypatch.setattr(

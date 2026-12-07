@@ -161,9 +161,14 @@ class _SessionHostReattachMixin:
             if child_exit_code is not None and retained_check is None:
                 await _settle_dead_child(child_exit_code, client)
                 return False
+            # A mesh error can carry the SSH destination and raw stderr.
+            from .session_host.ssh_endpoint import is_mesh_ssh
+
+            mesh = is_mesh_ssh(getattr(rec, "boundary", None), getattr(rec, "endpoint", None))
             log.warning(
-                "Failed to reattach session %s to host pid=%s%s", rec.session_id, rec.host_pid,
-                "; pruning" if prune_on_fail else "", exc_info=True,
+                "Failed to reattach session %s to host pid=%s%s (%s)", rec.session_id,
+                rec.host_pid, "; pruning" if prune_on_fail else "", type(exc).__name__,
+                exc_info=not mesh,
             )
             if prune_on_fail and self._host_index is not None:
                 await self._prune_failed_reattach(rec)

@@ -182,6 +182,7 @@ async def test_unconfirmed_or_live_custody_stays_held(
         bound.index.remove(session.session_id)
     elif fault == "foreign-host":
         bound.host.boundary = "ssh"
+        bound.host.endpoint = {"kind": "ssh"}  # a well-formed far-side record
         bound.index.register(bound.host)
     elif fault == "live-transport":
         session.client = SimpleNamespace(is_running=True)

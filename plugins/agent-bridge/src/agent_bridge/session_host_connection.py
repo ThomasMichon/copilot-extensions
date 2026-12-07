@@ -510,8 +510,11 @@ class _SessionHostConnectionMixin(
     ) -> None:
         """Ensure a remote-boundary Host's frontend ``-L`` forward is up.
 
-        No-op for a local Host (direct loopback, no forward). For a CodeSpace /
-        mesh Host, (re-)establishes the forward so ``rec.port`` resolves before we
+        No-op for a non-mesh local Host (direct loopback, no forward). A record
+        either of whose markers says mesh SSH is checked first, so a ``local``
+        boundary or an empty endpoint never skips the checks and lets a reattach
+        dial ``rec.port`` on this machine. For a CodeSpace / mesh Host,
+        (re-)establishes the forward so ``rec.port`` resolves before we
         dial it -- the ``refresh_endpoint()`` step of the reattach driver, driven
         from the durable ``rec.endpoint`` descriptor so it works even after a
         frontend restart with no live Spawner. Refreshes an existing ``-L``
@@ -523,15 +526,30 @@ class _SessionHostConnectionMixin(
         restart (no in-memory relay) re-supervises it from the descriptor.
         """
         self = cast("SessionManager", self)
+        from .session_host.ssh_endpoint import (
+            boundary_label,
+            checked_mesh_endpoint,
+            is_mesh_ssh,
+        )
+
         boundary = getattr(rec, "boundary", "local")
         endpoint = getattr(rec, "endpoint", None) or {}
-        if boundary == "local" or not endpoint:
+        # Classify before any shortcut: either marker makes a record mesh, so
+        # neither a local boundary nor an empty endpoint alone skips the checks.
+        mesh = is_mesh_ssh(boundary, endpoint)
+        if not mesh and (boundary == "local" or not endpoint):
             return
         from .session_host.endpoints import forward_from_endpoint
 
         sid = rec.session_id
         existing = self._forwards.get(sid)
         try:
+            # The index stores endpoints unvalidated: a malformed mesh endpoint,
+            # or one whose markers disagree, fails this attach as inconclusive
+            # (SshEndpointError) before any ssh runs. The checked copy feeds the
+            # forward and relays; the record's own endpoint keeps the
+            # local_port bookkeeping.
+            source = checked_mesh_endpoint(boundary, endpoint) if mesh else endpoint
             if existing is not None:
                 # The caller holds the session's launch lock, but ``rec`` may
                 # have been read before it: admit the launch before refreshing
@@ -541,7 +559,7 @@ class _SessionHostConnectionMixin(
                 fwd = existing
                 local_port = await existing.refresh()
             else:
-                fwd = forward_from_endpoint(endpoint)
+                fwd = forward_from_endpoint(source)
                 try:
                     local_port = await fwd.establish()
                 except BaseException:
@@ -549,20 +567,21 @@ class _SessionHostConnectionMixin(
                         await fwd.cancel()
                     raise
             await self._commit_forward(rec, endpoint, fwd, local_port, new=existing is None)
+            relay_source = {**source, "local_port": local_port} if mesh else rec.endpoint
             if refresh_relays:
                 await self._replace_relays_from_endpoint(
                     sid,
-                    rec.endpoint,
+                    relay_source,
                     require_ready=require_relay_ready,
                 )
             else:
-                await self._ensure_relays_from_endpoint(sid, rec.endpoint)
+                await self._ensure_relays_from_endpoint(sid, relay_source)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:  # A mesh failure logs only its type.
             log.warning(
-                "Failed to (re-)establish Session Host forward for %s",
-                sid, exc_info=True,
+                "Failed to (re-)establish Session Host forward for %s (boundary=%s, %s)",
+                sid, boundary_label(boundary, endpoint), type(exc).__name__, exc_info=not mesh,
             )
             raise
 
@@ -632,7 +651,11 @@ class _SessionHostConnectionMixin(
         *,
         require_ready: bool = False,
     ) -> None:
-        """Stop any prior relay owner and start supervisors from ``endpoint``."""
+        """Stop any prior relay owner and start supervisors from ``endpoint``.
+
+        A mesh Host's ``endpoint`` is the checked one (``kind == "ssh"``), so
+        its relays, serving probes and warnings all stay value-free.
+        """
         self = cast("SessionManager", self)
         from .relay_state import get_live_relay_port
         from .session_host.endpoints import (
@@ -649,6 +672,7 @@ class _SessionHostConnectionMixin(
                 raise ValueError("Credential relay has no live host port")
             return port
 
+        redact = endpoint.get("kind") == "ssh"
         await self._stop_relays(session_id)
         reverse_forwards = list(endpoint.get("reverse_forwards") or [])
         relays = relay_forwards_from_endpoint(
@@ -705,9 +729,9 @@ class _SessionHostConnectionMixin(
                         f"session {session_id} could resume"
                     ) from exc
                 log.warning(
-                    "Failed to start credential relay supervisor for session %s; "
-                    "continuing without relay",
-                    session_id, exc_info=True,
+                    "Failed to start credential relay supervisor for session %s "
+                    "(stage=start, %s); continuing without relay", session_id,
+                    type(exc).__name__, exc_info=not redact,
                 )
                 continue
             started.append(relay)
@@ -837,70 +861,6 @@ class _SessionHostConnectionMixin(
         return await self._remote_reap_far_side(rec, endpoint)
 
     async def _remote_reap_far_side(self, rec: Any, endpoint: dict[str, Any]) -> bool:
-        from ssh_manager import ConnectionManager, SSHConfig
+        from .session_host.remote_reap import reap_far_side_host
 
-        from .session_host.endpoints import ssh_config_from_endpoint
-        from .session_host.remote_stop import parse_stop_verdict, remote_stop_command
-        from .session_host.ssh_destination import checked_remote_path
-
-        class _StaticSource:
-            def __init__(self, cfg: SSHConfig) -> None:
-                self._cfg = cfg
-
-            def get_ssh_config(self) -> SSHConfig:
-                return self._cfg
-
-            def refresh(self) -> SSHConfig:
-                return self._cfg
-
-        nonce = str(getattr(rec, "nonce", "") or "")
-        state_file = str(getattr(rec, "state_file", "") or "")
-        try:
-            checked_remote_path(state_file)
-        except ValueError:
-            state_file = ""
-        if not nonce or not state_file:
-            # Nothing names this launch's Host, so nothing can ask it to stop:
-            # only confirm that its recorded processes and session are gone.
-            nonce = state_file = ""
-        cfg = ssh_config_from_endpoint(endpoint)
-        host = cfg.host_alias
-        mgr = None
-        confirmed_dead = False
-        try:
-            # The bridge never signals a far-side process: the far side asks
-            # this launch's own Host (authority session, nonce, boot id and
-            # start time verified first) to terminate its tree, then confirms
-            # the Host, its child and every member of its session are gone.
-            # Anything it cannot prove is unconfirmed: this returns False and
-            # every awaiting caller keeps its record and ownership.
-            command = remote_stop_command(
-                state_file,
-                str(rec.session_id),
-                nonce,
-                pids=(int(rec.host_pid), int(rec.child_pid)),
-                wait_seconds=10.0,
-            )
-            mgr = ConnectionManager()
-            await mgr.ensure_connected(host, _StaticSource(cfg), [])
-            result = await mgr.exec_command(host, command, timeout=20.0)
-            verdict = parse_stop_verdict(result.exit_code, result.stdout)
-            confirmed_dead = verdict.gone
-            if confirmed_dead:
-                log.info("Remote Session Host stopped for session %s (%s)",
-                         rec.session_id, verdict.reason)
-            else:
-                log.warning(
-                    "Remote Session Host stop is unconfirmed for session %s (%s)",
-                    rec.session_id, verdict.reason,
-                )
-        except Exception as exc:
-            log.warning(
-                "Remote Session Host stop failed for session %s (%s)",
-                rec.session_id, type(exc).__name__,
-            )
-        finally:
-            if mgr is not None:
-                with contextlib.suppress(Exception):
-                    await mgr.disconnect(host)
-        return confirmed_dead
+        return await reap_far_side_host(rec, endpoint)
