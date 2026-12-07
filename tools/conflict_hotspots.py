@@ -12,11 +12,12 @@ its review edited the same lines. The method and the baseline measurement are
 in ``efforts/active/conflict-free-submissions/README.md``.
 
 Two agents editing the same real source is a legitimate conflict. A
-*non-source* file (data, documentation, workflow, manifest) that keeps
-conflicting is usually a shared list, a pinned digest or a monolithic document
-that every PR must edit -- the pattern CONTRIBUTING.md's "Shared files that
-make PRs conflict" rules forbid. The report ranks both kinds and calls out non-source
-files at or above ``--threshold`` conflicting PRs.
+*non-source* file (data, documentation, workflow, manifest: anything without a
+code suffix that is not committed executable) that keeps conflicting is usually
+a shared list, a pinned digest or a monolithic document that every PR must
+edit -- the pattern CONTRIBUTING.md's "Shared files that make PRs conflict"
+rules forbid. The report ranks both kinds and calls out non-source files at or
+above ``--threshold`` conflicting PRs.
 
 Usage::
 
@@ -48,10 +49,11 @@ ISSUE_TITLE = "Conflict hotspots on dev"
 SEARCH_LIMIT = 1000
 
 SOURCE_SUFFIXES = frozenset({
-    ".bash", ".c", ".cjs", ".cpp", ".cs", ".go", ".h", ".java", ".js", ".jsx",
-    ".mjs", ".ps1", ".psd1", ".psm1", ".py", ".pyi", ".rb", ".rs", ".sh",
-    ".ts", ".tsx",
+    ".bash", ".bat", ".c", ".cjs", ".cmd", ".cpp", ".cs", ".go", ".h", ".java",
+    ".js", ".jsx", ".mjs", ".ps1", ".psd1", ".psm1", ".py", ".pyi", ".rb", ".rs",
+    ".sh", ".ts", ".tsx",
 })
+SOURCE_NAMES = frozenset({"Dockerfile"})
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,7 @@ class Replay:
     intervening: int
     conflicts: tuple[str, ...]
     skipped: str | None = None
+    executables: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -102,8 +105,10 @@ def run(argv: Sequence[str]) -> CommandResult:
     return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
 
-def is_source(path: str) -> bool:
-    return PurePosixPath(path).suffix.lower() in SOURCE_SUFFIXES
+def is_source(path: str, executables: frozenset[str] = frozenset()) -> bool:
+    """Code: a known code suffix, a Dockerfile, or a file committed executable."""
+    name = PurePosixPath(path)
+    return name.suffix.lower() in SOURCE_SUFFIXES or name.name in SOURCE_NAMES or path in executables
 
 
 def window_days(until: date | None, days: int, today: date) -> list[date]:
@@ -179,12 +184,19 @@ def replay(pr: MergedPullRequest, dev_ref: str, git: Runner) -> Replay:
     if merged.returncode != 1:
         return Replay(pr.number, intervening, (), "merge-tree failed")
     paths = sorted({path for path in merged.stdout.split("\0")[1:] if path})
-    return Replay(pr.number, intervening, tuple(paths))
+    modes = git(["git", "ls-tree", "-z", pr.merge_commit, "--", *paths])
+    executables = frozenset(
+        entry.split("\t", 1)[1]
+        for entry in modes.stdout.split("\0")
+        if entry.startswith("100755 ") and "\t" in entry
+    ) if modes.returncode == 0 else frozenset[str]()
+    return Replay(pr.number, intervening, tuple(paths), executables=executables)
 
 
 def summarize(replays: Iterable[Replay]) -> Summary:
     skipped: Counter[str] = Counter()
     by_file: defaultdict[str, list[int]] = defaultdict(list)
+    executables: set[str] = set()
     sole: Counter[str] = Counter()
     replayed = exposed = conflicted = non_source_only = 0
     for item in replays:
@@ -196,13 +208,17 @@ def summarize(replays: Iterable[Replay]) -> Summary:
         if not item.conflicts:
             continue
         conflicted += 1
-        non_source_only += not any(is_source(path) for path in item.conflicts)
+        executables |= item.executables
+        non_source_only += not any(is_source(path, item.executables) for path in item.conflicts)
         for path in item.conflicts:
             by_file[path].append(item.number)
         if len(item.conflicts) == 1:
             sole[item.conflicts[0]] += 1
     files = sorted(
-        (FileStats(path, is_source(path), tuple(sorted(prs)), sole[path]) for path, prs in by_file.items()),
+        (
+            FileStats(path, is_source(path, frozenset(executables)), tuple(sorted(prs)), sole[path])
+            for path, prs in by_file.items()
+        ),
         key=lambda stats: (-len(stats.prs), -stats.sole, stats.path),
     )
     return Summary(replayed, skipped, exposed, conflicted, non_source_only, tuple(files))

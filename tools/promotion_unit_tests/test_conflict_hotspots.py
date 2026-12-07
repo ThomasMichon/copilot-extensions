@@ -32,23 +32,26 @@ def ok(stdout: str = "", code: int = 0) -> CommandResult:
     return CommandResult(code, stdout, "")
 
 
-def git_runner(base: str, merge_tree: CommandResult, parent_code: int = 0) -> FakeRunner:
+def git_runner(base: str, merge_tree: CommandResult, parent_code: int = 0, modes: str = "") -> FakeRunner:
     return FakeRunner({
         ("git", "rev-parse"): ok("p\n", parent_code),
         ("git", "rev-list", "-1"): ok(base),
         ("git", "rev-list", "--count"): ok("3\n"),
         ("git", "merge-tree"): merge_tree,
+        ("git", "ls-tree"): ok(modes),
     })
 
 
 def test_replay_reports_conflicting_paths_against_commits_landed_while_open() -> None:
-    runner = git_runner("b\n", ok("tree\0b.json\0a.py\0b.json\0", 1))
+    modes = "100755 blob x\ttools/run\x00100644 blob y\tb.json\x00"
+    runner = git_runner("b\n", ok("tree\0b.json\0tools/run\0b.json\0", 1), modes=modes)
 
     result = hotspots.replay(PR, "origin/dev", runner)
 
-    assert result == Replay(7, 3, ("a.py", "b.json"))
-    merge = runner.calls[-1]
+    assert result == Replay(7, 3, ("b.json", "tools/run"), executables=frozenset({"tools/run"}))
+    merge = runner.calls[-2]
     assert merge[-3:] == ["--merge-base=p", "b", PR.merge_commit]
+    assert runner.calls[-1] == ["git", "ls-tree", "-z", PR.merge_commit, "--", "b.json", "tools/run"]
     assert ["git", "rev-list", "-1", "--first-parent", f"--before={PR.created_at}", "origin/dev"] in runner.calls
 
 
@@ -75,25 +78,30 @@ def test_summary_ranks_files_and_counts_non_source_only_conflicts() -> None:
         Replay(4, 0, ()),
         Replay(5, 1, ()),
         Replay(6, 0, (), "created before fetched history"),
+        Replay(7, 1, ("tools/run", "app.cmd", "Dockerfile"), executables=frozenset({"tools/run"})),
     ])
 
-    assert (summary.replayed, summary.exposed, summary.conflicted, summary.non_source_only) == (5, 4, 3, 2)
+    assert (summary.replayed, summary.exposed, summary.conflicted, summary.non_source_only) == (6, 5, 4, 2)
     assert summary.skipped == {"created before fetched history": 1}
     assert [(f.path, f.source, f.prs, f.sole) for f in summary.files] == [
         ("list.json", False, (1, 2, 3), 1),
+        ("Dockerfile", True, (7,), 0),
+        ("app.cmd", True, (7,), 0),
         ("notes.md", False, (3,), 0),
         ("tool.py", True, (2,), 0),
+        ("tools/run", True, (7,), 0),
     ]
     assert [f.path for f in hotspots.hotspots(summary, 3)] == ["list.json"]
     assert hotspots.hotspots(summary, 4) == []
 
-    report = hotspots.render(summary, first=date(2026, 12, 1), last=date(2026, 12, 7), threshold=3, top=2)
-    assert "- Would have conflicted: 3 (60.0%)." in report
-    assert "- Conflicted only on non-source files: 2 (40.0%)." in report
+    report = hotspots.render(summary, first=date(2026, 12, 1), last=date(2026, 12, 7), threshold=3, top=4)
+    assert "- Would have conflicted: 4 (66.7%)." in report
+    assert "- Conflicted only on non-source files: 2 (33.3%)." in report
     assert "- `list.json`: 3 PRs, 1 with no other conflict" in report
     assert "| `notes.md` | non-source | 1 | 0 | #3 |" in report
+    assert "| `app.cmd` | source | 1 | 0 | #7 |" in report
     assert "tool.py" not in report
-    assert "1 more conflicting files are not listed." in report
+    assert "2 more conflicting files are not listed." in report
 
 
 def test_merged_pull_requests_queries_each_day_and_refuses_a_truncated_search() -> None:
