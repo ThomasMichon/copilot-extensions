@@ -1,7 +1,9 @@
 """Footprint transition matrix (T2): retirement, overlap and duplicate-daemon logic with fakes."""
 from __future__ import annotations
 
+import argparse
 from contextlib import ExitStack, nullcontext
+import json
 from pathlib import Path
 import sys
 import threading
@@ -206,8 +208,21 @@ def test_a_duplicate_manager_daemon_fails_with_every_pid(tmp_path: Path, monkeyp
     monkeypatch.setattr(guard, "wait_until", lambda check, **_: check())
 
     with pytest.raises(AssertionError, match=r"daemons \[11, 22\], expected only 22 \(duplicate daemon\)"):
-        run._single_daemon(22, "legacy -> new")
+        run._single_daemon(22, "legacy -> new", outgoing={11})
     assert run.seen == {11, 22}
+    assert run.evidence["census"]["legacy -> new"] == {"expected": 22, "outgoing": [11], "daemons": [11, 22]}
+
+
+@pytest.mark.parametrize("census", [{}, {11: "legacy"}])
+def test_a_missing_successor_is_not_called_a_duplicate(
+    census: dict[int, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _harness(tmp_path, monkeypatch, name="worktree-manager")
+    monkeypatch.setattr(run, "_manager_daemons", lambda: census, raising=False)
+    monkeypatch.setattr(guard, "wait_until", lambda check, **_: check())
+
+    with pytest.raises(AssertionError, match=r"expected only 22 \(expected daemon missing\)"):
+        run._single_daemon(22, "legacy -> new", outgoing={11})
 
 
 def test_legacy_must_survive_staging_the_new_footprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -281,6 +296,108 @@ def test_transition_requires_exactly_one_application(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="exactly one --app"):
         conformance.main(["transition", "--case", "update", "--app", "a", "--app", "b",
                           "--work-root", str(tmp_path / "w")])
+
+
+def test_the_toolchain_source_reaches_both_sides_and_b_is_logged_before_a_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen: list[tuple[str, str, str | None]] = []
+
+    def compose(tree: Path, work: Path, apps: list[str], *, toolchain_source: str,
+                main_ref: str | None = None, **_: Any) -> tuple[Path, object, str]:
+        seen.append((work.name, toolchain_source, main_ref))
+        if work.name == "a":
+            raise conformance.StepRefused("produce skipped: A predates the option")
+        return work / "footprint", object(), "built"
+
+    monkeypatch.setattr(transition, "compose", compose)
+    monkeypatch.setattr(transition, "git", lambda *args, **kwargs: "c" * 40)
+    run = object.__new__(transition.Transition)
+    run.args = argparse.Namespace(tree=str(tmp_path), main=False, commit="HEAD", cold_cache=False, a_main=None,
+                                  b_footprint=None, toolchain_source="seasoned-public")
+    run.sources, run.work, run.apps, run.case = {"A": None, "B": None}, tmp_path, ["budget-guidance"], "update"
+    run.deadline, run.real_env = time.monotonic() + 60, {}
+
+    with pytest.raises(conformance.StepRefused, match="A predates"):
+        run.produce()
+    # A candidate B updates from the current Main release, built with the same toolchain policy.
+    assert seen == [("b", "seasoned-public", None), ("a", "seasoned-public", "c" * 40)]
+    assert "produce: B built" in capsys.readouterr().out
+
+
+def test_the_public_toolchain_is_refused_for_transitions_off_github_hosted_runners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
+    work = tmp_path / "work"
+
+    with pytest.raises(SystemExit, match="only for GitHub-hosted runners"):
+        conformance.main(["transition", "--case", "update", "--app", "budget-guidance", "--work-root", str(work),
+                          "--toolchain-source", "seasoned-public"])
+    assert not work.exists()
+
+
+def _defect_receipt(**changes: Any) -> dict[str, Any]:
+    receipt: dict[str, Any] = {
+        "case": "legacy", "apps": ["worktree-manager"], "verdict": "failed", "unsettled_native_cleanup": 0,
+        "steps": [
+            {"name": "legacy-start", "status": "passed", "detail": ""},
+            {"name": "legacy-to-new", "status": "failed",
+             "detail": "AssertionError: legacy -> new: fixture Manager daemons [11, 22], expected only 22 "
+                       "(duplicate daemon)"},
+            {"name": "new-to-legacy", "status": "skipped", "detail": "blocked by legacy-to-new"},
+            {"name": "isolation-guard", "status": "passed", "detail": ""},
+        ],
+        "transition": {"census": {"legacy -> new": {"expected": 22, "outgoing": [11], "daemons": [11, 22]}}},
+    }
+    receipt.update(changes)
+    return receipt
+
+
+@pytest.mark.parametrize(("changes", "expected"), [
+    ({}, 15681),
+    ({"case": "update"}, None),
+    ({"apps": ["budget-guidance"]}, None),
+    ({"verdict": "incomplete"}, None),
+    ({"unsettled_native_cleanup": 1}, None),
+    # The same step failing for another reason, or any second failure, is not the known defect.
+    ({"steps": [{"name": "legacy-to-new", "status": "failed", "detail": "TimeoutError: never healthy"}]}, None),
+    ({"steps": [*_defect_receipt()["steps"], {"name": "residual", "status": "failed", "detail": "pid 11"}]}, None),
+    ({"steps": [*_defect_receipt()["steps"], {"name": "native-cleanup", "status": "refused", "detail": "x"}]},
+     None),
+    # The marker alone is not evidence: the census must show the outgoing daemon beside its successor.
+    ({"transition": {}}, None),
+])
+def test_only_the_exact_open_defect_shape_is_reported_against_its_issue(
+    changes: dict[str, Any], expected: int | None, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert transition.known_defect(_defect_receipt(**changes)) == expected
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps(_defect_receipt(**changes)), encoding="utf-8")
+    assert conformance.main(["known-defect", "--receipt", str(receipt)]) == (0 if expected else 1)
+    assert capsys.readouterr().out.strip() == (str(expected) if expected else "")
+
+
+@pytest.mark.parametrize(("census", "expected"), [
+    ({22: "new", 11: "legacy"}, 15681),
+    # Losing service is not the duplicate-daemon defect, nor is a daemon other than the outgoing one.
+    ({}, None),
+    ({11: "legacy"}, None),
+    ({22: "new", 11: "legacy", 33: "new"}, None),
+])
+def test_only_the_outgoing_daemon_beside_its_successor_is_the_known_defect(
+    census: dict[int, str], expected: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _harness(tmp_path, monkeypatch, name="worktree-manager")
+    monkeypatch.setattr(run, "_manager_daemons", lambda: census, raising=False)
+    monkeypatch.setattr(guard, "wait_until", lambda check, **_: check())
+    with pytest.raises(AssertionError) as failure:
+        run._single_daemon(22, "legacy -> new", outgoing={11})
+
+    receipt = _defect_receipt(transition=json.loads(json.dumps(run.evidence)))
+    receipt["steps"][1]["detail"] = f"AssertionError: {failure.value}"
+    assert transition.known_defect(receipt) == expected
 
 
 def test_a_service_introduced_by_b_is_checked_as_a_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
