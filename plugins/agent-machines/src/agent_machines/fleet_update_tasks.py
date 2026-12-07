@@ -19,9 +19,13 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Callable
 
 from .fleet_update_state import TIER_SPECS, tier_status
+from .linux_scheduler_preflight import read_linux_scheduler_presence
+from .scheduler_retirement import (
+    CommandOutcome, RetirementBusy, SchedulerRunner, TaskConfigWriter, require_registration_policy,
+)
 
 
 @dataclass
@@ -38,6 +42,7 @@ class ScheduledTaskSnapshot:
     trigger_kind: str | None = None
     trigger_value: int | None = None
     matching: bool = False
+    unavailable: bool = False
 
 
 @dataclass
@@ -156,14 +161,14 @@ def _ps_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _powershell_binary(resolve_binary) -> str:
+def _powershell_binary(resolve_binary: Callable[[str], str | None]) -> str:
     binary = resolve_binary("pwsh") or resolve_binary("powershell")
     if binary is None:
         raise RuntimeError("pwsh or powershell is required to manage Scheduled Tasks")
     return binary
 
 
-def _run_powershell(script: str, *, runner, resolve_binary, timeout: int = 300):
+def _run_powershell(script: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None], timeout: int=300) -> CommandOutcome:
     return runner(
         [
             _powershell_binary(resolve_binary),
@@ -246,13 +251,7 @@ def _snapshot_from_payload(
     return snapshot
 
 
-def query_scheduled_task(
-    tier: str,
-    *,
-    runner,
-    resolve_binary,
-    home: Path | None = None,
-) -> ScheduledTaskSnapshot:
+def query_scheduled_task(tier: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None], home: Path | None=None) -> ScheduledTaskSnapshot:
     task_name = TIER_SPECS[tier].task_name
     daily_trigger_type = (
         "Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger"
@@ -308,13 +307,7 @@ if ($trigger.PSObject.TypeNames -contains {_ps_literal(daily_trigger_type)}) {{
     return _snapshot_from_payload(tier, payload, home=home)
 
 
-def register_scheduled_task(
-    tier: str,
-    *,
-    runner,
-    resolve_binary,
-    home: Path | None = None,
-):
+def register_scheduled_task(tier: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None], home: Path | None=None) -> CommandOutcome:
     spec = TIER_SPECS[tier]
     task_name = spec.task_name
     schedule_script = (
@@ -357,7 +350,7 @@ Enable-ScheduledTask -TaskName {_ps_literal(task_name)} -ErrorAction SilentlyCon
     return _run_powershell(script, runner=runner, resolve_binary=resolve_binary, timeout=300)
 
 
-def enable_scheduled_task(tier: str, *, runner, resolve_binary):
+def enable_scheduled_task(tier: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None]) -> CommandOutcome:
     task_name = TIER_SPECS[tier].task_name
     script = f"""
 if (-not (Get-Command Enable-ScheduledTask -ErrorAction SilentlyContinue)) {{
@@ -368,7 +361,7 @@ Enable-ScheduledTask -TaskName {_ps_literal(task_name)} -ErrorAction Stop | Out-
     return _run_powershell(script, runner=runner, resolve_binary=resolve_binary, timeout=180)
 
 
-def unregister_scheduled_task(tier: str, *, runner, resolve_binary):
+def unregister_scheduled_task(tier: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None]) -> CommandOutcome:
     task_name = TIER_SPECS[tier].task_name
     script = f"""
 if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{
@@ -484,7 +477,7 @@ def render_linux_timer_unit(tier: str) -> str:
     )
 
 
-def linux_systemd_user_available(*, resolve_binary, runner) -> bool:
+def linux_systemd_user_available(*, resolve_binary: Callable[[str], str | None], runner: SchedulerRunner) -> bool:
     if resolve_binary("systemctl") is None:
         return False
     try:
@@ -498,129 +491,76 @@ def linux_systemd_user_available(*, resolve_binary, runner) -> bool:
 def query_systemd_timer(
     tier: str,
     *,
-    runner,
-    resolve_binary,
+    runner: SchedulerRunner,
+    resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
 ) -> ScheduledTaskSnapshot:
     task_name = _linux_timer_name(tier)
-    service_path = _linux_service_unit_path(tier, home)
-    timer_path = _linux_timer_unit_path(tier, home)
-    if not (service_path.exists() and timer_path.exists()):
-        return ScheduledTaskSnapshot(task_name=task_name, present=False)
-    enabled_result = runner(["systemctl", "--user", "is-enabled", task_name], timeout=30)
-    active_result = runner(["systemctl", "--user", "is-active", task_name], timeout=30)
-    enabled = enabled_result.stdout.strip() == "enabled"
-    state = active_result.stdout.strip() or None
-    expected_service = render_linux_service_unit(tier, home=home)
-    expected_timer = render_linux_timer_unit(tier)
     try:
-        actual_service = service_path.read_text(encoding="utf-8")
-        actual_timer = timer_path.read_text(encoding="utf-8")
-    except OSError:
-        actual_service = actual_timer = None
-    matching = enabled and actual_service == expected_service and actual_timer == expected_timer
-    spec = TIER_SPECS[tier]
+        observed = read_linux_scheduler_presence("fleet", tier, home=home)
+    except (OSError, ValueError, RuntimeError):
+        return ScheduledTaskSnapshot(task_name=task_name, present=True, unavailable=True)
+    present = observed.definition_present or observed.loaded
     return ScheduledTaskSnapshot(
-        task_name=task_name,
-        present=True,
-        enabled=enabled,
-        state=state,
-        logon_type="systemd-user",
-        description=task_description(tier),
-        execute=task_binstub_path(home),
-        arguments=" ".join(
-            _systemd_quote(part) for part in _task_command_parts(tier, home=home)[1:]
-        ),
-        working_directory=task_working_directory(home),
-        trigger_kind=spec.schedule_kind,
-        trigger_value=spec.schedule_value,
-        matching=matching,
+        task_name=task_name, present=present,
+        enabled=None if present else False,
+        state=None if observed.loaded else "inactive",
+        logon_type="systemd-user", unavailable=observed.loaded,
     )
 
 
 def register_systemd_timer(
     tier: str,
     *,
-    runner,
-    resolve_binary,
+    runner: SchedulerRunner,
+    resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
-):
-    unit_dir = _linux_unit_dir(home)
-    unit_dir.mkdir(parents=True, exist_ok=True)
-    _linux_service_unit_path(tier, home).write_text(
-        render_linux_service_unit(tier, home=home), encoding="utf-8"
-    )
-    _linux_timer_unit_path(tier, home).write_text(render_linux_timer_unit(tier), encoding="utf-8")
-    reloaded = runner(["systemctl", "--user", "daemon-reload"], timeout=60)
-    if reloaded.returncode != 0:
-        return reloaded
-    return runner(["systemctl", "--user", "enable", "--now", _linux_timer_name(tier)], timeout=60)
+) -> CommandOutcome:
+    require_registration_policy("fleet", home)
+    from .linux_scheduler_registration import register_linux_scheduler
+
+    return register_linux_scheduler("fleet", tier, home=home)
 
 
 def unregister_systemd_timer(
     tier: str,
     *,
-    runner,
-    resolve_binary,
+    runner: SchedulerRunner,
+    resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
-):
-    timer_name = _linux_timer_name(tier)
-    runner(["systemctl", "--user", "disable", "--now", timer_name], timeout=60)
-    service_path = _linux_service_unit_path(tier, home)
-    timer_path = _linux_timer_unit_path(tier, home)
-    if service_path.exists():
-        service_path.unlink()
-    if timer_path.exists():
-        timer_path.unlink()
-    return runner(["systemctl", "--user", "daemon-reload"], timeout=60)
+) -> CommandOutcome:
+    from .linux_scheduler_retirement import retire_linux_scheduler
+
+    return retire_linux_scheduler("fleet", tier, home=home)
 
 
 def _reconcile_linux_timer(
     tier: str,
     *,
     desired_present: bool,
-    runner,
-    resolve_binary,
-    record_task_config,
+    runner: SchedulerRunner,
+    resolve_binary: Callable[[str], str | None],
+    record_task_config: TaskConfigWriter,
     home: Path | None = None,
 ) -> ScheduledTaskReconcileResult:
+    from .linux_scheduler_registration import LinuxSchedulerUnavailable
+
     desired_state = "present" if desired_present else "absent"
-    if not linux_systemd_user_available(resolve_binary=resolve_binary, runner=runner):
-        return ScheduledTaskReconcileResult(
-            tier=tier,
-            desired_state=desired_state,
-            status="skipped",
-            changed=False,
-            detail=(
-                "no reachable systemd --user manager on this host; fleet-update "
-                "scheduling is unavailable here (Windows uses Scheduled Tasks; "
-                "Linux/WSL needs a running `systemctl --user` session)"
-            ),
-        )
     snapshot = query_systemd_timer(tier, runner=runner, resolve_binary=resolve_binary, home=home)
+    changed = False
     try:
         if desired_present:
-            if snapshot.present and snapshot.matching:
-                record_task_config(
-                    home, tier, installed=True, opted_in=True, attempted_elevation=False
-                )
-                return ScheduledTaskReconcileResult(
-                    tier=tier,
-                    desired_state=desired_state,
-                    status="ok",
-                    changed=False,
-                    detail="systemd --user timer is already registered",
-                    snapshot=snapshot,
-                )
             registered = register_systemd_timer(
                 tier, runner=runner, resolve_binary=resolve_binary, home=home
             )
+            changed = bool(getattr(registered, "changed", True))
             if registered.returncode != 0:
                 raise RuntimeError(
                     registered.output or f"failed to register systemd timer {snapshot.task_name!r}"
                 )
-            current = query_systemd_timer(
-                tier, runner=runner, resolve_binary=resolve_binary, home=home
+            current = ScheduledTaskSnapshot(
+                task_name=snapshot.task_name, present=True, enabled=True,
+                state="active", logon_type="systemd-user", matching=True,
             )
             record_task_config(
                 home, tier, installed=True, opted_in=True, attempted_elevation=False
@@ -629,25 +569,14 @@ def _reconcile_linux_timer(
                 tier=tier,
                 desired_state=desired_state,
                 status="changed",
-                changed=True,
+                changed=changed,
                 detail="registered the systemd --user timer",
                 snapshot=current,
-            )
-        if not snapshot.present:
-            record_task_config(
-                home, tier, installed=False, opted_in=False, attempted_elevation=False
-            )
-            return ScheduledTaskReconcileResult(
-                tier=tier,
-                desired_state=desired_state,
-                status="ok",
-                changed=False,
-                detail="systemd --user timer is already absent",
-                snapshot=snapshot,
             )
         removed = unregister_systemd_timer(
             tier, runner=runner, resolve_binary=resolve_binary, home=home
         )
+        changed = bool(getattr(removed, "changed", True))
         if removed.returncode != 0:
             raise RuntimeError(
                 removed.output or f"failed to remove systemd timer {snapshot.task_name!r}"
@@ -656,20 +585,32 @@ def _reconcile_linux_timer(
         snapshot.present = False
         snapshot.enabled = False
         snapshot.matching = False
+        snapshot.unavailable = False
+        snapshot.state = "inactive"
         return ScheduledTaskReconcileResult(
             tier=tier,
             desired_state=desired_state,
-            status="changed",
-            changed=True,
-            detail="removed the systemd --user timer",
+            status="changed" if changed else "ok",
+            changed=changed,
+            detail="removed the systemd --user timer" if changed else "systemd --user timer is already absent",
             snapshot=snapshot,
+        )
+    except LinuxSchedulerUnavailable as exc:
+        return ScheduledTaskReconcileResult(
+            tier=tier, desired_state=desired_state, status="skipped",
+            changed=False, detail=str(exc), snapshot=snapshot,
+        )
+    except RetirementBusy as exc:
+        return ScheduledTaskReconcileResult(
+            tier=tier, desired_state=desired_state, status="deferred",
+            changed=False, detail=str(exc), snapshot=snapshot,
         )
     except Exception as exc:
         return ScheduledTaskReconcileResult(
             tier=tier,
             desired_state=desired_state,
             status="error",
-            changed=False,
+            changed=bool(getattr(exc, "changed", changed)),
             detail=str(exc),
             snapshot=snapshot,
         )
@@ -679,29 +620,15 @@ def _linux_timer_status(
     tier: str,
     *,
     opted_in: bool,
-    runner,
-    resolve_binary,
+    runner: SchedulerRunner,
+    resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
 ) -> ScheduledTaskStatus:
     observed = tier_status(home, tier)
-    if not linux_systemd_user_available(resolve_binary=resolve_binary, runner=runner):
-        return ScheduledTaskStatus(
-            tier=tier,
-            opted_in=opted_in,
-            task_name=_linux_timer_name(tier),
-            registered=False,
-            enabled=None,
-            matching=False,
-            state=None,
-            detail=(
-                "no reachable systemd --user manager on this host; fleet-update "
-                "scheduling is unavailable here"
-            ),
-            last_attempt=observed.last_attempt,
-            last_success=observed.last_success,
-        )
     snapshot = query_systemd_timer(tier, runner=runner, resolve_binary=resolve_binary, home=home)
-    if not snapshot.present:
+    if snapshot.unavailable:
+        detail = "systemd --user timer definition/activity could not be verified"
+    elif not snapshot.present:
         detail = "systemd --user timer is not registered"
     elif snapshot.matching:
         detail = "systemd --user timer is registered"
@@ -721,15 +648,7 @@ def _linux_timer_status(
     )
 
 
-def reconcile_scheduled_task(
-    tier: str,
-    *,
-    desired_present: bool,
-    runner,
-    resolve_binary,
-    record_task_config,
-    home: Path | None = None,
-) -> ScheduledTaskReconcileResult:
+def reconcile_scheduled_task(tier: str, *, desired_present: bool, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None], record_task_config: TaskConfigWriter, home: Path | None=None) -> ScheduledTaskReconcileResult:
     if sys.platform == "linux":
         return _reconcile_linux_timer(
             tier,
@@ -864,14 +783,7 @@ def reconcile_scheduled_task(
         )
 
 
-def scheduled_task_status(
-    tier: str,
-    *,
-    opted_in: bool,
-    runner,
-    resolve_binary,
-    home: Path | None = None,
-) -> ScheduledTaskStatus:
+def scheduled_task_status(tier: str, *, opted_in: bool, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None], home: Path | None=None) -> ScheduledTaskStatus:
     observed = tier_status(home, tier)
     if sys.platform == "linux":
         return _linux_timer_status(

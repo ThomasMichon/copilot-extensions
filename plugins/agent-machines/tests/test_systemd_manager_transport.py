@@ -21,6 +21,16 @@ from agent_machines import systemd_reload_reader as reload_reader
 if sys.platform != "linux":
     pytest.skip("Linux abstract UNIX sockets are required", allow_module_level=True)
 
+from dbus_fast.aio import MessageBus
+
+
+def private_connector(address: str) -> Callable[[str], MessageBus]:
+    def connect(selected: str) -> MessageBus:
+        assert selected == "unix:path=/fixture/explicit-bus"
+        return MessageBus(bus_address=address, negotiate_unix_fd=False)
+
+    return connect
+
 
 @pytest.mark.parametrize("phase", ["authentication", "hello"])
 def test_stalled_library_handshake_closes_the_peer_within_the_shared_budget(
@@ -28,10 +38,7 @@ def test_stalled_library_handshake_closes_the_peer_within_the_shared_budget(
 ) -> None:
     async def exercise() -> None:
         address = "ce-manager-reader-" + uuid4().hex
-        original = reader._new_bus
-        monkeypatch.setattr(
-            reader, "_new_bus", lambda selected: original("unix:abstract=" + address),
-        )
+        monkeypatch.setattr(reader, "_new_bus", private_connector("unix:abstract=" + address))
         accepted = asyncio.Event()
         eof = asyncio.Event()
         handlers: set[asyncio.Task[None]] = set()
@@ -95,6 +102,9 @@ def test_cancelled_library_connect_closes_its_created_socket(
             await asyncio.Event().wait()
 
         monkeypatch.setattr(asyncio.get_running_loop(), "sock_connect", stall_connect)
+        monkeypatch.setattr(
+            reader, "_new_bus", private_connector("unix:path=/fixture/explicit-bus"),
+        )
         with pytest.raises(reader.ManagerReadError, match="deadline-exceeded"):
             await reader.read_manager_units(
                 ("example.service",), bus_path=Path("/fixture/explicit-bus"),
@@ -116,7 +126,6 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
     monkeypatch: pytest.MonkeyPatch, mode: str, outcome: str,
 ) -> None:
     from dbus_fast import Message, MessageType, Variant
-    from dbus_fast.aio import MessageBus
 
     daemon_binary = shutil.which("dbus-daemon")
     if daemon_binary is None:
@@ -213,8 +222,7 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                 body=["type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'"],
             ))
             assert match is not None and match.message_type == MessageType.METHOD_RETURN
-            original = reader._new_bus
-            monkeypatch.setattr(reader, "_new_bus", lambda selected: original(address))
+            monkeypatch.setattr(reader, "_new_bus", private_connector(address))
 
             async def observe() -> (
                 referenced.ReferencedManagerObservation | reload_reader.ReloadedManagerObservation
