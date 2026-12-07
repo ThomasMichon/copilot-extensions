@@ -245,6 +245,25 @@ prove file/manager binding, authorize effects or veto incoming installation.
 Current and supported historical renderings have synthetic controls; native
 manager behavior and integrated retirement remain unqualified.
 
+`systemd_service_controls.service_control_properties_match()` compares the
+73 properties in the Service-owned controls and shared kill-policy tables of
+systemd 255, not the entire composed `Service` interface. Its input is that property
+projection, canonical command parts from existing self/fleet helpers and
+effective restart/stop/abort/OOM defaults from the addressed manager.
+It checks every command phase and both ordinary/extended command encodings,
+including command flags; it does not approximate systemd's unit-file command
+parser. Unresolved environment/specifier expansion is unsupported.
+The canonical oneshot start timeout is infinite, not the manager's ordinary
+start timeout. PIDs, execution results and timestamps are typed observations,
+not inactivity. `WatchdogUSec` reports the last-start/runtime override,
+initially infinity, not the stored watchdog setting; `NotifyAccess` also has a
+runtime override. Matching these exposed values cannot prove their stored
+directives. Missing, duplicate, extra, malformed or foreign controls refuse.
+The helper is pure and unwired. Execution-environment and cgroup contexts,
+common Unit properties, stored-definition/file/manager binding, retirement
+admission and native qualification remain open; a partial match grants no ownership or effect
+permission and cannot veto incoming installation.
+
 `systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
 comparison of the complete supported `Timer` interface against a supplied
 canonical timer rendering. It compares the target service, hourly or daily
