@@ -1,0 +1,9 @@
+{
+  "comment": "Retire the other footprint's Manager daemon after a legacy/new install-footprint switch so only the selected footprint keeps serving (#15681).",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

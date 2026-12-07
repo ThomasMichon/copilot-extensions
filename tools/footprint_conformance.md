@@ -306,12 +306,13 @@ unsettled native cleanup, and whose census shows exactly the expected shape;
 any other shape exits `1`. The workflow reports such a case as a
 warning naming the issue (`failed: known product defect #<n> reproduced`)
 rather than a harness failure, and every other failure still fails the job.
-The CLI verdict is unchanged. The current entry is the `legacy` case for
-`worktree-manager`: switching a running legacy Manager to the new footprint
-leaves the legacy Manager daemon running beside its routed successor (#15681).
-Only that census matches: a missing successor (`expected daemon missing`), or
-any daemon other than the outgoing one, stays a failure. Remove the entry when
-that issue is fixed; the case must then pass.
+The CLI verdict is unchanged. Only a census with the outgoing daemon running
+beside its routed successor matches: a missing successor (`expected daemon
+missing`), or any daemon other than the outgoing one, stays a failure. Remove
+an entry when its issue is fixed; the case must then pass. There are no
+current entries: the `legacy` case for `worktree-manager` (#15681, the legacy
+Manager daemon left running beside its routed successor) is fixed by the
+daemon's footprint handoff and must pass.
 
 Every case holds an authenticated subscriber on each serving daemon across
 staging and activation, so the Manager's idle linger cannot end a daemon and
