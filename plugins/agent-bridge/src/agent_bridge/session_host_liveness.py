@@ -59,8 +59,8 @@ class _HostLivenessMixin:
                 self._clear_disconnected_reattach_retry_state(session.session_id)
 
             # The session settles only once this exact launch's retirement is
-            # admitted; the reap is synchronous under the session's launch lock.
-            if self._reap_if_current(rec, "Session Host child exit observed by attached client"):
+            # admitted; the reap (and its exit wait) runs under the launch lock.
+            if await self._reap_if_current(rec, "Session Host child exit observed by attached client"):
                 settle()
 
     def _rec_host_alive(self, rec: Any) -> bool:
@@ -144,8 +144,8 @@ class _HostLivenessMixin:
                     })
 
             # The client and status settle only once this launch's retirement
-            # is admitted; the reap is synchronous under the launch lock.
-            if not self._reap_if_current(rec, "resume_worktree: local host child dead"):
+            # is admitted; the reap (and its exit wait) runs under the launch lock.
+            if not await self._reap_if_current(rec, "resume_worktree: local host child dead"):
                 return False
             settle()
             return True
@@ -208,25 +208,61 @@ class _HostLivenessMixin:
 
     def _prune_dead_hosts(self) -> None:
         """Drop records whose host is dead (local only -- remote is verified by
-        the reattach probe, never by a local pid check), and finish the
-        retirement a reap interrupted after committing its ``retiring`` intent.
-        A session whose launch operation is in flight is left to it."""
+        the reattach probe, never by a local pid check). A session whose launch
+        operation is in flight is left to it; a retiring record is left to
+        :meth:`_finish_interrupted_retirements`. Runs on the event loop: the
+        busy sample and the fenced retirement have no await between them."""
         self = cast("SessionManager", self)
         if self._host_index is None:
             return
         from .session_host_launch_fence import is_retiring
 
         for r in list(self._host_index.all()):
-            retiring = is_retiring(r)
-            if not retiring and self._rec_host_alive(r):
+            if is_retiring(r) or self._rec_host_alive(r):
                 continue
             if self._db.retained_recovery_held(r.session_id) or self._launch_lock_busy(r.session_id):
                 continue
-            if retiring:
-                self._reap_if_current(r, "finishing an interrupted retirement")
-                continue
             with contextlib.suppress(Exception):
                 self._fence_launch(r.session_id, r, retire=True)
+
+    async def _finish_interrupted_retirements(self) -> int:
+        """Finish each reap interrupted after committing its ``retiring`` intent."""
+        self = cast("SessionManager", self)
+        if self._host_index is None:
+            return 0
+        from .session_host_launch_fence import is_retiring
+
+        finished = 0
+        for r in list(self._host_index.all()):
+            if is_retiring(r) and await self._reap_unless_busy(
+                r, "finishing an interrupted retirement",
+            ):
+                finished += 1
+        return finished
+
+    async def _reap_unless_busy(self, rec: Any, reason: str) -> bool:
+        """Reap ``rec`` from a background pass, under its session's launch lock.
+
+        A background pass (startup reattach, the stranded-host sweep) never
+        waits for a session: one whose launch operation is in flight is left
+        to it and to the next pass. Otherwise the lock is taken with no await
+        after the busy check and held across the reap's exit wait, and the
+        record is re-read under it, so a launch changed meanwhile is left
+        alone. Without a session object the reap's commit-time compare-and-set
+        alone fences it. Returns whether the reap was admitted.
+        """
+        self = cast("SessionManager", self)
+        from .session_launch_lock import launch_lock_scope
+
+        sid = rec.session_id
+        if self._host_index is None or self._launch_lock_busy(sid):
+            return False
+        session = self._sessions.get(sid)
+        scope = launch_lock_scope(session) if session is not None else contextlib.nullcontext()
+        async with scope:
+            if self._host_index.get(sid) != rec or self._db.retained_recovery_held(sid):
+                return False
+            return await self._reap_if_current(rec, reason)
 
     def _launch_lock_busy(self, session_id: str) -> bool:
         """Whether another operation holds ``session_id``'s launch lock."""

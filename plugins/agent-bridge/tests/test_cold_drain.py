@@ -505,7 +505,7 @@ async def cleanup(manager: SessionManager) -> None:
         if session.client is not None:
             await session.client.shutdown()
     for record in manager._host_index.all():
-        manager._reap_host_record(record, "owned cold-drain fixture cleanup")
+        await manager._reap_host_record(record, "owned cold-drain fixture cleanup")
     manager.set_draining(False)
 
 

@@ -239,7 +239,7 @@ class _SessionMonitoringMixin:
             if not is_compatible(rec.protocol_version)
         ]
 
-    def sweep_stranded_hosts(self) -> int:
+    async def sweep_stranded_hosts(self) -> int:
         """Reap stranded incompatible Session Hosts that are now reapable.
 
         A periodic counterpart to the startup-time gate in
@@ -248,7 +248,10 @@ class _SessionMonitoringMixin:
         one may outlive the configured ``session_host_stale_reap_seconds`` sprawl
         bound. This re-evaluates every live host and reaps those whose disposition
         is REAP_STOPPED or FORCE_REAP -- never touching a compatible host or a
-        stranded host still within the bound. Returns the count reaped.
+        stranded host still within the bound. Runs on the event loop; each
+        reap holds its session's launch lock (a busy session is left to its
+        in-flight operation) and waits for exit in a worker thread. Returns
+        the count reaped.
         """
         self = cast("SessionManager", self)
         if self._host_index is None:
@@ -256,6 +259,7 @@ class _SessionMonitoringMixin:
         from .session_host.version_mux import HostDisposition, plan_host
 
         self._prune_dead_hosts()
+        await self._finish_interrupted_retirements()
         now = time.time()
         reaped = 0
         for rec in self._live_host_records():
@@ -267,7 +271,7 @@ class _SessionMonitoringMixin:
             )
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                if self._reap_if_current(rec, plan.reason):
+                if await self._reap_unless_busy(rec, plan.reason):
                     reaped += 1
         return reaped
 

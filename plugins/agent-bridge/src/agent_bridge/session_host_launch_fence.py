@@ -28,22 +28,30 @@ makes that interleaving impossible:
    undecodable row for the session is unknown, never "no launch": the fence
    reports pending recovery. Only provisioning a first launch may create the
    index.
-4. **Side effects bound to captured identity.** The lattice bridge-lock is
-   removed only while it still names the captured child, synchronously and
-   after the index lock is released; a local process is signalled only while
+4. **Side effects bound to captured identity.** A reap never removes the
+   lattice bridge-lock: a stale lock is retained, readers prove its liveness
+   by its pid and start time, and a later write replaces it, so no removal
+   can race a replacement's lock. A local process is signalled only while
    its pid still carries the recorded start-time token. A process whose
    identity cannot be observed is never signalled blind and never counted
    as exited: exit is proven only by an OS-level liveness check bound to the
    recorded token (a pidfd or Windows process handle, or ``kill(pid, 0)``
-   elsewhere), so "cannot observe" means alive or unknown.
+   elsewhere), so "cannot observe" means alive or unknown. A legacy pid
+   without a token is signalled as before and must likewise be proven gone.
+   The signal and exit wait block, so they run in a worker thread while the
+   caller keeps holding the session's launch lock; other sessions' work
+   continues on the event loop meanwhile.
 5. **Durable intent before irreversible effects.** A local reap first commits
    a ``retiring`` marker on the record -- or, for a record already marked,
    re-admits that decision against the fresh index -- then signals, and
    retires the record only once exit is confirmed. A failure before
    signalling changes nothing; a failure after it raises with ``signalled``
-   set, and the marked record keeps the cleanup obligation for the next
-   recovery pass. A launch's target locks and launch-pending marker are
-   released only by the fenced retirement of a confirmed-exited launch (for
+   set, and the marked record keeps the cleanup obligation. Nothing adopts a
+   retiring record: the startup pass and the stranded-host sweep finish it
+   under the session lock, and a resume finishes it before it may respawn
+   (pending while exit is unproven). A cancelled reap's worker thread still
+   completes; the marked record covers its outcome. A launch's target locks
+   and launch-pending marker are released only by the fenced retirement of a confirmed-exited launch (for
    a background remote reap: once the far side confirms exit, under the
    session lock, and only while the session object, its lock's acquisition
    count and its launch-pending marker show no operation since the
@@ -57,6 +65,7 @@ detached under the fence (an in-memory swap) and stopped after it.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import is_dataclass, replace
@@ -115,50 +124,56 @@ def _is_zombie(pid: int) -> bool | None:
     return bool(fields) and fields[0] == b"Z"
 
 
-def _exited(pid: int, token: str) -> bool:
+def _exited(pid: int, token: str | None) -> bool:
     """Whether the process pinned by ``token`` is proven gone.
 
     Liveness is the OS's own answer (a pidfd wait, a Windows process handle,
     else ``kill(pid, 0)``), and a live pid whose identity cannot be read is
-    still the pinned process: anything unobservable counts as alive.
+    still the pinned process: anything unobservable counts as alive. Without
+    a token any live process at ``pid`` counts as alive.
     """
     from zdd.diagnostics import lock_data_is_live
 
     if _is_zombie(pid):
         return True
-    return not lock_data_is_live({"pid": pid, "start_time": token})
+    data: dict[str, object] = {"pid": pid}
+    if token is not None:
+        data["start_time"] = token
+    return not lock_data_is_live(data)
 
 
 def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
     """Force-kill each still-recorded process in order; whether all have exited.
 
-    A pid whose start-time token no longer matches names another process and
-    is left alone. A pid whose identity cannot be read is not signalled, yet
-    must still be proven gone. Without a recorded token (a legacy record) the
-    pid is killed unpinned, as before. A pid can still be reused between the
-    token check and the signal; that window is the same one ``kill(2)`` always
-    has. A signal that fails (a refused ``taskkill`` or ``EPERM``) is caught
-    by the identity-bound exit check, never trusted.
+    Blocking (a signal, then up to 0.5 s of exit polling), so the reap runs
+    it in a worker thread. A pid whose start-time token no longer matches
+    names another process and is left alone. A pid whose identity cannot be
+    read is not signalled, yet must still be proven gone. Without a recorded
+    token (a legacy record) the pid is killed unpinned, as before, and must
+    then be proven gone by pid liveness alone -- a reused pid keeps the
+    retirement pending rather than passing as exited. A pid can still be
+    reused between the token check and the signal; that window is the same
+    one ``kill(2)`` always has. A signal that fails (a refused ``taskkill``
+    or ``EPERM``) is caught by the exit check, never trusted.
     """
     from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
     from zdd.diagnostics import process_start_time
 
-    pinned: list[tuple[int, str]] = []
+    watched: list[tuple[int, str | None]] = []
     for pid, token in pins:
         if not pid:
             continue
-        if token is not None:
-            current = process_start_time(pid)
-            if current is not None and current != token:
-                continue
-            pinned.append((pid, token))
-            if current is None:
-                continue
+        current = process_start_time(pid) if token is not None else None
+        if current is not None and current != token:
+            continue
+        watched.append((pid, token))
+        if token is not None and current is None:
+            continue
         kill_pid(pid, force=True)
         # Clear the zombie a host we parented leaves behind.
         reap_zombie(pid)
     for _ in range(25):
-        if all(_exited(pid, token) for pid, token in pinned):
+        if all(_exited(pid, token) for pid, token in watched):
             return True
         time.sleep(0.02)
     return False
@@ -292,18 +307,17 @@ class _SessionHostLaunchFenceMixin:
             log.warning("Session Host record retirement for %s was not admitted (%s); "
                         "retaining the session", sid, exc.reason)
             raise
-        _remove_bridge_lock(rec)
 
-    def _reap_host_record(self, rec: Any, reason: str) -> None:
+    async def _reap_host_record(self, rec: Any, reason: str) -> None:
         """Reap a Session Host and its child and retire the durable record.
 
         A **local** launch follows the durable-intent order: commit a
         ``retiring`` marker -- or re-admit an already-marked record against
         the fresh index -- (a failure here changes nothing), kill the child
         then the host -- each only while its pid still carries the recorded
-        start-time token -- and retire the record once both have exited. A
-        failure after signalling raises with ``signalled`` set and leaves the
-        marked record as the cleanup obligation. A **remote** launch's pids
+        start-time token, in a worker thread -- and retire the record once
+        both have exited. A failure after signalling raises with ``signalled``
+        set and leaves the marked record as the cleanup obligation. A **remote** launch's pids
         live on the far side: its record is retired with the captured
         forward and relays detached under the fence; those are then killed
         and the remote Host stopped in the background, which releases the
@@ -340,7 +354,7 @@ class _SessionHostLaunchFenceMixin:
             self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
         else:
             self._fence_launch(sid, rec, allow_absent=True)
-        if not _kill_pinned(_pins(rec)):
+        if not await asyncio.to_thread(_kill_pinned, _pins(rec)):
             log.warning("Session Host processes for %s did not exit; keeping the "
                         "retiring record as a cleanup obligation", sid)
             raise LaunchFencePendingError(sid, "exit", signalled=True)
@@ -348,16 +362,15 @@ class _SessionHostLaunchFenceMixin:
             self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
         except LaunchFencePendingError as exc:
             raise LaunchFencePendingError(sid, exc.reason, signalled=True) from None
-        _remove_bridge_lock(rec)
 
-    def _reap_if_current(self, rec: Any, reason: str) -> bool:
+    async def _reap_if_current(self, rec: Any, reason: str) -> bool:
         """:meth:`_reap_host_record` for callers that settle on success only.
 
         Returns whether the reap was admitted; an unadmitted reap is logged
         and leaves the session, record and handles as they are.
         """
         try:
-            self._reap_host_record(rec, reason)
+            await self._reap_host_record(rec, reason)
         except LaunchFencePendingError as exc:
             log.warning("Session Host reap for %s was not admitted (%s); retaining it",
                         rec.session_id, exc.reason)
@@ -408,12 +421,3 @@ def _pins(rec: Any) -> list[tuple[int, str | None]]:
         (rec.host_pid, extra.get("host_process_start")),
     ]
 
-
-def _remove_bridge_lock(rec: Any) -> None:
-    """Remove the lattice lock only while it still names ``rec``'s child."""
-    if getattr(rec, "boundary", "local") != "local":
-        return
-    from . import bridge_lock
-
-    extra = getattr(rec, "extra", None) or {}
-    bridge_lock.remove_owned(rec.session_id, rec.child_pid, extra.get("child_process_start"))

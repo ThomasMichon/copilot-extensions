@@ -67,11 +67,11 @@ class _SessionHostReattachMixin:
                 with contextlib.suppress(Exception):
                     await sock.close()
 
-        def _settle_dead_child(exit_code: int, dead_client: Any = None) -> None:
+        async def _settle_dead_child(exit_code: int, dead_client: Any = None) -> None:
             # A refused reap is never a failed attach: its typed refusal
             # propagates, so no caller starts another child while the old
             # launch's record (and possibly its process) is retained.
-            self._reap_host_record(rec, f"Session Host child exited (code={exit_code})")
+            await self._reap_host_record(rec, f"Session Host child exited (code={exit_code})")
             client_obj = dead_client if dead_client is not None else session.client
             if client_obj is not None:
                 client_obj.mark_host_child_exited(exit_code)
@@ -123,7 +123,7 @@ class _SessionHostReattachMixin:
                 client.mark_host_child_exited(streams.child_exit_code)
                 await _close_partial_reattach()
                 if retained_check is None:
-                    _settle_dead_child(streams.child_exit_code)
+                    await _settle_dead_child(streams.child_exit_code)
                 return False
             if retained_check is not None:
                 retained_check()
@@ -154,7 +154,7 @@ class _SessionHostReattachMixin:
             )):
                 raise
             if child_exit_code is not None and retained_check is None:
-                _settle_dead_child(child_exit_code, client)
+                await _settle_dead_child(child_exit_code, client)
                 return False
             log.warning(
                 "Failed to reattach session %s to host pid=%s%s", rec.session_id, rec.host_pid,

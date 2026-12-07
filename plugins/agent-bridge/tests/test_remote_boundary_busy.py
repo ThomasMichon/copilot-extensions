@@ -21,6 +21,7 @@ their original behavior (their pid + status are locally authoritative).
 from __future__ import annotations
 
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -94,7 +95,8 @@ async def test_idle_reaper_still_reaps_local_host(tmp_path, monkeypatch) -> None
     mgr = _mgr(tmp_path, ttl=60)
     reasons: list[str] = []
     monkeypatch.setattr(
-        mgr, "_reap_host_record", lambda rec, reason: reasons.append(reason)
+        mgr, "_reap_host_record",
+        AsyncMock(side_effect=lambda rec, reason: reasons.append(reason)),
     )
     s = _session(mgr, "local1", idle_for=99_999)
     _register_host(mgr, "local1", boundary="local")

@@ -5,9 +5,12 @@ awaits in between. Applying an outcome is a launch-bound operation, so it
 holds the session's launch lock (see ``session_host_launch_fence``): reused
 when the calling operation already holds it, skipped when another operation
 is in flight -- that operation owns the launch, and a later pass re-inspects
-it. The outcome then commits once through the index's compare-and-set, so a
-launch another bridge replaced or retired since the inspection is left as
-it is: its record, forward, relays and target locks survive.
+it. Under the lock it first re-verifies the inspected session is still the
+live one -- an end that ran during the inspection removed it and retired its
+launch, and must not be undone. The outcome then commits once through the
+index's compare-and-set, so a launch another bridge replaced or retired since
+the inspection is left as it is: its record, forward, relays and target
+locks survive.
 """
 
 from __future__ import annotations
@@ -175,7 +178,13 @@ async def _apply_outcome(
     status: str,
     record: Any,
 ) -> int:
+    from .session_status import SessionStatus
+
     sid = session.session_id
+    if manager._sessions.get(sid) is not session or session.status == SessionStatus.ENDED:
+        log.info("Session %s ended during its Session Host recovery inspection; "
+                 "ignoring the late outcome", sid)
+        return 0
     if status == "live" and record is not None:
         return _apply_live(manager, session, existing, record)
     if status in ("dead", "missing"):

@@ -177,6 +177,7 @@ class _SessionHostRecoveryMixin:
                 recovered,
             )
         self._prune_dead_hosts()
+        await self._finish_interrupted_retirements()
         reattached = 0
         now = time.time()
         for rec in self._live_host_records():
@@ -241,7 +242,7 @@ class _SessionHostRecoveryMixin:
                 continue
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                self._reap_if_current(rec, plan.reason)
+                await self._reap_unless_busy(rec, plan.reason)
                 continue
             if claim_hosts and not self._claim_host_record(rec):
                 # A live different generation still owns this record -- do not
@@ -269,7 +270,7 @@ class _SessionHostRecoveryMixin:
                 # A live host with no adoptable session -- ended out from under
                 # it (its row was deleted) or a pre-#1786 orphan. Reap it rather
                 # than leak the host + child forever.
-                self._reap_if_current(rec, "no adoptable session on reattach")
+                await self._reap_unless_busy(rec, "no adoptable session on reattach")
                 continue
 
             remaining = deadline - loop.time()
@@ -571,6 +572,14 @@ class _SessionHostRecoveryMixin:
                 )
             if rec is None:
                 return False
+        from .session_host_launch_fence import is_retiring
+
+        if is_retiring(rec):
+            # A committed reap decision is finished, never reattached or
+            # respawned over: the old launch must be proven gone first, and
+            # an unfinished retirement raises pending to the resume.
+            await self._reap_host_record(rec, "finishing an interrupted retirement before resume")
+            return False
         container_target = (
             session.target.container
             if isinstance(session.target.container, dict)
@@ -581,7 +590,7 @@ class _SessionHostRecoveryMixin:
             == session.session_id
         ):
             if rec is not None:
-                self._reap_host_record(
+                await self._reap_host_record(
                     rec,
                     "partially launched container Session Host",
                 )

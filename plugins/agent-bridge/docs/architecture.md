@@ -1287,7 +1287,12 @@ with five rules:
    replacement can be indexed during another operation's await. Nested calls
    reuse the caller's hold (`launch_lock_scope`). Lock order: turn start,
    session launch lock, CodeSpace ownership, then the index mutation lock. The
-   index lock is synchronous and is never held across an await.
+   index lock is synchronous and is never held across an await. Periodic passes
+   that reap (the stranded-Host sweep, liveness, startup recovery) run on the
+   event loop, take the session lock per reap and skip a session whose lock is
+   busy, so the operation holding it decides. A recovery outcome re-checks,
+   under the lock, that its session is still current and not ended before it
+   registers anything.
 2. **One commit-time compare-and-set.** Another bridge replaces a launch only by
    adopting its claim from a proven-dead owner generation. Each operation
    commits its durable mutation once, through `_fence_launch`
@@ -1299,13 +1304,20 @@ with five rules:
    an undecodable row for the session is unknown, never "no launch". Only
    provisioning a first launch may create the index. A flush writes undecodable
    rows back unchanged.
-4. **Side effects bound to captured identity.** The lattice bridge lock is
-   removed only while it still names the captured child (pid and start-time
-   token), synchronously and after the index lock is released. A local process
+4. **Side effects bound to captured identity.** A reap never removes the
+   lattice bridge lock: it is keyed by session id alone and its file can be
+   replaced between any check and an unlink, so removal could delete a
+   replacement's lock. A retained stale lock is harmless, because every reader
+   proves liveness (pid alive and still carrying the recorded start-time
+   token). A local process
    is signalled only while its pid still carries the recorded start-time token,
    and counts as exited only when that is proven: the pid is gone, reaped as a
-   zombie, or now carries a different token. A process whose identity cannot be
-   observed (no start-time source, a refused signal) is alive, never exited.
+   zombie, or now carries a different token. A record without a token (a
+   legacy launch) is signalled by pid and must then be proven gone by pid
+   liveness; it never drops out of the exit check. A process whose identity
+   cannot be observed (no start-time source, a refused signal) is alive, never
+   exited. The exit wait (up to 0.5 s) runs in a worker thread while the
+   operation keeps the session lock, so it blocks only that session.
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
    session id alone. A background far-side reap settles them after confirmed
@@ -1318,7 +1330,10 @@ with five rules:
 5. **Durable intent before irreversible effects.** A local reap first commits a
    `retiring` marker on the record, then signals, and retires the record only
    once exit is confirmed. A record already marked `retiring` (a retry) is
-   re-admitted against fresh durable state before any signal. A failure before
+   re-admitted against fresh durable state before any signal. Liveness,
+   startup recovery and resume finish an interrupted retirement before anything
+   else; resume never reattaches to a `retiring` record, and stays pending
+   while its exit is unproven. A failure before
    signalling changes nothing; a failure after it, or an exit that cannot be
    proven, is reported as signalled, and the marked record keeps the cleanup
    obligation for the next recovery pass.

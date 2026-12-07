@@ -1296,7 +1296,7 @@ def _dead_local_host(
     boundary.manager._host_index = SimpleNamespace(get=lambda _sid: record)
     monkeypatch.setattr(boundary.manager, "_rec_host_alive", lambda _rec: True)
     monkeypatch.setattr(boundary.manager, "_rec_child_alive", lambda _rec: False)
-    monkeypatch.setattr(boundary.manager, "_reap_host_record", Mock())
+    monkeypatch.setattr(boundary.manager, "_reap_host_record", AsyncMock())
     monkeypatch.setattr(wt, "_resolve_already_live", resolve_already_live)
     return client
 

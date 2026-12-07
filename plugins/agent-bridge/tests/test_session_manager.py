@@ -4290,7 +4290,7 @@ class TestBackgroundTaskGate:
             child_pid=456,
         )
         session_manager._host_index.register(record)
-        reap = MagicMock()
+        reap = AsyncMock()
         monkeypatch.setattr(session_manager, "_reap_host_record", reap)
 
         await session_manager.stop_session(

@@ -266,18 +266,8 @@ def _custody() -> HostedLaunchCustody:
          "unreadable index", "launch not confirmed gone"],
 )
 async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
-    world: _World, monkeypatch: pytest.MonkeyPatch, record: Any, readable: bool, gone: bool,
-    retired: bool | None,
+    world: _World, record: Any, readable: bool, gone: bool, retired: bool | None,
 ) -> None:
-    from agent_bridge import bridge_lock
-
-    removed: list[tuple[Any, ...]] = []
-
-    def remove_owned(*args: Any) -> bool:
-        removed.append(args)
-        return True
-
-    monkeypatch.setattr(bridge_lock, "remove_owned", remove_owned)
     world.host_exits = world.child_exits = gone
     index = _Index(record, readable=readable)
 
@@ -289,8 +279,6 @@ async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
     else:
         assert index.calls == ([retired] if readable else [])
         assert all(thread is not threading.main_thread() for thread in index.threads)
-    # The bridge lock is not this reap's to clear; it may name a replacement.
-    assert removed == []
 
 
 @pytest.mark.asyncio

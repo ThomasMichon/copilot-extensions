@@ -11,15 +11,18 @@ replacement" structurally impossible instead of re-checking after each await:
 3. A missing index or an unexpected envelope is unknown (pending), never an
    absent launch; only explicit provisioning creates one.
 4. Side effects are bound to the captured launch identity, never to the
-   session id alone.
+   session id alone: a reap leaves the session-keyed bridge lock alone, and
+   a process counts as exited only when the OS proves it gone.
 5. A local reap commits a durable ``retiring`` intent before signalling.
 
 One test group per rule: (a) a replacement attempt blocks on the launch lock
 for each long operation; (b) a cross-process change -- a replacement, an
 adopting owner, an undecodable row, or a lock/read/flush failure -- is
 refused at every routed commit with ownership retained; (c) missing storage
-is pending; (d) lock removal is identity-bound; (e) flush failures before and
-after signalling.
+is pending; (d) side effects are identity-bound -- the bridge lock is
+retained, exit is OS-proven and the exit wait leaves the event loop free;
+(e) flush failures before and after signalling, and the retirement they leave
+is finished, never adopted.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -223,15 +227,29 @@ class _Calls:
     """Process-level and ownership side effects; none may run unadmitted."""
 
     def __init__(self, manager: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        import zdd.diagnostics
+
         self.calls: list[str] = []
+        killed: set[int] = set()
 
         def record(name: str) -> Callable[..., None]:
             def call(*_args: object, **_kwargs: object) -> None:
                 self.calls.append(name)
             return call
 
-        monkeypatch.setattr("agent_bridge.bridge_lock.remove_owned", record("bridge_lock"))
-        monkeypatch.setattr("agent_remote_driver.session_host.osutil.kill_pid", record("kill_pid"))
+        def kill_pid(pid: int, **_kwargs: object) -> None:
+            self.calls.append("kill_pid")
+            killed.add(pid)
+
+        live = zdd.diagnostics.lock_data_is_live
+        # A recorded kill succeeds: its fake pid (which may name a real process
+        # on another machine) is then gone.
+        monkeypatch.setattr(
+            zdd.diagnostics, "lock_data_is_live",
+            lambda data: not (isinstance(data, dict) and data.get("pid") in killed)
+            and live(data),
+        )
+        monkeypatch.setattr("agent_remote_driver.session_host.osutil.kill_pid", kill_pid)
         monkeypatch.setattr(
             "agent_remote_driver.session_host.osutil.reap_zombie", record("reap_zombie"),
         )
@@ -449,6 +467,74 @@ async def test_the_launch_lock_marks_only_its_holders_context() -> None:
     outliving.set()
     assert not await late  # the mark lapses on release
     assert not launch_lock_held(session) and not session._lifecycle_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_the_stranded_host_sweep_leaves_a_busy_session_to_its_operation(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4819758962: the sweep reaps on the event loop, under the session's launch lock.
+
+    The sweep's reap decision is made on the loop, never in a worker thread,
+    so another operation that holds the session's launch lock is seen: the
+    stranded Host is left to it and reaped by a later pass.
+    """
+    manager = session_manager
+    session, old, _fire, calls = _setup(manager, monkeypatch, "superseded", "local", target=_local())
+    stranded = replace(old, protocol_version=999)  # no compatible frontend; child stopped
+    manager._host_index.register(stranded)
+    monkeypatch.setattr(manager, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(manager, "_rec_child_alive", lambda _rec: False)
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def operation() -> None:
+        async with launch_lock_scope(session):
+            held.set()
+            await release.wait()
+
+    task = contextvars.Context().run(asyncio.get_running_loop().create_task, operation())
+    await held.wait()
+    assert await manager.sweep_stranded_hosts() == 0
+    assert calls.calls == []
+    kept = HostIndex(manager._host_index._path).get("s1")
+    assert kept is not None and launch_identity(kept) == launch_identity(stranded)
+    release.set()
+    await task
+    assert await manager.sweep_stranded_hosts() == 1
+    assert HostIndex(manager._host_index._path).get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["removed", "ended", None])
+async def test_a_recovery_outcome_never_revives_a_session_ended_during_inspection(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, ended: str | None,
+) -> None:
+    """4819758936: an end that ran while recovery inspected the far side stands.
+
+    Recovery inspects the remote Host before it takes the launch lock; the
+    session can end meanwhile, retiring its record and target lock. The late
+    "live" outcome re-verifies the session under the lock and recreates
+    neither (``None``: a still-current session is recovered as before).
+    """
+    manager = session_manager
+    target = SpawnTarget(type="codespace", project="p", cwd="/w", codespace={"name": "cs"})
+    session = _session(manager, target)
+    calls = _Calls(manager, monkeypatch)
+    acquired: list[str] = []
+    monkeypatch.setattr(manager, "_acquire_codespace_lock", lambda sid, _name: acquired.append(sid))
+    if ended == "removed":
+        manager._sessions.pop("s1")
+    elif ended == "ended":
+        session.status = SessionStatus.ENDED
+    record = _record(boundary="codespace")
+    recovered = await apply_remote_recovery_outcome(manager, session, None, "live", record)
+    current = HostIndex(manager._host_index._path).get("s1")
+    if ended is None:
+        assert recovered == 1 and acquired == ["s1"]
+        assert current is not None and launch_identity(current) == launch_identity(record)
+        return
+    assert recovered == 0 and acquired == [] and current is None
+    assert calls.calls == []
 
 
 # -- (b) a cross-process change is refused at the commit, ownership retained ----------
@@ -777,7 +863,7 @@ async def _reap_retiring(manager: Any, monkeypatch: pytest.MonkeyPatch, failure:
     fire()
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            manager._reap_host_record(retiring, "retry")
+            await manager._reap_host_record(retiring, "retry")
     assert not raised.value.signalled
     fire.check()
     assert calls.calls == []
@@ -922,44 +1008,46 @@ def test_only_explicit_provisioning_creates_an_index(tmp_path: Path) -> None:
     assert stored is not None and launch_identity(stored) == launch_identity(first)
 
 
-# -- (d) lock removal is bound to the captured launch -------------------------------
+# -- (d) side effects are bound to the captured launch identity ---------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("lock_during_kill", "removed"),
-    [
-        (None, True),
-        ({"session_id": "s1", "pid": 21, "start_time": "tok-21"}, False),
-        ({"session_id": "s1", "pid": 11, "start_time": "tok-reused"}, False),
-    ],
-    ids=["own-lock", "replacement-lock", "reused-pid-lock"],
+    "lock_during_kill",
+    [None, {"session_id": "s1", "pid": 21, "start_time": "tok-21"}],
+    ids=["own-lock", "replacement-lock"],
 )
-async def test_a_delayed_lock_removal_leaves_a_replacement_lock_alone(
+async def test_a_reap_retains_the_session_keyed_bridge_lock(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    lock_during_kill: dict[str, Any] | None, removed: bool,
+    lock_during_kill: dict[str, Any] | None,
 ) -> None:
-    lock = tmp_path / "bridge.lock"
-    monkeypatch.setattr("agent_bridge.bridge_lock._lock_path", lambda _sid: lock)
+    """4819758854: no unlink can be bound to the launch it means to clear.
+
+    A replacement can publish its lock (an atomic ``os.replace``) between any
+    final check and an unlink, so the reap never removes it; a stale lock is
+    provable-liveness and harmless.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    lock = tmp_path / ".copilot" / "session-state" / "s1" / "bridge.lock"
+    lock.parent.mkdir(parents=True)
+    own = {"session_id": "s1", "pid": 11, "start_time": "tok-11"}
+    lock.write_text(json.dumps(own))
     session = _session(session_manager, _local())
     old = replace(_record(boundary="local"), extra={"child_process_start": "tok-11"})
     session_manager._host_index.register(old)
-    lock.write_text(json.dumps({"session_id": "s1", "pid": 11, "start_time": "tok-11"}))
 
     def kill_pinned(_pins: object) -> bool:
         if lock_during_kill is not None:
-            # A replacement launch of the same session wrote its own lock.
             lock.write_text(json.dumps(lock_during_kill))
         return True
 
     monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", kill_pinned)
     async with launch_lock_scope(session):
-        session_manager._reap_host_record(old, "test")
+        await session_manager._reap_host_record(old, "test")
     assert HostIndex(session_manager._host_index._path).get("s1") is None
-    if removed:
-        assert not lock.exists()
-    else:
-        assert json.loads(lock.read_text()) == lock_during_kill
+    assert json.loads(lock.read_text()) == (lock_during_kill or own)
 
 
 @pytest.mark.asyncio
@@ -973,7 +1061,7 @@ async def test_a_pinned_kill_never_signals_a_reused_pid(
     session_manager._host_index.register(pinned)
     monkeypatch.setattr("zdd.diagnostics.process_start_time", lambda _pid: "another-process")
     async with launch_lock_scope(session):
-        session_manager._reap_host_record(pinned, "test")
+        await session_manager._reap_host_record(pinned, "test")
     assert "kill_pid" not in calls.calls
     assert HostIndex(session_manager._host_index._path).get("s1") is None
 
@@ -1021,18 +1109,77 @@ async def test_only_an_identity_proven_exit_retires_the_launch(
     )
     async with launch_lock_scope(session):
         if retired:
-            session_manager._reap_host_record(pinned, "test")
+            await session_manager._reap_host_record(pinned, "test")
         else:
             with pytest.raises(LaunchFencePendingError) as raised:
-                session_manager._reap_host_record(pinned, "test")
+                await session_manager._reap_host_record(pinned, "test")
             assert (raised.value.reason, raised.value.signalled) == ("exit", True)
     stored = HostIndex(session_manager._host_index._path).get("s1")
     assert ("kill_pid" in calls.calls) is observable
     if retired:
-        assert stored is None and "bridge_lock" in calls.calls
+        assert stored is None
     else:
         assert stored is not None and is_retiring(stored)
-        assert "bridge_lock" not in calls.calls
+
+
+@pytest.mark.parametrize("kill_works", [True, False], ids=["killed", "kill-failed"])
+def test_an_unpinned_pid_must_be_proven_gone_too(
+    monkeypatch: pytest.MonkeyPatch, kill_works: bool,
+) -> None:
+    """4819758875: a legacy record's tokenless pid is watched like a pinned one.
+
+    Without a start-time token the pid is still killed and must then be
+    proven gone by pid liveness; it never drops out of the exit check, so a
+    refused kill cannot pass as an exit beside a pinned pid that did exit.
+    """
+    from agent_bridge import session_host_launch_fence as fence
+
+    alive = {4242: True, 4243: True}
+
+    def kill_pid(pid: int, **_kwargs: object) -> None:
+        if kill_works or pid == 4243:
+            alive[pid] = False
+
+    monkeypatch.setattr("agent_remote_driver.session_host.osutil.kill_pid", kill_pid)
+    monkeypatch.setattr("agent_remote_driver.session_host.osutil.reap_zombie", lambda _pid: None)
+    monkeypatch.setattr("zdd.diagnostics._pid_alive", lambda pid: alive.get(pid, False))
+    monkeypatch.setattr(
+        "zdd.diagnostics.process_start_time", lambda pid: "tok" if alive.get(pid) else None,
+    )
+    monkeypatch.setattr(fence, "_is_zombie", lambda _pid: None)
+    assert fence._kill_pinned([(4242, None), (4243, "tok")]) is kill_works
+
+
+@pytest.mark.asyncio
+async def test_the_exit_wait_leaves_the_event_loop_free(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4819758983: the reap waits for exit in a worker thread, under the launch lock.
+
+    The exit poll blocks for up to 0.5 s; run on the event loop it would
+    stall every other session meanwhile. Here the "exit" is only observed
+    once other work has run on the loop.
+    """
+    session, old, _fire, _calls = _setup(
+        session_manager, monkeypatch, "superseded", "local", target=_local(),
+    )
+    loop_ran = threading.Event()
+    held: list[bool] = []
+
+    def kill_pinned(_pins: object) -> bool:
+        held.append(session._lifecycle_lock.locked())
+        return loop_ran.wait(timeout=2)
+
+    async def other_work() -> None:
+        await asyncio.sleep(0)
+        loop_ran.set()
+
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", kill_pinned)
+    async with launch_lock_scope(session):
+        reap = asyncio.ensure_future(session_manager._reap_host_record(old, "test"))
+        await asyncio.gather(reap, other_work())
+    assert held == [True]
+    assert HostIndex(session_manager._host_index._path).get("s1") is None
 
 
 # -- (e) durable intent before signalling -------------------------------------------
@@ -1048,7 +1195,7 @@ async def test_a_flush_failure_before_signalling_has_no_effects(
     monkeypatch.setattr(session_manager._host_index, "_flush", _broken)
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            session_manager._reap_host_record(old, "test")
+            await session_manager._reap_host_record(old, "test")
     assert (raised.value.reason, raised.value.signalled) == ("flush", False)
     assert calls.calls == []
     stored = HostIndex(session_manager._host_index._path).get("s1")
@@ -1075,7 +1222,7 @@ async def test_a_failure_after_signalling_is_a_pending_cleanup_obligation(
     monkeypatch.setattr(index, "_flush", second_flush_fails)
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            session_manager._reap_host_record(old, "test")
+            await session_manager._reap_host_record(old, "test")
     assert (raised.value.reason, raised.value.signalled) == ("flush", True)
     assert "kill_pid" in calls.calls
     stored = HostIndex(index._path).get("s1")
@@ -1083,7 +1230,8 @@ async def test_a_failure_after_signalling_is_a_pending_cleanup_obligation(
     assert session_manager._live_host_records() == []
 
     monkeypatch.setattr(index, "_flush", flush)
-    session_manager._prune_dead_hosts()  # finishes the committed retirement
+    # The stranded-host pass finishes the committed retirement.
+    assert await session_manager._finish_interrupted_retirements() == 1
     assert HostIndex(index._path).get("s1") is None
 
 
@@ -1099,10 +1247,46 @@ async def test_unconfirmed_exit_keeps_the_retiring_record(
     )
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
-            session_manager._reap_host_record(old, "test")
+            await session_manager._reap_host_record(old, "test")
     assert (raised.value.reason, raised.value.signalled) == ("exit", True)
     stored = HostIndex(session_manager._host_index._path).get("s1")
     assert stored is not None and is_retiring(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exits", [True, False], ids=["exited", "survives"])
+async def test_resume_finishes_a_retirement_instead_of_reattaching(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, exits: bool,
+) -> None:
+    """4819758914: a resume never adopts a launch whose reap was decided.
+
+    A ``retiring`` record is a committed reap decision. Resume finishes it
+    first; while its exit is unproven the resume is pending, never a
+    reattach to the old Host or a respawn beside it.
+    """
+    manager = session_manager
+    session, old, _fire, _calls = _setup(manager, monkeypatch, "superseded", "local", target=_local())
+    manager._host_index.register(replace(old, extra={**old.extra, "retiring": True}))
+    monkeypatch.setattr(manager, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(manager, "_rec_child_alive", lambda _rec: True)
+    reattach = AsyncMock(return_value=True)
+    monkeypatch.setattr(manager, "_reattach_one", reattach)
+    if not exits:
+        monkeypatch.setattr(
+            "agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins: False,
+        )
+    async with launch_lock_scope(session):
+        if exits:
+            assert await manager._try_reattach_live_host(session) is False
+        else:
+            with pytest.raises(LaunchFencePendingError):
+                await manager._try_reattach_live_host(session)
+    reattach.assert_not_awaited()
+    stored = HostIndex(manager._host_index._path).get("s1")
+    if exits:
+        assert stored is None
+    else:
+        assert stored is not None and is_retiring(stored)
 
 
 # -- (f) target ownership settles only with an admitted retirement ------------------
@@ -1161,12 +1345,12 @@ async def test_a_background_reap_settles_only_the_retired_launch(
 
         other = asyncio.create_task(other_operation())
         await held.wait()
-        manager._reap_host_record(old, "test")
+        await manager._reap_host_record(old, "test")
         done.set()
         await other
     else:
         async with launch_lock_scope(session):
-            manager._reap_host_record(old, "test")
+            await manager._reap_host_record(old, "test")
     tasks = list(manager._remote_reap_tasks)
     assert tasks
     await asyncio.gather(*tasks)
@@ -1265,19 +1449,14 @@ def _track_teardown(
     def kill_pid(*_args: object, **_kwargs: object) -> None:
         seen.append(("kill_pid", state["depth"] > 0))
 
-    def remove_owned(*_args: object, **_kwargs: object) -> bool:
-        seen.append(("bridge_lock", state["depth"] > 0))
-        return True
-
     monkeypatch.setattr(manager, "_kill_launch_handles_sync", kill_handles)
     monkeypatch.setattr("agent_remote_driver.session_host.osutil.kill_pid", kill_pid)
-    monkeypatch.setattr("agent_bridge.bridge_lock.remove_owned", remove_owned)
     return seen
 
 
 async def _teardown_reap(manager: Any, session: Any, old: HostRecord) -> None:
     async with launch_lock_scope(session):
-        manager._reap_host_record(old, "test")
+        await manager._reap_host_record(old, "test")
 
 
 async def _teardown_settle_exited(manager: Any, session: Any, old: HostRecord) -> None:
@@ -1297,7 +1476,7 @@ async def _teardown_end_container(manager: Any, session: Any, old: HostRecord) -
 
 TEARDOWNS: dict[str, tuple[str, Callable[..., Awaitable[None]], set[str]]] = {
     "reap_host_record_codespace": ("codespace", _teardown_reap, {"handles"}),
-    "reap_host_record_local": ("local", _teardown_reap, {"kill_pid", "bridge_lock"}),
+    "reap_host_record_local": ("local", _teardown_reap, {"kill_pid"}),
     "settle_exited_host_client": ("codespace", _teardown_settle_exited, {"handles"}),
     "reap_remote_launch": ("codespace", _teardown_remote_launch, {"handles"}),
     "end_session_container_removed": ("container", _teardown_end_container, {"handles"}),

@@ -429,7 +429,7 @@ class _SessionLifecycleMixin:
             if reap_host and rec is not None:
                 require_automatic_reap()
                 if rec.boundary == "local":
-                    self._reap_host_record(rec, "idle reap (#1826)")
+                    await self._reap_host_record(rec, "idle reap (#1826)")
                     commit_stopped()
                 else:
                     await self._reap_remote_launch(session, rec, contain_errors=True)
@@ -698,7 +698,7 @@ class _SessionLifecycleMixin:
             )
             self._kill_launch_handles_sync(*handles)
         elif rec.boundary == "local":
-            self._reap_host_record(rec, "session ended")
+            await self._reap_host_record(rec, "session ended")
             settle_targets()
         else:
             # Remote boundary (container/CodeSpace/mesh): await and VERIFY the

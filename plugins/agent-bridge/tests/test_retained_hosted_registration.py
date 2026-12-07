@@ -357,7 +357,7 @@ async def test_acknowledged_hosted_load_registers_without_a_cli_hold(
                 lineage = path.read_bytes()
                 original_row = manager.db.execute_read("SELECT * FROM workspace_embodiments")
                 gates = manager.db.execute_read("SELECT * FROM acquisition_launch_gates")
-                reaper = Mock(side_effect=AssertionError("Unknown original Host must not be reaped"))
+                reaper = AsyncMock(side_effect=AssertionError("Unknown original Host must not be reaped"))
                 with monkeypatch.context() as held:
                     held.setattr(manager, "_reap_host_record", reaper)
                     with pytest.raises(AcquisitionRefused):
@@ -458,7 +458,7 @@ async def test_acknowledged_hosted_load_registers_without_a_cli_hold(
         if client is not None:
             await client.shutdown()
         for host in manager._host_index.all():
-            manager._reap_host_record(host, "owned hosted-registration fixture cleanup")
+            await manager._reap_host_record(host, "owned hosted-registration fixture cleanup")
 
 
 @pytest.mark.asyncio
@@ -497,7 +497,7 @@ async def test_retained_reattach_does_not_reap_an_unconfirmed_original_child(
     monkeypatch.setattr("agent_bridge.session_host.acp_adapter.open_acp_streams",
                         AsyncMock(return_value=streams))
     monkeypatch.setattr("agent_bridge.session_manager.AcpClient", Mock(return_value=client))
-    reaper = Mock(side_effect=AssertionError("Retained unknown custody cannot be reaped"))
+    reaper = AsyncMock(side_effect=AssertionError("Retained unknown custody cannot be reaped"))
     monkeypatch.setattr(manager, "_reap_host_record", reaper)
     assert not await manager._reattach_one(
         host, session, new_status=SessionStatus.STOPPED, retained_check=Mock(),
