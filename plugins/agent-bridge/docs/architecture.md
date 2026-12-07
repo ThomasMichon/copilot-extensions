@@ -1240,8 +1240,9 @@ unelevated local `spawn_command` provider) under one model.
 Placement rule: a Session Host runs on the machine of the agent it hosts, with
 that agent's privilege, and never runs `ssh`. Mesh SSH and CodeSpace targets
 reach their agent through a Host on the target machine, and an elevated agent
-runs under an elevated Session Host that the bridge connects to directly. No
-agent runs as the child of an unelevated local Host or of an SSH client.
+runs under an elevated Session Host that the bridge connects to directly. A
+Host never starts an SSH client, and an elevated agent never runs as the child
+of an unelevated Host.
 
 Current state: CodeSpace and trusted-container targets already start through a
 far-side Host. Mesh SSH sessions and elevated sessions still run as
