@@ -1320,7 +1320,7 @@ enable `--strict` until the producing phases in #1096 have removed the baseline.
 ### Test Portfolio Discipline
 
 For explicitly requested Windows evidence without local test execution, use
-the [owner-only hosted escape hatch](TESTING.md#owner-only-hosted-windows-escape-hatch).
+the [owner-only hosted escape hatch](docs/testing/owner-only-hosted-windows-escape-hatch.md).
 Prefer focused files and selectors; it neither changes required CI nor
 substitutes for the selected flow's native acceptance criteria.
 

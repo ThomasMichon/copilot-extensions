@@ -104,7 +104,7 @@ and `probe-legacy` twice in legacy/active and absent/retained-pointer fixtures.
 Complete profile snapshots include bytes, directory membership, and modification
 times after every call and host shutdown. Required CI retains a representative
 four-case smoke; the explicit manual workflow documented in
-[`TESTING.md`](../../../TESTING.md#derived-native-installation-diagnostics)
+[the testing guide](../../../docs/testing/the-turn-key-runner.md#derived-native-installation-diagnostics)
 owns all-copy native acceptance. Final native Windows results and installed-copy
 freshness remain separate open gates.
 

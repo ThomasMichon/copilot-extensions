@@ -1766,7 +1766,7 @@ no legacy receipt is written merely to make capture succeed.
 Unrelated bytes, missing ownership, indirect files, and inconsistent ownership records
 remain refusals; helper evolution does not require a growing release-hash list.
 
-The opt-in [real local-Git acceptance lane](../TESTING.md#shell-first-update-real-local-git-acceptance)
+The opt-in [real local-Git acceptance lane](testing/the-turn-key-runner.md#shell-first-update-real-local-git-acceptance)
 uses harmless fetched bootstraps and actual project CMD/PowerShell/POSIX entries;
 it is separate from required unit promotion and from production installation.
 
@@ -4315,7 +4315,7 @@ publisher; it does not select or execute Python, enforce a publisher policy, or
 admit canonical paths, ancestors, drive mappings or the complete interpreter
 and helper closure. Native controls distinguish the held file from a different
 reported pathname, reject unsigned/modified input and exercise state/error
-cleanup. The [bounded test flow](../TESTING.md#optional-stock-windows-bootstrap-building-blocks)
+cleanup. The [bounded test flow](testing/optional-stock-windows-bootstrap-building-blocks.md)
 does not qualify complete PowerShell Core prerequisite parity or enable either
 helper for callers.
 The existing selector and its compiled verifier remain unchanged
@@ -5785,7 +5785,7 @@ checks before each backend and around consumption, through the existing
 candidate verifier's nonserialized owner hook, not an approval map. This explicit composition does not enable a
 production consumer, persistent offline discovery, source-cache GC, activation
 or a live-feed exception. See [source preparation](../tools/prepare_runtime_source.md)
-and [validation coverage](../TESTING.md#wheel-input-inspection).
+and [validation coverage](testing/wheel-input-inspection.md).
 
 ### Explicit registered-marketplace source authentication
 

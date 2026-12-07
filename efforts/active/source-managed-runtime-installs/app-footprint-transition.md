@@ -550,7 +550,7 @@ Manager, not the roster from `apps/<app>`; the
   listeners or files. An isolation guard overrides the profile roots and
   fails when the real profile's `~/.copilot-extensions`, binstubs, scheduled
   tasks or login items change. Redirected roots do not isolate lifecycle IPC
-  ([shared-host command safety](../../../TESTING.md#shared-host-command-safety)):
+  ([shared-host command safety](../../../docs/testing/the-turn-key-runner.md#shared-host-command-safety)):
   a start or stop can reach an existing service through a global endpoint
   without changing any watched file. Lifecycle calls therefore use
   fixture-private endpoints, and the harness records pre-existing service

@@ -516,7 +516,7 @@ part of required unit-only PR CI.
 Scoped-stamp ownership and healthy retained-command controls are in
 `libs/payload-invocation/tests/test_dispatch_scoped_publication.py`, also exposed
 by the explicit `dispatch-binding` manual portfolio described in
-[TESTING.md](../../TESTING.md#optional-dispatch-scoped-stamp-binding).
+[the testing guide](../../docs/testing/optional-dispatch-scoped-stamp-binding.md).
 
 The legacy global wrappers remain explicit compatibility and management
 boundaries for callers that do not inherit session catalogs: coordinator and

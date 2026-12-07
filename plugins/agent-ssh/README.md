@@ -152,7 +152,7 @@ transport instead of falling back to the legacy launcher.
 Windows probe timeouts must be positive integers; zero does not request an
 unbounded subprocess.
 POSIX probe behavior is unchanged.
-See [native qualification](../../TESTING.md#optional-owned-windows-jump-probes);
+See [native qualification](../../docs/testing/optional-owned-windows-jump-probes.md);
 source changes do not silently replace an installed runtime.
 
 ### Bounded direct-route health observations
@@ -193,7 +193,7 @@ native cleanup is unconfirmed. The Python API preserves the original
 its own containment/custody fence on exit 3, not retry or continue launching
 children. Native custody support is required before execution.
 
-The [opt-in native health fixture](../../TESTING.md#select-the-evidence-first)
+The [opt-in native health fixture](../../docs/testing/select-the-evidence-first.md)
 uses disposable keys and a caller-contained loopback listener. It covers the
 real action, strict-host-key and denied-key refusals, copied-wheel execution,
 input preservation and exact settlement without selecting production routes.
@@ -701,7 +701,7 @@ evidence, not installed-release or cold/tail qualification.
 
 For sustained host contention, use the existing runner's opt-in
 `--test-profile busy-host-functional` with only the complete snapshot runtime
-and/or Windows visibility test files. [SSH split gates](../../TESTING.md#ssh-snapshot-split-gates-under-load)
+and/or Windows visibility test files. [SSH split gates](../../docs/testing/optional-busy-host-codespaces-functional-qualification.md#ssh-snapshot-split-gates-under-load)
 separates native functional evidence from strict production-timeout/cleanup
 controls and unresolved latency qualification. The profile does not change
 production deadlines or require a focused window or quiet host.

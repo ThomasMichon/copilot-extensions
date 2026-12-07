@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import json
 from pathlib import Path
+from typing import Any, cast
 import subprocess
 import sys
 
@@ -37,6 +38,7 @@ import ci_job_admission as admission  # noqa: E402
     (".github/workflows/ci.yml", (True, True, True)),
     (".github/actions/future-policy/action.yml", (True, True, True)),
     ("TESTING.md", (True, True, True)),
+    ("docs/testing/focused-packet-catalog.md", (True, True, True)),
     ("pyproject.toml", (True, True, True)),
     ("conftest.py", (True, True, True)),
     ("efforts/active/example/artifacts/probe.py", (True, True, True)),
@@ -96,7 +98,7 @@ def git(repo: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", "-C", str(repo), "-c", "core.hooksPath=", *args],
         capture_output=True, text=True, timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0, result.stderr
     return result.stdout.strip()
@@ -126,7 +128,7 @@ def test_actual_cli_uses_pinned_diff_and_refuses_unavailable_evidence(tmp_path: 
         [sys.executable, str(Path(admission.__file__)), "--event", "pull_request",
          "--base", "0" * 40, "--head", head, "--repository", str(tmp_path)],
         capture_output=True, text=True, timeout=40,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 1
     assert "cannot establish changed-path admission" in result.stderr
@@ -147,10 +149,10 @@ def test_incomplete_commit_ids_are_not_accepted(tmp_path: Path) -> None:
         admission.changed_paths(tmp_path, "HEAD", "0" * 40)
 
 
-def workflow() -> dict:
-    return yaml.safe_load(
+def workflow() -> dict[str, Any]:
+    return cast(dict[str, Any], yaml.safe_load(
         (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    )
+    ))
 
 
 @pytest.mark.parametrize("job,key", [
@@ -196,19 +198,19 @@ def test_actual_job_admission_and_full_manual_override(job: str, key: str) -> No
         assert eval(translated, {"__builtins__": {}}, {}) is expected
 
 
-def gate_result(needs: dict) -> subprocess.CompletedProcess[str]:
+def gate_result(needs: dict[str, Any]) -> subprocess.CompletedProcess[str]:
     step = workflow()["jobs"]["pr-gate"]["steps"][0]
     code = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     return subprocess.run(
         [sys.executable, "-c", code], env=dict(os.environ, NEEDS_JSON=json.dumps(needs)),
         capture_output=True, text=True, timeout=10,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
-def valid_needs(*, selected: bool) -> dict:
+def valid_needs(*, selected: bool) -> dict[str, Any]:
     jobs = workflow()["jobs"]
-    needs = {name: {"result": "skipped"} for name in jobs["pr-gate"]["needs"]}
+    needs: dict[str, Any] = {name: {"result": "skipped"} for name in jobs["pr-gate"]["needs"]}
     outputs = {"admission_validated": "true"}
     for key in ("fleet_contracts", "manager_contracts", "dispatch_contracts", "chat_contracts"):
         outputs[key] = str(selected).lower()
