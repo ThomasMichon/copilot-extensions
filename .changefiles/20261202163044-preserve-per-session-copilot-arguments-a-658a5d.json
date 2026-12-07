@@ -1,0 +1,1 @@
+{"comment": "Preserve per-session Copilot arguments and explicit child environment in CodeSpace Session Host launches and recovery", "changes": [{"plugin": "agent-bridge", "type": "patch"}]}
