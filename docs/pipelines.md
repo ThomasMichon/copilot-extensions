@@ -183,7 +183,9 @@ admits those files by policy (tracked, regular, released). No checked-in
 inventory or per-file digest exists, so editing a source the packet reads needs
 no other file change. PR reuse requires the same commit and toolchain; the
 unit job also binds the helpers of Main's active release controller to the
-packet, which the checks job did from the retired manifest. A packet file
+packet, which the checks job did from the retired manifest. Those helpers need
+the same positive decision coverage as the checkout controller's; an import
+alone does not qualify them. A packet file
 that re-exports original cases excludes the ones that cannot run in-process, or
 that use unittest `subTest` (evidence admits one call phase per case), in its
 own source: a module-level `PROMOTION_UNIT_EXCLUSIONS` maps each node name

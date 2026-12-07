@@ -19,6 +19,7 @@ import pytest
 import ci_pr_unit_reuse as reuse
 from candidate_qualification_receipt import PACKET_FILES, UnitQualificationError
 import promotion_commit_units as derived_units
+import promotion_release_helpers as helpers
 from promotion_unit_contract import UnitEvidenceError, manifest_digest
 from promotion_unit_tests.test_packet import SOURCE, PacketCase, packet_case as packet_case
 
@@ -203,10 +204,16 @@ def test_reused_packets_also_qualify_main_controller_helpers(
     case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[Path, reuse.JsonObject, tuple[str, ...]]] = []
-    monkeypatch.setattr(
-        reuse, "verify_helper_contract",
-        lambda root, manifest, *, controllers: calls.append((root, manifest, controllers)),
-    )
+
+    def qualify(
+        root: Path, manifest: reuse.JsonObject, _coverage: reuse.JsonObject, *,
+        development_root: Path | None = None, controllers: tuple[str, ...] = (),
+    ) -> None:
+        assert development_root is None
+        calls.append((root, manifest, controllers))
+
+    # Main's helpers need the same positive decision coverage as the checkout's.
+    monkeypatch.setattr(helpers, "verify_helper_coverage", qualify)
     result = reuse.resolve(
         case.identity, case.root, 100,
         lambda path, binary=False: read_provider(case, path, binary), case.now,
@@ -222,7 +229,7 @@ def test_a_packet_missing_main_controller_helpers_is_refused(
     def incomplete(*_arguments: object, **_options: object) -> NoReturn:
         raise UnitEvidenceError("release helper qualification is incomplete")
 
-    monkeypatch.setattr(reuse, "verify_helper_contract", incomplete)
+    monkeypatch.setattr(helpers, "verify_helper_coverage", incomplete)
     assert reuse.verify_packet(case.directory, SOURCE, case.root)["manifest"] == case.manifest
     with pytest.raises(UnitEvidenceError, match="release helper"):
         reuse.verify_packet(case.directory, SOURCE, case.root, ("main controller",))

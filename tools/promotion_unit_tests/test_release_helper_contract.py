@@ -501,6 +501,26 @@ def test_controller_discovered_command_cannot_escape_qualified_source_or_coverag
     assert new in helpers.verify_helper_contract(tmp_path, manifest, controllers=(controller,))
 
 
+
+def test_main_only_helper_needs_decision_coverage_not_just_an_import(tmp_path: Path) -> None:
+    manifest = _contract(tmp_path)
+    new = "tools/main_only_release_command.py"
+    _source(tmp_path, new, b"def publish():\n    return True\n")
+    manifest["sources"][new] = hashlib.sha256((tmp_path / new).read_bytes()).hexdigest()
+    manifest["coverage_targets"].append(new)
+    controller = (
+        "jobs:\n  publisher:\n    steps:\n"
+        "      - run: python reviewed-helpers/tools/main_only_release_command.py\n"
+    )
+    call = manifest["nodes"][0] + "|call"
+    coverage = {"files": {name: {"contexts": {"2": [call]}} for name in manifest["coverage_targets"]}}
+    coverage["files"][new]["contexts"] = {"1": [call]}
+    helpers.verify_helper_coverage(tmp_path, manifest, coverage)
+    with pytest.raises(UnitEvidenceError, match="positive call coverage: .*main_only_release_command"):
+        helpers.verify_helper_coverage(tmp_path, manifest, coverage, controllers=(controller,))
+    coverage["files"][new]["contexts"] = {"2": [call]}
+    helpers.verify_helper_coverage(tmp_path, manifest, coverage, controllers=(controller,))
+
 def test_import_inside_a_test_is_not_executable_decision_body_coverage(tmp_path: Path) -> None:
     import coverage as collector
     import importlib.util

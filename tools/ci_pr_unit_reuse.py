@@ -28,7 +28,6 @@ from candidate_qualification_receipt import (
     verify_archive,
 )
 import promotion_commit_units as derived_units
-from promotion_release_helpers import verify_helper_contract
 from promotion_unit_contract import (
     UnitEvidenceError,
     decode_json,
@@ -453,10 +452,9 @@ def verify_packet(
     directory: Path, source: str, root: Path, controllers: tuple[str, ...] = (),
 ) -> JsonObject:
     """Bind the packet to the checkout commit and to every controller that runs its helpers."""
-    verified = derived_units.verify_packet(directory, source_sha_value=source, source_root=root)
-    if controllers:
-        verify_helper_contract(root, verified["manifest"], controllers=controllers)
-    return verified
+    return derived_units.verify_packet(
+        directory, source_sha_value=source, source_root=root, controllers=controllers,
+    )
 
 
 def qualification_epoch(runs: list[JsonObject], current_run: int) -> list[list[object]]:
