@@ -109,7 +109,8 @@ def test_cancelled_library_connect_closes_its_created_socket(
     ("read", outcome)
     for outcome in ("success", "denied", "cancel", "cleanup-error", "cleanup-timeout")
 ] + [
-    ("reload", outcome) for outcome in ("success", "ack-only", "denied", "cancel")
+    ("reload", outcome)
+    for outcome in ("success", "ack-only", "subscribe-denied", "denied", "cancel")
 ])
 def test_referenced_read_on_a_fixture_bus_releases_its_connection(
     monkeypatch: pytest.MonkeyPatch, mode: str, outcome: str,
@@ -137,6 +138,7 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
         signal_sends: list[Awaitable[None]] = []
         calls: list[Message] = []
         references: set[str] = set()
+        subscribers: set[str] = set()
         property_read = asyncio.Event()
         client_gone = asyncio.Event()
         names = ("example.service", "example.timer")
@@ -154,13 +156,22 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                     and calls and request.body == [calls[0].sender, calls[0].sender, ""]
                 ):
                     references.clear()
+                    subscribers.discard(request.body[0])
                     client_gone.set()
                 if request.message_type != MessageType.METHOD_CALL:
                     return None
                 calls.append(request)
+                if request.member == "Subscribe":
+                    if outcome == "subscribe-denied":
+                        return Message.new_error(
+                            request, "org.freedesktop.DBus.Error.AccessDenied", "Fixture refusal",
+                        )
+                    assert request.sender is not None
+                    subscribers.add(request.sender)
+                    return Message.new_method_return(request)
                 if request.member == "Reload":
                     assert service is not None
-                    if outcome != "ack-only":
+                    if subscribers and outcome != "ack-only":
                         for state in (True, False):
                             signal_sends.append(service.send(Message.new_signal(
                                 reader._MANAGER_PATH, reader._MANAGER_INTERFACE,
@@ -219,7 +230,7 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                 )
 
             operation = asyncio.create_task(observe())
-            if outcome != "ack-only":
+            if outcome not in {"ack-only", "subscribe-denied"}:
                 await asyncio.wait_for(property_read.wait(), 2.0)
             if outcome == "ack-only":
                 with pytest.raises(
@@ -227,6 +238,14 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                 ) as raised:
                     await operation
                 assert raised.value.reload_submitted
+                assert not property_read.is_set()
+            elif outcome == "subscribe-denied":
+                with pytest.raises(
+                    reload_reader.ManagerReloadError, match="method-error",
+                ) as denied:
+                    await operation
+                assert denied.value.error_name == "org.freedesktop.DBus.Error.AccessDenied"
+                assert not denied.value.reload_submitted
                 assert not property_read.is_set()
             elif outcome == "cancel":
                 operation.cancel()
@@ -249,7 +268,7 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
                 )
                 assert not references
             await asyncio.wait_for(client_gone.wait(), 1.0)
-            assert not references
+            assert not references and not subscribers
             client_name = calls[0].sender
             reply = await service.call(Message(
                 destination=reader._BUS, path=reader._BUS_PATH,
@@ -257,9 +276,13 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
             ))
             assert reply is not None and reply.body == [False]
             assert [c.body for c in calls if c.member == "RefUnit"] == (
-                [] if outcome == "ack-only" else [[name] for name in names]
+                [] if outcome in {"ack-only", "subscribe-denied"}
+                else [[name] for name in names]
             )
-            assert sum(c.member == "Reload" for c in calls) == int(mode == "reload")
+            assert sum(c.member == "Subscribe" for c in calls) == int(mode == "reload")
+            assert sum(c.member == "Reload" for c in calls) == int(
+                mode == "reload" and outcome != "subscribe-denied"
+            )
             await asyncio.gather(*signal_sends)
         finally:
             try:

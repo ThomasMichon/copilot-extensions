@@ -93,6 +93,8 @@ async def reload_and_read_manager_definitions(
     canonical files/search paths, lifecycle serialization and activity/lock
     admission. It must not replace the non-loading reader or unloaded preflight.
 
+    The dedicated connection subscribes to manager signals as well as installing
+    the bus routing match; disconnect releases that manager-owned subscription.
     A Reload reply alone can conceal a failed rebuild in systemd 255. Success
     also requires a complete Reloading(true/false) cycle from the pinned manager
     during this observation. Signals have no transaction ID: another completed
@@ -121,6 +123,9 @@ async def reload_and_read_manager_definitions(
         )
         _require_void(await reader._call(
             bus, reader._BUS, reader._BUS_PATH, reader._BUS, "AddMatch", "s", [rule],
+        ))
+        _require_void(await reader._call(
+            bus, before.manager_owner, reader._MANAGER_PATH, reader._MANAGER_INTERFACE, "Subscribe",
         ))
         submitted = True
         _require_void(await reader._call(

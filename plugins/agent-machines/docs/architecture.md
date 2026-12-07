@@ -233,7 +233,11 @@ explicit global configuration effect followed by the same referenced-property
 observation. It reloads the entire selected manager, including generators, not
 just the named units; it is not a restart/re-exec or a read-only preflight.
 One dedicated connection subscribes to the pinned unique manager's `Reloading`
-signal before submitting `Reload`. A successful method reply alone is
+signal by installing its bus match and validating `Manager.Subscribe` before
+submitting `Reload`; a match alone does not enable systemd API-bus broadcasts.
+Disconnect releases the manager-tracked subscription. A denied, malformed,
+stalled or cancelled subscription never submits `Reload`.
+A successful method reply alone is
 insufficient: systemd 255 can acknowledge a reload whose rebuild failed.
 At least one complete `true`/`false` cycle must be observed, with no malformed,
 nested or unfinished cycle. Signals carry no transaction ID, so another

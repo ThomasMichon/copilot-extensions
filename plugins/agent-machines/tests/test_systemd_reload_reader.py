@@ -28,6 +28,9 @@ class ReloadBus(ReferencedBus):
         self.events: tuple[object, ...] = (True, False)
         self.reload_entered = asyncio.Event()
         self.reload_gate: asyncio.Event | None = None
+        self.subscribed = False
+        self.subscribe_entered = asyncio.Event()
+        self.subscribe_gate: asyncio.Event | None = None
 
     def add_message_handler(self, handler: Callable[[Message], None]) -> None:
         self.handlers.append(handler)
@@ -57,22 +60,32 @@ class ReloadBus(ReferencedBus):
             handler(message)
 
     async def call(self, request: Message) -> Message:
-        if request.member not in {"AddMatch", "Reload"}:
+        if request.member not in {"AddMatch", "Subscribe", "Reload"}:
             return await super().call(request)
         assert request.destination is not None
         request.serial = len(self.calls) + 1
         self.calls.append(request)
-        if request.member == "Reload":
+        if request.member == "Subscribe":
+            self.subscribe_entered.set()
+            if self.subscribe_gate is not None:
+                await self.subscribe_gate.wait()
+            self.subscribed = True
+        elif request.member == "Reload":
             assert any(call.member == "AddMatch" for call in self.calls)
             self.reload_entered.set()
-            for event in self.events:
-                self.emit(event)
+            if self.subscribed:
+                for event in self.events:
+                    self.emit(event)
             if self.reload_gate is not None:
                 await self.reload_gate.wait()
             self.loaded.clear()
         reply = Message.new_method_return(request)
         reply.sender = request.destination
         return self.intercept(request, reply)
+
+    def disconnect(self) -> None:
+        self.subscribed = False
+        super().disconnect()
 
 
 @pytest.fixture
@@ -95,7 +108,10 @@ def test_reload_waits_for_completed_cycle_then_references_the_rebuilt_units(bus:
     assert result.definitions.before.units == tuple(reader.UnloadedUnit(name) for name in NAMES)
     assert tuple(item.unit.name for item in result.definitions.units) == NAMES
     members = [call.member for call in bus.calls]
-    assert members.index("AddMatch") < members.index("Reload") < members.index("RefUnit")
+    assert (
+        members.index("AddMatch") < members.index("Subscribe")
+        < members.index("Reload") < members.index("RefUnit")
+    )
     match, = (call for call in bus.calls if call.member == "AddMatch")
     assert match.body == [
         f"type='signal',sender='{OWNER}',path='{reader._MANAGER_PATH}',"
@@ -104,7 +120,7 @@ def test_reload_waits_for_completed_cycle_then_references_the_rebuilt_units(bus:
     reload, = (call for call in bus.calls if call.member == "Reload")
     assert reload.destination == OWNER and reload.signature == "" and reload.body == []
     assert all(call.flags == MessageFlag.NO_AUTOSTART for call in bus.calls)
-    assert not bus.references and bus.disconnected and bus.settled
+    assert not bus.subscribed and not bus.references and bus.disconnected and bus.settled
 
 
 @pytest.mark.parametrize("events", [
@@ -132,8 +148,33 @@ def test_completed_cycles_are_interval_evidence_not_a_fabricated_transaction_id(
     assert sum(call.member == "Reload" for call in bus.calls) == 1
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_stalled_or_cancelled_subscription_never_submits_reload(
+    bus: ReloadBus, cancel: bool,
+) -> None:
+    async def exercise() -> None:
+        bus.subscribe_gate = asyncio.Event()
+        operation = asyncio.create_task(reload_reader.reload_and_read_manager_definitions(
+            NAMES, bus_path=BUS_PATH, account_uid=os.getuid(), timeout=0.3,
+        ))
+        await asyncio.wait_for(bus.subscribe_entered.wait(), timeout=1.0)
+        if cancel:
+            operation.cancel()
+        error = reload_reader.ManagerReloadCancelled if cancel else reload_reader.ManagerReloadError
+        with pytest.raises(error) as raised:
+            await asyncio.wait_for(operation, timeout=1.0)
+        assert isinstance(raised.value, (
+            reload_reader.ManagerReloadError, reload_reader.ManagerReloadCancelled,
+        ))
+        assert not raised.value.reload_submitted
+        assert not any(call.member == "Reload" for call in bus.calls)
+        assert not bus.subscribed and bus.disconnected and bus.settled
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("member,submitted", [
-    ("GetUnit", False), ("AddMatch", False), ("Reload", True),
+    ("GetUnit", False), ("AddMatch", False), ("Subscribe", False), ("Reload", True),
     ("GetAll", True), ("UnrefUnit", True),
 ])
 @pytest.mark.parametrize("error_name", [
@@ -155,10 +196,10 @@ def test_errors_keep_submission_uncertainty_and_never_replay(
     assert raised.value.reload_submitted is submitted
     assert raised.value.error_name == error_name
     assert sum(call.member == "Reload" for call in bus.calls) == int(submitted)
-    assert not bus.references and bus.disconnected and bus.settled
+    assert not bus.subscribed and not bus.references and bus.disconnected and bus.settled
 
 
-@pytest.mark.parametrize("member", ["AddMatch", "Reload"])
+@pytest.mark.parametrize("member", ["AddMatch", "Subscribe", "Reload"])
 @pytest.mark.parametrize("change", ["signature", "sender", "serial"])
 def test_reload_and_subscription_replies_require_exact_authenticated_void_responses(
     bus: ReloadBus, member: str, change: str,
