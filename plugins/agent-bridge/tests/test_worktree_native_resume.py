@@ -1293,7 +1293,7 @@ def _dead_local_host(
     )
     session.client = cast(Any, client)
     record = SimpleNamespace(boundary="local")
-    boundary.manager._host_index = SimpleNamespace(get=lambda _sid: record)
+    boundary.manager._host_index = SimpleNamespace(get=lambda _sid: record, admit=lambda _sid: record)
     monkeypatch.setattr(boundary.manager, "_rec_host_alive", lambda _rec: True)
     monkeypatch.setattr(boundary.manager, "_rec_child_alive", lambda _rec: False)
     monkeypatch.setattr(boundary.manager, "_reap_host_record", Mock())

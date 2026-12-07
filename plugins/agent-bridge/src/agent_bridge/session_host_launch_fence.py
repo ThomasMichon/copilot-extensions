@@ -27,7 +27,8 @@ makes that interleaving impossible:
 3. **Fail closed on absence.** A missing index, an unexpected envelope or an
    undecodable row for the session is unknown, never "no launch": the fence
    reports pending recovery. Only provisioning a first launch may create the
-   index.
+   index. Every resume first admits its session's row by a strict fresh read
+   (:meth:`_admit_relaunch`), before it may reattach or respawn.
 4. **Side effects bound to captured identity.** A reap never removes the
    lattice bridge-lock: a stale lock is retained, readers prove its liveness
    by its pid and start time, and a later write replaces it, so no removal
@@ -52,7 +53,8 @@ makes that interleaving impossible:
    signalling changes nothing; a failure after it raises with ``signalled``
    set, and the marked record keeps the cleanup obligation. Nothing adopts a
    retiring record: the startup pass and the stranded-host sweep finish it
-   when no operation holds the session's launch lock, and a resume finishes
+   when no operation holds the session's launch lock, and a resume -- with
+   or without an ACP session id, on every reattach or skip path -- finishes
    it before it may respawn (pending while exit is unproven). A launch's
    target locks and launch-pending marker are released only by the fenced
    retirement of a confirmed-exited launch (for a background remote reap:
@@ -396,6 +398,43 @@ class _SessionHostLaunchFenceMixin:
                             rec.session_id, work.exception())
             raise asyncio.CancelledError
         work.result()
+
+    def _admitted_record(self, session_id: str) -> Any:
+        """The session's indexed launch from a strict fresh read (``None``: none).
+
+        Rule 3 before a relaunch: unknown storage, an undecodable row or an
+        index without a strict read raises :class:`LaunchFencePendingError`
+        (``read``/``lock``) rather than reading as "no launch". Synchronous;
+        the index lock is released before it returns.
+        """
+        self = cast("SessionManager", self)
+        index = self._host_index
+        if index is None:
+            return None
+        admit = getattr(index, "admit", None)
+        if not callable(admit):
+            raise LaunchFencePendingError(session_id, "read")
+        from .session_host.host_index import HostIndexFenceError
+
+        try:
+            return admit(session_id)
+        except HostIndexFenceError as exc:
+            raise LaunchFencePendingError(session_id, exc.reason) from None
+
+    async def _admit_relaunch(self, session: Any) -> Any:
+        """Admit a resume of ``session``; returns its still-indexed launch.
+
+        Under the caller's launch lock: a strict fresh read
+        (:meth:`_admitted_record`), then an interrupted retirement is finished
+        (:meth:`_reap_launch`, pending while exit is unproven) and ``None`` is
+        returned. A live, non-retiring launch is returned for the caller to
+        reattach or retire through its own fenced path.
+        """
+        rec = self._admitted_record(session.session_id)
+        if rec is not None and is_retiring(rec):
+            await self._reap_launch(rec, "finishing an interrupted retirement before relaunch")
+            return None
+        return rec
 
     async def _reap_if_current(self, rec: Any, reason: str) -> bool:
         """:meth:`_reap_launch` for callers that settle on success only.

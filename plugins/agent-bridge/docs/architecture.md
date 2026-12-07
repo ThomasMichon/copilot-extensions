@@ -1304,7 +1304,10 @@ with five rules:
 3. **Fail closed on absence.** A missing index file, an unexpected envelope or
    an undecodable row for the session is unknown, never "no launch". Only
    provisioning a first launch may create the index. A flush writes undecodable
-   rows back unchanged.
+   rows back unchanged. Every resume, on every path, first reads its session's
+   row strictly from the file (`HostIndex.admit`), before it may reattach or
+   respawn, so an unreadable row reports pending instead of reading as "no
+   launch".
 4. **Side effects bound to captured identity.** A reap never removes the
    lattice bridge lock: it is keyed by session id alone and its file can be
    replaced between any check and an unlink, so removal could delete a
@@ -1337,8 +1340,9 @@ with five rules:
    once exit is confirmed. A record already marked `retiring` (a retry) is
    re-admitted against fresh durable state before any signal. The stranded-Host
    sweep and startup recovery finish an interrupted retirement before anything
-   else; resume never reattaches to a `retiring` record, and stays pending
-   while its exit is unproven. A failure before
+   else; resume (with or without an ACP session id, recreation included)
+   never reattaches to or respawns beside a `retiring` record, and stays
+   pending while its exit is unproven. A failure before
    signalling changes nothing; a failure after it, or an exit that cannot be
    proven, is reported as signalled, and the marked record keeps the cleanup
    obligation for the next recovery pass.

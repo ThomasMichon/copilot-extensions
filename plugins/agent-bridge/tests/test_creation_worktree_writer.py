@@ -224,7 +224,7 @@ async def recovery_fixture(writer_creation: Any, monkeypatch: pytest.MonkeyPatch
 
     rig.manager._host_index = SimpleNamespace(locked_inventory=lambda: SimpleNamespace(
         storage_complete=True, records=[],
-    ), fenced_launch=fenced_launch)
+    ), fenced_launch=fenced_launch, admit=lambda _session_id: None)
     command = fixture.command
 
     async def recovery_command(args: Any, project: Any, *, owner_prefix: Any=None) -> Any:

@@ -550,6 +550,9 @@ class _SessionHostRecoveryMixin:
         require_unassociated_session(self, session, operation="Host reattachment")
         if self._host_index is None:
             return False
+        # ``resume_session`` has already admitted this row strictly and
+        # finished any interrupted retirement (``_admit_relaunch``), so these
+        # early returns cannot bypass the launch fence.
         if not session.acp_session_id:
             return False
         rec = self._host_index.get(session.session_id)

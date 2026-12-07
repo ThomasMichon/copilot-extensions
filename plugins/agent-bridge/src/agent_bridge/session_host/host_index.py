@@ -650,6 +650,29 @@ class HostIndex:
             if not r.owner_generation or not r.owner_pid or not pid_alive(r.owner_pid)
         ]
 
+    def admit(self, session_id: str) -> HostRecord | None:
+        """Strictly read one session's launch before a relaunch is admitted.
+
+        Under the cross-process lock, re-read the durable records and return
+        the session's indexed launch (``None``: provably none). A missing
+        index, an unexpected envelope or an undecodable row for the session
+        raises :class:`HostIndexFenceError` (``read``) instead of looking
+        absent, so a relaunch never spawns beside -- and later overwrites --
+        a launch this build cannot read. Refreshes the cache :meth:`get` reads.
+        """
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._locked_index())
+            except (AlreadyRunningError, OSError):
+                raise HostIndexFenceError("lock") from None
+            try:
+                self._load_or_raise(require_envelope=True)
+            except (OSError, ValueError, AttributeError, TypeError):
+                raise HostIndexFenceError("read") from None
+            if session_id in self._undecodable:
+                raise HostIndexFenceError("read")
+            return self._records.get(session_id)
+
     # -- query -------------------------------------------------------------
     def get(self, session_id: str) -> HostRecord | None:
         return self._records.get(session_id)

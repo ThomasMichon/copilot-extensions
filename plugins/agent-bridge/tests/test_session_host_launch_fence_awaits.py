@@ -28,8 +28,10 @@ is finished, never adopted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import json
+import os
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -502,6 +504,177 @@ async def test_the_stranded_host_sweep_leaves_a_busy_session_to_its_operation(
     await task
     assert manager.sweep_stranded_hosts() == 1
     assert HostIndex(manager._host_index._path).get("s1") is None
+
+
+def _roster(manager: Any, size: int, **fields: Any) -> list[HostRecord]:
+    """``size`` local launches for sessions ``r0``, ``r1``, ... with ``fields``."""
+    records = [
+        replace(_record(f"launch-{i}", boundary="local"), session_id=f"r{i}", **fields)
+        for i in range(size)
+    ]
+    for rec in records:
+        manager._host_index.register(rec)
+    return records
+
+
+class _SweepWork:
+    """Counts a sweep's units of work: probes, signals, fenced commits and index reads."""
+
+    def __init__(self, manager: Any, monkeypatch: pytest.MonkeyPatch, *, child_alive: bool) -> None:
+        self.counts = dict.fromkeys(("host_probe", "child_probe", "kill", "fence", "read"), 0)
+        index = manager._host_index
+
+        def counted(name: str, func: Callable[..., Any]) -> Callable[..., Any]:
+            def call(*args: Any, **kwargs: Any) -> Any:
+                self.counts[name] += 1
+                return func(*args, **kwargs)
+            return call
+
+        monkeypatch.setattr(manager, "_rec_host_alive", counted("host_probe", lambda _rec: True))
+        monkeypatch.setattr(
+            manager, "_rec_child_alive", counted("child_probe", lambda _rec: child_alive),
+        )
+        monkeypatch.setattr(
+            "agent_bridge.session_host_launch_fence._kill_pinned",
+            counted("kill", lambda _pins: True),
+        )
+        monkeypatch.setattr(index, "fenced_launch", counted("fence", index.fenced_launch))
+        monkeypatch.setattr(index, "_load_or_raise", counted("read", index._load_or_raise))
+
+    def take(self) -> dict[str, int]:
+        counts, self.counts = self.counts, dict.fromkeys(self.counts, 0)
+        return counts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, 10])
+@pytest.mark.parametrize("roster", ["healthy", "busy", "retiring"])
+async def test_the_stranded_host_sweep_work_is_linear_and_signals_only_reapable_hosts(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, roster: str, size: int,
+) -> None:
+    """4820355453: deterministic work counts for one sweep pass on the event loop.
+
+    A healthy roster costs two in-memory liveness probes and one child probe
+    per Host, with no index read, fenced commit or signal. A busy roster of
+    stranded Hosts costs the same and is left whole to its operations, then
+    reaped by the next pass. A retiring roster is finished once -- one pinned
+    kill and two fenced commits (each one index read) per Host -- and the
+    next pass does nothing.
+    """
+    manager = session_manager
+    monkeypatch.setattr(manager, "_session_host_stale_reap_seconds", None)
+    work = _SweepWork(manager, monkeypatch, child_alive=roster == "healthy")
+    if roster == "retiring":
+        _roster(manager, size, extra={"remote_authority_v2": True, "retiring": True})
+    else:
+        _roster(manager, size, protocol_version=1 if roster == "healthy" else 999)
+    work.take()
+    probes = {"host_probe": 2 * size, "child_probe": size, "kill": 0, "fence": 0, "read": 0}
+    reaped = {"host_probe": 0, "child_probe": 0, "kill": size, "fence": 2 * size, "read": 2 * size}
+    idle = dict.fromkeys(probes, 0)
+    if roster == "healthy":
+        assert manager.sweep_stranded_hosts() == 0
+        assert work.take() == probes
+        assert manager.sweep_stranded_hosts() == 0
+        assert work.take() == probes
+        assert len(manager._host_index.all()) == size
+        return
+    if roster == "retiring":
+        assert manager.sweep_stranded_hosts() == 0  # finished, not counted as stranded
+        assert work.take() == reaped
+        assert manager.sweep_stranded_hosts() == 0
+        assert work.take() == idle
+        assert HostIndex(manager._host_index._path).all() == []
+        return
+    from agent_bridge.session_manager import Session
+
+    sessions = [Session(f"r{i}", f"r{i}", _local(), "local:p") for i in range(size)]
+    for session in sessions:
+        manager._sessions[session.session_id] = session
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def operations() -> None:
+        async with contextlib.AsyncExitStack() as stack:
+            for session in sessions:
+                await stack.enter_async_context(session._lifecycle_lock)
+            held.set()
+            await release.wait()
+
+    task = contextvars.Context().run(asyncio.get_running_loop().create_task, operations())
+    await held.wait()
+    assert manager.sweep_stranded_hosts() == 0
+    assert work.take() == probes
+    assert len(HostIndex(manager._host_index._path).all()) == size
+    release.set()
+    await task
+    assert manager.sweep_stranded_hosts() == size
+    assert work.take() == {**reaped, "host_probe": 2 * size, "child_probe": size}
+    assert HostIndex(manager._host_index._path).all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, 10, 100])
+async def test_a_steady_state_sweep_keeps_unrelated_loop_work_responsive(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, size: int,
+    record_property: Callable[[str, object], None],
+) -> None:
+    """4820355453: a bounded flow measuring unrelated loop lag as the roster grows.
+
+    The roster is the steady state a sweep revisits every pass: compatible
+    Hosts and stranded Hosts whose child still runs, probed through the real
+    pid checks. An unrelated coroutine ticks between passes; its largest gap
+    is the longest the sweep held the loop. Nothing is signalled or read
+    from storage, so the gap stays far below the generous bound at every size.
+    Each pass's wall time is a sample; the roster size, sample count,
+    nearest-rank p50/p95 and maxima are recorded as JUnit properties
+    (``--junit-dir``). Fifty samples cannot qualify a tail.
+    """
+    manager = session_manager
+    monkeypatch.setattr(manager, "_session_host_stale_reap_seconds", None)
+    pid = os.getpid()  # alive for the whole test, so every Host is kept
+    for i, rec in enumerate(_roster(manager, size, host_pid=pid, child_pid=pid)):
+        if i % 2:
+            manager._host_index.register(replace(rec, protocol_version=999))
+
+    def never(*_args: object) -> None:
+        raise AssertionError("a steady-state sweep never signals")
+
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", never)
+    monkeypatch.setattr(manager._host_index, "fenced_launch", never)
+    gaps: list[float] = []
+    done = False
+
+    async def unrelated() -> None:
+        last = time.perf_counter()
+        while not done:
+            await asyncio.sleep(0)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    ticker = asyncio.create_task(unrelated())
+    await asyncio.sleep(0)
+    samples: list[float] = []
+    for _ in range(50):
+        start = time.perf_counter()
+        assert manager.sweep_stranded_hosts() == 0
+        samples.append(time.perf_counter() - start)
+        await asyncio.sleep(0)
+    done = True
+    await ticker
+    ranked = sorted(samples)
+
+    def rank(percent: int) -> float:
+        return ranked[-(-len(ranked) * percent // 100) - 1]
+
+    for name, value in (
+        ("sweep_roster", size), ("sweep_samples", len(ranked)), ("sweep_p50_s", rank(50)),
+        ("sweep_p95_s", rank(95)), ("sweep_max_s", ranked[-1]), ("unrelated_max_gap_s", max(gaps)),
+    ):
+        record_property(name, value)
+    assert len(manager._host_index.all()) == size
+    assert len(gaps) >= 50
+    assert max(gaps) < 0.25, f"unrelated loop work stalled {max(gaps):.3f}s at roster {size}"
 
 
 @pytest.mark.asyncio
@@ -1450,6 +1623,67 @@ async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
         await manager.resume_session("s1")
     fire.check()
     assert calls.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "path"),
+    [
+        ("undecodable", "reattach"), ("undecodable", "no-acp"), ("undecodable", "cold"),
+        ("retiring", "no-acp"), ("retiring", "cold"),
+    ],
+)
+async def test_resume_admits_the_stored_launch_before_any_respawn(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    stored: str, path: str,
+) -> None:
+    """4820355400 / 4820355425: every resume path reads the index strictly first.
+
+    An undecodable row (written by a newer bridge) is unknown storage, not an
+    absent launch, and a ``retiring`` row is a committed reap whose Host may
+    still run. Whether the resume would reattach, recreate a session that
+    never recorded an ACP id, or skip reattach for a cold relaunch, it
+    reports pending instead of spawning a second child beside the launch.
+    """
+    manager = session_manager
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session, old, _fire, _calls = _setup(manager, monkeypatch, "superseded", "local", target=target)
+    session.status = SessionStatus.STOPPED
+    session.event_log = MagicMock()
+    monkeypatch.setattr(manager, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(manager, "_rec_child_alive", lambda _rec: True)
+    respawn = AsyncMock(side_effect=AssertionError("resume must not respawn beside a stored launch"))
+    monkeypatch.setattr("agent_bridge.session_manager.spawn", respawn)
+    monkeypatch.setattr(manager, "_connect_via_session_host", respawn)
+    if stored == "undecodable":
+        raw = json.loads(manager._host_index._path.read_text())
+        raw["hosts"]["s1"] = dict(_MALFORMED)
+        manager._host_index._path.write_text(json.dumps(raw))
+        manager._host_index.refresh()
+    else:
+        manager._host_index.register(replace(old, extra={**old.extra, "retiring": True}))
+        monkeypatch.setattr(
+            "agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins: False,
+        )
+    if path == "no-acp":
+        session.acp_session_id = None
+    elif path == "cold":
+        monkeypatch.setattr(
+            "agent_bridge.cold_outages.resume_policy",
+            lambda *_args: {"state": "interrupted", "recovery_phase": "launching"},
+        )
+        monkeypatch.setattr("agent_bridge.cold_outages.settle_partial_replacement", AsyncMock())
+        monkeypatch.setattr("agent_bridge.cold_outages.launching", lambda *_args: None)
+    with pytest.raises(LaunchFencePendingError) as raised:
+        await manager.resume_session("s1", allow_recreate=path == "no-acp")
+    respawn.assert_not_awaited()
+    if stored == "undecodable":
+        assert raised.value.reason == "read"
+        _assert_raw_row(manager, _MALFORMED)
+    else:
+        assert (raised.value.reason, raised.value.signalled) == ("exit", True)
+        kept = HostIndex(manager._host_index._path).get("s1")
+        assert kept is not None and is_retiring(kept)
 
 
 @pytest.mark.asyncio

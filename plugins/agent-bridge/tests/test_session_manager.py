@@ -3696,7 +3696,7 @@ async def test_stopped_container_resume_reattaches_without_refresh(
     the codespace contract in
     ``test_resume_does_not_refresh_surviving_provider_host``.
     """
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session(
         "session-1",
         "agent",
@@ -3765,7 +3765,7 @@ async def test_stopped_legacy_container_resume_reattaches_despite_missing_overri
     resume outright and permanently blocking reattach even though a live
     Session Host was reachable on the other end.
     """
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session(
         "session-1",
         "agent",
@@ -3867,7 +3867,7 @@ async def test_stopped_container_live_host_applies_current_relay_policy(
 async def test_stopped_container_relay_failure_prevents_prompt_admission(
     tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session(
         "session-1",
         "agent",
