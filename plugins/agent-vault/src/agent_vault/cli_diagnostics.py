@@ -24,11 +24,10 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     parser.set_defaults(func=command)
 
 
-def _supported(health: object) -> bool:
-    versions = health.get("diagnostics_versions") if isinstance(health, dict) else None
-    return (
-        isinstance(health, dict) and health.get("ok") is True and isinstance(versions, list)
-        and any(type(version) is int and version == DIAGNOSTICS_VERSION for version in versions)
+def _supported(health: dict[str, Any]) -> bool:
+    versions = health.get("diagnostics_versions")
+    return isinstance(versions, list) and any(
+        type(version) is int and version == DIAGNOSTICS_VERSION for version in versions
     )
 
 
@@ -50,7 +49,13 @@ def command(args: Any) -> int:
             {"action": "ping", "health_only": True}, timeout=5.0,
             strict_endpoint=True, require_endpoint=True, _context=context, _route=route,
         )
-        if not _supported(health) or route.sender is None:
+        if not isinstance(health, dict) or health.get("ok") is not True or route.sender is None:
+            error = health.get("error") if isinstance(health, dict) else None
+            detail = f": {error}" if isinstance(error, str) and error else ""
+            print(f"Error: running service unavailable{detail}; no service was started",
+                  file=sys.stderr)
+            return 1
+        if not _supported(health):
             print("Error: the running service does not advertise diagnostics support; "
                   "update and restart it", file=sys.stderr)
             return 1

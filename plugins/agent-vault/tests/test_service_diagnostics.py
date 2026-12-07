@@ -213,6 +213,25 @@ def test_cli_refuses_an_old_service_without_sending_diagnostics(
     assert "does not advertise diagnostics support" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("health", [None, {"ok": False, "error": "timed out"}])
+def test_cli_reports_an_unanswered_ping_as_unavailable_not_outdated(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], health: Any,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def send(request: dict[str, Any], timeout: float | None = None, **kwargs: Any) -> Any:
+        calls.append(request)
+        return health
+
+    monkeypatch.setattr(config, "resolve_context", lambda: "fixture-context")
+    monkeypatch.setattr(cli, "send_command", send)
+    assert cli._main(["diagnostics"]) == 1
+    assert calls == [{"action": "ping", "health_only": True}]
+    err = capsys.readouterr().err
+    assert "running service unavailable" in err
+    assert "does not advertise" not in err
+
+
 def test_cli_sends_diagnostics_over_the_route_selected_by_a_supporting_service(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
