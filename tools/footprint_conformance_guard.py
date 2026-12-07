@@ -54,6 +54,7 @@ class GuardResult:
             "violations": [f"{c.kind} {c.label}" for c in self.violations[:limit]],
             "violation_count": len(self.violations),
             "tolerated_count": len(self.tolerated),
+            "tolerated": [f"{c.kind} {c.label}" for c in self.tolerated[:limit]],
             "errors": self.errors,
         }
 
