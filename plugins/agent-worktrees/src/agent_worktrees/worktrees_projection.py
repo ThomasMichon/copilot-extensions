@@ -405,15 +405,17 @@ class WorktreesProjection:
                 versions[wid] = previous.semantic_revisions[wid]
             else:
                 versions[wid] = revision
-            if not (same and previous is not None and self.wire_platform == previous.wire_platform):
+            same_platform = previous is not None and self.wire_platform == previous.wire_platform
+            if not (same and same_platform and payload == old_payload):
                 wire_row = (
                     {"platform": self.wire_platform, **row}
                     if self.wire_platform is not None else row
                 )
                 _encode_row(wire_row)
-                observations.validate_wire_row({
-                    **observations.semantic_row(wire_row), "semantic_revision": versions[wid],
-                })
+                if not (same and same_platform):
+                    observations.validate_wire_row({
+                        **observations.semantic_row(wire_row), "semantic_revision": versions[wid],
+                    })
             prev_obs = (
                 None if previous is None or previous.observations is None
                 else previous.observations.get(wid)

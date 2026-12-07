@@ -192,3 +192,25 @@ def test_rotate_live_log_bounds_running_append_handle_without_restart(tmp_path: 
         handle.write(b"after-rotation\n")
         handle.flush()
     assert log_path.read_bytes() == b"after-rotation\n"
+
+
+def test_observation_only_update_still_enforces_v1_wire_platform_byte_bound(tmp_path: Path) -> None:
+    import json
+    from agent_worktrees.worktrees_projection import MAX_ROW_BYTES, WorktreesProjection
+    from agent_worktrees.worktrees_projection_index import ProjectionError
+
+    store = WorktreesProjection(tmp_path / "wire-bound.sqlite3", wire_platform="windows")
+    store.activate()
+    base = _sample_row(1.0)
+    base.pop("platform")
+    base["claims_assets"] = {f"p{i}": "a" * 3900 for i in range(16)}
+    base["claims_assets"]["tail"] = ""
+    overhead = len(json.dumps({"platform": "windows", **base}, ensure_ascii=False, separators=(",", ":")).encode())
+    base["claims_assets"]["tail"] = "a" * (MAX_ROW_BYTES - overhead)
+    store.publish("project", [base], observed_at=1.0)
+
+    # Grow only observation timestamp (semantic_row unchanged, full v1 wire payload exceeds 64 KiB).
+    grown = copy.deepcopy(base)
+    grown["fact_provenance"]["session"]["observed_at"] = 1000000000.0
+    with pytest.raises(ProjectionError, match="byte bound"):
+        store.publish("project", [grown], observed_at=2.0)
