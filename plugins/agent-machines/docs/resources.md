@@ -540,6 +540,9 @@ Linux queries and mutations use the explicit account manager and preserve
 unverified or busy registrations. Mutation may reload that entire user manager;
 see the [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle).
 An unknown loaded definition is not reported as absent or matching.
+Dry-run previews distinguish failed inspection (no verified action) from a
+reachable manager's unverified definition (a conditional refresh or removal,
+subject to the lifecycle's admission checks).
 
 The watchdog's local dtssh launcher and host-health checks are Windows-only.
 Linux/WSL runs report those two steps as `skipped` without reading Windows

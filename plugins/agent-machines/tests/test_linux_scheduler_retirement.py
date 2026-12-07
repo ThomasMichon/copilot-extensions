@@ -181,6 +181,23 @@ def remove(bus: RetirementBus) -> retirement.CommandOutcome:
     )
 
 
+@pytest.mark.parametrize("canonical", [False, True])
+def test_post_reload_refresh_keeps_canonical_and_stable_dependency_parents_pinned(
+    tmp_path: Path, canonical: bool,
+) -> None:
+    directory = tmp_path / "units"
+    directory.mkdir()
+    parent = directory / ("timers.target.wants" if canonical else "unrelated.target.wants")
+    parent.mkdir()
+    proof = LinuxActivationLinks.capture(
+        (str(directory),), directory, ("example.service", "example.timer"),
+    )
+    parent.rename(tmp_path / "retained-directory")
+    parent.mkdir()
+    with pytest.raises(retirement.RetirementRefused, match="activation directory changed"):
+        proof.after_reload(frozenset({directory}) if canonical else frozenset())
+
+
 @pytest.mark.parametrize("bus", ["self", "fleet"], indirect=True)
 def test_existing_unregister_holds_lock_and_bus_through_stop_and_narrow_removal(bus: RetirementBus) -> None:
     result = remove(bus)

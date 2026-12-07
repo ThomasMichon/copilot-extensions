@@ -163,6 +163,7 @@ async def _register_on_bus(
             raise reader.ManagerReadError("manager-defaults-changed")
         assert guard.scope is not None and guard.pairs is not None
         scope, files = guard.scope, guard.pairs[0].files
+        links.after_reload(scope.regenerable)
         service_body = guard.pairs[0].service_body
         contents = files.files[directory / names[1]].contents
         assert contents is not None

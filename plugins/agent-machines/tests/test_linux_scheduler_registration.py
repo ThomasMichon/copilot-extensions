@@ -24,6 +24,9 @@ from dbus_fast import Message, Variant
 from .test_linux_scheduler_retirement import RetirementBus, no_runner
 from .test_systemd_manager_defaults import PROCESS
 from .test_systemd_manager_reader import OWNER
+from ._helpers import base_package, write_package
+from agent_machines.manifest import load_package
+from agent_machines.resources import ResourceContext, RunOutcome, apply_resources
 
 
 class RegistrationBus(RetirementBus):
@@ -123,6 +126,94 @@ def install(bus: RegistrationBus) -> Any:
     return tasks.register_systemd_timer(
         "sweep", home=bus.home, runner=no_runner, resolve_binary=lambda name: None,
     )
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("desired", ["present", "absent"])
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_resource_preview_distinguishes_unverified_definition_from_failed_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, private_scheduler_manager: Any,
+    kind: str, desired: str, unavailable: bool,
+) -> None:
+    buses = private_scheduler_manager(tmp_path, kind, present=True, unavailable=unavailable)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    data = base_package(
+        name="example/scheduler", gate=["fixture"],
+        resources=[{"type": kind + "-update", "tier": "sweep", "state": desired}],
+    )
+    package = load_package(write_package(tmp_path / "package", "pkg.yaml", data))
+    commands: list[list[str]] = []
+
+    def refuse(argv: list[str]) -> RunOutcome:
+        commands.append(argv)
+        pytest.fail("preview must not invoke an ambient command")
+
+    result, = apply_resources(
+        [package], "fixture", "linux",
+        ResourceContext(tmp_path, {}, "linux", refuse), dry_run=True,
+    )
+    if unavailable:
+        assert not result.changed and result.action == "none"
+        assert "inspection" in (result.skipped_reason or "")
+    else:
+        assert result.changed and result.action == ("install" if desired == "present" else "uninstall")
+        assert "unverified" in result.detail and "if" in result.detail
+        assert result.skipped_reason is None
+    assert buses and not commands
+    assert not any(
+        call.member in {"RefUnit", "GetAll", "Reload", "StopUnit", "StartUnit"}
+        for instance in buses for call in instance.calls
+    )
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("operation", ["register", "retire"])
+@pytest.mark.parametrize("change", ["replace", "remove-add"])
+def test_owned_reload_can_regenerate_unrelated_activation_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, operation: str, change: str,
+) -> None:
+    instance = RegistrationBus(tmp_path, kind, present=True)
+    for path in instance.paths:
+        path.mkdir(parents=True, exist_ok=True)
+    generated = instance.paths[0] / "unrelated.target.wants"
+    generated.mkdir()
+    regenerations = 0
+
+    def regenerate(request: Message, reply: Message) -> Message:
+        nonlocal regenerations
+        if request.member == "Reload":
+            if generated.exists():
+                generated.rename(instance.home / f"retained-dependency-{regenerations}")
+                if change == "replace":
+                    generated.mkdir()
+            else:
+                generated.mkdir()
+            regenerations += 1
+        return reply
+
+    instance.change = regenerate
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(reader, "_new_bus", lambda address: instance)
+    monkeypatch.setattr(defaults, "read_process_defaults", lambda manager: PROCESS)
+    tasks: Any = self_update_tasks if kind == "self" else fleet_update_tasks
+    method = tasks.register_systemd_timer if operation == "register" else tasks.unregister_systemd_timer
+    result = method("sweep", home=tmp_path, runner=no_runner, resolve_binary=lambda name: None)
+    assert result.returncode == 0 and result.changed
+    assert regenerations == 2 and generated.is_dir()
+    assert instance.disconnected and not instance.references
+    assert instance.timer_active is (operation == "register")
+
+
+@pytest.mark.parametrize("fixture_name", ["private_scheduler_manager", "private_retirement_manager"])
+def test_private_manager_fixture_skips_before_platform_mocked_caller_imports(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, fixture_name: str,
+) -> None:
+    from . import conftest
+
+    monkeypatch.setattr(conftest, "_NATIVE_PLATFORM", "win32", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(pytest.skip.Exception):
+        request.getfixturevalue(fixture_name)
 
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])

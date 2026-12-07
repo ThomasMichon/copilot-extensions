@@ -142,6 +142,7 @@ async def _retire_on_bus(
             progress.changed |= reload_progress.submitted
         assert guard.scope is not None and guard.pairs is not None
         scope = guard.scope
+        links.after_reload(scope.regenerable)
         files = guard.pairs[0].files
         service_body = guard.pairs[0].service_body
         timer_contents = files.files[directory / names[1]].contents
@@ -184,6 +185,7 @@ async def _retire_on_bus(
         progress.changed |= final_progress.submitted
     completed = reloads.completed
     scope = scope.verify(after_reload=True)
+    links.after_reload(scope.regenerable)
     check_files()
     final = await reader._observe(bus, path, uid, names)
     require_manager(final)

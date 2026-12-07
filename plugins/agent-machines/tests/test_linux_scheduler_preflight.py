@@ -297,7 +297,8 @@ def test_real_status_adapters_never_load_or_infer_cached_ownership(
         "sweep", runner=no_scheduler_command, resolve_binary=lambda name: name, home=tmp_path,
     )
     assert snapshot.present is (shape != "absent")
-    assert snapshot.unavailable is (shape == "loaded")
+    assert not snapshot.unavailable
+    assert snapshot.definition_verified is (shape == "absent")
     assert not snapshot.matching
     assert snapshot.enabled is (False if shape == "absent" else None)
     assert snapshot.execute is None and snapshot.arguments is None

@@ -92,6 +92,19 @@ class LinuxActivationLinks:
         if self._read() != (self.parents, self.link):
             raise retirement.RetirementRefused("scheduler activation links changed")
 
+    def after_reload(self, regenerable: frozenset[Path]) -> None:
+        """Refresh only admitted generator dependency parents after our rebuild."""
+        parents, link = self._read()
+        if link != self.link:
+            raise retirement.RetirementRefused("scheduler activation link changed during rebuild")
+        previous, current = dict(self.parents), dict(parents)
+        for path in previous.keys() | current.keys():
+            if previous.get(path) != current.get(path) and (
+                path == self.path.parent or path.parent not in regenerable
+            ):
+                raise retirement.RetirementRefused("scheduler activation directory changed during rebuild")
+        self.parents = parents
+
     def remove(self) -> None:
         """Remove only the captured canonical link, leaving all directories intact."""
         self.verify()

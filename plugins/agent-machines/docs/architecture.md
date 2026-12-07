@@ -457,7 +457,9 @@ The existing self-update and fleet-update Linux query, registration, reconcile,
 status and unregister paths now use the account's explicit `/run/user/<uid>/bus`,
 not an ambient bus address or a `systemctl` availability probe. The public CLI
 and existing snapshot fields are retained; fleet snapshots now also expose
-the self-update snapshot's `unavailable` flag. Non-loading queries inspect canonical
+the self-update snapshot's `unavailable` flag. Both expose `definition_verified`
+separately: a reachable manager with a present but unread definition is not an
+inspection failure. Non-loading queries inspect canonical
 files and `GetUnit` presence only: loaded definitions or unavailable inspection
 remain unknown, never false absence or a claim that the cached definition
 matches. They do not read unit properties, take references or reload.
@@ -471,6 +473,11 @@ are preserved. A loaded pair is rebound through an explicit **manager-wide
 reload**, including generators, before its effective properties can authorize
 changes. This is not a read-only probe, a manager restart, or proof of its old
 cached ownership.
+
+After a completed owned rebuild, unrelated dependency directories beneath the
+already admitted generator roots may be recreated. Their identities are
+refreshed only in that window; canonical activation links, stable dependency
+parents and relevant alias checks remain pinned.
 
 Only the selected timer is stopped or started, using job mode `fail` and an
 observed successful job completion; the service is never stopped. File and

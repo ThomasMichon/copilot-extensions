@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+import sys
 from typing import Any, NoReturn
 
 import pytest
 
 from agent_machines import systemd_manager_reader
+
+_NATIVE_PLATFORM = sys.platform
 
 
 @pytest.fixture(autouse=True)
@@ -24,6 +27,9 @@ def forbid_unmocked_systemd_bus(monkeypatch: pytest.MonkeyPatch) -> None:
 def private_retirement_manager(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Callable[..., list[Any]]:
+    if _NATIVE_PLATFORM != "linux":
+        pytest.skip("private Linux manager fixtures require native Linux dependencies")
+
     def install(
         home: Path, kind: str = "fleet", *, loaded: bool = True,
         change: Callable[[Any, Any], Any] | None = None,
@@ -58,6 +64,9 @@ def private_retirement_manager(
 def private_scheduler_manager(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Callable[..., list[Any]]:
+    if _NATIVE_PLATFORM != "linux":
+        pytest.skip("private Linux manager fixtures require native Linux dependencies")
+
     def install(
         home: Path, kind: str, tier: str = "sweep", *, unavailable: bool = False,
         present: bool = False, change: Callable[[Any, Any], Any] | None = None,

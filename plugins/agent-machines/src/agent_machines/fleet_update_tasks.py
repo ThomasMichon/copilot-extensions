@@ -43,6 +43,7 @@ class ScheduledTaskSnapshot:
     trigger_value: int | None = None
     matching: bool = False
     unavailable: bool = False
+    definition_verified: bool = True
 
 
 @dataclass
@@ -499,13 +500,15 @@ def query_systemd_timer(
     try:
         observed = read_linux_scheduler_presence("fleet", tier, home=home)
     except (OSError, ValueError, RuntimeError):
-        return ScheduledTaskSnapshot(task_name=task_name, present=True, unavailable=True)
+        return ScheduledTaskSnapshot(
+            task_name=task_name, present=True, unavailable=True, definition_verified=False,
+        )
     present = observed.definition_present or observed.loaded
     return ScheduledTaskSnapshot(
         task_name=task_name, present=present,
         enabled=None if present else False,
         state=None if observed.loaded else "inactive",
-        logon_type="systemd-user", unavailable=observed.loaded,
+        logon_type="systemd-user", definition_verified=not present,
     )
 
 
@@ -626,7 +629,7 @@ def _linux_timer_status(
 ) -> ScheduledTaskStatus:
     observed = tier_status(home, tier)
     snapshot = query_systemd_timer(tier, runner=runner, resolve_binary=resolve_binary, home=home)
-    if snapshot.unavailable:
+    if snapshot.unavailable or not snapshot.definition_verified:
         detail = "systemd --user timer definition/activity could not be verified"
     elif not snapshot.present:
         detail = "systemd --user timer is not registered"

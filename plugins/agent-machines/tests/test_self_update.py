@@ -1897,7 +1897,8 @@ def test_query_systemd_timer_matches_after_register(
         home=tmp_path,
     )
     assert snapshot.present is True
-    assert snapshot.unavailable and snapshot.enabled is None and snapshot.state is None
+    assert not snapshot.unavailable and not snapshot.definition_verified
+    assert snapshot.enabled is None and snapshot.state is None
     assert not snapshot.matching and snapshot.execute is None and snapshot.arguments is None
     assert not any(
         call.member in {"RefUnit", "GetAll", "Reload", "StartUnit"} for call in buses[-1].calls
