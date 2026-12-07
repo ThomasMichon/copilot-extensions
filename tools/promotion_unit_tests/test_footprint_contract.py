@@ -1,9 +1,7 @@
 """Current footprint semantics and explicit compatibility without child actors."""
 from __future__ import annotations
 
-from copy import deepcopy
 import importlib.util
-import json
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -27,7 +25,7 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 def record() -> dict[str, Any]:
     return {
-        "version": 3, "schema": "copilot-extensions.installed-footprint",
+        "version": 4, "schema": "copilot-extensions.installed-footprint",
         "plugin": "example", "revision": 2, "change": None,
         "contract": {
             "profile": {
@@ -51,26 +49,22 @@ def record() -> dict[str, Any]:
                 },
             },
         },
-        "producers": {"scripts": "a" * 64, "src": "b" * 64},
+        "producers": ["scripts", "src"],
     }
 
 
-def test_source_refresh_is_not_a_footprint_revision(provider: ModuleType) -> None:
-    old = record()
-    size = len(json.dumps(old, sort_keys=True))
-    for number in range(100):
-        current = deepcopy(old)
-        current["producers"]["scripts"] = f"{number:064x}"
+def test_v3_source_digests_are_not_a_footprint_revision(provider: ModuleType) -> None:
+    current = record()
+    for number in range(3):
+        old = {**current, "version": 3, "producers": {"scripts": f"{number:064x}", "src": "b" * 64}}
         provider.require_transition(old, current, "example")
         assert current["revision"] == 2 and current["change"] is None
-        assert len(json.dumps(current, sort_keys=True)) == size
-        old = current
 
 
 def test_supported_v2_adapter_exports_only_the_effective_contract(provider: ModuleType) -> None:
     current = record()
     first = {**current["contract"], "producers": {"scripts": "0" * 64, "src": "b" * 64}}
-    last = {**current["contract"], "producers": current["producers"]}
+    last = {**current["contract"], "producers": {"scripts": "a" * 64, "src": "b" * 64}}
     old = {
         "version": 2, "schema": current["schema"], "plugin": "example",
         "history": [
@@ -98,7 +92,7 @@ def test_semantic_changes_require_revision_assessment_and_dispositions(
     elif change == "legacy-rule":
         current["contract"]["recognizers"].clear()
     else:
-        current["producers"]["new-scope"] = "0" * 64
+        current["producers"] = sorted([*current["producers"], "new-scope"])
     with pytest.raises(provider.FootprintError, match="next revision"):
         provider.require_transition(old, current, "example")
     assessment = provider.contract_delta(provider.parse(old, "example"), provider.parse(current, "example"))
@@ -129,7 +123,7 @@ def test_unknown_required_incoming_semantics_are_not_ignored(provider: ModuleTyp
 
 def test_unrelated_producer_scope_cannot_satisfy_retention(provider: ModuleType) -> None:
     old, current = record(), record()
-    del current["producers"]["src"]
+    current["producers"].remove("src")
     assessment = provider.contract_delta(provider.parse(old, "example"), provider.parse(current, "example"))
     assert assessment == {"introduced": [], "changed": [], "retired": ["producers:src"]}
     current["revision"] = 3

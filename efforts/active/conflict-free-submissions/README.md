@@ -113,7 +113,8 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 - [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
 ### Phase 2 — Footprint producer digests
-- [ ] Replace `producers` source digests with a check of the produced footprint.
+- [x] Remove the `producers` source digests (#15690).
+- [ ] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this.
 
 ### Phase 3 — Central lists
 - [ ] Workflow path filters, typecheck projects, human-output declarations and installer asset lists use globs or per-directory declarations.
@@ -131,7 +132,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 ### Same-PR hash pin exceptions
 Found by scanning tracked files for the SHA-256 of another tracked file's current bytes, plus the conflict replay. Each is retired, moved to a post-merge workflow, or shown not to require contributor updates.
 - [ ] `tools/promotion-unit-manifest.json` source digests (1,657) — Phase 1.
-- [ ] Agent MCP uninstall-profile `producers` digests — Phase 2.
+- [x] Agent MCP uninstall-profile `producers` digests — Phase 2.
 - [ ] `# payload-command-catalog-sha256:` headers (41 files).
 - [ ] `plugins/copilot-extensions-maintainer/python-emitted-inputs.json` digests.
 - [ ] Agent Bridge wire-contract evidence (`plugins/agent-bridge/contract/`) and captured test fixtures (`plugins/agent-bridge/tests/fixtures/`): classify whether captures are contributor steps.
@@ -170,3 +171,15 @@ _Pending._
 - A whole-directory derived run on a scratch commit without the manifest exposed two recording gaps, now fixed: failed or pseudo-path opens counted as reads, and code compiled under synthetic filenames counted as coverage targets. It also found work for 1b: 14 failing cases in 10 files and one inherited case that skips here (correctly refused), all deselected by the manifest today.
 - New tests live in `test_promotion_commit_units.py`; editing `test_qualification.py` would put its 121 existing strict-typing errors under the whole-file ratchet.
 - Local candidate probe qualified. On a scratch Dev commit without the manifest (1b-scope failures moved out), the promotion tools composed and imported a candidate; the derived runner passed 11,424 cases in 201 s, read 1,629 files and mapped them to Dev origins, and the qualifier's derived path admitted and bound the packet. Earlier rounds fixed two gaps: vendored data files (such as a library's `pyproject.toml`) are rewritten by composition, so only `.py` copies must equal their origin; and whole-closure coverage (205 MB) exceeded the listed packet's 192 MiB file bound, so derived packets carry their own 384 MiB bound. Excluding test-named modules from coverage targets was rejected: 11 cases exercise fixture code in such modules.
+
+### 2026-12-07 — 1a merged
+- #15670 merged. Its review rounds added derived hosted-archive bounds, refusal of repository extension modules before they load, refusal of any repository bytecode including descriptor-relative opens, sanitized runner Git, packaged tools that ship `promotion_commit_units.py` (with a closure test), and uv origin routes that follow nested library declarations.
+- The PR needed four rebases, each a manifest-only conflict: the class 1b removes.
+- 1a's last criterion, a real promotion qualifying on the unchanged path, waits on a repository-wide promotion failure tracked by another owner (#15669); 1b waits for it.
+
+### 2026-12-07 — Phase 2 footprint producers
+- Only Agent MCP's `uninstall-profile.json` carried `producers` digests. No runtime path read them: the only consumer was the source guard in `tools/check-install-contract.py`, so every edit under `plugins/agent-mcp/scripts` or `src` had to rerun `tools/refresh-install-footprint.py` and commit new hashes. The file changed in 138 commits in the previous 30 days.
+- Serialization version 4 lists producer scopes without digests. Readers accept versions 2–4 and ignore version-3 digests, the guard requires both scopes to exist, and semantic changes still need a revision and assessment. The refresh tool is retired.
+- Copilot's review noted that nothing compares the declaration with what the legacy installer actually creates: the uninstall tests use fixed fixtures, and footprint conformance covers the Manager-owned application footprint. The digests never did this either, so removing them loses no coverage; the produced-footprint check is now its own Phase 2 item.
+- On Dev, plugin copies of the installer-engine helpers lag the canonical library and promotion materializes canonical over them, so the change touches the canonical helpers plus only Agent MCP's own copies, which its Dev scripts and tests load. Running `tools/sync-installer-engine.py` would have rewritten 341 unrelated lagging files.
+- Editing a test file puts all its existing strict-typing errors under the whole-file ratchet; this change typed two Agent MCP test files (79 existing errors) whose fixtures recomputed the digests.

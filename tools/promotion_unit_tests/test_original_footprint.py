@@ -14,7 +14,7 @@ _spec.loader.exec_module(_original)
 
 _SELECTED = (
     "test_current_document_preserves_real_v2_effective_contract",
-    "test_repeated_source_hash_refreshes_do_not_grow_the_contract",
+    "test_v3_source_digests_convert_without_a_contract_revision",
     "test_semantic_changes_require_an_exact_deliberate_transition",
     "test_retirement_requires_explicit_preservation_not_an_arbitrary_target",
     "test_equivalent_legacy_effect_can_move_to_an_explicit_named_rule",
