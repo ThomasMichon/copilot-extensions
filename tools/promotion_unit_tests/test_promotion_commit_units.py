@@ -300,21 +300,31 @@ def test_observation_without_inventory_records_reads_and_collects_the_directory(
         UnitRun(cast(Any, None), root, None, tmp_path, nodes=[tests[0] + "::test_case"], test_files=tests)
 
 
-def test_sourceless_repository_bytecode_is_refused_in_derived_observation(
+def test_repository_bytecode_is_refused_in_derived_observation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The unit runner's cache prefix contains tmp_path; keep this checkout outside it.
-    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "prefix"))
+    prefix = tmp_path / "prefix"
+    monkeypatch.setattr(sys, "pycache_prefix", str(prefix))
     root = tmp_path / "root"
     run = UnitRun(cast(Any, None), root, None, tmp_path / "temporary", test_files=_tests(root, "test_alpha.py"))
     cached = root / "pkg" / "__pycache__" / f"mod.{sys.implementation.cache_tag}.pyc"
     _write(root, cached.relative_to(root).as_posix(), b"")
     run.active = True
-    with pytest.raises(UnitEvidenceError, match="sourceless repository bytecode"):
+    with pytest.raises(UnitEvidenceError, match="repository bytecode"):
         run.audit("open", (str(cached), "r", 0))
+    # A source beside the cache does not bind the cached bytes, which may differ from it.
     _write(root, "pkg/mod.py", b"VALUE = 1\n")
-    run.audit("open", (str(cached), "r", 0))
-    assert run.opened_sources == {"pkg/mod.py"}
+    run.effects.clear()
+    with pytest.raises(UnitEvidenceError, match="repository bytecode"):
+        run.audit("open", (str(cached), "r", 0))
+    # The runner-owned cache outside the checkout is still attributed to its source.
+    external = Path(importlib.util.cache_from_source(str(root / "pkg" / "mod.py")))
+    assert external.is_relative_to(prefix)
+    _write(tmp_path, external.relative_to(tmp_path).as_posix(), b"")
+    run.effects.clear()
+    run.audit("open", (str(external), "r", 0))
+    assert run.effects == [] and run.opened_sources == {"pkg/mod.py"}
 
 
 def test_runner_git_ignores_inherited_repository_selectors(monkeypatch: pytest.MonkeyPatch) -> None:
