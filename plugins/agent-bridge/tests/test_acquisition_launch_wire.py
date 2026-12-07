@@ -65,8 +65,7 @@ async def test_acquisition_launch_real_local_host_and_original_sdk_delivery(
 ) -> None:
     identity = installation(rig.db)
     epoch = rig.db.initialize_runtime_epoch(identity)
-    start = process_start_time(os.getpid())
-    assert start is not None
+    start = cast(str, process_start_time(os.getpid()))
     producer = RuntimeProducer("synthetic-frontend", os.getpid(), start)
     admission = rig.db.enroll_runtime_producer(identity, epoch.epoch, producer)
     frontend = AcquisitionFrontend.capture(rig.runtime, identity, admission)

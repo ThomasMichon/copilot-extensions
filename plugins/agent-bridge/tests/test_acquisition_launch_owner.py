@@ -64,8 +64,7 @@ def local_launch(session_manager: SessionManager, spawn_target: SpawnTarget) -> 
     db = session_manager.db
     identity = installation(db)
     epoch = db.initialize_runtime_epoch(identity)
-    start = process_start_time(os.getpid())
-    assert start is not None
+    start = cast(str, process_start_time(os.getpid()))
     producer = RuntimeProducer("local-frontend", os.getpid(), start)
     admission = db.enroll_runtime_producer(identity, epoch.epoch, producer)
     runtime = AcquisitionRuntime(session_manager, None, db)
