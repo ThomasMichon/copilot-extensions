@@ -36,7 +36,7 @@ conflict.
 | Exact required test set | Enumerated nodes | The directory is the selection. Every node collected under `tools/promotion_unit_tests/` is required; collection errors, skips, xfails, a `test_*.py` that collects nothing and any non-passing phase fail. Ineligible tests live outside the directory. The run's artifact lists the nodes; the PR summary reports the count change against the base. |
 | Import closure is eligible (no native loads, no unadmitted modules) | Enrollment review of the `sources` list | Runtime policy on the observed closure (imports and guarded opens): regular files inside the repository, shipped by release scope, and no extension-module loads from repository paths. The existing effects audit (`tools/promotion_unit_effects.py`) keeps refusing every active-run `ctypes` load regardless of location; validation includes an outside-repository library path. |
 | Evidence binds exact bytes | Checked-in SHA-256 pins | Commit identity. The checkout must be clean (`git status`) at start and end, and the artifact records the commit and the files the run read. No per-file digests are stored or emitted. Where two checkouts must hold the same bytes (Dev and candidate, vendored copy and origin), compare the checked-out bytes directly, which also covers checkout transforms such as `.gitattributes` CRLF for `*.ps1`; validation includes a CRLF-transformed input. |
-| Reuse of PR evidence | Commit identity plus manifest digest | Commit identity plus the derivation profile; earlier evidence is reused only when `git diff` from its commit to the new head touches none of the files it read. |
+| Reuse of PR evidence | Commit identity plus manifest digest | Commit identity plus the derivation profile; earlier evidence is reused only when `git diff` from its commit to the new head touches none of the files it read and nothing under `tools/promotion_unit_tests/` (any added, removed or changed test changes the selection). Validation shows that adding a test forces fresh execution. |
 | Candidate composition binds Dev bytes | Template from the checked-in file | Selection checked against the reviewed Dev test directory and in-file exclusions; closure from the run's list of files read; Dev and candidate bytes compared directly. |
 | Production coverage | Enumerated targets | Every production `.py` file in the observed closure; the existing per-test production-call check stays. |
 | Budget | Field | Runner constant (300; Windows-native 600). |
@@ -95,7 +95,8 @@ contributor to commit a hash (`CONTRIBUTING.md`, "No same-PR hash pins").
    read, and emits no per-file digests. The same PR deletes
    `tools/promotion-unit-manifest.json`, moves files that must not run out of
    the directory, and moves its other readers (PR reuse by `git diff` over
-   the files read, release-scope and controller checks, native-lane and
+   the files read and the whole test directory, so an added test forces a
+   fresh run; release-scope and controller checks, native-lane and
    AST-guard selection) to the packet directory or the run artifact, and
    updates `TESTING.md`, `docs/pipelines.md` and contributor guidance.
 3. **1c — `.promotionignore`.** Per-directory files and a path-query reader

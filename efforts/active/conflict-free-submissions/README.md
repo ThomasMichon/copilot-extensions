@@ -109,7 +109,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Phase 1 — Derived unit packet ([design](unit-packet-derivation.md))
 - [ ] 1a. Unit evidence binds to commits, not per-file digests: the qualifier accepts a Dev commit without the manifest, checks Dev-to-candidate equality with Git, and recomputes selection from the reviewed test directory and in-file exclusions. A promotion qualifies with it. (The digest-based draft #15661 is on hold.)
-- [ ] 1b. Only after a promotion qualifies with 1a: the runner selects every case in the test directory minus in-file exclusions, records the commit and the files it read, and emits no per-file digests; delete `tools/promotion-unit-manifest.json` and move its readers; PR-CI reuse compares the evidence commit to the new head with `git diff` over the files read; update docs and contributor guidance.
+- [ ] 1b. Only after a promotion qualifies with 1a: the runner selects every case in the test directory minus in-file exclusions, records the commit and the files it read, and emits no per-file digests; delete `tools/promotion-unit-manifest.json` and move its readers; PR-CI reuse compares the evidence commit to the new head with `git diff` over the files read and the whole test directory, so an added test forces a fresh run; update docs and contributor guidance.
 - [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
 ### Phase 2 — Footprint producer digests
