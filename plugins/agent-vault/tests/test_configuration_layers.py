@@ -681,6 +681,86 @@ def test_installed_reader_uses_retained_sdk_for_qualified_activation(
     assert not (installed.parents[2] / "scripts").exists()
 
 
+def test_legacy_resolver_is_loaded_once_per_unchanged_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bootstrap = tmp_path / ".runtime-bootstrap"
+    bootstrap.mkdir()
+    sdk = bootstrap / "versioned_runtime.py"
+    component = bootstrap / "versioned_runtime_leases.py"
+    sdk.write_text("def resolve_python(root):\n    return None\n", encoding="utf-8")
+    component.write_text("VERSION = 1\n", encoding="utf-8")
+    monkeypatch.setattr(configuration, "_resolvers", {})
+    real_load = _peer_launch._load_primitive
+    loads: list[Path] = []
+
+    def load(path: Path, name: str) -> object:
+        loads.append(path)
+        return real_load(path, name)
+
+    monkeypatch.setattr(_peer_launch, "_load_primitive", load)
+    monkeypatch.delitem(sys.modules, "_vault_configuration_runtime", raising=False)
+
+    first = configuration._configuration_resolver(sdk)
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def counted_read_bytes(self: Path) -> bytes:
+        reads.append(self)
+        return real_read_bytes(self)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "read_bytes", counted_read_bytes)
+        assert all(configuration._configuration_resolver(sdk) is first for _ in range(50))
+    assert reads == []
+    assert loads == [sdk]
+
+    component.write_text("VERSION = 22\n", encoding="utf-8")
+    reloaded = configuration._configuration_resolver(sdk)
+    assert reloaded is not first
+    assert configuration._configuration_resolver(sdk) is reloaded
+    assert loads == [sdk, sdk]
+
+
+def test_concurrent_cold_resolutions_load_the_sdk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    bootstrap = tmp_path / ".runtime-bootstrap"
+    bootstrap.mkdir()
+    sdk = bootstrap / "versioned_runtime.py"
+    sdk.write_text("def resolve_python(root):\n    return None\n", encoding="utf-8")
+    monkeypatch.setattr(configuration, "_resolvers", {})
+    real_load = _peer_launch._load_primitive
+    loads: list[Path] = []
+    loading = threading.Event()
+    release = threading.Event()
+
+    def load(path: Path, name: str) -> object:
+        loads.append(path)
+        loading.set()
+        release.wait(5)
+        return real_load(path, name)
+
+    monkeypatch.setattr(_peer_launch, "_load_primitive", load)
+    monkeypatch.delitem(sys.modules, "_vault_configuration_runtime", raising=False)
+    results: list[object] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(configuration._configuration_resolver(sdk)))
+        for _ in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    assert loading.wait(5)
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert len(results) == 8
+    assert all(result is results[0] for result in results)
+    assert loads == [sdk]
+
+
 @pytest.mark.parametrize("implicit", [False, True])
 @pytest.mark.parametrize("matching_cell", [False, True])
 def test_real_loader_checks_delivered_cell_against_actual_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, implicit: bool, matching_cell: bool) -> None:

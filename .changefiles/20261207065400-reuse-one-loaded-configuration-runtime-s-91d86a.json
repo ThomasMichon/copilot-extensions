@@ -1,0 +1,13 @@
+{
+  "comment": "Reuse one loaded configuration runtime SDK per unchanged source closure so repeated legacy owner resolution no longer retains a fresh module copy and at-fork callback on every request",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
