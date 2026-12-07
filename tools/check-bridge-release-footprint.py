@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Keep the released agent-bridge plugin small and its runtime paths released.
+
+Main is the install form. Bulky Bridge contract evidence and tests stay on Dev
+(``tools/promotion-release-scope-patterns.json``) so a plugin install or update
+downloads only what the runtime uses. This check fails when:
+
+  A. one of those dev-only trees is no longer excluded from Main;
+  B. a Bridge manifest or pyproject path dependency names a path that does
+     not reach Main (the installed plugin would miss a runtime input);
+  C. the installed Bridge plugin grows past its byte budget. The size is
+     measured on a scratch tree composed by Main's own materialization, so
+     vendored libs and every generated copy count, with release scope
+     applied at each installed destination.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import promotion_release_scope as scope_io  # noqa: E402
+
+BRIDGE = "plugins/agent-bridge"
+DEV_ONLY = (
+    "contract/fixtures/http", "contract/inputs", "contract/provenance", "contract/source-blobs", "tests",
+)
+RELEASED_BYTE_BUDGET = 25 * 1024 * 1024
+# Main materialization reads its canonical application installer from the composed tree.
+INSTALLER_ENGINE = "libs/installer-engine"
+
+
+def _strings(value: object) -> Iterator[str]:
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, str):
+        yield value
+
+
+def _relative(root: Path, target: Path) -> str | None:
+    resolved_root = root.resolve()
+    target = target.resolve()
+    if not target.is_relative_to(resolved_root):
+        return None
+    return target.relative_to(resolved_root).as_posix()
+
+
+def dependency_roots(root: Path) -> list[str]:
+    """Repository paths of the libs Bridge's pyproject names by path."""
+    plugin = root / BRIDGE
+    pyproject = (plugin / "pyproject.toml").read_text(encoding="utf-8")
+    found: list[str] = []
+    for value in re.findall(r'path\s*=\s*"([^"]+)"', pyproject):
+        target = plugin / value.rstrip("/")
+        relative = _relative(root, target)
+        if target.exists() and relative is not None and relative not in found:
+            found.append(relative)
+    return found
+
+
+def composed_sizes(
+    root: Path, tracked: list[str], compose: Callable[[Path], list[str]] | None = None,
+) -> dict[str, int]:
+    """Installed path -> size of every released file in the composed Bridge plugin.
+
+    Copies the released tracked files into a scratch tree and runs Main's own
+    materialization there, so every copy promotion adds (vendored libs,
+    installer and launch-wrapper assets, packaged extensions) is measured at
+    its installed destination after release filtering.
+    """
+    scope = scope_io.load_scope(root)
+    assert scope is not None
+    if compose is None:
+        import materialize_main
+
+        def compose(dest: Path) -> list[str]:
+            return materialize_main.materialize(dest, canonical_root=root)
+
+    with tempfile.TemporaryDirectory(prefix="bridge-footprint-") as scratch:
+        dest = Path(scratch)
+        for path in tracked:
+            source = root / path
+            if scope.released(path) and source.is_file():
+                (dest / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, dest / path)
+        skipped = [line for line in compose(dest) if line.startswith("SKIP")]
+        if skipped:
+            raise RuntimeError("Main materialization refused: " + "; ".join(skipped))
+        plugin = dest / BRIDGE
+        return {
+            relative: file.stat().st_size for file in plugin.rglob("*")
+            if file.is_file() and scope.released(relative := file.relative_to(dest).as_posix())
+        }
+
+
+def manifest_references(root: Path) -> set[str]:
+    """Existing repository paths named by Bridge manifests and its pyproject."""
+    plugin = root / BRIDGE
+    refs = set(dependency_roots(root))
+    for manifest in sorted(plugin.glob("*.json")):
+        for value in _strings(json.loads(manifest.read_text(encoding="utf-8"))):
+            value = value.strip().rstrip("/")
+            if not value or "://" in value or any(c.isspace() for c in value):
+                continue
+            if "/" not in value:
+                # A bare file name is relative to the manifest's plugin.
+                target = plugin / value
+                relative = _relative(root, target)
+                if target.exists() and relative is not None:
+                    refs.add(relative)
+                continue
+            for base in (plugin, plugin.parent, root):
+                target = base / value
+                relative = _relative(root, target)
+                if target.exists() and relative is not None:
+                    refs.add(relative)
+    return refs
+
+
+def problems(root: Path, sizes: dict[str, int]) -> list[str]:
+    scope = scope_io.load_scope(root)
+    if scope is None:
+        return [f"missing {scope_io.POLICY_PATH}"]
+    found = [
+        f"{BRIDGE}/{name} must stay excluded from Main"
+        for name in DEV_ONLY if scope.released(f"{BRIDGE}/{name}")
+    ]
+    refs = manifest_references(root)
+    if not refs:
+        found.append(f"no runtime paths resolved from {BRIDGE} manifests")
+    found += [f"Bridge runtime path is not released: {ref}" for ref in sorted(refs) if not scope.released(ref)]
+    size = sum(sizes.values())
+    if size >= RELEASED_BYTE_BUDGET:
+        found.append(f"released {BRIDGE} is {size} bytes; budget is {RELEASED_BYTE_BUDGET}")
+    return found
+
+
+def main() -> int:
+    listing = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--", BRIDGE, INSTALLER_ENGINE],
+        cwd=ROOT, check=True, capture_output=True, text=True,
+    ).stdout
+    tracked = [path for path in listing.split("\0") if path]
+    sizes = composed_sizes(ROOT, tracked)
+    found = problems(ROOT, sizes)
+    for problem in found:
+        print(f"ERROR: {problem}")
+    if found:
+        return 1
+    print(f"check-bridge-release-footprint: OK ({sum(sizes.values())} of {RELEASED_BYTE_BUDGET} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

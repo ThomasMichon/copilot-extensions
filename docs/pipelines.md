@@ -1718,10 +1718,16 @@ and CI runs them from Dev. The tests of `agent-index`, `agent-machines`,
 `agent-remote-driver`, `agent-vault` and `agent-worktrees` stay released
 because candidate units in `tools/promotion-unit-manifest.json` execute their
 original modules; the checker fails if a unit source becomes unreleased.
-Agent-bridge recorded evidence is excluded too: the contract `fixtures`,
+Agent-bridge recorded evidence is excluded too: the contract `fixtures/http`,
 `inputs`, `provenance` and `source-blobs` folders, which only Dev-side
 contract checkers, capture tools and bridge tests read. The contract README,
-registry and schemas stay released. `plugins/agent-bridge/spikes` stays
+registry and schemas stay released, and `contract/fixtures/session-host`
+stays released because agent-remote-driver tests read it on Main.
+`tools/check-bridge-release-footprint.py` (PR CI) fails if these Bridge trees
+become released, a Bridge manifest names an unreleased path, or the Bridge
+plugin composed by Main's materialization exceeds 25 MiB. Bridge's
+`run-plugin-tests.py --prepare-only` works without the excluded test tree.
+`plugins/agent-bridge/spikes` stays
 released because `tools/daemon-coverage.json` names launch sites in it and
 the Main-push daemon-coverage guard validates them. Because the default
 branch is `main`, scheduled workflows that run excluded plugin tests check out

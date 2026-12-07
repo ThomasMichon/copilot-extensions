@@ -91,7 +91,7 @@ as separate facts, each with its record owner and an *unknown* value. That
 shows the next missing observation without turning a missed heartbeat into a
 decision to replace a conversation.
 
-**Executable references:** [target discovery](../../plugins/agent-bridge/tests/test_target_inventory.py),
-[metadata-only import](../../plugins/agent-bridge/tests/test_worktree_metadata.py),
-[keyed ACP creation and reload](../../plugins/agent-bridge/tests/test_provider_creation_stdio.py)
+**Executable references:** [target discovery](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/test_target_inventory.py),
+[metadata-only import](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/test_worktree_metadata.py),
+[keyed ACP creation and reload](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/test_provider_creation_stdio.py)
 and [real Copilot with an offline test provider](../../plugins/agent-remote-driver/tests/native/test_session_host_copilot.py).

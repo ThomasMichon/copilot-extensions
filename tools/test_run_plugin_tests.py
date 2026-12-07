@@ -3321,6 +3321,32 @@ def test_run_plugin_prepare_only_never_invokes_pytest(monkeypatch: pytest.Monkey
     assert ensure_venv_calls == [("alpha", False)]
 
 
+def test_prepare_only_builds_venv_when_release_scope_removed_tests(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Main keeps Bridge runtime sources but not its tests; preparation must still run."""
+    monkeypatch.setattr(runner, "_has_suite", lambda _name: False)
+    monkeypatch.setattr(runner, "_has_pyproject", lambda _name: True)
+    ensure_venv_calls: list[str] = []
+    monkeypatch.setattr(
+        runner, "_ensure_venv",
+        lambda name, uv, *, reinstall: recorded(ensure_venv_calls, name, Path("fake-py")),
+    )
+
+    rc = runner.run_plugin(
+        "alpha", "uv",
+        reinstall=False, kexpr=None, limits=runner.Limits(
+            wall_seconds=60, max_processes=10, max_memory_mb=100,
+            max_temp_mb=100, poll_seconds=0.1,
+        ),
+        plugin_timeout=60.0, test_timeout=10.0, max_files_per_subsuite=25,
+        prepare_only=True,
+    )
+    assert rc == 0
+    assert ensure_venv_calls == ["alpha"]
+    assert "no test suite" not in capsys.readouterr().out
+
+
 def test_host_state_requires_explicit_tier_opt_in(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         runner.main(["--allow-host-state"])
@@ -3389,3 +3415,26 @@ def test_changed_plugins_empty_diff_schedules_nothing(monkeypatch: pytest.Monkey
     monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: next(calls))
     monkeypatch.setattr(runner, "_has_suite", lambda name: True)
     assert runner.changed_plugins("origin/main") == []
+
+
+def test_named_plugin_without_released_tests_refuses_clearly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "promotion-release-scope.json").write_text(
+        json.dumps({"excluded": {"plugins/kept/tests": "Dev only."}}), encoding="utf-8",
+    )
+    for name in ("kept", "plain"):
+        (tmp_path / "plugins" / name).mkdir(parents=True)
+    monkeypatch.setattr(runner, "REPO", tmp_path)
+    monkeypatch.setattr(runner, "TOOLS_DIR", tmp_path / "tools")
+    monkeypatch.setattr(runner, "_plugin_dir", lambda name: tmp_path / "plugins" / name)
+
+    assert runner.released_without_tests(["kept", "plain"]) == ["kept"]
+    (tmp_path / "plugins" / "kept" / "tests").mkdir()
+    assert runner.released_without_tests(["kept"]) == []
+    (tmp_path / "plugins" / "kept" / "tests").rmdir()
+
+    monkeypatch.setattr(runner.shutil, "which", lambda _name: pytest.fail("uv lookup"))
+    assert runner.main(["kept"]) == 2
+    assert "--ref dev" in capsys.readouterr().err
