@@ -1,0 +1,9 @@
+{
+  "comment": "Type-annotate the remote ACP session test module for the strict typecheck ratchet; no behavior change.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
