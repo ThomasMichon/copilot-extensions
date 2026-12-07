@@ -264,6 +264,20 @@ common Unit properties, stored-definition/file/manager binding, retirement
 admission and native qualification remain open; a partial match grants no ownership or effect
 permission and cannot veto incoming installation.
 
+`systemd_cgroup_definition.cgroup_properties_match()` compares the 88 properties
+in systemd 255's cgroup configuration and unit-accounting tables, both composed
+into `Service`. It supports the canonical user Service's `app.slice`, unset
+resource limits and absent delegation, filters and device/network policies.
+Six accounting booleans, resolved `TasksMax` and memory-pressure defaults are
+explicit inputs from the addressed manager. Usage counters, effective CPU/node
+masks and cgroup path/id are typed observations, not inactivity or resource
+admission. Missing, duplicate, extra, malformed or changed configuration refuses.
+Getter matches do not prove stored fields: for example, `DelegateControllers`
+is empty whenever delegation is off. This pure, unwired comparison does not
+complete Service recognition, establish stored-definition/file/manager binding,
+authorize retirement or qualify native behavior. An unmatched outgoing
+registration must not veto an incoming installation.
+
 `systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
 comparison of the complete supported `Timer` interface against a supplied
 canonical timer rendering. It compares the target service, hourly or daily
