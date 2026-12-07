@@ -1,0 +1,9 @@
+{
+  "comment": "Bind rebuilt Linux scheduler definitions to independently observed systemd manager and process defaults.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

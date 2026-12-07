@@ -186,12 +186,26 @@ class _BindingGuard:
             raise reader.ManagerReadError(f"file-binding-refused: {exc}") from exc
 
     def after_read(self, result: reload_reader.ReloadedManagerObservation) -> None:
+        from .linux_scheduler_effective import require_effective_linux_pair
+
         try:
             self._verify_files(after_reload=True)
             if tuple(unit.unit.name for unit in result.definitions.units) != self.names:
                 raise retirement.RetirementRefused("rebuilt observation did not address the captured units")
             for unit in result.definitions.units:
                 _require_fragment(unit, self.directory)
+            if result.defaults is None or self.pairs is None:
+                raise retirement.RetirementRefused("independent manager defaults are unavailable")
+            for index, pair in enumerate(self.pairs):
+                service, timer = result.definitions.units[2 * index:2 * index + 2]
+                contents = pair.files.files[self.directory / timer.unit.name].contents
+                if contents is None:
+                    raise retirement.RetirementRefused("canonical timer was not captured")
+                require_effective_linux_pair(
+                    self.kind, self.tasks, pair.tier, home=self.home, directory=self.directory,
+                    service_body=pair.service_body, timer_body=contents.decode("utf-8"),
+                    service=service, timer=timer, defaults=result.defaults,
+                )
         except (OSError, retirement.RetirementRefused) as exc:
             raise reader.ManagerReadError(f"file-binding-refused: {exc}") from exc
 
@@ -226,9 +240,13 @@ async def reload_and_bind_linux_definitions(
     Errors/cancellation retain reload-submission uncertainty; nothing retries.
 
     This binds newly read stored configuration, not the old cached definition.
-    Returned Service getters may still contain runtime overrides; full effective
-    property comparison, independent manager defaults, native qualification,
-    activity admission and fresh mutation-time protection remain necessary.
+    All exposed Unit/Service/Timer properties must also match the admitted
+    renderings and independent defaults from the addressed manager/process.
+    Defaults are read around the rebuild interval on the same connection;
+    unknown versions, unsupported process ABIs or changed defaults refuse.
+    Runtime-aware getters do not replace the complete stored-file binding.
+    Native qualification, activity admission and fresh mutation-time protection
+    remain necessary.
     A refusal preserves outgoing registrations and must not veto an incoming
     installation. This helper directly edits no canonical scheduler file;
     the explicit manager reload still regenerates its own output files.
@@ -257,6 +275,7 @@ async def reload_and_bind_linux_definitions(
     guard = _BindingGuard(kind, tiers, home, machine, tasks, directory, names)
     result = await reload_reader._reload_and_read_manager_definitions(
         names, bus_path=bus_path, account_uid=account_uid, timeout=timeout, guard=guard,
+        include_defaults=True,
     )
     assert guard.pairs is not None and guard.scope is not None
     return RebuiltLinuxDefinitions(directory, guard.pairs, result, guard.scope)
