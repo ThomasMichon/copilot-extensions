@@ -418,6 +418,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             logging.getLogger("agent-bridge").warning(
                 "Session-Host reattach on startup failed", exc_info=True)
 
+    if not getattr(app.state, "passive", False) and not independent_source:
+        # Before admission opens: a retiring far-side launch's venue stays
+        # reserved across this restart until its stop is confirmed.
+        try:
+            mgr._reserve_retiring_targets()
+        except Exception:
+            logging.getLogger("agent-bridge").warning(
+                "Retiring Session Host target reservation failed", exc_info=True)
     reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
     app.state.cold_initial_recovery_task = reattach_task
 

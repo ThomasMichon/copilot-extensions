@@ -157,8 +157,10 @@ async def _settle(manager: SessionManager, session: Session, record: Any) -> Non
                 completed_at=now,
             )
 
+    # ``_terminate`` confirmed the owned host's exit before this runs.
     manager._fence_launch(
         session.session_id, record, retire=True, allow_absent=True, apply=commit,
+        confirmed_stop=True,
     )
     if client is not None:
         client.mark_host_child_exited(-1)

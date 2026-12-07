@@ -7,7 +7,7 @@ import contextlib
 import os
 import time
 from dataclasses import is_dataclass, replace as replace_record
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from agent_remote_driver.session_preferences import client_preferences
 from .acp_call_log import launch_stall_details
@@ -18,6 +18,7 @@ from .session_manager import _AcpLaunchTiming, _default_cwd, log
 from .session_host_launch_custody import _SessionHostLaunchCustodyMixin
 from .session_host_launch_fence import LaunchFencePendingError, _SessionHostLaunchFenceMixin
 from .session_host_reattach import _SessionHostReattachMixin
+from .session_host_retirement import _RemoteRetirementMixin
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -28,14 +29,6 @@ if TYPE_CHECKING:
     from .session_manager import SessionManager
 from .transport import SpawnTarget
 from .startup_progress import step
-
-
-class _RetiredLaunch(NamedTuple):
-    """What a background far-side reap admits its target release against."""
-
-    session: Any
-    epoch: int | None
-    launch_pending: bool
 
 
 class _HostLaunchOptions(TypedDict, total=False):
@@ -51,6 +44,7 @@ def _core() -> Any:
 
 class _SessionHostConnectionMixin(
     _SessionHostLaunchCustodyMixin, _SessionHostLaunchFenceMixin, _SessionHostReattachMixin,
+    _RemoteRetirementMixin,
     _HostedTransportMixin,
 ):
     """Session Host connection, relay, and reap helpers."""
@@ -832,80 +826,6 @@ class _SessionHostConnectionMixin(
             if proc is not None and getattr(proc, "returncode", 0) is None:
                 with contextlib.suppress(Exception):
                     proc.kill()
-
-    def _schedule_remote_reap(self, rec: Any, reason: str) -> None:
-        """Stop a retired far-side Host in the background, then settle its targets.
-
-        Uses the durable endpoint's SSH config (no live Spawner needed) to run
-        :meth:`_remote_reap`, a Host-owned stop, over the tunnel. Best-effort:
-        if there is no running loop, the exec fails or the far side cannot
-        prove the launch gone, the detached Host lingers until the CodeSpace
-        stops and its targets stay held -- never fatal, and never touches a
-        local process. The task runs outside the caller's session-lock hold;
-        it captures the session object, its launch-lock epoch and its
-        launch-pending marker here, at retirement (:meth:`_settle_remote_reap`).
-        """
-        self = cast("SessionManager", self)
-        endpoint = getattr(rec, "endpoint", None) or {}
-        if not endpoint:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        from .session_launch_lock import detached_context, launch_lock_epoch
-
-        session = self._sessions.get(rec.session_id)
-        retired = _RetiredLaunch(
-            session, launch_lock_epoch(session), self._launch_pending(rec.session_id),
-        )
-        settle = self._settle_remote_reap(rec, endpoint, retired)
-        task = detached_context().run(loop.create_task, settle)
-        self._remote_reap_tasks.add(task)
-        task.add_done_callback(self._remote_reap_tasks.discard)
-
-    def _launch_pending(self, session_id: str) -> bool:
-        self = cast("SessionManager", self)
-        session = self._sessions.get(session_id)
-        container = getattr(getattr(session, "target", None), "container", None)
-        return isinstance(container, dict) and container.get("launch_pending_session_id") == session_id
-
-    async def _settle_remote_reap(
-        self, rec: Any, endpoint: dict[str, Any], retired: _RetiredLaunch,
-    ) -> None:
-        """Release a retired launch's targets once the far side confirms exit.
-
-        Runs under the session lock with one fenced commit, admitted only while
-        nothing could have taken the targets since the retirement: the same
-        session object, no other operation has held its launch lock (the epoch
-        advanced by exactly this settle's own hold), no launch-pending marker
-        set since, and -- the compare-and-set -- still no launch indexed.
-        Otherwise the targets stay held for the session's stop or end, so a
-        replacement's ownership is never released.
-        """
-        self = cast("SessionManager", self)
-        from .session_launch_lock import launch_lock_scope
-
-        sid = rec.session_id
-        if not await self._remote_reap_far_side(rec, endpoint):
-            return
-        session = retired.session
-        async with launch_lock_scope(session) if session is not None else contextlib.nullcontext():
-            lock = getattr(session, "_lifecycle_lock", None)
-            if (
-                self._sessions.get(sid) is not session
-                or (session is not None and (
-                    retired.epoch is None or getattr(lock, "generation", None) != retired.epoch + 1
-                ))
-                or (self._launch_pending(sid) and not retired.launch_pending)
-            ):
-                log.info("Session %s launch state changed since its retirement; "
-                         "leaving its targets held", sid)
-                return
-            try:
-                self._fence_launch(sid, None, apply=lambda: self._release_launch_targets(sid))
-            except LaunchFencePendingError as exc:
-                log.warning("Session %s targets stay held after its far-side reap: %s", sid, exc)
 
     async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         """Ask the far-side Host to stop (Host-owned); whether its exit was confirmed.
