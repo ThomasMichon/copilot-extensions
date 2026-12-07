@@ -73,15 +73,20 @@ def inventory_legacy_updates(
             if sys.platform == "linux":
                 identity += ".timer"
                 observed = read_linux_scheduler_presence(kind, "sweep", home=home)
-                present = observed.definition_present or observed.loaded
-                if observed.loaded:
+                present = observed.definition_present or observed.loaded or observed.activation_present
+                if observed.loaded or (observed.activation_present and not observed.definition_present):
                     artifacts.append(
                         LegacyUpdateArtifact(
                             kind, identity, present, None,
                             True if lock_pid is not None else None, None,
                             kind == "fleet" and present,
-                            "loaded unit definition/activity is not proved; "
-                            "no scheduler artifacts were changed", lock_pid,
+                            (
+                                "loaded unit definition/activity is not proved; "
+                                "no scheduler artifacts were changed"
+                                if observed.loaded else
+                                "activation link remains without a stored unit definition; "
+                                "no scheduler artifacts were changed"
+                            ), lock_pid,
                             inspection_complete=False,
                         )
                     )
