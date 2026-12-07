@@ -205,6 +205,25 @@ def crontab(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return {line: "line" for line in result.stdout.splitlines() if line.strip()}
 
 
+def os_user_daemon_registry() -> Path:
+    """The OS user's daemon-instance registry, resolved like agent-procutil's owner.
+
+    The owner ignores HOME, USERPROFILE, LOCALAPPDATA and XDG overrides on purpose, so a daemon
+    that escapes a redirected environment still registers here.
+    """
+    if sys.platform == "win32":
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(32768)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 28, None, 0, buffer) != 0:  # CSIDL_LOCAL_APPDATA
+            raise OSError("the OS user's local application data folder is unavailable")
+        return Path(buffer.value) / "copilot-extensions" / "daemon-instances"
+    import pwd
+
+    state = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state"
+    return state / "copilot-extensions" / "daemon-instances"
+
+
 @dataclass(frozen=True)
 class RealProfile:
     """The real profile's install-relevant locations, captured before isolation."""
@@ -216,13 +235,7 @@ class RealProfile:
     @classmethod
     def detect(cls, environ: Mapping[str, str] | None = None) -> RealProfile:
         environ = dict(os.environ if environ is None else environ)
-        home = Path.home()
-        if sys.platform == "win32":
-            local = Path(environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
-            registry = local / "copilot-extensions" / "daemon-instances"
-        else:
-            registry = home / ".local" / "state" / "copilot-extensions" / "daemon-instances"
-        return cls(home=home, daemon_registry=registry, environment=environ)
+        return cls(home=Path.home(), daemon_registry=os_user_daemon_registry(), environment=environ)
 
     @property
     def state_root(self) -> Path:
@@ -231,9 +244,14 @@ class RealProfile:
             return Path(self.environment.get("LOCALAPPDATA") or self.home / "AppData" / "Local")
         return Path(self.environment.get("XDG_STATE_HOME") or self.home / ".local" / "state")
 
+    @property
+    def config_root(self) -> Path:
+        """The active XDG configuration directory (Git, systemd user units, autostart)."""
+        return Path(self.environment.get("XDG_CONFIG_HOME") or self.home / ".config")
+
     def providers(self) -> dict[str, Provider]:
         home = self.home
-        config = Path(self.environment.get("XDG_CONFIG_HOME") or home / ".config")
+        config = self.config_root
         git_files = {".gitconfig": home / ".gitconfig", "git/config": config / "git" / "config"}
         inherited = self.environment.get("GIT_CONFIG_GLOBAL")
         if inherited and Path(inherited) not in git_files.values():
@@ -259,8 +277,8 @@ class RealProfile:
             providers["hkcu-environment"] = lambda: registry_values(("Environment",))
         else:
             providers["crontab"] = lambda: crontab(self.environment)
-            providers["systemd-user"] = lambda: tree_entries(home / ".config" / "systemd" / "user")
-            providers["autostart"] = lambda: tree_entries(home / ".config" / "autostart")
+            providers["systemd-user"] = lambda: tree_entries(config / "systemd" / "user")
+            providers["autostart"] = lambda: tree_entries(config / "autostart")
         return providers
 
 
@@ -360,8 +378,8 @@ def file_reader(profile: RealProfile) -> ContentReader:
         "copilot-extensions": profile.home / ".copilot-extensions",
         "local-bin": profile.home / ".local" / "bin",
         "daemon-registry": profile.daemon_registry,
-        "systemd-user": profile.home / ".config" / "systemd" / "user",
-        "autostart": profile.home / ".config" / "autostart",
+        "systemd-user": profile.config_root / "systemd" / "user",
+        "autostart": profile.config_root / "autostart",
     }
 
     def read(change: Change) -> Iterator[str]:
@@ -521,25 +539,25 @@ def read_endpoint(path: Path) -> Endpoint | None:
     return Endpoint(str(path), _integer(entry.get("pid")), port, str(version) if version else None)
 
 
-Identity = tuple[int | None, int | None]
+Identity = tuple[int | None, int | None, str | None]
 
 
 def live_services(
     paths: Iterable[Path], ports: Iterable[int], *,
     alive: Callable[[int], bool] = pid_alive, listening: Callable[[int], bool] = port_open,
 ) -> dict[str, Identity]:
-    """Live service identities: published routes whose pid is alive and, for a TCP route, whose
-    port still listens, plus open global ports."""
+    """Live service identities (pid, port, published version): published routes whose pid is
+    alive and, for a TCP route, whose port still listens, plus open global ports."""
     found: dict[str, Identity] = {}
     for path in paths:
         endpoint = read_endpoint(path)
         if endpoint is None or endpoint.pid is None or not alive(endpoint.pid):
             continue
         if endpoint.port is None or listening(endpoint.port):
-            found[endpoint.source] = (endpoint.pid, endpoint.port)
+            found[endpoint.source] = (endpoint.pid, endpoint.port, endpoint.version)
     for port in ports:
         if listening(port):
-            found[f"port:{port}"] = (None, port)
+            found[f"port:{port}"] = (None, port, None)
     return found
 
 
@@ -564,8 +582,8 @@ def private_endpoint_problems(
     global_ports: Iterable[int] = (), owned: set[int] | None = None,
 ) -> list[str]:
     """Prove fixture endpoints are new, fixture-owned and off every shared global port."""
-    taken_pids = {pid for pid, _ in preexisting.values() if pid is not None}
-    taken_ports = {port for _, port in preexisting.values() if port is not None}
+    taken_pids = {identity[0] for identity in preexisting.values() if identity[0] is not None}
+    taken_ports = {identity[1] for identity in preexisting.values() if identity[1] is not None}
     shared = set(global_ports)
     problems: list[str] = []
     for endpoint in endpoints:

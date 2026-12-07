@@ -109,13 +109,17 @@ layers four protections.
 1. **Real-profile guard.** Before anything runs it snapshots the real profile:
    the home directory's top-level entries, `~/.copilot-extensions`,
    `~/.local/bin` launchers, the user's global Git configuration files
-   (installers set options such as `core.longpaths` there) and the per-user
-   daemon-instance registry; on Windows also every Scheduled Task's full
+   (installers set options such as `core.longpaths` there) and the OS user's
+   daemon-instance registry, resolved like its owner from the operating-system
+   account rather than from `HOME`, `LOCALAPPDATA` or XDG variables a caller
+   may have redirected; on Windows also every Scheduled Task's full
    definition (actions, triggers, principal, settings including `Enabled`,
    working directory; from `schtasks /query /xml`, without run-time state) and
    the HKCU `Run`, `RunOnce` and `Environment` keys; elsewhere the user
-   crontab, systemd user units and autostart entries; and the producer's
-   per-user state directory (`copilot-extensions/build-python-artifacts` under
+   crontab and the systemd user units and autostart entries under the active
+   XDG configuration directory (`XDG_CONFIG_HOME`, else `~/.config`); and the
+   producer's per-user state directory
+   (`copilot-extensions/build-python-artifacts` under
    `LOCALAPPDATA` or `XDG_STATE_HOME`).
    Afterwards any difference fails the run, and a tolerated difference still
    fails when it names the run's work root. Attribution scans each changed
@@ -136,9 +140,10 @@ layers four protections.
    `agent-worktrees`, `agent-dispatch-service`), `private-endpoint` requires the
    published endpoint to be owned by a fixture process, not a pre-existing
    service and not a known global port.
-3. **Service survival.** `survey` records the identity (pid, port, version) of
-   every pre-existing install's endpoint and global port; `service-survival`
-   requires each to be unchanged afterwards.
+3. **Service survival.** `survey` records the identity (pid, port and
+   published version) of every pre-existing install's endpoint and global
+   port; `service-survival` requires each to be unchanged afterwards, so an
+   in-place upgrade that keeps the process and port still fails.
 4. **Refusal.** An application that declares a service but has no proved
    private routing is refused at `gate` (`lifecycle skipped: no private
    routing`, verdict incomplete) unless the host is disposable: a GitHub-hosted

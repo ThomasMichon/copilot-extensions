@@ -524,6 +524,46 @@ def test_daemon_instance_records_are_attributed_by_their_decoded_fields(tmp_path
     assert result.violations == [escaped] and result.tolerated == [unrelated] and result.ok is False
 
 
+def test_the_watched_daemon_registry_is_the_os_users_despite_redirected_profile_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conformance.bootstrap_paths()
+    store = pytest.importorskip("agent_procutil._daemon_instance_store")
+    monkeypatch.delenv(store.REGISTRY_ENV, raising=False)
+    for name in ("HOME", "LOCALAPPDATA", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+
+    registry = guard.RealProfile.detect().daemon_registry
+
+    assert registry == store.registry_root()  # the location the owner actually writes
+    assert not registry.is_relative_to(tmp_path)
+
+
+def test_user_startup_surfaces_follow_the_active_xdg_config_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, xdg, run = tmp_path / "home", tmp_path / "xdg", tmp_path / "run"
+    (home / ".config" / "autostart").mkdir(parents=True)
+    profile = guard.RealProfile(
+        home=home, daemon_registry=tmp_path / "registry", environment={"XDG_CONFIG_HOME": str(xdg)},
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    providers = profile.providers()
+    before = {name: providers[name]() for name in ("systemd-user", "autostart")}
+    for relative in ("systemd/user/agent.service", "autostart/agent.desktop"):
+        (xdg / relative).parent.mkdir(parents=True, exist_ok=True)
+        (xdg / relative).write_text(f"Exec={run / 'f' / 'agent'}\n", encoding="utf-8")
+
+    assert before == {"systemd-user": {}, "autostart": {}}
+    assert list(providers["systemd-user"]()) == ["agent.service"]
+    assert list(providers["autostart"]()) == ["agent.desktop"]
+    entry = guard.Change("autostart", "agent.desktop", "added")
+    result = guard.evaluate(
+        [entry], allow=["autostart/*"], isolation_root=run, read_file=guard.file_reader(profile),
+    )
+    assert result.violations == [entry] and not result.errors
+
+
 @pytest.mark.parametrize(("name", "declaration", "kind"), [
     ("worktree-manager", {"setup": [], "start": []}, "private"),
     ("budget-guidance", {"setup": [], "start": []}, "command-only"),
@@ -581,23 +621,27 @@ def test_produce_prerequisites_name_a_missing_feed_and_a_shared_work_root(
 
 
 def test_preexisting_services_must_survive_with_their_identity(tmp_path: Path) -> None:
-    before = {"a.json": (10, 5000), "port:9847": (None, 9847), "b.json": (11, None)}
-    after = {"a.json": (12, 5000), "port:9847": (None, 9847)}
+    before = {
+        "a.json": (10, 5000, None), "port:9847": (None, 9847, None), "b.json": (11, None, None),
+        "c.json": (12, 5001, "1.0"),
+    }
+    after = {"a.json": (13, 5000, None), "port:9847": (None, 9847, None), "c.json": (12, 5001, "1.1")}
 
     assert guard.service_problems(before, after) == [
-        "a.json: pre-existing service changed [10, 5000] -> [12, 5000]",
-        "b.json: pre-existing service [11, None] disappeared",
+        "a.json: pre-existing service changed [10, 5000, None] -> [13, 5000, None]",
+        "b.json: pre-existing service [11, None, None] disappeared",
+        "c.json: pre-existing service changed [12, 5001, '1.0'] -> [12, 5001, '1.1']",
     ]
     assert guard.live_services(
         [], [9847, 9848], listening=lambda port: port == 9847,
-    ) == {"port:9847": (None, 9847)}
+    ) == {"port:9847": (None, 9847, None)}
     routes = {name: tmp_path / f"{name}.json" for name in ("up", "lost", "pipe")}
-    routes["up"].write_text(json.dumps({"pid": 30, "port": 7000}), encoding="utf-8")
+    routes["up"].write_text(json.dumps({"active": {"pid": 30, "port": 7000, "version": "2.0"}}), encoding="utf-8")
     routes["lost"].write_text(json.dumps({"pid": 31, "port": 7001}), encoding="utf-8")
     routes["pipe"].write_text(json.dumps({"pid": 32}), encoding="utf-8")
     assert guard.live_services(
         routes.values(), [], alive=lambda pid: True, listening=lambda port: port == 7000,
-    ) == {str(routes["up"]): (30, 7000), str(routes["pipe"]): (32, None)}
+    ) == {str(routes["up"]): (30, 7000, "2.0"), str(routes["pipe"]): (32, None, None)}
 
 
 def test_unreadable_profile_surfaces_are_errors_but_absent_ones_are_empty(
@@ -687,7 +731,7 @@ def test_fixture_endpoints_must_be_new_owned_and_off_global_ports() -> None:
     ]
 
     problems = guard.private_endpoint_problems(
-        endpoints, preexisting={"real.json": (10, 5000)}, global_ports=[9847], owned={20, 10, 21},
+        endpoints, preexisting={"real.json": (10, 5000, "1.0")}, global_ports=[9847], owned={20, 10, 21},
     )
 
     assert problems == [
