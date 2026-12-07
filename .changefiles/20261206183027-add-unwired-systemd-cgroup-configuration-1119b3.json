@@ -1,0 +1,9 @@
+{
+  "comment": "Add unwired systemd cgroup configuration and accounting comparison for canonical user services",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
