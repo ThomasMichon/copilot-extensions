@@ -14,6 +14,46 @@ ROSTER_MUTATIONS = frozenset({
 })
 
 
+def is_stateless_native_pre(kind: str, payload: object) -> bool:
+    """Whether a preToolUse request uses stateless native policy evaluation."""
+    metadata = payload.get("_agentWorktrees") if isinstance(payload, dict) else None
+    return (
+        kind == "preToolUse"
+        and isinstance(metadata, dict)
+        and type(metadata.get("nativePolicy")) is int
+        and metadata["nativePolicy"] == 1
+    )
+
+
+def check_stateless_admission(
+    kind: str, deadline: float, lifecycle_priority: Any, *,
+    should_yield: Callable[[str, Any], bool],
+) -> None:
+    """Enforce deadline and lifecycle priority without taking the sweep lock."""
+    if deadline - time.time() <= 0:
+        raise HookUnavailable("deadline-expired")
+    if should_yield(kind, lifecycle_priority):
+        raise HookUnavailable("lifecycle-priority")
+
+
+def try_stateless_native_pre(
+    kind: str,
+    payload: dict[str, Any],
+    deadline: float,
+    lifecycle_priority: Any,
+    *,
+    should_yield: Callable[[str, Any], bool],
+    recheck: Callable[[], object],
+    decide: Callable[[], dict[str, Any] | None],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Run stateless native preToolUse without taking the monitor sweep lock."""
+    if not is_stateless_native_pre(kind, payload):
+        return False, None
+    check_stateless_admission(kind, deadline, lifecycle_priority, should_yield=should_yield)
+    recheck()
+    return True, decide()
+
+
 def acquire_policy_lock(
     kind: str, deadline: float, lock: Any, lifecycle_priority: Any, runway: float, *,
     timeout: Callable[[str, float], float], should_yield: Callable[[str, Any], bool],

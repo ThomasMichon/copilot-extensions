@@ -30,6 +30,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Scheduled runs start from the default branch (main), whose promoted
+          # tree omits plugin tests; exercise the dev source tree instead.
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: "20"

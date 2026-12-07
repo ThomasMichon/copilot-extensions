@@ -1711,10 +1711,22 @@ released test path reads them: installs and the vendored-sync checks read only
 a copy's `src` and metadata, and test runners and workflows run only the
 canonical `libs/<lib>/tests`, which stay released. The same guard rejects
 adopter-page links into unreleased paths; link those through a Dev URL.
-Other tests remain released because candidate-executed jobs, typecheck projects
-and Main-dispatched suites read them. For the same reason
-`plugins/agent-bridge/contract/` stays released: agent-bridge tests read its
-fixtures. Typecheck skips a project only when every include path is excluded.
+
+Plugin test suites are also excluded, one reviewed `plugins/<plugin>/tests`
+pattern per plugin. Installs, hooks, extensions and runtimes never read them,
+and CI runs them from Dev. The tests of `agent-index`, `agent-machines`,
+`agent-remote-driver`, `agent-vault` and `agent-worktrees` stay released
+because candidate units in `tools/promotion-unit-manifest.json` execute their
+original modules; the checker fails if a unit source becomes unreleased.
+Agent-bridge recorded evidence is excluded too: the contract `fixtures`,
+`inputs`, `provenance` and `source-blobs` folders, which only Dev-side
+contract checkers, capture tools and bridge tests read. The contract README,
+registry and schemas stay released. `plugins/agent-bridge/spikes` stays
+released because `tools/daemon-coverage.json` names launch sites in it and
+the Main-push daemon-coverage guard validates them. Because the default
+branch is `main`, scheduled workflows that run excluded plugin tests check out
+`dev`; dispatch plugin-test and bridge-contract workflows from `dev`, not
+`main`. Typecheck skips a project only when every include path is excluded.
 
 Keep the complete-source bounds (512 MiB archive, 1 GiB expanded tree).
 Shrink `main` with this policy or by removing duplicated content, never by

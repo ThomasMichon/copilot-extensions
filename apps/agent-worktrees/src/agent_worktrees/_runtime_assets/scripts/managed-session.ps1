@@ -91,23 +91,31 @@ function ConvertTo-PreparedWorktreesJson {
 }
 
 function Get-PreparedWorktreesPath {
-    param([object]$Path)
+    param([object]$Path, [switch]$SkipCache)
     if ($Path -isnot [string] -or $Path.Length -gt 4096 -or
         $Path -notmatch '^[A-Za-z]:[\\/]' -or $Path.Contains([char]0)) {
         throw 'Unsupported prepared membership path'
     }
     $full = [IO.Path]::GetFullPath($Path)
     if ($full.Length -gt 3) { $full = $full.TrimEnd('\') }
+    $useCache = (-not $SkipCache) -and ($null -ne $script:verifiedUnlinkedAncestors)
+    $checked = $null
+    if ($useCache) { $checked = [Collections.Generic.List[string]]::new() }
     $ancestor = $full
     for ($depth = 0; $ancestor; $depth++) {
         if ($depth -ge 128) { throw 'Prepared membership path exceeds its bound' }
+        if ($useCache -and $script:verifiedUnlinkedAncestors.Contains($ancestor)) { break }
         try {
             if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'Prepared membership requires canonical unlinked paths'
             }
+            if ($useCache) { $checked.Add($ancestor) }
         } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
         }
         $ancestor = [IO.Path]::GetDirectoryName($ancestor)
+    }
+    if ($useCache) {
+        foreach ($entry in $checked) { [void]$script:verifiedUnlinkedAncestors.Add($entry) }
     }
     return $full.ToLowerInvariant()
 }
@@ -166,7 +174,7 @@ function Test-PreparedWorktreesContent {
             $count += $read
         }
         if ($count -eq $bytes.Length) { return $false }
-        $null = Get-PreparedWorktreesPath $Path
+        $null = Get-PreparedWorktreesPath $Path -SkipCache
         $hash = [Security.Cryptography.SHA256]::Create()
         $actual = [BitConverter]::ToString($hash.ComputeHash($bytes, 0, $count)).Replace('-', '').ToLowerInvariant()
         return [string]::Equals($actual, $Digest, [StringComparison]::Ordinal)
@@ -180,6 +188,8 @@ function Test-PreparedManagedWorktreesSession {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw, [ref]$Facts)
     if ($null -ne $Facts) { $Facts.Value = $null }
     $stream = $null
+    $previousAncestors = $script:verifiedUnlinkedAncestors
+    $script:verifiedUnlinkedAncestors = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     try {
         if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
             $Raw.Length -gt 1048576) { return $false }
@@ -363,6 +373,7 @@ function Test-PreparedManagedWorktreesSession {
     } catch {
         return $false
     } finally {
+        $script:verifiedUnlinkedAncestors = $previousAncestors
         if ($null -ne $stream) { $stream.Dispose() }
     }
 }
@@ -377,7 +388,7 @@ function Test-ManagedWorktreesSession {
         if ($null -ne $Facts) { $Facts.Value = $nativeFacts }
         return $true
     }
-    $helper = Join-Path $PSScriptRoot 'managed_session.py'
+    $helper = [IO.Path]::Combine($PSScriptRoot, 'managed_session.py')
     if (-not [IO.File]::Exists($helper)) { return $false }
     $process = $null
     try {

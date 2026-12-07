@@ -21,7 +21,7 @@ from .status_monitor_roster_demand import scheduled_roster_projects
 from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
 from .checkout_hydration_resident import DehydrationMaintenance
-from .resident_hook_admission import ROSTER_MUTATIONS, acquire_policy_lock, unadmitted_reply
+from .resident_hook_admission import ROSTER_MUTATIONS, acquire_policy_lock, try_stateless_native_pre, unadmitted_reply
 
 if TYPE_CHECKING:
     from single_instance_lease import SingleInstance
@@ -311,6 +311,15 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 lifecycle_count += 1
                 lifecycle_priority.set()
         try:
+            handled, stateless = try_stateless_native_pre(
+                kind, payload, deadline, lifecycle_priority, should_yield=resident_hook_should_yield,
+                recheck=lambda: core._status_monitor_recheck(governance, "pre-mutation:hook-response"),
+                decide=lambda: core._resident_hook_decision(
+                    kind, payload, segment_cache=segment_cache, policy=hook_policy, deadline=deadline,
+                ),
+            )
+            if handled:
+                return stateless
             acquire_policy_lock(
                 kind, deadline, state_lock, lifecycle_priority, resident_lifecycle_runway,
                 timeout=resident_hook_lock_timeout, should_yield=resident_hook_should_yield,
@@ -321,17 +330,11 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 if kind in ROSTER_MUTATIONS and targets != []:
                     worktrees_runtime.invalidate_targets(targets, fallback_cwd=core._hook_payload_cwd(payload))
                 result = core._resident_hook_decision(
-                    kind,
-                    payload,
-                    segment_cache=segment_cache,
-                    policy=hook_policy,
-                    deadline=deadline,
-                    provisioning_start_event=provisioning_start_event,
+                    kind, payload, segment_cache=segment_cache, policy=hook_policy,
+                    deadline=deadline, provisioning_start_event=provisioning_start_event,
                 )
                 lifecycle_completed = True
                 if _kind_wakes_sweep(kind, targets):
-                    # Mutations and explicit wake kinds bypass the backstop.
-                    # Read-only calls do not wake recomputation.
                     wake_event.set()
                 return cast(dict[str, Any] | None, result)
             finally:
@@ -340,8 +343,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     provisioning_start_event.set()
         except status_monitor_governance_deferred as exc:
             print(
-                "resident hook refused "
-                f"{kind} at {exc.result.get('checkpoint')}: "
+                f"resident hook refused {kind} at {exc.result.get('checkpoint')}: "
                 f"{exc.result.get('reason')} ({exc.result.get('status')})",
                 file=sys.stderr,
             )
@@ -350,11 +352,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             if is_lifecycle:
                 with lifecycle_count_lock:
                     lifecycle_count -= 1
-                    release_resident_lifecycle(
-                        lifecycle_key,
-                        lifecycle_claims,
-                        completed=lifecycle_completed,
-                    )
+                    release_resident_lifecycle(lifecycle_key, lifecycle_claims, completed=lifecycle_completed)
                     if lifecycle_count == 0:
                         lifecycle_priority.clear()
 
