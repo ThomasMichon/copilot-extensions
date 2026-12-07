@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from typing import Any, cast
+
 import numpy as np
 import pytest
 
@@ -11,8 +14,16 @@ from agent_index.store.store import SearchResult
 
 
 class _DetailedTestStore:
-    def __init__(self, *, fts_available: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        fts_available: bool = True,
+        fts_error: Exception | None = None,
+        fts_hits: list[SearchResult] | None = None,
+    ) -> None:
         self.fts_available = fts_available
+        self.fts_error = fts_error
+        self.fts_hits = fts_hits
         self.fts_calls = 0
         self.search_all_calls = 0
         self.search_calls: list[str] = []
@@ -34,6 +45,10 @@ class _DetailedTestStore:
 
     def fts_search(self, *args: object, **kwargs: object) -> list[SearchResult]:
         self.fts_calls += 1
+        if self.fts_error is not None:
+            raise self.fts_error
+        if self.fts_hits is not None:
+            return self.fts_hits
         return [self._result("fts")]
 
     def search_all(
@@ -60,16 +75,24 @@ class _QueryClient:
         self.unavailable = unavailable
         self.calls = 0
 
-    def embed_query(self, query: str) -> np.ndarray:
+    def embed_query(self, query: str) -> np.ndarray[Any, Any]:
         self.calls += 1
         if self.unavailable:
             raise EngineUnavailableError("fixture unavailable")
         return np.array([1.0, 0.0], dtype=np.float32)
 
 
+def _engine(
+    clients: dict[str, Any],
+    store: Any,
+) -> SearchEngine:
+    return SearchEngine(cast(Any, clients), cast(Any, store))
+
+
 def test_strict_fts_reports_mode_without_query_embedding() -> None:
     store = _DetailedTestStore(fts_available=True)
-    engine = SearchEngine({"prose": _QueryClient()}, store)  # type: ignore[arg-type]
+    client = _QueryClient()
+    engine = _engine({"prose": client}, store)
 
     execution = engine.search_detailed("needle", mode="fts")
 
@@ -78,12 +101,12 @@ def test_strict_fts_reports_mode_without_query_embedding() -> None:
     assert execution.score_type == "bm25"
     assert execution.degraded is False
     assert store.fts_calls == 1
-    assert engine._engine_clients["prose"].calls == 0
+    assert client.calls == 0
 
 
 def test_strict_vector_never_calls_fts() -> None:
     store = _DetailedTestStore(fts_available=True)
-    engine = SearchEngine({"prose": _QueryClient()}, store)  # type: ignore[arg-type]
+    engine = _engine({"prose": _QueryClient()}, store)
 
     execution = engine.search_detailed("needle", mode="vector")
 
@@ -97,7 +120,7 @@ def test_strict_vector_never_calls_fts() -> None:
 
 def test_hybrid_all_engine_down_returns_truthful_fts_fallback() -> None:
     store = _DetailedTestStore(fts_available=True)
-    engine = SearchEngine({"prose": _QueryClient(unavailable=True)}, store)  # type: ignore[arg-type]
+    engine = _engine({"prose": _QueryClient(unavailable=True)}, store)
 
     execution = engine.search_detailed("needle", mode="hybrid")
 
@@ -110,9 +133,20 @@ def test_hybrid_all_engine_down_returns_truthful_fts_fallback() -> None:
     assert execution.unavailable_engines == ["prose"]
 
 
+def test_hybrid_fts_fallback_propagates_fts_error() -> None:
+    store = _DetailedTestStore(
+        fts_available=True,
+        fts_error=RuntimeError("FTS failure"),
+    )
+    engine = _engine({"prose": _QueryClient(unavailable=True)}, store)
+
+    with pytest.raises(RuntimeError, match="FTS failure"):
+        engine.search_detailed("needle", mode="hybrid")
+
+
 def test_hybrid_no_configured_engine_returns_fts_fallback() -> None:
     store = _DetailedTestStore(fts_available=True)
-    engine = SearchEngine({}, store)  # type: ignore[arg-type]
+    engine = _engine({}, store)
 
     execution = engine.search_detailed("needle", mode="hybrid")
 
@@ -122,14 +156,45 @@ def test_hybrid_no_configured_engine_returns_fts_fallback() -> None:
     assert execution.unavailable_engines == []
 
 
+def test_single_engine_hybrid_without_lexical_hits_reports_cosine() -> None:
+    store = _DetailedTestStore(fts_available=True, fts_hits=[])
+    engine = _engine({"prose": _QueryClient()}, store)
+
+    execution = engine.search_detailed("needle", mode="hybrid")
+
+    assert execution.mode == "vector"
+    assert execution.score_type == "cosine"
+    assert execution.degraded is False
+    assert store.search_all_calls == 0
+
+
+class _StaleFtsDomain:
+    def require_fts(self, content: object) -> bool:
+        return False
+
+    def read(self, db: object) -> object:
+        return nullcontext()
+
+
+def test_source_domain_fts_coverage_overrides_cached_availability() -> None:
+    store = _DetailedTestStore(fts_available=True)
+    setattr(store, "_source_domain", _StaleFtsDomain())
+    engine = _engine({"prose": _QueryClient()}, store)
+
+    assert engine._fts_available() is False
+    execution = engine.search_detailed("needle", mode="hybrid")
+    assert execution.mode == "multi_vector"
+    assert execution.score_type == "cosine"
+
+
 def test_hybrid_partial_engine_failure_reports_degradation() -> None:
     store = _DetailedTestStore(fts_available=True)
-    engine = SearchEngine(
+    engine = _engine(
         {
             "code": _QueryClient(unavailable=True),
             "prose": _QueryClient(),
         },
-        store,  # type: ignore[arg-type]
+        store,
     )
 
     execution = engine.search_detailed("needle", mode="hybrid")
@@ -145,9 +210,9 @@ def test_hybrid_partial_engine_failure_reports_degradation() -> None:
 
 def test_hybrid_without_fts_reports_multi_vector() -> None:
     store = _DetailedTestStore(fts_available=False)
-    engine = SearchEngine(
+    engine = _engine(
         {"prose": _QueryClient()},
-        store,  # type: ignore[arg-type]
+        store,
     )
 
     execution = engine.search_detailed("needle", mode="hybrid")
@@ -163,7 +228,7 @@ def test_hybrid_without_fts_reports_multi_vector() -> None:
 def test_invalid_mode_refuses_before_embedding() -> None:
     store = _DetailedTestStore(fts_available=True)
     client = _QueryClient()
-    engine = SearchEngine({"prose": client}, store)  # type: ignore[arg-type]
+    engine = _engine({"prose": client}, store)
 
     with pytest.raises(ValueError, match="invalid search mode"):
         engine.search_detailed("needle", mode="unexpected")
@@ -176,7 +241,7 @@ def test_invalid_mode_refuses_before_embedding() -> None:
 def test_strict_fts_unavailable_refuses_before_embedding() -> None:
     store = _DetailedTestStore(fts_available=False)
     client = _QueryClient()
-    engine = SearchEngine({"prose": client}, store)  # type: ignore[arg-type]
+    engine = _engine({"prose": client}, store)
 
     with pytest.raises(RuntimeError, match="FTS index is not available"):
         engine.search_detailed("needle", mode="fts")
@@ -187,9 +252,9 @@ def test_strict_fts_unavailable_refuses_before_embedding() -> None:
 
 def test_strict_vector_unavailable_engine_refuses_fallback() -> None:
     store = _DetailedTestStore(fts_available=True)
-    engine = SearchEngine(
+    engine = _engine(
         {"prose": _QueryClient(unavailable=True)},
-        store,  # type: ignore[arg-type]
+        store,
     )
 
     with pytest.raises(EngineUnavailableError, match="strict vector search"):
@@ -197,3 +262,35 @@ def test_strict_vector_unavailable_engine_refuses_fallback() -> None:
 
     assert store.fts_calls == 0
     assert store.search_calls == []
+
+
+def test_merge_vector_results_collects_later_model_before_limit() -> None:
+    first = SearchResult(
+        chunk_id="first",
+        score=0.8,
+        source="fixture",
+        file_path="first.md",
+        chunk_type="text",
+        language="markdown",
+        content="first",
+        content_hash="first",
+        line_start=1,
+        line_end=1,
+    )
+    later = SearchResult(
+        chunk_id="later",
+        score=0.9,
+        source="fixture",
+        file_path="later.md",
+        chunk_type="text",
+        language="markdown",
+        content="later",
+        content_hash="later",
+        line_start=1,
+        line_end=1,
+    )
+
+    merged = SearchEngine._merge_vector_results([[first], [later]], limit=1)
+
+    assert [hit.chunk_id for hit in merged] == ["later"]
+    assert merged[0].score == 1.0

@@ -175,6 +175,7 @@ class _DownEngine:
 class _FakeStore:
     def __init__(self):
         self.fts_called_with = None
+        self.fts_available = True
 
     def fts_search(self, query, *, limit=10, **kw):
         self.fts_called_with = (query, limit, kw)
