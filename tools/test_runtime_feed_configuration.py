@@ -144,7 +144,8 @@ def test_native_tls_materializes_hashed_platform_directory_roots(
     (directory / "README").write_text("not a certificate", encoding="utf-8")
     (directory / "89abcdef.0").write_text("not a certificate", encoding="ascii")
     paths = ssl.DefaultVerifyPaths(
-        None, None, "SSL_CERT_FILE", str(tmp_path / "missing.pem"), "SSL_CERT_DIR", str(directory),
+        cast(str, None), cast(str, None),
+        "SSL_CERT_FILE", str(tmp_path / "missing.pem"), "SSL_CERT_DIR", str(directory),
     )
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
