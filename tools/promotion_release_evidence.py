@@ -7,12 +7,15 @@ import json
 from pathlib import Path
 import re
 import tempfile
+from typing import Any
 import zipfile
 
+from artifact_attestation import INDEX_NAME, _check
 from candidate_qualification_receipt import (
     PACKET_FILES, canonical_digest, regular_bytes,
 )
 from promotion_unit_contract import MAX_PACKET_FILE_BYTES, MAX_UNIT_EVIDENCE_FILE_BYTES
+import promotion_commit_units as derived_units
 from artifact_release_discovery import (
     EVIDENCE_PREFIXES as EVIDENCE_PREFIXES,
     MAX_EVIDENCE_ASSETS as MAX_EVIDENCE_ASSETS,
@@ -32,19 +35,27 @@ def evidence_name(dev_sha: str, candidate_sha: str, digest: str) -> str:
     return f"promotion-unit-evidence-{dev_sha}-{candidate_sha}-sha256-{digest}.zip"
 
 
+def member_bound(receipt: object) -> int:
+    """Derived packets measure every executed module, so they keep their larger file bound."""
+    profile = receipt.get("unit_profile") if isinstance(receipt, dict) else None
+    if profile in (derived_units.PROFILE, derived_units.CANDIDATE_PROFILE):
+        return derived_units.MAX_DERIVED_FILE_BYTES
+    return MAX_UNIT_EVIDENCE_FILE_BYTES
+
+
 def evidence_archive(
-    files: dict[str, bytes], receipt: dict, *, dev_sha: str, candidate_sha: str,
+    files: dict[str, bytes], receipt: dict[str, Any], *, dev_sha: str, candidate_sha: str,
     qualification_digest: str,
 ) -> bytes:
     evidence_name(dev_sha, candidate_sha, qualification_digest)
-    if (
-        not isinstance(files, dict) or set(files) != set(PACKET_FILES)
-        or any(not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_UNIT_EVIDENCE_FILE_BYTES
-               for raw in files.values())
-    ):
-        raise ValueError("release evidence must retain exactly the bounded unit packet")
     if not isinstance(receipt, dict):
         raise ValueError("release evidence qualification must be an object")
+    bound = member_bound(receipt)
+    if (
+        not isinstance(files, dict) or set(files) != set(PACKET_FILES)
+        or any(not isinstance(raw, bytes) or not 0 < len(raw) <= bound for raw in files.values())
+    ):
+        raise ValueError("release evidence must retain exactly the bounded unit packet")
     receipt_raw = (
         json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     ).encode()
@@ -77,8 +88,9 @@ def evidence_archive(
 
 def publish_evidence(
     directory: Path, *, packet_directory: Path, repository: str, tag: str,
-    dev_sha: str, candidate_sha: str, index: dict, receipt: dict, qualification_digest: str,
-) -> dict:
+    dev_sha: str, candidate_sha: str, index: dict[str, Any], receipt: dict[str, Any],
+    qualification_digest: str,
+) -> dict[str, Any]:
     if (
         tag != f"python-artifacts-{dev_sha}" or packet_directory.is_symlink()
         or {path.name for path in packet_directory.iterdir()} != set(PACKET_FILES)
@@ -86,7 +98,7 @@ def publish_evidence(
         raise ValueError("release evidence has a different owner or packet inventory")
     raw = evidence_archive(
         {
-            name: regular_bytes(packet_directory, name, max_bytes=MAX_UNIT_EVIDENCE_FILE_BYTES)
+            name: regular_bytes(packet_directory, name, max_bytes=member_bound(receipt))
             for name in PACKET_FILES
         },
         receipt, dev_sha=dev_sha, candidate_sha=candidate_sha,
@@ -105,8 +117,8 @@ def publish_evidence(
 
 def _publish_subjects(
     directory: Path, *, subjects: dict[str, bytes], repository: str, tag: str,
-    dev_sha: str, index: dict,
-) -> dict:
+    dev_sha: str, index: dict[str, Any],
+) -> dict[str, Any]:
     import promotion_artifact_readiness as readiness
     import publish_python_artifacts as publisher
 
@@ -125,7 +137,9 @@ def _publish_subjects(
         with tempfile.TemporaryDirectory(prefix="promotion-unit-evidence-") as temporary:
             for name in missing:
                 (Path(temporary) / name).write_bytes(subjects[name])
-            publisher._check(publisher._gh([
+            # Resolve gh through the publisher at call time: it is the seam tests replace.
+            gh = getattr(publisher, "_gh")
+            _check(gh([
                 "release", "upload", tag, "--repo", repository,
                 *(str(Path(temporary) / name) for name in missing),
             ], timeout=120))
@@ -142,17 +156,17 @@ def _publish_subjects(
 
 def publish_complete_source(
     directory: Path, *, source_directory: Path, repository: str, tag: str,
-    index: dict, receipt: dict, qualification_digest: str,
-) -> dict:
+    index: dict[str, Any], receipt: dict[str, Any], qualification_digest: str,
+) -> dict[str, Any]:
     """Use the existing Dev publisher only after fresh exact-subject admission."""
     import publish_python_artifacts as publisher
     from promotion_source_archive import read_source_assets, source_identity
 
     identity = source_identity(
-        (directory / publisher.INDEX_NAME).read_bytes(), receipt,
+        (directory / INDEX_NAME).read_bytes(), receipt,
         qualification_digest=qualification_digest,
     )
-    if json.loads((directory / publisher.INDEX_NAME).read_bytes()) != index:
+    if json.loads((directory / INDEX_NAME).read_bytes()) != index:
         raise ValueError("complete-source publication index changed after admission")
     subjects = read_source_assets(source_directory, identity=identity)
     with tempfile.TemporaryDirectory(prefix="promotion-source-admission-") as temporary:
@@ -179,14 +193,14 @@ def publish_complete_source(
 
 def publish_build_source(
     directory: Path, *, source_directory: Path, repository: str, tag: str,
-    index: dict, candidate_sha: str, tree: str, main_before: str, signer_digest: str,
-) -> dict:
+    index: dict[str, Any], candidate_sha: str, tree: str, main_before: str, signer_digest: str,
+) -> dict[str, Any]:
     """Retain original inputs before qualification; do not issue a landing receipt."""
     import publish_python_artifacts as publisher
     from promotion_build_source import build_identity
     from promotion_source_archive import read_build_assets
 
-    index_raw = (directory / publisher.INDEX_NAME).read_bytes()
+    index_raw = (directory / INDEX_NAME).read_bytes()
     identity = build_identity(index_raw, candidate_sha=candidate_sha, tree=tree, main_before=main_before)
     if json.loads(index_raw) != index or signer_digest != identity["control_sha"]:
         raise ValueError("original build-source publication differs from trusted admission")

@@ -261,7 +261,11 @@ and qualification receipts retain their 128 MiB limits. The three-file packet's
 384 MiB expanded total and its 384 MiB + 64 KiB transport bound remain unchanged,
 as does the retained release-evidence ZIP's 512 MiB + 64 KiB bound. Exact packet
 membership, source hashes, context completeness and the five-minute execution
-budget are unchanged.
+budget are unchanged. Commit-bound (derived) packets measure every module the
+run executes, so their files carry a 384 MiB bound (1,152 MiB per packet)
+instead. The qualifier's hosted admission selects it when Dev carries no unit
+manifest, and the release publisher from the qualified receipt's derived unit
+profile; the retained ZIP keeps its own bound.
 Candidate packets retain every raw file/line/context hit and the complete
 byte-bound development mapping. The verifier reconstructs the development
 projection from those inputs rather than requiring its redundant raw-copy,
