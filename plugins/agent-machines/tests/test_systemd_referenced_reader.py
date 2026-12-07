@@ -207,24 +207,45 @@ def test_changed_search_scope_discards_referenced_properties(bus: ReferencedBus)
     assert bus.disconnected and bus.settled
 
 
-def test_timeout_or_cancellation_does_not_wait_for_an_unbounded_unref(bus: ReferencedBus) -> None:
-    async def exercise(cancel: bool) -> None:
-        bus.calls.clear()
-        bus.delay = 0.01
+@pytest.mark.parametrize("outcome", ["timeout", "cancel", "early-timeout", "early-failure"])
+def test_timeout_or_cancellation_does_not_wait_for_an_unbounded_unref(
+    bus: ReferencedBus, outcome: str,
+) -> None:
+    async def exercise() -> None:
+        bus.delay = 1.0 if outcome == "early-timeout" else 0.01
+        if outcome == "early-failure":
+            bus.connect_error = ConnectionError("Fixture refused before reference")
         operation = asyncio.create_task(referenced.read_referenced_manager_definitions(
             NAMES, bus_path=BUS_PATH, account_uid=os.getuid(), timeout=0.3,
         ))
-        while not bus.references:
-            await asyncio.sleep(0)
-        bus.delay = 10
-        if cancel:
-            operation.cancel()
-        with pytest.raises(asyncio.CancelledError if cancel else reader.ManagerReadError):
-            await asyncio.wait_for(operation, timeout=1.0)
-        assert not bus.references and bus.disconnected and bus.settled
 
-    asyncio.run(exercise(False))
-    asyncio.run(exercise(True))
+        async def wait_for_reference() -> None:
+            while not bus.references:
+                if operation.done():
+                    await operation
+                    raise AssertionError("Reader finished without reaching a reference")
+                await asyncio.sleep(0)
+
+        try:
+            with pytest.raises(
+                asyncio.CancelledError if outcome == "cancel" else reader.ManagerReadError,
+            ):
+                await asyncio.wait_for(wait_for_reference(), timeout=1.0)
+                bus.delay = 10
+                if outcome == "cancel":
+                    operation.cancel()
+                await asyncio.wait_for(operation, timeout=1.0)
+        finally:
+            if not operation.done():
+                operation.cancel()
+            await asyncio.gather(operation, return_exceptions=True)
+        assert not bus.references
+        if outcome == "early-failure":
+            assert not bus.connected
+        else:
+            assert bus.disconnected and bus.settled
+
+    asyncio.run(exercise())
 
 
 def test_nested_variant_values_are_copied_without_erasing_dbus_types() -> None:
