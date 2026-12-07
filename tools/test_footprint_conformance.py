@@ -1,0 +1,292 @@
+"""Footprint conformance harness: isolation guard, selection and verdict logic (fakes only)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+
+import footprint_conformance as conformance  # noqa: E402
+import footprint_conformance_guard as guard  # noqa: E402
+
+SOURCES = {
+    "worktree-manager": conformance.Source("worktree-manager", "worktree-manager", "worktree-manager"),
+    "agent-worktrees": conformance.Source("agent-worktrees", "plugins/agent-worktrees", "agent-worktrees"),
+    "agent-dispatch": conformance.Source("agent-dispatch", "plugins/agent-dispatch", "agent-dispatch"),
+    "agent-dispatch-service": conformance.Source(
+        "agent-dispatch-service", "services/dispatch", "dispatch-service",
+    ),
+}
+
+
+def _guard(state: dict[str, dict[str, str]], failing: set[str]) -> guard.IsolationGuard:
+    def provider(name: str) -> guard.Provider:
+        def read() -> dict[str, str]:
+            if name in failing:
+                raise PermissionError("denied")
+            return dict(state[name])
+        return read
+
+    profile = guard.RealProfile(home=Path("home"), daemon_registry=Path("registry"), environment={})
+    return guard.IsolationGuard(profile, providers={name: provider(name) for name in state})
+
+
+def test_isolation_guard_fails_untolerated_and_run_attributed_changes(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    state = {
+        "local-bin": {"other-tool": "1:1"},
+        "copilot-extensions": {"logs/session.log": "1:1"},
+        "hkcu-run": {},
+    }
+    isolation = _guard(state, failing=set())
+    isolation.start()
+    state["local-bin"]["worktree-manager.ps1"] = "10:2"
+    state["copilot-extensions"]["logs/session.log"] = "2:2"
+    state["copilot-extensions"]["logs/escaped.log"] = "3:3"
+    state["hkcu-run"]["Run\\agent"] = f"1:'{root / 'f' / 'daemon.exe'}'"
+    escaped = {"copilot-extensions/logs/escaped.log": f"started under {root}"}
+
+    result = isolation.finish(
+        allow=["copilot-extensions/logs/*", "hkcu-run/*"], isolation_root=root,
+        read_file=lambda change: escaped.get(change.label),
+    )
+
+    assert not result.ok
+    assert sorted(change.label for change in result.violations) == [
+        "copilot-extensions/logs/escaped.log", "hkcu-run/Run\\agent", "local-bin/worktree-manager.ps1",
+    ]
+    assert [change.label for change in result.tolerated] == ["copilot-extensions/logs/session.log"]
+
+
+def test_isolation_guard_never_treats_an_unreadable_surface_as_clean(tmp_path: Path) -> None:
+    isolation = _guard({"local-bin": {}, "scheduled-tasks": {}}, failing={"scheduled-tasks"})
+    isolation.start()
+
+    result = isolation.finish(allow=[], isolation_root=tmp_path)
+
+    assert not result.violations
+    assert not result.ok
+    assert len(result.errors) == 2 and all(error.startswith("scheduled-tasks:") for error in result.errors)
+
+
+@pytest.mark.parametrize(("paths", "expected"), [
+    (["services/dispatch/src/agent_dispatch_service/app.py"], ["agent-dispatch-service"]),
+    (["plugins/agent-dispatch/src/x.py", "plugins/agent-dispatch-extra/x.py"], ["agent-dispatch"]),
+    ([r"plugins\agent-worktrees\hooks\x.py", "./apps/worktree-manager/runtime-source.json"],
+     ["agent-worktrees", "worktree-manager"]),
+    (["libs/agent-procutil/src/agent_procutil/owned_process.py"], ["worktree-manager"]),
+    ([".github/workflows/footprint-conformance.yml"], ["worktree-manager"]),
+    (["tools/application_footprint.py", "plugins/agent-worktrees/x.py"], ["agent-worktrees"]),
+    (["services/dispatch/README.md", "plugins/agent-dispatch/tests/test_x.py", "docs/x.txt"], []),
+    (["apps/unknown/runtime-source.json"], []),
+])
+def test_changed_paths_select_owning_apps_or_the_manager_for_shared_tooling(
+    paths: list[str], expected: list[str],
+) -> None:
+    assert conformance.changed_apps(paths, SOURCES) == expected
+
+
+def test_matrix_selects_apps_per_runner_and_reports_truncated_apps() -> None:
+    result = conformance.matrix(["b", "a", "c", "a"], ["linux", "windows"], limit=2)
+
+    assert result == {"apps": ["a", "b"], "systems": ["windows", "linux"], "truncated": ["c"]}
+    assert conformance.matrix(["b", "a", "c"], ["linux"], limit=0)["truncated"] == []
+    assert conformance.matrix([], ["linux"])["systems"] == []
+
+
+def test_select_writes_github_outputs_for_the_requested_roster(tmp_path: Path) -> None:
+    output = tmp_path / "github-output"
+
+    assert conformance.main([
+        "select", "--app", "worktree-manager", "--os", "linux", "--github-output", str(output),
+    ]) == 0
+
+    lines = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    assert json.loads(lines["apps_json"]) == ["worktree-manager"]
+    assert (lines["linux"], lines["windows"]) == ("true", "false")
+    assert lines["apps"] == "worktree-manager" and lines["truncated"] == ""
+
+
+def test_recorder_blocks_later_steps_but_always_runs_cleanup_and_guards() -> None:
+    def fail() -> None:
+        raise RuntimeError("boom")
+
+    recorder = conformance.Recorder()
+    recorder.run("stage", lambda: "ok")
+    recorder.run("activate", fail)
+    recorder.run("health", lambda: "unreached")
+    recorder.run("stop", lambda: "stopped", always=True)
+
+    assert [(step.name, step.status) for step in recorder.steps] == [
+        ("stage", "passed"), ("activate", "failed"), ("health", "skipped"), ("stop", "passed"),
+    ]
+    assert recorder.steps[1].detail == "RuntimeError: boom"
+    assert recorder.steps[2].detail == "blocked by activate"
+    assert recorder.verdict == "failed"
+
+
+def test_a_refused_step_makes_the_run_incomplete_never_passed() -> None:
+    def refuse() -> None:
+        raise conformance.StepRefused(conformance.NO_PRIVATE_ROUTING)
+
+    def absent() -> None:
+        raise conformance.NotApplicable("nothing to stop")
+
+    recorder = conformance.Recorder()
+    recorder.run("gate", refuse)
+    recorder.run("activate", lambda: "unreached")
+    recorder.run("stop", absent, always=True)
+
+    assert [step.status for step in recorder.steps] == ["refused", "skipped", "not-applicable"]
+    assert recorder.verdict == "incomplete"
+    assert conformance.EXIT_CODES[recorder.verdict] == 2
+
+
+@pytest.mark.parametrize(("name", "declaration", "kind"), [
+    ("worktree-manager", {"setup": [], "start": []}, "private"),
+    ("budget-guidance", {"setup": [], "start": []}, "command-only"),
+    ("agent-ssh-service", {"setup": [], "start": ["serve"]}, "unrouted"),
+    ("agent-vault", {"setup": ["prepare"], "start": []}, "unrouted"),
+])
+def test_classify_requires_proved_routing_for_lifecycle(
+    name: str, declaration: dict[str, list[str]], kind: str,
+) -> None:
+    assert conformance.classify(name, declaration) == kind
+
+
+def test_gate_refuses_unrouted_lifecycle_unless_the_host_is_disposable() -> None:
+    kinds = {"worktree-manager": "private", "agent-ssh-service": "unrouted"}
+
+    with pytest.raises(conformance.StepRefused, match="no private routing for agent-ssh-service"):
+        conformance.gate(kinds, disposable=False)
+    assert "disposable host" in conformance.gate(kinds, disposable=True)
+    assert conformance.gate({"budget-guidance": "command-only"}, disposable=False)
+    assert guard.disposable_host({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"})
+    assert not guard.disposable_host({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"})
+    assert guard.disposable_host({}, explicit=True)
+
+
+def test_preexisting_services_must_survive_with_their_identity() -> None:
+    before = {"a.json": (10, 5000), "port:9847": (None, 9847), "b.json": (11, None)}
+    after = {"a.json": (12, 5000), "port:9847": (None, 9847)}
+
+    assert guard.service_problems(before, after) == [
+        "a.json: pre-existing service changed [10, 5000] -> [12, 5000]",
+        "b.json: pre-existing service [11, None] disappeared",
+    ]
+    assert guard.live_services(
+        [], [9847, 9848], listening=lambda port: port == 9847,
+    ) == {"port:9847": (None, 9847)}
+
+
+def test_fixture_endpoints_must_be_new_owned_and_off_global_ports() -> None:
+    endpoints = [
+        guard.Endpoint("ok.json", 20, 6000),
+        guard.Endpoint("reused.json", 10, 5000),
+        guard.Endpoint("global.json", 21, 9847),
+        guard.Endpoint("foreign.json", 99, None),
+        guard.Endpoint("anonymous.json", None, 7000),
+    ]
+
+    problems = guard.private_endpoint_problems(
+        endpoints, preexisting={"real.json": (10, 5000)}, global_ports=[9847], owned={20, 10, 21},
+    )
+
+    assert problems == [
+        "reused.json: routes to pre-existing service pid 10",
+        "reused.json: routes to pre-existing service port 5000",
+        "global.json: routes to shared global port 9847",
+        "foreign.json: pid 99 is not a fixture-rooted process",
+        "anonymous.json: publishes no process identity",
+    ]
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    ({"active": {"pid": 5, "port": 6000, "version": "1.2"}}, (5, 6000, "1.2")),
+    ({"pid": 6, "endpoint": "127.0.0.1:6001"}, (6, 6001, None)),
+    ({"pid": 7, "endpoint": r"\\.\pipe\x", "transport": "pipe"}, (7, None, None)),
+    ({"pid": True, "port": -1}, (None, None, None)),
+    ("not json", None),
+])
+def test_read_endpoint_accepts_routing_marker_shapes(tmp_path: Path, content: object, expected: object) -> None:
+    path = tmp_path / "active.json"
+    path.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+
+    endpoint = guard.read_endpoint(path)
+
+    assert (endpoint and (endpoint.pid, endpoint.port, endpoint.version)) == expected
+
+
+def test_survey_covers_new_legacy_and_overridden_routes(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    paths, ports = conformance.survey_locations(home, {
+        "AGENT_DISPATCH_INSTALL_DIR": str(tmp_path / "dispatch"),
+        "AGENT_DISPATCH_RUN_DIR": str(tmp_path / "run"),
+    })
+
+    assert home / ".copilot-extensions/apps/worktree-manager/mux-daemon-routing/active.json" in paths
+    assert home / ".worktree-manager/mux-daemon-routing/active.json" in paths
+    assert tmp_path / "dispatch/run/endpoint.json" in paths
+    assert tmp_path / "run/endpoint.json" in paths
+    assert len(paths) == len(set(paths))
+    assert ports == [9847]
+
+
+def test_discover_reads_declared_sources_and_names_components(tmp_path: Path) -> None:
+    def declare(directory: str, record: object) -> None:
+        path = tmp_path / directory / "application-source.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    declare("services/chat", {"schema": conformance.SOURCE_SCHEMA, "name": "agent-chat-service"})
+    declare("plugins/agent-ssh", {"schema": conformance.SOURCE_SCHEMA, "name": "agent-ssh"})
+    declare("worktree-manager", {"schema": conformance.SOURCE_SCHEMA, "name": "worktree-manager"})
+    declare("apps/agent-ssh", {"schema": conformance.SOURCE_SCHEMA, "name": "shadow"})
+    declare("plugins/other", {"schema": "other", "name": "other"})
+
+    assert conformance.discover(tmp_path) == {
+        "agent-chat-service": conformance.Source("agent-chat-service", "services/chat", "chat-service"),
+        "agent-ssh": conformance.Source("agent-ssh", "plugins/agent-ssh", "agent-ssh"),
+        "worktree-manager": conformance.Source("worktree-manager", "worktree-manager", "worktree-manager"),
+    }
+
+
+def test_subset_composition_includes_first_party_application_dependencies(tmp_path: Path) -> None:
+    def project(directory: str, text: str) -> conformance.Source:
+        path = tmp_path / directory / "pyproject.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+        return conformance.Source(directory.split("/")[-1], directory, conformance.component_name(directory))
+
+    sources = {source.app: source for source in (
+        project("services/dispatch", '[project]\nname = "svc"\ndependencies = ["Core_Lib>=1", "requests"]\n'),
+        project("plugins/core", (
+            '[project]\nname = "core-lib"\ndependencies = ["fleet[relay]"]\n'
+            '[project.optional-dependencies]\nunused = ["extra-app"]\n'
+        )),
+        project("plugins/fleet", (
+            '[project]\nname = "fleet"\ndependencies = []\n'
+            '[project.optional-dependencies]\nrelay = ["ssh-dist>=1"]\n'
+            '[tool.copilot-extensions.application-sources]\nssh-dist = "standalone:ssh-service"\n'
+        )),
+        project("services/ssh", '[project]\nname = "ssh-dist"\n'),
+        project("plugins/extra-app", '[project]\nname = "extra-app"\n'),
+    )}
+
+    assert conformance.application_closure(tmp_path, ["dispatch"], sources) == [
+        "dispatch", "core", "fleet", "ssh",
+    ]
+    assert conformance.application_closure(tmp_path, ["extra-app"], sources) == ["extra-app"]
+
+
+def test_main_mode_requires_one_exact_promoted_source_commit() -> None:
+    commit = "a" * 40
+
+    assert conformance.main_source_commit({"x": commit, "y": commit}) == commit
+    for commits in ({"x": commit, "y": "b" * 40}, {"x": "abc"}, {"x": ""}):
+        with pytest.raises(ValueError, match="one exact source commit"):
+            conformance.main_source_commit(commits)

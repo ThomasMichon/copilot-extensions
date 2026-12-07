@@ -1,0 +1,480 @@
+"""Real-profile isolation guard and process probes for footprint conformance.
+
+The conformance harness installs and runs applications inside an isolated
+profile. This module records the *real* profile's install-relevant surfaces
+before and after a run and reports every difference, so a regression that
+escapes the isolated roots (a daemon reading the OS user block, a launcher
+written to the real ``~/.local/bin``, an autostart registration) fails the run
+instead of silently mutating the operator's machine.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+import fnmatch
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+Snapshot = dict[str, dict[str, str]]
+Provider = Callable[[], dict[str, str]]
+_CONTENT_LIMIT = 4 << 20
+
+
+@dataclass(frozen=True)
+class Change:
+    surface: str
+    key: str
+    kind: str  # added | removed | changed
+    value: str = ""
+
+    @property
+    def label(self) -> str:
+        return f"{self.surface}/{self.key}"
+
+
+@dataclass
+class GuardResult:
+    violations: list[Change] = field(default_factory=list)
+    tolerated: list[Change] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.violations and not self.errors
+
+    def as_dict(self, limit: int = 50) -> dict[str, object]:
+        return {
+            "ok": self.ok,
+            "violations": [f"{c.kind} {c.label}" for c in self.violations[:limit]],
+            "violation_count": len(self.violations),
+            "tolerated_count": len(self.tolerated),
+            "errors": self.errors,
+        }
+
+
+def tree_entries(root: Path) -> dict[str, str]:
+    """Files fingerprinted by size and mtime; directories by presence only."""
+    entries: dict[str, str] = {}
+    if not root.is_dir():
+        return entries
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            iterator = os.scandir(directory)
+        except OSError:
+            continue
+        with iterator:
+            for entry in iterator:
+                path = Path(entry.path)
+                key = path.relative_to(root).as_posix()
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        entries[key + "/"] = "dir"
+                        pending.append(path)
+                    else:
+                        info = entry.stat(follow_symlinks=False)
+                        entries[key] = f"{info.st_size}:{info.st_mtime_ns}"
+                except OSError:
+                    continue
+    return entries
+
+
+def top_level_entries(root: Path) -> dict[str, str]:
+    try:
+        return {entry.name: "dir" if entry.is_dir() else "file" for entry in os.scandir(root)}
+    except OSError:
+        return {}
+
+
+def run_text(argv: list[str], *, env: Mapping[str, str] | None = None, timeout: float = 120) -> str:
+    result = subprocess.run(
+        argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, creationflags=NO_WINDOW, env=dict(env) if env is not None else None,
+        stdin=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"{argv[0]} exited {result.returncode}: {result.stderr[-400:]}")
+    return result.stdout
+
+
+def _powershell() -> str:
+    import shutil
+
+    return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+
+
+def scheduled_tasks(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "@(Get-ScheduledTask | ForEach-Object { [pscustomobject]@{ k = $_.TaskPath + $_.TaskName; "
+        "a = (@($_.Actions | ForEach-Object { [string]$_.Execute + ' ' + [string]$_.Arguments }) -join ';') } })"
+        " | ConvertTo-Json -Compress"
+    )
+    text = run_text([_powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env=env)
+    rows = json.loads(text) if text.strip() else []
+    rows = [rows] if isinstance(rows, dict) else rows
+    return {row["k"]: row.get("a") or "" for row in rows}
+
+
+def registry_values(subkeys: Iterable[str]) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if sys.platform != "win32":
+        return values
+    import winreg
+
+    for subkey in subkeys:
+        try:
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ)
+        except FileNotFoundError:
+            continue
+        with key:
+            index = 0
+            while True:
+                try:
+                    name, value, value_type = winreg.EnumValue(key, index)
+                except OSError:
+                    break
+                values[f"{subkey}\\{name}"] = f"{value_type}:{value!r}"
+                index += 1
+    return values
+
+
+def crontab(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    try:
+        text = run_text(["crontab", "-l"], env=env, timeout=30)
+    except (OSError, RuntimeError):
+        return {}
+    return {line: "line" for line in text.splitlines() if line.strip()}
+
+
+@dataclass(frozen=True)
+class RealProfile:
+    """The real profile's install-relevant locations, captured before isolation."""
+
+    home: Path
+    daemon_registry: Path
+    environment: dict[str, str]
+
+    @classmethod
+    def detect(cls, environ: Mapping[str, str] | None = None) -> RealProfile:
+        environ = dict(os.environ if environ is None else environ)
+        home = Path.home()
+        if sys.platform == "win32":
+            local = Path(environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+            registry = local / "copilot-extensions" / "daemon-instances"
+        else:
+            registry = home / ".local" / "state" / "copilot-extensions" / "daemon-instances"
+        return cls(home=home, daemon_registry=registry, environment=environ)
+
+    def providers(self) -> dict[str, Provider]:
+        home = self.home
+        providers: dict[str, Provider] = {
+            "home": lambda: top_level_entries(home),
+            "copilot-extensions": lambda: tree_entries(home / ".copilot-extensions"),
+            "local-bin": lambda: tree_entries(home / ".local" / "bin"),
+            "daemon-registry": lambda: tree_entries(self.daemon_registry),
+        }
+        if sys.platform == "win32":
+            providers["scheduled-tasks"] = lambda: scheduled_tasks(self.environment)
+            providers["hkcu-run"] = lambda: registry_values((
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+            ))
+            providers["hkcu-environment"] = lambda: registry_values(("Environment",))
+        else:
+            providers["crontab"] = lambda: crontab(self.environment)
+            providers["systemd-user"] = lambda: tree_entries(home / ".config" / "systemd" / "user")
+            providers["autostart"] = lambda: tree_entries(home / ".config" / "autostart")
+        return providers
+
+
+def snapshot(providers: Mapping[str, Provider]) -> tuple[Snapshot, list[str]]:
+    result: Snapshot = {}
+    errors: list[str] = []
+    for name, provider in providers.items():
+        try:
+            result[name] = provider()
+        except Exception as error:  # a surface that cannot be read is reported, never assumed clean
+            errors.append(f"{name}: {type(error).__name__}: {error}")
+    return result, errors
+
+
+def diff(before: Snapshot, after: Snapshot) -> list[Change]:
+    changes: list[Change] = []
+    for surface in sorted(set(before) | set(after)):
+        old, new = before.get(surface), after.get(surface)
+        if old is None or new is None:
+            continue  # unreadable on one side; reported as an error by snapshot()
+        for key in sorted(set(old) | set(new)):
+            if key not in old:
+                changes.append(Change(surface, key, "added", new[key]))
+            elif key not in new:
+                changes.append(Change(surface, key, "removed", old[key]))
+            elif old[key] != new[key]:
+                changes.append(Change(surface, key, "changed", new[key]))
+    return changes
+
+
+def _mentions(text: str, needles: Iterable[str]) -> bool:
+    folded = text.casefold() if sys.platform == "win32" else text
+    return any(needle and needle in folded for needle in needles)
+
+
+def root_needles(root: Path) -> tuple[str, ...]:
+    raw = str(root)
+    forms = {raw, raw.replace("\\", "/"), raw.replace("\\", "\\\\"), json.dumps(raw)[1:-1]}
+    return tuple(sorted(form.casefold() if sys.platform == "win32" else form for form in forms))
+
+
+def evaluate(
+    changes: list[Change], *, allow: Iterable[str], isolation_root: Path,
+    read_file: Callable[[Change], str | None] | None = None,
+) -> GuardResult:
+    """Every change fails unless allowlisted; allowlisted ones still fail when attributed to the run."""
+    patterns = tuple(allow)
+    needles = root_needles(isolation_root)
+    result = GuardResult()
+    for change in changes:
+        if not any(fnmatch.fnmatchcase(change.label, pattern) for pattern in patterns):
+            result.violations.append(change)
+            continue
+        content = change.value
+        if read_file is not None and change.kind != "removed":
+            content += "\n" + (read_file(change) or "")
+        (result.violations if _mentions(content, needles) else result.tolerated).append(change)
+    return result
+
+
+def file_reader(profile: RealProfile) -> Callable[[Change], str | None]:
+    roots = {
+        "copilot-extensions": profile.home / ".copilot-extensions",
+        "local-bin": profile.home / ".local" / "bin",
+        "daemon-registry": profile.daemon_registry,
+        "systemd-user": profile.home / ".config" / "systemd" / "user",
+        "autostart": profile.home / ".config" / "autostart",
+    }
+
+    def read(change: Change) -> str | None:
+        root = roots.get(change.surface)
+        if root is None or change.key.endswith("/"):
+            return None
+        try:
+            with open(root / change.key, "rb") as handle:
+                return handle.read(_CONTENT_LIMIT).decode("utf-8", "replace")
+        except OSError:
+            return None
+
+    return read
+
+
+class IsolationGuard:
+    """Snapshot the real profile before a run and judge it afterwards."""
+
+    def __init__(self, profile: RealProfile, *, providers: Mapping[str, Provider] | None = None) -> None:
+        self.profile = profile
+        self.providers = dict(providers if providers is not None else profile.providers())
+        self.before: Snapshot = {}
+        self.errors: list[str] = []
+
+    def start(self) -> None:
+        self.before, self.errors = snapshot(self.providers)
+
+    def finish(
+        self, *, allow: Iterable[str], isolation_root: Path,
+        read_file: Callable[[Change], str | None] | None = None,
+    ) -> GuardResult:
+        after, errors = snapshot(self.providers)
+        result = evaluate(
+            diff(self.before, after), allow=allow, isolation_root=isolation_root,
+            read_file=read_file,
+        )
+        result.errors.extend(self.errors + errors)
+        return result
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state != "Z"
+
+
+def port_open(port: int, host: str = "127.0.0.1", timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def processes_mentioning(root: Path, *, env: Mapping[str, str] | None = None) -> list[str]:
+    """Live processes whose command line or executable names ``root``, as ``pid:name`` entries."""
+    if sys.platform == "win32":
+        script = (
+            "$ErrorActionPreference='Stop';$r=$env:FOOTPRINT_CONFORMANCE_ROOT;"
+            "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ("
+            "($_.CommandLine -and $_.CommandLine.IndexOf($r, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or "
+            "($_.ExecutablePath -and $_.ExecutablePath.IndexOf($r, [StringComparison]::OrdinalIgnoreCase) -ge 0)) } | "
+            "ForEach-Object { '{0}:{1}' -f $_.ProcessId, $_.Name }"
+        )
+        scan_env = dict(os.environ if env is None else env)
+        scan_env["FOOTPRINT_CONFORMANCE_ROOT"] = str(root)
+        text = run_text(
+            [_powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=scan_env, timeout=180,
+        )
+        return [item for item in text.split() if item]
+    needle = str(root).encode()
+    found: list[str] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            command = (entry / "cmdline").read_bytes()
+            name = (entry / "comm").read_text().strip()
+        except OSError:
+            continue
+        try:
+            command += b"\0" + os.fsencode(os.readlink(entry / "exe"))
+        except OSError:
+            pass
+        if needle in command:
+            found.append(f"{entry.name}:{name}")
+    return found
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """One lifecycle endpoint published by a routing/marker file."""
+
+    source: str
+    pid: int | None
+    port: int | None
+    version: str | None = None
+
+
+def _integer(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def read_endpoint(path: Path) -> Endpoint | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    entry = data.get("active", data) if isinstance(data, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    version = entry.get("version")
+    port = _integer(entry.get("port"))
+    address = entry.get("endpoint")
+    if port is None and isinstance(address, str) and entry.get("transport", "tcp") == "tcp":
+        text = address.rpartition(":")[2]
+        port = _integer(int(text)) if text.isdigit() else None
+    return Endpoint(str(path), _integer(entry.get("pid")), port, str(version) if version else None)
+
+
+Identity = tuple[int | None, int | None]
+
+
+def live_services(
+    paths: Iterable[Path], ports: Iterable[int], *,
+    alive: Callable[[int], bool] = pid_alive, listening: Callable[[int], bool] = port_open,
+) -> dict[str, Identity]:
+    """Live service identities: published routes whose pid is alive, plus open global ports."""
+    found: dict[str, Identity] = {}
+    for path in paths:
+        endpoint = read_endpoint(path)
+        if endpoint is not None and endpoint.pid is not None and alive(endpoint.pid):
+            found[endpoint.source] = (endpoint.pid, endpoint.port)
+    for port in ports:
+        if listening(port):
+            found[f"port:{port}"] = (None, port)
+    return found
+
+
+def service_problems(before: Mapping[str, Identity], after: Mapping[str, Identity]) -> list[str]:
+    """Every service live before the run must survive it with the same identity."""
+    problems: list[str] = []
+    for key, identity in sorted(before.items()):
+        now = after.get(key)
+        if now is None:
+            problems.append(f"{key}: pre-existing service {list(identity)} disappeared")
+        elif tuple(now) != tuple(identity):
+            problems.append(f"{key}: pre-existing service changed {list(identity)} -> {list(now)}")
+    return problems
+
+
+def owned_pids(entries: Iterable[str]) -> set[int]:
+    return {int(entry.split(":", 1)[0]) for entry in entries if entry.split(":", 1)[0].isdigit()}
+
+
+def private_endpoint_problems(
+    endpoints: Iterable[Endpoint], *, preexisting: Mapping[str, Identity],
+    global_ports: Iterable[int] = (), owned: set[int] | None = None,
+) -> list[str]:
+    """Prove fixture endpoints are new, fixture-owned and off every shared global port."""
+    taken_pids = {pid for pid, _ in preexisting.values() if pid is not None}
+    taken_ports = {port for _, port in preexisting.values() if port is not None}
+    shared = set(global_ports)
+    problems: list[str] = []
+    for endpoint in endpoints:
+        label = endpoint.source
+        if endpoint.pid is None:
+            problems.append(f"{label}: publishes no process identity")
+            continue
+        if endpoint.pid in taken_pids:
+            problems.append(f"{label}: routes to pre-existing service pid {endpoint.pid}")
+        if endpoint.port is not None and endpoint.port in taken_ports:
+            problems.append(f"{label}: routes to pre-existing service port {endpoint.port}")
+        if endpoint.port is not None and endpoint.port in shared:
+            problems.append(f"{label}: routes to shared global port {endpoint.port}")
+        if owned is not None and endpoint.pid not in owned:
+            problems.append(f"{label}: pid {endpoint.pid} is not a fixture-rooted process")
+    return problems
+
+
+def disposable_host(environ: Mapping[str, str], explicit: bool = False) -> bool:
+    """An explicit operator flag, or a GitHub-hosted runner discarded after the job."""
+    return explicit or (
+        environ.get("GITHUB_ACTIONS") == "true"
+        and environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    )
+
+
+def wait_until(predicate: Callable[[], bool], *, timeout: float, interval: float = 0.5) -> bool:
+    end = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(interval)

@@ -1,0 +1,122 @@
+# Footprint conformance
+
+`tools/footprint_conformance.py` proves, per application, that the
+Manager-owned application footprint ("new footprint") installs, runs and
+retires cleanly without touching anything outside its isolated profile. It
+reuses the existing owners rather than a parallel engine:
+
+- composition: `tools/bootstrap_manager_release.py --frozen-seeds` (the
+  promotion producer), run from a private shared clone;
+- install/activation: `worktree_manager.application_footprints.plan`/`install`;
+- profile isolation: `tools/plugin_test_environment.isolated_environment`;
+- daemon custody: `agent_procutil.daemon_instances.daemon_test_lifecycle`.
+
+## Lanes and policy
+
+The harness is a specialized multi-process integration suite. It is **never** a
+required check and never a promotion or publication prerequisite: required
+pull-request and promotion testing stay unit-only (CONTRIBUTING.md, "Test
+Portfolio Discipline"). `.github/workflows/footprint-conformance.yml` runs it
+in two non-blocking lanes:
+
+| Lane | Trigger | Applications | Bytes under test |
+|------|---------|--------------|------------------|
+| T1a | `pull_request` to `dev`, path-filtered | those whose sources changed (at most 4; the rest are listed as truncated in the run summary) | the PR head, composed as a frozen candidate |
+| T1b | daily `schedule` and `workflow_dispatch` | the full roster (or the dispatched `apps`) | Main's exact promoted `apps/` bytes, or a dispatched `ref` |
+
+`select` maps changed paths to applications through each
+`application-source.json` and the `apps/` projections. Changes only under shared
+tooling (`libs/`, `tools/`, `install/`, ...) fall back to `worktree-manager`.
+Each OS has its own job with a static hosted runner label (dynamic `runs-on`
+is not allowed by `tools/check-trusted-ci.py`); the application is the matrix
+axis, so every application runs independently with its own deadline and
+uploads its own receipt and logs.
+
+In Main mode the harness driver comes from the checked-out workflow commit,
+while the composed bytes come from the single source commit recorded by every
+`apps/<app>/runtime-source.json` on `origin/main`, produced with
+`--published-applications`. A disagreement between applications fails the run.
+
+## Steps and verdict
+
+`baseline -> survey -> produce -> plan -> stage -> gate -> activate ->
+private-endpoint -> health -> repeat -> commands -> stop -> cleanup ->
+residual -> service-survival -> isolation-guard`.
+
+- `produce` composes the selected applications plus their first-party
+  application dependencies (required dependencies, requested extras and
+  `application-sources` associations), so a subset run never lets registry
+  resolution substitute an unrelated distribution with the same name.
+- `stage` must leave a prepared slot without selecting it; `activate` must
+  select exactly the planned version.
+- `health` reads the fixture's own endpoint (and holds a real consumer
+  subscription on the Manager so its idle linger cannot end it mid-run).
+- `repeat` runs activation again and requires the same service process to be
+  reused, with no new fixture processes left behind.
+- `commands` runs every declared command with `--help` (exit 0, non-empty
+  output) and then with a unique probe argument that must be echoed back,
+  proving arguments survive the launcher.
+- `stop` releases the `daemon_test_lifecycle` lease; `cleanup` requires every
+  cleanup receipt to be `settled`; `residual` requires no tracked process,
+  listener or fixture-rooted process to remain.
+
+After the first failure, later steps are skipped except the always-run
+`stop`, `cleanup`, `residual`, `service-survival` and `isolation-guard`. The
+receipt (`<work-root>/receipt.json`, schema
+`copilot-extensions.footprint-conformance`) records every step's status,
+detail and duration. Exit codes: `0` passed, `1` failed, `2` incomplete (a
+step was refused; never reported as passed).
+
+## Isolation design
+
+Redirecting profile roots does not isolate lifecycle IPC: a start or stop can
+reach an existing service through a global endpoint. The harness therefore
+layers four protections.
+
+1. **Real-profile guard.** Before anything runs it snapshots the real profile:
+   the home directory's top-level entries, `~/.copilot-extensions`,
+   `~/.local/bin` launchers and the per-user daemon-instance registry; on
+   Windows also Scheduled Tasks and the HKCU `Run`, `RunOnce` and `Environment`
+   keys; elsewhere the user crontab, systemd user units and autostart entries.
+   Afterwards any difference fails the run, and a tolerated difference still
+   fails when it names the run's work root. An unreadable surface is an error,
+   never treated as clean.
+2. **Fixture-private routing.** Inherited routing overrides
+   (`WORKTREE_MANAGER_ROOT`, `AGENT_DISPATCH_*`, ...) are removed. For
+   applications with proved root-relative routing (`worktree-manager`,
+   `agent-worktrees`, `agent-dispatch-service`), `private-endpoint` requires the
+   published endpoint to be owned by a fixture process, not a pre-existing
+   service and not a known global port.
+3. **Service survival.** `survey` records the identity (pid, port, version) of
+   every pre-existing install's endpoint and global port; `service-survival`
+   requires each to be unchanged afterwards.
+4. **Refusal.** An application that declares a service but has no proved
+   private routing is refused at `gate` (`lifecycle skipped: no private
+   routing`, verdict incomplete) unless the host is disposable: a GitHub-hosted
+   runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`) or an
+   explicit `--disposable-host` for a container or throwaway VM. Command-only
+   applications need no routing.
+
+## Local use
+
+```powershell
+python tools/footprint_conformance.py run --app worktree-manager --work-root <new-empty-dir> --tolerate-active-profile
+python tools/footprint_conformance.py run --app agent-worktrees --footprint <prepared-footprint> --work-root <new-empty-dir>
+python tools/footprint_conformance.py run --app budget-guidance --main --work-root <new-empty-dir>
+python tools/footprint_conformance.py select --changed-paths-file changed.txt
+```
+
+- `--commit` (default `HEAD`) composes a candidate; `--main` composes Main's
+  promoted bytes; `--footprint` reuses an already prepared footprint and skips
+  composition.
+- `--work-root` must be new or empty; everything the run writes stays there.
+  It is removed after a passing run unless `--keep` is given.
+- `--tolerate-active-profile` ignores ordinary activity from other sessions on
+  a developer profile (worktree state, logs, update state, daemon registries).
+  Such changes still fail the run if they name its work root. Add narrower
+  exceptions with `--guard-allow <glob>`.
+- `--cold-cache` uses a private uv cache, `--timeout` bounds the whole run
+  (default 2400 s).
+
+Run it on a developer machine only for applications with private routing or
+command-only applications; anything else is refused by design.

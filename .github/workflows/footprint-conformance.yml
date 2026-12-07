@@ -1,0 +1,214 @@
+# Per-application conformance of the Manager-owned application footprints:
+# stage -> activate -> health -> idempotent repeat -> commands -> stop ->
+# settled cleanup -> no residuals, with a real-profile isolation guard and
+# pre-existing service survival check. Lanes, isolation design and local
+# usage: tools/footprint_conformance.md.
+#
+# NON-REQUIRED and never a promotion or publication prerequisite: required
+# pull-request and promotion testing stay unit-only (CONTRIBUTING.md "Test
+# Portfolio Discipline"). Pull requests run only the applications whose
+# sources changed (path-gated specialized suite). The daily schedule and a
+# manual dispatch without `ref` run the full roster against Main's exact
+# promoted apps/ bytes; a dispatch with `ref` runs that candidate instead.
+name: Footprint conformance
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/footprint-conformance.yml
+      - tools/footprint_conformance.py
+      - tools/footprint_conformance_guard.py
+      - tools/test_footprint_conformance.py
+      - tools/application_footprint.py
+      - tools/bootstrap_manager_release.py
+      - tools/runtime_application_project.py
+      - tools/plugin_test_environment.py
+      - install/**
+      - libs/**
+      - plugins/**
+      - services/**
+      - worktree-manager/**
+      - fleet-manager/**
+      - "!**/*.md"
+      - "!**/tests/**"
+  schedule:
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: >-
+          Candidate branch/ref/SHA to compose and test. Empty tests Main's
+          exact promoted apps/ bytes.
+        required: false
+        type: string
+        default: ""
+      apps:
+        description: Space-separated application names. Empty runs the full roster.
+        required: false
+        type: string
+        default: ""
+      os:
+        description: Runner families to use.
+        required: false
+        type: choice
+        options: [both, windows, linux]
+        default: both
+
+concurrency:
+  group: footprint-conformance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select applications
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      mode: ${{ steps.source.outputs.mode }}
+      apps_json: ${{ steps.select.outputs.apps_json }}
+      windows: ${{ steps.select.outputs.windows }}
+      linux: ${{ steps.select.outputs.linux }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Pin the exact source and composition mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = pull_request ] || [ -n "$INPUT_REF" ]; then
+            echo "mode=candidate" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=main" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - id: select
+        name: Map changes or inputs to applications
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_APPS: ${{ inputs.apps }}
+          INPUT_OS: ${{ inputs.os }}
+        run: |
+          set -euf
+          args=()
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git diff --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths.txt"
+            args+=(--changed-paths-file "$RUNNER_TEMP/changed-paths.txt")
+          elif [ -n "$INPUT_APPS" ]; then
+            for app in $INPUT_APPS; do args+=(--app "$app"); done
+            args+=(--limit 0)
+          else
+            args+=(--all)
+          fi
+          case "${INPUT_OS:-both}" in
+            windows|linux) args+=(--os "$INPUT_OS") ;;
+          esac
+          python tools/footprint_conformance.py select "${args[@]}" --github-output "$GITHUB_OUTPUT" > "$RUNNER_TEMP/selection.json"
+          {
+            echo '### Footprint conformance selection (non-required)'
+            echo '```json'
+            cat "$RUNNER_TEMP/selection.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  self-test:
+    name: Harness self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+      - name: Install test tooling
+        run: python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" packaging pyyaml
+      - name: Guard, selection and verdict logic
+        run: python -m pytest -q tools/test_footprint_conformance.py
+
+  conformance-windows:
+    name: Conformance (Windows) - ${{ matrix.app }}
+    needs: select
+    if: needs.select.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        app: ${{ fromJSON(needs.select.outputs.apps_json) }}
+    env:
+      PYTHONUTF8: "1"
+    steps: &conformance-steps
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+      - name: Install harness tooling
+        run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml
+      - name: Run conformance
+        shell: bash
+        env:
+          APP: ${{ matrix.app }}
+          MODE: ${{ needs.select.outputs.mode }}
+        run: |
+          mode=(--commit "$(git rev-parse HEAD)")
+          if [ "$MODE" = main ]; then mode=(--main); fi
+          python tools/footprint_conformance.py run --app "$APP" "${mode[@]}" --work-root "$RUNNER_TEMP/fc"
+      - name: Upload receipt and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: footprint-conformance-${{ runner.os }}-${{ matrix.app }}
+          path: |
+            ${{ runner.temp }}/fc/receipt.json
+            ${{ runner.temp }}/fc/logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  conformance-linux:
+    name: Conformance (Linux) - ${{ matrix.app }}
+    needs: select
+    if: needs.select.outputs.linux == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        app: ${{ fromJSON(needs.select.outputs.apps_json) }}
+    env:
+      PYTHONUTF8: "1"
+    steps: *conformance-steps
