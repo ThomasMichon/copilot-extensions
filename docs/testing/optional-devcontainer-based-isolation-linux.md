@@ -40,8 +40,8 @@ unverified executable `.pth`, without running hooks against an incomplete
 closure. Do not remove these controls or change supported startup-hook
 semantics to fit a smaller test budget.
 
-`tools/run_tests_in_devcontainer.py` is an opt-in wrapper around the turn-key
-runner above that additionally runs it inside a hardened, ephemeral
+`tools/run_tests_in_devcontainer.py` is an opt-in wrapper around the
+[turn-key runner](the-turn-key-runner.md) that additionally runs it inside a hardened, ephemeral
 devcontainer (`.devcontainer/test-isolation/devcontainer.json`, a named alternate config -- never the canonical `.devcontainer/devcontainer.json` root path, which would let a direct "Reopen in Container" pick up an empty, wrapper-only workspace by accident) -- a real OS-level
 filesystem/privilege boundary on top of (not instead of) the turn-key
 runner's own process-level containment. **Networking is now part of that
@@ -274,7 +274,8 @@ per-run budget: run `tools/run-standalone-tests.py worktree-manager` once with
 `PYTEST_ADDOPTS='-k "production_picker"'` and once with
 `PYTEST_ADDOPTS='-k "not production_picker"'`. Account for both test/skip totals;
 neither selector alone is a full-suite pass. Keep the dedicated viewport timing
-lane isolated as described above.
+lane isolated as described in
+[the turn-key runner](the-turn-key-runner.md#shell-first-update-real-local-git-acceptance).
 
 A second exception, for a different reason: the container itself enforces
 FIXED, lower outer resource ceilings (`--memory=14g`, `--pids-limit=512`,
