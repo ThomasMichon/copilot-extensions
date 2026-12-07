@@ -46,7 +46,9 @@ residual -> service-survival -> isolation-guard`.
 - `produce` composes the selected applications plus their first-party
   application dependencies (required dependencies, requested extras and
   `application-sources` associations), so a subset run never lets registry
-  resolution substitute an unrelated distribution with the same name.
+  resolution substitute an unrelated distribution with the same name. The
+  roster and closure are read from the private clone of the resolved commit,
+  not the caller's working tree.
 - `plan` projects the prepared footprint onto the selected applications and
   their declared IPC dependencies. Dependencies composed only for resolution
   are not installed: some applications share one install root by design, and
@@ -66,7 +68,8 @@ residual -> service-survival -> isolation-guard`.
   never as a fall-through to their default action.
 - `stop` releases the `daemon_test_lifecycle` lease; `cleanup` requires every
   cleanup receipt to be `settled`; `residual` requires no tracked process,
-  listener or fixture-rooted process to remain.
+  listener or fixture-rooted process to remain. Leftovers are reported, never
+  signalled: a command-line match is not proof of ownership.
 
 After the first failure, later steps are skipped except the always-run
 `stop`, `cleanup`, `residual`, `service-survival` and `isolation-guard`. The

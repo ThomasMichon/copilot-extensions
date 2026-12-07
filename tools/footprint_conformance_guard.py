@@ -59,16 +59,18 @@ class GuardResult:
 
 
 def tree_entries(root: Path) -> dict[str, str]:
-    """Files fingerprinted by size and mtime; directories by presence only."""
+    """Files fingerprinted by size and mtime; directories by presence only.
+
+    Only an absent root or an entry removed while walking is skipped; any other read
+    failure propagates so the snapshot records the surface as unreadable.
+    """
     entries: dict[str, str] = {}
-    if not root.is_dir():
-        return entries
     pending = [root]
     while pending:
         directory = pending.pop()
         try:
             iterator = os.scandir(directory)
-        except OSError:
+        except FileNotFoundError:
             continue
         with iterator:
             for entry in iterator:
@@ -81,7 +83,7 @@ def tree_entries(root: Path) -> dict[str, str]:
                     else:
                         info = entry.stat(follow_symlinks=False)
                         entries[key] = f"{info.st_size}:{info.st_mtime_ns}"
-                except OSError:
+                except FileNotFoundError:
                     continue
     return entries
 
@@ -89,7 +91,7 @@ def tree_entries(root: Path) -> dict[str, str]:
 def top_level_entries(root: Path) -> dict[str, str]:
     try:
         return {entry.name: "dir" if entry.is_dir() else "file" for entry in os.scandir(root)}
-    except OSError:
+    except FileNotFoundError:
         return {}
 
 
@@ -148,10 +150,18 @@ def registry_values(subkeys: Iterable[str]) -> dict[str, str]:
 
 def crontab(env: Mapping[str, str] | None = None) -> dict[str, str]:
     try:
-        text = run_text(["crontab", "-l"], env=env, timeout=30)
-    except (OSError, RuntimeError):
-        return {}
-    return {line: "line" for line in text.splitlines() if line.strip()}
+        result = subprocess.run(
+            ["crontab", "-l"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, creationflags=NO_WINDOW, env=dict(env) if env is not None else None,
+            stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        return {}  # without the crontab tool no user crontab can be installed
+    if result.returncode != 0:
+        if "no crontab for" in result.stderr.lower():
+            return {}
+        raise RuntimeError(f"crontab -l exited {result.returncode}: {result.stderr[-400:]}")
+    return {line: "line" for line in result.stdout.splitlines() if line.strip()}
 
 
 @dataclass(frozen=True)
@@ -409,11 +419,14 @@ def live_services(
     paths: Iterable[Path], ports: Iterable[int], *,
     alive: Callable[[int], bool] = pid_alive, listening: Callable[[int], bool] = port_open,
 ) -> dict[str, Identity]:
-    """Live service identities: published routes whose pid is alive, plus open global ports."""
+    """Live service identities: published routes whose pid is alive and, for a TCP route, whose
+    port still listens, plus open global ports."""
     found: dict[str, Identity] = {}
     for path in paths:
         endpoint = read_endpoint(path)
-        if endpoint is not None and endpoint.pid is not None and alive(endpoint.pid):
+        if endpoint is None or endpoint.pid is None or not alive(endpoint.pid):
+            continue
+        if endpoint.port is None or listening(endpoint.port):
             found[endpoint.source] = (endpoint.pid, endpoint.port)
     for port in ports:
         if listening(port):

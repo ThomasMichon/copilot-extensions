@@ -25,6 +25,7 @@ on:
       - tools/bootstrap_manager_release.py
       - tools/runtime_application_project.py
       - tools/plugin_test_environment.py
+      - apps/**
       - install/**
       - libs/**
       - plugins/**

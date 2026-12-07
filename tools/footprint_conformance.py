@@ -20,7 +20,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -254,19 +253,24 @@ def resolve_seeds(tree: Path, apps: Sequence[str], *, main_mode: bool, commit: s
     return Seeds(candidate, origin_main, git(tree, "merge-base", candidate, origin_dev), origin_dev, False)
 
 
-def produce(
-    tree: Path, work: Path, components: Sequence[str], seeds: Seeds, *,
-    deadline: float, cold_cache: bool, environ: Mapping[str, str],
-) -> Path:
-    """Compose the frozen candidate through the promotion producer, from a private clone."""
-    from agent_procutil.owned_process import run_owned
-
+def checkout(tree: Path, work: Path, seeds: Seeds) -> Path:
+    """A private clone of the resolved source; nothing else reads the mutable working tree."""
     clone = work / "src"
     git(None, "clone", "--quiet", "--shared", "--no-checkout", str(tree), str(clone), timeout=900)
     git(clone, "update-ref", "refs/remotes/origin/main", seeds.main)
     git(clone, "update-ref", "refs/remotes/origin/dev", seeds.origin_dev)
     git(clone, "checkout", "--quiet", "--detach", seeds.commit, timeout=900)
     git(clone, "remote", "set-url", "origin", f"https://github.com/{REPOSITORY}.git")
+    return clone
+
+
+def produce(
+    clone: Path, work: Path, components: Sequence[str], seeds: Seeds, *,
+    deadline: float, cold_cache: bool, environ: Mapping[str, str],
+) -> Path:
+    """Compose the frozen candidate through the promotion producer, from the private clone."""
+    from agent_procutil.owned_process import run_owned
+
     temporary = work / "tmp"
     temporary.mkdir(parents=True, exist_ok=True)
     env = dict(environ)
@@ -491,14 +495,18 @@ class Conformance:
         if self.footprint is not None:
             raise NotApplicable(f"reusing prepared footprint {self.footprint}")
         tree = Path(self.args.tree or REPO).absolute()
-        sources = discover(tree)
+        self.seeds = resolve_seeds(tree, self.apps, main_mode=self.args.main, commit=self.args.commit)
+        clone = checkout(tree, self.work, self.seeds)
+        sources = discover(clone)
         unknown = [app for app in self.apps if app not in sources]
         if unknown:
-            raise ValueError(f"unknown applications for {tree}: {unknown}")
-        composed = application_closure(tree, self.apps, sources)
-        self.seeds = resolve_seeds(tree, composed, main_mode=self.args.main, commit=self.args.commit)
+            raise ValueError(f"unknown applications at {self.seeds.commit}: {unknown}")
+        composed = application_closure(clone, self.apps, sources)
+        if self.args.main and composed != self.apps:
+            # Every composed dependency must be promoted from the same exact source commit.
+            resolve_seeds(tree, composed, main_mode=True, commit=None)
         self.footprint = produce(
-            tree, self.work, [sources[app].component for app in composed], self.seeds,
+            clone, self.work, [sources[app].component for app in composed], self.seeds,
             deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
         )
         seeds = self.seeds
@@ -713,14 +721,8 @@ class Conformance:
 
         if guard.wait_until(clear, timeout=60, interval=2):
             return "no residual processes, listeners or fixture-rooted processes"
-        reaped = []
-        for pid in sorted(_pids(state["rooted"], self.own)):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                reaped.append(pid)
-            except OSError:
-                pass
-        raise AssertionError(f"residual after stop: {state}; reaped fixture pids {reaped}")
+        # Reported, never signalled: a command-line match or a recorded pid does not prove ownership.
+        raise AssertionError(f"residual after stop: {state}")
 
     def service_survival(self) -> str:
         if self.before is None:

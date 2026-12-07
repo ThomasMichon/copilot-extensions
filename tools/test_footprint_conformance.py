@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -172,7 +174,7 @@ def test_gate_refuses_unrouted_lifecycle_unless_the_host_is_disposable() -> None
     assert guard.disposable_host({}, explicit=True)
 
 
-def test_preexisting_services_must_survive_with_their_identity() -> None:
+def test_preexisting_services_must_survive_with_their_identity(tmp_path: Path) -> None:
     before = {"a.json": (10, 5000), "port:9847": (None, 9847), "b.json": (11, None)}
     after = {"a.json": (12, 5000), "port:9847": (None, 9847)}
 
@@ -183,6 +185,89 @@ def test_preexisting_services_must_survive_with_their_identity() -> None:
     assert guard.live_services(
         [], [9847, 9848], listening=lambda port: port == 9847,
     ) == {"port:9847": (None, 9847)}
+    routes = {name: tmp_path / f"{name}.json" for name in ("up", "lost", "pipe")}
+    routes["up"].write_text(json.dumps({"pid": 30, "port": 7000}), encoding="utf-8")
+    routes["lost"].write_text(json.dumps({"pid": 31, "port": 7001}), encoding="utf-8")
+    routes["pipe"].write_text(json.dumps({"pid": 32}), encoding="utf-8")
+    assert guard.live_services(
+        routes.values(), [], alive=lambda pid: True, listening=lambda port: port == 7000,
+    ) == {str(routes["up"]): (30, 7000), str(routes["pipe"]): (32, None)}
+
+
+def test_unreadable_profile_surfaces_are_errors_but_absent_ones_are_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert guard.tree_entries(tmp_path / "absent") == {}
+    assert guard.top_level_entries(tmp_path / "absent") == {}
+    (tmp_path / "locked").mkdir()
+    scandir = os.scandir
+
+    def guarded(path: str | os.PathLike[str]) -> object:
+        if Path(str(path)).name == "locked":
+            raise PermissionError(13, "denied", str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guarded)
+    _, errors = guard.snapshot({
+        "tree": lambda: guard.tree_entries(tmp_path),
+        "home": lambda: guard.top_level_entries(tmp_path / "locked"),
+    })
+    assert [error.split(":", 2)[:2] for error in errors] == [["tree", " PermissionError"], ["home", " PermissionError"]]
+
+    def crontab(code: int, stderr: str = "") -> dict[str, str]:
+        result = SimpleNamespace(returncode=code, stdout="0 * * * * job\n", stderr=stderr)
+        monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: result)
+        return guard.crontab()
+
+    assert crontab(0) == {"0 * * * * job": "line"}
+    assert crontab(1, "no crontab for runner\n") == {}
+    with pytest.raises(RuntimeError, match="Permission denied"):
+        crontab(1, "crontab: Permission denied\n")
+
+
+def test_residual_processes_are_reported_never_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
+    signalled: list[int] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: signalled.append(pid))
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(guard, "port_open", lambda port: False)
+    monkeypatch.setattr(guard, "wait_until", lambda predicate, **_: predicate())
+    run = SimpleNamespace(
+        lifecycle=object(), pids={"svc": {4242}}, listeners=set(), own={1},
+        _scan=lambda: ["4343:unrelated process that names the fixture root"],
+    )
+
+    with pytest.raises(AssertionError, match="residual after stop"):
+        conformance.Conformance.residual(run)  # type: ignore[arg-type]
+    assert signalled == []
+
+
+def test_applications_are_discovered_from_the_resolved_source_not_the_working_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()  # the working tree no longer declares the application
+    clone = tmp_path / "work" / "src"
+    (clone / "plugins" / "agent-x").mkdir(parents=True)
+    (clone / "plugins" / "agent-x" / "application-source.json").write_text(
+        json.dumps({"schema": roster.SOURCE_SCHEMA, "name": "agent-x"}), encoding="utf-8",
+    )
+    seeds = conformance.Seeds("c" * 40, "a" * 40, "b" * 40, "d" * 40, False)
+    produced: dict[str, object] = {}
+
+    def produce(source: Path, work: Path, components: list[str], resolved: object, **_: object) -> Path:
+        produced.update(source=source, components=list(components))
+        return tmp_path / "footprint"
+
+    monkeypatch.setattr(conformance, "resolve_seeds", lambda *args, **kwargs: seeds)
+    monkeypatch.setattr(conformance, "checkout", lambda *args: clone)
+    monkeypatch.setattr(conformance, "produce", produce)
+    run = SimpleNamespace(
+        footprint=None, apps=["agent-x"], work=tmp_path / "work", deadline=0.0, real_env={},
+        args=SimpleNamespace(tree=str(tree), main=False, commit=None, cold_cache=False),
+    )
+
+    conformance.Conformance.produce(run)  # type: ignore[arg-type]
+    assert produced == {"source": clone, "components": ["agent-x"]}
 
 
 def test_fixture_endpoints_must_be_new_owned_and_off_global_ports() -> None:
