@@ -494,7 +494,7 @@ def ci_requires_source_ast_guards(
         return True
     relevant = [
         path for path in paths
-        if path != "tools/promotion-unit-manifest.json" and not (
+        if not (
             path.startswith(_PACKET)
             and re.fullmatch(r"[^/\\]+\.py", path.removeprefix(_PACKET))
         )

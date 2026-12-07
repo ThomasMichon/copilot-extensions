@@ -272,7 +272,13 @@ class _SessionMonitoringMixin:
             )
             if plan.disposition in (HostDisposition.REAP_STOPPED,
                                     HostDisposition.FORCE_REAP):
-                if self._reap_unless_busy(rec, plan.reason):
+                # REAP_STOPPED is a child-liveness verdict, which reads an
+                # unqueryable process as stopped: a hosted launch then needs
+                # positive exit evidence. FORCE_REAP is the age bound's policy.
+                if self._reap_unless_busy(
+                    rec, plan.reason,
+                    require_exit=plan.disposition is not HostDisposition.FORCE_REAP,
+                ):
                     reaped += 1
         return reaped
 

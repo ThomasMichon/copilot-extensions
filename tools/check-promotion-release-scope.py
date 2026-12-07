@@ -9,7 +9,6 @@ or when an adopter page links into a path Main does not release.
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import subprocess
 import sys
@@ -21,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import promotion_release_scope as scope_io  # noqa: E402
+from promotion_commit_units import selected_test_files  # noqa: E402
 
 
 def _docs() -> Any:
@@ -60,11 +60,9 @@ def problems(root: Path, tracked: list[str], pages: tuple[str, ...]) -> list[str
     if scope is None:
         return [f"{scope_io.POLICY_PATH} is missing"]
     found = [f"unclassified top-level entry: {entry}" for entry in scope.unclassified(tracked)]
-    manifest = json.loads((root / "tools/promotion-unit-manifest.json").read_text(encoding="utf-8"))
-    names = [*manifest["sources"], *manifest["coverage_targets"],
-             *(group[0] for group in manifest["node_groups"])]
+    # The unit run refuses any other file it reads that is not released.
     found += [f"promotion unit source is not released to Main: {name}"
-              for name in names if not scope.released(name)]
+              for name in selected_test_files(root) if not scope.released(name)]
     return found + unreleased_links(root, scope, pages)
 
 

@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
 
 import pytest
 
-from promotion_unit_contract import UnitEvidenceError, verify_sources
+from promotion_unit_contract import BUILD_SOURCE_DATA, UnitEvidenceError, verify_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,8 +32,7 @@ def test_fresh_checkout_keeps_admitted_powershell_payload_bytes(
             creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW")) if os.name == "nt" else 0,
         )
 
-    manifest = json.loads((ROOT / "tools/promotion-unit-manifest.json").read_bytes())
-    payloads: list[str] = [name for name in manifest["sources"] if name.endswith(".ps1")]
+    payloads: list[str] = [name for name in sorted(BUILD_SOURCE_DATA) if name.endswith(".ps1")]
     assert payloads
     admitted_payloads = tuple(payloads)
     # These copies exist in a composed release but not in the development checkout.
@@ -61,7 +59,6 @@ def test_fresh_checkout_keeps_admitted_powershell_payload_bytes(
         "plugins/agent-mcp/scripts/uninstall-profile.json",
         "tools/fixtures/installed-footprint-v2.json",
     )
-    assert all(name in manifest["sources"] for name in data_payloads)
     payloads.extend(data_payloads)
     content = b"Write-Output 'literal promotion fixture'\n"
     lf_names = {

@@ -366,17 +366,20 @@ def _string_list(value: object, label: str) -> list[str]:
 
 def verify_helper_contract(
     root: Path, manifest: Manifest, coverage: Mapping[str, Any], *,
-    development_root: Path | None = None,
+    development_root: Path | None = None, controllers: tuple[str, ...] = (),
 ) -> None:
     """Release helpers were read and their decisions executed by a unit call."""
     from promotion_release_helpers import verify_helper_coverage
 
-    verify_helper_coverage(root, manifest, dict(coverage), development_root=development_root)
+    verify_helper_coverage(
+        root, manifest, dict(coverage), development_root=development_root, controllers=controllers,
+    )
 
 
 def verify_packet(
     directory: Path, *, source_sha_value: str, source_root: Path,
     development_root: Path | None = None, candidate_tree: str | None = None,
+    controllers: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Verify one derived packet against the checkouts it claims to describe."""
     from promotion_unit_packet import _verify_coverage
@@ -422,8 +425,11 @@ def verify_packet(
     verify_selection(manifest, source_root)
     for name in manifest["sources"]:
         _regular(source_root, name)
-    if (source_root / RELEASE_HELPERS).exists():
-        verify_helper_contract(source_root, manifest, coverage, development_root=development_root)
+    # Extra controllers (Main's active one) run helpers this checkout may not reference.
+    if controllers or (source_root / RELEASE_HELPERS).exists():
+        verify_helper_contract(
+            source_root, manifest, coverage, development_root=development_root, controllers=controllers,
+        )
     if development_root is not None:
         from promotion_development_map import project_coverage, verify_mapping
 

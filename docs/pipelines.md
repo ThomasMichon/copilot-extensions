@@ -148,9 +148,8 @@ capture evidence, and does not waive a changed or unprovable closure.
 
 The checks job independently selects its tracking-write, headless-launch and
 asyncio-timeout AST scans from the pinned diff. Known narrative PRs and changes
-limited to direct Python files in `tools/promotion_unit_tests/` plus the exact
-`tools/promotion-unit-manifest.json` omit the group: these inputs are outside
-all three scanners' read roots. Unit selection is unchanged and still executes
+limited to direct Python files in `tools/promotion_unit_tests/` omit the
+group: these inputs are outside all three scanners' read roots. Unit selection is unchanged and still executes
 the admitted packet for packet-file changes. Other, nested/lookalike, mixed,
 production, scanner/policy and workflow changes retain complete scans; empty
 evidence, push, manual and unknown events always run them. Invalid or
@@ -178,10 +177,18 @@ execution. Manual CI runs the same admitted packet, not the old full portfolio.
 The retired self-hosted PR workflow is a manual routing pointer; payload-CWD
 native execution is explicitly unenrolled pending a container route.
 
-Commit-bound unit evidence (a commit without `tools/promotion-unit-manifest.json`)
-selects every case collected under `tools/promotion_unit_tests/`. A packet file
-that re-exports original cases excludes the ones that cannot run in-process in
-its own source: a module-level `PROMOTION_UNIT_EXCLUSIONS` maps each node name
+Unit evidence is commit-bound: the run selects every case collected under
+`tools/promotion_unit_tests/`, records the commit and the files it read, and
+admits those files by policy (tracked, regular, released). No checked-in
+inventory or per-file digest exists, so editing a source the packet reads needs
+no other file change. PR reuse requires the same commit and toolchain; the
+unit job also binds the helpers of Main's active release controller to the
+packet, which the checks job did from the retired manifest. Those helpers need
+the same positive decision coverage as the checkout controller's; an import
+alone does not qualify them. A packet file
+that re-exports original cases excludes the ones that cannot run in-process, or
+that use unittest `subTest` (evidence admits one call phase per case), in its
+own source: a module-level `PROMOTION_UNIT_EXCLUSIONS` maps each node name
 relative to the file (`Class::test[param]`) to its reason. The runner deselects
 them and fails when an entry names no collected node or gives no reason. The
 excluded cases still run in their original suites.
@@ -264,8 +271,9 @@ membership, source hashes, context completeness and the five-minute execution
 budget are unchanged. Commit-bound (derived) packets measure every module the
 run executes, so their files carry a 384 MiB bound (1,152 MiB per packet)
 instead. The qualifier's hosted admission selects it when Dev carries no unit
-manifest, and the release publisher from the qualified receipt's derived unit
-profile; the retained ZIP keeps its own bound.
+manifest, PR reuse for every packet it admits (all derived), and the release
+publisher from the qualified receipt's derived unit profile; the retained ZIP
+keeps its own bound.
 Candidate packets retain every raw file/line/context hit and the complete
 byte-bound development mapping. The verifier reconstructs the development
 projection from those inputs rather than requiring its redundant raw-copy,
@@ -1727,7 +1735,7 @@ adopter-page links into unreleased paths; link those through a Dev URL.
 Plugin test suites are also excluded, one reviewed `plugins/<plugin>/tests`
 pattern per plugin. Installs, hooks, extensions and runtimes never read them,
 and CI runs them from Dev. The original plugin test modules that candidate
-units in `tools/promotion-unit-manifest.json` execute live under
+units in `tools/promotion_unit_tests/` execute live under
 `tools/promotion_unit_originals/`, which stays released; thin Dev-only
 shims at their former plugin paths re-export them for the plugin suites. The
 checker fails if a unit source becomes unreleased.

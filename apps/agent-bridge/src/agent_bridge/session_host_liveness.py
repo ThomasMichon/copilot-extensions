@@ -9,6 +9,7 @@ a standalone service -- it reads ``SessionManager``'s own ``_host_index``/
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -123,6 +124,10 @@ class _HostLivenessMixin:
                 return False  # no longer a stale local record to settle
             if self._rec_host_alive(rec) and self._rec_child_alive(rec):
                 return False  # a concurrent resume already made it live again
+            from .hosted_transport_launch import hosted_reap_authorized, is_hosted_transport
+
+            if is_hosted_transport(rec) and not await asyncio.to_thread(hosted_reap_authorized, rec):
+                return False  # an unqueryable hosted launch is unknown, not dead
             task = session._prompt_task
             if task is not None and not task.done():
                 task.cancel()
@@ -213,16 +218,30 @@ class _HostLivenessMixin:
         the reattach probe, never by a local pid check). A session whose launch
         operation is in flight is left to it; a retiring record is left to
         :meth:`_finish_interrupted_retirements`. Runs on the event loop: the
-        busy sample and the fenced retirement have no await between them."""
+        busy sample and the fenced retirement have no await between them.
+
+        A hosted transport's record is never dropped on its Host's death
+        alone: its child (or a sudo-wrapped tree) may survive the Host, and
+        the record is its only durable custody. It is reaped through its
+        custody instead (:meth:`_reap_unless_busy`, off the loop), which
+        holds every pinned member and retires the record only once each is
+        confirmed gone. ``_rec_host_alive`` reads an unqueryable process as
+        dead, so that reap first requires positive, pinned exit evidence
+        (:func:`hosted_reap_authorized`, off the loop); an unknown Host keeps
+        its launch, unmarked and unsignalled."""
         self = cast("SessionManager", self)
         if self._host_index is None:
             return
+        from .hosted_transport_launch import is_hosted_transport
         from .session_host_launch_fence import is_retiring
 
         for r in list(self._host_index.all()):
             if is_retiring(r) or self._rec_host_alive(r):
                 continue
             if self._db.retained_recovery_held(r.session_id) or self._launch_lock_busy(r.session_id):
+                continue
+            if is_hosted_transport(r):
+                self._reap_unless_busy(r, "Session Host exited")
                 continue
             with contextlib.suppress(Exception):
                 self._fence_launch(r.session_id, r, retire=True)
@@ -239,7 +258,7 @@ class _HostLivenessMixin:
             if is_retiring(r) and self._reap_unless_busy(r, "finishing an interrupted retirement")
         )
 
-    def _reap_unless_busy(self, rec: Any, reason: str) -> bool:
+    def _reap_unless_busy(self, rec: Any, reason: str, *, require_exit: bool = True) -> bool:
         """Reap ``rec`` from a background pass unless its session is busy.
 
         A background pass (startup reattach, the stranded-host sweep) never
@@ -251,8 +270,15 @@ class _HostLivenessMixin:
         start in between; the reap's commit-time compare-and-set fences other
         bridges. Only the launch identity is compared: this bridge claiming
         the record rewrites its ownership, not its launch. The local exit
-        wait blocks the loop for at most 0.5 s. Returns whether the reap was
-        admitted.
+        wait blocks the loop for at most 0.5 s. A local hosted transport's
+        stop (its cleanup ledger, lease and Host exit wait) never runs on the
+        loop: it is handed to :meth:`_schedule_hosted_reap`, which reaps
+        off-loop under the session's launch lock, and by default (fail
+        closed: ``require_exit``) first requires :func:`hosted_reap_authorized`,
+        since a liveness reading treats an unqueryable process as gone. Only a
+        caller whose decision rests on no liveness reading (an age or orphan
+        policy) opts out; a ``retiring`` record is authorized either way. Returns whether the reap was admitted
+        (for a hosted transport: scheduled).
         """
         self = cast("SessionManager", self)
         from .session_host.host_index import launch_identity
@@ -265,6 +291,10 @@ class _HostLivenessMixin:
         current = launch_identity(self._host_index.get(sid))
         if current != launch_identity(rec) or self._db.retained_recovery_held(sid):
             return False
+        from .hosted_transport_launch import is_hosted_transport
+
+        if getattr(rec, "boundary", "local") == "local" and is_hosted_transport(rec):
+            return self._schedule_hosted_reap(rec, reason, require_exit=require_exit)
         try:
             self._reap_host_record(rec, reason)
         except LaunchFencePendingError as exc:
@@ -273,11 +303,99 @@ class _HostLivenessMixin:
             return False
         return True
 
+    def _schedule_hosted_reap(self, rec: Any, reason: str, *, require_exit: bool = True) -> bool:
+        """Reap a local hosted transport's launch off the loop for a background pass.
+
+        Its stop admits the cleanup ledger (a thread lock and a cross-process
+        lease whose acquisition flushes to disk) and waits for the Host's
+        exit, so it runs through :meth:`_reap_launch` -- a worker thread,
+        joined through cancellation -- under the session's launch lock, never
+        on the event loop. The session is registered as busy before this
+        returns (no await in between), so no other background pass reaps it
+        concurrently; a relaunch waits for it in :meth:`_admit_relaunch` (see
+        :meth:`_await_hosted_reap`). Under the lock the record is re-read and
+        reaped only while it still names the same launch. Returns ``False``
+        without a running loop.
+        """
+        self = cast("SessionManager", self)
+        from .session_launch_lock import SessionLaunchLock, detached_context
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        sid = rec.session_id
+        session = self._sessions.get(sid)
+        # An unloaded session has no launch lock to take: a private one keeps
+        # the reap's own scope, and a later load's relaunch awaits this task.
+        lock = getattr(session, "_lifecycle_lock", None) or SessionLaunchLock()
+        task = detached_context().run(
+            loop.create_task, self._hosted_reap(rec, reason, lock, require_exit=require_exit),
+        )
+        entry = (task, lock)
+        self._hosted_reap_tasks[sid] = entry
+        # Also an in-flight reap task, so idle exit and snapshot capture wait.
+        self._remote_reap_tasks.add(task)
+        task.add_done_callback(self._remote_reap_tasks.discard)
+        task.add_done_callback(
+            lambda _t: self._hosted_reap_tasks.pop(sid, None)
+            if self._hosted_reap_tasks.get(sid) is entry else None,
+        )
+        return True
+
+    async def _hosted_reap(
+        self, rec: Any, reason: str, lock: Any, *, require_exit: bool = True,
+    ) -> None:
+        """:meth:`_schedule_hosted_reap`'s task: re-admit under ``lock``, then reap.
+
+        With ``require_exit`` the re-read record must carry positive exit
+        evidence (:func:`hosted_reap_authorized`, in a worker thread) before
+        anything is marked or signalled; otherwise the launch is kept.
+        """
+        self = cast("SessionManager", self)
+        from .hosted_transport_launch import hosted_reap_authorized
+        from .session_host.host_index import launch_identity
+        from .session_manager import log
+
+        sid = rec.session_id
+        async with lock:
+            current = self._host_index.get(sid) if self._host_index is not None else None
+            if (
+                current is None
+                or launch_identity(current) != launch_identity(rec)
+                or self._db.retained_recovery_held(sid)
+            ):
+                return
+            if require_exit and not await asyncio.to_thread(hosted_reap_authorized, current):
+                log.warning("Hosted Session Host for %s is not confirmed gone (%s); "
+                            "its launch is kept", sid, reason)
+                return
+            try:
+                await self._reap_if_current(rec, reason)
+            except Exception:
+                log.warning("Background hosted reap for %s failed; retaining it", sid,
+                            exc_info=True)
+
+    async def _await_hosted_reap(self, session_id: str, own_lock: Any) -> None:
+        """Wait for a background hosted reap of ``session_id`` not under ``own_lock``.
+
+        A reap scheduled for this very session object takes its launch lock,
+        which the caller holds, so it cannot be running and is not awaited.
+        """
+        self = cast("SessionManager", self)
+        task, lock = self._hosted_reap_tasks.get(session_id) or (None, None)
+        if task is None or task.done() or lock is own_lock:
+            return
+        await asyncio.wait({task})
+
     def _launch_lock_busy(self, session_id: str) -> bool:
         """Whether another operation holds ``session_id``'s launch lock."""
         self = cast("SessionManager", self)
         from .session_launch_lock import launch_lock_held
 
+        task, _lock = self._hosted_reap_tasks.get(session_id) or (None, None)
+        if task is not None and not task.done():
+            return True
         session = self._sessions.get(session_id)
         lock = getattr(session, "_lifecycle_lock", None)
         return bool(lock is not None and lock.locked() and not launch_lock_held(session))

@@ -10,8 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from promotion_unit_contract import UnitEvidenceError, admit_manifest, decode_json
-from promotion_release_helpers import verify_helper_contract
+from promotion_unit_contract import UnitEvidenceError
 from release_controller_contract import (
     active_controller_compatibility, helper_implementations,
     verify_candidate_typechecking, verify_controller_inputs, verify_helper_selection,
@@ -31,7 +30,6 @@ def main() -> int:
     verify_helper_selection(prepared)
     verify_candidate_typechecking(prepared)
     verify_controller_inputs(prepared, implementations)
-    manifest = admit_manifest(decode_json((ROOT / "tools/promotion-unit-manifest.json").read_bytes()))
     main = subprocess.run(
         ["git", "--no-replace-objects", "rev-parse", "--verify", f"{args.main_ref}^{{commit}}"],
         cwd=ROOT, check=True, capture_output=True, text=True, timeout=30,
@@ -43,7 +41,6 @@ def main() -> int:
     current = yaml.safe_load(current_bytes)
     current_implementations = {name: (ROOT / "tools" / name).read_bytes()
                                for name in sorted(helper_implementations(current))}
-    verify_helper_contract(ROOT, manifest, controllers=(current_bytes.decode("utf-8"),))
     compatible, reason = active_controller_compatibility(current, current_implementations)
     try:
         verify_candidate_typechecking(current)

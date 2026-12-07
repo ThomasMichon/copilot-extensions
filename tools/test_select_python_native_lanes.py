@@ -87,7 +87,6 @@ def test_plugin_change_with_inert_metadata_docs_or_other_workflow_stays_scoped()
         "plugins/agent-vault/scripts/install.sh",
         ".changefiles/20261206-vault-fix.json",
         ".github/workflows/vault-generation-management.yml",
-        "tools/promotion-unit-manifest.json",
         "tools/typecheck-projects.json",
         "docs/pipelines.md",
     ])
@@ -103,7 +102,6 @@ def test_plugin_change_with_inert_metadata_docs_or_other_workflow_stays_scoped()
     dispatch = lanes.classify_paths([
         "plugins/agent-dispatch/scripts/install.ps1",
         "tools/module-size-baseline.json",
-        "tools/promotion-unit-manifest.json",
         "efforts/active/sample/README.md",
         "visions/sample/README.md",
     ])
@@ -148,7 +146,7 @@ def test_empty_diff_fails_closed_to_all() -> None:
     for paths in (
         [],
         [".changefiles/20261206-only.json"],
-        ["tools/promotion-unit-manifest.json", ".github/workflows/ci.yml", "docs/pipelines.md"],
+        ["tools/typecheck-projects.json", ".github/workflows/ci.yml", "docs/pipelines.md"],
     ):
         result = lanes.classify_paths(paths)
         assert result["all"] is True

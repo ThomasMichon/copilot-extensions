@@ -87,7 +87,6 @@ _IGNORED_METADATA_PREFIXES: tuple[str, ...] = (
 _IGNORED_METADATA_PATHS: frozenset[str] = frozenset({
     "tools/module-size-baseline.json",
     "tools/periodic-integration-inventory.json",
-    "tools/promotion-unit-manifest.json",
     "tools/typecheck-projects.json",
 })
 

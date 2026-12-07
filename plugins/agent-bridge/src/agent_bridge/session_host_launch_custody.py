@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
 
 
 class _SessionHostLaunchCustodyMixin:
-    def _register_host_launch(self, spawned: Any, session_id: str) -> Any:
+    def _register_host_launch(
+        self, spawned: Any, session_id: str, extra: dict[str, Any] | None = None,
+    ) -> Any:
+        self = cast("SessionManager", self)
         from . import __version__
         from .session_host.host_index import HostRecord
         from zdd.diagnostics import process_start_time
@@ -35,6 +42,8 @@ class _SessionHostLaunchCustodyMixin:
                         "host_process_start": process_start_time(spawned.host_pid),
                         "child_process_start": process_start_time(spawned.child_pid),
                     } if spawned.boundary == "local" else {}),
+                    # A hosted transport's pinned identities and stderr log.
+                    **(extra or {}),
                 },
             )
             self._host_index.register(record)
@@ -50,16 +59,37 @@ class _SessionHostLaunchCustodyMixin:
         session_id: str,
         result: dict[str, Any] | None,
     ) -> bool:
-        """Reap a failed Host launch and remove every local holder."""
-        with contextlib.suppress(Exception):
-            await sock.terminate()
+        """Reap a failed Host launch and remove every local holder.
+
+        A hosted transport's launch is stopped only through its custody,
+        which commits the durable intent (the retiring marker and the cleanup
+        hold) before it signals the pinned Host; the Host is never asked to
+        terminate over its socket first. Cleanup is confirmed only once every
+        member is seen to exit. A cancellation during that reap (which keeps
+        its outcome) still finishes this rollback before it is re-raised.
+        """
+        from .hosted_transport_launch import HostedLaunchCustody
+
+        self = cast("SessionManager", self)
+        hosted = isinstance(spawner, HostedLaunchCustody)
+        reaped: dict[str, Any] | None = None
+        interrupted = False
+        if hosted:
+            try:
+                with contextlib.suppress(Exception):
+                    reaped = await spawner.reap(self, session_id, "hosted launch failed")
+            except asyncio.CancelledError:
+                interrupted = True
+        else:
+            with contextlib.suppress(Exception):
+                await sock.terminate()
         with contextlib.suppress(Exception):
             await streams.aclose()
         with contextlib.suppress(Exception):
             await sock.close()
 
         remote = getattr(spawned, "boundary", "local") != "local"
-        confirmed = not remote
+        confirmed = bool(reaped and reaped.get("reaped")) if hosted else not remote
         if remote:
             abort = getattr(spawner, "abort_spawned", None)
             if callable(abort):
@@ -79,4 +109,6 @@ class _SessionHostLaunchCustodyMixin:
                 "forward_removed": session_id not in self._forwards,
                 "relay_removed": session_id not in self._relays,
             })
+        if interrupted:
+            raise asyncio.CancelledError
         return confirmed
