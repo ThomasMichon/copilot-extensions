@@ -9996,26 +9996,27 @@ success-shaped result.
 The report-only marketplace-isolation inventory remains in push/manual source
 CI. Omitting its duplicate PR execution removes no test or strict policy gate.
 
-The checks job uses a separate conservative pinned-diff selector for the
-tracking-write, headless-launch and asyncio-timeout AST scans. Known narrative
-PRs and changes limited to direct Python files in `tools/promotion_unit_tests/`
-plus `tools/promotion-unit-manifest.json` omit these scans: none of the three
-scanners consumes those inputs. This does not omit the unit packet. Other
+The checks job uses a separate conservative pinned-diff selector for the full
+source AST scans below. Known narrative PRs and changes limited to direct
+Python files in `tools/promotion_unit_tests/` plus
+`tools/promotion-unit-manifest.json` omit these scans: none of the scanners
+consumes those inputs. This does not omit the unit packet. Other
 paths, nested/lookalike packet paths, production, scanner/selector/workflow
 source, allowlists and mixed changes retain the complete scans. Empty evidence,
 pushes, manual and unknown events also run them. Diff/encoding/admission errors
 fail the checks job instead of emitting a skipped-success selection. All other
 guards, including the ungated workflow-policy guard, remain unchanged.
 
-Selected AST work runs through `tools/run-source-ast-guards.py`: three fixed
-workers invoke the original full tracking-write, headless-launch and
-asyncio-timeout scanners, each with a 300-second deadline. The runner joins
+Selected AST work runs through `tools/run-source-ast-guards.py`: one worker
+per scanner in its `GUARDS`, each with a 300-second deadline. The runner joins
 every scanner and emits its complete labelled output in fixed order; a failed
 exit, missing interpreter or timeout fails the step. The six-minute step and
 ten-minute job budgets remain bounded, with no additional runner job or cache.
 Native subprocess regressions live in `tools/test_source_ast_guards.py`; they
-prove real three-process overlap and joined failure diagnostics rather than
+prove real process overlap and joined failure diagnostics rather than
 admitting process effects into the unit-only release packet.
+`tools/check-lifecycle-receivers.py` fails closed unless each declared
+lifecycle argument has an allowlisted receiver shape.
 
 The asyncio scanner still reads and parses every selected source file. Each
 mode enumerates matching calls once in breadth-first order and builds a parent

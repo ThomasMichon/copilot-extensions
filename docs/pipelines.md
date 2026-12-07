@@ -178,6 +178,14 @@ execution. Manual CI runs the same admitted packet, not the old full portfolio.
 The retired self-hosted PR workflow is a manual routing pointer; payload-CWD
 native execution is explicitly unenrolled pending a container route.
 
+Commit-bound unit evidence (a commit without `tools/promotion-unit-manifest.json`)
+selects every case collected under `tools/promotion_unit_tests/`. A packet file
+that re-exports original cases excludes the ones that cannot run in-process in
+its own source: a module-level `PROMOTION_UNIT_EXCLUSIONS` maps each node name
+relative to the file (`Class::test[param]`) to its reason. The runner deselects
+them and fails when an entry names no collected node or gives no reason. The
+excluded cases still run in their original suites.
+
 See [the unit packet reference](../TESTING.md#unit-only-promotion-packet).
 The [reviewed burndown](../efforts/active/dev-branch-release-pipeline/promotion-burndown.md)
 owns the migration and completion gate. Source CI changes do not activate,

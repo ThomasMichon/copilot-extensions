@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 GUARDS = (
@@ -11,7 +12,15 @@ GUARDS = (
     "check-headless-launch.py",
     "check-daemon-coverage.py",
     "check-asyncio-timeout-handlers.py",
+    "check-lifecycle-receivers.py",
 )
+
+
+def _window_options() -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return options
 
 
 def _run_guard(guard: str) -> tuple[int, str]:
@@ -24,11 +33,7 @@ def _run_guard(guard: str) -> tuple[int, str]:
             text=True,
             timeout=300,
             check=False,
-            **(
-                {"creationflags": subprocess.CREATE_NO_WINDOW}
-                if sys.platform == "win32"
-                else {}
-            ),
+            **_window_options(),
         )
     except subprocess.TimeoutExpired as exc:
         output = exc.output or ""
