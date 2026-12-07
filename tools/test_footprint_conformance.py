@@ -1,4 +1,4 @@
-"""Footprint conformance harness: isolation guard, selection and verdict logic (fakes only)."""
+"""Footprint conformance harness: isolation guard, selection and verdict logic (fakes, throwaway git repos)."""
 from __future__ import annotations
 
 import json
@@ -97,9 +97,22 @@ def test_changed_paths_select_owning_apps_or_the_manager_for_shared_tooling(
 def test_matrix_selects_apps_per_runner_and_reports_truncated_apps() -> None:
     result = roster.matrix(["b", "a", "c", "a"], ["linux", "windows"], limit=2)
 
-    assert result == {"apps": ["a", "b"], "systems": ["windows", "linux"], "truncated": ["c"]}
+    assert result == {
+        "apps": ["a", "b"], "systems": ["windows", "linux"],
+        "shards": {"windows": ["a", "b"], "linux": ["a", "b"]}, "truncated": ["c"],
+    }
     assert roster.matrix(["b", "a", "c"], ["linux"], limit=0)["truncated"] == []
     assert roster.matrix([], ["linux"])["systems"] == []
+
+
+def test_full_roster_runs_on_a_few_warm_shards_covering_every_app_once() -> None:
+    apps = [f"app-{index:02}" for index in range(21)]
+
+    result = roster.matrix(apps, ["windows", "linux"])
+
+    assert {system: len(groups) for system, groups in result["shards"].items()} == roster.SHARDS
+    for groups in result["shards"].values():
+        assert sorted(app for group in groups for app in group.split()) == apps
 
 
 def test_select_writes_github_outputs_for_the_requested_roster(tmp_path: Path) -> None:
@@ -112,6 +125,7 @@ def test_select_writes_github_outputs_for_the_requested_roster(tmp_path: Path) -
     lines = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
     assert json.loads(lines["apps_json"]) == ["worktree-manager"]
     assert (lines["linux"], lines["windows"]) == ("true", "false")
+    assert (json.loads(lines["linux_shards"]), json.loads(lines["windows_shards"])) == (["worktree-manager"], [])
     assert lines["apps"] == "worktree-manager" and lines["truncated"] == ""
 
 
@@ -148,6 +162,117 @@ def test_a_refused_step_makes_the_run_incomplete_never_passed() -> None:
     assert [step.status for step in recorder.steps] == ["refused", "skipped", "not-applicable"]
     assert recorder.verdict == "incomplete"
     assert conformance.EXIT_CODES[recorder.verdict] == 2
+
+
+class _CustodyError(RuntimeError):
+    """Shape of ``agent_procutil.OwnedCleanupError``: unsettled custody with a bounded retry."""
+
+    def __init__(self, *outcomes: BaseException | None) -> None:
+        super().__init__("native child cleanup did not complete")
+        self.outcomes = list(outcomes)
+
+    def retry_cleanup(self, *, deadline: float) -> None:
+        outcome = self.outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+
+
+def test_failures_holding_native_cleanup_custody_are_retained_until_teardown_settles_them() -> None:
+    settles, stuck = _CustodyError(None), _CustodyError(TimeoutError("child still running"))
+
+    def translated() -> None:
+        try:
+            raise settles
+        except RuntimeError as error:
+            raise ValueError("activation failed") from error
+
+    def direct() -> None:
+        raise stuck
+
+    recorder = conformance.Recorder()
+    recorder.run("activate", translated)
+    recorder.run("stop", direct, always=True)
+    assert recorder.retained == [settles, stuck]
+    assert "retained" in recorder.steps[0].detail
+
+    with pytest.raises(AssertionError, match="1 of 2 retained native cleanup"):
+        conformance.Conformance.native_cleanup(SimpleNamespace(recorder=recorder))  # type: ignore[arg-type]
+    assert recorder.retained == [stuck]  # unsettled custody stays retained, never dropped
+    with pytest.raises(conformance.NotApplicable):
+        conformance.Conformance.native_cleanup(SimpleNamespace(recorder=conformance.Recorder()))  # type: ignore[arg-type]
+
+
+def test_real_owned_cleanup_errors_are_retained_and_retried_with_a_future_deadline() -> None:
+    conformance.bootstrap_paths()
+    owned = pytest.importorskip("agent_procutil.owned_process")
+    deadlines: list[float] = []
+    error = owned.OwnedCleanupError(None, cleanup_retry=deadlines.append)
+
+    def fail() -> None:
+        raise error
+
+    recorder = conformance.Recorder()
+    recorder.run("health", fail)
+
+    assert recorder.retained == [error]
+    assert conformance.settle_retained(recorder.retained, seconds=30) == []
+    assert recorder.retained == [] and len(deadlines) == 1
+
+
+def _task_export(enabled: str = "true", trigger: str = "<LogonTrigger />") -> str:
+    def task(on: str, when: str) -> str:
+        return (
+            '  <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\r\n'
+            f"    <Settings>\r\n      <Enabled>{on}</Enabled>\r\n    </Settings>\r\n"
+            f"    <Triggers>\r\n      {when}\r\n    </Triggers>\r\n"
+            "    <Actions><Exec><Command>tool.exe</Command><Arguments>--sync</Arguments></Exec></Actions>\r\n"
+            "  </Task>\r\n\r\n"
+        )
+
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\r\n<Tasks>\r\n'
+        "  <!-- \\Vendor\\Updater -->\r\n" + task("true", "<LogonTrigger />")
+        + "  <!-- \\Agent Runner -->\r\n" + task(enabled, trigger) + "</Tasks>\r\n"
+    )
+
+
+def test_scheduled_task_definitions_detect_disabled_and_retriggered_tasks() -> None:
+    before = guard.task_definitions(_task_export())
+    assert sorted(before) == ["\\Agent Runner", "\\Vendor\\Updater"]
+    assert guard.task_definitions(_task_export()) == before
+
+    for after in (_task_export(enabled="false"), _task_export(trigger="<BootTrigger />")):
+        changes = guard.diff({"scheduled-tasks": before}, {"scheduled-tasks": guard.task_definitions(after)})
+        assert [(change.label, change.kind) for change in changes] == [("scheduled-tasks/\\Agent Runner", "changed")]
+    with pytest.raises(RuntimeError, match="without recognizable task headers"):
+        guard.task_definitions('<Tasks><Task version="1.2"></Task></Tasks>')
+
+
+def test_git_and_the_producer_ignore_inherited_repository_selectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conformance.bootstrap_paths()
+    tree, work = tmp_path / "tree", tmp_path / "work"
+    tree.mkdir()
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false"]
+    for argv in (["init", "--quiet"], [*identity, "commit", "--quiet", "--allow-empty", "-m", "seed"]):
+        subprocess.run(["git", "-C", str(tree), *argv], check=True, capture_output=True)
+    commit = subprocess.run(
+        ["git", "-C", str(tree), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    stray = tmp_path / "stray"
+    monkeypatch.setenv("GIT_DIR", str(stray / "missing.git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(stray))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(stray / "index"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+
+    clone = conformance.checkout(tree, work, conformance.Seeds(commit, commit, commit, commit, False))
+
+    assert conformance.git(clone, "rev-parse", "HEAD") == commit
+    assert not stray.exists()
+    env = conformance.producer_environment(os.environ, work, cold_cache=False)
+    assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} & {name.upper() for name in env}
+    assert env["GIT_CONFIG_COUNT"] == "0" and Path(env["TEMP"]) == work / "tmp"
 
 
 @pytest.mark.parametrize(("name", "declaration", "kind"), [

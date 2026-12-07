@@ -21,6 +21,8 @@ else:
 REPO = Path(__file__).resolve().parents[1]
 SOURCE_SCHEMA = "copilot-extensions.application-source"
 RUNNERS = {"windows": "windows-latest", "linux": "ubuntu-latest"}
+# Warm shards per runner family (docs/patterns/github-actions-workflows.md, job consolidation).
+SHARDS = {"windows": 4, "linux": 2}
 FALLBACK_APP = "worktree-manager"
 SHARED_PREFIXES = ("libs/", "tools/", "install/", "bundle/", "schemas/", ".github/")
 
@@ -181,12 +183,22 @@ def changed_apps(paths: Iterable[str], sources: Mapping[str, Source]) -> list[st
     return sorted(apps)
 
 
+def shards(apps: Sequence[str], count: int) -> list[str]:
+    """Deal ``apps`` round-robin into at most ``count`` warm runner shards (space-separated)."""
+    return [" ".join(apps[index::count]) for index in range(min(count, len(apps)))]
+
+
 def matrix(apps: Sequence[str], systems: Sequence[str], limit: int = 0) -> dict[str, Any]:
-    """Select apps per runner; workflows keep one static runner label per job."""
+    """Select apps per runner and group them into a few warm shards per runner family.
+
+    Each shard is one job that runs every app in its own process, profile and work root.
+    """
     ordered = sorted(dict.fromkeys(apps))
     chosen = ordered[:limit] if limit > 0 else ordered
+    selected = [system for system in RUNNERS if system in systems and chosen]
     return {
         "apps": chosen,
-        "systems": [system for system in RUNNERS if system in systems and chosen],
+        "systems": selected,
+        "shards": {system: shards(chosen, SHARDS[system]) for system in selected},
         "truncated": ordered[len(chosen):],
     }

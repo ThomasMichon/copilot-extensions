@@ -80,6 +80,8 @@ jobs:
       apps_json: ${{ steps.select.outputs.apps_json }}
       windows: ${{ steps.select.outputs.windows }}
       linux: ${{ steps.select.outputs.linux }}
+      windows_shards: ${{ steps.select.outputs.windows_shards }}
+      linux_shards: ${{ steps.select.outputs.linux_shards }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -157,16 +159,17 @@ jobs:
         run: python -m pytest -q tools/test_footprint_conformance.py
 
   conformance-windows:
-    name: Conformance (Windows) - ${{ matrix.app }}
+    name: Conformance (Windows) - ${{ matrix.shard }}
     needs: select
     if: needs.select.outputs.windows == 'true'
     runs-on: windows-latest
-    timeout-minutes: 90
+    # A warm shard runs its applications one after another; each is bounded
+    # by the harness's own per-application --timeout below.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
-      max-parallel: 8
       matrix:
-        app: ${{ fromJSON(needs.select.outputs.apps_json) }}
+        shard: ${{ fromJSON(needs.select.outputs.windows_shards) }}
     env:
       PYTHONUTF8: "1"
     steps: &conformance-steps
@@ -185,12 +188,14 @@ jobs:
           version: "0.12.6"
       - name: Install harness tooling
         run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml
-      - name: Run conformance
+      - name: Run conformance for each application in the shard
         shell: bash
         env:
-          APP: ${{ matrix.app }}
+          SHARD: ${{ matrix.shard }}
           MODE: ${{ needs.select.outputs.mode }}
         run: |
+          # Keep going after a failing application; the step exits with the worst verdict.
+          set +e -uf
           mode=(--commit "$(git rev-parse HEAD)")
           if [ "$MODE" = main ]; then mode=(--main); fi
           # The producer requires privately owned work-root ancestors; on Windows
@@ -198,30 +203,46 @@ jobs:
           root="$RUNNER_TEMP/fc"
           if [ "$RUNNER_OS" = Windows ]; then root="$(cygpath -m "$LOCALAPPDATA")/fc"; fi
           echo "FC_ROOT=$root" >> "$GITHUB_ENV"
-          python tools/footprint_conformance.py run --app "$APP" "${mode[@]}" --work-root "$root" \
-            --summary "$GITHUB_STEP_SUMMARY"
-      - name: Upload receipt and logs
+          mkdir -p "$root/receipts" "$root/console"
+          worst=0
+          index=0
+          for app in $SHARD; do
+            index=$((index + 1))
+            # Each application gets its own short work root, process and profile.
+            python tools/footprint_conformance.py run --app "$app" "${mode[@]}" \
+              --work-root "$root/$index" --receipt "$root/receipts/$app.json" \
+              --timeout 1800 --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$root/console/$app.log"
+            code=${PIPESTATUS[0]}
+            echo "::notice title=$app::exit $code (0 passed, 1 failed, 2 incomplete)"
+            case "$code" in
+              0) ;;
+              2) if [ "$worst" -eq 0 ]; then worst=2; fi ;;
+              *) worst=1 ;;
+            esac
+          done
+          exit "$worst"
+      - name: Upload receipts and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: footprint-conformance-${{ runner.os }}-${{ matrix.app }}
+          name: footprint-conformance-${{ runner.os }}-${{ strategy.job-index }}
           path: |
-            ${{ env.FC_ROOT }}/receipt.json
-            ${{ env.FC_ROOT }}/logs/
+            ${{ env.FC_ROOT }}/receipts/
+            ${{ env.FC_ROOT }}/console/
+            ${{ env.FC_ROOT }}/*/logs/
           if-no-files-found: warn
           retention-days: 14
 
   conformance-linux:
-    name: Conformance (Linux) - ${{ matrix.app }}
+    name: Conformance (Linux) - ${{ matrix.shard }}
     needs: select
     if: needs.select.outputs.linux == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
     strategy:
       fail-fast: false
-      max-parallel: 8
       matrix:
-        app: ${{ fromJSON(needs.select.outputs.apps_json) }}
+        shard: ${{ fromJSON(needs.select.outputs.linux_shards) }}
     env:
       PYTHONUTF8: "1"
     steps: *conformance-steps

@@ -28,9 +28,14 @@ in two non-blocking lanes:
 `application-source.json` and the `apps/` projections. Changes only under shared
 tooling (`libs/`, `tools/`, `install/`, ...) fall back to `worktree-manager`.
 Each OS has its own job with a static hosted runner label (dynamic `runs-on`
-is not allowed by `tools/check-trusted-ci.py`); the application is the matrix
-axis, so every application runs independently with its own deadline and
-uploads its own receipt and logs.
+is not allowed by `tools/check-trusted-ci.py`). Applications are dealt
+round-robin into a few warm shards per runner family (at most 4 Windows and 2
+Linux jobs, per docs/patterns/github-actions-workflows.md), so the full roster
+does not start one VM per application. Inside a shard every application still
+runs independently: its own `run` process, work root, fixture profile and
+`--timeout 1800` deadline, its own receipt and console log. One failing
+application does not stop the rest of the shard; the job exits with the worst
+verdict (failed over incomplete over passed).
 
 In Main mode the harness driver comes from the checked-out workflow commit,
 while the composed bytes come from the single source commit recorded by every
@@ -41,14 +46,18 @@ while the composed bytes come from the single source commit recorded by every
 
 `baseline -> survey -> produce -> plan -> stage -> gate -> activate ->
 private-endpoint -> health -> repeat -> commands -> stop -> cleanup ->
-residual -> service-survival -> isolation-guard`.
+native-cleanup -> residual -> service-survival -> isolation-guard`.
 
 - `produce` composes the selected applications plus their first-party
   application dependencies (required dependencies, requested extras and
   `application-sources` associations), so a subset run never lets registry
   resolution substitute an unrelated distribution with the same name. The
   roster and closure are read from the private clone of the resolved commit,
-  not the caller's working tree.
+  not the caller's working tree. Every Git call and the producer run with
+  inherited repository selectors (`GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, ...) removed through worktree-manager's
+  `checkout_environment`, so a caller's hook or worktree environment cannot
+  redirect them; credential configuration is kept.
 - `plan` projects the prepared footprint onto the selected applications and
   their declared IPC dependencies. Dependencies composed only for resolution
   are not installed: some applications share one install root by design, and
@@ -70,9 +79,17 @@ residual -> service-survival -> isolation-guard`.
   cleanup receipt to be `settled`; `residual` requires no tracked process,
   listener or fixture-rooted process to remain. Leftovers are reported, never
   signalled: a command-line match is not proof of ownership.
+- A step failure that still holds native process custody (an
+  `agent_procutil` `OwnedCleanupError`, directly or anywhere in its cause
+  chain) is retained as the original error object, not just its text.
+  `native-cleanup` retries each retained cleanup under its own 60-second
+  deadline, independent of the run deadline and the daemon lease, and fails
+  while any remains unsettled; the receipt's `unsettled_native_cleanup` counts
+  them. It is not applicable when nothing was retained.
 
 After the first failure, later steps are skipped except the always-run
-`stop`, `cleanup`, `residual`, `service-survival` and `isolation-guard`. The
+`stop`, `cleanup`, `native-cleanup`, `residual`, `service-survival` and
+`isolation-guard`. The
 receipt (`<work-root>/receipt.json`, schema
 `copilot-extensions.footprint-conformance`) records every step's status,
 detail and duration. Exit codes: `0` passed, `1` failed, `2` incomplete (a
@@ -87,8 +104,11 @@ layers four protections.
 1. **Real-profile guard.** Before anything runs it snapshots the real profile:
    the home directory's top-level entries, `~/.copilot-extensions`,
    `~/.local/bin` launchers and the per-user daemon-instance registry; on
-   Windows also Scheduled Tasks and the HKCU `Run`, `RunOnce` and `Environment`
-   keys; elsewhere the user crontab, systemd user units and autostart entries.
+   Windows also every Scheduled Task's full definition (actions, triggers,
+   principal, settings including `Enabled`, working directory; from
+   `schtasks /query /xml`, without run-time state) and the HKCU `Run`,
+   `RunOnce` and `Environment` keys; elsewhere the user crontab, systemd user
+   units and autostart entries.
    Afterwards any difference fails the run, and a tolerated difference still
    fails when it names the run's work root. An unreadable surface is an error,
    never treated as clean.

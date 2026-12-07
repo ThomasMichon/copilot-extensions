@@ -15,6 +15,7 @@ import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -113,17 +114,27 @@ def _powershell() -> str:
     return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
 
 
+_TASK_HEADER = re.compile(r"^[ \t]*<!--[ \t]*(\\[^\r\n]*?)[ \t]*-->[ \t]*\r?$", re.MULTILINE)
+
+
+def task_definitions(export: str) -> dict[str, str]:
+    """Each task's stable XML definition from a ``schtasks /query /xml ONE`` export.
+
+    The definition holds actions, triggers, principal, settings (including ``Enabled``) and
+    working directory; run state such as last or next run time is not part of it.
+    """
+    parts = _TASK_HEADER.split(export)
+    definitions = {
+        name: "\n".join(line.strip() for line in body.replace("</Tasks>", "").splitlines() if line.strip())
+        for name, body in zip(parts[1::2], parts[2::2])
+    }
+    if not definitions and "<Task " in export:
+        raise RuntimeError("scheduled-task export lists tasks without recognizable task headers")
+    return definitions
+
+
 def scheduled_tasks(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    script = (
-        "$ErrorActionPreference='Stop';"
-        "@(Get-ScheduledTask | ForEach-Object { [pscustomobject]@{ k = $_.TaskPath + $_.TaskName; "
-        "a = (@($_.Actions | ForEach-Object { [string]$_.Execute + ' ' + [string]$_.Arguments }) -join ';') } })"
-        " | ConvertTo-Json -Compress"
-    )
-    text = run_text([_powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], env=env)
-    rows = json.loads(text) if text.strip() else []
-    rows = [rows] if isinstance(rows, dict) else rows
-    return {row["k"]: row.get("a") or "" for row in rows}
+    return task_definitions(run_text(["schtasks", "/query", "/xml", "ONE"], env=env))
 
 
 def registry_values(subkeys: Iterable[str]) -> dict[str, str]:

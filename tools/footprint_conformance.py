@@ -48,11 +48,13 @@ ACTIVE_PROFILE_NOISE = (
 PASSED, FAILED, SKIPPED, NOT_APPLICABLE, REFUSED = (
     "passed", "failed", "skipped", "not-applicable", "refused",
 )
-ALWAYS = frozenset({"stop", "cleanup", "residual", "service-survival", "isolation-guard"})
+ALWAYS = frozenset({"stop", "cleanup", "native-cleanup", "residual", "service-survival", "isolation-guard"})
 EXIT_CODES = {"passed": 0, "failed": 1, "incomplete": 2}
 NO_PRIVATE_ROUTING = "lifecycle skipped: no private routing"
 PRODUCE_PREREQUISITES = "produce skipped: environment prerequisites missing"
 COMMAND_TIMEOUT = 120.0
+# Teardown's own budget per retained native cleanup, independent of the run deadline and lease.
+NATIVE_CLEANUP_SECONDS = 60.0
 # CreateProcess rejects a working directory longer than this (MAX_PATH less separator and NUL).
 WINDOWS_DIRECTORY_LIMIT = 258
 _BOOT = (
@@ -81,12 +83,17 @@ class Step:
 
 
 class Recorder:
-    """Runs steps in order; a failure or refusal blocks every later non-always step."""
+    """Runs steps in order; a failure or refusal blocks every later non-always step.
+
+    A failure that still holds native process custody (``OwnedCleanupError``) is retained
+    unchanged in ``retained`` so teardown can settle it; its text alone loses that custody.
+    """
 
     def __init__(self, echo: Callable[[Step], None] | None = None) -> None:
         self.steps: list[Step] = []
         self.blocker: str | None = None
         self.echo = echo
+        self.retained: list[BaseException] = []
 
     def run(self, name: str, action: Callable[[], str | None], *, always: bool = False) -> Step:
         if self.blocker is not None and not always:
@@ -100,6 +107,10 @@ class Recorder:
             status, detail = NOT_APPLICABLE, str(error)
         except Exception as error:  # every other exception is a failed step, never a crash
             status, detail = FAILED, f"{type(error).__name__}: {error}"
+            custody = retained_cleanup(error)
+            if custody:
+                self.retained.extend(custody)
+                detail += f" [native cleanup unsettled for {len(custody)} owned process(es); retained]"
         if status in {FAILED, REFUSED} and self.blocker is None:
             self.blocker = name
         return self._record(Step(name, status, detail, round(time.monotonic() - started, 1)))
@@ -116,6 +127,35 @@ class Recorder:
         if FAILED in statuses:
             return "failed"
         return "incomplete" if REFUSED in statuses else "passed"
+
+
+def retained_cleanup(error: BaseException) -> list[BaseException]:
+    """Errors in ``error``'s chain that still hold native process custody."""
+    found: list[BaseException] = []
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if callable(getattr(current, "retry_cleanup", None)):
+            found.append(current)
+        pending.extend((current.__cause__, current.__context__))
+    return found
+
+
+def settle_retained(errors: list[BaseException], *, seconds: float) -> list[str]:
+    """Retry each retained cleanup under its own deadline; unsettled errors stay in ``errors``."""
+    problems = []
+    for error in list(errors):
+        try:
+            error.retry_cleanup(deadline=time.monotonic() + seconds)  # type: ignore[attr-defined]
+        except Exception as failure:
+            problems.append(f"{type(failure).__name__}: {failure}")
+            continue
+        errors.remove(error)
+    return problems
 
 
 # --------------------------------------------------------------------------- routing
@@ -237,7 +277,17 @@ def main_source_commit(commits: Mapping[str, str]) -> str:
 
 def git(cwd: Path | None, *arguments: str, timeout: float = 300) -> str:
     prefix = ["git"] + (["-C", str(cwd)] if cwd is not None else [])
-    return guard.run_text([*prefix, *arguments], timeout=timeout).strip()
+    return guard.run_text([*prefix, *arguments], env=repository_neutral(os.environ), timeout=timeout).strip()
+
+
+def repository_neutral(environ: Mapping[str, str]) -> dict[str, str]:
+    """``environ`` without inherited repository selectors (``GIT_DIR``, ``GIT_INDEX_FILE``, ...).
+
+    They override ``-C`` and the producer's own checkout; credential configuration is kept.
+    """
+    from worktree_manager.git_routing import checkout_environment
+
+    return checkout_environment(environ)
 
 
 def resolve_seeds(tree: Path, apps: Sequence[str], *, main_mode: bool, commit: str | None) -> Seeds:
@@ -289,6 +339,18 @@ def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) 
     return missing
 
 
+def producer_environment(environ: Mapping[str, str], work: Path, *, cold_cache: bool) -> dict[str, str]:
+    temporary = work / "tmp"
+    temporary.mkdir(parents=True, exist_ok=True)
+    env = repository_neutral(environ)
+    env.update({name: str(temporary) for name in ("TMP", "TEMP", "TMPDIR")})
+    # Keep uv from writing interpreter shims or registry entries into the real profile.
+    env.update({"UV_PYTHON_INSTALL_BIN": "0", "UV_PYTHON_INSTALL_REGISTRY": "0"})
+    if cold_cache:
+        env["UV_CACHE_DIR"] = str(work / "uv-cache")
+    return env
+
+
 def produce(
     clone: Path, work: Path, components: Sequence[str], seeds: Seeds, *,
     deadline: float, cold_cache: bool, environ: Mapping[str, str],
@@ -296,14 +358,7 @@ def produce(
     """Compose the frozen candidate through the promotion producer, from the private clone."""
     from agent_procutil.owned_process import run_owned
 
-    temporary = work / "tmp"
-    temporary.mkdir(parents=True, exist_ok=True)
-    env = dict(environ)
-    env.update({name: str(temporary) for name in ("TMP", "TEMP", "TMPDIR")})
-    # Keep uv from writing interpreter shims or registry entries into the real profile.
-    env.update({"UV_PYTHON_INSTALL_BIN": "0", "UV_PYTHON_INSTALL_REGISTRY": "0"})
-    if cold_cache:
-        env["UV_CACHE_DIR"] = str(work / "uv-cache")
+    env = producer_environment(environ, work, cold_cache=cold_cache)
     argv = [
         sys.executable, "-I", "-B", "-c", _BOOT, str(clone / "tools" / "bootstrap_manager_release.py"),
         "--checkout", str(clone), "--commit", seeds.commit, "--repository", REPOSITORY,
@@ -465,7 +520,8 @@ class Conformance:
                 ("plan", self.plan), ("stage", self.stage), ("gate", self.gate),
                 ("activate", self.activate), ("private-endpoint", self.private_endpoint),
                 ("health", self.health), ("repeat", self.repeat), ("commands", self.commands),
-                ("stop", self.stop), ("cleanup", self.settled), ("residual", self.residual),
+                ("stop", self.stop), ("cleanup", self.settled), ("native-cleanup", self.native_cleanup),
+                ("residual", self.residual),
             ):
                 step(name, action, always=name in ALWAYS)
         finally:
@@ -734,6 +790,16 @@ class Conformance:
             raise AssertionError(f"unsettled cleanup receipts: {statuses}")
         return f"{len(statuses)} cleanup receipt(s) settled"
 
+    def native_cleanup(self) -> str:
+        retained = self.recorder.retained
+        if not retained:
+            raise NotApplicable("no step left an owned process's cleanup unsettled")
+        count = len(retained)
+        problems = settle_retained(retained, seconds=NATIVE_CLEANUP_SECONDS)
+        if problems:
+            raise AssertionError(f"{len(retained)} of {count} retained native cleanup(s) unsettled: {problems}")
+        return f"settled {count} retained native cleanup(s)"
+
     def residual(self) -> str:
         if self.lifecycle is None:
             raise NotApplicable("lifecycle never started")
@@ -783,6 +849,7 @@ class Conformance:
             "steps": [asdict(step) for step in self.recorder.steps],
             "wall_seconds": round(wall, 1),
             "guard": self.guard_result.as_dict() if self.guard_result is not None else None,
+            "unsettled_native_cleanup": len(self.recorder.retained),
             "verdict": self.recorder.verdict,
         }
 
@@ -849,6 +916,8 @@ def select_command(args: argparse.Namespace) -> int:
             handle.write(f"apps_json={json.dumps(result['apps'], separators=(',', ':'))}\n")
             for system in RUNNERS:
                 handle.write(f"{system}={'true' if system in result['systems'] else 'false'}\n")
+                shard_list = result["shards"].get(system, [])
+                handle.write(f"{system}_shards={json.dumps(shard_list, separators=(',', ':'))}\n")
             handle.write(f"apps={' '.join(result['apps'])}\n")
             handle.write(f"truncated={' '.join(result['truncated'])}\n")
     return 0
