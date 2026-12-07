@@ -235,6 +235,17 @@ uv-managed Python. Linux runners provide a recent source-built 3.11 release
 that older uv download catalogs lack, so the workflow pins a uv release that
 can download it.
 
+On Linux a workflow step runs inside a system unit, so a resident such as the
+Manager's daemon is launched in its own `systemd-run --user` scope, which
+needs the user's service manager. The fixture's private `XDG_RUNTIME_DIR`
+has none, so on a disposable host only the harness binds the existing
+manager's bus into the fixture the way the native-application test lane does
+(`plugin_test_lifecycle.py`); the transient scope is collected when the
+resident ends. The Linux job starts the runner user's manager
+(`user@<uid>.service`) when it is not already active and stops only a manager
+it started. Without that manager `plan` fails with an explicit message rather
+than the resident timing out at `activate`.
+
 `--summary <file>` appends the verdict and every failed or refused step to a
 Markdown file; the workflow points it at `$GITHUB_STEP_SUMMARY`.
 

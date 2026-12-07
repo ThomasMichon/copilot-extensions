@@ -298,6 +298,26 @@ def fixture_environment(
     return env
 
 
+def native_scope_route(env: dict[str, str], sandbox: Path, *, disposable: bool) -> dict[str, str]:
+    """Let a Linux resident's own systemd user scope reach this disposable host's user manager.
+
+    A caller inside a system unit (as a hosted runner's step is) launches residents through
+    `systemd-run --user --scope`, which needs the user manager the fixture's private
+    XDG_RUNTIME_DIR lacks. The committed native-application lane binds the existing manager;
+    the transient scope is collected when the resident ends. Never on a host that is kept.
+    """
+    if not disposable:
+        return env
+    from plugin_test_lifecycle import _bind_native_scope_bus, _native_scope_environment
+
+    try:
+        routed = _native_scope_environment(env)
+        _bind_native_scope_bus(routed, sandbox)
+    except ValueError as error:
+        raise ValueError(f"{error} Start this disposable host's user manager first.") from None
+    return routed
+
+
 @contextmanager
 def manager_subscriber(endpoint: Any, root: Path) -> Iterator[None]:
     """Hold real consumer demand so the Manager's idle linger cannot end it mid-run."""
@@ -520,7 +540,10 @@ class Conformance:
         if self.footprint is None:
             raise RuntimeError("no footprint to plan")
         footprint, kept = select_footprint(self.footprint, self.apps, self.work / "footprint-selected")
-        env = fixture_environment(self.real_env, self.fixture, selected=self.apps)
+        env = native_scope_route(
+            fixture_environment(self.real_env, self.fixture, selected=self.apps), self.fixture / "i",
+            disposable=guard.disposable_host(self.real_env, self.args.disposable_host),
+        )
         os.environ.clear()
         os.environ.update(env)
         self.home = Path(env["HOME"])

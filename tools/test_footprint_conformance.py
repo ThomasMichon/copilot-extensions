@@ -444,6 +444,22 @@ def test_the_fixture_routes_global_git_writes_and_repository_selectors_away_from
     assert not {"GIT_DIR", "GIT_WORK_TREE"} & {name.upper() for name in env}
 
 
+def test_only_a_disposable_host_binds_its_user_manager_for_resident_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import plugin_test_lifecycle
+
+    def no_bus(env: dict[str, str]) -> dict[str, str]:
+        raise ValueError("Native application testing requires an existing user-manager bus.")
+
+    monkeypatch.setattr(plugin_test_lifecycle, "_native_scope_environment", no_bus)
+    env = {"XDG_RUNTIME_DIR": str(tmp_path / "run")}
+
+    assert conformance.native_scope_route(env, tmp_path, disposable=False) is env
+    with pytest.raises(ValueError, match="Start this disposable host's user manager"):
+        conformance.native_scope_route(env, tmp_path, disposable=True)
+
+
 def test_git_and_the_producer_ignore_inherited_repository_selectors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

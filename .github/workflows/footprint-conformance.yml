@@ -38,6 +38,7 @@ on:
       - tools/bootstrap_manager_release.py
       - tools/runtime_application_project.py
       - tools/plugin_test_environment.py
+      - tools/plugin_test_lifecycle.py
       - apps/**
       - install/**
       - libs/**
@@ -200,6 +201,21 @@ jobs:
           version: "0.13.7"
       - name: Install harness tooling
         run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml
+      # A step runs inside a system unit, so a Linux resident starts in its own
+      # `systemd-run --user` scope; the harness binds this disposable runner's
+      # user manager for it (tools/footprint_conformance.md).
+      - name: Prepare the disposable user service manager
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          unit="user@$(id -u).service"
+          if systemctl is-active --quiet "$unit"; then
+            echo 'FC_USER_MANAGER_STARTED=0' >> "$GITHUB_ENV"
+          else
+            sudo systemctl start "$unit"
+            echo 'FC_USER_MANAGER_STARTED=1' >> "$GITHUB_ENV"
+          fi
+          test -S "/run/user/$(id -u)/bus"
       - name: Run conformance for each application in the shard
         shell: bash
         env:
@@ -267,6 +283,10 @@ jobs:
             ${{ env.FC_ROOT }}/*/logs/
           if-no-files-found: warn
           retention-days: 14
+      - name: Stop only the user service manager started for this job
+        if: always() && runner.os == 'Linux' && env.FC_USER_MANAGER_STARTED == '1'
+        shell: bash
+        run: sudo systemctl stop "user@$(id -u).service"
 
   conformance-linux:
     name: Conformance (Linux) - ${{ matrix.shard }}
