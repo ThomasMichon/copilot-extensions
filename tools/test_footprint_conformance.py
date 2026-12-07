@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,12 +13,13 @@ sys.path.insert(0, str(TOOLS))
 
 import footprint_conformance as conformance  # noqa: E402
 import footprint_conformance_guard as guard  # noqa: E402
+import footprint_conformance_roster as roster  # noqa: E402
 
 SOURCES = {
-    "worktree-manager": conformance.Source("worktree-manager", "worktree-manager", "worktree-manager"),
-    "agent-worktrees": conformance.Source("agent-worktrees", "plugins/agent-worktrees", "agent-worktrees"),
-    "agent-dispatch": conformance.Source("agent-dispatch", "plugins/agent-dispatch", "agent-dispatch"),
-    "agent-dispatch-service": conformance.Source(
+    "worktree-manager": roster.Source("worktree-manager", "worktree-manager", "worktree-manager"),
+    "agent-worktrees": roster.Source("agent-worktrees", "plugins/agent-worktrees", "agent-worktrees"),
+    "agent-dispatch": roster.Source("agent-dispatch", "plugins/agent-dispatch", "agent-dispatch"),
+    "agent-dispatch-service": roster.Source(
         "agent-dispatch-service", "services/dispatch", "dispatch-service",
     ),
 }
@@ -87,15 +89,15 @@ def test_isolation_guard_never_treats_an_unreadable_surface_as_clean(tmp_path: P
 def test_changed_paths_select_owning_apps_or_the_manager_for_shared_tooling(
     paths: list[str], expected: list[str],
 ) -> None:
-    assert conformance.changed_apps(paths, SOURCES) == expected
+    assert roster.changed_apps(paths, SOURCES) == expected
 
 
 def test_matrix_selects_apps_per_runner_and_reports_truncated_apps() -> None:
-    result = conformance.matrix(["b", "a", "c", "a"], ["linux", "windows"], limit=2)
+    result = roster.matrix(["b", "a", "c", "a"], ["linux", "windows"], limit=2)
 
     assert result == {"apps": ["a", "b"], "systems": ["windows", "linux"], "truncated": ["c"]}
-    assert conformance.matrix(["b", "a", "c"], ["linux"], limit=0)["truncated"] == []
-    assert conformance.matrix([], ["linux"])["systems"] == []
+    assert roster.matrix(["b", "a", "c"], ["linux"], limit=0)["truncated"] == []
+    assert roster.matrix([], ["linux"])["systems"] == []
 
 
 def test_select_writes_github_outputs_for_the_requested_roster(tmp_path: Path) -> None:
@@ -242,25 +244,25 @@ def test_discover_reads_declared_sources_and_names_components(tmp_path: Path) ->
         path.parent.mkdir(parents=True)
         path.write_text(json.dumps(record), encoding="utf-8")
 
-    declare("services/chat", {"schema": conformance.SOURCE_SCHEMA, "name": "agent-chat-service"})
-    declare("plugins/agent-ssh", {"schema": conformance.SOURCE_SCHEMA, "name": "agent-ssh"})
-    declare("worktree-manager", {"schema": conformance.SOURCE_SCHEMA, "name": "worktree-manager"})
-    declare("apps/agent-ssh", {"schema": conformance.SOURCE_SCHEMA, "name": "shadow"})
+    declare("services/chat", {"schema": roster.SOURCE_SCHEMA, "name": "agent-chat-service"})
+    declare("plugins/agent-ssh", {"schema": roster.SOURCE_SCHEMA, "name": "agent-ssh"})
+    declare("worktree-manager", {"schema": roster.SOURCE_SCHEMA, "name": "worktree-manager"})
+    declare("apps/agent-ssh", {"schema": roster.SOURCE_SCHEMA, "name": "shadow"})
     declare("plugins/other", {"schema": "other", "name": "other"})
 
-    assert conformance.discover(tmp_path) == {
-        "agent-chat-service": conformance.Source("agent-chat-service", "services/chat", "chat-service"),
-        "agent-ssh": conformance.Source("agent-ssh", "plugins/agent-ssh", "agent-ssh"),
-        "worktree-manager": conformance.Source("worktree-manager", "worktree-manager", "worktree-manager"),
+    assert roster.discover(tmp_path) == {
+        "agent-chat-service": roster.Source("agent-chat-service", "services/chat", "chat-service"),
+        "agent-ssh": roster.Source("agent-ssh", "plugins/agent-ssh", "agent-ssh"),
+        "worktree-manager": roster.Source("worktree-manager", "worktree-manager", "worktree-manager"),
     }
 
 
 def test_subset_composition_includes_first_party_application_dependencies(tmp_path: Path) -> None:
-    def project(directory: str, text: str) -> conformance.Source:
+    def project(directory: str, text: str) -> roster.Source:
         path = tmp_path / directory / "pyproject.toml"
         path.parent.mkdir(parents=True)
         path.write_text(text, encoding="utf-8")
-        return conformance.Source(directory.split("/")[-1], directory, conformance.component_name(directory))
+        return roster.Source(directory.split("/")[-1], directory, roster.component_name(directory))
 
     sources = {source.app: source for source in (
         project("services/dispatch", '[project]\nname = "svc"\ndependencies = ["Core_Lib>=1", "requests"]\n'),
@@ -277,10 +279,10 @@ def test_subset_composition_includes_first_party_application_dependencies(tmp_pa
         project("plugins/extra-app", '[project]\nname = "extra-app"\n'),
     )}
 
-    assert conformance.application_closure(tmp_path, ["dispatch"], sources) == [
+    assert roster.application_closure(tmp_path, ["dispatch"], sources) == [
         "dispatch", "core", "fleet", "ssh",
     ]
-    assert conformance.application_closure(tmp_path, ["extra-app"], sources) == ["extra-app"]
+    assert roster.application_closure(tmp_path, ["extra-app"], sources) == ["extra-app"]
 
 
 def test_footprint_projection_drops_composed_dependencies_but_keeps_ipc_edges(tmp_path: Path) -> None:
@@ -297,7 +299,7 @@ def test_footprint_projection_drops_composed_dependencies_but_keeps_ipc_edges(tm
     record = {"schema": "copilot-extensions.application-footprint", "version": 1, "apps": rows}
     (prepared / "footprint.json").write_text(json.dumps(record), encoding="utf-8")
 
-    path, kept = conformance.select_footprint(prepared, ["client", "svc"], tmp_path / "selected")
+    path, kept = roster.select_footprint(prepared, ["client", "svc"], tmp_path / "selected")
 
     assert (path, kept) == (tmp_path / "selected", ["svc", "broker", "client"])
     assert json.loads((path / "footprint.json").read_text(encoding="utf-8")) == {
@@ -305,12 +307,31 @@ def test_footprint_projection_drops_composed_dependencies_but_keeps_ipc_edges(tm
     }
     assert sorted(p.name for p in (path / "apps").iterdir()) == ["broker", "client", "svc"]
     assert (path / "apps" / "client" / "application.json").read_text(encoding="utf-8") == "client"
-    assert conformance.select_footprint(prepared, ["svc", "shared-root-lib", "client"], tmp_path / "all") == (
+    assert roster.select_footprint(prepared, ["svc", "shared-root-lib", "client"], tmp_path / "all") == (
         prepared, ["svc", "shared-root-lib", "broker", "client"],
     )
     assert not (tmp_path / "all").exists()
     with pytest.raises(ValueError, match="no application"):
-        conformance.select_footprint(prepared, ["absent"], tmp_path / "absent")
+        roster.select_footprint(prepared, ["absent"], tmp_path / "absent")
+
+
+def test_command_probes_detect_a_launcher_that_drops_arguments() -> None:
+    def result(code: int, stdout: str, stderr: str = "") -> SimpleNamespace:
+        return SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+
+    shown = result(0, "usage: tool [--version]\n")
+
+    assert conformance.arguments_dropped(shown, result(0, "tool 1.2.3\n")) is None
+    assert conformance.arguments_dropped(shown, result(2, "", "error: unrecognized arguments: --version\n")) is None
+    assert "identical results" in str(conformance.arguments_dropped(shown, result(0, "usage: tool [--version]\n")))
+    status = result(1, "", "no project registered\n")
+    assert "identical results" in str(conformance.arguments_dropped(status, status))
+
+
+def test_windows_slot_depth_preflight_names_only_overlong_slots() -> None:
+    slots = {"short": Path("C:/w") / "a", "deep": Path("C:/w") / ("v" * conformance.WINDOWS_DIRECTORY_LIMIT)}
+
+    assert conformance.deep_slots(slots) == {"deep": len(str(slots["deep"]))}
 
 
 def test_main_mode_requires_one_exact_promoted_source_commit() -> None:

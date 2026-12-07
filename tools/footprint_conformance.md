@@ -58,8 +58,12 @@ residual -> service-survival -> isolation-guard`.
 - `repeat` runs activation again and requires the same service process to be
   reused, with no new fixture processes left behind.
 - `commands` runs every declared command with `--help` (exit 0, non-empty
-  output) and then with a unique probe argument that must be echoed back,
-  proving arguments survive the launcher.
+  output) and then `--version`, whose result (exit code and output, whether
+  the command supports or rejects it) must differ from `--help`'s. A launcher
+  that drops arguments makes both probes run the same default, so this proves
+  arguments survive the launcher using only conventional read-only arguments.
+  Declared commands must therefore treat `--help` and `--version` as harmless;
+  never as a fall-through to their default action.
 - `stop` releases the `daemon_test_lifecycle` lease; `cleanup` requires every
   cleanup receipt to be `settled`; `residual` requires no tracked process,
   listener or fixture-rooted process to remain.
@@ -114,7 +118,9 @@ python tools/footprint_conformance.py select --changed-paths-file changed.txt
   promoted bytes; `--footprint` reuses an already prepared footprint and skips
   composition.
 - `--work-root` must be new or empty; everything the run writes stays there.
-  It is removed after a passing run unless `--keep` is given.
+  It is removed after a passing run unless `--keep` is given. On Windows keep
+  it short: version slots become process working directories, and `plan`
+  fails when a slot path exceeds the 258-character `CreateProcess` limit.
 - `--tolerate-active-profile` ignores ordinary activity from other sessions on
   a developer profile (worktree state, logs, update state, daemon registries).
   Such changes still fail the run if they name its work root. Add narrower
