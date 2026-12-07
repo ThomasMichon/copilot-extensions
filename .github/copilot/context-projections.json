@@ -8,12 +8,12 @@
       "fallback": {
         "destination": ".github/copilot/context-fallbacks/agent-dispatch/blocked-task-fallback.md",
         "renderedBytes": 2742,
-        "renderedSha256": "098e2b5b890366fad760f7f4cc18eac56e4abc3590bc5dfa1b1667198b3da247"
+        "renderedSha256": "3052f4a2db09c6d42a129a8eeff208e8b094dbd8e268761b3eaedc906c85b424"
       },
       "plugin": "agent-dispatch@copilot-extensions",
-      "pluginVersion": "0.24.0-dev1",
+      "pluginVersion": "0.24.1-dev1",
       "renderedBytes": 1463,
-      "renderedSha256": "d1cbd3a804d601a39f61982947d85bca68c61aa7b83879657bed2be4e046f26f",
+      "renderedSha256": "c69dd9d1d11afa84f8f72a6ff969df54113c5b42acd704a8d40b2b56b52ba1fc",
       "sourceId": "blocked-task-fallback",
       "template": "instructions/blocked-task-fallback.instructions.md",
       "templateBytes": 1958,
