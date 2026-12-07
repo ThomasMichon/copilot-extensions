@@ -84,6 +84,14 @@ Operator statements, in order:
    trying to edit the same real source files."
 6. Chose the full plan: start with the unit manifest, then work down the
    conflict table.
+7. "Let's avoid anything which requires producing a hash of a current commit.
+   Can't promotion itself just do a git diff from last time to see what
+   changed?"
+8. "We should set it as a strong repo invariant/guidance that we will not
+   accept systems where producing a PR requires taking hashes of current
+   files and submitting them as part of the same PR. Any system which needs
+   to perform "lock-in" of certain hashes will do it via post-checkin
+   workflows; these should be used as change-triggers only."
 
 Agent recommendations in the Plan are the measured conflict classes and
 their proposed replacements; phases 2–6 follow the operator's choice in (6).
@@ -96,9 +104,12 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ## Plan
 
+### Phase 0 — Invariant
+- [x] "No same-PR hash pins" is repository guidance (`CONTRIBUTING.md`, `.github/copilot-instructions.md`, `REVIEW.md`), with the exceptions below tracked here.
+
 ### Phase 1 — Derived unit packet ([design](unit-packet-derivation.md))
-- [ ] 1a. Main's controller derives the template from the run's packet when the checked-in manifest is absent; promote to Main.
-- [ ] 1b. Only after 1a is live on Main: runner derives selection, closure, coverage and budget; delete `tools/promotion-unit-manifest.json` and move its readers; update docs and contributor guidance.
+- [ ] 1a. Unit evidence binds to commits, not per-file digests: the qualifier accepts a Dev commit without the manifest, checks Dev-to-candidate equality with Git, and recomputes selection from the reviewed test directory and in-file exclusions. A promotion qualifies with it. (The digest-based draft #15661 is on hold.)
+- [ ] 1b. Only after a promotion qualifies with 1a: the runner selects every case in the test directory minus in-file exclusions, records the commit and the files it read, and emits no per-file digests; delete `tools/promotion-unit-manifest.json` and move its readers; PR-CI reuse compares the evidence commit to the new head with `git diff` over the files read; update docs and contributor guidance.
 - [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
 ### Phase 2 — Footprint producer digests
@@ -115,7 +126,16 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Phase 6 — Keep it fixed
 - [ ] Scheduled conflict-hotspot report using the measurement above.
-- [ ] Contribution rule: no checked-in digests of repository files, no minified multi-concern files, no enumerations a directory or glob can express.
+- [ ] Contribution rule: no minified multi-concern files, no enumerations a directory or glob can express. (Hash pins: Phase 0.)
+
+### Same-PR hash pin exceptions
+Found by scanning tracked files for the SHA-256 of another tracked file's current bytes, plus the conflict replay. Each is retired, moved to a post-merge workflow, or shown not to require contributor updates.
+- [ ] `tools/promotion-unit-manifest.json` source digests (1,657) — Phase 1.
+- [ ] Agent MCP uninstall-profile `producers` digests — Phase 2.
+- [ ] `# payload-command-catalog-sha256:` headers (41 files).
+- [ ] `plugins/copilot-extensions-maintainer/python-emitted-inputs.json` digests.
+- [ ] Agent Bridge wire-contract evidence (`plugins/agent-bridge/contract/`) and captured test fixtures (`plugins/agent-bridge/tests/fixtures/`): classify whether captures are contributor steps.
+- [ ] Inline digest constants in source (for example `plugins/agent-mcp/scripts/installer_dependency_policy.py`).
 
 ## Validation Plan
 
@@ -133,3 +153,13 @@ _Pending._
 ### 2026-12-07 — Kickoff
 - Conflict replay measured; effort created with operator-approved full plan.
 - Rejected an interim one-entry-per-line manifest layout: it clears only 72 of 146 replayed manifest conflicts and exceeds the 1 MiB file cap.
+
+### 2026-12-07 — No same-PR hash pins
+- Plan landed in #15654.
+- Operator steers 7–8: no system may require a PR to commit hashes of its own files; lock-in happens after merge and only triggers refreshes. Added as Phase 0 guidance; scanned and listed existing exceptions.
+- Phase 1 redesigned around commit identity and `git diff`. The digest-based 1a draft (#15661) is held: it rebuilt the template from per-file digests the runner records, which this rule rules out. Its Copilot review also asked whether packet-provided selection is acceptable; recomputing selection from the reviewed directory answers that.
+- The qualifier and publisher run from the promoted Dev commit and Main's workflow only passes the manifest path, so Phase 1 needs no controller change while that argument stays.
+- Editing `tools/qualify_promotion_candidate.py` turns on the whole-file strict type check (143 existing errors), so new qualifier logic goes in a new, fully typed module.
+- Collecting the test directory finds 82 cases the manifest does not admit (14 of them in `test_candidate_workflow.py` and `test_unittest_lifecycle.py`, which are never collected), so 1b needs in-file exclusions or moves.
+- Promotion's full unit run takes about 4 minutes, so promotion keeps running every case on the exact candidate rather than skipping by diff.
+- `TESTING.md` has 73 bytes left under the 1 MiB file cap; Phase 4 is also a size problem.

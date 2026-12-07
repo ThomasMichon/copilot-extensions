@@ -35,9 +35,9 @@ conflict.
 |---|---|---|
 | Exact required test set | Enumerated nodes | The directory is the selection. Every node collected under `tools/promotion_unit_tests/` is required; collection errors, skips, xfails, a `test_*.py` that collects nothing and any non-passing phase fail. Ineligible tests live outside the directory. The run's artifact lists the nodes; the PR summary reports the count change against the base. |
 | Import closure is eligible (no native loads, no unadmitted modules) | Enrollment review of the `sources` list | Runtime policy on the observed closure (imports and guarded opens): regular files inside the repository, shipped by release scope, and no extension-module loads from repository paths. The existing effects audit (`tools/promotion_unit_effects.py`) keeps refusing every active-run `ctypes` load regardless of location; validation includes an outside-repository library path. |
-| Evidence binds exact bytes | Checked-in SHA-256 pins | The checkout must be clean at start and end. The artifact records the SHA-256 of the bytes the run actually read, separately from the Git commit that identifies the source revision. Checkout can transform bytes (`.gitattributes` gives `*.ps1` CRLF), so the binding never substitutes blob IDs for consumed bytes; validation includes a CRLF-transformed input. |
-| Reuse of PR evidence | Commit identity plus manifest digest | Commit identity plus the derivation profile and packet-tree ID. |
-| Candidate composition binds Dev bytes | Template from the checked-in file | Template from the Dev run's artifact, verified against the clean Dev checkout. |
+| Evidence binds exact bytes | Checked-in SHA-256 pins | Commit identity. The checkout must be clean (`git status`) at start and end, and the artifact records the commit and the files the run read. No per-file digests are stored or emitted. Where two checkouts must hold the same bytes (Dev and candidate, vendored copy and origin), compare the checked-out bytes directly, which also covers checkout transforms such as `.gitattributes` CRLF for `*.ps1`; validation includes a CRLF-transformed input. |
+| Reuse of PR evidence | Commit identity plus manifest digest | Commit identity plus the derivation profile; earlier evidence is reused only when `git diff` from its commit to the new head touches none of the files it read. |
+| Candidate composition binds Dev bytes | Template from the checked-in file | Selection checked against the reviewed Dev test directory and in-file exclusions; closure from the run's list of files read; Dev and candidate bytes compared directly. |
 | Production coverage | Enumerated targets | Every production `.py` file in the observed closure; the existing per-test production-call check stays. |
 | Budget | Field | Runner constant (300; Windows-native 600). |
 | Unit sources ship to Main | Release-scope check over manifest names | Same check over the observed closure, against per-directory `.promotionignore` files. |
@@ -71,21 +71,31 @@ in the measured window), so this window costs little.
 
 ## Delivery order
 
-Main's reviewed controller reads the checked-in manifest from the Dev
-checkout and requires the candidate to keep its bytes. The promotion run that
-carries a Dev change uses Main's controller, so Main must accept the derived
-form before Dev stops writing pins.
+Main's promotion workflow passes `--unit-manifest tools/promotion-unit-manifest.json`
+to the qualifier and publisher, which run from the Dev commit being promoted
+(`reviewed-helpers`). The qualifier reads that file from the Dev checkout and
+requires the candidate to keep its bytes. Keeping the workflow argument
+unchanged avoids a separate Main controller transaction, so the qualifier must
+accept an absent file before Dev stops writing it. No step may require a
+contributor to commit a hash (`CONTRIBUTING.md`, "No same-PR hash pins").
 
-1. **1a — Controller accepts derived evidence.** When the Dev checkout has no
-   `tools/promotion-unit-manifest.json`, qualification takes its template from
-   the run's own packet manifest and verifies it independently: every source
-   matches the clean Dev bytes, every `test_*.py` in the packet directory was
-   imported, sources ship under release scope, and the budget fits. With the
-   file present, behavior is unchanged. No workflow change. Promote to Main.
-2. **1b — Runner derives; file retired.** The runner computes selection,
-   closure, coverage and budget and emits the same evidence schema. The same
-   PR deletes `tools/promotion-unit-manifest.json` and moves its other readers
-   (PR reuse identity, release-scope and controller checks, native-lane and
+1. **1a — Qualifier accepts commit-bound evidence.** When the Dev checkout
+   has no `tools/promotion-unit-manifest.json`, `candidate-units-v3`
+   qualification takes the run's collected nodes and files read from its
+   packet and checks them without per-file digests: the candidate stores no
+   manifest either; every `test_*.py` directly in the packet directory that
+   is not excluded in its own source contributes a passing node; every file
+   read is byte-identical in the clean Dev and candidate checkouts (or in a
+   vendored copy and its origin); the release helper contract is bound; files
+   read ship under release scope; and the budget fits. With the file present,
+   behavior is unchanged. New logic lives in a new, fully typed module. No
+   workflow change. Confirm a promotion qualifies with it before 1b.
+2. **1b — Runner derives; file retired.** The runner collects the whole
+   directory minus in-file exclusions, records the commit and the files it
+   read, and emits no per-file digests. The same PR deletes
+   `tools/promotion-unit-manifest.json`, moves files that must not run out of
+   the directory, and moves its other readers (PR reuse by `git diff` over
+   the files read, release-scope and controller checks, native-lane and
    AST-guard selection) to the packet directory or the run artifact, and
    updates `TESTING.md`, `docs/pipelines.md` and contributor guidance.
 3. **1c — `.promotionignore`.** Per-directory files and a path-query reader
@@ -100,9 +110,9 @@ repository's 1 MiB file cap.
 ## Open questions
 
 - `test_candidate_workflow.py` and `test_unittest_lifecycle.py` sit in the
-  packet directory but contribute no enumerated nodes. Collection still
-  imports them, so 1a's completeness rule holds; confirm before 1b whether
-  they should move out of the directory.
+  packet directory but are never collected (14 cases), and 68 more cases in
+  admitted files are deselected: 82 collected cases are not admitted. 1b must
+  run them, exclude them in their own source, or move them out.
 - Confirm the vendored-copy origin rule (candidate path → canonical Dev path)
   can be computed from byte equality and the existing sync declarations
   rather than the template.

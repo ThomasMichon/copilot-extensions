@@ -96,6 +96,13 @@ These repo-specific rules must be followed by any change:
   watcher computes segments off the render path. Regressions here cause severe
   input latency and are covered by guard tests.
 
+- **No same-PR hash pins.** A PR must never need to commit a hash of files in
+  its own tree for checks to pass. Bind evidence to commit SHAs and use
+  `git diff` or Git object IDs to find changes; systems that must lock in
+  hashes do so from a post-merge workflow, and a mismatch only triggers a
+  refresh. Flag new pins or extensions of existing ones. See CONTRIBUTING.md
+  "No same-PR hash pins".
+
 ## Full details
 
 - [`REVIEW.md`](../REVIEW.md) — directives for the automatic code-review
