@@ -759,7 +759,12 @@ def test_shared_packed_reads_scan_replace_refs_once_per_stable_read(
     packed.write_text(f"{_BASE} refs/tags/v1\n", encoding="utf-8")
     scans: list[int] = []
     real_scan = memo._has_replace_refs
-    monkeypatch.setattr(memo, "_has_replace_refs", lambda refs: scans.append(len(refs)) or real_scan(refs))
+
+    def counting_scan(refs: dict[str, str]) -> bool:
+        scans.append(len(refs))
+        return real_scan(refs)
+
+    monkeypatch.setattr(memo, "_has_replace_refs", counting_scan)
     shared = memo._PackedReads()
 
     assert shared.shared(tmp_path) == ({"refs/tags/v1": _BASE}, False)
@@ -768,7 +773,8 @@ def test_shared_packed_reads_scan_replace_refs_once_per_stable_read(
 
     packed.write_text(f"{_BASE} refs/tags/v1\n{_MOVED} refs/replace/{_BASE}\n", encoding="utf-8")
     _touch(packed, 5)
-    assert shared.shared(tmp_path) is not None and shared.shared(tmp_path)[1] is True
+    rewritten = shared.shared(tmp_path)
+    assert rewritten is not None and rewritten[1] is True
     assert scans == [1, 2]
 
 
