@@ -20,6 +20,7 @@ import sys
 import pytest
 
 from ssh_manager.config_sources import SSHConfig
+from ssh_manager.forward_failure import failed_requested_forwards, remote_forward_failures
 from ssh_manager.manager import ConnectionManager
 from ssh_manager.platform import MultiplexMode, PlatformInfo
 
@@ -208,6 +209,55 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         _, stderr = await asyncio.wait_for(refused.communicate(), timeout=15)
         assert refused.returncode != 0
         assert b"remote port forwarding failed" in stderr
+
+
+@pytest.mark.asyncio
+async def test_a_quiet_profile_still_reports_a_refused_forward(tmp_path: Path) -> None:
+    """A far-side port another client holds ends the client with a readable refusal."""
+    sshd, keygen, _ = _tools()
+    async with contextlib.AsyncExitStack() as cleanup:
+        port = await _start_server(tmp_path, sshd, keygen, cleanup)
+        (tmp_path / "ssh_config").write_text(
+            _profile(tmp_path, "target", port).replace("LogLevel ERROR", "LogLevel QUIET"),
+            encoding="ascii",
+        )
+        platform = PlatformInfo(
+            mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
+        )
+        manager = ConnectionManager(platform=platform)
+        cleanup.push_async_callback(manager.disconnect_all)
+        holder_target, holder_port = await _serve(b"holder\n")
+        cleanup.push_async_callback(_close_listener, holder_target)
+        listener = _free_port()
+        clients: list[asyncio.subprocess.Process] = []
+        cleanup.push_async_callback(_reap_clients, clients)
+        source = _Source(SSHConfig(host_alias="target", config_file=str(tmp_path / "ssh_config")))
+        await manager.ensure_connected("target", source)
+
+        async def client(forward: str, stderr: int) -> asyncio.subprocess.Process:
+            argv, env = await manager.direct_stdio_command(
+                "target", "cat", port_forwards=[forward],
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=stderr, env=env,
+            )
+            clients.append(proc)
+            return proc
+
+        holder = await client(
+            f"-R {listener}:127.0.0.1:{holder_port}", asyncio.subprocess.DEVNULL,
+        )
+        await _until(lambda: _equal(_banner(listener), b"holder\n"))
+
+        requested = f"-R {listener}:127.0.0.1:{_free_port()}"
+        refused = await client(requested, asyncio.subprocess.PIPE)
+        _, stderr = await asyncio.wait_for(refused.communicate(), timeout=15)
+        assert refused.returncode == 255
+        assert failed_requested_forwards(stderr, [requested]) == (requested,)
+        assert [failure.fatal for failure in remote_forward_failures(stderr)] == [True]
+        assert holder.returncode is None
+        assert await _banner(listener) == b"holder\n"
 
 
 @pytest.mark.asyncio
