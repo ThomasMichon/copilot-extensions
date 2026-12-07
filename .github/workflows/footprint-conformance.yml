@@ -24,6 +24,7 @@ on:
       - .github/workflows/footprint-conformance.yml
       - tools/footprint_conformance.py
       - tools/footprint_conformance_guard.py
+      - tools/footprint_conformance_producer.py
       - tools/footprint_conformance_roster.py
       - tools/test_footprint_conformance.py
       - tools/application_footprint.py

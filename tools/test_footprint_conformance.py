@@ -17,6 +17,7 @@ sys.path.insert(0, str(TOOLS))
 
 import footprint_conformance as conformance  # noqa: E402
 import footprint_conformance_guard as guard  # noqa: E402
+import footprint_conformance_producer as producer  # noqa: E402
 import footprint_conformance_roster as roster  # noqa: E402
 
 SOURCES = {
@@ -288,11 +289,11 @@ def test_git_and_the_producer_ignore_inherited_repository_selectors(
     monkeypatch.setenv("GIT_INDEX_FILE", str(stray / "index"))
     monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
 
-    clone = conformance.checkout(tree, work, conformance.Seeds(commit, commit, commit, commit, False))
+    clone = producer.checkout(tree, work, producer.Seeds(commit, commit, commit, commit, False))
 
-    assert conformance.git(clone, "rev-parse", "HEAD") == commit
+    assert producer.git(clone, "rev-parse", "HEAD") == commit
     assert not stray.exists()
-    env = conformance.producer_environment(
+    env = producer.producer_environment(
         {key: value for key, value in os.environ.items() if key.upper() != "UV_CREDENTIALS_DIR"},
         work, cold_cache=True, cwd=clone, run_metadata=_fake_uv(monkeypatch, tmp_path)[0],
     )
@@ -331,7 +332,7 @@ def test_the_producer_keeps_feed_auth_and_cache_but_moves_its_state_out_of_the_r
         "XDG_STATE_HOME": str(real_state), "UV_DEFAULT_INDEX": "https://feed.example.invalid/simple",
     })
 
-    env = conformance.producer_environment(environ, work, cold_cache=False, cwd=tmp_path, run_metadata=run_metadata)
+    env = producer.producer_environment(environ, work, cold_cache=False, cwd=tmp_path, run_metadata=run_metadata)
 
     assert calls == [("auth", str(real_local)), ("cache", str(real_local))]  # captured before the move
     assert env["UV_CREDENTIALS_DIR"] == str((tmp_path / "roaming" / "uv" / "credentials").resolve())
@@ -343,7 +344,7 @@ def test_the_producer_keeps_feed_auth_and_cache_but_moves_its_state_out_of_the_r
     for name in ("LOCALAPPDATA", "XDG_STATE_HOME"):
         monkeypatch.setenv(name, env[name])
     assert governed_feed_trust._provenance_key_dir().is_relative_to(work)
-    cold = conformance.producer_environment(environ, work, cold_cache=True, cwd=tmp_path, run_metadata=run_metadata)
+    cold = producer.producer_environment(environ, work, cold_cache=True, cwd=tmp_path, run_metadata=run_metadata)
     assert cold["UV_CACHE_DIR"] == str(work / "uv-cache") and [call[0] for call in calls[2:]] == ["auth"]
 
     profile = guard.RealProfile(home=home, daemon_registry=tmp_path / "registry", environment=environ)
@@ -474,11 +475,11 @@ def test_produce_prerequisites_name_a_missing_feed_and_a_shared_work_root(
     monkeypatch.setitem(sys.modules, "governed_feed_trust", SimpleNamespace(_validated_trusted_index_url=index))
     monkeypatch.setitem(sys.modules, "agent_procutil", SimpleNamespace(python_cache_permissions=permissions))
 
-    assert conformance.produce_prerequisites(work, {"UV_DEFAULT_INDEX": feed}, cwd=clone) == []
+    assert producer.produce_prerequisites(work, {"UV_DEFAULT_INDEX": feed}, cwd=clone) == []
     assert consulted == [clone.resolve()]  # uv project configuration is the clone's, not the caller's
 
     shared.add(work)
-    missing = conformance.produce_prerequisites(work, {"UV_DEFAULT_INDEX": "https://pypi.org/simple"}, cwd=clone)
+    missing = producer.produce_prerequisites(work, {"UV_DEFAULT_INDEX": "https://pypi.org/simple"}, cwd=clone)
     assert len(missing) == 2
     assert "not privately owned" in missing[0]
     assert "governed package feed" in missing[1]
@@ -561,7 +562,7 @@ def test_applications_are_discovered_from_the_resolved_source_not_the_working_tr
     (clone / "plugins" / "agent-x" / "application-source.json").write_text(
         json.dumps({"schema": roster.SOURCE_SCHEMA, "name": "agent-x"}), encoding="utf-8",
     )
-    seeds = conformance.Seeds("c" * 40, "a" * 40, "b" * 40, "d" * 40, False)
+    seeds = producer.Seeds("c" * 40, "a" * 40, "b" * 40, "d" * 40, False)
     produced: dict[str, object] = {}
 
     def produce(source: Path, work: Path, components: list[str], resolved: object, **_: object) -> Path:
@@ -733,7 +734,7 @@ def test_windows_slot_depth_preflight_names_only_overlong_slots() -> None:
 def test_main_mode_requires_one_exact_promoted_source_commit() -> None:
     commit = "a" * 40
 
-    assert conformance.main_source_commit({"x": commit, "y": commit}) == commit
+    assert producer.main_source_commit({"x": commit, "y": commit}) == commit
     for commits in ({"x": commit, "y": "b" * 40}, {"x": "abc"}, {"x": ""}):
         with pytest.raises(ValueError, match="one exact source commit"):
-            conformance.main_source_commit(commits)
+            producer.main_source_commit(commits)
