@@ -30,7 +30,7 @@ _identity = _load(
 )
 _original = _load(
     "promotion_original_cell_installer",
-    ROOT / "plugins/agent-machines/tests/test_cell_installer.py",
+    ROOT / "tools/promotion_unit_originals/agent_machines_cell_installer.py",
 )
 
 

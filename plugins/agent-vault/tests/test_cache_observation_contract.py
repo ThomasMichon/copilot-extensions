@@ -1,63 +1,22 @@
-"""Actor-free admission of the actual observation presentation contract."""
+"""Plugin-suite entry for a test module Main releases with the promotion packet.
+
+Main omits this plugin's tests, so the canonical module lives at
+`tools/promotion_unit_originals/agent_vault_cache_observation_contract.py` where the candidate unit packet can execute it.
+"""
 
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
-from types import ModuleType
 
-
-def owner() -> ModuleType:
-    path = (
-        Path(__file__).resolve().parents[1] / "src/agent_vault/cache_observation_contract.py"
-    )
-    spec = importlib.util.spec_from_file_location("unit_vault_observation_contract", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_boolean_or_effectful_peer_advertisement_cannot_enable_observation() -> None:
-    contract = owner()
-    receiver = "1" * 32
-    metadata = contract.describe(receiver)
-    health = {"ok": True, "accepting_work": True, "cache_observation": metadata}
-    assert contract.supported(health) == receiver
-    for key, value in (("version", True), ("max_targets", True), ("protected_state_effects", "maintenance")):
-        changed = {**health, "cache_observation": {**metadata, key: value}}
-        assert contract.supported(changed) is None
-    assert contract.supported({"ok": True, "accepting_work": True}) is None
-
-
-def test_unknown_predicates_and_untrusted_output_do_not_become_negative_evidence() -> None:
-    contract = owner()
-    snapshot = contract.empty_snapshot(1)
-    assert contract.valid_snapshot(snapshot, 1)
-    assert snapshot["targets"][0]["blocked"] is None
-    snapshot["targets"][0]["blocked"] = False
-    assert contract.valid_snapshot(snapshot, 1)
-    snapshot["targets"][0]["value"] = "synthetic-secret"
-    assert not contract.valid_snapshot(snapshot, 1)
-    del snapshot["targets"][0]["value"]
-    snapshot["primary"]["state"] = ["synthetic-private-diagnostic"]
-    assert not contract.valid_snapshot(snapshot, 1)
-
-
-def test_incomplete_or_unbound_snapshot_never_claims_qualification() -> None:
-    contract = owner()
-    snapshot = contract.empty_snapshot(0)
-    snapshot.update(state="inspected", complete=True)
-    assert not contract.valid_snapshot(snapshot, 0)
-    snapshot["selection"].update(
-        identity="a" * 64, recovery="inactive", coordination="not-required",
-    )
-    snapshot["primary"].update(state="readable", protection="fernet")
-    snapshot["key"].update(state="present", envelope="bare", rewrap_on_write=True)
-    snapshot["replica"]["state"] = "absent"
-    snapshot["revocations"].update(state="missing", bytes=0, fence_count=0)
-    assert contract.valid_snapshot(snapshot, 0)
-    snapshot["selection"]["identity"] = None
-    assert not contract.valid_snapshot(snapshot, 0)
-    snapshot["selection"]["identity"] = "synthetic-private-path"
-    assert not contract.valid_snapshot(snapshot, 0)
+_path = Path(__file__).resolve().parents[3] / "tools/promotion_unit_originals/agent_vault_cache_observation_contract.py"
+_spec = importlib.util.spec_from_file_location("original_agent_vault_cache_observation_contract", _path)
+assert _spec is not None and _spec.loader is not None
+_original = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _original
+_spec.loader.exec_module(_original)
+globals().update({
+    name: value for name, value in vars(_original).items()
+    if not (name.startswith("__") and name.endswith("__"))
+})

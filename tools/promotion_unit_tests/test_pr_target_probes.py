@@ -19,7 +19,7 @@ try:
     ]
     _spec = importlib.util.spec_from_file_location(
         "promotion_original_pr_target_probes",
-        WORKTREES / "tests/test_pr_target_probes.py",
+        ROOT / "tools/promotion_unit_originals/agent_worktrees_pr_target_probes.py",
     )
     assert _spec and _spec.loader
     _original = importlib.util.module_from_spec(_spec)
