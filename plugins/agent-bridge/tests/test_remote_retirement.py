@@ -619,3 +619,136 @@ async def test_recovery_never_rebuilds_a_retiring_launch(
     else:
         with pytest.raises(Rebuilt):
             await manager._recover_remote_host_records(session_ids={"s1"})
+
+
+def _install_handles(manager: Any, events: list[str], tag: str) -> tuple[Any, Any]:
+    """A forward and a relay supervisor this daemon holds; ``events`` logs their teardown."""
+    forward = SimpleNamespace(_proc=SimpleNamespace(
+        returncode=None, kill=lambda: events.append(f"{tag}-forward"),
+    ))
+    relay = SimpleNamespace(stop_nowait=lambda: events.append(f"{tag}-relay"))
+    manager._forwards["s1"] = forward
+    manager._relays["s1"] = [relay]
+    return forward, relay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked_by", ["startup", "another_writer"])
+async def test_the_heartbeat_stops_this_daemons_handles_before_releasing_targets(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch, marked_by: str,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(manager, "_release_launch_targets", lambda _sid: events.append("release"))
+    _install_handles(manager, events, "old")
+    marked = _retiring(_record())
+    if marked_by == "startup":
+        manager._host_index.register(marked)
+        manager._finish_interrupted_retirements()
+    else:
+        manager._host_index.register(_record())
+        _other_writer(manager).register(marked)
+        assert manager._note_remote_retirement(marked)
+    far_side["during"] = lambda: events.append("stop")
+
+    assert await manager.retry_remote_retirements() == 1
+    await _settle(manager)
+
+    assert events == ["old-relay", "old-forward", "stop", "release"]
+    assert "s1" not in manager._forwards and "s1" not in manager._relays
+    assert _other_writer(manager).get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["admit_relaunch", "reattach"])
+async def test_a_resume_stops_this_daemons_handles_before_releasing_targets(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(manager, "_release_launch_targets", lambda _sid: events.append("release"))
+    session = _session(manager)
+    _install_handles(manager, events, "old")
+    manager._host_index.register(_retiring(_record()))
+    far_side["during"] = lambda: events.append("stop")
+
+    async with launch_lock_scope(session):
+        if entry == "admit_relaunch":
+            assert await manager._admit_relaunch(session) is None
+        else:
+            assert not await manager._try_reattach_live_host(session)
+
+    assert events == ["old-relay", "old-forward", "stop", "release"]
+    assert "s1" not in manager._forwards and "s1" not in manager._relays
+    assert manager._host_index.get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["heartbeat", "resume"])
+async def test_a_replacements_handles_installed_during_the_stop_are_kept(
+    manager: Any, far_side: dict[str, Any], entry: str,
+) -> None:
+    events: list[str] = []
+    session = _session(manager) if entry == "resume" else None
+    _install_handles(manager, events, "old")
+    old = _retiring(_record())
+    manager._host_index.register(old)
+    installed: list[Any] = []
+    far_side["during"] = lambda: installed.extend(_install_handles(manager, events, "new"))
+
+    if session is not None:
+        async with launch_lock_scope(session):
+            assert await manager._admit_relaunch(session) is None
+    else:
+        manager._schedule_remote_reap(old, "test reap")
+        await _settle(manager)
+
+    forward, relay = installed
+    assert events == ["old-relay", "old-forward"]
+    assert manager._forwards["s1"] is forward
+    assert manager._relays["s1"] == [relay]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("standing", ["absent", "replacement", "readopted"])
+async def test_handles_are_left_alone_unless_the_retiring_launch_still_stands(
+    manager: Any, far_side: dict[str, Any], standing: str,
+) -> None:
+    events: list[str] = []
+    forward, relay = _install_handles(manager, events, "current")
+    old = _retiring(_record())
+    if standing == "replacement":
+        _other_writer(manager).register(
+            _record(nonce="next-launch", host_pid=950, child_pid=951, created_at=2000.0),
+        )
+    elif standing == "readopted":
+        _other_writer(manager).register(_record())
+
+    manager._schedule_remote_reap(old, "test reap")
+    await _settle(manager)
+
+    assert events == []
+    assert manager._forwards["s1"] is forward
+    assert manager._relays["s1"] == [relay]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_index_leaves_the_resumes_handles_and_targets_alone(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    session = _session(manager)
+    forward, relay = _install_handles(manager, events, "old")
+    old = _retiring(_record())
+    manager._host_index.register(old)
+
+    def unreadable(_session_id: str) -> Any:
+        raise HostIndexFenceError("read")
+
+    monkeypatch.setattr(manager._host_index, "admit", unreadable)
+    async with launch_lock_scope(session):
+        with pytest.raises(RemoteHostRecoveryPendingError):
+            await manager._try_reattach_live_host(session)
+
+    assert events == [] and far_side["commands"] == []
+    assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
+    assert manager._host_index.get("s1") == old
+    assert manager.released == []

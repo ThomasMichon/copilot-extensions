@@ -15,6 +15,16 @@ clear it, so a recovery that read the launch before it was marked cannot
 re-adopt it, and a durable row for the same launch without the marker is
 treated as a re-adoption whose Host is not stopped.
 
+Before each stop, the forward and relay supervisors this daemon still holds
+for the launch are torn down: a retirement another writer marked (finished by
+the heartbeat or by a resume) leaves them installed here, and a later launch
+would otherwise overwrite their handles while their SSH processes and relay
+listeners keep running. Only handles installed while a strict durable read
+shows that launch's own ``retiring`` row are taken (a replacement is admitted
+only once that row is retired); they are detached by object identity, so a
+replacement's handles are kept, and killed outside the index lock, before the
+retirement releases the launch's targets.
+
 A retiring container or CodeSpace launch also keeps its same-machine target
 lock until that confirmed stop releases it. A restarted daemon re-acquires that
 lock before admission opens and on each later pass, without adopting the
@@ -215,8 +225,10 @@ class _RemoteRetirementMixin:
         identity (:func:`_readopted`) -- cancels it. That re-adoption is
         checked against a strict durable read (:meth:`_admitted_record`), not
         this daemon's cache, so another writer's adoption is seen; an
-        unreadable index leaves the attempt pending. The session's container
-        and CodeSpace locks are released with the retirement, and only when no
+        unreadable index leaves the attempt pending. This daemon's forward and
+        relays for the launch are torn down before the stop
+        (:meth:`_stop_retiring_handles`). The session's container and
+        CodeSpace locks are released with the retirement, and only when no
         other launch is indexed (that launch owns them).
         """
         self = cast("SessionManager", self)
@@ -242,6 +254,7 @@ class _RemoteRetirementMixin:
                     return
                 # A standing retiring row keeps its venue until the stop confirms.
                 reserve_retiring_target(self, current)
+                self._stop_retiring_handles(rec, current)
                 endpoint = getattr(rec, "endpoint", None) or {}
                 try:
                     stopped = await self._remote_reap_far_side(rec, endpoint)
@@ -280,18 +293,54 @@ class _RemoteRetirementMixin:
                     "an explicit end", sid, abandoned,
                 )
 
+    def _stop_retiring_handles(self, rec: Any, current: Any) -> None:
+        """Tear down this daemon's forward and relays for ``rec``'s retiring launch.
+
+        ``current`` is the session's row from a strict durable read with no
+        await since. The handles installed now are ``rec``'s only while that
+        row is ``rec``'s own launch still marked ``retiring``: a replacement is
+        admitted only once that row is retired, and a launch installs its
+        handles before its row is indexed. An absent row, a different launch
+        or a re-adopted one therefore leaves every handle to its own
+        operation. The captured handles are detached by object identity, so
+        a replacement installed later keeps its entries, and killed at once:
+        outside the index lock and before the retirement releases ``rec``'s
+        targets, so a later launch never overwrites a running supervisor.
+        """
+        self = cast("SessionManager", self)
+        from .session_host_recovery_outcomes import capture_launch_handles
+
+        if (
+            current is None
+            or launch_identity(current) != launch_identity(rec)
+            or not is_retiring(current)
+        ):
+            return
+        sid = rec.session_id
+        handles = capture_launch_handles(self, sid)
+        if handles == (None, ()):
+            return
+        log.info("Stopping the forward and relays of retiring Session Host launch "
+                 "for session %s", sid)
+        self._detach_launch_handles(sid, *handles)
+        self._kill_launch_handles_sync(*handles)
+
     async def _finish_remote_retirement(self, rec: Any) -> bool:
         """Stop ``rec``'s far-side launch now and retire exactly its record.
 
         For an operation that already holds the session's launch lock (an
         explicit resume), so a session is never left unresumable once the
-        background attempts are exhausted. ``False``: still unconfirmed, or
-        another launch was indexed during the stop (it keeps its record and
-        targets, and the resume must not proceed as if none were indexed). The
-        outstanding retirement is kept unless this one retired ``rec``.
+        background attempts are exhausted. This daemon's forward and relays
+        for the launch are torn down first (:meth:`_stop_retiring_handles`,
+        against a strict durable read). ``False``: the index is unreadable,
+        the stop is still unconfirmed, or another launch was indexed during
+        the stop (it keeps its record and targets, and the resume must not
+        proceed as if none were indexed). The outstanding retirement is kept
+        unless this one retired ``rec``.
         """
         self = cast("SessionManager", self)
         try:
+            self._stop_retiring_handles(rec, self._admitted_record(rec.session_id))
             if not await self._remote_reap_far_side(rec, getattr(rec, "endpoint", None) or {}):
                 return False
             retired = self._retire_index_launch(

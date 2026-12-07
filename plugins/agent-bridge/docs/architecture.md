@@ -1434,7 +1434,13 @@ with five rules:
    `retiring`, until its stop is confirmed, then retires exactly that record
    under the session lock and a fresh fence. The retained record blocks any
    replacement launch meanwhile, so the targets it releases are its own; a
-   retirement another operation finished first is not released again.
+   retirement another operation finished first is not released again. Before
+   each stop, whether the heartbeat or a resume finishes it (including one
+   another writer marked), the forward and relays this daemon still holds for
+   the launch are detached by object identity and killed, outside the index
+   lock and before its targets are released. Only handles installed while a
+   strict read shows that launch's own `retiring` row are taken, so a
+   replacement's handles are never touched.
 5. **Durable intent before irreversible effects.** A local reap first commits a
    `retiring` marker on the record, then signals, and retires the record only
    once exit is confirmed. A record already marked `retiring` (a retry) is
