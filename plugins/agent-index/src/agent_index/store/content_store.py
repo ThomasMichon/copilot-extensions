@@ -887,29 +887,25 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
             return []
 
         table = self._get_or_create_table()
-        try:
-            fts_query = table.search(sanitized, query_type="fts").limit(limit)
+        fts_query = table.search(sanitized, query_type="fts").limit(limit)
 
-            filters: list[str] = []
-            if source:
-                src_eq = _sql_str(source)
-                src_like = _like_pattern(source) + ":%"
-                filters.append(
-                    f"(source = '{src_eq}' OR source LIKE '{src_like}' ESCAPE '\\')"
-                )
-            if language:
-                filters.append(f"language = '{_sql_str(language)}'")
-            if file_path_glob:
-                filters.append(path_glob_sql(file_path_glob))
-            if repo:
-                filters.append(f"({self.repo_filter_sql(repo)})")
-            if filters:
-                fts_query = fts_query.where(" AND ".join(filters))
+        filters: list[str] = []
+        if source:
+            src_eq = _sql_str(source)
+            src_like = _like_pattern(source) + ":%"
+            filters.append(
+                f"(source = '{src_eq}' OR source LIKE '{src_like}' ESCAPE '\\')"
+            )
+        if language:
+            filters.append(f"language = '{_sql_str(language)}'")
+        if file_path_glob:
+            filters.append(path_glob_sql(file_path_glob))
+        if repo:
+            filters.append(f"({self.repo_filter_sql(repo)})")
+        if filters:
+            fts_query = fts_query.where(" AND ".join(filters))
 
-            results = fts_query.to_list()
-        except Exception:
-            logger.debug("FTS search failed", exc_info=True)
-            return []
+        results = fts_query.to_list()
 
         return [
             (r["chunk_id"], r.get("_score", 0.0))

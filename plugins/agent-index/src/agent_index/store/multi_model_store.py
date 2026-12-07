@@ -635,6 +635,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         voice: list[str] | None = None,
         vector_weight: float = _DEFAULT_VECTOR_WEIGHT,
         fts_weight: float = _DEFAULT_FTS_WEIGHT,
+        fts_hits: list[tuple[str, float]] | None = None,
     ) -> list[SearchResult]:
         """Cross-model search: fan out to all models, fuse with RRF.
 
@@ -664,11 +665,12 @@ class MultiModelStore(_ItemRepresentationMixin):
 
         # FTS if available
         if self.fts_available:
-            fts_hits = self._content.fts_search(
-                query_text, limit=candidate_limit,
-                source=source, language=language,
-                file_path_glob=file_path_glob, repo=repo,
-            )
+            if fts_hits is None:
+                fts_hits = self._content.fts_search(
+                    query_text, limit=candidate_limit,
+                    source=source, language=language,
+                    file_path_glob=file_path_glob, repo=repo,
+                )
             if fts_hits:
                 records = self._content.get_by_ids(
                     [cid for cid, _ in fts_hits]
