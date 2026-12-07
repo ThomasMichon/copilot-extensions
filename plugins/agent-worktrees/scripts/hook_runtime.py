@@ -1,4 +1,4 @@
-"""Read-only runtime readiness and resident lifecycle receipts for hooks."""
+"""Runtime readiness, resident lifecycle receipts and hook decision helpers."""
 from __future__ import annotations
 
 import json
@@ -31,6 +31,43 @@ class _CatalogCommand(TypedDict):
     shell: str
     purpose: str
     availability: str
+
+
+def merge_pre_decisions(current: dict[str, object], new: dict[str, object]) -> dict[str, object]:
+    result = dict(current)
+    contexts = [
+        str(value)
+        for value in (current.get("additionalContext"), new.get("additionalContext"))
+        if value
+    ]
+    if contexts:
+        result["additionalContext"] = "\n\n".join(contexts)
+    rank = {"": 0, "allow": 0, "ask": 1, "deny": 2}
+    current_decision = str(current.get("permissionDecision") or "").lower()
+    new_decision = str(new.get("permissionDecision") or "").lower()
+    if rank.get(new_decision, 0) > rank.get(current_decision, 0):
+        result["permissionDecision"] = new.get("permissionDecision")
+        reason = new.get("permissionDecisionReason")
+        if reason:
+            result["permissionDecisionReason"] = reason
+    elif current_decision == new_decision == "ask":
+        reasons = [
+            paragraph for reason in (
+                current.get("permissionDecisionReason"), new.get("permissionDecisionReason"),
+            ) if reason
+            for paragraph in str(reason).split("\n\n") if paragraph
+        ]
+        if reasons:
+            reason = "\n\n".join(dict.fromkeys(reasons))
+            if len(reason) > 4096:
+                result["permissionDecision"] = "deny"
+                result["permissionDecisionReason"] = (
+                    "Too many confirmation requests to show every protected action. "
+                    "Use separate tool calls."
+                )
+            else:
+                result["permissionDecisionReason"] = reason
+    return result
 
 
 def external_update_driver_active(

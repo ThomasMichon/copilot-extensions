@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from typing import Any, NoReturn
 
 import pytest
 
@@ -27,7 +28,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
     "python-runtime-unavailable", "python-missing-worker", "real-invalid-decision-type",
     "python-unknown-response", "root-relative-stop", "slash-root-relative-stop",
 ])
-def test_resident_pre_tool_contract(case, tmp_path):
+def test_resident_pre_tool_contract(case: str, tmp_path: Path) -> None:
     if case in {"root-relative-stop", "slash-root-relative-stop"} and os.name != "nt":
         pytest.skip("Windows root-relative override semantics")
     node = shutil.which("node")
@@ -296,7 +297,7 @@ console.log(JSON.stringify({ case: name, calls, reports }));
     result = subprocess.run(
         [node, str(driver), str(module), str(scripts), str(flag), str(home), sys.executable, case],
         capture_output=True, text=True, encoding="utf-8", env=env, cwd=home, timeout=40,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     if result.returncode:
         print(result.stderr)
@@ -313,7 +314,7 @@ console.log(JSON.stringify({ case: name, calls, reports }));
     "failed-component-deny", "failed-component-ask", "activation-report-failure", "missing-sibling-protected",
     "unsafe-sibling-protected",
 ])
-def test_sdk_pretool_unavailable_recovery_preserves_confirmed_violation(tmp_path, fault):
+def test_sdk_pretool_unavailable_recovery_preserves_confirmed_violation(tmp_path: Path, fault: str) -> None:
     from agent_procutil import no_window_kwargs
     from test_hook_pre_relevance import _assert_pretool_recovery_outcome, _pretool_recovery_fixture
 
@@ -380,7 +381,9 @@ console.log(JSON.stringify(result));
 @pytest.mark.skipif(os.name != "nt", reason="Windows caller-owned native/SDK deadline consumers")
 @pytest.mark.parametrize("consumer", ["resident", "powershell.exe"])
 @pytest.mark.parametrize("late_result", ["timeout", "deny", "cleanup-error"])
-def test_pretool_preserves_accumulated_ask_across_later_lookup(tmp_path, consumer, late_result, aliased=False, batched=False):
+def test_pretool_preserves_accumulated_ask_across_later_lookup(
+    tmp_path: Path, consumer: str, late_result: str, aliased: bool = False, batched: bool = False,
+) -> None:
     import time
     import uuid
 
@@ -399,6 +402,7 @@ def test_pretool_preserves_accumulated_ask_across_later_lookup(tmp_path, consume
         "repos:\n  fixture:\n    class: worktree\n    windows: '" + str(cwd) + "'\n", encoding="utf-8",
     )
     env["ANCHOR_WRITE_GUARD_MODE"] = "ask"
+    env["PR_SUPERSEDE_GUARD_MODE"] = "deny"
     probes = tmp_path / "local-gh"
     probes.mkdir()
     observations = tmp_path / "observations"
@@ -497,7 +501,7 @@ sys.setprofile(observe)
     assert node and shell
     env["PATH"] = str(no_backend)
     target = cwd / "protected.txt"
-    event = {
+    event: dict[str, Any] = {
         "toolName": "powershell", "cwd": str(cwd), "workingDirectory": str(cwd),
         "sessionId": "ask-deadline-fixture",
         "toolArgs": {"command": "Set-Content '" + str(target) + "' value; "
@@ -536,11 +540,14 @@ sys.setprofile(observe)
     process, job = spawn_sync_in_kill_on_close_job(
         command, require_job=True, allow_breakaway=False, env=env, cwd=home,
         stdin=subprocess.DEVNULL if consumer == "resident" else subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    assert job is not None
     close_observer = None
     try:
         if consumer != "resident":
+            assert process.stdin is not None
             process.stdin.write(json.dumps(event).encode("utf-8"))
             process.stdin.close()
             process.stdin = None
@@ -591,17 +598,20 @@ sys.setprofile(observe)
         process.wait(timeout=5)
 
 
-def test_missing_sdk_does_not_suppress_intact_stateless_guard(monkeypatch, tmp_path):
+def test_missing_sdk_does_not_suppress_intact_stateless_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     import builtins
     import importlib.util
     from types import SimpleNamespace
 
     spec = importlib.util.spec_from_file_location("fixture_pre_policy", PLUGIN / "scripts" / "hook_pre_policy.py")
+    assert spec and spec.loader
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
     original = builtins.__import__
 
-    def missing_sdk(name, *args, **kwargs):
+    def missing_sdk(name: str, *args: Any, **kwargs: Any) -> Any:
         if name.startswith("agent_procutil"):
             raise ModuleNotFoundError("fixture missing SDK")
         return original(name, *args, **kwargs)
@@ -619,14 +629,14 @@ def test_missing_sdk_does_not_suppress_intact_stateless_guard(monkeypatch, tmp_p
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows legacy command consumer")
-def test_legacy_aliased_json_keeps_ask_after_cleanup_error(tmp_path):
+def test_legacy_aliased_json_keeps_ask_after_cleanup_error(tmp_path: Path) -> None:
     test_pretool_preserves_accumulated_ask_across_later_lookup(
         tmp_path, "legacy", "cleanup-error", aliased=True,
     )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows legacy batch consumer")
-def test_legacy_native_batch_keeps_ask_after_cleanup_error(tmp_path):
+def test_legacy_native_batch_keeps_ask_after_cleanup_error(tmp_path: Path) -> None:
     test_pretool_preserves_accumulated_ask_across_later_lookup(
         tmp_path, "legacy", "cleanup-error", batched=True,
     )
@@ -634,15 +644,19 @@ def test_legacy_native_batch_keeps_ask_after_cleanup_error(tmp_path):
 
 @pytest.mark.parametrize("permission", ["deny", "ask"])
 @pytest.mark.parametrize("admission", ["native", "initialization"])
-def test_legacy_main_keeps_cheap_guard_when_sdk_native_admission_unavailable(monkeypatch, tmp_path, capsys, permission, admission):
+def test_legacy_main_keeps_cheap_guard_when_sdk_native_admission_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    permission: str, admission: str,
+) -> None:
     import importlib.util
     import io
     from types import SimpleNamespace
     from agent_procutil import owned_process
 
-    modules = {}
+    modules: dict[str, Any] = {}
     for filename in ("hook_client", "hook_pre_policy", "hook_policy_process", "pr_supersede_guard"):
         spec = importlib.util.spec_from_file_location(filename, PLUGIN / "scripts" / (filename + ".py"))
+        assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         modules[filename + ".py"] = module
@@ -658,13 +672,13 @@ def test_legacy_main_keeps_cheap_guard_when_sdk_native_admission_unavailable(mon
         "anchor_write_guard.py": SimpleNamespace(decide=lambda *a, **k: None),
     })
     monkeypatch.setattr(client, "_load_sibling", lambda filename: modules.get(filename))
-    def unavailable():
+    def unavailable() -> NoReturn:
         raise RuntimeError("fixture unavailable native observation")
     monkeypatch.setattr(owned_process, "require_caller_owned_support", unavailable)
     if admission == "initialization":
         import builtins
         original = builtins.__import__
-        def fail_initialization(name, *args, **kwargs):
+        def fail_initialization(name: str, *args: Any, **kwargs: Any) -> Any:
             if name == "agent_procutil.owned_budget":
                 raise RuntimeError("fixture ordinary SDK initialization failure")
             return original(name, *args, **kwargs)
@@ -680,7 +694,9 @@ def test_legacy_main_keeps_cheap_guard_when_sdk_native_admission_unavailable(mon
 
 
 @pytest.mark.parametrize("fault", ["prepare", "parent", "timeout-garbage", "timeout-ask", "timeout-deny", "nonzero", "empty", "context"])
-def test_owned_legacy_retains_initial_after_preparation_or_settled_failure(monkeypatch, capsys, fault):
+def test_owned_legacy_retains_initial_after_preparation_or_settled_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: str,
+) -> None:
     import importlib.util
     from agent_procutil import owned_process
     import agent_procutil
@@ -688,20 +704,21 @@ def test_owned_legacy_retains_initial_after_preparation_or_settled_failure(monke
     loaded = {}
     for name in ("hook_client", "hook_pre_policy", "hook_policy_process"):
         spec = importlib.util.spec_from_file_location(name, PLUGIN / "scripts" / (name + ".py"))
+        assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         monkeypatch.setitem(sys.modules, name, module)
         loaded[name] = module
     monkeypatch.setattr(owned_process, "require_caller_owned_support", lambda: None)
     if fault in ("prepare", "parent"):
-        def refuse(python):
+        def refuse(python: Any) -> NoReturn:
             raise RuntimeError("fixture interpreter refused before launch")
         if fault == "prepare":
             monkeypatch.setattr(agent_procutil, "direct_python", refuse)
         else:
             monkeypatch.setattr(loaded["hook_policy_process"], "_watch_legacy_parent", refuse)
 
-    def invoke(argv, **kwargs):
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         assert fault not in ("prepare", "parent"), "preparation refusal must not launch"
         kwargs["on_settled"]()
         if fault == "nonzero":
@@ -730,15 +747,19 @@ def test_owned_legacy_retains_initial_after_preparation_or_settled_failure(monke
     ("PR_SUPERSEDE_GUARD", "false"), ("PR_SUPERSEDE_GUARD", " No "),
     ("PR_SUPERSEDE_GUARD_MODE", "off"), ("PR_SUPERSEDE_GUARD_MODE", " OFF "),
 ])
-def test_disabled_supersede_keeps_cheap_decision_without_owned_supervision(monkeypatch, tmp_path, capsys, setting, value):
+def test_disabled_supersede_keeps_cheap_decision_without_owned_supervision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    setting: str, value: str,
+) -> None:
     import builtins
     import importlib.util
     import io
     from types import SimpleNamespace
 
-    modules = {}
+    modules: dict[str, Any] = {}
     for name in ("hook_client", "hook_pre_policy", "pr_supersede_guard"):
         spec = importlib.util.spec_from_file_location(name, PLUGIN / "scripts" / (name + ".py"))
+        assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         modules[name + ".py"] = module
@@ -752,11 +773,11 @@ def test_disabled_supersede_keeps_cheap_decision_without_owned_supervision(monke
         "cross_repo_guard.py": SimpleNamespace(decide=lambda *a, **k: None),
         "anchor_write_guard.py": SimpleNamespace(decide=lambda *a, **k: None),
     })
-    def load(name):
+    def load(name: str) -> Any:
         assert name != "hook_policy_process.py", "disabled guard selected supervision"
         return modules.get(name)
     original_import = builtins.__import__
-    def no_sdk(name, *args, **kwargs):
+    def no_sdk(name: str, *args: Any, **kwargs: Any) -> Any:
         assert not name.startswith("agent_procutil"), "disabled guard acquired the SDK"
         return original_import(name, *args, **kwargs)
     monkeypatch.setattr(client, "_load_sibling", load)
@@ -776,15 +797,18 @@ def test_disabled_supersede_keeps_cheap_decision_without_owned_supervision(monke
 
 
 @pytest.mark.parametrize("fault", ["missing", "invalid"])
-def test_deferred_context_refusal_preserves_initial_decision(monkeypatch, tmp_path, fault):
+def test_deferred_context_refusal_preserves_initial_decision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: str,
+) -> None:
     import importlib.util
     from types import SimpleNamespace
 
     spec = importlib.util.spec_from_file_location("fixture_policy", PLUGIN / "scripts" / "hook_pre_policy.py")
+    assert spec and spec.loader
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "fixture-context")
-    def refuse(**kwargs):
+    def refuse(**kwargs: Any) -> NoReturn:
         raise RuntimeError("fixture invalid context")
     result = policy.decide(
         {}, home=tmp_path, budget_seconds=25, only_observations=True,
@@ -797,18 +821,21 @@ def test_deferred_context_refusal_preserves_initial_decision(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("permission", ["deny", "ask"])
-def test_classifier_failure_cannot_suppress_independent_legacy_protection(monkeypatch, tmp_path, capsys, permission):
+def test_classifier_failure_cannot_suppress_independent_legacy_protection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], permission: str,
+) -> None:
     import importlib.util
     import io
     from types import SimpleNamespace
 
-    loaded = {}
+    loaded: dict[str, Any] = {}
     for name in ("hook_client", "hook_pre_policy"):
         spec = importlib.util.spec_from_file_location(name, PLUGIN / "scripts" / (name + ".py"))
+        assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         loaded[name + ".py"] = module
-    def broken_classifier(payload):
+    def broken_classifier(payload: dict[str, Any]) -> NoReturn:
         raise RuntimeError("fixture unavailable supersede classifier")
     loaded.update({
         "pretool_killswitch.py": SimpleNamespace(is_active=lambda: False),
@@ -821,7 +848,7 @@ def test_classifier_failure_cannot_suppress_independent_legacy_protection(monkey
     })
     client = loaded["hook_client.py"]
     monkeypatch.setattr(client, "_managed_session_admitted", lambda *_: True)
-    def load(name):
+    def load(name: str) -> Any:
         assert name != "hook_policy_process.py", "failed classification selected supervision"
         return loaded.get(name)
     monkeypatch.setattr(client, "_load_sibling", load)
@@ -836,20 +863,23 @@ def test_classifier_failure_cannot_suppress_independent_legacy_protection(monkey
 
 
 @pytest.mark.parametrize("initial", [{}, {"permissionDecision": "ask", "permissionDecisionReason": "confirmed parent"}])
-def test_successful_deferred_legacy_preserves_silent_noop_and_diagnostics(monkeypatch, capsys, initial):
+def test_successful_deferred_legacy_preserves_silent_noop_and_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], initial: dict[str, str],
+) -> None:
     import importlib.util
     from agent_procutil import owned_process
 
     loaded = {}
     for name in ("hook_client", "hook_pre_policy", "hook_policy_process"):
         spec = importlib.util.spec_from_file_location(name, PLUGIN / "scripts" / (name + ".py"))
+        assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         monkeypatch.setitem(sys.modules, name, module)
         loaded[name] = module
     monkeypatch.setattr(owned_process, "require_caller_owned_support", lambda: None)
 
-    def invoke(argv, **kwargs):
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         kwargs["on_settled"]()
         return subprocess.CompletedProcess(argv, 0, "{}", "fixture observation warning\n")
 
@@ -866,19 +896,21 @@ def test_successful_deferred_legacy_preserves_silent_noop_and_diagnostics(monkey
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows parent exit state")
-def test_legacy_parent_watch_does_not_accept_exited_birth_identity():
+def test_legacy_parent_watch_does_not_accept_exited_birth_identity() -> None:
     import importlib.util
     from agent_procutil import spawn_sync_in_kill_on_close_job
 
     spec = importlib.util.spec_from_file_location("fixture_identity", PLUGIN / "scripts/hook_process_identity.py")
+    assert spec and spec.loader
     identity = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(identity)
     process, job = spawn_sync_in_kill_on_close_job(
         [sys.executable, "-c", "import time;time.sleep(5)"],
         require_job=True, allow_breakaway=False,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    assert job is not None
     try:
         birth = identity.process_start_time(process.pid)
         assert birth is not None and identity.process_is_alive(process.pid, birth)
