@@ -302,6 +302,24 @@ def test_timer_stop_requires_actual_successful_completion(bus: RetirementBus, re
     assert bus.stop_count == 1 and all((bus.directory / name).exists() for name in bus.names)
 
 
+@pytest.mark.parametrize("bus", ["self", "fleet"], indirect=True)
+def test_final_retirement_reload_must_clear_the_reload_hint(bus: RetirementBus) -> None:
+    def hint(request: Message, reply: Message) -> Message:
+        if (
+            request.member == "GetAll" and request.body[0].endswith(".Unit")
+            and sum(call.member == "Reload" for call in bus.calls) >= 2
+        ):
+            reply.body[0]["NeedDaemonReload"] = Variant("b", True)
+        return reply
+
+    bus.change = hint
+    with pytest.raises(retirement.RetirementPartialMutation) as raised:
+        remove(bus)
+    assert raised.value.changed and bus.stop_count == 1
+    assert all(not (bus.directory / name).exists() for name in bus.names)
+    assert bus.disconnected and not bus.references
+
+
 def test_successful_stop_method_reply_without_job_completion_is_not_success(
     bus: RetirementBus, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -394,7 +412,7 @@ def test_reconcile_removal_does_not_confuse_unknown_status_with_retirement_proof
     monkeypatch.setattr(
         tasks, "query_systemd_timer",
         lambda *args, **kwargs: tasks.ScheduledTaskSnapshot(
-            task_name=bus.names[1], present=True, unavailable=True,
+            task_name=bus.names[1], present=True, unavailable=True, definition_verified=False,
         ),
     )
     records: list[dict[str, Any]] = []
@@ -404,6 +422,8 @@ def test_reconcile_removal_does_not_confuse_unknown_status_with_retirement_proof
         record_task_config=lambda *args, **kwargs: records.append(kwargs),
     )
     assert result.status == "changed" and result.changed
+    assert result.snapshot is not None
+    assert not result.snapshot.present and result.snapshot.definition_verified
     assert records == [{"installed": False, "opted_in": False, "attempted_elevation": False}]
 
 

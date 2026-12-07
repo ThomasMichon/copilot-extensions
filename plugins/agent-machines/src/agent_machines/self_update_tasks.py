@@ -544,7 +544,7 @@ def query_systemd_timer(
         return ScheduledTaskSnapshot(
             task_name=task_name, present=True, unavailable=True, definition_verified=False,
         )
-    present = observed.definition_present or observed.loaded
+    present = observed.definition_present or observed.loaded or observed.activation_present
     return ScheduledTaskSnapshot(
         task_name=task_name, present=present,
         enabled=None if present else False,
@@ -634,6 +634,7 @@ def _reconcile_linux_timer(
         snapshot.enabled = False
         snapshot.matching = False
         snapshot.unavailable = False
+        snapshot.definition_verified = True
         snapshot.state = "inactive"
         return ScheduledTaskReconcileResult(
             tier=tier,

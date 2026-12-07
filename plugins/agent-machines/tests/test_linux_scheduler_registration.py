@@ -129,6 +129,91 @@ def install(bus: RegistrationBus) -> Any:
 
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("present", [False, True])
+def test_registration_loads_the_activation_link_in_its_final_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, present: bool,
+) -> None:
+    instance = RegistrationBus(tmp_path, kind, present=present)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(reader, "_new_bus", lambda address: instance)
+    monkeypatch.setattr(defaults, "read_process_defaults", lambda manager: PROCESS)
+    loaded_links: list[bool] = []
+    link = instance.directory / "timers.target.wants" / instance.names[1]
+
+    def observe(request: Message, reply: Message) -> Message:
+        if request.member == "Reload":
+            loaded_links.append(link.is_symlink())
+        return reply
+
+    instance.change = observe
+    result = install(instance)
+    assert result.returncode == 0 and result.changed
+    assert len(loaded_links) == (2 if present else 1)
+    assert loaded_links[-1] is True and instance.start_count == 1
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("operation", ["register", "retire"])
+@pytest.mark.parametrize("after_rebuild", [False, True])
+def test_lifecycle_rebuilds_an_idle_pair_but_requires_the_reload_hint_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    kind: str, operation: str, after_rebuild: bool,
+) -> None:
+    instance = RegistrationBus(tmp_path, kind, present=True)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(reader, "_new_bus", lambda address: instance)
+    monkeypatch.setattr(defaults, "read_process_defaults", lambda manager: PROCESS)
+
+    def hint(request: Message, reply: Message) -> Message:
+        if request.member == "GetAll" and request.body[0].endswith(".Unit"):
+            reloaded = any(call.member == "Reload" for call in instance.calls)
+            reply.body[0]["NeedDaemonReload"] = Variant("b", after_rebuild or not reloaded)
+        return reply
+
+    instance.change = hint
+    tasks: Any = self_update_tasks if kind == "self" else fleet_update_tasks
+    method = tasks.register_systemd_timer if operation == "register" else tasks.unregister_systemd_timer
+    if after_rebuild:
+        with pytest.raises(retirement.RetirementPartialMutation) as raised:
+            method("sweep", home=tmp_path, runner=no_runner, resolve_binary=lambda name: None)
+        assert raised.value.changed
+        assert instance.stop_count == instance.start_count == 0
+    else:
+        result = method("sweep", home=tmp_path, runner=no_runner, resolve_binary=lambda name: None)
+        assert result.returncode == 0 and result.changed
+    assert any(call.member == "Reload" for call in instance.calls)
+    assert instance.disconnected and not instance.references
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_absent_resource_preview_keeps_leftover_activation_link_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, private_scheduler_manager: Any, kind: str,
+) -> None:
+    connections = private_scheduler_manager(tmp_path, kind)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    tasks: Any = self_update_tasks if kind == "self" else fleet_update_tasks
+    parent = tmp_path / ".config/systemd/user/timers.target.wants"
+    parent.mkdir(parents=True)
+    link = parent / (tasks.TIER_SPECS["sweep"].task_name + ".timer")
+    link.symlink_to("../" + link.name)
+    data = base_package(
+        name="example/scheduler", gate=["fixture"],
+        resources=[{"type": kind + "-update", "tier": "sweep", "state": "absent"}],
+    )
+    package = load_package(write_package(tmp_path / "package", "pkg.yaml", data))
+    result, = apply_resources(
+        [package], "fixture", "linux",
+        ResourceContext(tmp_path, {}, "linux", no_runner), dry_run=True,
+    )
+    assert result.changed and result.action == "uninstall"
+    assert "unverified" in result.detail and link.is_symlink()
+    assert connections and not any(
+        call.member in {"RefUnit", "GetAll", "Reload", "StopUnit", "StartUnit"}
+        for connection in connections for call in connection.calls
+    )
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
 @pytest.mark.parametrize("desired", ["present", "absent"])
 @pytest.mark.parametrize("unavailable", [False, True])
 def test_resource_preview_distinguishes_unverified_definition_from_failed_inspection(
@@ -445,13 +530,14 @@ def test_start_submission_is_not_success_without_observed_completion(
     (PermissionError("access denied"), "error"),
     (ConnectionError("transport lost"), "error"),
 ])
+@pytest.mark.parametrize("desired_present", [False, True])
 def test_only_absent_or_refused_account_connection_is_unavailable_not_success(
-    bus: RegistrationBus, error: Exception, status: str,
+    bus: RegistrationBus, error: Exception, status: str, desired_present: bool,
 ) -> None:
     tasks: Any = self_update_tasks if bus.kind == "self" else fleet_update_tasks
     bus.connect_error = error
     result = tasks._reconcile_linux_timer(
-        "sweep", desired_present=True, home=bus.home, runner=no_runner,
+        "sweep", desired_present=desired_present, home=bus.home, runner=no_runner,
         resolve_binary=lambda name: None,
         record_task_config=lambda *args, **kwargs: pytest.fail("unavailable manager must not record success"),
     )

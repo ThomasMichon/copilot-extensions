@@ -460,7 +460,7 @@ and existing snapshot fields are retained; fleet snapshots now also expose
 the self-update snapshot's `unavailable` flag. Both expose `definition_verified`
 separately: a reachable manager with a present but unread definition is not an
 inspection failure. Non-loading queries inspect canonical
-files and `GetUnit` presence only: loaded definitions or unavailable inspection
+files, supported activation links and `GetUnit` presence only: loaded definitions or unavailable inspection
 remain unknown, never false absence or a claim that the cached definition
 matches. They do not read unit properties, take references or reload.
 
@@ -473,6 +473,9 @@ are preserved. A loaded pair is rebound through an explicit **manager-wide
 reload**, including generators, before its effective properties can authorize
 changes. This is not a read-only probe, a manager restart, or proof of its old
 cached ownership.
+An idle pair's typed reload hint may be true before that admitted rebuild, but
+must clear afterward. This permits explicit recovery after interrupted writes
+without treating the hint as ownership or inactivity evidence.
 
 After a completed owned rebuild, unrelated dependency directories beneath the
 already admitted generator roots may be recreated. Their identities are
@@ -487,6 +490,10 @@ rebuilds until verified timer activation; retirement observes final non-loading
 absence or inactive not-found objects without loading deleted names. Disconnect
 settles connection-owned references/subscriptions. Errors and cancellation retain
 possible prior effects, and operations never replay an unknown mutation.
+Registration creates the activation link before its final rebuild, so that
+the manager loads the enabled relationship as well as the unit bodies.
+Absent/refused account-bus connections skip both registration and retirement
+without deleting files or recording success; other transport failures remain errors.
 
 These are explicit legacy scheduler operations, not automatic-owner enrollment,
 an installed runtime update, or an incoming-installation readiness gate.

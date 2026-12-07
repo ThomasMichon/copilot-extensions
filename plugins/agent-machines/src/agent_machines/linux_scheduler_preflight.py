@@ -10,6 +10,7 @@ import sys
 
 from . import scheduler_retirement as retirement
 from .linux_scheduler_binding import _SearchScope
+from .linux_scheduler_links import LinuxActivationLinks
 from .systemd_manager_reader import (
     LoadedUnit,
     ManagerObservation,
@@ -36,6 +37,7 @@ class LinuxSchedulerPresence:
     shadow_paths: tuple[Path, ...]
     manager: ManagerObservation
     _scope: _SearchScope
+    _links: LinuxActivationLinks | None = None
 
     @property
     def definition_present(self) -> bool:
@@ -45,11 +47,17 @@ class LinuxSchedulerPresence:
     def loaded(self) -> bool:
         return any(isinstance(item, LoadedUnit) for item in self.manager.units)
 
+    @property
+    def activation_present(self) -> bool:
+        return self._links is not None and self._links.link is not None
+
     def verify_files(self) -> None:
         try:
             _require_absent(self.shadow_paths)
             self._scope.verify()
             self.files.verify()
+            if self._links is not None:
+                self._links.verify()
         except (OSError, retirement.RetirementRefused) as exc:
             self.files._refuse(f"unit search path cannot be verified: {exc}")
 
@@ -94,7 +102,8 @@ async def inspect_linux_scheduler_presence(
         )
         _require_absent(shadows)
         scope = _SearchScope.capture(manager.unit_path, directory, names)
-        result = LinuxSchedulerPresence(directory, files, shadows, manager, scope)
+        links = LinuxActivationLinks.capture(manager.unit_path, directory, names)
+        result = LinuxSchedulerPresence(directory, files, shadows, manager, scope, links)
         result.verify_files()
         if retirement._single_linux_unit_directory(tasks, home) != directory:
             raise retirement.RetirementRefused("legacy unit directory changed during preflight")

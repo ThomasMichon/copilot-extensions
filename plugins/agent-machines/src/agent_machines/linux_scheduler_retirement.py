@@ -96,7 +96,9 @@ async def _retire_on_bus(
         elif observed.units != before.units:
             raise reader.ManagerReadError("unbound-unit-changed")
         units = await activity.read_loaded_units(bus, observed)
-        activity.require_idle(units, stopped=stopped, removed=removed)
+        activity.require_idle(
+            units, stopped=stopped, removed=removed, before_rebuild=rebuilt is None,
+        )
         for unit in units:
             binding._require_fragment(unit, directory)
         if rebuilt is not None:
@@ -254,6 +256,12 @@ def retire_linux_scheduler(
         if progress.changed:
             raise retirement.RetirementPartialMutation(
                 f"Linux scheduler retirement incomplete; effects may already have occurred: {exc}",
+            ) from exc
+        if isinstance(exc, reader.ManagerReadError) and exc.reason == "connection-unavailable":
+            from .linux_scheduler_registration import LinuxSchedulerUnavailable
+
+            raise LinuxSchedulerUnavailable(
+                "no reachable systemd --user manager on the account bus",
             ) from exc
         if isinstance(exc, retirement.RetirementRefused):
             raise

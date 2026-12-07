@@ -45,7 +45,7 @@ def _matches(value: FrozenVariant | None, expected: FrozenVariant) -> bool:
 
 def require_idle(
     units: tuple[ReferencedUnit, ...], *, stopped: bool = False,
-    removed: bool = False, final: bool = False,
+    removed: bool = False, final: bool = False, before_rebuild: bool = False,
 ) -> None:
     """Admit an idle service and, before stop, a waiting or elapsed timer."""
     for unit in units:
@@ -68,7 +68,7 @@ def require_idle(
             }
             or not any(
                 _matches(common.get("NeedDaemonReload"), FrozenVariant("b", value))
-                for value in ((False, True) if removed else (False,))
+                for value in ((False, True) if not final and (removed or before_rebuild) else (False,))
             )
         ):
             raise retirement.RetirementBusy(f"scheduler unit is active, queued or unverified: {unit.unit.name}")

@@ -119,7 +119,9 @@ async def _register_on_bus(
             raise reader.ManagerReadError("manager-defaults-changed")
         units = await activity.read_loaded_units(bus, observed)
         if not activated:
-            activity.require_idle(units, stopped=stopped, removed=dirty)
+            activity.require_idle(
+                units, stopped=stopped, removed=dirty, before_rebuild=rebuilt is None,
+            )
         for unit in units:
             binding._require_fragment(unit, directory)
         if rebuilt is not None:
@@ -221,10 +223,10 @@ async def _register_on_bus(
             await before_effect()
             files.write(directory / name, body)
             dirty = True
-    await rebuild(incoming=True)
     if links.link is None:
         await before_effect()
         links.enable()
+    await rebuild(incoming=True)
     signals = await activity.prepare_timer_job(bus, before.manager_owner, names[1])
     await before_effect()
     await activity.start_timer(bus, signals, deadline)

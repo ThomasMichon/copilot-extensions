@@ -79,6 +79,33 @@ def test_absent_pair_does_not_create_any_scheduler_path(
 
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("change", ["remove", "replace"])
+def test_presence_revalidates_leftover_activation_links_without_loading_names(
+    tmp_path: Path, observation: ManagerObservation, monkeypatch: pytest.MonkeyPatch,
+    kind: str, change: str,
+) -> None:
+    tasks: Any = self_update_tasks if kind == "self" else fleet_update_tasks
+    stem = tasks.TIER_SPECS["sweep"].task_name
+    observation = replace(
+        observation, units=tuple(UnloadedUnit(stem + suffix) for suffix in (".service", ".timer")),
+    )
+    parent = tmp_path / ".config/systemd/user/timers.target.wants"
+    parent.mkdir(parents=True)
+    link = parent / (stem + ".timer")
+    link.symlink_to("../" + link.name)
+    monkeypatch.setattr(preflight, "read_manager_units", AsyncMock(return_value=observation))
+    result = asyncio.run(preflight.inspect_linux_scheduler_presence(
+        kind, "sweep", home=tmp_path,
+        bus_path=observation.bus_path, account_uid=observation.account_uid,
+    ))
+    link.rename(tmp_path / "retained-link")
+    if change == "replace":
+        link.symlink_to("../" + link.name)
+    with pytest.raises(retirement.RetirementRefused, match="activation"):
+        result.verify_files()
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
 def test_owned_files_bind_the_actual_pair_and_preserve_bytes(
     tmp_path: Path, observation: ManagerObservation, monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
