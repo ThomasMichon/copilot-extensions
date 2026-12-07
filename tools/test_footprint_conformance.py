@@ -174,6 +174,38 @@ def test_gate_refuses_unrouted_lifecycle_unless_the_host_is_disposable() -> None
     assert guard.disposable_host({}, explicit=True)
 
 
+def test_produce_prerequisites_name_a_missing_feed_and_a_shared_work_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    clone, work = tmp_path / "clone", tmp_path / "work"
+    clone.mkdir()
+    work.mkdir()
+    feed = "https://feed.invalid/simple"
+    consulted: list[Path] = []
+    shared: set[Path] = set()
+
+    def index(env: dict[str, str]) -> tuple[str, None] | None:
+        consulted.append(Path.cwd().resolve())
+        return (feed, None) if env.get("UV_DEFAULT_INDEX") == feed else None
+
+    def check(path: Path, *, ancestor: bool = False) -> None:
+        if path in shared:
+            raise PermissionError("bytecode cache ownership is not private")
+
+    permissions = SimpleNamespace(check=check, check_ancestors=lambda path: None)
+    monkeypatch.setitem(sys.modules, "governed_feed_trust", SimpleNamespace(_validated_trusted_index_url=index))
+    monkeypatch.setitem(sys.modules, "agent_procutil", SimpleNamespace(python_cache_permissions=permissions))
+
+    assert conformance.produce_prerequisites(work, {"UV_DEFAULT_INDEX": feed}, cwd=clone) == []
+    assert consulted == [clone.resolve()]  # uv project configuration is the clone's, not the caller's
+
+    shared.add(work)
+    missing = conformance.produce_prerequisites(work, {"UV_DEFAULT_INDEX": "https://pypi.org/simple"}, cwd=clone)
+    assert len(missing) == 2
+    assert "not privately owned" in missing[0]
+    assert "governed package feed" in missing[1]
+
+
 def test_preexisting_services_must_survive_with_their_identity(tmp_path: Path) -> None:
     before = {"a.json": (10, 5000), "port:9847": (None, 9847), "b.json": (11, None)}
     after = {"a.json": (12, 5000), "port:9847": (None, 9847)}
@@ -260,6 +292,7 @@ def test_applications_are_discovered_from_the_resolved_source_not_the_working_tr
 
     monkeypatch.setattr(conformance, "resolve_seeds", lambda *args, **kwargs: seeds)
     monkeypatch.setattr(conformance, "checkout", lambda *args: clone)
+    monkeypatch.setattr(conformance, "produce_prerequisites", lambda *args, **kwargs: [])
     monkeypatch.setattr(conformance, "produce", produce)
     run = SimpleNamespace(
         footprint=None, apps=["agent-x"], work=tmp_path / "work", deadline=0.0, real_env={},

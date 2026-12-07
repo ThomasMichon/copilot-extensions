@@ -133,3 +133,26 @@ python tools/footprint_conformance.py select --changed-paths-file changed.txt
 
 Run it on a developer machine only for applications with private routing or
 command-only applications; anything else is refused by design.
+
+## Hosted-runner prerequisites
+
+`produce` runs the promotion producer, which has two environment requirements.
+The harness checks both before composing and refuses the step (`produce
+skipped: environment prerequisites missing`, verdict incomplete, exit `2`)
+when either is missing, instead of failing deep inside the producer:
+
+- **A governed package feed.** The producer resolves only from a non-public
+  HTTPS default index and refuses public PyPI by design. GitHub-hosted runners
+  have no such feed, so hosted lanes end incomplete at `produce` until a
+  maintainer provisions one (for example a feed secret admitted the way
+  `windows-qualification.yml` admits its own) or runs the lanes on a runner
+  that has one. `--footprint` with an already prepared footprint needs no
+  feed.
+- **A privately owned work root.** Every ancestor of `--work-root` must be
+  owned by the current user or the system and grant no write, delete or
+  ownership rights to other principals. On Windows runners the workflow
+  therefore places the work root under the runner user's `LOCALAPPDATA`
+  rather than the shared `RUNNER_TEMP` drive.
+
+`--summary <file>` appends the verdict and every failed or refused step to a
+Markdown file; the workflow points it at `$GITHUB_STEP_SUMMARY`.

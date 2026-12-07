@@ -10,6 +10,11 @@
 # sources changed (path-gated specialized suite). The daily schedule and a
 # manual dispatch without `ref` run the full roster against Main's exact
 # promoted apps/ bytes; a dispatch with `ref` runs that candidate instead.
+#
+# Producing a footprint needs a non-public governed package feed (the
+# producer refuses public PyPI by design). Hosted runners have none, so
+# lanes there end "incomplete" at the produce step until a maintainer
+# provisions one; see "Hosted-runner prerequisites" in the doc above.
 name: Footprint conformance
 
 on:
@@ -188,15 +193,21 @@ jobs:
         run: |
           mode=(--commit "$(git rev-parse HEAD)")
           if [ "$MODE" = main ]; then mode=(--main); fi
-          python tools/footprint_conformance.py run --app "$APP" "${mode[@]}" --work-root "$RUNNER_TEMP/fc"
+          # The producer requires privately owned work-root ancestors; on Windows
+          # runners that is the runner user's profile, not the shared temp drive.
+          root="$RUNNER_TEMP/fc"
+          if [ "$RUNNER_OS" = Windows ]; then root="$(cygpath -m "$LOCALAPPDATA")/fc"; fi
+          echo "FC_ROOT=$root" >> "$GITHUB_ENV"
+          python tools/footprint_conformance.py run --app "$APP" "${mode[@]}" --work-root "$root" \
+            --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload receipt and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: footprint-conformance-${{ runner.os }}-${{ matrix.app }}
           path: |
-            ${{ runner.temp }}/fc/receipt.json
-            ${{ runner.temp }}/fc/logs/
+            ${{ env.FC_ROOT }}/receipt.json
+            ${{ env.FC_ROOT }}/logs/
           if-no-files-found: warn
           retention-days: 14
 

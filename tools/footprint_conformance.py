@@ -51,6 +51,7 @@ PASSED, FAILED, SKIPPED, NOT_APPLICABLE, REFUSED = (
 ALWAYS = frozenset({"stop", "cleanup", "residual", "service-survival", "isolation-guard"})
 EXIT_CODES = {"passed": 0, "failed": 1, "incomplete": 2}
 NO_PRIVATE_ROUTING = "lifecycle skipped: no private routing"
+PRODUCE_PREREQUISITES = "produce skipped: environment prerequisites missing"
 COMMAND_TIMEOUT = 120.0
 # CreateProcess rejects a working directory longer than this (MAX_PATH less separator and NUL).
 WINDOWS_DIRECTORY_LIMIT = 258
@@ -262,6 +263,30 @@ def checkout(tree: Path, work: Path, seeds: Seeds) -> Path:
     git(clone, "checkout", "--quiet", "--detach", seeds.commit, timeout=900)
     git(clone, "remote", "set-url", "origin", f"https://github.com/{REPOSITORY}.git")
     return clone
+
+
+def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) -> list[str]:
+    """Environment the promotion producer refuses without, found before it spends the budget."""
+    from agent_procutil import python_cache_permissions
+    from governed_feed_trust import _validated_trusted_index_url
+
+    missing = []
+    try:
+        python_cache_permissions.check(work, ancestor=True)
+        python_cache_permissions.check_ancestors(work)
+    except (OSError, ValueError) as error:
+        missing.append(f"work root or an ancestor is not privately owned ({error}); "
+                       "use a --work-root under the current user's profile")
+    previous = os.getcwd()
+    os.chdir(cwd)  # uv's project configuration is discovered from the producer's cwd
+    try:
+        feed = _validated_trusted_index_url(dict(environ))
+    finally:
+        os.chdir(previous)
+    if feed is None:
+        missing.append("no non-public HTTPS governed package feed is configured "
+                       "(the producer refuses public PyPI by design)")
+    return missing
 
 
 def produce(
@@ -497,6 +522,9 @@ class Conformance:
         tree = Path(self.args.tree or REPO).absolute()
         self.seeds = resolve_seeds(tree, self.apps, main_mode=self.args.main, commit=self.args.commit)
         clone = checkout(tree, self.work, self.seeds)
+        missing = produce_prerequisites(self.work, self.real_env, cwd=clone)
+        if missing:
+            raise StepRefused(f"{PRODUCE_PREREQUISITES}: {'; '.join(missing)}")
         sources = discover(clone)
         unknown = [app for app in self.apps if app not in sources]
         if unknown:
@@ -767,6 +795,16 @@ def _echo(step: Step) -> None:
           file=sys.stderr, flush=True)
 
 
+def summary_markdown(receipt: Mapping[str, Any]) -> str:
+    """A step-summary block naming the verdict and each step that kept it from passing."""
+    lines = [f"### Footprint conformance: {' '.join(receipt['apps'])} on {receipt['platform']} "
+             f"-- **{receipt['verdict']}** ({receipt['wall_seconds']}s)", ""]
+    for step in receipt["steps"]:
+        if step["status"] in {FAILED, REFUSED}:
+            lines.append(f"- `{step['name']}` {step['status']}: {step['detail']}")
+    return "\n".join(lines) + "\n\n"
+
+
 def run_command(args: argparse.Namespace) -> int:
     if args.footprint and (args.tree or args.main or args.commit):
         raise SystemExit("--footprint excludes --tree, --main and --commit")
@@ -782,6 +820,9 @@ def run_command(args: argparse.Namespace) -> int:
     destination = Path(args.receipt or work / "receipt.json")
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as handle:
+            handle.write(summary_markdown(receipt))
     if receipt["verdict"] == "passed" and not args.keep:
         for leftover in (harness.fixture, work / "src", work / "tmp"):
             shutil.rmtree(leftover, ignore_errors=True)
@@ -825,6 +866,7 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--work-root", required=True, help="new or empty directory for all run output")
     run.add_argument("--timeout", type=float, default=2400.0)
     run.add_argument("--receipt", help="receipt path (default: <work-root>/receipt.json)")
+    run.add_argument("--summary", help="append a Markdown verdict summary (e.g. $GITHUB_STEP_SUMMARY)")
     run.add_argument("--guard-allow", action="append", default=[], metavar="GLOB")
     run.add_argument("--tolerate-active-profile", action="store_true")
     run.add_argument("--disposable-host", action="store_true")
