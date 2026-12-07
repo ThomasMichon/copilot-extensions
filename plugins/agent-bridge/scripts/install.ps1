@@ -3324,41 +3324,102 @@ function Invoke-Uninstall {
             }
         }
         $rows = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-        $owned = @()
-        foreach ($row in $rows) {
-            if (-not $row.ExecutablePath -or -not ([string]$row.ExecutablePath).StartsWith(
-                    $root + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
-            if ([string]$row.CommandLine -notmatch '(?i)(?:^|\s)-m\s+agent_bridge\s+(?:start|service\s+start\s+--direct)\s*$') {
-                throw "Runtime still in use by an unclassified process (pid=$($row.ProcessId))"
-            }
+        $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $isCurrentUser = {
+            param($row)
             $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
-            if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-                throw 'Bridge daemon user ownership cannot be validated'
+            $owner.ReturnValue -eq 0 -and $owner.Sid -eq $currentSid
+        }
+        # A Bridge daemon may run a uv-store interpreter outside the install root,
+        # so it is found four ways: its image under the root, the active.json
+        # active/previous generations, the PID receipt and the endpoint listeners.
+        # Every such process must be this user's daemon, and one outside the root
+        # must also be named by a birth-bound receipt in this root (active.json or
+        # its serving-launch-<id>.json), because the same user may run another
+        # install root's daemon.
+        $field = {
+            param($record, $name)
+            if ($null -ne $record) { $property = $record.PSObject.Properties[$name]; if ($property) { $property.Value } }
+        }
+        $readReceipt = {
+            param($name)
+            $path = Join-Path $root $name
+            if ((Test-Path -LiteralPath $path -PathType Leaf) -and
+                -not ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -ErrorAction Stop
+            }
+        }
+        # A receipt entry names a live row by pid and FILETIME birth (10-tick WMI rounding).
+        $isBornAs = {
+            param($row, $entries)
+            if ($row.CreationDate -isnot [datetime]) { return $false }
+            $born = [decimal]$row.CreationDate.ToFileTimeUtc()
+            foreach ($entry in $entries) {
+                $start = [string](& $field $entry 'process_start_time')
+                if ([string](& $field $entry 'pid') -eq [string]$row.ProcessId -and $start -match '^[0-9]{1,20}$' -and
+                    [Math]::Abs([decimal]$start - $born) -le 10) { return $true }
+            }
+            $false
+        }
+        $activeUsable = (Test-Path -LiteralPath (Join-Path $root 'active.json')) -and -not (Test-ActiveIsForward)
+        $activeEntries = @()
+        if ($activeUsable) {
+            $record = & $readReceipt 'active.json'
+            $activeEntries = @('active', 'previous' | ForEach-Object { & $field $record $_ } | Where-Object { $null -ne $_ })
+        }
+        $inRootIds = @()
+        $candidateIds = @()
+        foreach ($row in $rows) {
+            # Extended-length ("\\?\") image paths compare like plain ones.
+            $image = [string]$row.ExecutablePath -replace '^\\\\\?\\', ''
+            if ($image.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                $inRootIds += [int]$row.ProcessId
+            } elseif ($activeEntries.Count -and (& $isBornAs $row $activeEntries)) {
+                # A draining previous generation may hold neither the PID receipt nor the port.
+                $candidateIds += [int]$row.ProcessId
+            }
+        }
+        $candidateIds += $inRootIds
+        if (Test-Path -LiteralPath $PidFile) {
+            $value = (Get-Content -LiteralPath $PidFile -Raw).Trim()
+            if ($value -notmatch '^[1-9][0-9]*$') { throw 'Refusing invalid Bridge PID receipt' }
+            if (@($rows | Where-Object { $_.ProcessId -eq [int]$value }).Count) { $candidateIds += [int]$value }
+        }
+        if ($activeUsable) {
+            foreach ($portNumber in @((Get-ActiveEndpoint).Port, $RelayPort)) {
+                foreach ($listener in @(Get-NetTCPConnection -LocalPort $portNumber -ErrorAction SilentlyContinue |
+                        Where-Object { $_.State -eq 'Listen' })) {
+                    $candidateIds += [int]$listener.OwningProcess
+                }
+            }
+        }
+        $owned = @()
+        foreach ($candidateId in @($candidateIds | Select-Object -Unique)) {
+            $row = @($rows | Where-Object { [int]$_.ProcessId -eq $candidateId }) | Select-Object -First 1
+            # Optional interpreter flags precede -m; start options (--port N --passive ...) trail it.
+            if (-not $row -or [string]$row.CommandLine -notmatch '(?i)(?:^|\s)-m\s+agent_bridge\s+(?:start|service\s+start\s+--direct)(?:\s+--[\w-]+(?:\s+[^\s-]\S*)?)*\s*$') {
+                throw "Runtime still in use by an unclassified process (pid=$candidateId)"
+            }
+            if (-not (& $isCurrentUser $row)) { throw 'Bridge daemon user ownership cannot be validated' }
+            if ($candidateId -notin $inRootIds) {
+                $entries = $activeEntries
+                if ([string]$row.CommandLine -match '(?i)\s--serving-launch-id[\s=]([0-9a-f]{32})(?=\s|$)') {
+                    $launchId = $Matches[1]
+                    $record = & $readReceipt "serving-launch-$launchId.json"
+                    if ([string](& $field $record 'launch_id') -eq $launchId) { $entries += $record }
+                }
+                if (-not (& $isBornAs $row $entries)) {
+                    throw "Bridge process does not belong to this install root (pid=$candidateId)"
+                }
             }
             $owned += $row
         }
         $ownedIds = @($owned | ForEach-Object { [int]$_.ProcessId })
         foreach ($row in $rows) {
-            if ([int]$row.ParentProcessId -in $ownedIds -and [int]$row.ProcessId -notin $ownedIds) {
-                throw "Bridge still owns a live child/transport (pid=$($row.ProcessId)); refusing uninstall"
-            }
-        }
-        if (Test-Path -LiteralPath $PidFile) {
-            $value = (Get-Content -LiteralPath $PidFile -Raw).Trim()
-            if ($value -notmatch '^[1-9][0-9]*$') { throw 'Refusing invalid Bridge PID receipt' }
-            if (@($rows | Where-Object { $_.ProcessId -eq [int]$value }).Count -and [int]$value -notin $ownedIds) {
-                throw 'Bridge PID receipt names a foreign process; refusing uninstall'
-            }
-        }
-        if ((Test-Path -LiteralPath (Join-Path $InstallDir 'active.json')) -and -not (Test-ActiveIsForward)) {
-            foreach ($portNumber in @((Get-ActiveEndpoint).Port, $RelayPort)) {
-                foreach ($listener in @(Get-NetTCPConnection -LocalPort $portNumber -ErrorAction SilentlyContinue |
-                        Where-Object { $_.State -eq 'Listen' })) {
-                    if ([int]$listener.OwningProcess -notin $ownedIds) {
-                        throw 'Bridge endpoint is owned by an unclassified process; refusing uninstall'
-                    }
-                }
-            }
+            if ([int]$row.ParentProcessId -notin $ownedIds -or [int]$row.ProcessId -in $ownedIds) { continue }
+            # The daemon's own console host exits with it; any other child is live work.
+            if ($row.Name -ieq 'conhost.exe' -and (& $isCurrentUser $row)) { continue }
+            throw "Bridge still owns a live child/transport (pid=$($row.ProcessId)); refusing uninstall"
         }
         return $owned
     }

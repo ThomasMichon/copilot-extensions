@@ -70,10 +70,11 @@ def _assert_construction(result: subprocess.CompletedProcess[str], trace: Path, 
     assert len(construction) == 1, calls
     assert "--managed-python" in construction[0]
     assert construction[0][construction[0].index("--python") + 1] == "3.11"
-    assert all(call == [
-        "python", "find", "--managed-python", "--no-project", "--system",
-        "--no-python-downloads", "3.11",
-    ] for call in calls if call[0] != "venv")
+    probes = [
+        ["python", "list", "3.11", "--managed-python", "--all-versions", "--output-format", "json"],
+        ["python", "find", "--managed-python", "--no-project", "--system", "--no-python-downloads", "3.11"],
+    ]
+    assert all(call in probes for call in calls if call[0] != "venv")
 
 
 @pytest.mark.skipif(sys.platform != "linux" or BASH is None, reason="native Bash constructor")

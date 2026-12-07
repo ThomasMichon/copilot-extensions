@@ -310,7 +310,7 @@ function Ensure-Uv {
         [Parameter(Mandatory)][string]$InstallRoot,
         [string]$ToolDirectory = 'tool',
         [bool]$AcquireIfMissing = $true,
-        [string]$BootstrapVersion = '0.12.6'
+        [string]$BootstrapVersion = '0.13.8'
     )
 
     $existing = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
@@ -345,10 +345,10 @@ function Ensure-Uv {
     }
     if ($arch -eq 'AMD64') {
         $asset = 'uv-x86_64-pc-windows-msvc.zip'
-        $expectedSha256 = 'df7cb9f243eae1621400d4fcf5b1b3d90f20e264ece91b64deb3b0078abca6ef'
+        $expectedSha256 = '529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8'
     } elseif ($arch -eq 'ARM64') {
         $asset = 'uv-aarch64-pc-windows-msvc.zip'
-        $expectedSha256 = '6dda514fbbe3152d980758e0f6347116060114d7d24932fc0ea5d8063f8b253a'
+        $expectedSha256 = '59e6d919bed1f72035e622a7c930058f08a8931c4c78ceaf9f56e7fb74dd2c48'
     } else {
         Write-Fail "uv bootstrap does not support Windows architecture: $arch"
         return $null
@@ -502,6 +502,13 @@ function New-SignedVenv {
         return $true
     }
 
+    # A bare X.Y request resolves through uv's minor-version junction, which
+    # Windows refuses under RedirectionGuard and in service/SSH logon contexts
+    # (os error 448). Use the installed managed patch interpreter instead; when
+    # none is installed yet, keep X.Y and let uv acquire it.
+    $exactVersion = Resolve-UvManagedPatchVersion -PythonVersion $PythonVersion -UvCommand $UvCommand
+    if ($exactVersion) { $PythonVersion = $exactVersion }
+
     $signedBase = Get-InstallerManagedSignedBasePython -MinimumVersion $MinimumSignedBaseVersion -UvCommand $UvCommand -PythonVersion $PythonVersion
     if ($signedBase) {
         $venvArguments = @('-m', 'venv', '--copies')
@@ -519,18 +526,6 @@ function New-SignedVenv {
     $arguments = @('--python', $PythonVersion, '--managed-python')
     if ($AllowExisting) { $arguments += '--allow-existing' }
     $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
-    if ($result.ExitCode -ne 0 -and (Test-IsUntrustedMountPointRefusal ($result.Output | Out-String))) {
-        # Windows RedirectionGuard (e.g. Microsoft Dev Box) refuses uv's
-        # minor-version junction, so a bare X.Y request cannot be resolved even
-        # though the patch interpreter it links to is installed. Retry once with
-        # that exact managed patch version, which uv resolves without the junction.
-        $exact = Resolve-UvManagedPatchVersion -PythonVersion $PythonVersion -UvCommand $UvCommand
-        if ($exact) {
-            Write-Warn "uv refused the managed Python $PythonVersion link (os error 448) -- retrying with the installed $exact interpreter"
-            $arguments[1] = $exact
-            $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
-        }
-    }
     $created = ($result.ExitCode -eq 0 -and (Test-Path $VenvPython) -and (Test-Path $cfgPath))
     if (-not $created) {
         $detail = 'Environment creation did not produce a usable interpreter and pyvenv.cfg.'

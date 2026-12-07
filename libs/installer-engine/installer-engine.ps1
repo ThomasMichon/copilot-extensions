@@ -502,6 +502,13 @@ function New-SignedVenv {
         return $true
     }
 
+    # A bare X.Y request resolves through uv's minor-version junction, which
+    # Windows refuses under RedirectionGuard and in service/SSH logon contexts
+    # (os error 448). Use the installed managed patch interpreter instead; when
+    # none is installed yet, keep X.Y and let uv acquire it.
+    $exactVersion = Resolve-UvManagedPatchVersion -PythonVersion $PythonVersion -UvCommand $UvCommand
+    if ($exactVersion) { $PythonVersion = $exactVersion }
+
     $signedBase = Get-InstallerManagedSignedBasePython -MinimumVersion $MinimumSignedBaseVersion -UvCommand $UvCommand -PythonVersion $PythonVersion
     if ($signedBase) {
         $venvArguments = @('-m', 'venv', '--copies')
@@ -519,18 +526,6 @@ function New-SignedVenv {
     $arguments = @('--python', $PythonVersion, '--managed-python')
     if ($AllowExisting) { $arguments += '--allow-existing' }
     $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
-    if ($result.ExitCode -ne 0 -and (Test-IsUntrustedMountPointRefusal ($result.Output | Out-String))) {
-        # Windows RedirectionGuard (e.g. Microsoft Dev Box) refuses uv's
-        # minor-version junction, so a bare X.Y request cannot be resolved even
-        # though the patch interpreter it links to is installed. Retry once with
-        # that exact managed patch version, which uv resolves without the junction.
-        $exact = Resolve-UvManagedPatchVersion -PythonVersion $PythonVersion -UvCommand $UvCommand
-        if ($exact) {
-            Write-Warn "uv refused the managed Python $PythonVersion link (os error 448) -- retrying with the installed $exact interpreter"
-            $arguments[1] = $exact
-            $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
-        }
-    }
     $created = ($result.ExitCode -eq 0 -and (Test-Path $VenvPython) -and (Test-Path $cfgPath))
     if (-not $created) {
         $detail = 'Environment creation did not produce a usable interpreter and pyvenv.cfg.'
