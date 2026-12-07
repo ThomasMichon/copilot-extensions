@@ -19,9 +19,12 @@ def format_service_status(
     warming = (
         f", cache warm={format_cache_warm(response['cache_warm'])}" if "cache_warm" in response else ""
     )
+    memory = response.get("memory")
+    rss = memory.get("rss_bytes") if isinstance(memory, Mapping) else None
+    resident = f", rss={rss / 1048576:.0f} MiB" if type(rss) is int else ""
     return (
         f"Vault service running - PID {response['pid']}, "
         f"{daemon_lifetime}, password lifetime={password_lifetime}, "
         f"{response['cached']} cached, "
-        f"status={status}, via {transport}{warming}"
+        f"status={status}, via {transport}{resident}{warming}"
     )

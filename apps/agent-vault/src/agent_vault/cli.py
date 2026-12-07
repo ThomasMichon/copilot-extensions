@@ -19,6 +19,7 @@ from .cache_manifests import read_cache_manifest
 from .cache_machine_cli import cmd_cache_verify as cmd_cache_verify, register_prepare, register_verify
 from .cache_observation_client import command as cmd_cache_inspect, register as register_inspect  # noqa: F401
 from .cache_targets import command_entries as command_entries, command_plan, status_command as cmd_cache_status
+from .cli_diagnostics import register as register_diagnostics
 from .cli_status import (
     _TRANSPORT_LABELS as _TRANSPORT_LABELS,
     _vault_status_label as _vault_status_label,
@@ -1375,6 +1376,7 @@ def _main(argv: list[str] | None = None) -> int | None:
     p.set_defaults(func=cmd_cache_status)
 
     register_inspect(sub)
+    register_diagnostics(sub)
     register_prepare(sub)
     register_verify(sub)
     register_password_policy(sub)

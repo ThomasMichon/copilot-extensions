@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
@@ -54,6 +55,9 @@ async def settle_owned(awaitable: Awaitable[T]) -> T:
 
 class VaultConnections:
     SERVER_CLOSE_GRACE = 2.0
+    # Health-only pings and diagnostics get their own small pool so they still
+    # answer when credential requests occupy every shared executor worker.
+    CONTROL_WORKERS = 2
 
     def __init__(self, service: VaultService, handler: ClientHandler) -> None:
         self.service = service
@@ -63,6 +67,14 @@ class VaultConnections:
         self.busy: set[asyncio.StreamWriter] = set()
         self.workers: set[asyncio.Future[Any]] = set()
         self.work: set[asyncio.Future[Any]] = set()
+        self.control = ThreadPoolExecutor(
+            max_workers=self.CONTROL_WORKERS, thread_name_prefix="vault-control",
+        )
+
+    @staticmethod
+    def _is_control(request: Message) -> bool:
+        action = request.get("action")
+        return action == "diagnostics" or (action == "ping" and request.get("health_only") is True)
 
     def callback(
         self, transport: str,
@@ -95,8 +107,9 @@ class VaultConnections:
             response.set_result({"ok": False, "error": "service_transition", "retryable": True})
             return response
         self.busy.add(writer)
+        executor = self.control if self._is_control(request) else None
         worker = asyncio.get_running_loop().run_in_executor(
-            None, self.service._handle_admitted_request, request, peer, transport
+            executor, self.service._handle_admitted_request, request, peer, transport
         )
         self.workers.add(worker)
         worker.add_done_callback(self.workers.discard)
@@ -141,6 +154,8 @@ class VaultConnections:
 
         while self.clients or self.workers:
             await asyncio.gather(*self.clients, *self.workers, return_exceptions=True)
+        # Every control request has settled; idle control threads exit promptly.
+        self.control.shutdown(wait=False)
 
         pending_servers = list(servers)
         while pending_servers:

@@ -26,7 +26,9 @@ OBJECTS = tuple("/org/freedesktop/systemd1/unit/example_2e" + s for s in ("servi
 class ReferencedBus(Bus):
     def __init__(self) -> None:
         super().__init__()
-        self.loaded = {NAMES[0]}
+        self.names: tuple[str, ...] = NAMES
+        self.objects: tuple[str, ...] = OBJECTS
+        self.loaded = {self.names[0]}
         self.references: set[str] = set()
         self.intercept: Callable[[Message, Message], Message] = lambda request, reply: reply
         self.rewrite = self._rewrite
@@ -35,7 +37,7 @@ class ReferencedBus(Bus):
         if request.member == "GetUnit":
             name = request.body[0]
             reply = (
-                Message.new_method_return(request, "o", [OBJECTS[NAMES.index(name)]])
+                Message.new_method_return(request, "o", [self.objects[self.names.index(name)]])
                 if name in self.loaded
                 else Message.new_error(request, reader._NO_SUCH_UNIT, "Not loaded")
             )
@@ -49,8 +51,8 @@ class ReferencedBus(Bus):
         self.calls.append(request)
         await asyncio.sleep(self.delay)
         if request.member == "GetAll":
-            assert self.references == set(NAMES)
-            name = NAMES[OBJECTS.index(request.path)]
+            assert self.references == set(self.names)
+            name = self.names[self.objects.index(request.path)]
             properties = (
                 {"Id": Variant("s", name), "LoadState": Variant("s", "loaded")}
                 if request.body == [reader._MANAGER + ".Unit"]

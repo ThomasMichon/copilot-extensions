@@ -730,7 +730,10 @@ class ConnectionManager:
         spelling -- raises ``ValueError``.
         Without them, ``ExitOnForwardFailure`` ends the client when any
         requested forward cannot be established, so it never runs without
-        one. With them, the forward-failure setting is left to the
+        one; it exits with status 255 after logging the refusal at ``FATAL``
+        (raised from a profile's ``QUIET``), which
+        :func:`~ssh_manager.forward_failure.failed_requested_forwards` reads
+        back from its stderr. With them, the forward-failure setting is left to the
         configuration, so a requested forward that fails to bind surfaces
         later (for example as a failed credential request), not at launch. A
         configuration that clears all forwarding is kept for a client that

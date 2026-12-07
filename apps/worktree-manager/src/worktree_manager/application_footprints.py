@@ -534,9 +534,27 @@ def install(
             run_phase(applications, "stage" if staging else "activate", prepare)
 
 
+def _ensure_utf8_streams() -> None:
+    """Relay application output safely on a redirected legacy-codepage stream.
+
+    A driver-owned request child relays each slot's setup output (for example
+    a check-mark status glyph) to its own stdout, which Windows opens with the
+    ANSI codepage when redirected. Mirrors ``__main__._ensure_utf8_streams``.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (OSError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     import update_driver as driver
 
+    _ensure_utf8_streams()
     parser = argparse.ArgumentParser(prog="worktree-manager-install", allow_abbrev=False)
     parser.add_argument("footprint", type=Path)
     parser.add_argument("--source", action="store_true", help=(

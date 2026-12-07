@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-vault"
-version = "0.2.10-dev1"
+version = "0.2.11-dev1"
 description = "Local KeePassXC-backed secret store for Copilot CLI agents."
 readme = "README.md"
 license = "MIT"
@@ -53,6 +53,11 @@ agent-single-instance-lease = { path = "libs/single-instance-lease" }
 
 [tool.copilot-extensions.application-sources]
 fleet-manager = "standalone:fleet-manager"
+
+[tool.copilot-extensions.application]
+setup = []
+start = ["__source-start"]
+callback_timeout_seconds = { start = 360 }
 
 [project.optional-dependencies]
 # The persistent on-disk credential cache (opt-in) encrypts entries with Fernet,

@@ -42,7 +42,11 @@ from .client_authority import (
 from .loop_commands import _resolve_cli_module
 from .logging_setup import configure_file_logging
 from .supervisor_registration import registration_scope as _registration_scope
-from .supervisor_status_io import runtime_status_path as _supervisor_runtime_status_path
+from .supervisor_status_io import (
+    runtime_status_path as _supervisor_runtime_status_path,
+    status_process_start_token as _status_process_start_token,
+    write_cycle_start,
+)
 
 if TYPE_CHECKING:
     from .client import DispatchClient
@@ -66,7 +70,6 @@ _parse_label_max_attempts = _proxy("_parse_label_max_attempts")
 
 DEFAULT_DORMANT_GRACE_SECONDS = 300.0
 
-
 def _dormant_grace_seconds() -> float:
     """Read the suspended-body grace window; invalid values keep the default."""
     raw = os.environ.get("AGENT_DISPATCH_DORMANT_GRACE_SECONDS", "").strip()
@@ -77,55 +80,42 @@ def _dormant_grace_seconds() -> float:
     return value if math.isfinite(value) and value >= 0 else DEFAULT_DORMANT_GRACE_SECONDS
 
 
-def _write_supervisor_runtime_status(scope: str, summary: Any) -> None:
+def _write_supervisor_runtime_status(
+    scope: str, summary: Any, *, cycle_id: int | None = None,
+    started_at: float | None = None,
+) -> None:
     from .supervisor_status_io import write_runtime_status
 
-    write_runtime_status(scope, summary)
+    write_runtime_status(scope, summary, cycle_id=cycle_id, started_at=started_at)
+
+
+def _write_supervisor_cycle_failure(scope: str, cycle_id: int) -> None:
+    from .supervisor_status_io import write_cycle_failure
+
+    write_cycle_failure(scope, cycle_id, start_token=_status_process_start_token(os.getpid()))
 
 
 def _write_supervisor_cycle_start(
     scope: str, cycle_id: int, started_at: float, *, authority_target: str | None = None,
-    readiness_identity: str | None = None,
+    readiness_identity: str | None = None, first_cycle_failed: bool = False,
+    profile_binding: dict[str, str] | None = None,
 ) -> None:
     """Publish the master's queued cycle-start observation, not recovery authority."""
-    path = _supervisor_runtime_status_path(scope)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    previous, _err = _read_supervisor_runtime_status(scope)
-    payload = dict(previous or {})
-    payload["cycle_started_at"] = started_at
-    payload["cycle_id"] = cycle_id
-    payload["runtime_version"] = __version__
-    from .companion import process_start_token
-
-    payload["generation"] = {
-        "pid": os.getpid(), "start_token": process_start_token(os.getpid()),
-    }
-    payload["progress"] = {"phase": "starting", "observed_at": started_at, "cycle_id": cycle_id}
-    if authority_target is not None:
-        payload["owner"] = {"pid": os.getpid(), "authority_target": authority_target}
-    if readiness_identity is not None:
-        from .supervisor_lane_status import CAPABILITY
-
-        payload["lane_readiness"] = {
-            "capability": CAPABILITY, "settings_identity": readiness_identity,
-        }
-    else:
-        payload.pop("lane_readiness", None)
-    if any((previous or {}).get(key) != payload.get(key) for key in (
-        "generation", "runtime_version", "lane_readiness",
-    )):
-        payload.pop("completed_cycle", None)
-    temporary = path.with_suffix(f".{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload), encoding="utf-8")
-    os.replace(temporary, path)
+    write_cycle_start(
+        _supervisor_runtime_status_path(scope), cycle_id, started_at,
+        runtime_version=__version__, pid=os.getpid(),
+        start_token=_status_process_start_token(os.getpid()),
+        authority_target=authority_target, readiness_identity=readiness_identity,
+        first_cycle_failed=first_cycle_failed,
+        profile_binding=profile_binding,
+    )
 
 def _write_supervisor_progress(scope: str, progress: dict[str, Any]) -> None:
-    from .companion import process_start_token
     from .supervisor_status_io import write_progress
 
     write_progress(
         _supervisor_runtime_status_path(scope), progress,
-        pid=os.getpid(), start_token=process_start_token(os.getpid()),
+        pid=os.getpid(), start_token=_status_process_start_token(os.getpid()),
     )
 
 
@@ -523,16 +513,29 @@ def _cmd_supervise_serve(
             )
 
         def _on_cycle_start(cycle_id: int, started_at: float) -> None:
-            daemon.queue_cycle_start(cycle_id, started_at, lambda cycle, timestamp: _write_supervisor_cycle_start(
-                supervisor_lease_scope(machine, env), cycle, timestamp,
-                authority_target=_supervisor_authority_target(args),
-                readiness_identity=readiness_identity,
-            ))
+            def publish_start(cycle: int, timestamp: float) -> None:
+                _write_supervisor_cycle_start(
+                    supervisor_lease_scope(machine, env), cycle, timestamp,
+                    authority_target=_supervisor_authority_target(args),
+                    readiness_identity=readiness_identity,
+                    first_cycle_failed=getattr(daemon, "first_cycle_failed", False),
+                    profile_binding=(
+                        profile_binding.preparation() if profile_binding is not None else None
+                    ),
+                )
+
+            daemon.queue_cycle_start(cycle_id, started_at, publish_start)
 
         def _on_cycle(summary: Any) -> None:
-            daemon.queue_final_status(summary, lambda completed: _write_supervisor_runtime_status(
-                supervisor_lease_scope(machine, env), completed,
-            ))
+            def publish_completion(
+                completed: Any, cycle_id: int, started_at: float | None,
+            ) -> None:
+                _write_supervisor_runtime_status(
+                    supervisor_lease_scope(machine, env), completed,
+                    cycle_id=cycle_id, started_at=started_at,
+                )
+
+            daemon.queue_final_runtime_status(summary, publish_completion)
             changed = summary.started or summary.stopped or summary.restarted or summary.revived
             if changed:
                 print(
@@ -543,11 +546,19 @@ def _cmd_supervise_serve(
                     file=sys.stderr,
                 )
 
+        def _on_cycle_failure(cycle_id: int) -> None:
+            scope = supervisor_lease_scope(machine, env)
+            daemon.queue_cycle_failure(
+                cycle_id,
+                lambda event_cycle_id: _write_supervisor_cycle_failure(scope, event_cycle_id),
+            )
+
         return int(daemon.serve(
             once=getattr(args, "once", False),
             single_instance=not getattr(args, "no_single_instance", False),
             on_cycle=_on_cycle,
             on_cycle_start=_on_cycle_start,
+            on_cycle_failure=_on_cycle_failure,
             on_progress=lambda progress: _write_supervisor_progress(
                 supervisor_lease_scope(machine, env), progress,
             ),
@@ -963,7 +974,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
         if profile:
             from .supervisor_lane_status import serve_classic
 
-            serve_classic(  # type: ignore[no-untyped-call]
+            serve_classic(
                 sup, args.interval, Path(profile), profile_generation, _on_cycle,
             )
         else:

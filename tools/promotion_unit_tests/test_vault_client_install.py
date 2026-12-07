@@ -57,7 +57,8 @@ def test_default_start_still_ensures_the_selected_service(
     service = ModuleType(name + ".service_generation")
     calls: list[str] = []
 
-    def ensure() -> bool:
+    def ensure(*, timeout: float) -> bool:
+        assert timeout == 300.0
         calls.append("ensure")
         return ready
 

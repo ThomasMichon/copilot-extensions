@@ -7,6 +7,7 @@ from typing import Any
 
 from . import cache_warm_selection
 from .cache_observation_contract import describe
+from .service_diagnostics import DIAGNOSTICS_VERSION
 
 
 def generation_health(
@@ -21,6 +22,9 @@ def generation_health(
         "cache_observation": describe(vault._cache_observation_receiver),
         **cache_warm_selection.capabilities(),
         "accepting_work": vault._runtime_can_work,
+        "diagnostics_versions": (
+            [DIAGNOSTICS_VERSION] if getattr(vault, "_diagnostics", None) is not None else []
+        ),
         "key_attachment_import_versions": (
             [1] if callable(getattr(vault.cli, "import_attachment_create_only", None)) else []
         ),

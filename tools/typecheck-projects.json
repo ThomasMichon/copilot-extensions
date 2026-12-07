@@ -554,11 +554,13 @@
     },
     {
       "name": "agent-vault",
+      "python_version": "3.11",
       "include": [
         "plugins/agent-vault"
       ],
       "import_roots": [
         "fleet-manager/tests",
+        "tools",
         "plugins/agent-vault",
         "plugins/agent-vault/scripts",
         "libs/agent-procutil/src",
