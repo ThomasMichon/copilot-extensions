@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass, field
 import hashlib
+from importlib import import_module
 from itertools import product
 import json
 import os
@@ -155,7 +156,7 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
             _relative(path) for path in _strings(row.get("import_roots", []), "import_roots", allow_empty=True)
         )
         for path in import_roots:
-            _declared_import_directory(root, path)
+            _import_directory(root, path, declared=True)
         program_rows = row.get("program_roots", [])
         if not isinstance(program_rows, list):
             raise TypecheckError("program_roots must be a list of independent programs")
@@ -169,7 +170,7 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
                 program["import_roots"], "program import_roots",
             ))
             for path in (directory, *program_imports):
-                _declared_import_directory(root, path)
+                _import_directory(root, path, declared=True)
             if any(path != directory and not path.startswith(directory + "/") for path in program_imports):
                 raise TypecheckError("Independent program imports must stay within its root")
             program_roots.append(Program(directory, program_imports))
@@ -187,23 +188,9 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
     return tuple(projects)
 
 
-def _declared_import_directory(root: Path, relative: str) -> None:
-    """Validate a manifest import root, tolerating only release-scope omission.
-
-    A promoted (Main) tree drops Dev-only test trees that unselected projects
-    may still name; a project actually checked still requires every root.
-    """
-    if not os.path.lexists(root / relative):
-        # Imported only here so copied checker closures need no extra module.
-        from tools.promotion_release_scope import load_scope
-
-        scope = load_scope(root)
-        if scope is not None and not scope.released(relative):
-            return
-    _import_directory(root, relative)
-
-
-def _import_directory(root: Path, relative: str) -> Path:
+def _import_directory(root: Path, relative: str, *, declared: bool = False) -> Path:
+    if declared and not os.path.lexists(root / relative) and import_module("tools.promotion_release_scope").omits(root, relative):
+        return root / relative  # a promoted tree omits release-excluded Dev-only roots; checked projects revalidate
     _import_identity(root, directory=True)
     directory = root
     for part in _relative(relative).split("/"):
