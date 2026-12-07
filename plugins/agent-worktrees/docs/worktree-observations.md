@@ -79,6 +79,13 @@ always observe Git directly (`display_observation_memo`). Its tests budget Git
 starts for an hour of unchanged 30-second sweeps per tier and check that each
 stamp change, the dirty backstop and point refreshes observe Git again.
 
+A far-behind branch whose capped `git cherry` probe times out gets a provisional
+tree-comparison result (WIP, COMPLETED or UNUSED) instead of a final verdict.
+The display memo keeps that result for the longer of the cherry backoff and the
+dirty backstop of the tier that reads it, so a roster pass that takes longer
+than the backoff does not repeat the slow merge-base and tree-diff probes for
+every such record. Gates still observe Git directly.
+
 Within each display scope (a publication enters one to classify and one to
 materialize rows), the stamp checks that validate stored answers, and the
 file-only HEAD probe that keeps a finalized checkout latched at its recorded

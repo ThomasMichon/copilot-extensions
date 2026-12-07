@@ -1,17 +1,22 @@
 """Prepare and connect a command transport as a local Session Host's child.
 
-A command target (a ``spawn_command`` provider, a sudo-wrapped elevated
-launch or the elevated sub-daemon relay) keeps all of its pre-launch work in
-the bridge -- hosting policy, the elevated relay re-kick, the environment
-merge -- but the prepared process then runs as the child of a local Session
-Host instead of a bridge-owned process, so a bridge restart, cutover or drain
-detaches and reattaches it like any other hosted session.
+A command target whose agent runs on the bridge's own machine keeps all of
+its pre-launch work in the bridge -- hosting policy, the environment merge --
+but the prepared process then runs as the child of a local Session Host
+instead of a bridge-owned process, so a bridge restart, cutover or drain
+detaches and reattaches it like any other hosted session. Only unelevated
+local ``spawn_command`` providers are meant to take this path. Preparation
+still accepts a sudo-wrapped elevated launch and the elevated sub-daemon
+relay, but an elevated agent is to run under an elevated Session Host that
+the bridge connects to directly, not as the child of an unelevated Host.
 
 :func:`prepare_hosted_launch` describes that child (:class:`HostedLaunch`);
 ``_HostedTransportMixin._connect_owned_host`` launches it under a
 :class:`~agent_bridge.hosted_transport_launch.HostedLaunchCustody` and opens
 the ACP session over the Host's reattachable endpoint. Nothing routes a
-session here yet; SSH targets are refused until their hosted plan lands.
+session here yet. SSH targets are always refused: a Session Host runs on the
+agent's machine and never runs ``ssh``, so a mesh SSH target reaches its
+agent through a Host on the target machine instead.
 """
 
 from __future__ import annotations
@@ -87,8 +92,9 @@ async def prepare_hosted_launch(
 
     Refuses, rather than guesses, every shape without a local hosted
     transport: a CodeSpace or container target (it runs under its far-side
-    Host), an SSH target (its hosted plan has not landed; a non-retryable
-    ``SSH_TO_TARGET`` failure) and any other target type.
+    Host), an SSH target (it runs under a Host on the target machine, never a
+    local Host whose child is an SSH client; a non-retryable ``SSH_TO_TARGET``
+    failure) and any other target type.
     """
     from .connect import ConnectError, ConnectStage
     from .transport import prepare_command_launch
@@ -103,8 +109,8 @@ async def prepare_hosted_launch(
         )
     if target.type == "ssh" and not target.spawn_command:
         message = (
-            f"Hosted SSH launches for {target.host} are not available yet; "
-            "refusing to start an SSH session outside a Session Host"
+            f"SSH target {target.host} must run under a Session Host on the "
+            "target machine; refusing to host an SSH client locally"
         )
         if tracker is not None:
             tracker.failed(ConnectStage.SSH_TO_TARGET, message, retryable=False)

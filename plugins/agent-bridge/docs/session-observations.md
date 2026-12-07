@@ -73,11 +73,12 @@ invalidates old positions rather than reusing numbered events as new evidence.
 Represented log merges/replacement require a fresh snapshot; this interface
 does not silently retarget positions.
 
-Locally hosted remote ACP/SSH/provider sessions can expose the log this Bridge
-already holds. Their transport is retained in source identity. This does not
-establish remote execution/custody or full remote history. An arbitrary
-federated handle is unavailable locally: this slice does not acquire a remote
-carrier, discover owner membership or start an absent remote host.
+Remote ACP, SSH and provider sessions this Bridge holds, including those whose
+agent runs under a Session Host on another machine, can expose the log this
+Bridge already holds. Their transport is retained in source identity. This
+does not establish remote execution/custody or full remote history. An arbitrary federated handle is
+unavailable locally: this slice does not acquire a remote carrier, discover
+owner membership or start an absent remote host.
 
 ## Read protocol
 
@@ -145,7 +146,7 @@ canonical resources.
 | Source | Available evidence | Current execution/concurrency |
 | --- | --- | --- |
 | Local owned ACP callbacks | Reported lifecycle and attributed tool occurrences when the actual raw-event/update producer supplies their fields | Unknown; callback attribution is not a complete current actor census |
-| Locally hosted remote ACP/SSH/provider log | The same bounded semantic records, with its actual transport identity | Unknown; a local hosting log does not establish remote execution |
+| Bridge-held remote ACP/SSH/provider log | The same bounded semantic records, with its actual transport identity | Unknown; a Bridge-held log does not establish remote execution |
 | Represented interactive session | Partial memory-only retained reports at its known registration/log | Unknown; missing records or registration loss do not prove no active work |
 | Retained Worktrees session file | The separate [metadata provider](../../agent-worktrees/docs/session-observations.md) reports retained-file counts and lifecycle | Unknown; file order and a last start/completion do not establish runtime continuity |
 | Arbitrary federated handle or absent producer | Unavailable through this local known-session boundary | Unknown, not zero |

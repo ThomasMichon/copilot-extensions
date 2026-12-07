@@ -15,7 +15,9 @@ from urllib.request import Request
 from uuid import UUID
 
 from ..pr_ado_remediation import Ledger, RemediationError, digest
-from .azure_observation import BUILD_POLICY, current_evaluations, instant, property_value, validate_target
+from .azure_observation import (
+    BUILD_POLICY, comment_type_valid, current_evaluations, instant, property_value, validate_target,
+)
 from .azure_observation_reads import AdoReader, Collection, MAX_RESPONSE_BYTES
 from .base import ProviderError
 
@@ -96,7 +98,7 @@ def thread_fingerprint(thread: JsonRow) -> str:
                 or not instant(comment.get("lastUpdatedDate"))
                 or type(comment.get("parentCommentId")) is not int
                 or comment["parentCommentId"] < 0
-                or comment.get("commentType") not in ("text", "system", "codeChange", 1, 2, 3)
+                or not comment_type_valid(comment)
                 or type(comment.get("isDeleted", False)) is not bool
                 or (not comment.get("isDeleted") and not isinstance(comment.get("content"), str))):
             raise RemediationError("Comment identity, author or freshness evidence is unavailable")

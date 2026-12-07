@@ -1,9 +1,10 @@
 """Host-only child launch options a launcher can opt into.
 
 A Session Host normally starts its child with the Host's environment plus the
-launch overlay and discards the child's stderr. A transport launcher (an
-``ssh`` client or a provider command) needs two more controls, passed through
-the Host's environment and removed before the child starts:
+launch overlay and discards the child's stderr. A command-transport launcher
+(for example a local provider command; a Host never runs ``ssh``) needs two
+more controls, passed through the Host's environment and removed before the
+child starts:
 
 * ``CHILD_ENV_UNSET_ENV`` -- a JSON list of inherited variable names the child
   must not receive (for example the launcher's own virtualenv variables).

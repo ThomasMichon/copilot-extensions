@@ -1,13 +1,18 @@
-"""Session-Host custody primitives for SSH and command transports.
+"""Session-Host custody primitives for local command transports.
 
-Machine-mesh SSH targets and command targets (``spawn_command`` providers,
-sudo-wrapped elevated launches and the elevated sub-daemon relay) are moving
-from a bridge-owned process to the child of a **local** Session Host, so that a
-bridge restart, cutover or drain detaches and reattaches them like any other
-hosted session. This module holds the custody pieces such a launch needs,
-before any launch path uses them: the child environment overlay, positive exit
-evidence, retirement of a hosted launch, the launch custody and hosted stderr
-log retention.
+Command targets whose agent runs unelevated on the bridge's own machine
+(local ``spawn_command`` providers) are moving from a bridge-owned process to
+the child of a **local** Session Host, so that a bridge restart, cutover or
+drain detaches and reattaches them like any other hosted session. A Session
+Host runs on the machine of the agent it hosts, with that agent's privilege,
+and never runs ``ssh``: machine-mesh SSH and CodeSpace targets reach their
+agent through a Host on the target machine, and an elevated agent runs under
+an elevated Session Host that the bridge connects to directly, never as the
+child of an unelevated local Host. This module holds the custody pieces such
+a launch needs, before any launch path uses them: the child environment
+overlay, positive exit evidence, retirement of a hosted launch, the launch
+custody and hosted stderr log retention. Its handling of a sudo-wrapped child
+predates that direction.
 
 Custody model (see ``docs/architecture.md``, "Hosted transport custody"):
 
@@ -184,7 +189,7 @@ _REAP_GRACE_S = 2.0
 
 
 def is_hosted_transport(rec: Any) -> bool:
-    """Whether a Host index record is a local hosted SSH/command transport."""
+    """Whether a Host index record is a local hosted command transport."""
     extra = getattr(rec, "extra", None)
     return (
         getattr(rec, "boundary", "local") == "local" and isinstance(extra, dict)

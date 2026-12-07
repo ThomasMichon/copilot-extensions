@@ -25,9 +25,7 @@ MIN_SCHEDULE_GAP_MINUTES = 360  # 6 hours
 
 # Workflows that intentionally use non-cancelling or deferred concurrency rules.
 # Keep this allowlist minimal; remove entries once migrated.
-CONCURRENCY_ALLOWLIST: dict[str, str] = {
-    "vault-generation-management.yml": "deferred to avoid conflicting with open PR #15484",
-}
+CONCURRENCY_ALLOWLIST: dict[str, str] = {}
 
 # Path-filtered pr/** push workflows temporarily deferred while an open PR edits
 # them. Prefer pull_request (branches: [dev]) so rebases do not fire on dev commits.
