@@ -728,8 +728,10 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
 
     from . import guarded_anchors
 
-    guarded_anchors.prepare_resident()
     control_server.start()
+    # Guard-map preparation is fail-open and can take minutes; serving health
+    # first keeps an incoming resident inside its update health gate.
+    guarded_anchors.start_resident_preparation()
     if not passive_mode:
         status_monitor_cutover.publish_route(control_server.port, pid=os.getpid(), version=None)
     published_lock = _start_request_surfaces()

@@ -1541,6 +1541,29 @@ def test_initial_resident_preparation_refreshes_views_and_reports_unavailability
     assert all(p.reader.read_map(caller, p.root).status == "unusable" for caller in p.callers)
 
 
+def test_resident_preparation_runs_in_background_without_blocking_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from agent_worktrees import guarded_anchors
+
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_refresh(*_a: Any, **_k: Any) -> dict[str, Any]:
+        assert release.wait(10)
+        finished.set()
+        return {"published": 0, "generation": "g"}
+
+    monkeypatch.setattr(guarded_anchors, "refresh", slow_refresh)
+    thread = guarded_anchors.start_resident_preparation()
+    assert thread.daemon and thread.is_alive() and not finished.is_set()
+    release.set()
+    thread.join(10)
+    assert finished.is_set() and not thread.is_alive()
+
+
 @pytest.mark.parametrize("refuse", [False, True])
 def test_managed_validation_precedes_withdrawal_and_preserves_views_on_refusal(producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, refuse: bool) -> None:
     p = producer

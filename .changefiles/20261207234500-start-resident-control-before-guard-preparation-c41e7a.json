@@ -1,0 +1,9 @@
+{
+  "comment": "Start the resident status monitor's control server before guarded-anchor preparation and run that fail-open preparation on a background thread, so a large prepared-caller set no longer holds an updated resident past its health gate",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

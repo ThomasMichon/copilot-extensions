@@ -40,6 +40,10 @@ publishable when only owner provenance is unavailable; an execution-registry
 failure still withdraws the affected view.
 Launch/session preparation updates only that caller's view, not every prepared
 worktree. Initial resident preparation and explicit refresh cover prepared views.
+Initial resident preparation runs on a background thread after the resident's
+control server starts, so a large prepared-caller set cannot hold an incoming
+resident past its update health gate. It remains fail-open; until it finishes,
+readers use the views already on disk.
 Managed launch preparation is synchronous before launch. SessionStart reuses
 the existing checkout-local backup worker to prepare its caller asynchronously,
 outside the resident state lock and before the instruction-copy pass. A queued

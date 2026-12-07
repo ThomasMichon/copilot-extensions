@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -529,6 +530,20 @@ def prepare_resident() -> None:
         refresh()
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"[guarded-anchors] initial preparation failed (fail-open): {exc}", file=sys.stderr)
+
+
+def start_resident_preparation() -> threading.Thread:
+    """Run the fail-open initial preparation without delaying resident startup.
+
+    Preparing every caller's map can take minutes on a host with many
+    registered callers; the resident must answer its control health check
+    within the update health gate, so the preparation runs in the background.
+    """
+    thread = threading.Thread(
+        target=prepare_resident, name="guarded-anchors-prepare", daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def main(argv: list[str]) -> int:
