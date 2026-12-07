@@ -711,14 +711,20 @@ file digests, expression shapes or line positions, so editing a member needs no
 declaration change (see "No same-PR hash pins" in `CONTRIBUTING.md`). Members
 and executable assets are read from the checkout, and every pass recounts their
 producers: an undeclared, missing or extra producer, call site or file write
-refuses qualification. Members and emitted programs may not call `exec` or
-`eval`. An emitted program may write only to a path whose final component is a
-literal non-Python file name; a computed or Python target is refused, and a
-nested leaf may not write at all. An executable asset may name a Python
+refuses qualification. `tools/typecheck_emitted_census.py` refuses the ways an
+emitted program or asset could run Python the checker never sees. An emitted
+program may start Python only as a declared `sys.executable -c` child. It may
+not execute strings (`exec`, `eval`, `compile`, `runpy`, `importlib`, except
+running the parent-supplied script `runpy.run_path(sys.argv[1])`), start a
+shell or name an interpreter. It may write, copy, move or link only to a
+literal non-Python file name reached through path constructors and joins;
+other computed targets are refused, and a nested leaf may not write at all.
+Members may not call `exec` or `eval`. An executable asset may name a Python
 interpreter, in any letter case, only on the declared heredoc's launch line
-(never with `-c`) or in `command -v`-style discovery within that asset, and
-that asset may contain no other heredoc. This census is static: an interpreter
-held in a shell variable and launched without a heredoc is left to review.
+(with no `-c` option, separate or attached) or in `command -v`-style discovery
+within that asset, and that asset may contain no other heredoc. These censuses
+are static: an interpreter held in a shell variable and launched without a
+heredoc, or a launch assembled at run time, is left to review.
 These checks do not qualify native execution, shell behavior, physical
 relocation, shipped copies or the full composed-consumer/promotion gate.
 

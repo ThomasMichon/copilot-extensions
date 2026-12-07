@@ -16,6 +16,9 @@ import shutil
 import tokenize
 from typing import Callable
 
+from tools.typecheck_emitted_census import (
+    asset_launch_refusal, emitted_program_refusal, write_target,
+)
 from tools.typecheck_programs import IdentityReader, ProgramInputs
 
 INSTALLATION_ENTRY = "libs/installation-context/installation_context.py"
@@ -594,100 +597,9 @@ def _harness_assets(root: Path) -> tuple[str, ...]:
     ))
 
 
-# Windows resolves executable names case-insensitively, so every spelling counts.
-_ASSET_PYTHON = re.compile(
-    r"(?<![.\w-])py(?:thon[0-9.]*)?(?:\.exe)?\b|\bsys\.executable\b|<<-?\s*['\"]?PY\b", re.IGNORECASE,
-)
-_DASH_C = re.compile(r"(?<!\S)['\"]?-c['\"]?(?!\S)")
-_DISCOVERY = re.compile(r"\b(?:command\s+-v|which|Get-Command)\s+\S+", re.IGNORECASE)
-_HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?[A-Za-z_]")
-_PYTHON_SUFFIXES = (".py", ".pyw")
-
-
-def _asset_python_launches(path: str, content: bytes) -> list[tuple[int, str]]:
-    """Name every non-comment asset line that names a Python interpreter.
-
-    A static census: an interpreter held in a shell variable is invisible here and
-    is left to review.
-    """
-    hits: list[tuple[int, str]] = []
-    for number, line in enumerate(content.decode("utf-8", errors="replace").splitlines(), 1):
-        code = line.lstrip()
-        if not path.endswith(".json") and code.startswith(("#", "//")):
-            continue
-        if _ASSET_PYTHON.search(code):
-            hits.append((number, code))
-    return hits
-
-
-def _census_asset_launches(asset: str, content: bytes, heredoc: tuple[int, int] | None) -> None:
-    """Allow Python only through the declared heredoc of its declared asset.
-
-    ``heredoc`` is the declared launch line and the body's closing line. In that
-    asset a line may otherwise only discover an interpreter (``command -v``).
-    """
-    launch, end = heredoc or (0, 0)
-    for number, code in _asset_python_launches(asset, content):
-        if launch < number <= end:
-            continue  # the declared body is checked as an emitted program
-        declared = number == launch and not _DASH_C.search(code)
-        discovery = heredoc is not None and not _ASSET_PYTHON.search(_DISCOVERY.sub("", code))
-        if not (declared or discovery):
-            raise SourceViewError(f"{asset}:{number}: undeclared Python launch in an executable asset")
-    if heredoc is not None:
-        lines = content.decode("utf-8", errors="replace").splitlines()
-        starts = [n for n, line in enumerate(lines, 1) if _HEREDOC.search(line) and not launch < n <= end]
-        if starts != [launch]:
-            raise SourceViewError(f"{asset}: the declared Python asset may contain only its declared heredoc")
-
-
-def _write_target(node: ast.Call) -> ast.expr | None:
-    """Return the path a file-writing call writes, or None for any other call."""
-    func = node.func
-    if isinstance(func, ast.Attribute) and func.attr in {"write_text", "write_bytes"}:
-        return func.value
-    if isinstance(func, ast.Name) and func.id == "open" and node.args:
-        target, mode_args = node.args[0], node.args[1:2]
-    elif isinstance(func, ast.Attribute) and func.attr == "open":
-        target, mode_args = func.value, node.args[:1]
-    else:
-        return None
-    mode = mode_args[0] if mode_args else next((k.value for k in node.keywords if k.arg == "mode"), None)
-    if mode is None or (isinstance(mode, ast.Constant) and isinstance(mode.value, str) and not set(mode.value) & set("wax+")):
-        return None
-    return target
-
-
-def _written_name(target: ast.expr) -> str | None:
-    """The literal final component of a written path, or None when it is computed."""
-    while True:
-        if isinstance(target, ast.Constant) and isinstance(target.value, str):
-            return target.value
-        if isinstance(target, ast.BinOp):
-            target = target.right
-        elif isinstance(target, ast.Call) and target.args:
-            target = target.args[-1]
-        elif isinstance(target, ast.JoinedStr) and target.values:
-            target = target.values[-1]
-        else:
-            return None
-
-
-def _census_emitted_program(tree: ast.Module, *, leaf: bool) -> None:
-    """Refuse code an emitted program could run or write past the checker."""
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if isinstance(node.func, ast.Name) and node.func.id in {"exec", "eval"}:
-            raise SourceViewError("Unsupported dynamic code in an emitted Python program")
-        target = _write_target(node)
-        if target is None:
-            continue
-        if leaf:
-            raise SourceViewError("Unsupported deeper nested Python producer")
-        name = _written_name(target)
-        if name is None or name.lower().endswith(_PYTHON_SUFFIXES):
-            raise SourceViewError("Emitted Python program writes a Python file or a computed path")
+def _census(refusal: str | None) -> None:
+    if refusal is not None:
+        raise SourceViewError(refusal)
 
 
 def _harness_binding(fn: ast.FunctionDef, name: str, site: ast.AST) -> ast.expr:
@@ -815,7 +727,7 @@ def _required_harness_programs(
                 source(fn, container.elts[offset + 1], container)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"exec", "eval"}:
                 raise SourceViewError("Unsupported dynamic code in a Harness member")
-            target = _write_target(node) if isinstance(node, ast.Call) else None
+            target = write_target(node) if isinstance(node, ast.Call) else None
             if isinstance(node, ast.Call) and target is not None:
                 fn = context(node)
                 receiver = target
@@ -927,7 +839,7 @@ def harness_emitted_inputs(
             shell_tree = _parse(body.encode("utf-8"), path, feature_version=(3, 10))
             if any(isinstance(n, ast.Constant) and n.value == "-c" for n in ast.walk(shell_tree)):
                 raise SourceViewError("Unknown nested Python producer in the shell body")
-            _census_emitted_program(shell_tree, leaf=False)
+            _census(emitted_program_refusal(shell_tree, leaf=False))
             heredocs[path] = first - 1, last + 1
         else:
             functions = [n for n in ast.walk(trees[path]) if isinstance(n, ast.FunctionDef) and n.name == function]
@@ -994,7 +906,7 @@ def harness_emitted_inputs(
                     raise SourceViewError(f"{row['role']}: {body!r}: {error}") from error
                 if any(isinstance(n, ast.Constant) and n.value == "-c" for n in ast.walk(emitted_tree)):
                     nested_required.add(expression_key)
-                _census_emitted_program(emitted_tree, leaf=False)
+                _census(emitted_program_refusal(emitted_tree, leaf=False))
             if selector.startswith("nested:"):
                 parent = _parse(body.encode("utf-8"), path, feature_version=(3, 10))
                 nested = [
@@ -1008,7 +920,7 @@ def harness_emitted_inputs(
                 leaf = _parse(body.encode("utf-8"), path, feature_version=(3, 10))
                 if any(isinstance(node, ast.Constant) and node.value == "-c" for node in ast.walk(leaf)):
                     raise SourceViewError("Unsupported deeper nested Python producer")
-                _census_emitted_program(leaf, leaf=True)
+                _census(emitted_program_refusal(leaf, leaf=True))
                 values = {}
             normal = _witness_positions(body, values)
             escaped = {name: value + "'\"\\\n{injection}" for name, value in values.items()}
@@ -1027,7 +939,7 @@ def harness_emitted_inputs(
     if covered != _required_harness_programs(trees, declaration["data_writes"]) or nested_required != nested_covered or shell_count != 1:
         raise SourceViewError("Incomplete/extra harness Python producer, nested body or write epoch")
     for asset, content in asset_inputs:
-        _census_asset_launches(asset, content, heredocs.get(asset))
+        _census(asset_launch_refusal(asset, content, heredocs.get(asset)))
     return tuple(inputs), tuple(rendered)
 
 

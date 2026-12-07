@@ -78,7 +78,7 @@ def test_emitted_census_checks_current_synthetic_producer(
 
 @pytest.mark.parametrize("change", [
     "edited-body", "comment", "discovery", "other-asset", "dash-c", "py-launcher", "upper-exe",
-    "second-heredoc", "variable-heredoc",
+    "second-heredoc", "variable-heredoc", "attached-dash-c",
 ])
 def test_executable_assets_launch_python_only_through_the_declared_heredoc(
     tmp_path: Path, change: str,
@@ -102,6 +102,8 @@ def test_executable_assets_launch_python_only_through_the_declared_heredoc(
         (tmp_path / views.HARNESS_PREFIX / "other.ps1").write_bytes(b"& PYTHON.EXE -c \"value: int = 'wrong'\"\r\n")
     elif change == "second-heredoc":
         shell.write_bytes(shell.read_bytes() + b"python3 <<'EXTRA'\nvalue: int = 'wrong'\nEXTRA\n")
+    elif change == "attached-dash-c":
+        shell.write_bytes(shell.read_bytes().replace(b"python <<", b"python -c\"value: int = 'wrong'\" <<"))
     else:
         shell.write_bytes(discovered + b"\"$py_bin\" - <<'EXTRA'\nvalue: int = 'wrong'\nEXTRA\n")
     if change in {"edited-body", "comment", "discovery"}:
@@ -114,8 +116,9 @@ def test_executable_assets_launch_python_only_through_the_declared_heredoc(
 
 
 @pytest.mark.parametrize("change", [
-    "data-write", "python-write", "python-open", "computed-path", "exec", "shell-python-write", "shell-dash-c",
-    "member-python-open", "member-exec",
+    "data-write", "literal-suffix", "python-write", "python-open", "keyword-open", "io-open", "concat-name",
+    "format-name", "computed-path", "copy", "script-launch", "runpy", "shell", "exec", "shell-python-write",
+    "shell-dash-c", "member-python-open", "member-exec",
 ])
 def test_emitted_programs_cannot_write_python_or_run_dynamic_code(tmp_path: Path, change: str) -> None:
     paths, _ = emitted_source(tmp_path)
@@ -125,7 +128,16 @@ def test_emitted_programs_cannot_write_python_or_run_dynamic_code(tmp_path: Path
         "data-write": "from pathlib import Path; Path('/tmp/out.pid').write_text('1')",
         "python-write": "from pathlib import Path; Path('child.py').write_text(\"value: int = 'wrong'\")",
         "python-open": "open('child.py', 'w').write(\"value: int = 'wrong'\")",
+        "literal-suffix": "from pathlib import Path; n = 'x'; (Path('/tmp') / f'{n}.pid').write_text('1')",
+        "keyword-open": "open(file='child.py', mode='w').write('x')",
+        "io-open": "import io; io.open('child.py', 'w').write('x')",
+        "concat-name": "from pathlib import Path; Path('child.' + 'py').write_text('x')",
+        "format-name": "from pathlib import Path; Path('{}.py'.format('child')).write_text('x')",
         "computed-path": "import sys; from pathlib import Path; Path(sys.argv[1]).write_text('x')",
+        "copy": "import shutil; shutil.copy('/tmp/source', 'child.py')",
+        "script-launch": "import subprocess, sys; subprocess.run([sys.executable, 'child.txt'])",
+        "runpy": "import runpy; runpy.run_path('child.txt')",
+        "shell": "import subprocess; subprocess.run('python3 child.txt', shell=True)",
         "exec": "exec(\"value: int = 'wrong'\")",
     }
     if change in bodies:
@@ -140,10 +152,10 @@ def test_emitted_programs_cannot_write_python_or_run_dynamic_code(tmp_path: Path
         producer.write_bytes(producer.read_bytes() + b"\ndef extra():\n    open('child.py', 'w').write('x')\n")
     else:
         producer.write_bytes(producer.read_bytes() + b"\ndef extra():\n    exec('value: int = 1')\n")
-    if change == "data-write":
-        assert b"out.pid" in views.harness_emitted_inputs(tmp_path, paths)[1][0][1]
+    if change in {"data-write", "literal-suffix"}:
+        assert b".pid" in views.harness_emitted_inputs(tmp_path, paths)[1][0][1]
         return
-    with pytest.raises(views.SourceViewError, match="Python file|dynamic code|nested Python|generated Python"):
+    with pytest.raises(views.SourceViewError, match="Python file|dynamic code|nested Python|generated Python|launch"):
         views.harness_emitted_inputs(tmp_path, paths)
 
 
@@ -392,13 +404,17 @@ def test_fixture_origin_requires_the_same_unconditional_binding_guarantee(
         views.harness_emitted_inputs(tmp_path, paths)
 
 
-@pytest.mark.parametrize("change", ["leaf", "python-c", "python-write"])
+@pytest.mark.parametrize("change", ["leaf", "python-c", "python-write", "keyword-open", "io-open"])
 def test_nested_programs_are_supported_only_to_the_declared_leaf_depth(tmp_path: Path, change: str) -> None:
     child = "value: int = 1\n"
     if change == "python-c":
         child = "subprocess.run([sys.executable, '-c', \"value: int = 'wrong'\"])\n"
     elif change == "python-write":
         child = "Path('grandchild.py').write_text(\"value: int = 'wrong'\")\n"
+    elif change == "keyword-open":
+        child = "open(file='grandchild.py', mode='w').write('x')\n"
+    elif change == "io-open":
+        child = "io.open('grandchild.py', 'w').write('x')\n"
     parent = f"subprocess.run([sys.executable, '-c', {child!r}])\n"
     paths = named_source(tmp_path, f"def emit():\n    script = {parent!r}\n"
                          "    subprocess.run([sys.executable, '-c', script])\n")
