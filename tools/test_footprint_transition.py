@@ -47,7 +47,7 @@ def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "ag
     monkeypatch.setattr(run, "_install", install, raising=False)
     monkeypatch.setattr(transition, "RETIRE_SECONDS", 0.1)
     # A private successor publishes one listening, fixture-private endpoint unless a test says otherwise.
-    run.listeners, run.before, run.ports = set(), {}, {}
+    run.listeners, run.before, run.ports = set(), {}, []
     monkeypatch.setattr(run, "_scan", lambda root=None: [], raising=False)
     monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: [SimpleNamespace(port=5, version=None)])
     monkeypatch.setattr(guard, "port_open", lambda port: True)

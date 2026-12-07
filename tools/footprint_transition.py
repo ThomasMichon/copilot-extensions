@@ -491,6 +491,7 @@ class Transition(base.Conformance):
         if exited:
             raise AssertionError(f"{when}: legacy Manager {exited} exited before activation")
         endpoint = self.legacy_endpoint
+        assert self.legacy_root is not None
         if not cutover._health_check(endpoint.client_host, endpoint.port, root=self.legacy_root,
                                      generation=endpoint.version):
             raise AssertionError(f"{when}: legacy Manager stopped serving on port {endpoint.port}")
