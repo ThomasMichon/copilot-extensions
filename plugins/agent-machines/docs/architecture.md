@@ -256,6 +256,28 @@ qualification and file-to-rebuilt-configuration binding remain open. No
 installation, retirement, automatic-update policy or incoming-readiness caller
 changes in this additive boundary.
 
+`linux_scheduler_binding.reload_and_bind_linux_definitions()` composes that
+effect with canonical file/search-scope checks for a batch of complete service/
+timer pairs. It captures exact supported renderer bodies, then verifies them
+again immediately before the single global reload and after the referenced
+read. Partial pairs refuse before reload; they remain supported only by the
+separate unloaded preflight. Shadow fragments, type/name/dash-prefix drop-ins
+and dependency directories are unsupported in every manager search root.
+Linked or replaced search ancestors refuse; unrelated generator output does
+not invalidate a selected name. Rebuilt units must be unaliased, non-transient,
+loaded from the captured fragments and have no source override or drop-ins.
+
+The caller still owns global-effect authority and lifecycle/file serialization
+for the entire operation. File identity checks detect stale inputs, not an
+adversarial writer's transient ABA. Returned evidence binds newly read stored
+configuration, not old cached ownership or all runtime-aware property getters.
+Independent manager defaults, effective-property comparison, activity admission,
+native qualification and fresh mutation-time protection remain separate.
+The released result's `verify_files()` only rechecks files/search entries; it
+does not retain manager references or acquire a lease. Errors and cancellation
+retain whether reload may have been submitted, with no replay. This API has no
+production caller, changes no scheduler file and never gates incoming readiness.
+
 `systemd_unit_definition.unit_properties_match_rendered()` is a pure, unwired
 comparison of all 99 common `Unit` properties exposed by systemd 255's `GetAll`.
 It compares canonical identity/description, fragment address, configuration and
