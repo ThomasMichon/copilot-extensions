@@ -17,12 +17,10 @@ from agent_machines import (
     fleet_update_tasks,
     legacy_update_inventory,
     manager_compatibility,
-    self_update,
 )
 from agent_machines.legacy_fleet_definitions import historical_linux_bodies
 
 from ._manager_compatibility_helpers import ManagerProtocol, default_policy, installed_manager
-from ._scheduler_safety_helpers import unit_properties
 
 
 def competing_lock_exit(root: Path) -> int:
@@ -116,6 +114,7 @@ def test_manager_compatibility_disabled_policy_does_not_hide_remaining_trigger(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     wrapper: bool,
+    private_retirement_manager: Any,
 ) -> None:
     if os.name == "nt":
         pytest.skip("Linux unit-file inventory fixture")
@@ -144,24 +143,10 @@ def test_manager_compatibility_disabled_policy_does_not_hide_remaining_trigger(
     )
     before = {path.name: path.read_bytes() for path in directory.iterdir()}
 
-    def systemd(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
-        verb = argv[2]
-        if verb == "is-system-running":
-            value = "running"
-        elif verb == "is-enabled":
-            value = "enabled"
-        elif verb == "show":
-            value = unit_properties(
-                argv[3],
-                directory,
-                load="loaded" if (directory / argv[3]).exists() else "not-found",
-            )
-        else:
-            pytest.fail(f"inventory attempted an unsupported or mutating command: {argv}")
-        return fleet_update.CommandResult(argv, 0, value)
+    def systemd(argv: list[str], **kwargs: Any) -> Any:
+        pytest.fail(f"inventory attempted an ambient command: {argv}")
 
-    monkeypatch.setattr(fleet_update, "shutil_which", lambda name: name)
-    monkeypatch.setattr(self_update, "shutil_which", lambda name: name)
+    connections = private_retirement_manager(installation.home, loaded=False)
     artifacts = legacy_update_inventory.inventory_legacy_updates(
         home=installation.home,
         runner=systemd,
@@ -171,6 +156,11 @@ def test_manager_compatibility_disabled_policy_does_not_hide_remaining_trigger(
     assert fleet.retirement_required and fleet.blocks_adoption
     assert fleet.preflag_trigger is (not wrapper)
     assert fleet.trigger_kind == ("am-wrapper" if wrapper else "direct-manager-preflag")
+    assert connections and all(bus.disconnected and bus.settled for bus in connections)
+    assert not any(
+        call.member in {"RefUnit", "GetAll", "Reload", "StopUnit", "StartUnit"}
+        for bus in connections for call in bus.calls
+    )
     assert before == {path.name: path.read_bytes() for path in directory.iterdir()}
     runner = ManagerProtocol(installation, False)
     result = fleet_update.run_tier(
