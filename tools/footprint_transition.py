@@ -58,6 +58,28 @@ RENEW_SECONDS = 10.0
 RENEW_JOIN_SECONDS = 15.0
 LEGACY_SELECTOR = b"legacy\n"
 NEW_SELECTOR = b"new\n"
+# Open product defects a case reproduces, matched exactly: (case, app) -> (issue, failing step, detail marker,
+# daemon census). Remove an entry once its issue is fixed; the case must then pass.
+KNOWN_DEFECTS = {("legacy", "worktree-manager"): (15681, "legacy-to-new", "(duplicate daemon)", "legacy -> new")}
+
+
+def known_defect(receipt: dict[str, Any]) -> int | None:
+    """The open product issue a failed receipt reproduces, when that is its only failure."""
+    case, apps = receipt.get("case"), receipt.get("apps") or []
+    known = KNOWN_DEFECTS.get((case, apps[0])) if isinstance(case, str) and len(apps) == 1 else None
+    if known is None or receipt.get("verdict") != "failed" or receipt.get("unsettled_native_cleanup"):
+        return None
+    issue, name, marker, when = known
+    blocking = [step for step in receipt["steps"] if step["status"] in {base.FAILED, base.REFUSED}]
+    if len(blocking) != 1 or blocking[0]["name"] != name or marker not in blocking[0]["detail"]:
+        return None
+    # Only the outgoing daemon still running beside its routed successor, and nothing else, is the defect;
+    # a missing successor or any other daemon is a different failure.
+    census = ((receipt.get("transition") or {}).get("census") or {}).get(when) or {}
+    expected, outgoing = census.get("expected"), set(census.get("outgoing") or [])
+    if outgoing and expected not in outgoing and set(census.get("daemons") or []) == {expected, *outgoing}:
+        return issue
+    return None
 
 
 def previous_main(tree: Path, main: str, app: str) -> str:
@@ -210,8 +232,11 @@ class Transition(base.Conformance):
             self.sources["B"], self.seeds, note = compose(
                 tree, self.work / "b", self.apps, main_mode=self.args.main, commit=self.args.commit,
                 deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
+                toolchain_source=self.args.toolchain_source,
             )
             notes.append(f"B {note}")
+            # A refusal composing A replaces the step detail; keep B's result in the log.
+            print(f"produce: B {note}", flush=True)
         if self.sources["A"] is None and self.case != "legacy":
             # A candidate B updates from the current Main release; Main B from the release before it.
             candidate = not self.args.main and self.args.b_footprint is None
@@ -219,6 +244,7 @@ class Transition(base.Conformance):
             self.sources["A"], _seeds, note = compose(
                 tree, self.work / "a", self.apps, main_mode=True, commit=None, main_ref=reference,
                 deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
+                toolchain_source=self.args.toolchain_source,
             )
             notes.append(f"A {note}")
         if self.case == "legacy":
@@ -555,7 +581,7 @@ class Transition(base.Conformance):
                                      generation=endpoint.version):
             raise AssertionError(f"{when}: legacy Manager stopped serving on port {endpoint.port}")
 
-    def _single_daemon(self, expected: int, when: str) -> list[int]:
+    def _single_daemon(self, expected: int, when: str, outgoing: set[int] | None = None) -> list[int]:
         state: dict[str, list[int]] = {}
 
         def single() -> bool:
@@ -563,9 +589,12 @@ class Transition(base.Conformance):
             return state["daemons"] == [expected]
 
         if not guard.wait_until(single, timeout=self._remaining(RETIRE_SECONDS), interval=2):
-            self.seen |= set(state["daemons"])
-            raise AssertionError(f"{when}: fixture Manager daemons {state['daemons']}, expected only {expected}"
-                                 f" (duplicate daemon)")
+            daemons = state["daemons"]
+            self.seen |= set(daemons)
+            self.evidence.setdefault("census", {})[when] = {
+                "expected": expected, "outgoing": sorted(outgoing or ()), "daemons": daemons}
+            shape = "duplicate daemon" if expected in daemons else "expected daemon missing"
+            raise AssertionError(f"{when}: fixture Manager daemons {daemons}, expected only {expected} ({shape})")
         return state["daemons"]
 
     def legacy_start(self) -> str:
@@ -598,7 +627,7 @@ class Transition(base.Conformance):
         self._expect_versions("B", "after legacy -> new")
         app = self.applications[0]
         endpoint = self._hold(app)
-        daemons = self._single_daemon(endpoint.pid, "legacy -> new")
+        daemons = self._single_daemon(endpoint.pid, "legacy -> new", outgoing=legacy)
         self.pids[app.name] = {endpoint.pid}
         self.evidence["new"] = {"pid": endpoint.pid, "legacy-alive-after-staging": alive, "daemons": daemons}
         return (f"legacy pid {sorted(legacy)} kept serving through staging; new pid={endpoint.pid} "
@@ -610,7 +639,7 @@ class Transition(base.Conformance):
         endpoint = self._legacy_ensure()
         assert self.legacy_root is not None
         self.subscribers.enter_context(self.subscriber(endpoint, self.legacy_root))
-        daemons = self._single_daemon(endpoint.pid, "new -> legacy")
+        daemons = self._single_daemon(endpoint.pid, "new -> legacy", outgoing=new)
         self.pids["worktree-manager@legacy"] = {endpoint.pid}
         self.evidence["restored"] = {"pid": endpoint.pid, "version": endpoint.version, "daemons": daemons}
         return (f"legacy restored pid={endpoint.pid} version={endpoint.version}; new pid {sorted(new)} retired; "
@@ -643,8 +672,17 @@ def add_parser(commands: Any) -> None:
     run.add_argument("--tolerate-active-profile", action="store_true")
     run.add_argument("--disposable-host", action="store_true")
     run.add_argument("--cold-cache", action="store_true")
+    run.add_argument(
+        "--toolchain-source", choices=("governed", "seasoned-public"), default="governed",
+        help="build-toolchain source for A and B; seasoned-public is honoured only on GitHub-hosted runners",
+    )
     run.add_argument("--keep", action="store_true")
     run.set_defaults(footprint=None)
+    known = commands.add_parser(
+        "known-defect", allow_abbrev=False,
+        help="print the open product issue a failed transition receipt reproduces exactly; exit 1 if none",
+    )
+    known.add_argument("--receipt", required=True)
 
 
 def transition_command(args: argparse.Namespace) -> int:
