@@ -96,6 +96,9 @@ import { createEmergencyLog, installEmergencyDiagnostics } from "./crash-diagnos
 import { createNativeContextObserver, nativePressurePrompt } from "./native-context.mjs";
 import { nativePressureDeferred } from "./native-pressure.mjs";
 import {
+  describeFusionPhaseUsage, fusionNewContextPrompt, fusionPhaseUsage, fusionPressureDecision,
+} from "./fusion-pressure.mjs";
+import {
   createEventLogProbe,
   eventLogPath,
   formatEventLogStatus,
@@ -221,6 +224,10 @@ const state = {
   lastUtilization: 0,             // currentTokens / tokenLimit
   windowRevision: 0,
   nativeContext: null,
+  // Latest root multi-model phase prompt-window usage (from assistant.usage;
+  // see fusion-pressure.mjs) and whether this window's new_context nudge was sent.
+  fusionPhaseUsage: null,
+  fusionNudgeSent: false,
 };
 
 let nativeObserver;
@@ -1640,8 +1647,8 @@ function deferNativePressure() {
   nativeDeferralNoticeShown = true;
   session.log(
     "[Context Handoff] Native context management is selected; automatic " +
-    "context-pressure nudges are deferred to the host (native_pressure: defer). " +
-    "Manual handoff tools remain available.",
+    "context-pressure nudges are deferred to the host (native_pressure: defer), " +
+    "except the multi-model phase new_context nudge. Manual handoff tools remain available.",
   );
 }
 
@@ -1830,6 +1837,14 @@ function pressureStatusText(eventLogSize) {
     `- Automatic pressure handling: ${automaticHandlingStatus(override, by)}.`,
     `- Context: ${usage.utilization} (${usage.tokens}).`,
   ];
+  if (state.fusionPhaseUsage) {
+    const phase = describeFusionPhaseUsage(state.fusionPhaseUsage);
+    lines.push(
+      `- Latest multi-model phase: ${phase.percent} (${phase.tokens}` +
+      `${phase.via ? `; ${phase.via}` : ""}); new_context nudge ` +
+      `${state.fusionNudgeSent ? "sent" : "not sent"} this window.`,
+    );
+  }
   if (eventLogSize !== undefined) lines.push(formatEventLogStatus(eventLogSize));
   if (overrideActive(override)) {
     lines.push("- The override applies to this session only; `/handoff-pressure clear` removes it.");
@@ -2126,6 +2141,47 @@ session.on("session.usage_info", async (event) => {
   await handleUsage(event);
 });
 
+// Multi-model phase pressure (see fusion-pressure.mjs). Runs even when
+// native_pressure is "defer": the host may defer its own compaction/rollover
+// during the phase, so this is the only signal before emergency truncation.
+// Delivered in immediate mode because the phase usually runs inside one long
+// turn, where an idle-boundary nudge would arrive too late.
+session.on("assistant.usage", async (event) => {
+  if (event.agentId) return;
+  const usage = fusionPhaseUsage(event.data);
+  if (!usage) return;
+  const revision = state.windowRevision;
+  state.fusionPhaseUsage = usage;
+  if (state.fusionNudgeSent) return;
+  await refreshHandoffConfig();
+  if (!automaticPressureHandlingEnabled(handoffConfig.mode) || currentOverride().paused) return;
+  const observation = await observeNativeContext();
+  if (revision !== state.windowRevision || !observation.native) return;
+  const decision = fusionPressureDecision(usage, currentEffectiveThresholds(), {
+    alreadyNudged: state.fusionNudgeSent,
+  });
+  if (!decision.nudge) return;
+  state.fusionNudgeSent = true;
+  const prompt = fusionNewContextPrompt(usage);
+  const phase = describeFusionPhaseUsage(usage);
+  session.log(
+    `[Context Handoff] Multi-model phase prompt window at ${phase.percent} (${phase.tokens}); ` +
+    "asked the agent to checkpoint and call new_context.",
+    { level: "warning" },
+  );
+  try {
+    await session.send({ prompt, source: "system", mode: "immediate" });
+  } catch (error) {
+    session.log(
+      `[Context Handoff] Immediate multi-model nudge failed (${error.message}); queueing it instead.`,
+      { level: "warning" },
+    );
+    session.send({ prompt, source: "system" }).catch((e) =>
+      session.log(`[Context Handoff] nudge send failed: ${e.message}`, { level: "warning" })
+    );
+  }
+});
+
 // Also monitor compaction events for awareness
 session.on("session.compaction_start", (event) => {
   if (event.agentId) return;
@@ -2164,6 +2220,8 @@ session.on("session.compaction_complete", (event) => {
     usageRetryTimer = null;
     nativeWarnings.clear();
     nativeDeferralNoticeShown = false;
+    state.fusionPhaseUsage = null;
+    state.fusionNudgeSent = false;
     nativeObserver.invalidate();
     session.log(
       `[Context Handoff] Compaction complete. ` +
@@ -2195,6 +2253,8 @@ session.on("session.context_cleared", (event) => {
   state.toolDefinitionsTokens = 0;
   state.messagesLength = 0;
   state.lastUtilization = 0;
+  state.fusionPhaseUsage = null;
+  state.fusionNudgeSent = false;
   pendingNudge = null;
   nativeObserver.invalidate();
   persistState();

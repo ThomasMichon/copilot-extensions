@@ -56,7 +56,12 @@ failure, never invent a tool. The extension reports its selection and, by
 default (`native_pressure: defer`), sends no automatic pressure prompts: the
 host's own checkpoint cadence governs, and the extension's usage estimate is
 not authoritative for host-managed windows. With `native_pressure: nudge` it
-substitutes native checkpoint pressure prompts instead. Config edits reload
+substitutes native checkpoint pressure prompts instead. In either mode, a
+multi-model phase whose own prompt window (root `assistant.usage`
+`inputTokens`/`maxPromptTokens`) reaches the hard tier triggers one immediate
+prompt per window: checkpoint, then call `new_context` at the next safe tool
+boundary, because the host may defer compaction and rollover during the phase.
+Config edits reload
 mid-session; the operator's `/handoff-pressure` command pauses or retunes
 pressure for one session. Call the `handoff_pressure` tool only when the
 operator asks you to quiet nudges (it can pause or raise thresholds, never
