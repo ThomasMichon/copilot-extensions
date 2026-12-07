@@ -15,6 +15,8 @@ from typing import Any
 
 import pytest
 
+from .managed_command_fixture import prepared_python_inputs
+
 _PLUGIN = Path(__file__).resolve().parents[1]
 _SCRIPT = _PLUGIN / "scripts" / "write_session_guidance.py"
 _SPEC = importlib.util.spec_from_file_location("agent_machines_guidance_writer_under_test", _SCRIPT)
@@ -161,7 +163,10 @@ def test_powershell_wrapper_writes_bounded_session_file(tmp_path: Path) -> None:
         "USERPROFILE": str(home),
         "COPILOT_PLUGIN_ROOT": str(_PLUGIN),
     }
-    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "COPILOT_HOME"):
+    uv, _, store = prepared_python_inputs("cpython@3.11.18", running_store=True)
+    env.update(UV_PYTHON_INSTALL_DIR=str(store), UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+    env["PATH"] = os.pathsep.join((str(uv.parent), env.get("PATH", "")))
+    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
         env.pop(name, None)
     result = subprocess.run(
         [
@@ -174,9 +179,12 @@ def test_powershell_wrapper_writes_bounded_session_file(tmp_path: Path) -> None:
         input=payload,
         capture_output=True,
         text=True,
+        timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0
     assert result.stdout == "{}"
+    assert _target(home).is_file(), result.stderr
     content = _target(home).read_text(encoding="utf-8")
     assert content.startswith("# Agent Machines session guidance\n\n")
     assert len(content.encode("utf-8")) <= writer._GUIDANCE_MAX_BYTES
