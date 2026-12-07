@@ -6,8 +6,11 @@ import json
 import socketserver
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -15,11 +18,13 @@ from agent_worktrees import status_monitor_cutover as control
 from agent_worktrees import worktrees_projection as projection
 from agent_worktrees import worktrees_runtime as runtime
 from agent_worktrees import config as cfg
-from agent_worktrees.worktrees_projection_index import Selection
+from agent_worktrees.worktrees_projection_index import ProjectionUnavailable, Selection
 from agent_worktrees.worktrees_refresh import record_identity
 
+DemandOwner = tuple[runtime.WorktreesRuntime, list[float], list[int]]
 
-def request(**selection):
+
+def request(**selection: Any) -> dict[str, Any]:
     return {"contract_version": runtime.CONTRACT_VERSION, "project": "project", **selection}
 
 
@@ -40,14 +45,14 @@ def request(**selection):
         request(worktree_id="one", refresh_id="a" * 32, bootstrap=True),
     ],
 )
-def test_worktrees_runtime_rejects_malformed_requests_without_storage(tmp_path, payload):
+def test_worktrees_runtime_rejects_malformed_requests_without_storage(tmp_path: Path, payload: dict[str, Any]) -> None:
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
     result = owner.handle(payload)
     assert result["ok"] is False and result["error"]["code"] == "invalid-request"
     assert not owner.store.db_path.exists()
 
 
-def test_worktrees_runtime_cold_unready_and_deleted_roster_are_distinct(tmp_path):
+def test_worktrees_runtime_cold_unready_and_deleted_roster_are_distinct(tmp_path: Path) -> None:
     wake = threading.Event()
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3", wake=wake)
     assert owner.handle(request())["error"]["code"] == "unready"
@@ -64,13 +69,13 @@ def test_worktrees_runtime_cold_unready_and_deleted_roster_are_distinct(tmp_path
     assert owner.handle(request())["error"]["code"] == "closed"
 
 
-def test_worktrees_runtime_authenticated_transport_and_drain(tmp_path):
+def test_worktrees_runtime_authenticated_transport_and_drain(tmp_path: Path) -> None:
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     owner.publish("project", [{"id": "first", "title": "current"}], observed_at=1)
-    actions = []
+    actions: list[str] = []
 
-    def handle(action, payload):
+    def handle(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         actions.append(action)
         if action == "health":
             return owner.health()
@@ -103,7 +108,7 @@ def test_worktrees_runtime_authenticated_transport_and_drain(tmp_path):
         owner.shutdown()
 
 
-def test_point_refresh_requires_its_reconciled_publication_not_an_unrelated_publish(tmp_path):
+def test_point_refresh_requires_its_reconciled_publication_not_an_unrelated_publish(tmp_path: Path) -> None:
     wake = threading.Event()
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3", wake=wake)
     owner.activate()
@@ -139,7 +144,7 @@ def test_point_refresh_requires_its_reconciled_publication_not_an_unrelated_publ
         owner.shutdown()
 
 
-def test_point_refresh_queue_is_bounded_and_never_evicts_pending_requests(tmp_path):
+def test_point_refresh_queue_is_bounded_and_never_evicts_pending_requests(tmp_path: Path) -> None:
     from agent_worktrees.worktrees_refresh import MAX_REQUESTS
 
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
@@ -168,7 +173,7 @@ def test_point_refresh_queue_is_bounded_and_never_evicts_pending_requests(tmp_pa
 @pytest.mark.parametrize("changed", [
     {"status_filter": "active"}, {"platform_filter": "windows"}, {"include_missing": False},
 ])
-def test_refresh_request_id_cannot_be_reused_with_different_filters(tmp_path, changed):
+def test_refresh_request_id_cannot_be_reused_with_different_filters(tmp_path: Path, changed: Any) -> None:
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     query = request(worktree_id="one", refresh_id="a" * 32)
@@ -184,7 +189,7 @@ def test_refresh_request_id_cannot_be_reused_with_different_filters(tmp_path, ch
 
 @pytest.mark.parametrize("when", ["before-completion", "after-completion"])
 @pytest.mark.parametrize("changed", ["id", "incarnation", "path", "empty"])
-def test_refresh_receipt_cannot_follow_a_changed_record_or_selection(tmp_path, when, changed):
+def test_refresh_receipt_cannot_follow_a_changed_record_or_selection(tmp_path: Path, when: str, changed: Any) -> None:
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     query = request(worktree_id="one", refresh_id="a" * 32, status_filter="active")
@@ -204,7 +209,7 @@ def test_refresh_receipt_cannot_follow_a_changed_record_or_selection(tmp_path, w
         if when == "after-completion":
             owner.publish("project", [reconciled], observed_at=1, refresh_requests=applied)
             assert owner.handle(query)["ok"] is True
-            applied = ()
+            applied = []
         owner.publish("project", [replacement], observed_at=2, refresh_requests=applied)
         result = owner.handle(query)
         assert result["ok"] is False and result["error"]["code"] == "refresh-unavailable"
@@ -213,7 +218,7 @@ def test_refresh_receipt_cannot_follow_a_changed_record_or_selection(tmp_path, w
         owner.shutdown()
 
 
-def test_stale_writer_is_fenced_without_closing_admitted_cached_reads(tmp_path):
+def test_stale_writer_is_fenced_without_closing_admitted_cached_reads(tmp_path: Path) -> None:
     election = {"writer": True, "reader": True}
     owner = runtime.WorktreesRuntime(
         tmp_path / "current.sqlite3",
@@ -223,7 +228,7 @@ def test_stale_writer_is_fenced_without_closing_admitted_cached_reads(tmp_path):
     owner.publish("project", [{"id": "first"}], observed_at=1)
     election["writer"] = False
     for _ in range(2):
-        with pytest.raises(projection.ProjectionUnavailable, match="no longer elected"):
+        with pytest.raises(ProjectionUnavailable, match="no longer elected"):
             owner.publish("project", [{"id": "wrong"}], observed_at=2)
         assert not owner.store.superseded
         assert owner.handle(request())["worktrees"] == [{"id": "first", "platform": cfg.detect_platform()}]
@@ -232,7 +237,7 @@ def test_stale_writer_is_fenced_without_closing_admitted_cached_reads(tmp_path):
     owner.shutdown()
 
 
-def test_worktrees_runtime_old_publisher_cannot_reactivate_after_takeover(tmp_path):
+def test_worktrees_runtime_old_publisher_cannot_reactivate_after_takeover(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     old = runtime.WorktreesRuntime(path)
     old.activate()
@@ -241,7 +246,7 @@ def test_worktrees_runtime_old_publisher_cannot_reactivate_after_takeover(tmp_pa
     new = runtime.WorktreesRuntime(path)
     new.activate()
     assert new.handle(request())["error"]["code"] == "unready"
-    with pytest.raises(projection.ProjectionUnavailable, match="superseded"):
+    with pytest.raises(ProjectionUnavailable, match="superseded"):
         old.activate()
     assert old.handle(request())["ok"] is False
     new.publish("project", [{"id": "second"}], observed_at=2)
@@ -251,7 +256,7 @@ def test_worktrees_runtime_old_publisher_cannot_reactivate_after_takeover(tmp_pa
     new.shutdown()
 
 
-def test_worktrees_runtime_demand_linger_is_owner_accounting_not_read_compute(tmp_path):
+def test_worktrees_runtime_demand_linger_is_owner_accounting_not_read_compute(tmp_path: Path) -> None:
     clock = [10.0]
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3", now=lambda: clock[0])
     owner.activate()
@@ -264,13 +269,13 @@ def test_worktrees_runtime_demand_linger_is_owner_accounting_not_read_compute(tm
 
 
 @pytest.fixture
-def demand_owner(tmp_path):
+def demand_owner(tmp_path: Path) -> Iterator[DemandOwner]:
     clock = [10.0]
-    wakes = []
+    wakes: list[int] = []
     owner = runtime.WorktreesRuntime(
         tmp_path / "current.sqlite3",
         now=lambda: clock[0],
-        wake=SimpleNamespace(set=lambda: wakes.append(1)),
+        wake=cast(threading.Event, SimpleNamespace(set=lambda: wakes.append(1))),
     )
     owner.activate()
     wakes.clear()
@@ -281,7 +286,7 @@ def demand_owner(tmp_path):
 
 
 @pytest.mark.parametrize("version", [1, 2])
-def test_unavailable_read_retries_renew_demand_without_repeating_wakes(demand_owner, version):
+def test_unavailable_read_retries_renew_demand_without_repeating_wakes(demand_owner: DemandOwner, version: int) -> None:
     owner, clock, wakes = demand_owner
     for _ in range(1000):
         result = owner.handle(request(contract_version=version))
@@ -302,7 +307,7 @@ def test_unavailable_read_retries_renew_demand_without_repeating_wakes(demand_ow
     assert len(wakes) == 3
 
 
-def test_passive_reads_never_record_demand_or_wake_the_producer(demand_owner):
+def test_passive_reads_never_record_demand_or_wake_the_producer(demand_owner: DemandOwner) -> None:
     owner, clock, wakes = demand_owner
     for _ in range(5):
         result = owner.handle(request(passive=True))
@@ -320,7 +325,7 @@ def test_passive_reads_never_record_demand_or_wake_the_producer(demand_owner):
     assert wakes == [1] and owner.demand_projects() == {"other"}
 
 
-def _freshness_owner(tmp_path, clock):
+def _freshness_owner(tmp_path: Path, clock: list[float]) -> runtime.WorktreesRuntime:
     owner = runtime.WorktreesRuntime(
         tmp_path / "current.sqlite3", now=lambda: clock[0],
         freshness_bound=runtime.freshness_bound_for(15),
@@ -329,8 +334,8 @@ def _freshness_owner(tmp_path, clock):
     return owner
 
 
-def test_passive_read_goes_stale_when_only_another_project_keeps_the_resident_alive(tmp_path):
-    from agent_worktrees import delegate_cli, worktrees_client
+def test_passive_read_goes_stale_when_only_another_project_keeps_the_resident_alive(tmp_path: Path) -> None:
+    from agent_worktrees import delegate_cli, list_views_cli, worktrees_client
 
     clock = [100.0]
     owner = _freshness_owner(tmp_path, clock)
@@ -356,14 +361,21 @@ def test_passive_read_goes_stale_when_only_another_project_keeps_the_resident_al
         validated = worktrees_client.validate_result(stale, request(project="idle", passive=True))
         host = {"reachable": True, **{k: validated[k] for k in ("projection", "availability")}}
         assert delegate_cli.host_roster_is_current(host) is False
-        # A demand read keeps its unlabeled contract (and renews the producer).
+        # A demand read stays unlabeled (and renews the producer), but reports
+        # the resident's refresh age so consumers use this resident's bound.
         demand = owner.handle(request(project="idle"))
-        assert "freshness" not in demand["projection"] and "availability" not in demand
+        assert "availability" not in demand
+        assert demand["projection"]["freshness"] == {"refreshed_age_s": 55.0, "bound_s": 45.0}
+        host = {
+            "reachable": True, "projection": demand["projection"], "availability": None,
+            list_views_cli.PROBE_STARTED_KEY: 0.0,
+        }
+        assert delegate_cli.host_roster_is_current(host, now=0.0) is False
     finally:
         owner.shutdown()
 
 
-def test_passive_read_goes_stale_after_the_bound_when_the_producer_hangs(tmp_path):
+def test_passive_read_goes_stale_after_the_bound_when_the_producer_hangs(tmp_path: Path) -> None:
     clock = [0.0]
     owner = _freshness_owner(tmp_path, clock)
     try:
@@ -384,7 +396,7 @@ def test_passive_read_goes_stale_after_the_bound_when_the_producer_hangs(tmp_pat
         owner.shutdown()
 
 
-def test_freshness_ages_from_when_the_published_facts_were_collected(tmp_path):
+def test_freshness_ages_from_when_the_published_facts_were_collected(tmp_path: Path) -> None:
     clock = [0.0]
     owner = _freshness_owner(tmp_path, clock)
     try:
@@ -400,7 +412,7 @@ def test_freshness_ages_from_when_the_published_facts_were_collected(tmp_path):
         owner.shutdown()
 
 
-def test_reactivated_resident_proves_freshness_only_by_its_own_publication(tmp_path):
+def test_reactivated_resident_proves_freshness_only_by_its_own_publication(tmp_path: Path) -> None:
     clock = [0.0]
     owner = _freshness_owner(tmp_path, clock)
     try:
@@ -417,7 +429,23 @@ def test_reactivated_resident_proves_freshness_only_by_its_own_publication(tmp_p
         owner.shutdown()
 
 
-def test_change_events_select_projects_to_republish_without_recording_demand(demand_owner):
+def test_demand_read_omits_freshness_until_this_resident_publishes(tmp_path: Path) -> None:
+    clock = [0.0]
+    owner = _freshness_owner(tmp_path, clock)
+    try:
+        owner.publish("project", [{"id": "first"}], observed_at=1)
+        owner.close_admission()
+        owner.activate()
+        assert "freshness" not in owner.handle(request())["projection"]
+        owner.publish("project", [{"id": "first"}], observed_at=2)
+        clock[0] = 40.0
+        result = owner.handle(request())
+        assert result["projection"]["freshness"] == {"refreshed_age_s": 40.0, "bound_s": 45.0}
+    finally:
+        owner.shutdown()
+
+
+def test_change_events_select_projects_to_republish_without_recording_demand(demand_owner: DemandOwner) -> None:
     owner, _clock, wakes = demand_owner
     owner.note_changed("/wt/a")
     assert wakes == [1] and owner.demand_projects() == set()
@@ -427,7 +455,7 @@ def test_change_events_select_projects_to_republish_without_recording_demand(dem
 
     owner.publish("b", [], observed_at=1)
 
-    def broken(_path):
+    def broken(_path: str) -> str | None:
         raise OSError("resolver fixture broken")
 
     # An event that cannot be attributed republishes everything served.
@@ -444,7 +472,7 @@ def test_change_events_select_projects_to_republish_without_recording_demand(dem
     assert owner.take_changed_projects({"/wt/a": "a"}.get) == set()
 
 
-def test_duplicate_change_at_capacity_does_not_republish_everything(demand_owner):
+def test_duplicate_change_at_capacity_does_not_republish_everything(demand_owner: DemandOwner) -> None:
     owner, _clock, _wakes = demand_owner
     owner.publish("a", [], observed_at=1)
     for index in range(runtime._CHANGED_PATH_LIMIT):
@@ -453,7 +481,7 @@ def test_duplicate_change_at_capacity_does_not_republish_everything(demand_owner
     assert owner.take_changed_projects(lambda _p: "c") == {"c"}
 
 
-def test_change_event_survives_sweeps_that_fail_before_publishing(demand_owner):
+def test_change_event_survives_sweeps_that_fail_before_publishing(demand_owner: DemandOwner) -> None:
     owner, _clock, _wakes = demand_owner
     resolve = {"/wt/a": "a"}.get
     owner.note_changed("/wt/a")
@@ -470,7 +498,7 @@ def test_change_event_survives_sweeps_that_fail_before_publishing(demand_owner):
     assert owner.demand_projects() == set()
 
 
-def test_concurrent_unavailable_readers_coalesce_per_project_and_reactivate(demand_owner):
+def test_concurrent_unavailable_readers_coalesce_per_project_and_reactivate(demand_owner: DemandOwner) -> None:
     owner, _clock, wakes = demand_owner
     projects = ["project", "other"] * 32
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -490,7 +518,7 @@ def test_concurrent_unavailable_readers_coalesce_per_project_and_reactivate(dema
     assert len(wakes) == 1
 
 
-def test_publication_rearms_unavailable_wakes_but_passive_reads_do_not(demand_owner, monkeypatch):
+def test_publication_rearms_unavailable_wakes_but_passive_reads_do_not(demand_owner: DemandOwner, monkeypatch: pytest.MonkeyPatch) -> None:
     owner, _clock, wakes = demand_owner
     owner.handle(request())
     owner.publication_failed("project", OSError("producer fixture unavailable"))
@@ -504,9 +532,9 @@ def test_publication_rearms_unavailable_wakes_but_passive_reads_do_not(demand_ow
     original = owner.store.read
     unavailable = [True]
 
-    def read(*args, **kwargs):
+    def read(*args: Any, **kwargs: Any) -> Any:
         if unavailable[0]:
-            raise projection.ProjectionUnavailable("read fixture unavailable")
+            raise ProjectionUnavailable("read fixture unavailable")
         return original(*args, **kwargs)
 
     monkeypatch.setattr(owner.store, "read", read)
@@ -523,19 +551,19 @@ def test_publication_rearms_unavailable_wakes_but_passive_reads_do_not(demand_ow
     assert len(wakes) == 3
 
 
-def test_unavailable_read_does_not_wake_after_admission_closes(demand_owner, monkeypatch):
+def test_unavailable_read_does_not_wake_after_admission_closes(demand_owner: DemandOwner, monkeypatch: pytest.MonkeyPatch) -> None:
     owner, _clock, wakes = demand_owner
 
-    def closing_read(*_args, **_kwargs):
+    def closing_read(*_args: Any, **_kwargs: Any) -> Any:
         owner.close_admission()
-        raise projection.ProjectionUnavailable("closed during read")
+        raise ProjectionUnavailable("closed during read")
 
     monkeypatch.setattr(owner.store, "read", closing_read)
     assert owner.handle(request())["error"]["code"] == "unready"
     assert not wakes
 
 
-def test_worktrees_runtime_failed_producer_keeps_labeled_last_good_rows(tmp_path):
+def test_worktrees_runtime_failed_producer_keeps_labeled_last_good_rows(tmp_path: Path) -> None:
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     owner.publish("project", [{"id": "one"}], observed_at=1)
@@ -552,7 +580,7 @@ def test_worktrees_runtime_failed_producer_keeps_labeled_last_good_rows(tmp_path
     owner.shutdown()
 
 
-def test_worktrees_runtime_initial_producer_failure_surfaces_the_actual_reason(tmp_path):
+def test_worktrees_runtime_initial_producer_failure_surfaces_the_actual_reason(tmp_path: Path) -> None:
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     owner.publication_failed("project", OSError("fixture producer cannot enumerate mux sessions"))
@@ -563,13 +591,13 @@ def test_worktrees_runtime_initial_producer_failure_surfaces_the_actual_reason(t
     owner.shutdown()
 
 
-def test_worktrees_runtime_late_initial_activation_cannot_steal_new_election(tmp_path):
+def test_worktrees_runtime_late_initial_activation_cannot_steal_new_election(tmp_path: Path) -> None:
     path = tmp_path / "current.sqlite3"
     active = runtime.WorktreesRuntime(path)
     active.activate()
     active.publish("project", [{"id": "active"}], observed_at=1)
     late = runtime.WorktreesRuntime(path, elected=lambda: False)
-    with pytest.raises(projection.ProjectionUnavailable, match="no longer elected"):
+    with pytest.raises(ProjectionUnavailable, match="no longer elected"):
         late.activate()
     assert runtime.owner_generation(path) == active.store.generation
     assert active.handle(request())["worktrees"] == [{"id": "active", "platform": cfg.detect_platform()}]
@@ -578,7 +606,7 @@ def test_worktrees_runtime_late_initial_activation_cannot_steal_new_election(tmp
     late.shutdown()
 
 
-def test_worktrees_runtime_elected_activation_rechecks_a_raced_owner_once(tmp_path, monkeypatch):
+def test_worktrees_runtime_elected_activation_rechecks_a_raced_owner_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "current.sqlite3"
     previous = runtime.WorktreesRuntime(path)
     previous.activate()
@@ -588,13 +616,13 @@ def test_worktrees_runtime_elected_activation_rechecks_a_raced_owner_once(tmp_pa
     owner.activate()
     owner.publish("project", [{"id": "new"}], observed_at=1)
     assert owner.handle(request())["worktrees"] == [{"id": "new", "platform": cfg.detect_platform()}]
-    with pytest.raises(projection.ProjectionUnavailable, match="superseded"):
+    with pytest.raises(ProjectionUnavailable, match="superseded"):
         previous.store.publish("project", [{"id": "old"}], observed_at=2)
     previous.shutdown()
     owner.shutdown()
 
 
-def test_worktrees_runtime_point_wire_bound_uses_utf8_not_ascii_expansion(tmp_path):
+def test_worktrees_runtime_point_wire_bound_uses_utf8_not_ascii_expansion(tmp_path: Path) -> None:
     owner = runtime.WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     row = {
@@ -633,9 +661,9 @@ def test_worktrees_runtime_point_wire_bound_uses_utf8_not_ascii_expansion(tmp_pa
         owner.shutdown()
 
 
-def test_worktrees_runtime_slow_progress_cannot_extend_the_read_deadline():
+def test_worktrees_runtime_slow_progress_cannot_extend_the_read_deadline() -> None:
     class SlowReply(socketserver.StreamRequestHandler):
-        def handle(self):
+        def handle(self) -> None:
             self.rfile.readline()
             reply = json.dumps({"version": 1, "result": {"ok": True}}).encode() + b"\n"
             try:
@@ -664,13 +692,14 @@ def test_worktrees_runtime_slow_progress_cannot_extend_the_read_deadline():
         thread.join(timeout=1)
 
 
-def test_unavailable_wake_remains_inside_admission_fence(demand_owner, monkeypatch):
+def test_unavailable_wake_remains_inside_admission_fence(demand_owner: DemandOwner, monkeypatch: pytest.MonkeyPatch) -> None:
     owner, _clock, wakes = demand_owner
     entered = threading.Event()
     finish = threading.Event()
+    assert owner._wake is not None
     original = owner._wake.set
 
-    def paused_wake():
+    def paused_wake() -> None:
         entered.set()
         assert finish.wait(timeout=5), "fixture wake was not released"
         original()
