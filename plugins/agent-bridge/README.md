@@ -217,7 +217,7 @@ POSIX root normalization is native and preserves lexical path semantics before
 Python is available. The Windows native driver's selected interpreter and
 closed-wheel input remain their existing owners' bindings. Windows checkout snapshots
 retain the standalone helper/support closure. See the
-[bootstrap qualification guide](tests/README.md) for the finite source controls;
+[bootstrap qualification guide](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/README.md) for the finite source controls;
 these are not installed-service or full-adoption evidence.
 
 Standalone application construction uses the shared managed/signed constructor

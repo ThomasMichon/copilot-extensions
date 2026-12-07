@@ -5,6 +5,7 @@ import configparser
 from fnmatch import fnmatchcase
 import hashlib
 import json
+import os
 import re
 import stat
 import sys
@@ -319,6 +320,9 @@ def validate_wheel_sources(
             raise PromotionArtifactError("wheel Python member set differs from candidate source")
         for name in payload:
             path = installed_data.get(name, injected.get(name, base / name))
+            if os.name == "nt":
+                # Extended-length (\\?\) roots disable Win32's lexical ".." folding.
+                path = Path(os.path.normpath(path))
             if (
                 not path.resolve().is_relative_to(
                     candidate_root.resolve()
@@ -514,6 +518,8 @@ def validate_source_binding(manifest: dict[str, Any], root: Path, *, core_hash_w
 
     if type(core_hash_workers) is not int or not 1 <= core_hash_workers <= 4:
         raise PromotionArtifactError("core source binding requires between one and four hash workers")
+    # Closure resources are resolved; compare against the same long, final root (not 8.3 short names).
+    root = root.resolve()
     source_builder = SimpleNamespace(
         uer=builder.uer,
         resolve_vendored_libs=partial(builder.resolve_vendored_libs, root=root),

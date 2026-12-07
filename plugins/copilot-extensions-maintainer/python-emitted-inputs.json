@@ -12,10 +12,10 @@
     {
       "path": "plugins/copilot-extensions-maintainer/scripts/pretool_killswitch.py",
       "sha256": [
-        "21d47f7a41fb7a354706e328be06e62c6addc9e6c950a3357b87e1658768a757",
-        "3df9093f21f075e734dcc3f37e8a8118aea5b30f4e0104b67573d168203fd760"
+        "248f2947d97e2bfeb50900c60ec09ad3f6828e3b183e028ee7367a141b092199",
+        "0ea122a558bb17cbfec0ab4d1fd511f143a6ef59af5badc07679d531f108cad3"
       ],
-      "structure": "43580b694fd00a7d17d704a280513984714feb8c6db53262ad0cdd51cb56ded0"
+      "structure": "b3fc00c556dc6a1f140bb05972704fb91ad7876972dd1cc7c1c4a9fbbd4cdd06"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/scripts/reviewer_source.py",
@@ -161,23 +161,23 @@
     {
       "path": "plugins/copilot-extensions-maintainer/scripts/copilot-mention-guard.ps1",
       "sha256": [
-        "f5975dd00cf67370987b61206463ad036bc6e3dbbcf8c5caff6e37378e7e6428",
-        "c8df806dc65eaa459b8dd6c23d8d8d873d108c55e263cc7b81f9dda72f4d4270"
+        "a5b5745fe10af67534e302580ce9fe3e09db46f3a223930a321ab6483d968b2e",
+        "2332147bea6965d39f76d72f4bd41e1ecc83cb51a294f378e750d2c790f8519d"
       ],
       "structure": [
-        "f5975dd00cf67370987b61206463ad036bc6e3dbbcf8c5caff6e37378e7e6428",
-        "c8df806dc65eaa459b8dd6c23d8d8d873d108c55e263cc7b81f9dda72f4d4270"
+        "a5b5745fe10af67534e302580ce9fe3e09db46f3a223930a321ab6483d968b2e",
+        "2332147bea6965d39f76d72f4bd41e1ecc83cb51a294f378e750d2c790f8519d"
       ]
     },
     {
       "path": "plugins/copilot-extensions-maintainer/scripts/copilot-mention-guard.sh",
       "sha256": [
-        "f7df45161f2fec86f5459f6d4f766cad2f1e10616471d8727cf4f5b17924559e",
-        "ec523fdcdc202f46130d2b50416a4e39405eeaa3e23b3d510804fd32a2718295"
+        "ee911bdfbd490c207caf70e749f53c64d9fd07ace289818e4bfadd672067759b",
+        "69b4c5051c2efc4378f98fd3b6164e2efffe1d694ff1b8952dd236fc31802580"
       ],
       "structure": [
-        "f7df45161f2fec86f5459f6d4f766cad2f1e10616471d8727cf4f5b17924559e",
-        "ec523fdcdc202f46130d2b50416a4e39405eeaa3e23b3d510804fd32a2718295"
+        "ee911bdfbd490c207caf70e749f53c64d9fd07ace289818e4bfadd672067759b",
+        "69b4c5051c2efc4378f98fd3b6164e2efffe1d694ff1b8952dd236fc31802580"
       ]
     },
     {

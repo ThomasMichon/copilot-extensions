@@ -375,6 +375,9 @@ class _SessionResumeMixin:
             # request-override provenance -- even though a perfectly
             # reattachable Session Host was waiting on the other end.
             with phase("session-host-reattach"):
+                # Rule 3 before any reattach or respawn: a strict fresh read of
+                # the stored launch, and any interrupted retirement finished.
+                await self._admit_relaunch(session)
                 reattached = (
                     acquisition_launch is None
                     and recovery_operation is None
@@ -440,6 +443,7 @@ class _SessionResumeMixin:
 
             for attempt in range(1, _MAX_RESUME_ROUNDS + 1):
                 client = None
+                host_result: tuple[AcpClient, str] | None
                 try:
                     session.target = resume_target
                     if recovery_operation is not None:

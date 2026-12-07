@@ -3,7 +3,7 @@ import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 const MAX_BINDING_BYTES = 16 * 1024;
 const segment = (value) => typeof value === "string"
@@ -26,7 +26,9 @@ export function captureHandoffIdentity(sessionId, worktreeId) {
   if (!segment(sessionId) || !segment(worktreeId)) return null;
   let fd;
   try {
-    const root = realpathSync(join(homedir(), ".copilot", "session-state"));
+    const override = process.env.COPILOT_HOME?.trim();
+    const copilotRoot = override && isAbsolute(override) ? override : join(homedir(), ".copilot");
+    const root = realpathSync(join(copilotRoot, "session-state"));
     const dir = join(root, sessionId);
     if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) return null;
     const path = join(dir, "worktree-binding.json");

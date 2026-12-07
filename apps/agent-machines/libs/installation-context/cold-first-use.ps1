@@ -236,10 +236,15 @@ try {
         -not [StringComparer]::OrdinalIgnoreCase.Equals((Get-ColdPath $env:COPILOT_PLUGIN_ROOT), $payload)) {
         throw 'COPILOT_PLUGIN_ROOT conflicts with the native cold payload.'
     }
-    $durable = Join-Path $profile '.copilot-extensions'
+    $profileDurable = Join-Path $profile '.copilot-extensions'
+    $durable = Get-ColdPath $(if ($env:COPILOT_EXTENSIONS_DURABLE_HOME) { $env:COPILOT_EXTENSIONS_DURABLE_HOME } else {
+        $profileDurable
+    })
     # Absence proves the standalone default. Existing governance stays with the
     # full SDK; this entry neither parses policy nor acquires its interpreter.
     foreach ($path in @(
+        (Join-Path $profileDurable 'installation-mode.json'),
+        (Join-Path $profileDurable 'maintenance'),
         (Join-Path $durable 'installation-mode.json'),
         (Join-Path $durable 'marketplaces'),
         (Join-Path $durable 'maintenance'),

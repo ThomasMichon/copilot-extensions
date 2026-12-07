@@ -536,6 +536,14 @@ scheduler pinned to an old version:
   elevate-and-retry instruction), and a newly opted-out tier is removed without
   a separate install/uninstall step.
 
+Linux queries and mutations use the explicit account manager and preserve
+unverified or busy registrations. Mutation may reload that entire user manager;
+see the [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle).
+An unknown loaded definition is not reported as absent or matching.
+Dry-run previews distinguish failed inspection (no verified action) from a
+reachable manager's unverified definition (a conditional refresh or removal,
+subject to the lifecycle's admission checks).
+
 The watchdog's local dtssh launcher and host-health checks are Windows-only.
 Linux/WSL runs report those two steps as `skipped` without reading Windows
 configuration or launching PowerShell. Outbound `agent-ssh refresh-mesh` still
@@ -576,6 +584,10 @@ update` invocation:
 - `install` resolves the same authority-selected state first and attempts
   Scheduled Task registration only for tiers whose resolved state is `present`.
 - `status` / `uninstall` mirror `self-update`'s equivalents.
+
+The same [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle)
+applies to this independent tier, including non-loading observation and guarded
+manager-wide rebuilds.
 
 The created Windows tasks run only when the user is logged on, matching the
 interactive credential/token needs of the dtssh watchdog and restore sweep.

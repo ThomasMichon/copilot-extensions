@@ -7,8 +7,9 @@ import os
 import sys
 import threading
 from pathlib import Path
-from collections.abc import Iterator, Sequence
-from types import CodeType, FrameType
+from collections.abc import Callable, Iterator, Sequence
+from importlib.machinery import ModuleSpec
+from types import CodeType, FrameType, ModuleType
 from typing import Any, NoReturn, TYPE_CHECKING, cast
 
 from coverage import CoveragePlugin
@@ -40,15 +41,21 @@ class _OpenPaths(threading.local):
 
 class UnitRun(CoveragePlugin):
     def __init__(
-        self, coverage: Coverage, root: Path, sources: dict[str, Any], temporary: Path,
-        *, nodes: Sequence[str] = (),
+        self, coverage: Coverage, root: Path, sources: dict[str, Any] | None, temporary: Path,
+        *, nodes: Sequence[str] = (), test_files: Sequence[str] = (),
     ) -> None:
+        # sources=None selects derived evidence: every test file is collected
+        # and every file read is recorded for policy admission after the run.
+        if (sources is None) != bool(test_files) or (sources is None and nodes):
+            raise UnitEvidenceError("unit observation needs either an admitted inventory or test files")
         self.coverage = coverage
         self.root = canonical_path(root)
         self.sources = sources
         self.temporary = canonical_path(temporary)
         self.nodes = tuple(nodes)
+        self.test_files = tuple(test_files)
         self.opened_sources: set[str] = set()
+        self.opened_files: set[str] = set()
         self.collected: list[str] = []
         self.reports: list[dict[str, str]] = []
         self.effects: list[str] = []
@@ -96,6 +103,17 @@ class UnitRun(CoveragePlugin):
             return self._os_open(name, flags, mode, dir_fd=dir_fd)
         finally:
             self._open_paths.pop()
+
+    def guarded_extension(
+        self, create: Callable[[Any, ModuleSpec], ModuleType],
+    ) -> Callable[[Any, ModuleSpec], ModuleType]:
+        """Refuse a repository extension module before its native code loads."""
+        def create_module(loader: Any, spec: ModuleSpec) -> ModuleType:
+            if self.active and spec.origin and canonical_path(spec.origin).is_relative_to(self.root):
+                self.refuse("repository extension module load: " + spec.name)
+            return create(loader, spec)
+
+        return create_module
 
     def audit(self, event: str, args: tuple[Any, ...]) -> None:
         if not self.active or event == "object.__getattr__":
@@ -147,13 +165,16 @@ class UnitRun(CoveragePlugin):
             if writing and not path.is_relative_to(self.temporary):
                 self.refuse("write outside synthetic unit temporary storage")
             if path.suffix == ".pyc":
+                # A descriptor-relative open names its file through the descriptor, not the working directory.
+                bytecode = path
+                cached = name if Path(name).is_absolute() else str(bytecode)
                 try:
-                    cache_source = importlib.util.source_from_cache(name)
+                    cache_source = importlib.util.source_from_cache(cached)
                     if sys.platform == "win32" and sys.pycache_prefix and cache_source.startswith("\\?\\"):
                         restored = "\\" + cache_source
                         if (
                             not Path(restored).is_absolute()
-                            or importlib.util.cache_from_source(restored) != name
+                            or importlib.util.cache_from_source(restored) != cached
                         ):
                             raise ValueError("invalid extended-path cache spelling")
                         cache_source = restored
@@ -162,24 +183,35 @@ class UnitRun(CoveragePlugin):
                         and Path(cache_source).root == "\\" and not Path(cache_source).drive
                     ):
                         restored = self.root.drive + cache_source
-                        if importlib.util.cache_from_source(restored) != name:
+                        if importlib.util.cache_from_source(restored) != cached:
                             raise ValueError("invalid drive-relative cache spelling")
                         cache_source = restored
                     path = canonical_path(cache_source)
                 except ValueError:
                     self.refuse("unattributable Python bytecode")
+                if self.sources is None and bytecode.is_relative_to(self.root) and bytecode.is_file():
+                    # Derived evidence binds sources, not the bytes a repository cache would run,
+                    # even beside a matching source; runner caches live outside the checkout.
+                    self.refuse("repository bytecode")
+            # Failed or pseudo-path opens (for example "<unknown>") read nothing.
+            if not writing and path.is_relative_to(self.root) and path.is_file():
+                self.opened_files.add(path.relative_to(self.root).as_posix())
             if path.suffix == ".py" and path.is_relative_to(self.root):
                 relative = path.relative_to(self.root).as_posix()
-                self.opened_sources.add(relative)
-                if relative not in self.sources:
-                    self.refuse("unadmitted source read: " + relative)
+                if self.sources is not None:
+                    self.opened_sources.add(relative)
+                    if relative not in self.sources:
+                        self.refuse("unadmitted source read: " + relative)
+                elif not writing and path.is_file():
+                    # A caught failed open of an optional module read nothing.
+                    self.opened_sources.add(relative)
 
     def pytest_collect_directory(self, path: Path, parent: pytest.Collector) -> pytest.Directory | None:
         if path != self.root / "tools/promotion_unit_tests":
             return None
         import pytest
 
-        files = tuple(dict.fromkeys(node.partition("::")[0] for node in self.nodes))
+        files = self.test_files or tuple(dict.fromkeys(node.partition("::")[0] for node in self.nodes))
         root = self.root
 
         class AdmittedDirectory(pytest.Directory):
@@ -194,6 +226,8 @@ class UnitRun(CoveragePlugin):
     def pytest_collection_modifyitems(
         self, session: pytest.Session, config: pytest.Config, items: list[pytest.Item],
     ) -> None:
+        if self.sources is None:
+            return
         ranks = {node: rank for rank, node in enumerate(self.nodes)}
         selected = [item for item in items if item.nodeid in ranks]
         observed = [item.nodeid for item in selected]

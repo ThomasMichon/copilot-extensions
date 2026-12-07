@@ -17,22 +17,17 @@ import time
 import signal
 import sys
 import uuid
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 
 from acp import PROTOCOL_VERSION
 from acp.client.connection import ClientSideConnection
 from acp.schema import (
     AcceptElicitationResponse,
-    AgentMessageChunk,
-    AgentPlanUpdate,
-    AgentThoughtChunk,
-    CancelElicitationResponse,
-    ConfigOptionUpdate,
-    DeclineElicitationResponse,
-    EnvVariable,
-    HttpHeader,
-    HttpMcpServer,
+    AgentMessageChunk, AgentPlanUpdate, AgentThoughtChunk, AllowedOutcome,
+    CancelElicitationResponse, ConfigOptionUpdate, DeclineElicitationResponse,
+    DeniedOutcome, EnvVariable, HttpHeader, HttpMcpServer,
     Implementation,
     McpServerStdio,
     PermissionOption,
@@ -138,8 +133,11 @@ def build_mcp_servers(
                 HttpHeader(name=str(k), value=str(v))
                 for k, v in (spec.get("headers") or {}).items()
             ]
-            cls = HttpMcpServer if kind == "http" else SseMcpServer
-            servers.append(cls(type=kind, name=name, url=url, headers=headers))
+            servers.append(
+                HttpMcpServer(type="http", name=name, url=url, headers=headers)
+                if kind == "http"
+                else SseMcpServer(type="sse", name=name, url=url, headers=headers)
+            )
         else:
             raise ValueError(
                 f"unknown MCP server type {kind!r} for {name!r} "
@@ -229,7 +227,8 @@ def _host_copilot_model_settings() -> dict[str, str]:
     model. Degrade-safe: returns ``{}`` on any error (missing file / bad JSON).
     """
     try:
-        path = os.path.join(os.path.expanduser("~"), ".copilot", "settings.json")
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        path = os.path.join(override if override and os.path.isabs(override) else os.path.join(os.path.expanduser("~"), ".copilot"), "settings.json")
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
     except Exception:
@@ -272,7 +271,7 @@ def resolve_acp_model_config() -> dict[str, str]:
 
 
 
-class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, AcpPromptMixin):
+class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, AcpPromptMixin):  # type: ignore[misc]
     """Wraps a single Copilot CLI subprocess running in ACP mode.
 
     Handles the ACP protocol (initialize, session/new, session/prompt)
@@ -326,7 +325,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         )
 
         self._process: asyncio.subprocess.Process | None = None
-        self._connection: ClientSideConnection | None = None
+        self._connection: ClientSideConnection | None = None  # type: ignore[assignment]
         self._acp_session_id: str | None = None
         self._native_turn_transport: NativeTurnTransport | AcquisitionHostTransport | None = None
         self._acquisition_launch: LocalLaunchOwner | None = None
@@ -428,7 +427,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # ``is_running`` report the child as unreachable so the session's
         # liveness derives ``disconnected`` and the reattach driver fires (P1).
         self._host_transport_alive = True
-        self._connection_loss_error: str | None = None
+        self._connection_loss_error: str | None = None  # type: ignore[assignment]
         # Set when the transport is marked lost, so an in-flight ``send_prompt``
         # can be woken instead of hanging forever awaiting a reply from a dead
         # reader -- the wedged-``running`` root cause (issue #22).
@@ -574,7 +573,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             timing_callback("session_new_mcp_build", time.monotonic() - started)
         started = time.monotonic()
         self._subagent_attr.reset()
-        method = self._connection.new_session
+        method: Callable[..., Awaitable[Any]] = self._connection.new_session
         if acquisition_launch is not None:
             method = acquisition_launch.native_method(self, "new", method)
         result = await lifecycle_rpc(self,
@@ -590,14 +589,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # copilot ignores the ``--model`` launch flag in ``--acp`` mode, so the
         # model is chosen here against the advertised select options.
         started = time.monotonic()
-        await self._apply_model_config(
-            getattr(result, "config_options", None),
-            **({"before_effect": lambda: acquisition_launch.require_configuration(self)}
-               if acquisition_launch is not None else {}),
+        new_before: Callable[[], None] | None = (
+            partial(acquisition_launch.require_configuration, self) if acquisition_launch is not None else None
         )
+        await self._apply_model_config(getattr(result, "config_options", None), before_effect=new_before)
         if timing_callback is not None:
             timing_callback("session_new_model_config", time.monotonic() - started)
-        return result.session_id
+        return cast(str, result.session_id)
 
     def adopt_session(self, acp_session_id: str) -> None:
         """Adopt an existing ACP session id without creating/loading it.
@@ -663,7 +661,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             if timing_callback is not None:
                 timing_callback("session_load_mcp_build", time.monotonic() - started)
             started = time.monotonic()
-            method = self._connection.load_session
+            method: Callable[..., Awaitable[Any]] = self._connection.load_session
             if acquisition_launch is not None:
                 method = acquisition_launch.native_method(self, "load", method)
             if recovery_operation is not None:
@@ -685,13 +683,12 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # Re-assert the model/effort on resume: a reloaded session may report
         # the agent's default in its config options (dotfiles#790).
         started = time.monotonic()
-        await self._apply_model_config(
-            getattr(result, "config_options", None), resuming=True,
-            **({"before_effect": lambda: acquisition_launch.require_configuration(self)}
-               if acquisition_launch is not None else
-               {"before_effect": lambda: recovery_operation.require_native(self, session_id)}
-               if recovery_operation is not None else {}),
+        load_before: Callable[[], None] | None = (
+            partial(acquisition_launch.require_configuration, self) if acquisition_launch is not None else (
+                partial(recovery_operation.require_native, self, session_id) if recovery_operation is not None else None
+            )
         )
+        await self._apply_model_config(getattr(result, "config_options", None), resuming=True, before_effect=load_before)
         if timing_callback is not None:
             timing_callback("session_load_model_config", time.monotonic() - started)
 
@@ -719,7 +716,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # Cancel any pending permission
         if self._pending_permission_future and not self._pending_permission_future.done():
             self._pending_permission_future.set_result(
-                RequestPermissionResponse(outcome={"outcome": "cancelled"})
+                RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
             )
             self._pending_permission_future = None
 
@@ -908,9 +905,9 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             if existing:
                 if status:
                     existing.status = status
-                content = getattr(update, "content", None)
-                if content:
-                    for c in content:
+                progress_content = getattr(update, "content", None)
+                if progress_content:
+                    for c in progress_content:
                         text = getattr(getattr(c, "content", None), "text", None)
                         if text:
                             existing.content.append(text)
@@ -1034,7 +1031,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                 "title": title,
                 "options": option_dicts,
             })
-            return await self._on_permission(session_id, options, tool_call)
+            return cast(RequestPermissionResponse, await self._on_permission(session_id, options, tool_call))
 
         if self.auto_approve:
             allow_option = next(
@@ -1053,7 +1050,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             })
 
             return RequestPermissionResponse(
-                outcome={"outcome": "selected", "optionId": option_id}
+                outcome=AllowedOutcome(outcome="selected", option_id=option_id)
             )
 
         # Manual mode -- emit a correlated event and block. The correlation is
@@ -1086,7 +1083,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         try:
             result = await future
             outcome = getattr(result, "outcome", None)
-            if hasattr(outcome, "model_dump"):
+            if outcome is not None and hasattr(outcome, "model_dump"):
                 outcome = outcome.model_dump(by_alias=True, mode="json")
             self._emit("permission_resolved", {
                 "request_id": request_id,
@@ -1115,7 +1112,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
     def resolve_permission(self, request_id: str, option_id: str) -> bool:
         """Resolve the current manual permission request with one offered option."""
         if self._remote_transport is not None:
-            return self._remote_answer_permission(request_id, option_id)
+            return bool(self._remote_answer_permission(request_id, option_id))  # type: ignore[no-untyped-call]
         if not self.has_pending_permission(request_id):
             return False
         if option_id not in self._pending_permission_options:
@@ -1123,7 +1120,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         assert self._pending_permission_future is not None
         self._pending_permission_future.set_result(
             RequestPermissionResponse(
-                outcome={"outcome": "selected", "optionId": option_id}
+                outcome=AllowedOutcome(outcome="selected", option_id=option_id)
             )
         )
         return True
@@ -1209,7 +1206,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         answered, withdrawn, or unknown tool call).
         """
         if self._remote_transport is not None:
-            return self._remote_answer_form(tool_call_id, content, action, request_id)
+            return bool(self._remote_answer_form(tool_call_id, content, action, request_id))  # type: ignore[no-untyped-call]
         fut = self._pending_elicitations.get(tool_call_id)
         if fut is None or fut.done():
             return False

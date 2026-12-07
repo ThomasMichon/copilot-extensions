@@ -64,7 +64,13 @@ function Get-NativePreToolStop {
     $path = $env:PRETOOL_KILLSWITCH_STATE_FILE
     if ($path -and $path -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { return $null }
     if (-not $path) {
-        $path = [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions\killSwitches\pretool-killswitch.json')
+        $durable = if ($env:COPILOT_EXTENSIONS_DURABLE_HOME) { $env:COPILOT_EXTENSIONS_DURABLE_HOME.Trim() } else { '' }
+        if ($durable) {
+            if ($durable -notmatch '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { return $null }
+            $path = [IO.Path]::Combine($durable, 'killSwitches\pretool-killswitch.json')
+        } else {
+            $path = [IO.Path]::Combine($env:USERPROFILE, '.copilot-extensions\killSwitches\pretool-killswitch.json')
+        }
     }
     if (-not [IO.File]::Exists($path)) { return $false }
     try {

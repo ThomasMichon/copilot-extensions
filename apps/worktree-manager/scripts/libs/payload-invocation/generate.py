@@ -38,29 +38,17 @@ def _eligible_core_runtime_plugins(canonical_root: Path | None = None) -> set[st
     try:
         marketplace = json.loads(marketplace_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(
-            f"{marketplace_path}: cannot load canonical marketplace roster: {exc}"
-        ) from exc
-    if not isinstance(marketplace, dict) or not isinstance(
-        marketplace.get("plugins"), list
-    ):
-        raise ValueError(
-            f"{marketplace_path}: canonical marketplace roster is invalid"
-        )
+        raise ValueError(f"{marketplace_path}: cannot load canonical marketplace roster: {exc}") from exc
+    if not isinstance(marketplace, dict) or not isinstance(marketplace.get("plugins"), list):
+        raise ValueError(f"{marketplace_path}: canonical marketplace roster is invalid")
     eligible: set[str] = set()
     for entry in marketplace["plugins"]:
         if not isinstance(entry, dict):
             continue
-        name = entry.get("name")
-        source = entry.get("source")
-        if (
-            not isinstance(name, str)
-            or not _PLUGIN.fullmatch(name)
-            or not isinstance(source, str)
-        ):
+        name, source = entry.get("name"), entry.get("source")
+        if not isinstance(name, str) or not _PLUGIN.fullmatch(name) or not isinstance(source, str):
             continue
-        plugin_root = canonical_root / source
-        if (plugin_root / "pyproject.toml").is_file():
+        if (canonical_root / source / "pyproject.toml").is_file():
             eligible.add(name)
     return eligible
 
@@ -68,11 +56,7 @@ def _eligible_core_runtime_plugins(canonical_root: Path | None = None) -> set[st
 def _load_command(path: Path, value: object, *, label: str) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError(f"{path}: invalid {label}: {value!r}")
-    checks = {
-        "command": _COMMAND,
-        "module": _MODULE,
-        "purpose": _PURPOSE,
-    }
+    checks = {"command": _COMMAND, "module": _MODULE, "purpose": _PURPOSE}
     command: dict[str, str] = {}
     for field, pattern in checks.items():
         field_value = value.get(field)
@@ -438,8 +422,10 @@ def render(
         "    assert flight_spec and flight_spec.loader\n"
         "    flight_module = importlib.util.module_from_spec(flight_spec)\n"
         "    flight_spec.loader.exec_module(flight_module)\n"
+        "    _agent_home = os.environ.get('AGENT_HOME', '').strip()\n"
+        "    _runtime_home = Path(_agent_home) if _agent_home and os.path.isabs(_agent_home) else Path.home()\n"
         "    runtime_status = flight_module.runtime_installation_status(\n"
-        f"        catalog.get('binding'), Path.home() / '{data['runtimeRoot']}'\n"
+        f"        catalog.get('binding'), _runtime_home / '{data['runtimeRoot']}'\n"
         "    )\n"
         "except (ImportError, OSError, ValueError, AssertionError):\n"
         "    pass\n"
@@ -490,8 +476,10 @@ def render(
             "assert spec and spec.loader\n"
             "binding_module = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(binding_module)\n"
+            "_agent_home = os.environ.get('AGENT_HOME', '').strip()\n"
+            "_runtime_home = Path(_agent_home) if _agent_home and os.path.isabs(_agent_home) else Path.home()\n"
             "catalog['binding'] = binding_module.binding_for_payload(\n"
-            f"    root, '{data['plugin']}', Path.home() / '{data['runtimeRoot']}'\n"
+            f"    root, '{data['plugin']}', _runtime_home / '{data['runtimeRoot']}'\n"
             ")\n"
             if data["catalogBinding"] else ""
         ),
@@ -513,7 +501,8 @@ def render(
             if data["catalogBinding"]
             else (
                 "$runtimeStatus = 'Backend installation: could not be verified. No setup or service startup was attempted.'\n"
-                f"$flightRoot = Join-Path $env:USERPROFILE '{data['runtimeRoot']}'\n"
+                "$flightHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+(?:[\\\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }\n"
+                f"$flightRoot = Join-Path $flightHome '{data['runtimeRoot']}'\n"
                 "$flightResolver = Join-Path $selfRoot 'scripts\\resolve-runtime.ps1'\n"
                 "if ($env:COPILOT_EXTENSIONS_CONTEXT) {\n"
                 "    $runtimeStatus = 'Backend installation: could not be verified for this installation context. No setup was attempted.'\n"
@@ -536,13 +525,14 @@ def render(
         ),
         "CATALOG_FLIGHT_POSIX_SHELL": (
             'runtime_status="$(\n'
+            '    case "${AGENT_HOME:-}" in /*) _flight_home="$AGENT_HOME" ;; *) _flight_home="$HOME" ;; esac\n'
             '    if [ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]; then\n'
             "        printf '%s' 'Backend installation: could not be verified for this installation context. No setup was attempted.'\n"
-            f'    elif [ ! -e "$HOME/{data["runtimeRoot"]}" ]; then\n'
+            f'    elif [ ! -e "$_flight_home/{data["runtimeRoot"]}" ]; then\n'
             "        printf '%s' 'Backend installation: not installed. Explicit package setup is required.'\n"
             '    elif [ -f "$self_root/scripts/resolve-runtime.sh" ]; then\n'
             "        set +e\n"
-            f'        AGENT_RT_ROOT="$HOME/{data["runtimeRoot"]}"\n'
+            f'        AGENT_RT_ROOT="$_flight_home/{data["runtimeRoot"]}"\n'
             "        AGENT_RT_RESOLVE_TRACE_MODE=read-only\n"
             '        AGENT_RT_PY=""\n'
             '        . "$self_root/scripts/resolve-runtime.sh"\n'
@@ -571,7 +561,8 @@ def render(
             "$bindingPython = $null\n"
             "$bindingJson = $null\n"
             "$bindingHelper = Join-Path $selfRoot 'scripts\\command_binding.py'\n"
-            f"$legacyRoot = Join-Path $env:USERPROFILE '{data['runtimeRoot']}'\n"
+            "$legacyHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\\\/]|[\\\\/]{2}[^\\\\/]+[\\\\/][^\\\\/]+(?:[\\\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }\n"
+            f"$legacyRoot = Join-Path $legacyHome '{data['runtimeRoot']}'\n"
             "$managedBootstrap = Test-Path -LiteralPath (Join-Path $selfRoot 'scripts\\bootstrap-python-launcher.txt')\n"
             "if ($managedBootstrap) {\n"
             "    try { $bindingPython = & (Join-Path $selfRoot 'scripts\\_bootstrap_python\\select.ps1') }\n"

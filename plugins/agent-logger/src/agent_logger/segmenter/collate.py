@@ -114,7 +114,13 @@ SESSION_STATE_SUBDIR = "session-state"
 # ---------------------------------------------------------------------------
 
 def find_copilot_dir() -> Path:
-    """Locate ~/.copilot (USERPROFILE on Windows, HOME elsewhere)."""
+    """Locate Copilot CLI home ($COPILOT_HOME, else ~/.copilot)."""
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        p = Path(override)
+        if p.is_dir():
+            return p
+        raise FileNotFoundError(f"Cannot find COPILOT_HOME directory {p}")
     home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
     p = Path(home) / COPILOT_STATE_DIR_NAME
     if p.is_dir():

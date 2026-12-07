@@ -423,8 +423,24 @@ try {
     # `.ps1` runs its "edit" file association -- opening the stub in Notepad
     # instead of executing it. Running `python.exe -m agent_worktrees` is a real
     # executable and is executed, not opened.
-    $_r = Join-Path $env:USERPROFILE '.agent-worktrees\bin\resolve-runtime.ps1'
-    $awPy = if (Test-Path -LiteralPath $_r) { . $_r; $AwPy } else { $null }
+    $_rtRoot = if ($env:AGENT_RT_ROOT) {
+        $env:AGENT_RT_ROOT
+    } elseif ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') {
+        Join-Path $env:AGENT_HOME '.agent-worktrees'
+    } else {
+        Join-Path $env:USERPROFILE '.agent-worktrees'
+    }
+    $_r = Join-Path $_rtRoot 'bin\resolve-runtime.ps1'
+    $awPy = if (Test-Path -LiteralPath $_r) {
+        $_prevRtRoot = $env:AGENT_RT_ROOT
+        try {
+            $env:AGENT_RT_ROOT = $_rtRoot
+            . $_r
+            $AwPy
+        } finally {
+            $env:AGENT_RT_ROOT = $_prevRtRoot
+        }
+    } else { $null }
     if ($awPy) {
         $env:PYTHONPATH = ''  # package is installed in the venv (no lib/ shadow)
         $awArgs = @('-m', 'agent_worktrees', 'activity-log', 'pane_exited',

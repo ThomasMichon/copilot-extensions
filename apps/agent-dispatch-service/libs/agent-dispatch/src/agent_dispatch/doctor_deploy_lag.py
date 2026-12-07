@@ -42,7 +42,9 @@ def _default_payload_root() -> Path:
         override = os.environ.get(name)
         if override:
             return Path(override)
-    return Path.home() / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-dispatch"
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    base = Path(override) if override and os.path.isabs(override) else Path.home() / ".copilot"
+    return base / "installed-plugins" / "copilot-extensions" / "agent-dispatch"
 
 
 def read_payload_version(payload_root: Path) -> str | None:

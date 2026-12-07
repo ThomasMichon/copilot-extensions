@@ -1,0 +1,156 @@
+# Update and transition matrix (T2) of the Manager-owned application
+# footprints: A -> B -> A for one resident daemon, one private-routed service
+# and one command-only application; legacy -> new -> legacy on one profile
+# while legacy runs (no duplicate daemon); and a second transition started
+# while the first still retires. Every case holds an authenticated subscriber
+# across staging. A is the previous Main apps/ tree and B is current Main (or
+# a dispatched candidate), so no unreleased package is fetched. Lanes,
+# isolation design and local usage: tools/footprint_conformance.md (T2).
+#
+# NON-REQUIRED, scheduled and manual only, and never a promotion or
+# publication prerequisite (CONTRIBUTING.md "Test Portfolio Discipline").
+# Hosted runners have no governed package feed: a case that stops only for
+# that reason ends neutral with "incomplete: no governed feed on hosted
+# runner"; any other incomplete or failed verdict stays red.
+name: Footprint transition
+
+on:
+  schedule:
+    - cron: "47 8 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: >-
+          Candidate branch/ref/SHA for version B. Empty uses Main's exact
+          promoted apps/ bytes (A is then the previous Main release).
+        required: false
+        type: string
+        default: ""
+      cases:
+        description: >-
+          Space-separated case:app pairs. Empty runs the full matrix.
+        required: false
+        type: string
+        default: ""
+      os:
+        description: Runner families to use.
+        required: false
+        type: choice
+        options: [both, windows, linux]
+        default: both
+
+concurrency:
+  group: footprint-transition-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  transition-windows:
+    name: Transition (Windows)
+    # Literal runner labels per job (tools/check-trusted-ci.py); the Linux job reuses these steps.
+    runs-on: windows-latest
+    timeout-minutes: 300
+    env: &transition-env
+      PYTHONUTF8: "1"
+      MATRIX: >-
+        update:worktree-manager update:agent-dispatch-service
+        update:budget-guidance overlap:worktree-manager legacy:worktree-manager
+    steps: &transition-steps
+      - id: enabled
+        name: Honour the requested runner family
+        shell: bash
+        env:
+          INPUT_OS: ${{ inputs.os }}
+          RUNNER_FAMILY: ${{ runner.os }}
+        run: |
+          want="${INPUT_OS:-both}"
+          family="$(echo "$RUNNER_FAMILY" | tr '[:upper:]' '[:lower:]')"
+          if [ "$want" = both ] || [ "$want" = "$family" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.enabled.outputs.run == 'true'
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: steps.enabled.outputs.run == 'true'
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        if: steps.enabled.outputs.run == 'true'
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        if: steps.enabled.outputs.run == 'true'
+        with:
+          version: "0.12.6"
+      - name: Install harness tooling
+        if: steps.enabled.outputs.run == 'true'
+        run: python tools/seasoned_uv.py --uv uv -- --system packaging pyyaml
+      - name: Run each transition case
+        if: steps.enabled.outputs.run == 'true'
+        shell: bash
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_CASES: ${{ inputs.cases }}
+        run: |
+          # Keep going after a failing case; the step exits with the worst verdict.
+          set +e -uf
+          git fetch --quiet origin main:refs/remotes/origin/main
+          mode=(--main)
+          if [ -n "$INPUT_REF" ]; then mode=(--commit "$(git rev-parse HEAD)"); fi
+          # The producer requires privately owned work-root ancestors; on Windows
+          # runners that is the runner user's profile, not the shared temp drive.
+          root="$RUNNER_TEMP/ft"
+          if [ "$RUNNER_OS" = Windows ]; then root="$(cygpath -m "$LOCALAPPDATA")/ft"; fi
+          echo "FT_ROOT=$root" >> "$GITHUB_ENV"
+          mkdir -p "$root/receipts" "$root/console"
+          worst=0
+          index=0
+          for pair in ${INPUT_CASES:-$MATRIX}; do
+            index=$((index + 1))
+            case_name="${pair%%:*}"
+            app="${pair#*:}"
+            label="$case_name-$app"
+            # Each case gets its own short work root, process and profile.
+            python tools/footprint_conformance.py transition --case "$case_name" --app "$app" "${mode[@]}" \
+              --work-root "$root/$index" --receipt "$root/receipts/$label.json" \
+              --timeout 3600 --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$root/console/$label.log"
+            code=${PIPESTATUS[0]}
+            if [ "$code" -eq 2 ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] \
+              && python tools/footprint_conformance.py feed-gap --receipt "$root/receipts/$label.json"; then
+              echo "::notice title=$label::incomplete: no governed feed on hosted runner"
+              echo "- \`$label\`: incomplete: no governed feed on hosted runner (neutral)" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            echo "::notice title=$label::exit $code (0 passed, 1 failed, 2 incomplete)"
+            case "$code" in
+              0) ;;
+              2) if [ "$worst" -eq 0 ]; then worst=2; fi ;;
+              *) worst=1 ;;
+            esac
+          done
+          exit "$worst"
+      - name: Upload receipts and logs
+        if: always() && steps.enabled.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: footprint-transition-${{ runner.os }}
+          path: |
+            ${{ env.FT_ROOT }}/receipts/
+            ${{ env.FT_ROOT }}/console/
+            ${{ env.FT_ROOT }}/*/logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  transition-linux:
+    name: Transition (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env: *transition-env
+    steps: *transition-steps

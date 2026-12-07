@@ -6,8 +6,8 @@ import importlib.util
 from pathlib import Path
 
 _path = (
-    Path(__file__).resolve().parents[2]
-    / "plugins/agent-vault/tests/test_cache_observation_contract.py"
+    Path(__file__).resolve().parents[1]
+    / "promotion_unit_originals/agent_vault_cache_observation_contract.py"
 )
 _spec = importlib.util.spec_from_file_location("promotion_vault_cache_observation", _path)
 assert _spec is not None and _spec.loader is not None

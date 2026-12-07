@@ -203,6 +203,7 @@ async def _read_manager_bus(
     bus_path: Path,
     account_uid: int,
     timeout: float,
+    operation_errors: tuple[type[Exception], ...] = (),
 ) -> _T:
     if sys.platform != "linux":
         raise ManagerReadError("unsupported-platform")
@@ -233,7 +234,10 @@ async def _read_manager_bus(
         bus = _new_bus("unix:path=" + quote(str(bus_path), safe="/").replace("~", "%7E"))
         connected = False
         try:
-            await asyncio.wait_for(bus.connect(), timeout=operation_deadline - loop.time())
+            try:
+                await asyncio.wait_for(bus.connect(), timeout=operation_deadline - loop.time())
+            except (FileNotFoundError, ConnectionRefusedError) as exc:
+                raise ManagerReadError("connection-unavailable") from exc
             connected = True
             result = await asyncio.wait_for(
                 operation(bus, bus_path, account_uid, names, operation_deadline),
@@ -256,4 +260,6 @@ async def _read_manager_bus(
     except TimeoutError as exc:
         raise ManagerReadError("deadline-exceeded") from exc
     except Exception as exc:
+        if isinstance(exc, operation_errors):
+            raise
         raise ManagerReadError("transport-error") from exc

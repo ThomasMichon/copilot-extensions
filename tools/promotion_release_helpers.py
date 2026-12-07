@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Any
 
 from promotion_unit_contract import UnitEvidenceError, verify_sources
 from release_controller_contract import helper_implementations
@@ -39,7 +40,7 @@ def _registered_execs(tree: ast.Module, relative: str) -> set[ast.Call]:
 
 
 def _modules(root: Path) -> dict[str, Path]:
-    result = {}
+    result: dict[str, Path] = {}
 
     def add(name: str, path: Path) -> None:
         if name in result and result[name] != path:
@@ -172,7 +173,7 @@ def _controller(root: Path) -> str:
 
 
 def verify_helper_contract(
-    root: Path, manifest: dict, *, development_root: Path | None = None,
+    root: Path, manifest: dict[str, Any], *, development_root: Path | None = None,
     controllers: tuple[str, ...] = (),
 ) -> set[str]:
     """Require byte admission and positive decision coverage before privileges."""
@@ -183,14 +184,20 @@ def verify_helper_contract(
     sources.update(BUILD_INPUTS)
     sources.update(BUILD_DECISIONS)
     decisions.update(BUILD_DECISIONS)
-    unbound = sources - set(manifest["sources"])
+    read = set(manifest["sources"])
+    if not isinstance(manifest["sources"], dict):
+        # A derived run need not read a copy: the byte check below binds it to its read origin.
+        read |= {copied for copied, canonical in BUILD_ORIGINS.items() if canonical in read}
+    unbound = sources - read
     uncovered = decisions - set(manifest["coverage_targets"])
     if unbound or uncovered:
         raise UnitEvidenceError(
             "release helper qualification is incomplete; unbound="
             + ",".join(sorted(unbound)) + "; uncovered=" + ",".join(sorted(uncovered))
         )
-    verify_sources(root.resolve(), {name: manifest["sources"][name] for name in sources})
+    if isinstance(manifest["sources"], dict):
+        verify_sources(root.resolve(), {name: manifest["sources"][name] for name in sources})
+    # Derived evidence lists the files read; its clean commit binds their bytes.
     for copied, canonical in BUILD_ORIGINS.items():
         if (root / copied).read_bytes() != (root / canonical).read_bytes():
             raise UnitEvidenceError(f"executable build input differs from its qualified origin: {copied}")
@@ -218,7 +225,7 @@ def _decision_lines(path: Path) -> set[int]:
 
 
 def verify_helper_coverage(
-    root: Path, manifest: dict, coverage: dict, *, development_root: Path | None = None,
+    root: Path, manifest: dict[str, Any], coverage: dict[str, Any], *, development_root: Path | None = None,
 ) -> None:
     """An import-only observation is not a test of a helper's decision rules."""
     decisions = verify_helper_contract(root, manifest, development_root=development_root)

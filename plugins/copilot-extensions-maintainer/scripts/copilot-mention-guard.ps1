@@ -202,8 +202,24 @@ function Test-KillswitchActive {
         if (-not (Test-AbsolutePath $override)) { return $false }
         $path = $override
     } else {
-        if (-not $home_) { return $false }
-        $path = [IO.Path]::Combine($home_, '.copilot-extensions', 'killSwitches', 'pretool-killswitch.json')
+        $durable = if ($env:COPILOT_EXTENSIONS_DURABLE_HOME) { $env:COPILOT_EXTENSIONS_DURABLE_HOME.Trim() } else { '' }
+        if ($durable) {
+            if ($durable.StartsWith('~')) {
+                if (-not $home_) { return $false }
+                $end = 1
+                while ($end -lt $durable.Length -and $durable[$end] -ne '/' -and $durable[$end] -ne '\') { $end++ }
+                if ($end -gt 1) {
+                    $user = $durable.Substring(1, $end - 1)
+                    if ($user -cne (Get-PyBasename $home_)) { $home_ = [IO.Path]::Combine([IO.Path]::GetDirectoryName($home_), $user) }
+                }
+                if ($IsWin -or $end -eq 1) { $durable = $home_ + $durable.Substring($end) }
+            }
+            if (-not (Test-AbsolutePath $durable)) { return $false }
+            $path = [IO.Path]::Combine($durable, 'killSwitches', 'pretool-killswitch.json')
+        } else {
+            if (-not $home_) { return $false }
+            $path = [IO.Path]::Combine($home_, '.copilot-extensions', 'killSwitches', 'pretool-killswitch.json')
+        }
     }
     try {
         if (-not [IO.File]::Exists($path)) { return $false }

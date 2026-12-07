@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,7 +11,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from plugin_activation import ActivationReport
 
-    from .related import RelatedConfig
+    from .config import Config
+    from .related import RelatedConfig, RelatedEntry
 
 from dropin_registry import EntryStatus, ScanAuthority
 
@@ -24,14 +26,16 @@ from .acquisition_report import (
 from .source_probes import probe_source
 
 
-def parse_file(path: Path, observations: list[SourceObservation] | None = None, *, selected=False):
+def parse_file(
+    path: Path, observations: list[SourceObservation] | None = None, *, selected: bool = False,
+) -> RelatedConfig:
     from . import related as r
     from .config_acquisition import current_observations
 
     diagnostics = observations if observations is not None else current_observations()
 
     try:
-        data = r.yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = getattr(r, "yaml").safe_load(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         if selected:
             failed(diagnostics, str(path), "related-file", "source-disappeared", "selected file disappeared before reading")
@@ -92,7 +96,7 @@ def parse_file(path: Path, observations: list[SourceObservation] | None = None, 
     return r.RelatedConfig(primary=primary, related=related)
 
 
-def base_path(anchor: Path, observations: list[SourceObservation] | None = None):
+def base_path(anchor: Path, observations: list[SourceObservation] | None = None) -> Path | None:
     from . import related as r
 
     for candidate in (anchor / r.CANONICAL_RELATED_DIR / r.RELATED_FILENAME, r.legacy_related_path(anchor)):
@@ -105,7 +109,7 @@ def base_path(anchor: Path, observations: list[SourceObservation] | None = None)
     return None
 
 
-def overlay_path(anchor: Path, observations: list[SourceObservation] | None = None):
+def overlay_path(anchor: Path, observations: list[SourceObservation] | None = None) -> Path | None:
     from . import related as r
 
     from .config_acquisition import current_observations
@@ -136,13 +140,13 @@ def overlay_path(anchor: Path, observations: list[SourceObservation] | None = No
     return None
 
 
-def _overlay_entry(previous, entry):
+def _overlay_entry(previous: RelatedEntry | None, entry: RelatedEntry) -> RelatedEntry:
     if previous is not None and not entry.pr_declared and not entry.pr:
         return replace(entry, pr=dict(previous.pr), pr_declared=previous.pr_declared)
     return entry
 
 
-def read(anchor, observations: list[SourceObservation] | None = None):
+def read(anchor: str | Path, observations: list[SourceObservation] | None = None) -> RelatedConfig:
     from . import related as r
 
     root = Path(anchor)
@@ -180,12 +184,12 @@ def read(anchor, observations: list[SourceObservation] | None = None):
 
 def read_related_report(anchor: str | Path) -> AcquisitionReport[RelatedConfig]:
     """Report acquisition of one anchor's related layers, not discovery closure."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = read(anchor, observations)
     return AcquisitionReport("related-layers", value, tuple(observations))
 
 
-def filesystem_anchors(base: Path, observations: list[SourceObservation] | None = None):
+def filesystem_anchors(base: Path, observations: list[SourceObservation] | None = None) -> list[str]:
     from . import related as r
 
     try:
@@ -218,7 +222,13 @@ def filesystem_anchors(base: Path, observations: list[SourceObservation] | None 
             for path in sorted(found, key=os.path.normcase)]
 
 
-def installed(root=None, *, home=None, report=None, observations=None):
+def installed(
+    root: Path | None = None,
+    *,
+    home: str | Path | None = None,
+    report: ActivationReport | None = None,
+    observations: list[SourceObservation] | None = None,
+) -> list[str]:
     from . import related as r
 
     override = os.environ.get(r.INSTALLED_PLUGINS_ENV)
@@ -228,7 +238,14 @@ def installed(root=None, *, home=None, report=None, observations=None):
 
     diagnostics = observations if observations is not None else current_observations()
     try:
-        report = report or r.resolve_active_plugins(home=home)
+        if report is None:
+            override = os.environ.get("COPILOT_HOME", "").strip()
+            copilot = (
+                Path(override)
+                if override and os.path.isabs(override)
+                else (Path(home) if home is not None else Path.home()) / ".copilot"
+            )
+            report = r.resolve_active_plugins(home=home, copilot_home=copilot)
     except (OSError, ValueError) as exc:
         failed(diagnostics, "plugin-activation", "plugin-activation", "activation-unavailable", type(exc).__name__)
         return []
@@ -271,12 +288,14 @@ def installed_plugin_related_anchors_report(
     root: Path | None = None, *, home: str | Path | None = None, report: ActivationReport | None = None,
 ) -> AcquisitionReport[list[str]]:
     """Retain activation decisions alongside the unchanged available anchor list."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = installed(root, home=home, report=report, observations=observations)
     return AcquisitionReport("installed-plugin-related-anchors", value, tuple(observations))
 
 
-def grafted(anchors, observations=None):
+def grafted(
+    anchors: Sequence[str | Path], observations: list[SourceObservation] | None = None,
+) -> RelatedConfig:
     from . import related as r
 
     merged = r.RelatedConfig()
@@ -307,7 +326,9 @@ def grafted(anchors, observations=None):
     return merged
 
 
-def _synthesize_bound_state(anchors, merged, observations):
+def _synthesize_bound_state(
+    anchors: Sequence[str | Path], merged: RelatedConfig, observations: list[SourceObservation] | None,
+) -> None:
     from configuration_layers import ConfigurationError
 
     from . import related as r
@@ -357,15 +378,19 @@ def _synthesize_bound_state(anchors, merged, observations):
 
 def read_related_grafted_report(anchors: list[str | Path]) -> AcquisitionReport[RelatedConfig]:
     """Acquire ordered graft layers once, retaining uncertainty and positive entries."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = grafted(anchors, observations)
     return AcquisitionReport("related-graft", value, tuple(observations))
 
 
 def source_anchors(
-    base_anchor, *, installed_anchors=None, observations=None,
-    configuration=None, activation_report=None,
-):
+    base_anchor: str,
+    *,
+    installed_anchors: list[str] | None = None,
+    observations: list[SourceObservation] | None = None,
+    configuration: Config | None = None,
+    activation_report: ActivationReport | None = None,
+) -> list[str]:
     from configuration_layers import ConfigurationError
 
     from . import config_sources
@@ -373,11 +398,11 @@ def source_anchors(
     from . import related_cli as cli
 
     try:
-        config = configuration if configuration is not None else cli.cfg.load_config(
+        config = configuration if configuration is not None else getattr(cli, "cfg").load_config(
             include_control_plane_related_pr=False, include_knowledge_preferences=False,
         )
         if observations is None:
-            srcs = cli.state_root_mod.config_source_anchors(config, base_anchor=base_anchor)
+            srcs = getattr(cli, "state_root_mod").config_source_anchors(config, base_anchor=base_anchor)
         else:
             source_report = config_sources.config_source_anchors_report(
                 config, base_anchor=base_anchor,
@@ -446,10 +471,10 @@ def source_anchors(
 
 def _related_config_source_anchors_report(
     base_anchor: str, *, installed_anchors: list[str] | None = None,
-    configuration=None, activation_report=None,
+    configuration: Config | None = None, activation_report: ActivationReport | None = None,
 ) -> AcquisitionReport[list[str]]:
     """Report source selection only; no registry checkout paths are resolved here."""
-    observations = []
+    observations: list[SourceObservation] = []
     value = source_anchors(
         base_anchor, installed_anchors=installed_anchors, observations=observations,
         configuration=configuration, activation_report=activation_report,
@@ -457,7 +482,9 @@ def _related_config_source_anchors_report(
     return AcquisitionReport("related-source-anchors", value, tuple(observations))
 
 
-def has_plugin_manifest(plugin_dir: Path, observations=None) -> bool:
+def has_plugin_manifest(
+    plugin_dir: Path, observations: list[SourceObservation] | None = None,
+) -> bool:
     for manifest in (plugin_dir / "plugin.json", plugin_dir / ".claude-plugin" / "plugin.json"):
         present = manifest.is_file() if observations is None else probe_source(manifest, "file", observations, "plugin-manifest")
         if present:
@@ -465,7 +492,9 @@ def has_plugin_manifest(plugin_dir: Path, observations=None) -> bool:
     return False
 
 
-def plugin_manifest_name(plugin_root: Path, observations=None) -> str:
+def plugin_manifest_name(
+    plugin_root: Path, observations: list[SourceObservation] | None = None,
+) -> str:
     from . import related as r
 
     for manifest in (plugin_root / "plugin.json", plugin_root / ".claude-plugin" / "plugin.json"):
@@ -487,7 +516,9 @@ def plugin_manifest_name(plugin_root: Path, observations=None) -> str:
     return ""
 
 
-def is_installed_plugin_anchor(anchor, observations=None) -> bool:
+def is_installed_plugin_anchor(
+    anchor: str | Path, observations: list[SourceObservation] | None = None,
+) -> bool:
     from . import related as r
 
     if isinstance(anchor, r._PluginContributionAnchor):
@@ -502,7 +533,7 @@ def is_installed_plugin_anchor(anchor, observations=None) -> bool:
         return False
 
 
-def anchor_key(anchor, observations=None) -> str:
+def anchor_key(anchor: str | Path, observations: list[SourceObservation] | None = None) -> str:
     try:
         resolved = Path(anchor).expanduser().resolve()
     except (OSError, RuntimeError) as exc:

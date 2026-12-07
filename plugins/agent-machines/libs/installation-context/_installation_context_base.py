@@ -203,6 +203,23 @@ def _path_is_fully_qualified(
     return PurePosixPath(os.fspath(value)).is_absolute()
 
 
+def _default_durable_home(
+    durable_home: str | os.PathLike[str] | None,
+    home: Path,
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    if durable_home:
+        return Path(durable_home)
+    env = os.environ if environment is None else environment
+    override = env.get("COPILOT_EXTENSIONS_DURABLE_HOME", "").strip()
+    if override:
+        candidate = Path(override)
+        if not _path_is_fully_qualified(candidate):
+            _fail("COPILOT_EXTENSIONS_DURABLE_HOME must be absolute.")
+        return candidate
+    return home / ".copilot-extensions"
+
+
 def _path_key(path: Path) -> str:
     text = os.fspath(canonical_path(path))
     if os.name == "nt":

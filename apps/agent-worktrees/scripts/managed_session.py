@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import threading
+from typing import Any
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -34,7 +35,7 @@ def _read(path: Path) -> str:
     return raw.decode("utf-8-sig")
 
 
-def _scalar(value: str):
+def _scalar(value: str) -> Any:
     value = value.strip()
     if value.startswith('"'):
         scalar, end = json.JSONDecoder().raw_decode(value)
@@ -64,21 +65,98 @@ def _scalar(value: str):
 def _entries(
     path: Path, section: str, *, fields: set[str] | None = None,
     required: bool = True, text: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Read YAML with its normal parser, or the owner's generated map shape."""
     text = _read(path) if text is None else text
     fields = fields if fields is not None else (
         set() if section == "projects" else {"windows", "wsl", "linux", "remote"}
     )
+    document: Any
     try:
         import yaml
     except ImportError:
-        yaml = None
-    if yaml is not None:
+        if text.lstrip().startswith("{"):
+            document = json.loads(text)
+        else:
+            document = {}
+            current: dict[str, Any] | None = None
+            active = False
+            name_indent: int | None = None
+            field_indent: int | None = None
+            seen_fields: set[str] = set()
+            optional_sequence = False
+            for raw in text.splitlines():
+                if not raw.strip() or raw.lstrip().startswith("#"):
+                    continue
+                indent = len(raw) - len(raw.lstrip(" "))
+                key, sep, value = raw.strip().partition(":")
+                if key.startswith(("'", '"')):
+                    key = _scalar(key)
+                if indent == 0:
+                    active, current = key == section, None
+                    name_indent = field_indent = None
+                    if active:
+                        if not sep or "\t" in raw[:indent + 1]:
+                            raise ValueError("unsupported registry layout")
+                        if section in document:
+                            raise ValueError("duplicate registry section")
+                        document[section] = {}
+                        scalar = _scalar(value)
+                        if scalar is None and value.strip() and not value.lstrip().startswith("#"):
+                            if not required:
+                                document[section] = None
+                                active = False
+                                continue
+                            raise ValueError("registry is not a map")
+                        if scalar is not None and scalar != {}:
+                            raise ValueError("unsupported registry map")
+                elif active and (name_indent is None or indent == name_indent):
+                    name_indent = indent
+                    field_indent = None
+                    seen_fields = set()
+                    optional_sequence = False
+                    if not sep or "\t" in raw[:indent + 1]:
+                        raise ValueError("unsupported registry layout")
+                    name = _scalar(key)
+                    if not isinstance(name, str) or name in document[section]:
+                        raise ValueError("invalid or duplicate project name")
+                    scalar = _scalar(value)
+                    if scalar is not None and scalar != {}:
+                        raise ValueError("unsupported project entry")
+                    current = (
+                        None if scalar is None and value.strip() and not value.lstrip().startswith("#")
+                        else {}
+                    )
+                    document[section][name] = current
+                elif active:
+                    if name_indent is None or indent < name_indent or current is None or "\t" in raw[:indent + 1]:
+                        raise ValueError("unsupported registry layout")
+                    if field_indent is None:
+                        field_indent = indent
+                    if indent < field_indent:
+                        raise ValueError("unsupported registry field layout")
+                    if indent > field_indent:
+                        continue
+                    if raw.lstrip() == "-" or raw.lstrip().startswith("- "):
+                        if optional_sequence:
+                            continue
+                        raise ValueError("ownership field is not a scalar")
+                    if not sep or "\t" in raw[:indent + 1]:
+                        raise ValueError("unsupported registry layout")
+                    if key in seen_fields:
+                        raise ValueError("duplicate project field")
+                    seen_fields.add(key)
+                    optional_sequence = key not in fields and (
+                        not value.strip() or value.lstrip().startswith("#")
+                    )
+                    if key in fields:
+                        current[key] = _scalar(value)
+            # Nested optional fields are not ownership inputs.
+    else:
         class Loader(yaml.SafeLoader):
             pass
 
-        def mapping(loader, node):
+        def mapping(loader: Any, node: Any) -> dict[Any, Any]:
             result = {}
             for key, value in node.value:
                 key = loader.construct_object(key)
@@ -89,80 +167,6 @@ def _entries(
 
         Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
         document = yaml.load(text, Loader=Loader)
-    elif text.lstrip().startswith("{"):
-        document = json.loads(text)
-    else:
-        document, current, active = {}, None, False
-        name_indent = field_indent = None
-        seen_fields = set()
-        optional_sequence = False
-        for raw in text.splitlines():
-            if not raw.strip() or raw.lstrip().startswith("#"):
-                continue
-            indent = len(raw) - len(raw.lstrip(" "))
-            key, sep, value = raw.strip().partition(":")
-            if key.startswith(("'", '"')):
-                key = _scalar(key)
-            if indent == 0:
-                active, current = key == section, None
-                name_indent = field_indent = None
-                if active:
-                    if not sep or "\t" in raw[:indent + 1]:
-                        raise ValueError("unsupported registry layout")
-                    if section in document:
-                        raise ValueError("duplicate registry section")
-                    document[section] = {}
-                    scalar = _scalar(value)
-                    if scalar is None and value.strip() and not value.lstrip().startswith("#"):
-                        if not required:
-                            document[section] = None
-                            active = False
-                            continue
-                        raise ValueError("registry is not a map")
-                    if scalar is not None and scalar != {}:
-                        raise ValueError("unsupported registry map")
-            elif active and (name_indent is None or indent == name_indent):
-                name_indent = indent
-                field_indent = None
-                seen_fields = set()
-                optional_sequence = False
-                if not sep or "\t" in raw[:indent + 1]:
-                    raise ValueError("unsupported registry layout")
-                name = _scalar(key)
-                if not isinstance(name, str) or name in document[section]:
-                    raise ValueError("invalid or duplicate project name")
-                scalar = _scalar(value)
-                if scalar is not None and scalar != {}:
-                    raise ValueError("unsupported project entry")
-                current = (
-                    None if scalar is None and value.strip() and not value.lstrip().startswith("#")
-                    else {}
-                )
-                document[section][name] = current
-            elif active:
-                if indent < name_indent or current is None or "\t" in raw[:indent + 1]:
-                    raise ValueError("unsupported registry layout")
-                if field_indent is None:
-                    field_indent = indent
-                if indent < field_indent:
-                    raise ValueError("unsupported registry field layout")
-                if indent > field_indent:
-                    continue
-                if raw.lstrip() == "-" or raw.lstrip().startswith("- "):
-                    if optional_sequence:
-                        continue
-                    raise ValueError("ownership field is not a scalar")
-                if not sep or "\t" in raw[:indent + 1]:
-                    raise ValueError("unsupported registry layout")
-                if key in seen_fields:
-                    raise ValueError("duplicate project field")
-                seen_fields.add(key)
-                optional_sequence = key not in fields and (
-                    not value.strip() or value.lstrip().startswith("#")
-                )
-                if key in fields:
-                    current[key] = _scalar(value)
-        # Nested optional fields are not ownership inputs.
     entries = document.get(section) if isinstance(document, dict) else None
     if entries is None and not required:
         return {}
@@ -183,14 +187,14 @@ def _stamp(path: str | Path, *, listing: bool = False) -> list[str] | None:
         return None
 
 
-def _current(inputs: dict) -> bool:
+def _current(inputs: dict[str, Any]) -> bool:
     return all(
         _stamp(path, listing=bool(stamp and stamp[0] == "listing")) == stamp
         for path, stamp in inputs.items()
     )
 
 
-def _config_values(path: Path, name: str, inputs: dict) -> dict:
+def _config_values(path: Path, name: str, inputs: dict[str, Any]) -> dict[str, Any]:
     inputs[str(path)] = _stamp(path)
     if inputs[str(path)] is None:
         return {}
@@ -221,9 +225,9 @@ def _config_values(path: Path, name: str, inputs: dict) -> dict:
 
 
 def _anchor_candidates(
-    name: str, repo: dict, registry: Path,
-    selected: dict | None, platform: str, inputs: dict,
-) -> list[str]:
+    name: str, repo: dict[str, Any], registry: Path,
+    selected: dict[str, Any] | None, platform: str, inputs: dict[str, Any],
+) -> list[Any]:
     if selected is None:
         root = registry.parent / f".{name}"
     else:
@@ -288,8 +292,22 @@ def _anchor_candidates(
 
 
 def _session_marker(session: str, home: Path | None) -> Path | None:
-    base = home or Path(os.environ.get("USERPROFILE") or Path.home())
-    root = base / ".copilot" / "session-state"
+    copilot_override = os.environ.get("COPILOT_HOME", "").strip() if home is None else ""
+    if copilot_override:
+        if not os.path.isabs(copilot_override):
+            return None
+        copilot_root = Path(copilot_override)
+        cursor = copilot_root
+        while True:
+            if cursor.exists() and _is_link_or_reparse(cursor):
+                return None
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+    else:
+        base = home or Path(os.environ.get("USERPROFILE") or Path.home())
+        copilot_root = base / ".copilot"
+    root = copilot_root / "session-state"
     folder = root / session
     if any(not path.is_dir() or _is_link_or_reparse(path) for path in (root, folder)):
         return None
@@ -299,7 +317,7 @@ def _session_marker(session: str, home: Path | None) -> Path | None:
     return marker_dir / "managed-session.json"
 
 
-def _publish_association(path: Path, record: dict) -> None:
+def _publish_association(path: Path, record: dict[str, Any]) -> None:
     temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -317,9 +335,9 @@ def _publish_association(path: Path, record: dict) -> None:
                 pass
 
 
-def inspect(payload: dict, *, home: Path | None = None) -> dict:
+def inspect(payload: dict[str, Any], *, home: Path | None = None) -> dict[str, Any]:
     """Return membership facts, never a tool permission or lifecycle result."""
-    result = {"admitted": False, "inputs": {}}
+    result: dict[str, Any] = {"admitted": False, "inputs": {}}
     try:
         if not isinstance(payload, dict):
             return result
@@ -340,7 +358,7 @@ def inspect(payload: dict, *, home: Path | None = None) -> dict:
             return result
         sources = [registry / "projects.yaml", registry / "repos.yaml"]
         inputs = {str(path): _stamp(path) for path in sources}
-        if context:
+        if context and selected is not None:
             inputs[context] = _stamp(context)
             for name in ("namespaceReceipt", "installReceipt", "payloadRoot", "cellRoot", "pluginRoot"):
                 value = selected[name]
@@ -421,7 +439,7 @@ def inspect(payload: dict, *, home: Path | None = None) -> dict:
             except (OSError, ValueError, TypeError):
                 ownership_inputs.update(result["inputs"])
                 continue
-            owners = []
+            owners: list[dict[str, str] | None] = []
             for anchor in anchors:
                 if not isinstance(anchor, str) or not os.path.isabs(os.path.expanduser(anchor)):
                     owners.append(None)
@@ -434,14 +452,15 @@ def inspect(payload: dict, *, home: Path | None = None) -> dict:
             owner_inputs = result["inputs"].copy()
             ownership_inputs.update(owner_inputs)
             result["inputs"] = ownership_inputs
-            if not owners or any(
-                owner is None or owner["common_dir"] != identity["common_dir"] for owner in owners
+            resolved_owners = [owner for owner in owners if owner is not None]
+            if not owners or len(resolved_owners) != len(owners) or any(
+                owner["common_dir"] != identity["common_dir"] for owner in resolved_owners
             ):
                 continue
-            owner = owners[0]
+            owner = resolved_owners[0]
             inputs = owner_inputs
             # Only the adopted anchor or an actual Git-linked worktree belongs.
-            if any(identity["root"] != candidate["root"] for candidate in owners):
+            if any(identity["root"] != candidate["root"] for candidate in resolved_owners):
                 git_dir = Path(identity["git_dir"])
                 if git_dir.parent != Path(owner["common_dir"]) / "worktrees":
                     continue
@@ -473,9 +492,9 @@ def inspect(payload: dict, *, home: Path | None = None) -> dict:
         return result
 
 
-def admitted(payload: dict, *, home: Path | None = None) -> bool:
+def admitted(payload: dict[str, Any], *, home: Path | None = None) -> bool:
     """Whether an automatic event has positively established project ownership."""
-    return inspect(payload, home=home)["admitted"]
+    return bool(inspect(payload, home=home)["admitted"])
 
 
 if __name__ == "__main__":

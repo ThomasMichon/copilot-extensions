@@ -918,7 +918,7 @@ def _refresh_module_payload(name: str) -> None:
 
 def _find_installed_plugin_dir() -> Path | None:
     """Locate the agent-worktrees plugin in the Copilot CLI install tree."""
-    plugins_root = Path.home() / ".copilot" / "installed-plugins"
+    plugins_root = cfg.copilot_home() / "installed-plugins"
 
     candidate = plugins_root / "copilot-extensions" / "agent-worktrees"
     if candidate.is_dir() and (candidate / "plugin.json").exists():

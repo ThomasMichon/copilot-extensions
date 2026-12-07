@@ -71,7 +71,7 @@ Its exact cases, source hashes and
 coverage targets are enrolled in `tools/promotion-unit-manifest.json`; adding
 a plugin test alone does not enroll it in required PR unit checks.
 
-[`test_local_launch_arguments.py`](../tests/test_local_launch_arguments.py)
+[`test_local_launch_arguments.py`](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/test_local_launch_arguments.py)
 also builds complete plans through Worktrees' launch builder and deferred
 preparation function in temporary, isolated state. It checks fresh/resume
 requests with and without plugin preparation. It additionally runs the

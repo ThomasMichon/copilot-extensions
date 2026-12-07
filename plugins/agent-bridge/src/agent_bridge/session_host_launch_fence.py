@@ -1,0 +1,535 @@
+"""Launch-bound Session Host mutations under one serialization model.
+
+A Session Host launch owns more than its index record: its target and lattice
+locks, its launch-pending marker, the forward and relay handles keyed by its
+session, and the recovery holds that block a duplicate relaunch. All of those
+are keyed by session id, so a decision taken about an old launch must never
+land on a replacement. Rather than re-checking after every await, the model
+makes that interleaving impossible:
+
+1. **Per-session serialization.** Every launch-bound operation -- stop and
+   end, cold drain and its settlement, forward ensure/refresh, reattach,
+   liveness reap, recovery outcomes and relaunch, claim release -- holds the
+   session's :class:`~.session_launch_lock.SessionLaunchLock`
+   (``session._lifecycle_lock``) for its whole duration, awaits included, and
+   every path that indexes a launch for the session holds it too. In this
+   process no replacement can be indexed during another operation's await.
+   Lock order: turn start, session launch lock, CodeSpace ownership, then the
+   index mutation lock. The index lock is synchronous and never held across
+   an await.
+2. **One commit-time compare-and-set.** Another bridge replaces a launch only
+   by adopting its claim from a proven-dead owner generation. Each operation
+   commits its durable mutation once, through :meth:`_fence_launch`: under
+   the index lock it re-reads the file and compares launch identity and owner
+   generation with the record the operation captured. A fresh start indexes
+   its first launch before it can hold the launch lock, so an operation that
+   captured "no launch" is refused by that same compare-and-set.
+3. **Fail closed on absence.** A missing index in an existing root, an
+   unexpected envelope or an undecodable row for the session is unknown,
+   never "no launch": the fence reports pending recovery. Only provisioning a
+   first launch may create the index; an absent root proves no launch and a
+   strict read never creates one. Every resume first admits its session's row
+   by a strict fresh read (:meth:`_admit_relaunch`), before it may reattach or
+   respawn.
+4. **Side effects bound to captured identity.** A reap never removes the
+   lattice bridge-lock: a stale lock is retained, readers prove its liveness
+   by its pid and start time, and a later write replaces it, so no removal
+   can race a replacement's lock. A local process is signalled only while
+   its pid still carries the recorded start-time token. A process whose
+   identity cannot be observed is never signalled blind and never counted
+   as exited: exit is proven only by an OS-level liveness check bound to the
+   recorded token (a pidfd or Windows process handle, or ``kill(pid, 0)``
+   elsewhere), so "cannot observe" means alive or unknown. A legacy pid
+   without a token is signalled as before and must likewise be proven gone.
+   The signal and exit wait block (at most 0.5 s). A launch-bound operation
+   runs them in a worker thread through :meth:`_reap_launch` while it keeps
+   holding the session's launch lock, so other sessions' work continues on
+   the event loop; a cancelled operation keeps the lock until that worker
+   finishes. The worker is a bare executor future, not a Task, so a shutdown
+   that cancels every Task cannot report it finished early. A background
+   pass (the startup reattach pass and the stranded-host sweep) instead
+   reaps synchronously on the loop, so its busy-lock sample and its reap
+   have no await between them.
+5. **Durable intent before irreversible effects.** A local reap first commits
+   a ``retiring`` marker on the record -- or, for a record already marked,
+   re-admits that decision against the fresh index -- then signals, and
+   retires the record only once exit is confirmed. A failure before
+   signalling changes nothing; a failure after it raises with ``signalled``
+   set, and the marked record keeps the cleanup obligation. Nothing adopts a
+   retiring record: the startup pass and the stranded-host sweep finish it
+   when no operation holds the session's launch lock, and a resume -- with
+   or without an ACP session id, on every reattach or skip path -- finishes
+   it before it may respawn (pending while exit is unproven). A launch's
+   target locks and launch-pending marker are released only by the fenced
+   retirement of a confirmed-exited launch (for a background remote reap:
+   once the far side confirms exit, under the session lock, and only while
+   the session object, its lock's acquisition count and its launch-pending
+   marker show no operation since the retirement could have taken those
+   targets). The same admitted retirement of a local launch clears the
+   session's recovery holds, which no remote recovery could clear.
+
+Anything that cannot complete the fence raises
+:class:`LaunchFencePendingError`, which never adopts the launch indexed now and
+leaves the session, its record and its target ownership retained. Handles are
+detached under the fence (an in-memory swap) and stopped after it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import functools
+import time
+from collections.abc import Callable
+from dataclasses import is_dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+from .session_host_recovery_outcomes import capture_launch_handles
+from .session_manager import RemoteHostRecoveryPendingError, log
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
+
+__all__ = ["LaunchFencePendingError", "is_retiring"]
+
+Apply = Callable[[], object]
+
+
+class LaunchFencePendingError(RemoteHostRecoveryPendingError):
+    """A launch-bound mutation was not admitted; ownership is retained.
+
+    ``reason`` is ``lock``, ``read``, ``flush``, ``superseded`` (the expected
+    launch is no longer the indexed one) or ``exit`` (signalled processes did
+    not exit). ``signalled`` means local processes were already signalled, so
+    the failure is a pending cleanup obligation rather than "no effects".
+    """
+
+    def __init__(self, session_id: str, reason: str, *, signalled: bool = False) -> None:
+        retained = (
+            "signalled processes remain a cleanup obligation" if signalled
+            else "retained session and target ownership"
+        )
+        super().__init__(
+            f"Session Host launch fence for {session_id} not admitted ({reason}); {retained}"
+        )
+        self.session_id = session_id
+        self.reason = reason
+        self.signalled = signalled
+
+    @property
+    def superseded(self) -> bool:
+        return self.reason == "superseded"
+
+
+def is_retiring(rec: Any) -> bool:
+    """Whether ``rec`` carries a committed local reap decision."""
+    extra = getattr(rec, "extra", None)
+    return isinstance(extra, dict) and extra.get("retiring") is True
+
+
+def _is_zombie(pid: int) -> bool | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    fields = stat.rsplit(b")", 1)[-1].split()
+    return bool(fields) and fields[0] == b"Z"
+
+
+def _exited(pid: int, token: str | None) -> bool:
+    """Whether the process pinned by ``token`` is proven gone.
+
+    Liveness is the OS's own answer (a pidfd wait, a Windows process handle,
+    else ``kill(pid, 0)``), and a live pid whose identity cannot be read is
+    still the pinned process: anything unobservable counts as alive. Without
+    a token any live process at ``pid`` counts as alive.
+    """
+    from zdd.diagnostics import lock_data_is_live
+
+    if _is_zombie(pid):
+        return True
+    data: dict[str, object] = {"pid": pid}
+    if token is not None:
+        data["start_time"] = token
+    return not lock_data_is_live(data)
+
+
+def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
+    """Force-kill each still-recorded process in order; whether all have exited.
+
+    Blocking (a signal, then up to 0.5 s of exit polling), so a launch-bound
+    reap runs it in a worker thread (:meth:`_reap_launch`). A pid whose
+    start-time token no longer matches names another process and is left
+    alone. A pid whose identity cannot be read is not signalled, yet must
+    still be proven gone. Without a recorded token (a legacy record) the pid
+    is killed unpinned, as before, and must then be proven gone by pid
+    liveness alone -- a reused pid keeps the retirement pending rather than
+    passing as exited. A pid can still be reused between the token check and
+    the signal; that window is the same one ``kill(2)`` always has. A signal
+    that fails (a refused ``taskkill`` or ``EPERM``) is caught by the exit
+    check, never trusted.
+    """
+    from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
+    from zdd.diagnostics import process_start_time
+
+    watched: list[tuple[int, str | None]] = []
+    for pid, token in pins:
+        if not pid:
+            continue
+        current = process_start_time(pid) if token is not None else None
+        if current is not None and current != token:
+            continue
+        watched.append((pid, token))
+        if token is not None and current is None:
+            continue
+        kill_pid(pid, force=True)
+        # Clear the zombie a host we parented leaves behind.
+        reap_zombie(pid)
+    for _ in range(25):
+        if all(_exited(pid, token) for pid, token in watched):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class _SessionHostLaunchFenceMixin:
+    """The fenced commit, reap and recovery-hold helpers."""
+
+    def _fence_launch(
+        self,
+        session_id: str,
+        expected: Any,
+        *,
+        retire: bool = False,
+        replacement: Any = None,
+        allow_absent: bool = False,
+        apply: Apply | None = None,
+    ) -> None:
+        """Commit one launch-bound mutation only while ``expected`` is indexed.
+
+        ``expected`` is the record (``None``: no record) the caller captured.
+        ``retire`` removes it and ``replacement`` overwrites it (keeping its
+        durable ownership); either is flushed before ``apply`` runs. With
+        ``allow_absent`` an already-retired launch is admitted too. ``apply``
+        runs under the index lock, so it must be synchronous, must not
+        re-enter the index and must only detach handles, never stop them.
+        An admitted retirement of a local launch also clears the session's
+        recovery holds: that launch has exited, and remote recovery has
+        nothing to inspect that could ever clear them. Raises
+        :class:`LaunchFencePendingError` with nothing changed when the fence
+        cannot be completed.
+        """
+        self = cast("SessionManager", self)
+        if retire and expected is not None and getattr(expected, "boundary", "local") == "local":
+            apply = self._clearing_local_holds(session_id, apply)
+        index = self._host_index
+        if index is None:
+            if apply is not None:
+                apply()
+            return
+        fenced = getattr(index, "fenced_launch", None)
+        if not callable(fenced):
+            raise LaunchFencePendingError(session_id, "read")
+        from .session_host.host_index import HostIndexFenceError
+
+        try:
+            fenced(
+                session_id, expected, retire=retire, replacement=replacement,
+                allow_absent=allow_absent, apply=apply,
+                owner=getattr(self, "_generation_id", "") or None,
+            )
+        except HostIndexFenceError as exc:
+            raise LaunchFencePendingError(session_id, exc.reason) from None
+
+    def _clearing_local_holds(self, session_id: str, apply: Apply | None) -> Apply:
+        """``apply``, then drop the recovery holds of a retired local launch."""
+        self = cast("SessionManager", self)
+
+        def settle() -> None:
+            if apply is not None:
+                apply()
+            self._remote_recovery_inconclusive.discard(session_id)
+            self._remote_recovery_skipped.discard(session_id)
+
+        return settle
+
+    def _hold_if_current(
+        self, session_id: str, inspected: Any, mark: Apply, *, allow_absent: bool = False,
+    ) -> bool:
+        """Set a recovery hold only while ``inspected`` is still the indexed launch.
+
+        A late answer about a retired or replaced launch marks nothing, so it
+        never holds back a healthy replacement; ``allow_absent`` keeps the hold
+        for a launch retired meanwhile (only a different indexed launch is
+        exempt). An index that cannot complete the fence cannot prove a
+        replacement either, so the conservative hold is kept. Returns whether
+        the hold was set.
+        """
+        try:
+            self._fence_launch(session_id, inspected, allow_absent=allow_absent, apply=mark)
+        except LaunchFencePendingError as exc:
+            if exc.superseded:
+                log.info("Session Host record for %s changed before its recovery "
+                         "hold applied; leaving the current launch alone", session_id)
+                return False
+            mark()
+        return True
+
+    def _hold_inspected(
+        self, inspected: Any, session_id: str | None = None, *,
+        discard_skipped: bool = True, allow_absent: bool = False,
+    ) -> bool:
+        """Hold the inspected launch's recovery as inconclusive (fenced, see above).
+
+        A retired local launch has exited, so ``allow_absent`` holds only a
+        remote launch: no recovery could ever clear a local launch's hold.
+        """
+        self = cast("SessionManager", self)
+        sid = session_id if session_id is not None else inspected.session_id
+        allow_absent = allow_absent and getattr(inspected, "boundary", "local") != "local"
+
+        def mark() -> None:
+            if discard_skipped:
+                self._remote_recovery_skipped.discard(sid)
+            self._remote_recovery_inconclusive.add(sid)
+
+        return self._hold_if_current(sid, inspected, mark, allow_absent=allow_absent)
+
+    def _release_launch_targets(self, session_id: str) -> None:
+        """Release a retired launch's launch-pending marker and target locks."""
+        self = cast("SessionManager", self)
+        self._set_container_launch_pending(session_id, False)
+        self._release_container_lock(session_id)
+        # Admission/teardown still owns the claim after the host dies.
+        self._release_unprotected_codespace_lock(session_id)
+
+    def _retire_index_launch(self, rec: Any, *, apply: Apply | None = None) -> bool:
+        """Retire ``rec`` (or settle its already-retired launch) and run ``apply``.
+
+        ``False``: another launch is indexed; it keeps its record, locks and
+        handles. Any other fence failure raises :class:`LaunchFencePendingError`.
+        """
+        try:
+            self._fence_launch(
+                rec.session_id, rec, retire=True, allow_absent=True, apply=apply,
+            )
+        except LaunchFencePendingError as exc:
+            if exc.superseded:
+                return False
+            raise
+        return True
+
+    def _retire_reaped_record(self, rec: Any, also: Apply | None = None) -> None:
+        """Retire exactly a confirmed-reaped record, then settle its launch state.
+
+        The launch's targets (:meth:`_release_launch_targets`) and ``also``
+        are released inside the admitted retirement, never before it. Raises
+        :class:`LaunchFencePendingError` -- never a silent success -- when the
+        retirement is not admitted, so callers keep the session and its target
+        ownership instead of deleting them.
+        """
+        self = cast("SessionManager", self)
+        sid = rec.session_id
+
+        def settle() -> None:
+            self._release_launch_targets(sid)
+            if also is not None:
+                also()
+
+        try:
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+        except LaunchFencePendingError as exc:
+            log.warning("Session Host record retirement for %s was not admitted (%s); "
+                        "retaining the session", sid, exc.reason)
+            raise
+
+    def _reap_host_record(self, rec: Any, reason: str) -> None:
+        """Reap a Session Host and its child and retire the durable record.
+
+        A **local** launch follows the durable-intent order: commit a
+        ``retiring`` marker -- or re-admit an already-marked record against
+        the fresh index -- (a failure here changes nothing), kill the child
+        then the host -- each only while its pid still carries the recorded
+        start-time token -- and retire the record once both have exited. The
+        exit wait blocks for at most 0.5 s; an async launch-bound caller uses
+        :meth:`_reap_launch` to keep it off the event loop. A failure after
+        signalling raises with ``signalled`` set and leaves the marked record
+        as the cleanup obligation. A **remote** launch's pids live on the far
+        side: its record is retired with the captured
+        forward and relays detached under the fence; those are then killed
+        and the remote Host stopped in the background, which releases the
+        launch's targets only after the far side confirms exit. Raises
+        :class:`LaunchFencePendingError` when the launch is not admitted, so a
+        caller (holding the session's launch lock) settles its session only
+        after a successful return.
+        """
+        self = cast("SessionManager", self)
+        sid = rec.session_id
+        local = getattr(rec, "boundary", "local") == "local"
+        log.info(
+            "Reaping Session Host for session %s (host pid=%s, child pid=%s): %s",
+            sid, rec.host_pid, rec.child_pid, reason,
+        )
+        handles = (None, ()) if local else capture_launch_handles(self, sid)
+
+        def settle() -> None:
+            if not local:
+                self._detach_launch_handles(sid, *handles)
+            self._disconnected_reattach_failures.pop(sid, None)
+
+        if not local:
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+            self._kill_launch_handles_sync(*handles)
+            self._schedule_remote_reap(rec, reason)
+            return
+        # Commit the decision -- re-commit it for a record already marked
+        # retiring, perhaps read from a stale snapshot -- against the freshly
+        # read index before any signal. An absent launch was retired already
+        # and is not rewritten; only its still-pinned processes are reaped.
+        if is_dataclass(rec) and not isinstance(rec, type):
+            marked = replace(rec, extra={**(getattr(rec, "extra", None) or {}), "retiring": True})
+            self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
+        else:
+            self._fence_launch(sid, rec, allow_absent=True)
+        if not _kill_pinned(_pins(rec)):
+            log.warning("Session Host processes for %s did not exit; keeping the "
+                        "retiring record as a cleanup obligation", sid)
+            raise LaunchFencePendingError(sid, "exit", signalled=True)
+        try:
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+        except LaunchFencePendingError as exc:
+            raise LaunchFencePendingError(sid, exc.reason, signalled=True) from None
+
+    async def _reap_launch(self, rec: Any, reason: str) -> None:
+        """:meth:`_reap_host_record` for an async operation holding the launch lock.
+
+        A local reap's signal and exit wait run in a worker thread, so the
+        event loop keeps serving other sessions while the caller's launch lock
+        stays held. Cancellation does not cut that short: the worker is
+        awaited to completion, so the lock is never released while it may
+        still signal or commit, and only then is the cancellation re-raised.
+        The worker is a bare executor future rather than a Task, so even a
+        shutdown that cancels every Task (``asyncio.run``) cannot mark it
+        finished while its thread still runs.
+        A remote reap only commits and schedules loop work, so it runs inline.
+        """
+        if getattr(rec, "boundary", "local") != "local":
+            self._reap_host_record(rec, reason)
+            return
+        # A bare executor future, never a Task: shutdown cancels every Task,
+        # and a cancelled wrapper reads as done while its thread can still
+        # signal and commit. Nothing cancels this future; it completes only
+        # when the thread returns.
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(None, functools.partial(
+            contextvars.copy_context().run, self._reap_host_record, rec, reason,
+        ))
+        interrupted = False
+        while not work.done():
+            try:
+                await asyncio.wait({work})
+            except asyncio.CancelledError:
+                interrupted = True
+        if interrupted:
+            if not work.cancelled() and work.exception() is not None:
+                log.warning("Session Host reap for %s failed after cancellation: %s",
+                            rec.session_id, work.exception())
+            raise asyncio.CancelledError
+        work.result()
+
+    def _admitted_record(self, session_id: str) -> Any:
+        """The session's indexed launch from a strict fresh read (``None``: none).
+
+        Rule 3 before a relaunch: unknown storage, an undecodable row or an
+        index without a strict read raises :class:`LaunchFencePendingError`
+        (``read``/``lock``) rather than reading as "no launch". Synchronous;
+        the index lock is released before it returns.
+        """
+        self = cast("SessionManager", self)
+        index = self._host_index
+        if index is None:
+            return None
+        admit = getattr(index, "admit", None)
+        if not callable(admit):
+            raise LaunchFencePendingError(session_id, "read")
+        from .session_host.host_index import HostIndexFenceError
+
+        try:
+            return admit(session_id)
+        except HostIndexFenceError as exc:
+            raise LaunchFencePendingError(session_id, exc.reason) from None
+
+    async def _admit_relaunch(self, session: Any) -> Any:
+        """Admit a resume of ``session``; returns its still-indexed launch.
+
+        Under the caller's launch lock: a strict fresh read
+        (:meth:`_admitted_record`), then an interrupted retirement is finished
+        (:meth:`_reap_launch`, pending while exit is unproven) and ``None`` is
+        returned. A live, non-retiring launch is returned for the caller to
+        reattach or retire through its own fenced path.
+        """
+        rec = self._admitted_record(session.session_id)
+        if rec is not None and is_retiring(rec):
+            await self._reap_launch(rec, "finishing an interrupted retirement before relaunch")
+            return None
+        return rec
+
+    async def _reap_if_current(self, rec: Any, reason: str) -> bool:
+        """:meth:`_reap_launch` for callers that settle on success only.
+
+        Returns whether the reap was admitted; an unadmitted reap is logged
+        and leaves the session, record and handles as they are.
+        """
+        try:
+            await self._reap_launch(rec, reason)
+        except LaunchFencePendingError as exc:
+            log.warning("Session Host reap for %s was not admitted (%s); retaining it",
+                        rec.session_id, exc.reason)
+            return False
+        return True
+
+    async def _reap_remote_launch(
+        self, session: Any, rec: Any, *, kind: str = "Remote", contain_errors: bool = False,
+    ) -> None:
+        """Tear down ``rec``'s forward and relays, then await its verified remote reap.
+
+        The caller holds the session's launch lock, so the handles installed
+        now are ``rec``'s. An unverified reap marks the session failed --
+        fenced to ``rec`` -- and raises :class:`RemoteHostRecoveryPendingError`;
+        a confirmed one leaves retiring the record (with
+        :meth:`_retire_reaped_record`) to the caller.
+        """
+        self = cast("SessionManager", self)
+        sid = rec.session_id
+        handles = capture_launch_handles(self, sid)
+        self._detach_launch_handles(sid, *handles)
+        self._kill_launch_handles_sync(*handles)
+        try:
+            confirmed = await self._remote_reap(rec, getattr(rec, "endpoint", None) or {})
+        except Exception:
+            if not contain_errors:
+                raise
+            log.warning("Remote stop retirement failed for %s", sid, exc_info=True)
+            confirmed = False
+        if not confirmed:
+            self._fence_launch(
+                sid, rec, allow_absent=True,
+                apply=lambda: self._mark_session_failed(
+                    session, trigger="remote_reap_inconclusive", stop_relays=False,
+                ),
+            )
+            raise RemoteHostRecoveryPendingError(
+                f"{kind} Session Host reap is inconclusive; "
+                f"retained session {sid} and target ownership"
+            )
+
+
+def _pins(rec: Any) -> list[tuple[int, str | None]]:
+    """Child first: a POSIX SIGKILL of the host does not run its cleanup."""
+    extra = getattr(rec, "extra", None) or {}
+    return [
+        (rec.child_pid, extra.get("child_process_start")),
+        (rec.host_pid, extra.get("host_process_start")),
+    ]
+

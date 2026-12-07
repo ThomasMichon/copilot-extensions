@@ -65,6 +65,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import sys
 import time
 import uuid
@@ -432,7 +433,31 @@ def _late_guidance_notice(payload: dict[str, Any], home: Path) -> str | None:
     session_id = payload.get("sessionId")
     if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
         return None
-    watch_path = home / ".copilot" / "session-state" / session_id / "local-guidance-watch.json"
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and home == Path.home():
+        if not os.path.isabs(override):
+            return None
+        copilot_root = Path(override)
+        cursor = copilot_root
+        while True:
+            try:
+                st = cursor.lstat()
+            except OSError:
+                st = None
+            if st is not None and (
+                stat.S_ISLNK(st.st_mode)
+                or bool(
+                    getattr(st, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                )
+            ):
+                return None
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+    else:
+        copilot_root = home / ".copilot"
+    watch_path = copilot_root / "session-state" / session_id / "local-guidance-watch.json"
     try:
         if not watch_path.is_file() or watch_path.stat().st_size > 8192:
             return None

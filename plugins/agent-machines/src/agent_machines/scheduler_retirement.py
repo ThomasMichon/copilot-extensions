@@ -1,4 +1,4 @@
-"""Explicit file, definition and activity checks; no scheduler entrypoint calls them."""
+"""Ownership, file and activity guards shared by scheduler lifecycle operations."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from .legacy_fleet_definitions import (
     historical_windows_arguments,
     windows_action_key,
 )
+from .automatic_update_ownership import read_update_ownership
 
 _Snapshot = TypeVar("_Snapshot")
 _WINDOWS_INTEGER_FIELDS = (
@@ -41,6 +42,20 @@ class CommandOutcome(Protocol):
 
 class SchedulerRunner(Protocol):
     def __call__(self, argv: list[str], *, timeout: int = 300) -> CommandOutcome: ...
+
+
+class TaskConfigWriter(Protocol):
+    def __call__(
+        self, home: Path | None, tier: str, *, installed: bool, opted_in: bool,
+        attempted_elevation: bool,
+    ) -> None: ...
+
+
+def require_registration_policy(kind: str, home: Path | None) -> None:
+    if kind == "fleet":
+        ownership = read_update_ownership(home)
+        if ownership.blocks_legacy_schedule:
+            raise RetirementRefused(ownership.detail + "; no legacy fleet registration")
 
 
 class RetirementRefused(RuntimeError):
@@ -71,12 +86,12 @@ class UnitFileSnapshot:
 
 
 @contextmanager
-def _unit_descriptor(path: Path, flags: int) -> Iterator[int]:
+def _unit_descriptor(path: Path, flags: int, *, mode: int = 0o666) -> Iterator[int]:
     flags |= (
         getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    descriptor = os.open(path, flags, 0o666)
+    descriptor = os.open(path, flags, mode)
     try:
         yield descriptor
     finally:
@@ -146,7 +161,7 @@ class LinuxUnitProof:
         flags = os.O_RDWR
         if expected.contents is None:
             flags |= os.O_CREAT | os.O_EXCL
-        with _unit_descriptor(path, flags) as descriptor:
+        with _unit_descriptor(path, flags, mode=0o600) as descriptor:
             if expected.contents is None:
                 self.mutated = True
             opened = os.fstat(descriptor)

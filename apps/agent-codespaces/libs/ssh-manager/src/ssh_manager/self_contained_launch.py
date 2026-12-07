@@ -23,10 +23,13 @@ directory.
 On Windows a proxy route needs a loopback broker owned by the process that
 launches the SSH client, so that OpenSSH never starts the proxy program itself
 (see :func:`ssh_manager.proxy.create_ssh_subprocess`). A self-contained client
-is launched by another owner that hosts no such broker, so a Windows route
-whose effective configuration selects a ``ProxyCommand`` or ``ProxyJump`` is
-refused with :class:`ProxiedRouteUnsupportedError`; an explicit
-``proxy_command="none"`` disables the profile's route and is accepted.
+is launched by another owner that hosts no such broker. Given a
+``broker_python`` interpreter, such a route launches the brokered helper
+(:mod:`ssh_manager.brokered_launch`), which owns the broker for the client's
+lifetime; without one, a Windows route whose effective configuration selects a
+``ProxyCommand`` or ``ProxyJump`` is refused with
+:class:`ProxiedRouteUnsupportedError`. An explicit ``proxy_command="none"``
+disables the profile's route and is accepted either way.
 """
 
 from __future__ import annotations
@@ -50,7 +53,7 @@ _RESOLVE_TIMEOUT_SECONDS = 15.0
 
 
 class ProxiedRouteUnsupportedError(ValueError):
-    """A Windows route needs a proxy broker that a self-contained client lacks."""
+    """A Windows route needs a proxy broker and no brokered launch was requested."""
 
 
 async def self_contained_launch(
@@ -62,6 +65,7 @@ async def self_contained_launch(
     *,
     socket_dir: str | os.PathLike[str],
     cwd: str | os.PathLike[str] | None = None,
+    broker_python: str | None = None,
 ) -> tuple[list[str], dict[str, str] | None]:
     """Final argv and env for a self-contained client, verified by ``ssh -G``.
 
@@ -81,9 +85,14 @@ async def self_contained_launch(
     directory). Raises ``ValueError`` -- without echoing configuration values
     -- when the launch cannot be prepared or verified, a declared forward
     contends for a requested port, a jump hop would multiplex over a socket in
-    ``socket_dir``, or the effective configuration is not self-contained; on
-    Windows, a route through a ``ProxyCommand`` or ``ProxyJump`` raises
-    :class:`ProxiedRouteUnsupportedError`.
+    ``socket_dir``, or the effective configuration is not self-contained.
+
+    On Windows, a route through a ``ProxyCommand`` or ``ProxyJump`` raises
+    :class:`ProxiedRouteUnsupportedError` unless ``broker_python`` names the
+    interpreter for the brokered helper; the returned command line then runs
+    that helper (:func:`~ssh_manager.brokered_launch.brokered_command`), which
+    launches the verified client behind a broker it owns. The returned
+    environment is still the one to spawn it with.
     """
     where = os.fspath(cwd) if cwd is not None else os.getcwd()
     try:
@@ -91,7 +100,7 @@ async def self_contained_launch(
         plan = plan_forwarding(host, await _resolve(argv, env, where), requested)
         argv[1:1] = [*plan.options, *(word for fwd in requested for word in fwd.split())]
         effective = await _resolve(argv, env, where)
-        _check_windows_route(host, effective)
+        brokered = _needs_broker(host, effective, broker_python)
         await _check_jump_hosts(
             host, effective, argv, env, config.host_alias, socket_dir, cwd=where,
         )
@@ -104,6 +113,12 @@ async def self_contained_launch(
             f"Cannot prepare or verify the SSH launch for {host}"
         ) from None
     check_effective_launch(host, effective, requested, plan=plan)
+    if brokered and broker_python is not None:
+        # Imported here so the helper's own ``-m`` startup never finds its
+        # module already loaded by ``ssh_manager``'s package import.
+        from .brokered_launch import brokered_command
+
+        return brokered_command(argv, config, python=broker_python), env
     return argv, env
 
 
@@ -128,16 +143,22 @@ def _set(values: Mapping[str, str], key: str) -> str | None:
     return None if value is None or value.casefold() == "none" else value
 
 
-def _check_windows_route(host: str, effective: Sequence[tuple[str, str]]) -> None:
+def _needs_broker(
+    host: str, effective: Sequence[tuple[str, str]], broker_python: str | None,
+) -> bool:
+    """Whether a Windows route needs the brokered helper; refuse without one."""
     values = _first(effective)
-    if _proxy._is_windows() and (
-        _set(values, "proxycommand") is not None or _set(values, "proxyjump") is not None
+    if not _proxy._is_windows() or (
+        _set(values, "proxycommand") is None and _set(values, "proxyjump") is None
     ):
+        return False
+    if broker_python is None:
         raise ProxiedRouteUnsupportedError(
             f"The SSH route to {host} goes through a ProxyCommand or ProxyJump; "
-            "on Windows a self-contained client cannot own the proxy broker "
-            "that route needs"
+            "on Windows a self-contained client needs a brokered launch to own "
+            "the proxy broker that route needs"
         )
+    return True
 
 
 def _config_file(argv: Sequence[str]) -> str | None:

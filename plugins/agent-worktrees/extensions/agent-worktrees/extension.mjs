@@ -23,7 +23,7 @@
 // cwd, exactly as it already does for the context-usage sidecar.
 
 import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createPythonPolicy, createResidentPreToolHook, selectResidentPreToolHooks } from "./resident-pre-tool.mjs";
@@ -138,7 +138,12 @@ function persistSubStatus() {
     if (!admitSession.current(sessionInput())) return;
     const sid = state.sessionId;
     if (!sid || (!state.lastIntent && !state.lastMessageAt)) return;
-    const dir = join(homedir(), ".copilot", "session-state", sid);
+    const rawCopilotHome = process.env.COPILOT_HOME?.trim();
+    const copilotRoot =
+      rawCopilotHome && isAbsolute(rawCopilotHome)
+        ? rawCopilotHome
+        : join(homedir(), ".copilot");
+    const dir = join(copilotRoot, "session-state", sid);
     if (!existsSync(dir)) return;
     const payload = {
       sessionId: sid,

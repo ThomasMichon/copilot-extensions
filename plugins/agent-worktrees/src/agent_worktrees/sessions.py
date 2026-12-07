@@ -318,11 +318,9 @@ def _update_activity(
 
 def _session_state_dir() -> Path:
     """Return the Copilot session-state directory."""
-    if platform.system() == "Windows":
-        home = os.environ.get("USERPROFILE", str(Path.home()))
-    else:
-        home = str(Path.home())
-    return Path(home) / ".copilot" / "session-state"
+    from . import config as cfg
+
+    return cfg.copilot_home() / "session-state"
 
 
 # Marker file Copilot CLI writes into a session-state directory when the

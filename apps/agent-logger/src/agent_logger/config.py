@@ -20,7 +20,7 @@ import copy
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from string import Formatter
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -663,6 +663,7 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
         self.repo_config_path = repo_config_path
         self.repo_root = repo_root
         self._machine_origin = _machine_origin
+        self.configuration_provenance: dict[str, Any] = {}
         _ = self.process_log_reclamation
         _ = self.sync_protection
 
@@ -677,7 +678,7 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def sync_target(self) -> str:
-        return self._data.get("sync", {}).get("target", "local")
+        return cast(str, self._data.get("sync", {}).get("target", "local"))
 
     @property
     def sync_path(self) -> Path:
@@ -694,6 +695,9 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
         configured = self._data.get("sync", {}).get("source")
         if configured:
             return Path(configured).expanduser()
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        if override and os.path.isabs(override):
+            return Path(override)
         return Path.home() / ".copilot"
 
     @property
@@ -813,7 +817,7 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def log_path_template(self) -> str:
-        return self._data.get("log", {}).get("path_template", DEFAULTS["log"]["path_template"])
+        return cast(str, self._data.get("log", {}).get("path_template", DEFAULTS["log"]["path_template"]))
 
     @property
     def log_root(self) -> Path:
@@ -824,15 +828,15 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def log_timezone(self) -> str | None:
-        return self._data.get("log", {}).get("timezone")
+        return cast("str | None", self._data.get("log", {}).get("timezone"))
 
     @property
     def voice_pack(self) -> str:
-        return self._data.get("log", {}).get("voice_pack", "none")
+        return cast(str, self._data.get("log", {}).get("voice_pack", "none"))
 
     @property
     def note_marker(self) -> str:
-        return self._data.get("log", {}).get("note_marker", DEFAULTS["log"]["note_marker"])
+        return cast(str, self._data.get("log", {}).get("note_marker", DEFAULTS["log"]["note_marker"]))
 
     @property
     def log_template(self) -> str | None:
@@ -844,23 +848,23 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
 
     @property
     def narration_style(self) -> str | None:
-        return self._data.get("log", {}).get("narration_style")
+        return cast("str | None", self._data.get("log", {}).get("narration_style"))
 
     @property
     def exemplars(self) -> str | list[str] | None:
-        return self._data.get("log", {}).get("exemplars")
+        return cast("str | list[str] | None", self._data.get("log", {}).get("exemplars"))
 
     @property
     def closing_remark(self) -> str | None:
-        return self._data.get("log", {}).get("closing_remark")
+        return cast("str | None", self._data.get("log", {}).get("closing_remark"))
 
     @property
     def machine_name(self) -> str | None:
-        return self._data.get("machine", {}).get("name")
+        return cast("str | None", self._data.get("machine", {}).get("name"))
 
     @property
     def machine_role(self) -> str | None:
-        return self._data.get("machine", {}).get("role")
+        return cast("str | None", self._data.get("machine", {}).get("role"))
 
     # -- background chronicle -------------------------------------------
 

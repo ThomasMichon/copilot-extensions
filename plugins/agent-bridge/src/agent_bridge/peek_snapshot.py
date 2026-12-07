@@ -54,6 +54,7 @@ from __future__ import annotations
 import base64
 import json
 import shlex
+from typing import Any
 
 from agent_procutil import no_window_kwargs
 
@@ -398,13 +399,13 @@ def build_peek_command(
     )
 
 
-def parse_peek_result(output: str) -> dict:
+def parse_peek_result(output: str) -> dict[str, Any]:
     """Extract the last ``RESULT_MARKER`` JSON line -> snapshot dict.
 
     Fail-safe: returns ``{"ok": False, "reason": ...}`` when no valid marker
     line is present (login-shell noise, driver crash, empty output).
     """
-    snap: dict = {"ok": False, "reason": "no PEEK_JSON marker in output"}
+    snap: dict[str, Any] = {"ok": False, "reason": "no PEEK_JSON marker in output"}
     for line in (output or "").splitlines():
         idx = line.find(RESULT_MARKER)
         if idx < 0:
@@ -424,7 +425,7 @@ def snapshot_local(
     tail_lines: int = DEFAULT_TAIL_LINES,
     recent_messages: int = DEFAULT_RECENT_MESSAGES,
     message_chars: int = DEFAULT_MESSAGE_CHARS,
-) -> dict:
+) -> dict[str, Any]:
     """Distill a **local** target's current-session transcript, in-process.
 
     Runs the exact same ``_DRIVER`` (single source of truth) via this
@@ -441,7 +442,14 @@ def snapshot_local(
         ch not in "abcdefABCDEF0123456789-._" for ch in acp_session_id
     ):
         return {"ok": False, "reason": f"implausible acp_session_id: {acp_session_id!r}"}
-    root = session_state_root or os.path.expanduser("~/.copilot/session-state")
+    if session_state_root:
+        root = session_state_root
+    else:
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        if override and os.path.isabs(override):
+            root = os.path.join(override, "session-state")
+        else:
+            root = os.path.expanduser("~/.copilot/session-state")
     session_dir = os.path.join(root, acp_session_id)
     try:
         proc = subprocess.run(
@@ -455,7 +463,7 @@ def snapshot_local(
     return parse_peek_result(proc.stdout)
 
 
-def reuse_verdict(snap: dict, *, stale_after_seconds: float = 6 * 3600) -> tuple[str, str]:
+def reuse_verdict(snap: dict[str, Any], *, stale_after_seconds: float = 6 * 3600) -> tuple[str, str]:
     """Coarse reuse-worthiness verdict from a snapshot -> ``(verdict, reason)``.
 
     verdict in {``reusable``, ``cold``, ``risky``, ``none``}. Advisory only --
@@ -466,7 +474,7 @@ def reuse_verdict(snap: dict, *, stale_after_seconds: float = 6 * 3600) -> tuple
     import time
 
     if not snap.get("ok"):
-        return "none", snap.get("reason", "no session transcript")
+        return "none", str(snap.get("reason", "no session transcript"))
     life = snap.get("lifecycle") or {}
     if life.get("resume_without_clean_shutdown"):
         return "risky", "resumed with no clean shutdown (possible stalled/wedged session)"

@@ -84,8 +84,12 @@ def find_current_session() -> tuple[str, Path]:
 
     Returns (session_id, session_dir).
     """
-    home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
-    state_root = Path(home) / ".copilot" / "session-state"
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        state_root = Path(override) / "session-state"
+    else:
+        home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+        state_root = Path(home) / ".copilot" / "session-state"
     if not state_root.is_dir():
         raise FileNotFoundError(f"No session state directory: {state_root}")
 
@@ -129,7 +133,9 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="Print all values as JSON")
     args = parser.parse_args()
 
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8", errors="replace")
 
     try:
         cfg = load_config()
@@ -146,8 +152,12 @@ def main() -> None:
     if args.session == "current":
         session_id, session_dir = find_current_session()
     else:
-        home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
-        session_dir = Path(home) / ".copilot" / "session-state" / args.session
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        if override and os.path.isabs(override):
+            session_dir = Path(override) / "session-state" / args.session
+        else:
+            home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+            session_dir = Path(home) / ".copilot" / "session-state" / args.session
         session_id = args.session
         if not session_dir.is_dir():
             print(f"Error: session directory not found: {session_dir}", file=sys.stderr)

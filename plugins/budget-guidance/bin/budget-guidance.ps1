@@ -38,7 +38,8 @@ $_plugin = 'budget-guidance'
 $_command = 'budget-guidance'
 $_module = 'budget_guidance'
 $_payloadRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$_runtimeRoot = Join-Path $env:USERPROFILE '.budget-guidance'
+$_runtimeHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }
+$_runtimeRoot = Join-Path $_runtimeHome '.budget-guidance'
 # Old providers cannot admit managed cache ownership; keep those launches read-only.
 function Select-PythonCache([string]$Python) {
     $selector = @'

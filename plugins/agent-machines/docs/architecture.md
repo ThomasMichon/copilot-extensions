@@ -100,12 +100,13 @@ layouts, unknown entries, invalid manifests, and destination collisions before
 writing. Apply rolls back completed moves if a later filesystem operation
 fails. It never guesses machine scoping from package gates.
 
-## Inert automatic-update ownership primitive
+## Automatic-update ownership primitive
 
 `agent_machines.automatic_update_ownership` provides an optional policy reader
-and an unacquired shared `zdd.cutover_lock.CutoverLock`; existing update and
-scheduler entrypoints do not use them yet. Reading a policy never enrolls,
-retires or updates anything.
+and an unacquired shared `zdd.cutover_lock.CutoverLock`. Linux fleet scheduler
+registration now refuses a policy that blocks legacy scheduling; existing
+update execution and shared-transaction wiring remain separate work.
+Reading a policy never enrolls, retires or updates anything.
 There is no dependency on an installed or running Manager.
 
 The policy is `automatic-updates.json` under `WORKTREE_MANAGER_ROOT`, or
@@ -130,7 +131,7 @@ no filesystem writes; acquisition uses ZDD's existing exclusive OS lock.
 This primitive alone neither establishes an active owner nor qualifies a
 scheduler handoff or an installed update.
 
-## Unwired historical fleet definition recognition
+## Historical fleet definition recognition
 
 `agent_machines.legacy_fleet_definitions` renders the historical direct-Manager
 fleet action, with and without the `legacy-agent-machines` automatic-trigger
@@ -142,12 +143,12 @@ marker values retain their exact case.
 
 The classifier recognizes an action, not full scheduler ownership or inactivity.
 On Linux it requires exactly one `ExecStart=` line; a matching action in a
-foreign service body is still only action recognition. Complete unit/task
-definition, active-job/process and race-safe retirement proofs remain separate
-integration work. Existing schedulers do not call this module; it registers,
-updates and removes nothing.
+foreign service body is still only action recognition. The Linux lifecycle below
+uses the complete-body recognizer alongside manager, activity and file guards.
+Windows lifecycle integration remains separate. This classifier itself
+registers, updates and removes nothing.
 
-## Unwired Linux unit-file proofs
+## Linux unit-file proofs
 
 `agent_machines.scheduler_retirement.LinuxUnitProof` captures regular unit-file
 contents and filesystem identities, including explicit absence. Capture and
@@ -164,9 +165,10 @@ mutation has begun, rather than claiming no earlier effects.
 These are stale-input checks for a caller-serialized lifecycle operation, not
 an atomic filesystem transaction or a scheduler ownership/inactivity proof.
 Callers still own exclusive lifecycle serialization, admission, recovery and
-ordinary I/O failures. No existing scheduler calls this module; importing it
-does not query systemd, remove units or change update ownership. Windows
-retirement guards remain separate integration work.
+ordinary I/O failures. The Linux lifecycle below uses these proofs; new files
+are created with mode `0600`. Importing the module does not query systemd,
+remove units or change update ownership. Windows retirement guards remain
+separate integration work.
 
 `query_unit_activity()` is an unwired, explicit read-only helper for service and
 timer activity. Its caller supplies the runner; it issues one bounded
@@ -200,9 +202,9 @@ preserving spaces and search order. Changed owner or search path refuses.
 One shared deadline includes connection, authentication, Hello, queries and
 disconnect settlement; no helper process, enumeration, unit-property read,
 `LoadUnit` or shell command is used. The caller still owns endpoint/search-root
-policy, lifecycle serialization and fresh mutation-time checks. No entrypoint
-calls this reader yet; isolated-systemd qualification, effective loaded-definition
-binding and Linux retirement admission remain separate work.
+policy, lifecycle serialization and fresh mutation-time checks. Linux scheduler
+queries now use this reader; lifecycle operations use its same-connection
+internal boundary. Isolated-systemd qualification remains separate work.
 
 `systemd_referenced_reader.read_referenced_manager_definitions()` is a separate,
 explicitly effectful API: `RefUnit` may load an initially absent or disappeared
@@ -221,10 +223,12 @@ The existing shared deadline covers the entire sequence, including cleanup;
 there is no unbounded asynchronous unref in a cancellation handler.
 References prevent garbage collection, not concurrent reload or mutation.
 The released result is not a lease, complete owned-definition recognition,
-inactivity proof or retirement admission. This API has no existing caller:
-effect authority, lifecycle serialization, complete property/file recognition,
-activity/recorded-lock checks and fresh mutation-time protection still precede
-retirement integration. It never vetoes incoming installation readiness.
+inactivity proof or retirement admission. The standalone API has no entrypoint
+caller. Its internal reader also supports retaining already addressed references
+on the lifecycle's dedicated connection, without acquiring duplicate references
+across rebuilds. The lifecycle supplies effect authority, serialization,
+definition recognition, activity checks and mutation-time protection.
+Neither API vetoes incoming installation readiness.
 Private-bus controls exercise the real transport, not native systemd semantics
 or installed-manager acceptance.
 
@@ -247,14 +251,14 @@ reference. One shared deadline includes observation, loading/references and
 disconnect settlement; no operation retries. Errors and cancellation retain
 whether a reload may already have been submitted, including cleanup failures.
 
-The API is unwired. Its caller must own the global effect and guard canonical
+The standalone API remains separate from the lifecycle's same-connection
+internal calls. Its caller must own the global effect and guard canonical
 files/search paths for the entire interval, alongside lifecycle serialization,
 activity/lock admission and fresh mutation-time protection. The result is a
 released point-in-time observation, not a lease or complete stored-definition
 binding: runtime-aware getters can remain overridden after reload. Native
-qualification and file-to-rebuilt-configuration binding remain open. No
-installation, retirement, automatic-update policy or incoming-readiness caller
-changes in this additive boundary.
+qualification remains open. The lifecycle below supplies the file binding and
+fresh effect guards; incoming-readiness callers remain unchanged.
 
 `linux_scheduler_binding.reload_and_bind_linux_definitions()` composes that
 effect with canonical file/search-scope checks for a batch of complete service/
@@ -277,20 +281,53 @@ The caller still owns global-effect authority and lifecycle/file serialization
 for the entire operation. File identity checks detect stale inputs, not an
 adversarial writer's transient ABA. Returned evidence binds newly read stored
 configuration, not old cached ownership or all runtime-aware property getters.
-Independent manager defaults, effective-property comparison, activity admission,
-native qualification and fresh mutation-time protection remain separate.
+`linux_scheduler_effective.require_effective_linux_pair()` now composes the
+complete common Unit, Service controls/execution/cgroup and Timer comparisons.
+The exact Service property set must equal the union of those projections:
+unknown or missing configuration cannot disappear between comparators.
+Expected command parts come from the existing current/historical helpers and
+must re-render the admitted command exactly; environment and working-directory
+values come from the complete admitted body, not the compared unit.
+Activity admission, native qualification and fresh mutation-time protection
+remain separate.
 The released result's `verify_files()` only rechecks files/search entries; it
 does not retain manager references or acquire a lease. Errors and cancellation
 retain whether reload may have been submitted, with no replay. This API has no
-production caller, directly edits no canonical scheduler file and never gates
-incoming readiness. Its explicit manager reload still regenerates output files.
+entrypoint caller of its own; its internal binding guard and complete comparator
+are now used by the Linux lifecycle. The released API directly edits no
+canonical scheduler file and never gates incoming readiness. Its explicit
+manager reload still regenerates output files.
 The guard boundary receives the reader's existing absolute operation deadline,
 with its cleanup reserve already excluded. Expiry after either synchronous
 pre-submission guard sends no reload and retains `reload_submitted=False`;
 expiry during the final guard discards the result with submission uncertainty
 preserved. These checks do not preempt a synchronous filesystem read itself.
 
-`systemd_unit_definition.unit_properties_match_rendered()` is a pure, unwired
+`systemd_manager_defaults.read_manager_defaults()` reads the pinned manager's
+properties on that same dedicated connection, around the rebuild interval.
+The supported version is 255 with explicit seccomp feature reporting.
+Resource limits, accounting, timeouts, output modes, OOM, timing and start-limit
+defaults come from that manager, never the unit being compared.
+`systemd_process_defaults.read_process_defaults()` pins the addressed manager's
+proc directory and checks its account, PID/start time and executable identity
+around inherited coredump, nice, I/O-priority and CPU-scheduling reads. Executable
+ELF architecture must match the manager's report. Supported executable and
+reader ABIs are 64-bit little-endian x86-64 and arm64; unsupported or unavailable
+evidence refuses. The I/O-priority syscall uses the reader's ABI and the
+addressed manager PID, not the reader process's own defaults. The user-unit
+umask comes from the pinned manager's proc status: systemd 255's `unit_init()`
+overrides the execution-context initializer with that process value, including
+PAM or `user@.service` customization. Missing, malformed or changed masks refuse
+without changing any process umask. A changed default/profile/process snapshot
+discards the rebuilt result without replaying reload. These reads are not native
+qualification or a mutation lease; production loaded retirement remains refused.
+The raw manager `TimerSlackNSec` remains part of that snapshot. For the Service
+expectation, the reader matches v255's differing getters: the manager converts
+the signed C `prctl()` result to unsigned 64-bit, while the Service clamps a
+negative result to zero. Values outside those signed-int encodings refuse
+before reload; different raw values remain changes even if both clamp to zero.
+
+`systemd_unit_definition.unit_properties_match_rendered()` is a pure
 comparison of all 99 common `Unit` properties exposed by systemd 255's `GetAll`.
 It compares canonical identity/description, fragment address, configuration and
 the supported non-instance user-unit graph: basic.target/app.slice service
@@ -321,7 +358,7 @@ not inactivity. `WatchdogUSec` reports the last-start/runtime override,
 initially infinity, not the stored watchdog setting; `NotifyAccess` also has a
 runtime override. Matching these exposed values cannot prove their stored
 directives. Missing, duplicate, extra, malformed or foreign controls refuse.
-The helper is pure and unwired. Execution-environment and cgroup contexts,
+The helper is pure. Execution-environment and cgroup contexts,
 common Unit properties, stored-definition/file/manager binding, retirement
 admission and native qualification remain open; a partial match grants no ownership or effect
 permission and cannot veto incoming installation.
@@ -335,7 +372,7 @@ explicit inputs from the addressed manager. Usage counters, effective CPU/node
 masks and cgroup path/id are typed observations, not inactivity or resource
 admission. Missing, duplicate, extra, malformed or changed configuration refuses.
 Getter matches do not prove stored fields: for example, `DelegateControllers`
-is empty whenever delegation is off. This pure, unwired comparison does not
+is empty whenever delegation is off. This pure comparison does not
 complete Service recognition, establish stored-definition/file/manager binding,
 authorize retirement or qualify native behavior. An unmatched outgoing
 registration must not veto an incoming installation.
@@ -345,18 +382,18 @@ registration must not veto an incoming installation.
 five hidden obsolete aliases. The caller supplies the canonical decoded
 working directory and environment (including historical no-PATH variants),
 the addressed user manager's 16 soft/hard resource defaults, and inherited
-umask, OOM, coredump, scheduling, timer-slack and stdio defaults. Explicit build
+profile umask, OOM, coredump, scheduling, timer-slack and stdio defaults. Explicit build
 word size and seccomp support select their build-dependent initial values.
 Other exposed execution controls must match canonical unset/default values;
 missing, duplicate, extra, malformed or changed properties refuse. It does not
 parse unit-file syntax or infer defaults from the compared unit. Getter masking
 and unexposed stored fields, such as file-backed stdio paths, mean a matching
-projection is not stored-definition/file/manager binding. The helper is pure and
-unwired: native qualification, complete recognition, inactivity and retirement
+projection is not stored-definition/file/manager binding. The helper is pure:
+native qualification, complete recognition, inactivity and retirement
 admission remain separate. A match grants no ownership or effect permission;
 an unmatched outgoing registration must not veto incoming installation.
 
-`systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
+`systemd_timer_definition.timer_properties_match_rendered()` is a pure
 comparison of the complete supported `Timer` interface against a supplied
 canonical timer rendering. It compares the target service, hourly or daily
 recurrence, persistence and timing options; the implicit accuracy must come
@@ -413,6 +450,56 @@ That proof must capture exactly the addressed service and timer, including
 their explicit absence. Unsupported tiers refuse explicitly. Refusals preserve a prior mutation as
 `RetirementPartialMutation` rather than claiming that earlier file effects
 were absent.
+
+## Linux legacy scheduler lifecycle
+
+The existing self-update and fleet-update Linux query, registration, reconcile,
+status and unregister paths now use the account's explicit `/run/user/<uid>/bus`,
+not an ambient bus address or a `systemctl` availability probe. The public CLI
+and existing snapshot fields are retained; fleet snapshots now also expose
+the self-update snapshot's `unavailable` flag. Both expose `definition_verified`
+separately: a reachable manager with a present but unread definition is not an
+inspection failure. Non-loading queries inspect canonical
+files, supported activation links and `GetUnit` presence only: loaded definitions or unavailable inspection
+remain unknown, never false absence or a claim that the cached definition
+matches. They do not read unit properties, take references or reload.
+
+Registration and retirement hold the existing updater's tier flock and one
+dedicated manager connection through admission, effects and final verification.
+Complete canonical bodies, search-root identities, supported activation links,
+manager identity/defaults and idle service/process/job state are checked at
+effect boundaries. Unsupported, foreign, shadowed, aliased or busy definitions
+are preserved. A loaded pair is rebound through an explicit **manager-wide
+reload**, including generators, before its effective properties can authorize
+changes. This is not a read-only probe, a manager restart, or proof of its old
+cached ownership.
+An idle pair's typed reload hint may be true before that admitted rebuild, but
+must clear afterward. This permits explicit recovery after interrupted writes
+without treating the hint as ownership or inactivity evidence.
+
+After a completed owned rebuild, unrelated dependency directories beneath the
+already admitted generator roots may be recreated. Their identities are
+refreshed only in that window; canonical activation links, stable dependency
+parents and relevant alias checks remain pinned.
+
+Only the selected timer is stopped or started, using job mode `fail` and an
+observed successful job completion; the service is never stopped. File and
+supported `timers.target.wants` link mutations are narrow, descriptor/identity
+checked and followed by a rebuild. Registration retains references across
+rebuilds until verified timer activation; retirement observes final non-loading
+absence or inactive not-found objects without loading deleted names. Disconnect
+settles connection-owned references/subscriptions. Errors and cancellation retain
+possible prior effects, and operations never replay an unknown mutation.
+Registration creates the activation link before its final rebuild, so that
+the manager loads the enabled relationship as well as the unit bodies.
+Absent/refused account-bus connections skip both registration and retirement
+without deleting files or recording success; other transport failures remain errors.
+
+These are explicit legacy scheduler operations, not automatic-owner enrollment,
+an installed runtime update, or an incoming-installation readiness gate.
+Private manager fixtures and transport controls do not establish native systemd
+qualification. Windows scheduler bodies and fleet command rendering are
+unchanged by this integration.
 
 `windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
 snapshot shape that includes task path, principal identity/run level,

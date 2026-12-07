@@ -242,6 +242,16 @@ specifically when reviewing a pull request, not a replacement for them.
   with `alwaysApply: false` or only `globs` (it stays disabled until a user
   enables it), Markdown links in the body, a non-`.mdc` file expected to load,
   or a rename that silently changes the `<plugin>:<stem>` id.
+- **No same-PR hash pins.** Apply CONTRIBUTING.md's "No same-PR hash pins
+  (repository invariant)". Flag a change that introduces, or newly extends, a
+  check requiring contributors to commit hashes of files in the PR's own tree
+  (source digests in manifests, digest headers, fixture or footprint pins).
+  Suggest binding to commit SHAs with `git diff`/Git object IDs, or recording
+  hashes from a post-merge workflow whose mismatch only triggers a refresh.
+  Updating an entry that an exception tracked in
+  `efforts/active/conflict-free-submissions/README.md` already requires is not
+  a violation; external-input digests, CI-output digests and Git object IDs
+  are allowed.
 - **Unattended Windows validation.** Require the focused automated launch,
   result, deadline and cleanup controls described in CONTRIBUTING.md.
   Desktop/window/focus observation is opportunistic on an already active console
