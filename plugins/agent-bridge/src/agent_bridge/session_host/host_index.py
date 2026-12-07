@@ -226,12 +226,25 @@ class HostIndex:
         undecodable: dict[str, Any] = {}
         for sid, rec in raw.get("hosts", {}).items():
             try:
-                records[sid] = HostRecord(**rec)
+                record = HostRecord(**rec)
             except TypeError:
-                # Not a launch this build can read -- never "absent": the row
-                # survives flushes and holds its session's fence closed.
+                record = None
+            if record is None or record.session_id != sid:
+                # Not a launch this build can read, or one filed under another
+                # session's key -- never "absent" and never re-keyed by its
+                # embedded id: the raw row survives flushes and holds its
+                # session's fence closed.
                 undecodable[sid] = rec
+                continue
+            records[sid] = record
         self._records, self._undecodable = records, undecodable
+
+    def _unreadable(self, session_id: str) -> bool:
+        """Whether an undecodable row is filed under, or names, ``session_id``."""
+        return session_id in self._undecodable or any(
+            isinstance(row, dict) and row.get("session_id") == session_id
+            for row in self._undecodable.values()
+        )
 
     def _flush(self, records: dict[str, HostRecord] | None = None) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -393,7 +406,8 @@ class HostIndex:
         under the lock, so it must not await or re-enter this index. Every
         failure raises :class:`HostIndexFenceError` with nothing changed and
         ``apply`` not run. A missing index in an existing root, an unexpected
-        envelope or a row for the session that cannot be decoded is a ``read``
+        envelope or a row for the session that cannot be decoded (including
+        one filed under, or naming, another session's key) is a ``read``
         failure, never an absent launch -- except when provisioning a
         session's first launch (``expected`` None with a ``replacement``),
         which may create the file. An absent root proves no launch: a fence
@@ -440,7 +454,7 @@ class HostIndex:
                 self._load_or_raise(require_envelope=True)
         except (OSError, ValueError, AttributeError, TypeError):
             raise HostIndexFenceError("read") from None
-        if session_id in self._undecodable:
+        if self._unreadable(session_id):
             raise HostIndexFenceError("read")
         current = self._records.get(session_id)
         same = launch_identity(current) == launch_identity(expected)
@@ -676,16 +690,17 @@ class HostIndex:
         Under the cross-process lock, re-read the durable records and return
         the session's indexed launch (``None``: provably none). A missing
         index in an existing root, an unexpected envelope or an undecodable
-        row for the session raises :class:`HostIndexFenceError` (``read``)
-        instead of looking absent, so a relaunch never spawns beside -- and
-        later overwrites -- a launch this build cannot read. An absent root
+        row for the session (including a key/ID mismatch naming it) raises
+        :class:`HostIndexFenceError` (``read``) instead of looking absent, so
+        a relaunch never spawns beside -- and later overwrites -- a launch
+        this build cannot read. An absent root
         proves no launch (every writer creates the root and its index
         together) and is read without creating anything, unless this process
         still holds the session's launch: that storage was lost, so it is a
         ``read`` failure too. Refreshes the cache :meth:`get` reads.
         """
         if not self._path.parent.exists():
-            if session_id in self._records or session_id in self._undecodable:
+            if session_id in self._records or self._unreadable(session_id):
                 raise HostIndexFenceError("read")
             return None
         with ExitStack() as stack:
@@ -697,7 +712,7 @@ class HostIndex:
                 self._load_or_raise(require_envelope=True)
             except (OSError, ValueError, AttributeError, TypeError):
                 raise HostIndexFenceError("read") from None
-            if session_id in self._undecodable:
+            if self._unreadable(session_id):
                 raise HostIndexFenceError("read")
             return self._records.get(session_id)
 

@@ -12,6 +12,7 @@ newer fields, zero-port recovered records) keep working unchanged.
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -108,3 +109,40 @@ def test_legacy_and_zero_port_rows_still_decode_and_fence(tmp_path: Path) -> Non
     fresh = HostIndex(path)
     assert fresh.get("zero") is None
     assert fresh.get("old") == old
+
+
+def _index_with_mismatched_key(tmp_path: Path) -> tuple[HostIndex, dict[str, Any]]:
+    path = tmp_path / "hosts.json"
+    HostIndex(path).register(HostRecord(session_id="s3", port=6000, host_pid=60, child_pid=61))
+    raw = json.loads(path.read_text())
+    row = asdict(HostRecord(session_id="s2", port=5555, host_pid=10, child_pid=11, nonce="b"))
+    raw["hosts"]["s1"] = row
+    path.write_text(json.dumps(raw))
+    return HostIndex(path), row
+
+
+@pytest.mark.parametrize("session_id", ["s1", "s2"])
+def test_a_row_filed_under_another_sessions_key_is_unknown_to_both(
+    tmp_path: Path, session_id: str,
+) -> None:
+    """4821219798: ``hosts["s1"]`` naming ``s2`` is neither s1's launch nor s2's.
+
+    The key and the embedded id disagree, so the row is never re-keyed or
+    trusted: both sessions' admissions and fences fail closed as ``read``,
+    and the raw row survives another session's flush.
+    """
+    index, row = _index_with_mismatched_key(tmp_path)
+    assert index.get("s1") is None and index.get("s2") is None
+    with pytest.raises(HostIndexFenceError) as admitted:
+        index.admit(session_id)
+    assert admitted.value.reason == "read"
+    applied: list[str] = []
+    with pytest.raises(HostIndexFenceError) as fenced:
+        index.fenced_launch(
+            session_id, None, retire=True, allow_absent=True,
+            apply=lambda: applied.append("x"),
+        )
+    assert fenced.value.reason == "read" and applied == []
+    index.register(HostRecord(session_id="s4", port=6100, host_pid=62, child_pid=63))
+    assert _stored_row(index._path, "s1") == row
+    assert _stored_row(index._path, "s2") is None

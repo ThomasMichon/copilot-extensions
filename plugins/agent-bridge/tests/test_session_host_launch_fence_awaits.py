@@ -36,7 +36,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1420,6 +1420,46 @@ async def test_a_cancelled_reap_holds_the_launch_lock_until_its_worker_finishes(
     assert HostIndex(session_manager._host_index._path).get("s1") is None
 
 
+@pytest.mark.asyncio
+async def test_a_shutdown_cancelling_every_task_still_waits_for_the_reap_worker(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4820429128: shutdown cancels the owner and every other Task at once.
+
+    ``asyncio.run`` cancels all pending Tasks together. Were the worker a
+    Task, its cancellation would read as finished while its thread could
+    still signal and commit, and the owner would free the launch lock early.
+    """
+    session, old, _fire, _calls = _setup(
+        session_manager, monkeypatch, "superseded", "local", target=_local(),
+    )
+    entered, proceed = threading.Event(), threading.Event()
+
+    def kill_pinned(_pins: object) -> bool:
+        entered.set()
+        return proceed.wait(timeout=5)
+
+    async def operation() -> None:
+        async with launch_lock_scope(session):
+            await session_manager._reap_launch(old, "test")
+
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", kill_pinned)
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(operation())
+    assert await asyncio.to_thread(entered.wait, 5)
+    for pending in asyncio.all_tasks() - before:
+        pending.cancel()
+    await asyncio.sleep(0.05)
+    try:
+        assert not task.done() and session._lifecycle_lock.locked()
+    finally:
+        proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not session._lifecycle_lock.locked()
+    assert HostIndex(session_manager._host_index._path).get("s1") is None
+
+
 # -- (e) durable intent before signalling -------------------------------------------
 
 
@@ -1630,18 +1670,19 @@ async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
     ("stored", "path"),
     [
         ("undecodable", "reattach"), ("undecodable", "no-acp"), ("undecodable", "cold"),
-        ("retiring", "no-acp"), ("retiring", "cold"),
+        ("mismatched", "reattach"), ("retiring", "no-acp"), ("retiring", "cold"),
     ],
 )
 async def test_resume_admits_the_stored_launch_before_any_respawn(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     stored: str, path: str,
 ) -> None:
-    """4820355400 / 4820355425: every resume path reads the index strictly first.
+    """4820355400 / 4820355425 / 4821219798: every resume reads the index strictly first.
 
-    An undecodable row (written by a newer bridge) is unknown storage, not an
-    absent launch, and a ``retiring`` row is a committed reap whose Host may
-    still run. Whether the resume would reattach, recreate a session that
+    An undecodable row (written by a newer bridge) or one filed under this
+    session's key that names another session is unknown storage, not an
+    absent launch or that other session's Host, and a ``retiring`` row is a
+    committed reap whose Host may still run. Whether the resume would reattach, recreate a session that
     never recorded an ACP id, or skip reattach for a cold relaunch, it
     reports pending instead of spawning a second child beside the launch.
     """
@@ -1655,9 +1696,10 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
     respawn = AsyncMock(side_effect=AssertionError("resume must not respawn beside a stored launch"))
     monkeypatch.setattr("agent_bridge.session_manager.spawn", respawn)
     monkeypatch.setattr(manager, "_connect_via_session_host", respawn)
-    if stored == "undecodable":
+    row = dict(_MALFORMED) if stored == "undecodable" else {**asdict(old), "session_id": "s2"}
+    if stored != "retiring":
         raw = json.loads(manager._host_index._path.read_text())
-        raw["hosts"]["s1"] = dict(_MALFORMED)
+        raw["hosts"]["s1"] = row
         manager._host_index._path.write_text(json.dumps(raw))
         manager._host_index.refresh()
     else:
@@ -1677,9 +1719,9 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
     with pytest.raises(LaunchFencePendingError) as raised:
         await manager.resume_session("s1", allow_recreate=path == "no-acp")
     respawn.assert_not_awaited()
-    if stored == "undecodable":
+    if stored != "retiring":
         assert raised.value.reason == "read"
-        _assert_raw_row(manager, _MALFORMED)
+        _assert_raw_row(manager, row)
     else:
         assert (raised.value.reason, raised.value.signalled) == ("exit", True)
         kept = HostIndex(manager._host_index._path).get("s1")
@@ -1703,6 +1745,66 @@ def _resume_rig(manager: Any, monkeypatch: pytest.MonkeyPatch, root: Path) -> No
     respawn = AsyncMock(side_effect=_Respawned())
     monkeypatch.setattr("agent_bridge.session_manager.spawn", respawn)
     monkeypatch.setattr(manager, "_connect_via_session_host", respawn)
+
+
+@pytest.mark.asyncio
+async def test_a_local_recovery_hold_clears_with_its_successful_retirement(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """4820429169: startup refusal, then a successful retry, then a resume.
+
+    A pending local reattach at startup holds the session's recovery as
+    inconclusive. Once a later fenced retirement proves that launch gone,
+    remote recovery has nothing to inspect that could clear the hold, so the
+    retirement itself must clear it or every resume pends forever.
+    """
+    manager = session_manager
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session, old, _fire, _calls = _setup(
+        manager, monkeypatch, "superseded", "local", target=target,
+    )
+    old = replace(old, created_at=time.time())
+    manager._host_index.register(old)
+    session.status = SessionStatus.STOPPED
+    session.event_log = MagicMock()
+    manager._db.update_session_acp_id("s1", "acp-1")
+    refused = AsyncMock(side_effect=LaunchFencePendingError("s1", "exit", signalled=True))
+    with pytest.MonkeyPatch.context() as startup:
+        startup.setattr(manager, "_recover_remote_host_records", AsyncMock(return_value=0))
+        startup.setattr(manager, "_rec_host_alive", lambda _rec: True)
+        startup.setattr(manager, "_rec_child_alive", lambda _rec: True)
+        startup.setattr(manager, "_claim_host_record", lambda _rec: True)
+        startup.setattr(manager, "_reattach_one", refused)
+        assert await manager.reattach_session_hosts(
+            remote_recovery_timeout=5.0, recover_cold=False,
+        ) == 0
+    refused.assert_awaited_once()
+    assert "s1" in manager._remote_recovery_inconclusive
+    session = manager._sessions["s1"]
+    session.target = target  # the startup merge refreshed the stored placeholder cwd
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins: True)
+    async with launch_lock_scope(session):
+        await manager._reap_launch(manager._host_index.get("s1"), "retry")
+    assert HostIndex(manager._host_index._path).get("s1") is None
+    respawn = AsyncMock(side_effect=_Respawned())
+    monkeypatch.setattr("agent_bridge.session_manager.spawn", respawn)
+    monkeypatch.setattr(manager, "_connect_via_session_host", respawn)
+    with pytest.raises(_Respawned):
+        await manager.resume_session("s1")
+
+
+@pytest.mark.asyncio
+async def test_no_recovery_hold_is_set_for_an_already_retired_local_launch(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late hold on a retired local launch would outlive the launch it names."""
+    manager = session_manager
+    _session_obj, old, _fire, _calls = _setup(
+        manager, monkeypatch, "superseded", "local", target=_local(),
+    )
+    manager._fence_launch("s1", old, retire=True)
+    assert manager._hold_inspected(old, discard_skipped=False, allow_absent=True) is False
+    assert "s1" not in manager._remote_recovery_inconclusive
 
 
 def test_a_strict_read_of_an_absent_root_creates_no_storage(tmp_path: Path) -> None:

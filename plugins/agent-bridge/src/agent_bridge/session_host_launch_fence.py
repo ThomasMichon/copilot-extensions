@@ -45,9 +45,11 @@ makes that interleaving impossible:
    runs them in a worker thread through :meth:`_reap_launch` while it keeps
    holding the session's launch lock, so other sessions' work continues on
    the event loop; a cancelled operation keeps the lock until that worker
-   finishes. A background pass (the startup reattach pass and the stranded-
-   host sweep) instead reaps synchronously on the loop, so its busy-lock
-   sample and its reap have no await between them.
+   finishes. The worker is a bare executor future, not a Task, so a shutdown
+   that cancels every Task cannot report it finished early. A background
+   pass (the startup reattach pass and the stranded-host sweep) instead
+   reaps synchronously on the loop, so its busy-lock sample and its reap
+   have no await between them.
 5. **Durable intent before irreversible effects.** A local reap first commits
    a ``retiring`` marker on the record -- or, for a record already marked,
    re-admits that decision against the fresh index -- then signals, and
@@ -63,7 +65,8 @@ makes that interleaving impossible:
    once the far side confirms exit, under the session lock, and only while
    the session object, its lock's acquisition count and its launch-pending
    marker show no operation since the retirement could have taken those
-   targets).
+   targets). The same admitted retirement of a local launch clears the
+   session's recovery holds, which no remote recovery could clear.
 
 Anything that cannot complete the fence raises
 :class:`LaunchFencePendingError`, which never adopts the launch indexed now and
@@ -74,6 +77,8 @@ detached under the fence (an in-memory swap) and stopped after it.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import time
 from collections.abc import Callable
 from dataclasses import is_dataclass, replace
@@ -209,10 +214,15 @@ class _SessionHostLaunchFenceMixin:
         ``allow_absent`` an already-retired launch is admitted too. ``apply``
         runs under the index lock, so it must be synchronous, must not
         re-enter the index and must only detach handles, never stop them.
-        Raises :class:`LaunchFencePendingError` with nothing changed when the
-        fence cannot be completed.
+        An admitted retirement of a local launch also clears the session's
+        recovery holds: that launch has exited, and remote recovery has
+        nothing to inspect that could ever clear them. Raises
+        :class:`LaunchFencePendingError` with nothing changed when the fence
+        cannot be completed.
         """
         self = cast("SessionManager", self)
+        if retire and expected is not None and getattr(expected, "boundary", "local") == "local":
+            apply = self._clearing_local_holds(session_id, apply)
         index = self._host_index
         if index is None:
             if apply is not None:
@@ -231,6 +241,18 @@ class _SessionHostLaunchFenceMixin:
             )
         except HostIndexFenceError as exc:
             raise LaunchFencePendingError(session_id, exc.reason) from None
+
+    def _clearing_local_holds(self, session_id: str, apply: Apply | None) -> Apply:
+        """``apply``, then drop the recovery holds of a retired local launch."""
+        self = cast("SessionManager", self)
+
+        def settle() -> None:
+            if apply is not None:
+                apply()
+            self._remote_recovery_inconclusive.discard(session_id)
+            self._remote_recovery_skipped.discard(session_id)
+
+        return settle
 
     def _hold_if_current(
         self, session_id: str, inspected: Any, mark: Apply, *, allow_absent: bool = False,
@@ -258,9 +280,14 @@ class _SessionHostLaunchFenceMixin:
         self, inspected: Any, session_id: str | None = None, *,
         discard_skipped: bool = True, allow_absent: bool = False,
     ) -> bool:
-        """Hold the inspected launch's recovery as inconclusive (fenced, see above)."""
+        """Hold the inspected launch's recovery as inconclusive (fenced, see above).
+
+        A retired local launch has exited, so ``allow_absent`` holds only a
+        remote launch: no recovery could ever clear a local launch's hold.
+        """
         self = cast("SessionManager", self)
         sid = session_id if session_id is not None else inspected.session_id
+        allow_absent = allow_absent and getattr(inspected, "boundary", "local") != "local"
 
         def mark() -> None:
             if discard_skipped:
@@ -382,12 +409,22 @@ class _SessionHostLaunchFenceMixin:
         stays held. Cancellation does not cut that short: the worker is
         awaited to completion, so the lock is never released while it may
         still signal or commit, and only then is the cancellation re-raised.
+        The worker is a bare executor future rather than a Task, so even a
+        shutdown that cancels every Task (``asyncio.run``) cannot mark it
+        finished while its thread still runs.
         A remote reap only commits and schedules loop work, so it runs inline.
         """
         if getattr(rec, "boundary", "local") != "local":
             self._reap_host_record(rec, reason)
             return
-        work = asyncio.ensure_future(asyncio.to_thread(self._reap_host_record, rec, reason))
+        # A bare executor future, never a Task: shutdown cancels every Task,
+        # and a cancelled wrapper reads as done while its thread can still
+        # signal and commit. Nothing cancels this future; it completes only
+        # when the thread returns.
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(None, functools.partial(
+            contextvars.copy_context().run, self._reap_host_record, rec, reason,
+        ))
         interrupted = False
         while not work.done():
             try:

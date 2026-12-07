@@ -1303,7 +1303,9 @@ with five rules:
    the record the operation captured before its first await.
 3. **Fail closed on absence.** A missing index file in an existing host root,
    an unexpected envelope or an undecodable row for the session is unknown,
-   never "no launch". Only provisioning a first launch may create the index.
+   never "no launch". A row whose embedded session id differs from its key is
+   undecodable for both sessions: it is never re-keyed or trusted by either.
+   Only provisioning a first launch may create the index.
    An absent root is the one proof of "no launch", because every writer
    creates the root and its index together: a strict read reports it empty
    without creating anything, and a fence expecting no launch seeds it as its
@@ -1327,9 +1329,11 @@ with five rules:
    exited. The signal and exit wait (up to 0.5 s) of a launch-bound operation
    (end, idle stop, resume, a dead child's settle) run in a worker thread while
    the operation keeps the session lock, so they block only that session; a
-   cancelled operation keeps the lock until the worker finishes. A background
-   pass's reap waits on the event loop instead (at most 0.5 s, typically one
-   20 ms poll), so its busy check stays atomic with the reap.
+   cancelled operation keeps the lock until the worker finishes. The worker is
+   a bare executor future, not a Task, so a shutdown that cancels every Task
+   (`asyncio.run`) cannot make it look finished while its thread still runs.
+   A background pass's reap waits on the event loop instead (at most 0.5 s,
+   typically one 20 ms poll), so its busy check stays atomic with the reap.
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
    session id alone. A background far-side reap settles them after confirmed
@@ -1346,10 +1350,12 @@ with five rules:
    sweep and startup recovery finish an interrupted retirement before anything
    else; resume (with or without an ACP session id, recreation included)
    never reattaches to or respawns beside a `retiring` record, and stays
-   pending while its exit is unproven. A failure before
-   signalling changes nothing; a failure after it, or an exit that cannot be
-   proven, is reported as signalled, and the marked record keeps the cleanup
-   obligation for the next recovery pass.
+   pending while its exit is unproven. The admitted retirement of a local
+   launch also clears its session's recovery holds, which no remote recovery
+   could ever clear, and a retired local launch is never held afresh. A
+   failure before signalling changes nothing; a failure after it, or an exit
+   that cannot be proven, is reported as signalled, and the marked record
+   keeps the cleanup obligation for the next recovery pass.
 
 A lock timeout, an unreadable index, a failed flush or a different launch raises
 `LaunchFencePendingError` (a `RemoteHostRecoveryPendingError`). The session, its
