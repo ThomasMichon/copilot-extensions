@@ -165,9 +165,7 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
             if set(program) != {"root", "import_roots"} or not isinstance(program["root"], str):
                 raise TypecheckError("Invalid independent program fields")
             directory = _relative(program["root"])
-            program_imports = tuple(_relative(path) for path in _strings(
-                program["import_roots"], "program import_roots",
-            ))
+            program_imports = tuple(_relative(path) for path in _strings(program["import_roots"], "program import_roots"))
             for path in (directory, *program_imports):
                 _import_directory(root, path, declared=True)
             if any(path != directory and not path.startswith(directory + "/") for path in program_imports):
@@ -188,9 +186,10 @@ def load_projects(root: Path = ROOT) -> tuple[Project, ...]:
 
 
 def _import_directory(root: Path, relative: str, *, declared: bool = False) -> Path:
-    from tools.promotion_release_scope import omits
-    if declared and not os.path.lexists(root / relative) and omits(root, relative):
-        return root / relative  # a promoted tree omits release-excluded Dev-only roots; checked projects revalidate
+    if declared and not os.path.lexists(root / relative):
+        from tools.promotion_release_scope import omits  # lazy: copied checker closures may omit it
+        if omits(root, relative):
+            return root / relative  # a promoted tree omits release-excluded Dev-only roots; checked projects revalidate
     _import_identity(root, directory=True)
     directory = root
     for part in _relative(relative).split("/"):
