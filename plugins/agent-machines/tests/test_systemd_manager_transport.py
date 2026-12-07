@@ -104,7 +104,9 @@ def test_cancelled_library_connect_closes_its_created_socket(
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("outcome", ["success", "denied", "cancel"])
+@pytest.mark.parametrize("outcome", [
+    "success", "denied", "cancel", "cleanup-error", "cleanup-timeout",
+])
 def test_referenced_read_on_a_fixture_bus_releases_its_connection(
     monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -114,6 +116,7 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
     daemon_binary = shutil.which("dbus-daemon")
     if daemon_binary is None:
         pytest.skip("private D-Bus fixture requires dbus-daemon")
+    processes: list[asyncio.subprocess.Process] = []
 
     async def exercise() -> None:
         address = "unix:abstract=ce-referenced-reader-" + uuid4().hex
@@ -122,6 +125,7 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
             "--address=" + address, "--print-address=1",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
+        processes.append(daemon)
         service: MessageBus | None = None
         operation: asyncio.Task[referenced.ReferencedManagerObservation] | None = None
         calls: list[Message] = []
@@ -214,17 +218,44 @@ def test_referenced_read_on_a_fixture_bus_releases_its_connection(
             assert reply is not None and reply.body == [False]
             assert [c.body for c in calls if c.member == "RefUnit"] == [[name] for name in names]
         finally:
-            if operation is not None and not operation.done():
-                operation.cancel()
-                await asyncio.gather(operation, return_exceptions=True)
-            if service is not None:
-                service.disconnect()
-                await asyncio.wait_for(
-                    cast(Callable[[], Awaitable[None]], service.wait_for_disconnect)(), 1.0,
-                )
-            if daemon.returncode is None:
-                daemon.terminate()
-            await asyncio.wait_for(daemon.communicate(), 2.0)
-            assert daemon.returncode is not None
+            try:
+                try:
+                    if operation is not None and not operation.done():
+                        operation.cancel()
+                        await asyncio.gather(operation, return_exceptions=True)
+                finally:
+                    if service is not None:
+                        service.disconnect()
+                        wait_for_disconnect = cast(
+                            Callable[[], Awaitable[None]], service.wait_for_disconnect,
+                        )
 
-    asyncio.run(exercise())
+                        async def settle_service() -> None:
+                            if outcome == "cleanup-error":
+                                raise OSError("Fixture disconnect wait failed")
+                            if outcome == "cleanup-timeout":
+                                await asyncio.Event().wait()
+                            await wait_for_disconnect()
+
+                        await asyncio.wait_for(settle_service(), 1.0)
+            finally:
+                if daemon.returncode is None:
+                    daemon.terminate()
+                await asyncio.wait_for(daemon.communicate(), 2.0)
+                assert daemon.returncode is not None
+
+    async def control() -> None:
+        try:
+            if outcome in {"cleanup-error", "cleanup-timeout"}:
+                with pytest.raises(OSError if outcome == "cleanup-error" else TimeoutError):
+                    await exercise()
+            else:
+                await exercise()
+            assert processes and all(process.returncode is not None for process in processes)
+        finally:
+            for process in processes:
+                if process.returncode is None:
+                    process.terminate()
+                    await asyncio.wait_for(process.communicate(), 2.0)
+
+    asyncio.run(control())
