@@ -33,7 +33,16 @@ UNIT_GATE_NAME = (
 )
 UNIT_COMMAND = (
     'python tools/ci_pr_unit_reuse.py --source-sha "$GITHUB_SHA" '
-    '--output-dir "$RUNNER_TEMP/promotion-unit-evidence"'
+    '--output-dir "$RUNNER_TEMP/promotion-unit-evidence" '
+    '--main-controller "$RUNNER_TEMP/main-release-controller.yml"'
+)
+MAIN_CONTROLLER_STEP = "Read Main's active release controller"
+MAIN_CONTROLLER_COMMAND = (
+    # A separate shallow repository keeps the checked-out history unchanged.
+    'git init -q "$RUNNER_TEMP/main-controller"\n'
+    'git -C "$RUNNER_TEMP/main-controller" fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" main\n'
+    'git -C "$RUNNER_TEMP/main-controller" show FETCH_HEAD:.github/workflows/validate-and-promote.yml'
+    ' > "$RUNNER_TEMP/main-release-controller.yml"\n'
 )
 UNIT_UPLOAD_CONDITION = "steps.units.outputs.mode == 'executed'"
 CODE_CONDITION = "steps.code-impact.outputs.run == 'true'"
@@ -652,6 +661,18 @@ def _validate_ci(path: Path) -> list[str]:
                 or unit_steps.index(impact[0]) >= unit_steps.index(runner[0])
             ):
                 errors.append("unit-only CI must execute the exact admitted packet once")
+            controller = [
+                step for step in unit_steps if isinstance(step, dict)
+                and step.get("name") == MAIN_CONTROLLER_STEP
+                and step.get("run") == MAIN_CONTROLLER_COMMAND
+                and step.get("if") == UNIT_CONDITION
+                and not any(key in step for key in ("continue-on-error", "env"))
+            ]
+            if (
+                len(controller) != 1 or len(runner) != 1
+                or unit_steps.index(controller[0]) >= unit_steps.index(runner[0])
+            ):
+                errors.append("units must read Main's active release controller before qualifying its helpers")
             uploads = [
                 step for step in unit_steps if isinstance(step, dict)
                 and step.get("name") == "Upload freshly executed PR unit evidence"

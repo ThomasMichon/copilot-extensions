@@ -8,7 +8,6 @@ from typing import Any, cast
 import pytest
 
 from _promotion_workflow_test_support import source_workflow
-from promotion_unit_contract import admit_manifest, decode_json
 from test_run_standalone_tests import SCRIPT, runner
 from test_run_standalone_tests import runner_scratch as runner_scratch
 
@@ -391,12 +390,11 @@ def test_dispatch_fingerprint_lane_is_unfiltered_and_outside_actor_free_inventor
     assert "if" not in step and not step.get("continue-on-error")
     for settings in (workflow, job, step):
         assert "PYTEST_ADDOPTS" not in settings.get("env", {})
-    manifest = admit_manifest(decode_json(
-        (root / "tools/promotion-unit-manifest.json").read_text(encoding="utf-8"),
-    ))
-    source = "plugins/agent-dispatch/" + target
-    assert source not in manifest["sources"]
-    assert all(node.split("::", 1)[0] != source for node in manifest["nodes"])
+    # The native fingerprint test stays outside the in-process unit packet.
+    assert not any(
+        "test_installer_input_fingerprint" in path.read_text(encoding="utf-8")
+        for path in (root / "tools/promotion_unit_tests").glob("*.py")
+    )
 
 
 def test_chat_native_lanes_are_explicit_complete_and_bound_to_the_selected_python() -> None:

@@ -17,12 +17,14 @@ def _repo(root: Path, readme: str) -> None:
     (root / "tools/promotion-release-scope.json").write_text(json.dumps({
         "schema": "copilot-extensions.promotion-release-scope/v1",
         "release_roots": ["README.md", "docs", "tools"],
-        "excluded": {"docs/notes": "Dev only.", "efforts": "Dev only."},
+        "excluded": {
+            "docs/notes": "Dev only.", "efforts": "Dev only.",
+            "tools/promotion_unit_tests/test_private.py": "Dev only.",
+        },
     }), encoding="utf-8")
-    (root / "tools/promotion-unit-manifest.json").write_text(json.dumps({
-        "sources": ["tools/a.py"], "coverage_targets": ["docs/notes/b.py"],
-        "node_groups": [["tools/test_a.py", []]],
-    }), encoding="utf-8")
+    (root / "tools/promotion_unit_tests").mkdir()
+    for name in ("test_a.py", "test_private.py"):
+        (root / "tools/promotion_unit_tests" / name).write_text("", encoding="utf-8")
     (root / "README.md").write_text(readme, encoding="utf-8")
 
 
@@ -32,7 +34,7 @@ def test_reports_unclassified_entries_unreleased_sources_and_links(tmp_path: Pat
     found = guard.problems(tmp_path, ["README.md", "efforts/plan.md", "new/x"], ("README.md",))
     assert found == [
         "unclassified top-level entry: new",
-        "promotion unit source is not released to Main: docs/notes/b.py",
+        "promotion unit source is not released to Main: tools/promotion_unit_tests/test_private.py",
         "README.md links into a path Main does not release; use its Dev URL: docs/notes/plan.md",
         "README.md links into a path Main does not release; use its Dev URL: efforts/plan.md#plan",
     ]
@@ -40,7 +42,5 @@ def test_reports_unclassified_entries_unreleased_sources_and_links(tmp_path: Pat
 
 def test_a_classified_tree_passes(tmp_path: Path) -> None:
     _repo(tmp_path, "[guide](docs/guide.md)\n")
-    manifest = tmp_path / "tools/promotion-unit-manifest.json"
-    manifest.write_text(json.dumps({"sources": [], "coverage_targets": [], "node_groups": []}),
-                        encoding="utf-8")
+    (tmp_path / "tools/promotion_unit_tests/test_private.py").unlink()
     assert guard.problems(tmp_path, ["README.md", "efforts/x", "tools/y"], ("README.md",)) == []

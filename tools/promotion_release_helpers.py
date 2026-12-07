@@ -226,9 +226,12 @@ def _decision_lines(path: Path) -> set[int]:
 
 def verify_helper_coverage(
     root: Path, manifest: dict[str, Any], coverage: dict[str, Any], *, development_root: Path | None = None,
+    controllers: tuple[str, ...] = (),
 ) -> None:
     """An import-only observation is not a test of a helper's decision rules."""
-    decisions = verify_helper_contract(root, manifest, development_root=development_root)
+    decisions = verify_helper_contract(
+        root, manifest, development_root=development_root, controllers=controllers,
+    )
     required = {
         f"{node}|call" for node in manifest["nodes"]
     }

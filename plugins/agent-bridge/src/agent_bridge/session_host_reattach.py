@@ -27,6 +27,7 @@ class _SessionHostReattachMixin:
         self = cast("SessionManager", self)
         from . import session_manager as core
         from .session_manager import log
+        from .hosted_transport_prepare import child_exit_handler
         from .session_host.acp_adapter import open_acp_streams
         from agent_remote_driver.session_host.client import SessionHostClient
         from .session_host.endpoints import CredentialRelayReadinessError
@@ -112,7 +113,11 @@ class _SessionHostReattachMixin:
             if permission_held(self._db, session.target):
                 client.auto_approve = False
             streams.on_transport_lost = client.mark_transport_lost
-            streams.on_child_exit = client.mark_host_child_exited
+            # A hosted transport's record names its child's stderr log.
+            on_child_exit = child_exit_handler(
+                client, (getattr(rec, "extra", {}) or {}).get("stderr_log"), _on_acp_event,
+            )
+            streams.on_child_exit = on_child_exit
             setattr(client, "session_host_client", sock)
             await asyncio.wait_for(
                 client.start_streams(
@@ -120,7 +125,7 @@ class _SessionHostReattachMixin:
                 ), timeout=self._timeouts.session_start,
             )
             if streams.child_exit_code is not None:
-                client.mark_host_child_exited(streams.child_exit_code)
+                on_child_exit(streams.child_exit_code)
                 await _close_partial_reattach()
                 if retained_check is None:
                     await _settle_dead_child(streams.child_exit_code)
@@ -182,11 +187,29 @@ class _SessionHostReattachMixin:
         A replacement indexed meanwhile (by this or another bridge) keeps its
         record, handles and target locks; only the handles installed for this
         launch when the prune began are stopped.
+
+        A local hosted transport's record is never dropped while its Host or
+        child may survive. A failed reconnect alone (refused, or an ACP
+        initialization timeout) does not end its launch, so the record is
+        kept and nothing is signalled; a later pass reattaches it. Only once
+        retirement was already committed or the pinned Host is confirmed
+        gone is it reaped through its custody (:meth:`_reap_launch`, the
+        caller holding the launch lock), which retires the record only once
+        every pinned member is confirmed gone and otherwise raises pending
+        with the record retained.
         """
         self = cast("SessionManager", self)
+        from .hosted_transport_launch import hosted_reap_authorized, is_hosted_transport
         from .session_manager import log
 
         sid = rec.session_id
+        if getattr(rec, "boundary", "local") == "local" and is_hosted_transport(rec):
+            if not await asyncio.to_thread(hosted_reap_authorized, rec):
+                log.warning("Reattach to hosted Session Host for %s failed; its Host "
+                            "is not confirmed gone, so the launch is kept", sid)
+                return
+            await self._reap_launch(rec, "failed reattach")
+            return
         fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))
 
         def release_targets() -> None:

@@ -149,9 +149,11 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         # cross-worktree half of this gap.
         self._codespace_locks: dict[str, tuple[Any, str]] = {}
         self._codespace_lock_sessions: dict[str, str] = {}
-        # Strong refs to in-flight best-effort remote-reap tasks (so they are not
-        # GC'd mid-flight); each removes itself on completion.
+        # Strong refs to in-flight best-effort remote and hosted reap tasks (so
+        # they are not GC'd mid-flight); each removes itself on completion.
         self._remote_reap_tasks: set[Any] = set()
+        # In-flight off-loop hosted-transport reaps of background passes, by session.
+        self._hosted_reap_tasks: dict[str, tuple[Any, Any]] = {}
         from pathlib import Path as _Path
 
         from .session_host.host_index import HostIndex

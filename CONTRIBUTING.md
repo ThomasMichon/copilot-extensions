@@ -1331,6 +1331,13 @@ belongs to periodic containers, not a smoke fallback or publication prerequisite
 Unknown impact selects admitted units only; unknown test eligibility starts
 outside the gate.
 
+A test enters the required packet by living in `tools/promotion_unit_tests/`
+(directly, or as a thin file re-exporting original cases); no inventory file
+lists it. A re-exporting file names the cases that need a subprocess, thread
+or Git storage, or that use unittest `subTest`, in its own
+`PROMOTION_UNIT_EXCLUSIONS`, with a reason. Editing
+production source the packet reads needs no other file change.
+
 `TESTING.md` owns the packet, evidence and periodic-routing mechanics. The
 [promotion burndown](efforts/active/dev-branch-release-pipeline/promotion-burndown.md)
 owns the reviewed migration and under-thirty-minute release acceptance.

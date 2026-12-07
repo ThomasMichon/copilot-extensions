@@ -67,9 +67,9 @@ Windows checks below exercise the shipped setup script and outer wrapper;
 the required unit packet uses a temporary installation path and does not execute
 PowerShell. Plugin tests also cover validated same-cell and legacy path selection,
 invalid installation context, and a copied setup script outside the owner path.
-Its exact cases, source hashes and
-coverage targets are enrolled in `tools/promotion-unit-manifest.json`; adding
-a plugin test alone does not enroll it in required PR unit checks.
+The packet file runs in required PR unit checks
+because it lives in `tools/promotion_unit_tests/`; adding a plugin test alone
+does not enroll it.
 
 [`test_local_launch_arguments.py`](https://github.com/ThomasMichon/copilot-extensions/blob/dev/plugins/agent-bridge/tests/test_local_launch_arguments.py)
 also builds complete plans through Worktrees' launch builder and deferred

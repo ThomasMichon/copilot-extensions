@@ -3430,8 +3430,7 @@ parser, canonical locator readback and independent ordinary agenda readers.
 These synthetic native controls do not migrate operator data or grant checkout
 deletion. Seven in-process rescue units use SQLite memory only, substituting
 filesystem, placement and transaction ownership; they create no database file,
-child, listener or service. Their exact nodes, source closure and production
-coverage target are declared in `tools/promotion-unit-manifest.json`.
+child, listener or service.
 
 Worktrees' optional `--test-file tests/test_worktree_data_store.py
 --test-file tests/test_worktree_data_cli.py --allow-explicit-tiers` packet checks
@@ -9759,8 +9758,7 @@ canonical Machines account-prerequisite evaluator with synthetic CLI responses
 and a substituted owned-process boundary. It checks explicit stored/environment
 sources, healthy inactive accounts, malformed/ambiguous/unhealthy evidence,
 safe error projection, `--no-refresh`, execution/output bounds and preservation
-of unconfirmed native custody. The exact nodes, source and production coverage
-target are admitted by `tools/promotion-unit-manifest.json`.
+of unconfirmed native custody.
 The separate Machines `test_resource_gh_account.py` covers actual manifest,
 authority, resource, restore and JSON integration. Its native companion runs
 the real CLI against an empty isolated configuration and contained synthetic
@@ -9825,8 +9823,7 @@ field fidelity, ordered multi-agent and empty rosters, repository fallbacks,
 ready/stopped/unknown/draining states, and visible refusal of malformed,
 partially invalid or schema-drifted JSON and failed provider enumeration.
 The actual CLI must emit no success JSON on failure; Bridge must neither cache
-nor accept that result as an empty roster. These exact nodes and their source
-closure are positively admitted by `tools/promotion-unit-manifest.json`.
+nor accept that result as an empty roster.
 This does not qualify native process transport, task/join ownership, Docker,
 installed runtime compatibility or either provider's other operations.
 
@@ -9998,9 +9995,8 @@ CI. Omitting its duplicate PR execution removes no test or strict policy gate.
 
 The checks job uses a separate conservative pinned-diff selector for the full
 source AST scans below. Known narrative PRs and changes limited to direct
-Python files in `tools/promotion_unit_tests/` plus
-`tools/promotion-unit-manifest.json` omit these scans: none of the scanners
-consumes those inputs. This does not omit the unit packet. Other
+Python files in `tools/promotion_unit_tests/` omit these scans: none of the
+scanners consumes those inputs. This does not omit the unit packet. Other
 paths, nested/lookalike packet paths, production, scanner/selector/workflow
 source, allowlists and mixed changes retain the complete scans. Empty evidence,
 pushes, manual and unknown events also run them. Diff/encoding/admission errors
@@ -10025,8 +10021,9 @@ handler classification, diagnostic ordering or read/path-error behavior.
 `tools/test_check_asyncio_timeout_handlers.py` covers both verification and
 listing, including no-call files and invalid inputs.
 
-`tools/run-promotion-unit-tests.py` executes only the exact nodes declared by
-`tools/promotion-unit-manifest.json`, in one Python process with coverage.
+`tools/run-promotion-unit-tests.py` executes every case collected under
+`tools/promotion_unit_tests/` in one Python process with coverage; see
+[pipelines](docs/pipelines.md) for selection and in-file exclusions.
 The Driver connector-selection packet substitutes storage and native execution.
 It exercises explicit launch binding, old/new capability selection, unchanged
 defaults, provider rollback, immutable retained choice and actual child
@@ -10281,7 +10278,9 @@ and give the bounded supervisor an eleven-minute outer deadline. This selects
 the distinct `copilot-extensions.windows-native-units/v1` profile with a
 ten-minute whole-packet budget, including preparation, coverage and verification.
 It preserves the exact development inventory, coverage and effect restrictions.
-It refuses non-Windows and composed-candidate execution. The ordinary command,
+It refuses non-Windows and composed-candidate execution. It also needs an
+explicit `--manifest`: commit-bound (derived) runs have no development inventory
+to widen, so the runner refuses `--windows-native` without one. The ordinary command,
 required PR CI and promotion remain limited to five minutes; their packet
 consumers reject the native profile. Portable native-packet inspection requires
 an explicit `verify_packet(..., allow_windows_native=True)` opt-in.
@@ -10391,9 +10390,9 @@ and never claims branch/function coverage or raw-Dev execution.
 Focused regression files are `test_candidate_units.py`,
 `test_frozen_candidate.py`, `test_development_map.py` and the v3 cases in
 `test_qualification.py` under `tools/promotion_unit_tests`. They use synthetic
-bytes and mocked Git/provider boundaries. `test_candidate_workflow.py` separately
-checks the real controller proposal's dependencies and explicit profiles; it is
-not a second runtime test gate. Actual composition/transport exercises belong
+bytes and mocked Git/provider boundaries. `tools/test_promotion_candidate_workflow.py`
+separately checks the real controller proposal's dependencies and explicit
+profiles outside the packet; it is not a second runtime test gate. Actual composition/transport exercises belong
 to bounded development validation, not the required in-process unit packet.
 
 Prepared-controller rehearsals in `tools/test_promotion_merge_wait.py` and
@@ -12510,9 +12509,7 @@ to exit before outer observer cleanup and before the existing held-read
 watchdog. The test dependency does not enter the core/client runtime wheels.
 
 Typed collaboration adds pure normalization and captured-view-control contracts
-to `tools/promotion_unit_tests/test_chat_collaboration.py`, with the exact
-five-file import/test closure and production coverage targets enrolled in the
-existing unit manifest. These units create no store, provider, process or
+to `tools/promotion_unit_tests/test_chat_collaboration.py`. These units create no store, provider, process or
 listener. Database atomicity, non-consuming pending/thread pages, unchanged
 reader progress, strict receipts, lost-response recovery and actual source-removed
 installed commands stay in the existing Chat acceptance/full portfolio.
@@ -12798,19 +12795,12 @@ trees, never the actual checkout; shared build and installer-policy modules are
 imported, not invoked to build, query a registry or prepare an installation.
 The original unselected npm-toolchain skip marker still observes
 tool presence at import; no npm, UV, network or installer process executes.
-Keep `tools/promotion-unit-manifest.json` whitespace-minified. Review decoded
-case suffixes, coverage targets and source bindings without expanding committed
-whitespace. The ordered compact storage format avoids repeating a test-file
-prefix for every case; whitespace does not change the canonical manifest
-digest. Preserve every ordered witness and source binding when reconciling
-concurrent updates. Do not raise the existing non-image file-size cap or
-remove admitted cases to accommodate formatting.
 
 ### Unit-manifest storage compatibility
 
-The checked-in source inventory uses the prefix-group source-storage profile
-`copilot-extensions.promotion-units/v3`. The compatible reader landed in
-#14658 before the separately reviewed data migration.
+Dev no longer checks in a source inventory; its unit evidence is commit-bound
+(see [pipelines](docs/pipelines.md)). Explicit `--manifest` runs still accept
+the prefix-group profile `copilot-extensions.promotion-units/v3` described here.
 The admission reader accepts flat, ordered v1 `nodes`, v2 file
 groups, and `copilot-extensions.promotion-units/v3` prefix groups.
 V2 replaces only `nodes` with
