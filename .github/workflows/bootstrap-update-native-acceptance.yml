@@ -81,6 +81,7 @@ jobs:
         uses: astral-sh/setup-uv@v9.0.0
         with:
           version: "0.12.6"
+          enable-cache: true
       - &bootstrap-update-source
         name: Record exact qualification source
         run: >-
