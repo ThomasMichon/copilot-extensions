@@ -711,9 +711,14 @@ file digests, expression shapes or line positions, so editing a member needs no
 declaration change (see "No same-PR hash pins" in `CONTRIBUTING.md`). Members
 and executable assets are read from the checkout, and every pass recounts their
 producers: an undeclared, missing or extra producer, call site or file write
-refuses qualification. An executable asset may name a Python interpreter only
-in the declared quoted heredoc and never with `-c`. This census is static: an
-interpreter held in a shell variable is left to review.
+refuses qualification. Members and emitted programs may not call `exec` or
+`eval`. An emitted program may write only to a path whose final component is a
+literal non-Python file name; a computed or Python target is refused, and a
+nested leaf may not write at all. An executable asset may name a Python
+interpreter, in any letter case, only on the declared heredoc's launch line
+(never with `-c`) or in `command -v`-style discovery within that asset, and
+that asset may contain no other heredoc. This census is static: an interpreter
+held in a shell variable and launched without a heredoc is left to review.
 These checks do not qualify native execution, shell behavior, physical
 relocation, shipped copies or the full composed-consumer/promotion gate.
 

@@ -76,27 +76,74 @@ def test_emitted_census_checks_current_synthetic_producer(
     assert programs[0][0] == paths[0] and programs[0][2:] == ((4, 4) if change == "moved" else (2, 2))
 
 
-@pytest.mark.parametrize("change", ["edited-body", "comment", "other-asset", "dash-c", "py-launcher"])
+@pytest.mark.parametrize("change", [
+    "edited-body", "comment", "discovery", "other-asset", "dash-c", "py-launcher", "upper-exe",
+    "second-heredoc", "variable-heredoc",
+])
 def test_executable_assets_launch_python_only_through_the_declared_heredoc(
     tmp_path: Path, change: str,
 ) -> None:
     paths, _ = emitted_source(tmp_path)
     shell = tmp_path / views.HARNESS_PREFIX / "fixture.sh"
+    discovered = b'py_bin="$(command -v python3 || true)"\n"$py_bin" - <<\'PY\'\nvalue: int = 2\nPY\n'
     if change == "edited-body":
         shell.write_bytes(shell.read_bytes().replace(b"value: int = 2", b"value: int = 4"))
     elif change == "comment":
         (tmp_path / views.HARNESS_PREFIX / "other.sh").write_bytes(b"# python3 -c 'pass'\nexit 0\n")
+    elif change == "discovery":
+        shell.write_bytes(discovered)
     elif change == "other-asset":
         (tmp_path / views.HARNESS_PREFIX / "other.sh").write_bytes(b"python3 tool.py\n")
     elif change == "dash-c":
         shell.write_bytes(shell.read_bytes() + b"python3 -c 'value: int = \"wrong\"'\n")
-    else:
+    elif change == "py-launcher":
         (tmp_path / views.HARNESS_PREFIX / "other.ps1").write_bytes(b"& py -3 tool.py\r\n")
-    if change in {"edited-body", "comment"}:
+    elif change == "upper-exe":
+        (tmp_path / views.HARNESS_PREFIX / "other.ps1").write_bytes(b"& PYTHON.EXE -c \"value: int = 'wrong'\"\r\n")
+    elif change == "second-heredoc":
+        shell.write_bytes(shell.read_bytes() + b"python3 <<'EXTRA'\nvalue: int = 'wrong'\nEXTRA\n")
+    else:
+        shell.write_bytes(discovered + b"\"$py_bin\" - <<'EXTRA'\nvalue: int = 'wrong'\nEXTRA\n")
+    if change in {"edited-body", "comment", "discovery"}:
         programs = views.harness_emitted_inputs(tmp_path, paths)[1]
         assert programs[-1][1] == (b"value: int = 4\n" if change == "edited-body" else b"value: int = 2\n")
         return
-    with pytest.raises(views.SourceViewError, match="undeclared Python launch"):
+    message = "only its declared heredoc" if change == "variable-heredoc" else "undeclared Python launch"
+    with pytest.raises(views.SourceViewError, match=message):
+        views.harness_emitted_inputs(tmp_path, paths)
+
+
+@pytest.mark.parametrize("change", [
+    "data-write", "python-write", "python-open", "computed-path", "exec", "shell-python-write", "shell-dash-c",
+    "member-python-open", "member-exec",
+])
+def test_emitted_programs_cannot_write_python_or_run_dynamic_code(tmp_path: Path, change: str) -> None:
+    paths, _ = emitted_source(tmp_path)
+    producer = tmp_path / paths[0]
+    shell = tmp_path / views.HARNESS_PREFIX / "fixture.sh"
+    bodies = {
+        "data-write": "from pathlib import Path; Path('/tmp/out.pid').write_text('1')",
+        "python-write": "from pathlib import Path; Path('child.py').write_text(\"value: int = 'wrong'\")",
+        "python-open": "open('child.py', 'w').write(\"value: int = 'wrong'\")",
+        "computed-path": "import sys; from pathlib import Path; Path(sys.argv[1]).write_text('x')",
+        "exec": "exec(\"value: int = 'wrong'\")",
+    }
+    if change in bodies:
+        producer.write_bytes(producer.read_bytes().replace(b'"value: int = 1"', repr(bodies[change]).encode()))
+    elif change == "shell-python-write":
+        shell.write_bytes(shell.read_bytes().replace(
+            b"value: int = 2", b"from pathlib import Path; Path('child.py').write_text('x')"))
+    elif change == "shell-dash-c":
+        shell.write_bytes(shell.read_bytes().replace(
+            b"value: int = 2", b"import subprocess, sys; subprocess.run([sys.executable, '-c', 'pass'])"))
+    elif change == "member-python-open":
+        producer.write_bytes(producer.read_bytes() + b"\ndef extra():\n    open('child.py', 'w').write('x')\n")
+    else:
+        producer.write_bytes(producer.read_bytes() + b"\ndef extra():\n    exec('value: int = 1')\n")
+    if change == "data-write":
+        assert b"out.pid" in views.harness_emitted_inputs(tmp_path, paths)[1][0][1]
+        return
+    with pytest.raises(views.SourceViewError, match="Python file|dynamic code|nested Python|generated Python"):
         views.harness_emitted_inputs(tmp_path, paths)
 
 
