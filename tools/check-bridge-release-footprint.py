@@ -20,6 +20,7 @@ downloads only what the runtime uses. This check fails when:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -191,7 +192,56 @@ def problems(root: Path, sizes: dict[str, int], composed_refs: set[str] | None =
     return found
 
 
+GATE_INPUTS = (
+    f"{BRIDGE}/", "libs/", "worktree-manager/bin/", ".github/workflows/ci.yml",
+    "tools/check-bridge-release-footprint.py", "tools/promotion-release-scope",
+    "tools/promotion_release_scope.py", "tools/materialize_", "tools/application_sources.py",
+    "tools/uv_editable_ref.py", "tools/nested_uv_editable_ref.py",
+)
+
+
+def gate_inputs(root: Path) -> set[str]:
+    """Path prefixes whose change can alter the composed Bridge plugin.
+
+    Asset group sources come from the Bridge manifests, so a new canonical
+    asset input is gated without editing this list.
+    """
+    inputs = set(GATE_INPUTS)
+    for manifest in sorted((root / BRIDGE).glob("*.json")):
+        for group in _asset_groups(json.loads(manifest.read_text(encoding="utf-8"))):
+            canonical = group.get("canonicalDir")
+            members = group["files"]
+            if isinstance(canonical, str) and isinstance(members, list):
+                inputs |= {
+                    f"{canonical.strip('/')}/{member.strip()}" for member in members
+                    if isinstance(member, str) and member.strip()
+                }
+    return inputs
+
+
+def needed(root: Path, event: str, changed: list[str] | None) -> bool:
+    """PRs run when a gate input changed; other events and unknown diffs run."""
+    if event != "pull_request" or changed is None:
+        return True
+    inputs = gate_inputs(root)
+    return any(path.startswith(prefix) for path in changed for prefix in inputs)
+
+
+def _changed(base: str, head: str) -> list[str] | None:
+    if not base or not head:
+        return None
+    result = subprocess.run(
+        ["git", "diff", "--name-only", base, head], cwd=ROOT, capture_output=True, text=True,
+    )
+    return result.stdout.splitlines() if result.returncode == 0 else None
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--needed"]:
+        env = os.environ
+        run = needed(ROOT, env.get("EVENT", ""), _changed(env.get("BASE", ""), env.get("HEAD", "")))
+        print(f"run={str(run).lower()}")
+        return 0
     listing = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--", BRIDGE, INSTALLER_ENGINE],
         cwd=ROOT, check=True, capture_output=True, text=True,

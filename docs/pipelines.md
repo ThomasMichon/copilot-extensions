@@ -1724,7 +1724,8 @@ contract checkers, capture tools and bridge tests read. The contract README,
 registry and schemas stay released, and `contract/fixtures/session-host`
 stays released because agent-remote-driver tests read it on Main.
 `tools/check-bridge-release-footprint.py` (Dev CI, and PR CI when Bridge,
-`libs/`, `worktree-manager/bin/` or the scope/materializer/checker inputs change) fails if these Bridge trees
+`libs/`, `worktree-manager/bin/`, an asset source named by a Bridge asset
+manifest, or the scope/materializer/checker inputs change) fails if these Bridge trees
 become released, a Bridge manifest names an unreleased path, or the Bridge
 plugin composed by Main's materialization exceeds 25 MiB. Bridge's
 `run-plugin-tests.py --prepare-only` works without the excluded test tree.

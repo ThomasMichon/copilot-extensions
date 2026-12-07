@@ -152,3 +152,14 @@ def test_excluded_individual_asset_file_is_reported(tmp_path: Path) -> None:
     assert "worktree-manager/bin/pane-wrapper.sh" in guard.manifest_references(root)
     sizes, refs = guard.compose_bridge(root, tracked, compose)
     assert f"Bridge runtime path is not released: {wrapper}" in guard.problems(root, sizes, refs)
+
+
+def test_pr_gate_includes_manifest_asset_sources_and_runs_conservatively() -> None:
+    for source in (
+        "plugins/agent-worktrees/src/agent_worktrees/mux_prerequisite.py",
+        "plugins/agent-remote-driver/bin/list-sessions.mjs",
+    ):
+        assert guard.needed(ROOT, "pull_request", [source]), source
+    assert not guard.needed(ROOT, "pull_request", ["docs/README.md", "plugins/other/x.py"])
+    assert guard.needed(ROOT, "pull_request", None)
+    assert guard.needed(ROOT, "push", [])
