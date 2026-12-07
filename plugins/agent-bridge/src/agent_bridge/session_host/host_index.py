@@ -20,6 +20,7 @@ tell whether this frontend can still speak its wire (see ``version_mux``).
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -127,6 +128,60 @@ class HostRecord:
         )
 
 
+# The JSON types each supplied field must carry (``bool`` is never an ``int``
+# here). An absent field takes its legacy default; a field this build does
+# not know makes the row undecodable.
+_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    "session_id": (str,), "port": (int,), "host_pid": (int,), "child_pid": (int,),
+    "host_version": (str,), "protocol_version": (int,), "state_file": (str,),
+    "created_at": (int, float), "resume_on_reattach": (bool,), "nonce": (str,),
+    "boundary": (str,), "endpoint": (dict,), "extra": (dict,),
+    "owner_generation": (str,), "owner_pid": (int,),
+}
+_REQUIRED_FIELDS = ("session_id", "port", "host_pid", "child_pid")
+# ``extra`` entries a launch fence or reap acts on: process identities, how
+# to signal them and the committed reap decision.
+_EXTRA_TYPES: dict[str, tuple[type, ...]] = {
+    "host_process_start": (str, type(None)),
+    "child_process_start": (str, type(None)),
+    "retiring": (bool,),
+    "host_group_leader": (bool,),
+    "elevated": (bool,),
+}
+
+
+def _decode_record(sid: str, rec: object) -> HostRecord | None:
+    """``rec`` as the launch filed under ``sid``, or ``None`` when it is not one.
+
+    Every supplied field must carry its annotated JSON type (a ``bool`` is
+    not an ``int``), pids and ports must be non-negative (a zero port is a
+    supported placeholder), ``created_at`` finite, and the fenced ``extra``
+    entries well typed; the embedded ``session_id`` must name ``sid``.
+    Dataclass construction checks none of this, and a row that decodes
+    with a wrong type only fails later, at a reattach that then looks like
+    an ordinary failed attach.
+    """
+    if type(rec) is not dict or not all(key in rec for key in _REQUIRED_FIELDS):
+        return None
+    for key, value in rec.items():
+        types = _FIELD_TYPES.get(key)
+        if types is None or type(value) not in types:
+            return None
+        if type(value) is int and value < 0:
+            return None
+    extra = rec.get("extra", {})
+    if any(
+        key in extra and type(extra[key]) not in types for key, types in _EXTRA_TYPES.items()
+    ):
+        return None
+    if (
+        rec["session_id"] != sid or rec["port"] > 65535
+        or not math.isfinite(rec.get("created_at", 0.0))
+    ):
+        return None
+    return HostRecord(**rec)
+
+
 class HostIndex:
     """Atomic, JSON-backed ``session_id -> HostRecord`` map.
 
@@ -225,11 +280,8 @@ class HostIndex:
         records: dict[str, HostRecord] = {}
         undecodable: dict[str, Any] = {}
         for sid, rec in raw.get("hosts", {}).items():
-            try:
-                record = HostRecord(**rec)
-            except TypeError:
-                record = None
-            if record is None or record.session_id != sid:
+            record = _decode_record(sid, rec)
+            if record is None:
                 # Not a launch this build can read, or one filed under another
                 # session's key -- never "absent" and never re-keyed by its
                 # embedded id: the raw row survives flushes and holds its
@@ -690,7 +742,8 @@ class HostIndex:
         Under the cross-process lock, re-read the durable records and return
         the session's indexed launch (``None``: provably none). A missing
         index in an existing root, an unexpected envelope or an undecodable
-        row for the session (including a key/ID mismatch naming it) raises
+        row for the session (including a key/ID mismatch naming it or a
+        field of the wrong type, see :func:`_decode_record`) raises
         :class:`HostIndexFenceError` (``read``) instead of looking absent, so
         a relaunch never spawns beside -- and later overwrites -- a launch
         this build cannot read. An absent root

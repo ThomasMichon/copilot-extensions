@@ -1211,6 +1211,58 @@ def test_only_explicit_provisioning_creates_an_index(tmp_path: Path) -> None:
     assert stored is not None and launch_identity(stored) == launch_identity(first)
 
 
+def _index_with(root: Path, row: object) -> HostIndex:
+    HostIndex.provision_root(root)
+    (root / "index.json").write_text(json.dumps({"version": 1, "hosts": {"s1": row}}))
+    return HostIndex(root / "index.json")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"nonce": 17}, {"port": True}, {"port": 70000}, {"host_pid": -1}, {"child_pid": 71.0},
+        {"owner_pid": False}, {"created_at": "yesterday"}, {"created_at": float("inf")},
+        {"resume_on_reattach": 1}, {"endpoint": None}, {"extra": []},
+        {"extra": {"child_process_start": 17}}, {"extra": {"host_process_start": ["t"]}},
+        {"extra": {"retiring": "yes"}}, {"extra": {"host_group_leader": 1}},
+    ],
+    ids=lambda change: "-".join(f"{key}={value!r}" for key, value in change.items()),
+)
+def test_a_mistyped_row_is_unknown_storage_not_a_launch(tmp_path: Path, change: dict[str, Any]) -> None:
+    """4821811249: dataclass construction checks no types, so admission does.
+
+    A row whose field has the wrong type (a ``bool`` is not an ``int``), a
+    negative pid, an impossible port or a non-finite age, or whose fenced
+    ``extra`` entries are mistyped is kept verbatim as undecodable: strict
+    admission reports ``read`` instead of handing a reattach a record it
+    then fails on, and the row survives other sessions' writes.
+    """
+    row = {**asdict(_record(boundary="local")), **change}
+    index = _index_with(tmp_path / "hosts", row)
+    assert index.get("s1") is None
+    with pytest.raises(HostIndexFenceError) as raised:
+        index.admit("s1")
+    assert raised.value.reason == "read"
+    index.register(replace(_record(boundary="local"), session_id="s2"))
+    assert json.loads((tmp_path / "hosts" / "index.json").read_text())["hosts"]["s1"] == row
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"session_id": "s1", "port": 7000, "host_pid": 70, "child_pid": 71},
+        {**asdict(_record(boundary="codespace")), "port": 0, "created_at": 100},
+        {**asdict(_record(boundary="local")), "extra": {
+            "host_process_start": None, "child_process_start": "42", "retiring": False,
+        }},
+    ],
+    ids=["legacy-defaults", "zero-port", "unpinned-child"],
+)
+def test_legacy_and_placeholder_rows_still_admit(tmp_path: Path, row: dict[str, Any]) -> None:
+    admitted = _index_with(tmp_path / "hosts", row).admit("s1")
+    assert admitted is not None and asdict(admitted) == asdict(HostRecord(**row))
+
+
 # -- (d) side effects are bound to the captured launch identity ---------------------
 
 
@@ -1707,18 +1759,21 @@ async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
     ("stored", "path"),
     [
         ("undecodable", "reattach"), ("undecodable", "no-acp"), ("undecodable", "cold"),
-        ("mismatched", "reattach"), ("retiring", "no-acp"), ("retiring", "cold"),
+        ("mismatched", "reattach"), ("mistyped", "reattach"), ("mistyped", "cold"),
+        ("retiring", "no-acp"), ("retiring", "cold"),
     ],
 )
 async def test_resume_admits_the_stored_launch_before_any_respawn(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     stored: str, path: str,
 ) -> None:
-    """4820355400 / 4820355425 / 4821219798: every resume reads the index strictly first.
+    """4820355400 / 4820355425 / 4821219798 / 4821811249: every resume reads the index strictly first.
 
-    An undecodable row (written by a newer bridge) or one filed under this
-    session's key that names another session is unknown storage, not an
-    absent launch or that other session's Host, and a ``retiring`` row is a
+    An undecodable row (written by a newer bridge), one filed under this
+    session's key that names another session, or one with a field of the
+    wrong type (which would only fail later, at the reattach) is unknown
+    storage, not an absent launch or that other session's Host, and a
+    ``retiring`` row is a
     committed reap whose Host may still run. Whether the resume would reattach, recreate a session that
     never recorded an ACP id, or skip reattach for a cold relaunch, it
     reports pending instead of spawning a second child beside the launch.
@@ -1733,7 +1788,11 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
     respawn = AsyncMock(side_effect=AssertionError("resume must not respawn beside a stored launch"))
     monkeypatch.setattr("agent_bridge.session_manager.spawn", respawn)
     monkeypatch.setattr(manager, "_connect_via_session_host", respawn)
-    row = dict(_MALFORMED) if stored == "undecodable" else {**asdict(old), "session_id": "s2"}
+    row = {
+        "undecodable": dict(_MALFORMED),
+        "mismatched": {**asdict(old), "session_id": "s2"},
+        "mistyped": {**asdict(old), "nonce": 17},
+    }.get(stored, {})
     if stored != "retiring":
         raw = json.loads(manager._host_index._path.read_text())
         raw["hosts"]["s1"] = row

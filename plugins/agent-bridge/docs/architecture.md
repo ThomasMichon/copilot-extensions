@@ -1305,6 +1305,10 @@ with five rules:
    an unexpected envelope or an undecodable row for the session is unknown,
    never "no launch". A row whose embedded session id differs from its key is
    undecodable for both sessions: it is never re-keyed or trusted by either.
+   So is a row with a field of the wrong type (a boolean is not an integer), a
+   negative pid, an out-of-range port, a non-finite creation time or a
+   mistyped process-identity, signalling or `retiring` entry in `extra`;
+   absent fields keep their legacy defaults and a zero port stays valid.
    Only provisioning a first launch may create the index.
    An absent root is the one proof of "no launch", because every writer
    creates the root and its index together: a strict read reports it empty
