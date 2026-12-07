@@ -528,7 +528,7 @@ Starting facts: hosted `windows-latest` native workflows already exist
 Manager, not the roster from `apps/<app>`; the
 `~/.copilot-extensions/install-footprint` selector is profile-wide, not per app.
 
-- [ ] **T0, contract units on every PR.** Selector parsing (`new`, `legacy`,
+- [x] **T0, contract units on every PR.** Selector parsing (`new`, `legacy`,
   absent, malformed, symlink or reparse point, line endings). Every published
   app file is covered by its recorded digest; a mismatch or uncovered file
   refuses installation. Composed `plugins/` stays byte-identical to the
@@ -541,7 +541,9 @@ Manager, not the roster from `apps/<app>`; the
   on any other shape rather than modelling Python binding. Its synthetic
   negatives, the digest refusals (one assembly hash per app, so "uncovered"
   means content outside that hash) and the `plugins/` identity are units.
-- [ ] **T1, committed per-app conformance harness.** Promote the scratch
+  _Merged: selector parity in #15635; digest coverage, `plugins/` identity
+  and the receiver guard in #15665._
+- [x] **T1, committed per-app conformance harness.** Promote the scratch
   runner to `tools/footprint_conformance.py --app <app> --tree <composed>`:
   stage, activate, start, health, an idempotent second start that reuses the
   running process, stop, settled cleanup receipts, then no residual processes,
@@ -558,7 +560,12 @@ Manager, not the roster from `apps/<app>`; the
   passed. A non-required, path-filtered PR workflow runs the affected apps on
   Windows and Linux. A scheduled and manually dispatched workflow runs the
   full roster, sharded per app.
-- [ ] **T2, update and transition matrix (scheduled and manual).** Version A
+  _Merged: harness and `footprint-conformance.yml` in #15645. In #15685,
+  disposable GitHub-hosted runners build with the seasoned public toolchain
+  (managed machines stay governed and fail closed), and hosted Windows and
+  Linux lifecycle passes for worktree-manager and budget-guidance. Local-run
+  findings: #15671, #15672, #15674, #15675, #15676._
+- [x] **T2, update and transition matrix (scheduled and manual).** Version A
   is the previous Main `apps/` tree and B is the current Main or a dispatched
   candidate, so no unreleased package is fetched. Cover A->B->A for one
   resident daemon, one service and one command-only app; legacy->new->legacy
@@ -566,13 +573,25 @@ Manager, not the roster from `apps/<app>`; the
   transition while the first still retires.
   Each case holds a subscriber across staging so idle shutdown cannot cause a
   false failure.
-- [ ] **T3, real cold bootstrap.** Run `install/new-footprint/bootstrap.ps1`
+  _Merged: `tools/footprint_transition.py` and `footprint-transition.yml` in
+  #15682. In #15695, hosted runners use the T1 toolchain path: A->B->A passed
+  on hosted Windows and Linux for worktree-manager and budget-guidance, plus
+  the overlapping transition. Scheduled `--main` runs stay neutral until a
+  later promotion re-releases the A side with that toolchain option. A
+  Windows cleanup race in overlap is #15704. Local isolated runs also passed
+  A->B->A for agent-dispatch-service. Legacy->new->legacy for
+  worktree-manager reports #15681 (two daemons after legacy->new) as a
+  visible known defect, which stays open._
+- [x] **T3, real cold bootstrap.** Run `install/new-footprint/bootstrap.ps1`
   and `bootstrap.sh` end to end on a fresh hosted runner and empty profile:
   refusal without opt-in, explicit opt-in, then a converging rerun. This
   replaces the emulated onboarding step. Bootstrap has no local-release
   source, so the lane qualifies the checked-out bootstrap entry and driver
   against the published Manager release; candidate Manager bytes stay with
   T1 and T2.
+  _Merged: `new-footprint-bootstrap-acceptance.yml` in #15638 (prerequisites
+  #15647, #15651); cold Windows and Linux lanes passed on the merged head.
+  Follow-up: #15666._
 - [ ] **T4, real-machine dogfood (operator-gated).** Opt one operator-selected
   machine in, drill rollback to legacy with the legacy installation intact,
   then soak. Reserve the machine through its current owner first. This tier
