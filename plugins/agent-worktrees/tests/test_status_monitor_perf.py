@@ -202,6 +202,45 @@ def test_rotate_live_log_bounds_running_append_handle_without_restart(tmp_path: 
     assert log_path.read_bytes() == b"after-rotation\n"
 
 
+def test_rotate_live_log_two_cycles_on_inherited_child_stdout_and_stderr(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    log_path = tmp_path / "daemon.log"
+    backup = tmp_path / "daemon.log.1"
+    src_root = Path(__file__).resolve().parents[1] / "src"
+    child_code = (
+        "import pathlib, sys\n"
+        "from agent_worktrees.status_monitor_log_rotation import rotate_live_log\n"
+        f"p = pathlib.Path({str(log_path)!r})\n"
+        "sys.stdout.write('A' * 60 + '\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('B' * 60 + '\\n'); sys.stderr.flush()\n"
+        "assert rotate_live_log(p, max_bytes=100) is True\n"
+        "sys.stdout.write('C' * 60 + '\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('D' * 60 + '\\n'); sys.stderr.flush()\n"
+        "assert rotate_live_log(p, max_bytes=100) is True\n"
+        "sys.stdout.write('final-out\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('final-err\\n'); sys.stderr.flush()\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(src_root)}
+    with log_path.open("ab") as log_handle:
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            stdout=log_handle,
+            stderr=log_handle,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    assert proc.returncode == 0
+    final_bytes = log_path.read_bytes()
+    backup_bytes = backup.read_bytes()
+    assert b"\x00" not in final_bytes and b"\x00" not in backup_bytes
+    assert b"C" * 60 in backup_bytes and b"D" * 60 in backup_bytes
+    assert final_bytes.splitlines() == [b"final-out", b"final-err"]
+    assert len(final_bytes) < 100
+
+
 def test_observation_only_update_still_enforces_v1_wire_platform_byte_bound(tmp_path: Path) -> None:
     import json
     from agent_worktrees.worktrees_projection import MAX_ROW_BYTES, WorktreesProjection
