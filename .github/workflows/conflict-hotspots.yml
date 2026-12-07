@@ -5,7 +5,8 @@ name: Conflict hotspots
 
 on:
   schedule:
-    # Weekly, matching the 7-day replay window so each merged PR is counted once.
+    # Weekly. The tool's default window is the 7 complete UTC days before the
+    # run, so consecutive runs are contiguous and each merged PR is counted once.
     - cron: "43 9 * * 1"
   workflow_dispatch:
 

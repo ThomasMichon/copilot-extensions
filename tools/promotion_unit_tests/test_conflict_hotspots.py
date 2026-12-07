@@ -32,26 +32,33 @@ def ok(stdout: str = "", code: int = 0) -> CommandResult:
     return CommandResult(code, stdout, "")
 
 
-def git_runner(base: str, merge_tree: CommandResult, parent_code: int = 0, modes: str = "") -> FakeRunner:
+def git_runner(base: str, merge_tree: CommandResult, parent_code: int = 0) -> FakeRunner:
     return FakeRunner({
         ("git", "rev-parse"): ok("p\n", parent_code),
         ("git", "rev-list", "-1"): ok(base),
         ("git", "rev-list", "--count"): ok("3\n"),
         ("git", "merge-tree"): merge_tree,
-        ("git", "ls-tree"): ok(modes),
+        ("git", "ls-tree"): ok(),
     })
 
 
 def test_replay_reports_conflicting_paths_against_commits_landed_while_open() -> None:
-    modes = "100755 blob x\ttools/run\x00100644 blob y\tb.json\x00"
-    runner = git_runner("b\n", ok("tree\0b.json\0tools/run\0b.json\0", 1), modes=modes)
+    runner = git_runner("b\n", ok("tree\0b.json\0tools/run\0b.json\0", 1))
+    # The PR deleted the executable script, so only the merge parent has its mode.
+    runner.answers = {
+        ("git", "ls-tree", "-z", PR.merge_commit): ok("100644 blob y\tb.json\x00"),
+        ("git", "ls-tree", "-z", "p"): ok("100755 blob x\ttools/run\x00100644 blob y\tb.json\x00"),
+        **runner.answers,
+    }
 
     result = hotspots.replay(PR, "origin/dev", runner)
 
     assert result == Replay(7, 3, ("b.json", "tools/run"), executables=frozenset({"tools/run"}))
-    merge = runner.calls[-2]
+    merge = runner.calls[-3]
     assert merge[-3:] == ["--merge-base=p", "b", PR.merge_commit]
-    assert runner.calls[-1] == ["git", "ls-tree", "-z", PR.merge_commit, "--", "b.json", "tools/run"]
+    assert runner.calls[-2:] == [
+        ["git", "ls-tree", "-z", commit, "--", "b.json", "tools/run"] for commit in (PR.merge_commit, "p")
+    ]
     assert ["git", "rev-list", "-1", "--first-parent", f"--before={PR.created_at}", "origin/dev"] in runner.calls
 
 

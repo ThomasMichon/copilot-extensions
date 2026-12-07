@@ -184,13 +184,22 @@ def replay(pr: MergedPullRequest, dev_ref: str, git: Runner) -> Replay:
     if merged.returncode != 1:
         return Replay(pr.number, intervening, (), "merge-tree failed")
     paths = sorted({path for path in merged.stdout.split("\0")[1:] if path})
-    modes = git(["git", "ls-tree", "-z", pr.merge_commit, "--", *paths])
-    executables = frozenset(
-        entry.split("\t", 1)[1]
-        for entry in modes.stdout.split("\0")
-        if entry.startswith("100755 ") and "\t" in entry
-    ) if modes.returncode == 0 else frozenset[str]()
+    executables = _executables(paths, (pr.merge_commit, parent_oid), git)
     return Replay(pr.number, intervening, tuple(paths), executables=executables)
+
+
+def _executables(paths: Sequence[str], commits: Iterable[str], git: Runner) -> frozenset[str]:
+    """Paths committed executable on either side, so a deleted script still counts as code."""
+    found: set[str] = set()
+    for commit in commits:
+        modes = git(["git", "ls-tree", "-z", commit, "--", *paths])
+        if modes.returncode == 0:
+            found.update(
+                entry.split("\t", 1)[1]
+                for entry in modes.stdout.split("\0")
+                if entry.startswith("100755 ") and "\t" in entry
+            )
+    return frozenset(found)
 
 
 def summarize(replays: Iterable[Replay]) -> Summary:
