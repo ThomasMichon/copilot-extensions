@@ -439,10 +439,12 @@ def _classify_git_state(
             try:
                 fetch_r = _g("fetch", remote, default_branch, "--quiet")
             except subprocess.TimeoutExpired:
-                if fetch_started:
+                if fetch_started and git_classification_memo.fetch_backoff_active():
                     git_classification_memo.note_fetch_timeout(fetch_key)
                 raise
             fetch_failed = fetch_r.returncode != 0
+            if not fetch_failed:
+                git_classification_memo.clear_fetch_backoff(str(path))
 
     # Dirty check
     result = _g("status", "--porcelain")

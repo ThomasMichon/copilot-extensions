@@ -151,7 +151,10 @@ def test_fetch_timeout_backoff_requires_started_fetch_and_bypasses_forced_refres
             )
             assert backed_off.fetch_requested and backed_off.fetch_failed and fetch_calls == 2
 
-        # 3. Forced refresh through build_cached_compute runs outside backoff scope and clears backoff.
+        # 3. Forced refresh through build_cached_compute runs outside backoff scope and clears
+        # backoff ONLY for the refreshed checkout, preserving unrelated offline checkouts.
+        other_key = (str(tmp_path / "other-wt"), "origin", "main")
+        git_classification_memo.note_fetch_timeout(other_key)
         mode = "ok"
         cache = status_cache.WorktreeStatusCache(tmp_path / "status.sqlite3")
         try:
@@ -168,6 +171,7 @@ def test_fetch_timeout_backoff_requires_started_fetch_and_bypasses_forced_refres
             refreshed = compute_fn("worktree_status", {"project": "p", "worktree_id": "w", "force": True})
             assert refreshed["info"] is False and fetch_calls == 3
             assert not git_classification_memo.fetch_backed_off((str(wt), "origin", "main"))
+            assert git_classification_memo.fetch_backed_off(other_key)
         finally:
             cache.close()
     finally:
@@ -177,20 +181,24 @@ def test_fetch_timeout_backoff_requires_started_fetch_and_bypasses_forced_refres
 def test_rotate_live_log_bounds_running_append_handle_without_restart(tmp_path: Path) -> None:
     log_path = tmp_path / "status-monitor.log"
     backup = tmp_path / "status-monitor.log.1"
-    with log_path.open("ab") as handle:
-        handle.write(b"a" * 50)
-        handle.flush()
-        assert log_rotation.rotate_live_log(log_path, max_bytes=100, streams=(handle,)) is False
+    # Use r+b (non-O_APPEND) to simulate Windows inherited Win32 handles that retain
+    # their write position unless explicitly lseek(0)'d after ftruncate(0).
+    log_path.write_bytes(b"")
+    with log_path.open("r+b") as out_h, log_path.open("r+b") as err_h:
+        out_h.write(b"a" * 50)
+        out_h.flush()
+        err_h.seek(50)
+        assert log_rotation.rotate_live_log(log_path, max_bytes=100, streams=(out_h, err_h)) is False
         assert not backup.exists()
 
-        handle.write(b"b" * 70)
-        handle.flush()
-        assert log_rotation.rotate_live_log(log_path, max_bytes=100, streams=(handle,)) is True
+        err_h.write(b"b" * 70)
+        err_h.flush()
+        assert log_rotation.rotate_live_log(log_path, max_bytes=100, streams=(out_h, err_h)) is True
         assert backup.read_bytes() == (b"a" * 50) + (b"b" * 70)
         assert log_path.stat().st_size == 0
 
-        handle.write(b"after-rotation\n")
-        handle.flush()
+        err_h.write(b"after-rotation\n")
+        err_h.flush()
     assert log_path.read_bytes() == b"after-rotation\n"
 
 

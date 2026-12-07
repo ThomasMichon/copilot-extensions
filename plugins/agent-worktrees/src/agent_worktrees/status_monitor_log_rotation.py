@@ -50,7 +50,23 @@ def rotate_live_log(
     backup = log_path.with_name(f"{log_path.name}.1")
     staged = log_path.with_name(f".{log_path.name}.{os.getpid()}.1.tmp")
     try:
-        shutil.copyfile(log_path, staged)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        staged_fd = os.open(staged, flags, 0o600)
+        try:
+            with os.fdopen(staged_fd, "wb") as dst, log_path.open("rb") as src:
+                shutil.copyfileobj(src, dst)
+        except BaseException:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        if os.name != "nt":
+            os.chmod(staged, 0o600)
         os.replace(staged, backup)
     except OSError:
         try:
@@ -58,7 +74,7 @@ def rotate_live_log(
         except OSError:
             pass
         return False
-    truncated = False
+    matched_fds: list[int] = []
     for stream in active_streams:
         try:
             fd = stream.fileno()
@@ -67,12 +83,19 @@ def rotate_live_log(
         if not isinstance(fd, int) or fd < 0:
             continue
         if _same_open_file(fd, log_path):
+            matched_fds.append(fd)
+    truncated = False
+    for fd in matched_fds:
+        if not truncated:
             try:
                 os.ftruncate(fd, 0)
                 truncated = True
-                break
             except OSError:
-                pass
+                continue
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+        except OSError:
+            pass
     if not truncated:
         try:
             with log_path.open("r+b") as handle:
