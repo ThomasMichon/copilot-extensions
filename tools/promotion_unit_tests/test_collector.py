@@ -47,6 +47,28 @@ def test_framework_io_bootstrap_does_not_hide_a_missing_adapter(monkeypatch: pyt
         RUNNER.prepare_framework_io()
 
 
+def test_split_analysis_matches_coverage_for_the_recorded_lines(tmp_path: Path) -> None:
+    from promotion_unit_analysis import analyze_files
+
+    texts = {
+        "branch.py": "value = 1\nif value:\n    value += 1\nelse:  # pragma: no cover\n    value = 0\n",
+        "unused.py": "def unused():\n    return 1\n",
+        "flat.py": "first = 1\nsecond = 2\n",
+    }
+    lines = {}
+    for (name, text), executed in zip(texts.items(), ([1, 2, 3], [1], [1, 2])):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        lines[str(tmp_path / name)] = executed
+    include, omit = [str(tmp_path / "*.py")], [str(tmp_path / "omitted" / "**")]
+    reference = coverage.Coverage(data_file=None, config_file=False, include=include, omit=omit)
+    reference.get_data().add_lines(lines)
+    result = analyze_files(include, omit, lines, workers=1)
+    assert list(result) == list(lines)
+    assert result == {name: reference.analysis2(name) for name in lines}
+    assert result[str(tmp_path / "branch.py")][2] == [4, 5]
+    assert result[str(tmp_path / "unused.py")][3] == [2]
+
+
 def test_collection_selects_exact_nodes_in_admitted_order(tmp_path: Path) -> None:
     nodes = ["test_units.py::test_second[value]", "test_units.py::test_first"]
     run = UnitRun(coverage.Coverage(data_file=None, config_file=False), tmp_path, {}, tmp_path, nodes=nodes)

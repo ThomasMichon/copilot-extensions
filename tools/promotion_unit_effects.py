@@ -285,9 +285,27 @@ class UnitRun(CoveragePlugin):
     def pytest_collection_finish(self, session: pytest.Session) -> None:
         self.collected = [item.nodeid for item in session.items]
 
+    def ask_for_contexts(self, enabled: bool) -> None:
+        """Let the tracer consult dynamic_context only during a call phase.
+
+        The tracer calls the switcher on every Python call while no context
+        is active, and only the call-phase test frame can start one, so not
+        asking outside pytest_runtest_call..teardown records the same
+        contexts. An unrecognized collector keeps asking: same data, slower.
+        """
+        collector = getattr(self.coverage, "_collector", None)
+        tracers = getattr(collector, "tracers", None)
+        if not isinstance(tracers, list):
+            return
+        switcher = getattr(collector, "should_start_context", None) if enabled else None
+        for tracer in cast(list[object], tracers):
+            if hasattr(tracer, "should_start_context"):
+                setattr(tracer, "should_start_context", switcher)
+
     def pytest_runtest_setup(self, item: pytest.Item) -> None:
         self.call_code = None
         self.call_node = None
+        self.ask_for_contexts(False)
 
     def pytest_runtest_call(self, item: pytest.Function) -> None:
         function = getattr(item.obj, "__func__", item.obj)
@@ -295,10 +313,12 @@ class UnitRun(CoveragePlugin):
         self.call_node = item.nodeid
         if self.call_code is None:
             self.refuse("unit case must be a direct Python test function")
+        self.ask_for_contexts(True)
 
     def pytest_runtest_teardown(self, item: pytest.Item) -> None:
         self.call_code = None
         self.call_node = None
+        self.ask_for_contexts(False)
 
     def dynamic_context(self, frame: FrameType) -> str | None:
         if frame.f_code is self.call_code:

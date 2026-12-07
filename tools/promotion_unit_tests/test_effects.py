@@ -241,3 +241,27 @@ def test_only_the_actual_python_test_frame_starts_a_call_context(tmp_path: Path)
     assert run.dynamic_context(cast(FrameType, SimpleNamespace(f_code=UnitRun.pytest_runtest_logreport.__code__))) is None
     run.pytest_runtest_teardown(cast(pytest.Item, item))
     assert run.dynamic_context(cast(FrameType, SimpleNamespace(f_code=body.__code__))) is None
+
+
+def test_tracers_ask_for_a_context_only_between_call_and_teardown(tmp_path: Path) -> None:
+    def body() -> None:
+        pass
+
+    def switcher(frame: FrameType) -> None:
+        pass
+
+    asking = SimpleNamespace(should_start_context=switcher)
+    unrelated = SimpleNamespace()
+    coverage = SimpleNamespace(_collector=SimpleNamespace(
+        tracers=[asking, unrelated], should_start_context=switcher,
+    ))
+    run = UnitRun(cast(Any, coverage), tmp_path, {}, tmp_path)
+    item = SimpleNamespace(obj=body, nodeid="test.py::test_case")
+    run.pytest_runtest_setup(cast(pytest.Item, item))
+    assert asking.should_start_context is None
+    run.pytest_runtest_call(cast(pytest.Function, item))
+    assert asking.should_start_context is switcher
+    run.pytest_runtest_teardown(cast(pytest.Item, item))
+    assert asking.should_start_context is None
+    assert not hasattr(unrelated, "should_start_context")
+    UnitRun(cast(Any, SimpleNamespace(_collector=None)), tmp_path, {}, tmp_path).ask_for_contexts(True)
