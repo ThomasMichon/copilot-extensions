@@ -10015,10 +10015,8 @@ ten-minute job budgets remain bounded, with no additional runner job or cache.
 Native subprocess regressions live in `tools/test_source_ast_guards.py`; they
 prove real process overlap and joined failure diagnostics rather than
 admitting process effects into the unit-only release packet.
-`tools/check-lifecycle-receivers.py` proves each declared lifecycle argument
-has a receiver in one of an explicit allowlist of registration shapes and
-fails closed, naming the location, on any other shape; its units are in
-`test_lifecycle_receivers.py`.
+`tools/check-lifecycle-receivers.py` fails closed unless each declared
+lifecycle argument has an allowlisted receiver shape.
 
 The asyncio scanner still reads and parses every selected source file. Each
 mode enumerates matching calls once in breadth-first order and builds a parent
