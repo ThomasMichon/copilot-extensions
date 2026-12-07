@@ -275,8 +275,12 @@ def _read(path: Path) -> dict[str, str]:
     return read_record(path, plain=_plain, maximum=_MAX_RECORD, identity=_ID)
 
 
-def _write(path: Path, record: dict[str, str]) -> None:
-    write_record(path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private)
+def _write(path: Path, record: dict[str, str], *, deadline: float | None = None) -> None:
+    remaining = _remaining(deadline)
+    options = {} if remaining is None else {"sharing_wait": remaining}
+    write_record(
+        path, record, plain=_plain, maximum=_MAX_RECORD, open_private=open_private, **options,
+    )
 
 
 def source_provenance(source: Path) -> tuple[Path, str]:
@@ -574,7 +578,7 @@ def test_lifecycle(
 
                         expire_lease(current, bootstrap_monotonic())
                     current["deadline"] = str(min(_wall_clock(), float(current["deadline"])))
-                    _write(path, current)
+                    _write(path, current, deadline=deadline)
                 outcome = cleanup(
                     receipt, **options,
                 )
@@ -908,7 +912,7 @@ def cleanup(
                 _remaining(deadline)
             _remaining(deadline)
             record["state"] = "cleaning"
-            _write(path, record)
+            _write(path, record, deadline=deadline)
             for artifact in artifacts:
                 _remaining(deadline)
                 _plain(artifact)

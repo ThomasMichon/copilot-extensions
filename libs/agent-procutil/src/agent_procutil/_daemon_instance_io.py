@@ -152,7 +152,9 @@ def read_record(
     return record
 
 
-def _replace_snapshot(staging: Path, path: Path) -> None:
+def _replace_snapshot(
+    staging: Path, path: Path, *, sharing_wait: float = _STAGING_SHARING_WAIT_SECONDS,
+) -> None:
     if sys.platform != "win32":
         os.replace(staging, path)
         return
@@ -183,8 +185,9 @@ def _replace_snapshot(staging: Path, path: Path) -> None:
     kernel.CloseHandle.restype = wintypes.BOOL
     # Antivirus and indexing services open a just-closed file briefly. Share
     # read/delete so their handles do not block the rename, and wait out a
-    # holder that denies delete instead of failing the publication.
-    deadline = time.monotonic() + _STAGING_SHARING_WAIT_SECONDS
+    # holder that denies delete instead of failing the publication. Callers
+    # with a lifecycle deadline cap this wait to their remaining budget.
+    deadline = time.monotonic() + min(sharing_wait, _STAGING_SHARING_WAIT_SECONDS)
     while True:
         handle = kernel.CreateFileW(str(staging), 0x10000, 0x5, None, 3, 0x00200080, None)
         if handle is not None and handle != ctypes.c_void_p(-1).value:
@@ -215,6 +218,7 @@ def _replace_snapshot(staging: Path, path: Path) -> None:
 def write_record(
     path: Path, record: dict[str, str], *, plain: Callable[[Path], os.stat_result],
     maximum: int, open_private: Callable[[Path, int, int], int],
+    sharing_wait: float = _STAGING_SHARING_WAIT_SECONDS,
 ) -> None:
     data = b"".join(
         key.encode("ascii") + b"\t" + base64.b64encode(
@@ -233,7 +237,7 @@ def write_record(
             os.fsync(stream.fileno())
         if os.path.lexists(path):
             plain(path)
-        _replace_snapshot(staging, path)
+        _replace_snapshot(staging, path, sharing_wait=sharing_wait)
     finally:
         with contextlib.suppress(FileNotFoundError):
             staging.unlink()

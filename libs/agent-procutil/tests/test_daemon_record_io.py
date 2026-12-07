@@ -142,3 +142,29 @@ def test_record_replacement_stops_waiting_for_a_persistent_staging_holder(
     with staging.open("rb"), pytest.raises(PermissionError):
         _replace_snapshot(staging, path)
     assert not path.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="actual Windows staging sharing")
+def test_record_write_caps_the_staging_wait_to_the_lifecycle_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "a" * 32
+    path = tmp_path / (key + ".instance")
+    record = {"schema": "1", "instance_id": key, "state": "reserved"}
+    store._write(path, record)
+    replace = record_io._replace_snapshot
+
+    def held(staging: Path, target: Path, **options: float) -> None:
+        with staging.open("rb"):
+            replace(staging, target, **options)
+
+    monkeypatch.setattr(record_io, "_replace_snapshot", held)
+    started = store._monotonic_clock()
+    with pytest.raises(PermissionError):
+        store._write(path, {**record, "state": "cleaning"}, deadline=started + .1)
+    assert store._monotonic_clock() - started < 1
+    assert store._read(path) == record
+    with pytest.raises(TimeoutError):
+        store._write(path, {**record, "state": "cleaning"}, deadline=store._monotonic_clock())
+    assert store._read(path) == record
+    assert not list(tmp_path.glob("*.pending"))
