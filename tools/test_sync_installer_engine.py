@@ -68,6 +68,19 @@ def test_real_packaged_entrypoints_declare_human_output_by_source_line() -> None
     assert declared == {(REPO / "plugins" / name).resolve() for name in adopters}
 
 
+def test_check_cli_verifies_the_development_source_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    phases: list[str] = []
+
+    def verify(*, phase: str = "materialized") -> list[str]:
+        phases.append(phase)
+        return []
+
+    monkeypatch.setattr(sync_installer_engine, "verify", verify)
+    monkeypatch.setattr(sys, "argv", ["sync-installer-engine.py", "--check"])
+    assert sync_installer_engine.main() == 0
+    assert phases == ["development"]
+
+
 def test_human_capability_source_prologue_matches_the_generator() -> None:
     spec = importlib.util.spec_from_file_location("prologue_capability", HUMAN_CAPABILITY_PATH)
     assert spec is not None and spec.loader is not None

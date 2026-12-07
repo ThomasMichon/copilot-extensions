@@ -24,7 +24,7 @@ the Python-free foundation does not own another prerequisite downloader.
 Usage::
 
     python tools/sync-installer-engine.py          # copy canonical -> plugins
-    python tools/sync-installer-engine.py --check  # verify in sync
+    python tools/sync-installer-engine.py --check  # verify the dev source tree
 """
 from __future__ import annotations
 
@@ -583,7 +583,7 @@ def main() -> int:
         print(f"Python installer-engine scope: {len(pairs)} files, {len(drift)} differences.")
         return 0
     if arguments.check:
-        problems = verify()
+        problems = verify(phase="development")
         if problems:
             print("installer-engine vendoring is out of sync:", file=sys.stderr)
             for problem in problems:
