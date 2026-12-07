@@ -37,7 +37,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Status | Coordination |
 |--------|--------|--------------|
-| [Conflict-Free Submissions](active/conflict-free-submissions/README.md) | Active; plan under review | #15653 |
+| [Conflict-Free Submissions](active/conflict-free-submissions/README.md) | Active; Phase 0 in review | #15653 |
 | [Historical Receiving-Proof Reconciliation](active/historical-receiving-proof/README.md) | Active; reviewed receiving and coordinator ownership accepted, historical proof remains open | #15448 from #7556; exact 36 leads and wider closure/procedure proof; source/copy/resource holds retained, no implementation or rollout |
 | [Vault Cache Observation](active/vault-cache-observation/README.md) | Done; implementation released and isolated Windows observation packet qualified; pending archive | #14983; preserves #12900 maintenance and existing protection/lifecycle owners; no production rollout or consumer acceptance |
 | [Discoverable Command Errors](active/discoverable-command-errors/README.md) | Active; shared error/trace owners and initial launch/setup scopes merged; complete command-family and launch/resume tracing, release and installed discovery remain open | #14336 under #8377; preserves #8370 installer and #8375 launch-attempt owners |
