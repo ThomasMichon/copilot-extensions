@@ -1,0 +1,208 @@
+# Footprint conformance
+
+`tools/footprint_conformance.py` proves, per application, that the
+Manager-owned application footprint ("new footprint") installs, runs and
+retires cleanly without touching anything outside its isolated profile. It
+reuses the existing owners rather than a parallel engine:
+
+- composition: `tools/bootstrap_manager_release.py --frozen-seeds` (the
+  promotion producer), run from a private shared clone;
+- install/activation: `worktree_manager.application_footprints.plan`/`install`;
+- profile isolation: `tools/plugin_test_environment.isolated_environment`;
+- daemon custody: `agent_procutil.daemon_instances.daemon_test_lifecycle`.
+
+## Lanes and policy
+
+The harness is a specialized multi-process integration suite. It is **never** a
+required check and never a promotion or publication prerequisite: required
+pull-request and promotion testing stay unit-only (CONTRIBUTING.md, "Test
+Portfolio Discipline"). `.github/workflows/footprint-conformance.yml` runs it
+in two non-blocking lanes:
+
+| Lane | Trigger | Applications | Bytes under test |
+|------|---------|--------------|------------------|
+| T1a | `pull_request` to `dev`, path-filtered | those whose sources changed (at most 4; the rest are listed as truncated in the run summary) | the PR head, composed as a frozen candidate |
+| T1b | daily `schedule` and `workflow_dispatch` | the full roster (or the dispatched `apps`) | Main's exact promoted `apps/` bytes, or a dispatched `ref` |
+
+`select` maps changed paths to applications through each
+`application-source.json` and the `apps/` projections. Changes only under shared
+tooling (`libs/`, `tools/`, `install/`, ...) fall back to `worktree-manager`.
+Each OS has its own job with a static hosted runner label (dynamic `runs-on`
+is not allowed by `tools/check-trusted-ci.py`). Applications are dealt
+round-robin into a few warm shards per runner family (at most 4 Windows and 2
+Linux jobs, per docs/patterns/github-actions-workflows.md), so the full roster
+does not start one VM per application. Inside a shard every application still
+runs independently: its own `run` process, work root, fixture profile and
+`--timeout 1800` deadline, its own receipt and console log. One failing
+application does not stop the rest of the shard; the job exits with the worst
+verdict (failed over incomplete over passed), except that a hosted runner's
+missing governed feed is neutral (see "Hosted-runner prerequisites").
+
+In Main mode the harness driver comes from the checked-out workflow commit,
+while the composed bytes come from the single source commit recorded by every
+`apps/<app>/runtime-source.json` on `origin/main`, produced with
+`--published-applications`. A disagreement between applications fails the run.
+
+## Steps and verdict
+
+`baseline -> survey -> produce -> plan -> stage -> gate -> activate ->
+private-endpoint -> health -> repeat -> commands -> stop -> cleanup ->
+native-cleanup -> residual -> service-survival -> isolation-guard`.
+
+- `produce` composes the selected applications plus their first-party
+  application dependencies (required dependencies, requested extras and
+  `application-sources` associations), so a subset run never lets registry
+  resolution substitute an unrelated distribution with the same name. The
+  roster and closure are read from the private clone of the resolved commit,
+  not the caller's working tree. Every Git call and the producer run with
+  inherited repository selectors (`GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE`, ...) removed through worktree-manager's
+  `checkout_environment`, so a caller's hook or worktree environment cannot
+  redirect them; credential configuration is kept. The producer's state roots
+  (`LOCALAPPDATA`, `XDG_STATE_HOME`) and temporary directories move into the
+  work root; uv's auth directory, the netrc location and the uv cache are
+  captured from the original environment first (through
+  `plugin_test_environment`'s capture helpers and `uv cache dir`) and pinned,
+  so feed authentication and a warm cache survive the move.
+- `plan` projects the prepared footprint onto the selected applications and
+  their declared IPC dependencies. Dependencies composed only for resolution
+  are not installed: some applications share one install root by design, and
+  the Manager refuses to plan them together.
+- `stage` must leave a prepared slot without selecting it; `activate` must
+  select exactly the planned version.
+- `health` reads the fixture's own endpoint (and holds a real consumer
+  subscription on the Manager so its idle linger cannot end it mid-run).
+- `repeat` runs activation again and requires the same service process to be
+  reused, with no new fixture processes left behind.
+- `commands` runs every declared command with `--help` (exit 0, non-empty
+  output) and then `--version`, whose result (exit code and output, whether
+  the command supports or rejects it) must differ from `--help`'s. A launcher
+  that drops arguments makes both probes run the same default, so this proves
+  arguments survive the launcher using only conventional read-only arguments.
+  Declared commands must therefore treat `--help` and `--version` as harmless;
+  never as a fall-through to their default action.
+- `stop` releases the `daemon_test_lifecycle` lease; `cleanup` requires every
+  cleanup receipt to be `settled`; `residual` requires no tracked process,
+  listener or fixture-rooted process to remain. Leftovers are reported, never
+  signalled: a command-line match is not proof of ownership. Ordinary work
+  ends up to 180 s (at most a quarter of `--timeout`) before the lease
+  deadline, so `stop` can still expire the daemon records after installation
+  or probes exhaust their own deadline.
+- A step failure that still holds native process custody (an
+  `agent_procutil` `OwnedCleanupError`, directly or anywhere in its cause
+  chain) is retained as the original error object, not just its text.
+  `native-cleanup` retries each retained cleanup under its own 60-second
+  deadline, independent of the run deadline and the daemon lease, and fails
+  while any remains unsettled; the receipt's `unsettled_native_cleanup` counts
+  them. It is not applicable when nothing was retained.
+
+After the first failure, later steps are skipped except the always-run
+`stop`, `cleanup`, `native-cleanup`, `residual`, `service-survival` and
+`isolation-guard`. The
+receipt (`<work-root>/receipt.json`, schema
+`copilot-extensions.footprint-conformance`) records every step's status,
+detail and duration. Exit codes: `0` passed, `1` failed, `2` incomplete (a
+step was refused; never reported as passed).
+
+## Isolation design
+
+Redirecting profile roots does not isolate lifecycle IPC: a start or stop can
+reach an existing service through a global endpoint. The harness therefore
+layers four protections.
+
+1. **Real-profile guard.** Before anything runs it snapshots the real profile:
+   the home directory's top-level entries, `~/.copilot-extensions`,
+   `~/.local/bin` launchers, the user's global Git configuration files
+   (installers set options such as `core.longpaths` there) and the OS user's
+   daemon-instance registry, resolved like its owner from the operating-system
+   account rather than from `HOME`, `LOCALAPPDATA` or XDG variables a caller
+   may have redirected; on Windows also every Scheduled Task's full
+   definition (actions, triggers, principal, settings including `Enabled`,
+   working directory; from `schtasks /query /xml`, without run-time state) and
+   the HKCU `Run`, `RunOnce` and `Environment` keys; elsewhere the user
+   crontab and the systemd user units and autostart entries under the active
+   XDG configuration directory (`XDG_CONFIG_HOME`, else `~/.config`); and the
+   producer's per-user state directory
+   (`copilot-extensions/build-python-artifacts` under
+   `LOCALAPPDATA` or `XDG_STATE_HOME`).
+   Afterwards any difference fails the run, and a tolerated difference still
+   fails when it names the run's work root. Attribution scans each changed
+   file's complete content in bounded chunks, overlapping by the longest
+   work-root form, so a mention anywhere in a large log is found;
+   daemon-instance records are judged by their decoded field values, not
+   their base64 encoding. An unreadable surface, an interrupted registry
+   enumeration, or a changed file that cannot be read to its end (including a
+   daemon-instance record too large to decode) is an error, never treated as
+   clean; only a file removed since the snapshot is skipped. A
+   `GIT_CONFIG_GLOBAL` set in the caller's environment is watched as well.
+2. **Fixture-private routing.** Inherited routing overrides
+   (`WORKTREE_MANAGER_ROOT`, `AGENT_DISPATCH_*`, ...) and repository selectors
+   (`GIT_DIR`, `GIT_WORK_TREE`, ...) are removed, and `GIT_CONFIG_GLOBAL` is
+   rebound to the fixture home, so global Git options an installer writes
+   during activation land in the fixture. For
+   applications with proved root-relative routing (`worktree-manager`,
+   `agent-worktrees`, `agent-dispatch-service`), `private-endpoint` requires the
+   published endpoint to be owned by a fixture process, not a pre-existing
+   service and not a known global port.
+3. **Service survival.** `survey` records the identity (pid, port and
+   published version) of every pre-existing install's endpoint and global
+   port; `service-survival` requires each to be unchanged afterwards, so an
+   in-place upgrade that keeps the process and port still fails.
+4. **Refusal.** An application that declares a service but has no proved
+   private routing is refused at `gate` (`lifecycle skipped: no private
+   routing`, verdict incomplete) unless the host is disposable: a GitHub-hosted
+   runner (`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`) or an
+   explicit `--disposable-host` for a container or throwaway VM. Command-only
+   applications need no routing.
+
+## Local use
+
+```powershell
+python tools/footprint_conformance.py run --app worktree-manager --work-root <new-empty-dir> --tolerate-active-profile
+python tools/footprint_conformance.py run --app agent-worktrees --footprint <prepared-footprint> --work-root <new-empty-dir>
+python tools/footprint_conformance.py run --app budget-guidance --main --work-root <new-empty-dir>
+python tools/footprint_conformance.py select --changed-paths-file changed.txt
+```
+
+- `--commit` (default `HEAD`) composes a candidate; `--main` composes Main's
+  promoted bytes; `--footprint` reuses an already prepared footprint and skips
+  composition.
+- `--work-root` must be new or empty; everything the run writes stays there.
+  It is removed after a passing run unless `--keep` is given. On Windows keep
+  it short: version slots become process working directories, and `plan`
+  fails when a slot path exceeds the 258-character `CreateProcess` limit.
+- `--tolerate-active-profile` ignores ordinary activity from other sessions on
+  a developer profile (worktree state, logs, update state, daemon registries).
+  Such changes still fail the run if they name its work root. Add narrower
+  exceptions with `--guard-allow <glob>`.
+- `--cold-cache` uses a private uv cache, `--timeout` bounds the whole run
+  (default 2400 s).
+
+Run it on a developer machine only for applications with private routing or
+command-only applications; anything else is refused by design.
+
+## Hosted-runner prerequisites
+
+`produce` runs the promotion producer, which has two environment requirements.
+The harness checks both before composing and refuses the step (`produce
+skipped: environment prerequisites missing`, verdict incomplete, exit `2`)
+when either is missing, instead of failing deep inside the producer:
+
+- **A governed package feed.** The producer resolves only from a non-public
+  HTTPS default index and refuses public PyPI by design. GitHub-hosted runners
+  have no such feed and the workflow admits no feed secret, so there
+  `produce` is refused. When that is the only thing that stopped an
+  application (`feed-gap --receipt <receipt>` exits `0`) and the runner is
+  GitHub-hosted, the workflow records it as neutral with the notice
+  `incomplete: no governed feed on hosted runner` instead of failing the
+  job; every other incomplete or failed verdict still fails it. The CLI
+  itself still exits `2`. `--footprint` with an already prepared footprint
+  needs no feed.
+- **A privately owned work root.** Every ancestor of `--work-root` must be
+  owned by the current user or the system and grant no write, delete or
+  ownership rights to other principals. On Windows runners the workflow
+  therefore places the work root under the runner user's `LOCALAPPDATA`
+  rather than the shared `RUNNER_TEMP` drive.
+
+`--summary <file>` appends the verdict and every failed or refused step to a
+Markdown file; the workflow points it at `$GITHUB_STEP_SUMMARY`.
