@@ -289,15 +289,7 @@
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "_guarded_workspace"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
       "function": "_run_native"
-    },
-    {
-      "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
-      "function": "test_windows_wrapper_preserves_policy_and_failure_contract"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",

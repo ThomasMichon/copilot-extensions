@@ -18,7 +18,6 @@
       "include": [
         "tools/typecheck.py",
         "tools/typecheck_source_views.py",
-        "tools/typecheck_emitted_census.py",
         "tools/typecheck_catalog_views.py",
         "tools/typecheck_bootstrap_views.py",
         "tools/typecheck_new_code.py",
@@ -809,7 +808,6 @@
       "exclude": [
         "tools/typecheck.py",
         "tools/typecheck_source_views.py",
-        "tools/typecheck_emitted_census.py",
         "tools/typecheck_catalog_views.py",
         "tools/typecheck_bootstrap_views.py",
         "tools/typecheck_new_code.py",

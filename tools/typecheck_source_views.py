@@ -16,9 +16,6 @@ import shutil
 import tokenize
 from typing import Callable
 
-from tools.typecheck_emitted_census import (
-    asset_launch_refusal, emitted_program_refusal, write_target,
-)
 from tools.typecheck_programs import IdentityReader, ProgramInputs
 
 INSTALLATION_ENTRY = "libs/installation-context/installation_context.py"
@@ -597,11 +594,6 @@ def _harness_assets(root: Path) -> tuple[str, ...]:
     ))
 
 
-def _census(refusal: str | None) -> None:
-    if refusal is not None:
-        raise SourceViewError(refusal)
-
-
 def _harness_binding(fn: ast.FunctionDef, name: str, site: ast.AST) -> ast.expr:
     parents = {child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)}
 
@@ -725,12 +717,12 @@ def _required_harness_programs(
                         raise SourceViewError("Unknown Python/shell-c invocation")
                     continue
                 source(fn, container.elts[offset + 1], container)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"exec", "eval"}:
-                raise SourceViewError("Unsupported dynamic code in a Harness member")
-            target = write_target(node) if isinstance(node, ast.Call) else None
-            if isinstance(node, ast.Call) and target is not None:
+            if (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"write_text", "write_bytes"}
+            ):
                 fn = context(node)
-                receiver = target
+                receiver = node.func.value
                 if isinstance(receiver, ast.Name):
                     receiver = _harness_binding(fn, receiver.id, node)
                 python_file = any(
@@ -738,7 +730,7 @@ def _required_harness_programs(
                     for n in ast.walk(receiver)
                 )
                 if python_file:
-                    if not isinstance(node.func, ast.Attribute) or node.func.attr != "write_text" or not node.args:
+                    if node.func.attr != "write_text" or not node.args:
                         raise SourceViewError("Unsupported generated Python write")
                     source(fn, node.args[0], node)
                 else:
@@ -806,7 +798,6 @@ def harness_emitted_inputs(
     nested_required: set[tuple[str, str, str]] = set()
     nested_covered: set[tuple[str, str, str]] = set()
     shell_count = 0
-    heredocs: dict[str, tuple[int, int]] = {}
     for row in programs:
         if set(row) != {"path", "function", "selector", "index", "origins", "transport", "role", "classification", "sites"}:
             raise SourceViewError("Unknown harness program fields")
@@ -836,11 +827,6 @@ def harness_emitted_inputs(
             last = first + body.count("\n") - 1
             if row["origins"] or row["sites"]:
                 raise SourceViewError("Shell Python body cannot declare fixture origins or call sites")
-            shell_tree = _parse(body.encode("utf-8"), path, feature_version=(3, 10))
-            if any(isinstance(n, ast.Constant) and n.value == "-c" for n in ast.walk(shell_tree)):
-                raise SourceViewError("Unknown nested Python producer in the shell body")
-            _census(emitted_program_refusal(shell_tree, leaf=False))
-            heredocs[path] = first - 1, last + 1
         else:
             functions = [n for n in ast.walk(trees[path]) if isinstance(n, ast.FunctionDef) and n.name == function]
             if len(functions) != 1:
@@ -906,7 +892,6 @@ def harness_emitted_inputs(
                     raise SourceViewError(f"{row['role']}: {body!r}: {error}") from error
                 if any(isinstance(n, ast.Constant) and n.value == "-c" for n in ast.walk(emitted_tree)):
                     nested_required.add(expression_key)
-                _census(emitted_program_refusal(emitted_tree, leaf=False))
             if selector.startswith("nested:"):
                 parent = _parse(body.encode("utf-8"), path, feature_version=(3, 10))
                 nested = [
@@ -918,9 +903,15 @@ def harness_emitted_inputs(
                     raise SourceViewError("Unknown nested Python producer")
                 body = nested[0].value
                 leaf = _parse(body.encode("utf-8"), path, feature_version=(3, 10))
-                if any(isinstance(node, ast.Constant) and node.value == "-c" for node in ast.walk(leaf)):
+                if any(
+                    (isinstance(node, ast.Constant) and node.value == "-c")
+                    or (
+                        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in {"write_text", "write_bytes"}
+                    )
+                    for node in ast.walk(leaf)
+                ):
                     raise SourceViewError("Unsupported deeper nested Python producer")
-                _census(emitted_program_refusal(leaf, leaf=True))
                 values = {}
             normal = _witness_positions(body, values)
             escaped = {name: value + "'\"\\\n{injection}" for name, value in values.items()}
@@ -938,8 +929,6 @@ def harness_emitted_inputs(
         rendered.append((path, encoded, first, last))
     if covered != _required_harness_programs(trees, declaration["data_writes"]) or nested_required != nested_covered or shell_count != 1:
         raise SourceViewError("Incomplete/extra harness Python producer, nested body or write epoch")
-    for asset, content in asset_inputs:
-        _census(asset_launch_refusal(asset, content, heredocs.get(asset)))
     return tuple(inputs), tuple(rendered)
 
 

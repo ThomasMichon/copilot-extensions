@@ -1,0 +1,65 @@
+# Post-merge change trigger for the Harness emitted-input declaration
+# (plugins/copilot-extensions-maintainer/python-emitted-inputs.json). The
+# declaration records no file digests (CONTRIBUTING.md, "No same-PR hash
+# pins"), so a push to dev that changes a Harness member or executable asset
+# asks for a re-review here instead of failing the contributor's PR.
+# Detection only.
+name: Emitted-input review
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - "plugins/copilot-extensions-maintainer/**"
+
+concurrency:
+  # Serialize so two pushes cannot both create the issue.
+  group: emitted-inputs-review
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  trigger:
+    name: request a re-review of the emitted-input declaration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: List changed Harness members and assets
+        id: changed
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BEFORE"
+          git diff --name-only "$BEFORE" "$GITHUB_SHA" -- plugins/copilot-extensions-maintainer \
+            | grep -E '\.(py|pyw|sh|ps1|js|mjs|cjs)$|/hooks\.json$' > changed.txt || true
+          echo "count=$(wc -l < changed.txt)" >> "$GITHUB_OUTPUT"
+      - name: Open or comment on the re-review issue
+        if: steps.changed.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create emitted-inputs-review --color 5319E7 \
+            --description "Harness change to re-review against python-emitted-inputs.json" --force
+          {
+            echo "Commit $GITHUB_SHA on \`dev\` changed these Harness files:"
+            echo
+            sed 's/.*/- `&`/' changed.txt
+            echo
+            echo "PR-time type checking recounts the declared producers, but it cannot see every way code can"
+            echo "start Python (an interpreter held in a variable, a computed \`.py\` file name, a shebang)."
+            echo "Check these changes for such launches, declare any new emitted program in"
+            echo "\`plugins/copilot-extensions-maintainer/python-emitted-inputs.json\`, then close this issue."
+          } > body.md
+          number=$(gh issue list --label emitted-inputs-review --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file body.md
+          else
+            gh issue create --title "Re-review the Harness emitted-input declaration" \
+              --label emitted-inputs-review --body-file body.md
+          fi

@@ -1632,6 +1632,12 @@ before a custom ARC selector is enabled.
 |----------|---------|---------|
 | `promote-trigger.yml` | `workflow_run: ["CI"]` | One trusted invocation hosts independent dev-ancestry dispatch, fork-safe identifier scanning and committed-dev module baseline maintenance. Baseline PRs target dev only; pinned trusted tooling reads the completed dev input as data, with isolated Python, credential-free checkouts and baseline-only publication. Success/failure completions can widen existing ceilings without admitting new offenders; stale inputs skip. Automation never lowers or removes ceilings; tightening remains deliberate manual work. A stale higher ceiling is tolerated under ordinary review rather than exact-baseline equality or global strict-base CI. The release PAT is confined to PR publication. No extra verification dispatch is needed because that PAT triggers ordinary PR CI/review. |
 
+**Post-merge change triggers (push to `dev`):**
+
+| Workflow | Trigger | Purpose |
+|----------|---------|---------|
+| `emitted-inputs-review.yml` | `push: [dev]` on `plugins/copilot-extensions-maintainer/**` | When a push changes a Harness Python member or executable asset, opens or comments on one `emitted-inputs-review` issue asking a maintainer to re-review `python-emitted-inputs.json`. Replaces the declaration's file digests ([No same-PR hash pins](../CONTRIBUTING.md#no-same-pr-hash-pins-repository-invariant)). Detection only. |
+
 **The promotion pipeline (dev → main):**
 
 | Workflow | Trigger | Purpose |
