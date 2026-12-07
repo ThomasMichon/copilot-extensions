@@ -62,7 +62,10 @@ $fixture = ConvertFrom-Json {tasks._ps_literal(json.dumps(payload))}
 $scenario = '{case}'
 function Get-ScheduledTask {{
   [CmdletBinding()]
-  param([string]$TaskName)
+  param([string]$TaskName, [string]$TaskPath)
+  if ($PSBoundParameters.ContainsKey('TaskPath') -and $TaskPath -cne '\\') {{
+    throw 'unexpected task folder'
+  }}
   [Console]::Error.WriteLine('queried=' + $TaskName)
   if ($scenario -in @('absent', 'denied', 'unrelated_not_found')) {{
     $id = 'CmdletizationQuery_NotFound_TaskName'

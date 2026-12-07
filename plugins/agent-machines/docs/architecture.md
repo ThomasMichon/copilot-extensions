@@ -507,11 +507,17 @@ presence with complete cmdlet definition evidence and an independently observed
 current Windows principal. Query errors become failed reconcile results, never
 false absence. Existing action renderers and fleet command ownership remain
 unchanged; matching retains the supported quoted terminal `--auto` spelling.
+Lifecycle definition and present-guard cmdlet reads use the same explicit root
+folder as COM presence and mutations; a same-name task elsewhere cannot make
+the newly created root registration ambiguous.
 
 Registration, enablement and retirement preserve foreign, busy and unknown
 definitions. Each mutation rechecks presence, complete captured definition,
 principal and recorded lock under the updater's existing tier mutex. A present
 ordinary lock file stays open without write/delete sharing through the effect.
+Contention at the native mutex boundary emits a no-effect busy receipt and
+becomes the same deferred result as preflight contention. A mutation-start
+receipt takes precedence over a contradictory busy receipt.
 Absent registration is admitted explicitly; removal does nothing for a verified
 absent task. No operation stops a running task. A self-update machine-selector
 change validates the existing action before constructing the replacement.

@@ -118,15 +118,18 @@ function Register-ScheduledTask {
   [CmdletBinding()]
   param($TaskName, $TaskPath, $Action, $Trigger, $Settings, $Principal,
         [switch]$Force, $Description)
+  if ($TaskPath -cne '\\') { throw 'unexpected registration folder' }
   $script:registeredTrigger = $Trigger
   $effects.Add('register')
 }
 function Enable-ScheduledTask {
   [CmdletBinding()]param($TaskName, $TaskPath)
+  if ($TaskPath -cne '\\') { throw 'unexpected enablement folder' }
   $effects.Add('enable')
 }
 function Unregister-ScheduledTask {
   [CmdletBinding(SupportsShouldProcess=$true)]param($TaskName, $TaskPath)
+  if ($TaskPath -cne '\\') { throw 'unexpected retirement folder' }
   $effects.Add('unregister')
 }
 $failureDetail = ''
@@ -214,7 +217,9 @@ def test_composed_retirement_refuses_changed_inputs_without_effects(
         "busy": "Legacy update tier is busy",
     }[change] in result["failure"]
     assert result["effects"] == []
-    assert result["receipts"] == []
+    assert result["receipts"] == (
+        [retirement.WINDOWS_BUSY_MARKER] if change == "busy" else []
+    )
     assert result["mutex"] == (
         ["construct", "wait", "dispose"] if change == "busy"
         else ["construct", "wait", "release", "dispose"]
@@ -256,3 +261,32 @@ function Enable-ScheduledTask {
     assert result["effects"] == ["register"]
     assert result["receipts"] == [retirement.WINDOWS_MUTATION_MARKER]
     assert result["mutex"] == ["construct", "wait", "release", "dispose"]
+
+
+@pytest.mark.parametrize("operation", ["observe", "retire"])
+def test_lifecycle_definition_and_mutation_guard_share_root_scope(
+    powershell: str, adapter: Any, tmp_path: Path, operation: str,
+) -> None:
+    kind, tier, tasks, snapshot, provider = adapter()
+    provider += """
+$rootDefinitionProvider = ${function:Get-ScheduledTask}
+function Get-ScheduledTask {
+  [CmdletBinding()]param([string]$TaskName, [string]$TaskPath)
+  $rootTask = & $rootDefinitionProvider -TaskName $TaskName
+  if ($TaskPath -ceq '\\') { return $rootTask }
+  $foreignTask = $rootTask.PSObject.Copy()
+  $foreignTask.TaskPath = '\\Foreign\\'
+  return @($rootTask, $foreignTask)
+}
+"""
+    if operation == "observe":
+        script = "$observed = & {\n" + windows_scheduler_observation_script(snapshot.task_name)
+        script += "\n}; $effects.Add($observed)"
+    else:
+        script = retirement.windows_retirement_script(kind, tasks, tier, snapshot, home=tmp_path)
+    result = execute(powershell, script, provider)
+    assert result["failure"] == ""
+    if operation == "observe":
+        assert json.loads(result["effects"][0])["task_path"] == "\\"
+    else:
+        assert result["effects"] == ["unregister"]
