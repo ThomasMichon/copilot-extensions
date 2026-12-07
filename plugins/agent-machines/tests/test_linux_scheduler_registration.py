@@ -524,6 +524,34 @@ def test_start_submission_is_not_success_without_observed_completion(
 
 
 @pytest.mark.parametrize("bus", [("self", True, False), ("fleet", True, False)], indirect=True)
+def test_immediate_service_activation_after_timer_start_is_success(bus: RegistrationBus) -> None:
+    def activate(request: Message, reply: Message) -> Message:
+        if request.member == "StartUnit":
+            bus.active_service = True
+        if (
+            bus.active_service and request.member == "GetAll"
+            and request.path == bus.objects[0] and request.body[0].endswith(".Unit")
+        ):
+            reply.body[0]["ActiveState"] = Variant("s", "active")
+            reply.body[0]["SubState"] = Variant("s", "running")
+        if (
+            bus.active_service and request.member == "GetAll"
+            and request.path == bus.objects[0] and request.body[0].endswith(".Service")
+        ):
+            reply.body[0]["ControlGroup"] = Variant("s", "/fixture/active-service")
+        return reply
+
+    bus.change = activate
+    result = install(bus)
+    assert result.returncode == 0 and result.changed
+    assert bus.active_service and bus.start_count == 1
+    assert not any(
+        call.member == "StopUnit" and call.body[0] == bus.names[0] for call in bus.calls
+    )
+    assert bus.disconnected and not bus.references
+
+
+@pytest.mark.parametrize("bus", [("self", True, False), ("fleet", True, False)], indirect=True)
 @pytest.mark.parametrize("error,status", [
     (FileNotFoundError("absent bus"), "skipped"),
     (ConnectionRefusedError("no listener"), "skipped"),
@@ -546,9 +574,9 @@ def test_only_absent_or_refused_account_connection_is_unavailable_not_success(
 
 
 @pytest.mark.parametrize("bus", [("self", True, False), ("fleet", True, False)], indirect=True)
-@pytest.mark.parametrize("record_failure", [False, True])
+@pytest.mark.parametrize("failure", [None, "record", "start"])
 def test_reconciler_uses_verified_operation_not_unknown_status_and_retains_record_failure(
-    bus: RegistrationBus, monkeypatch: pytest.MonkeyPatch, record_failure: bool,
+    bus: RegistrationBus, monkeypatch: pytest.MonkeyPatch, failure: str | None,
 ) -> None:
     tasks: Any = self_update_tasks if bus.kind == "self" else fleet_update_tasks
     monkeypatch.setattr(
@@ -558,16 +586,21 @@ def test_reconciler_uses_verified_operation_not_unknown_status_and_retains_recor
         ),
     )
     records: list[dict[str, Any]] = []
+    if failure == "start":
+        bus.start_result = "failed"
 
     def record(*args: Any, **kwargs: Any) -> None:
         records.append(kwargs)
-        if record_failure:
+        if failure == "record":
             raise RuntimeError("metadata unavailable")
 
     result = tasks._reconcile_linux_timer(
         "sweep", desired_present=True, home=bus.home, runner=no_runner,
         resolve_binary=lambda name: None, record_task_config=record,
     )
-    assert result.changed and result.ok is not record_failure
-    assert result.status == ("error" if record_failure else "changed")
-    assert records == [{"installed": True, "opted_in": True, "attempted_elevation": False}]
+    assert result.changed and result.ok is (failure is None)
+    assert result.status == ("error" if failure else "changed")
+    assert records == (
+        [] if failure == "start"
+        else [{"installed": True, "opted_in": True, "attempted_elevation": False}]
+    )
