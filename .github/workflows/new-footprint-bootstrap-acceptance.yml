@@ -180,6 +180,17 @@ jobs:
             throw 'rerun changed the selector'
           }
           "rerun converged on $env:CE_VERSION"
+      - name: Show update-driver request logs on failure
+        if: failure()
+        run: |
+          # "transaction returned with unclosed participants" only names the
+          # symptom; the participant's own failure is in its request log.
+          $logs = Join-Path $env:CE_PROFILE '.copilot-extensions' 'update-driver'
+          if (-not (Test-Path -LiteralPath $logs)) { 'no update-driver request logs'; exit 0 }
+          Get-ChildItem -LiteralPath $logs -Filter '*.log' -File | Sort-Object LastWriteTime | ForEach-Object {
+            "===== $($_.Name) ($($_.Length) bytes)"
+            Get-Content -LiteralPath $_.FullName -Tail 200
+          }
 
   cold-bootstrap-windows:
     name: Cold bootstrap (Windows, bootstrap.ps1)
