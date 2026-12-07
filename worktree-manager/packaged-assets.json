@@ -411,6 +411,7 @@
         "promotion_bundle_members.py",
         "promotion_candidate.py",
         "promotion_candidate_units.py",
+        "promotion_commit_units.py",
         "promotion_complete_source.py",
         "promotion_control.py",
         "promotion_development_map.py",

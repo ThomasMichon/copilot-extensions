@@ -1,0 +1,9 @@
+{
+  "comment": "Promotion qualification accepts commit-bound unit evidence when the Dev commit has no unit manifest, and the packaged source tools ship its commit-unit module; unit runs refuse repository extension-module loads.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

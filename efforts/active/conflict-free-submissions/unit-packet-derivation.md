@@ -34,11 +34,11 @@ conflict.
 | Objective | Today | Derived replacement |
 |---|---|---|
 | Exact required test set | Enumerated nodes | The directory is the selection. Every node collected under `tools/promotion_unit_tests/` is required; collection errors, skips, xfails, a `test_*.py` that collects nothing and any non-passing phase fail. Ineligible tests live outside the directory. The run's artifact lists the nodes; the PR summary reports the count change against the base. |
-| Import closure is eligible (no native loads, no unadmitted modules) | Enrollment review of the `sources` list | Runtime policy on the observed closure (imports and guarded opens): regular files inside the repository, shipped by release scope, and no extension-module loads from repository paths. The existing effects audit (`tools/promotion_unit_effects.py`) keeps refusing every active-run `ctypes` load regardless of location; validation includes an outside-repository library path. |
-| Evidence binds exact bytes | Checked-in SHA-256 pins | Commit identity. The checkout must be clean (`git status`) at start and end, and the artifact records the commit and the files the run read. No per-file digests are stored or emitted. Where two checkouts must hold the same bytes (Dev and candidate, vendored copy and origin), compare the checked-out bytes directly, which also covers checkout transforms such as `.gitattributes` CRLF for `*.ps1`; validation includes a CRLF-transformed input. |
+| Import closure is eligible (no native loads, no unadmitted modules) | Enrollment review of the `sources` list | Runtime policy on the observed closure (imports and guarded opens): regular files inside the repository, shipped by release scope, and no extension-module loads from repository paths: the run wraps `ExtensionFileLoader.create_module` and refuses a repository origin before it loads, since Python raises no audit event naming the file first. The existing effects audit (`tools/promotion_unit_effects.py`) keeps refusing every active-run `ctypes` load regardless of location; validation includes an outside-repository library path. |
+| Evidence binds exact bytes | Checked-in SHA-256 pins | Commit identity. The checkout must be clean (`git status`) at start and end, and the artifact records the commit (or candidate tree) and the files the run read. No per-file digests are stored or emitted. Promotion legitimately rewrites candidate files (version stamps, composed paths), so Dev and candidate bytes are not compared; each is bound by its own commit or tree. Where two files must hold the same bytes (a vendored copy and its canonical origin in the same checkout), compare the checked-out bytes directly, which also covers checkout transforms such as `.gitattributes` CRLF for `*.ps1`; validation includes a CRLF-transformed input. |
 | Reuse of PR evidence | Commit identity plus manifest digest | Commit identity plus the derivation profile; earlier evidence is reused only when `git diff` from its commit to the new head touches none of the files it read and nothing under `tools/promotion_unit_tests/` (any added, removed or changed test changes the selection). Validation shows that adding a test forces fresh execution. |
-| Candidate composition binds Dev bytes | Template from the checked-in file | Selection checked against the reviewed Dev test directory and in-file exclusions; closure from the run's list of files read; Dev and candidate bytes compared directly. |
-| Production coverage | Enumerated targets | Every production `.py` file in the observed closure; the existing per-test production-call check stays. |
+| Candidate composition binds Dev bytes | Template from the checked-in file | Selection checked against the reviewed Dev test directory and in-file exclusions; closure from the run's list of files read; each candidate file read maps to a Dev origin through the composition routes (uv path sources, installer-engine references), and coverage of rewritten files maps to Dev lines through the existing development map and its in-run fingerprints. |
+| Production coverage | Enumerated targets | Every `.py` file outside the packet directory that the run read and executed and that has statements, including test-named fixture modules that packet tests exercise; the existing per-test production-call check stays. Measuring the whole closure enlarges `coverage.json` (205 MB for a candidate, against 179 MB for today's listed packet), so derived packets carry their own 384 MiB file bound instead of the listed packet's 192 MiB, locally and in hosted artifact admission. |
 | Budget | Field | Runner constant (300; Windows-native 600). |
 | Unit sources ship to Main | Release-scope check over manifest names | Same check over the observed closure, against per-directory `.promotionignore` files. |
 
@@ -83,13 +83,19 @@ contributor to commit a hash (`CONTRIBUTING.md`, "No same-PR hash pins").
    has no `tools/promotion-unit-manifest.json`, `candidate-units-v3`
    qualification takes the run's collected nodes and files read from its
    packet and checks them without per-file digests: the candidate stores no
-   manifest either; every `test_*.py` directly in the packet directory that
-   is not excluded in its own source contributes a passing node; every file
-   read is byte-identical in the clean Dev and candidate checkouts (or in a
-   vendored copy and its origin); the release helper contract is bound; files
-   read ship under release scope; and the budget fits. With the file present,
-   behavior is unchanged. New logic lives in a new, fully typed module. No
-   workflow change. Confirm a promotion qualifies with it before 1b.
+   manifest either; Dev and candidate keep the same test files; every
+   `test_*.py` directly in the packet directory contributes a passing node;
+   the packet is anchored to the Dev SHA and candidate tree; every candidate
+   file read maps to a Dev origin and vendored copies equal their origin;
+   coverage maps to Dev through the development map; the release helper
+   contract is bound; files read are tracked, regular and released; and the
+   budget fits. With the file present, behavior is unchanged. The runner
+   gains the matching derived mode (whole directory, files read recorded,
+   no digests) for local probes; PR CI keeps the manifest until 1b. New
+   logic lives in `tools/promotion_commit_units.py`, fully typed. No
+   workflow change. Promotion keeps the manifest path until 1b, so before
+   1b a local probe composes a candidate from a manifest-less Dev commit and
+   qualifies it, and the next real promotion confirms the unchanged path.
 2. **1b — Runner derives; file retired.** The runner collects the whole
    directory minus in-file exclusions, records the commit and the files it
    read, and emits no per-file digests. The same PR deletes
@@ -114,6 +120,10 @@ repository's 1 MiB file cap.
   packet directory but are never collected (14 cases), and 68 more cases in
   admitted files are deselected: 82 collected cases are not admitted. 1b must
   run them, exclude them in their own source, or move them out.
-- Confirm the vendored-copy origin rule (candidate path → canonical Dev path)
-  can be computed from byte equality and the existing sync declarations
-  rather than the template.
+- Resolved in 1a: the vendored-copy origin rule (candidate path → canonical
+  Dev path) is computed from the composed uv path sources, followed through
+  nested library declarations, and the installer-engine references, not the
+  template.
+- The listed packet's `coverage.json` is already 179 MB of its 192 MiB bound
+  (line contexts are 99.5% of it). 1b retires that path; until then its
+  headroom shrinks as tests are added.
