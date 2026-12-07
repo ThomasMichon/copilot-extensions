@@ -1,0 +1,264 @@
+"""Focused regressions for resident status-monitor performance and live log rotation."""
+
+from __future__ import annotations
+
+import copy
+import sqlite3
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_worktrees import (
+    checkout_hydration_catalog as catalog,
+    display_observation_memo as memo,
+    git_classification_memo,
+    git_ops as go,
+    status_monitor_log_rotation as log_rotation,
+    worktree_status_cache as status_cache,
+    worktree_status_daemon as status_daemon,
+)
+from agent_worktrees.git_state_types import WorktreeState
+from agent_worktrees.worktrees_runtime import WorktreesRuntime
+
+
+def _sample_row(observed_at: float = 10.0) -> dict[str, Any]:
+    return {
+        "id": "one",
+        "branch": "worktree/one",
+        "path": "/tmp/one",
+        "repo": "project",
+        "machine": "host",
+        "platform": "windows",
+        "execution_machine": "host",
+        "status": "active",
+        "title": "Task",
+        "fact_provenance": {
+            "record": {"quality": "current", "observed_at": observed_at},
+            "git": {"quality": "current", "observed_at": observed_at},
+            "mux": {"quality": "current", "observed_at": observed_at},
+            "session": {"quality": "current", "observed_at": observed_at},
+        },
+    }
+
+
+def test_unchanged_observations_skip_redundant_sqlite_writes(tmp_path: Path) -> None:
+    owner = WorktreesRuntime(tmp_path / "noop-obs.sqlite3")
+    owner.activate()
+    first = _sample_row(10.0)
+    try:
+        owner.publish("project", [first], observed_at=10.0)
+        with sqlite3.connect(owner.store.db_path) as conn:
+            conn.execute("CREATE TABLE obs_audit (op TEXT, wid TEXT)")
+            conn.execute(
+                "CREATE TRIGGER obs_audit_u AFTER UPDATE ON worktrees_projection_observation "
+                "BEGIN INSERT INTO obs_audit VALUES ('UPDATE', new.worktree_id); END"
+            )
+            conn.execute(
+                "CREATE TRIGGER obs_audit_i AFTER INSERT ON worktrees_projection_observation "
+                "BEGIN INSERT INTO obs_audit VALUES ('INSERT', new.worktree_id); END"
+            )
+        owner.publish("project", [first], observed_at=20.0)
+        with sqlite3.connect(owner.store.db_path) as conn:
+            obs_writes = conn.execute("SELECT op, wid FROM obs_audit").fetchall()
+        assert obs_writes == []
+        updated = copy.deepcopy(first)
+        updated["fact_provenance"]["session"]["observed_at"] = 25.0
+        owner.publish("project", [updated], observed_at=30.0)
+        with sqlite3.connect(owner.store.db_path) as conn:
+            obs_writes = conn.execute("SELECT op, wid FROM obs_audit").fetchall()
+        assert obs_writes == [("UPDATE", "one")]
+    finally:
+        owner.shutdown()
+
+
+def test_shared_catalog_index_scans_once_per_root_inside_display_scope_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cat_dir = catalog.catalog_dir(tmp_path)
+    cat_dir.mkdir(parents=True)
+    scans = 0
+    real_signature = catalog._signature
+
+    def counted_signature(directory: Path) -> tuple[tuple[str, int, int, int], ...]:
+        nonlocal scans
+        scans += 1
+        return real_signature(directory)
+
+    monkeypatch.setattr(catalog, "_signature", counted_signature)
+    with memo.display_scope({"a": memo.DORMANT}):
+        for _ in range(5):
+            catalog.catalog_index(tmp_path)
+        assert scans == 1
+        catalog.catalog_index(tmp_path, fresh=True)
+        assert scans == 2
+    catalog.catalog_index(tmp_path)
+    assert scans == 3
+
+
+def test_fetch_timeout_backoff_requires_started_fetch_and_bypasses_forced_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    git_classification_memo.clear()
+    wt = tmp_path / "wt"
+    (wt / ".git").mkdir(parents=True)
+    fetch_calls = 0
+    mode = "prelaunch_timeout"
+
+    def fake_git(*args: str, **options: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal fetch_calls
+        if args and args[0] == "rev-parse":
+            return subprocess.CompletedProcess(["git", *args], 0, "worktree/x\n", "")
+        if args and args[0] == "fetch":
+            fetch_calls += 1
+            if mode == "prelaunch_timeout":
+                err = subprocess.TimeoutExpired(["git", *args], 0.0)
+                setattr(err, "observation_started", False)
+                raise err
+            if mode == "started_timeout":
+                err = subprocess.TimeoutExpired(["git", *args], 5.0)
+                setattr(err, "observation_started", True)
+                raise err
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if args and args[0] == "status":
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if args and args[0] == "rev-list":
+            return subprocess.CompletedProcess(["git", *args], 0, "0\t0\n", "")
+        if args and args[0] == "reflog":
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    try:
+        # 1. Pre-launch deadline exhaustion (observation_started=False) must NOT record backoff.
+        with git_classification_memo.fetch_backoff_scope():
+            pre = go.classify_worktree(
+                str(wt), "worktree/x", fetch=True, remote="origin",
+                default_branch="main", active_paths=set(),
+            )
+            assert pre.state == WorktreeState.UNKNOWN and fetch_calls == 1
+            mode = "started_timeout"
+            started = go.classify_worktree(
+                str(wt), "worktree/x", fetch=True, remote="origin",
+                default_branch="main", active_paths=set(),
+            )
+            assert started.state == WorktreeState.UNKNOWN and started.fetch_failed and fetch_calls == 2
+            # 2. Subsequent background sweep skips the doomed fetch while keeping fetch_failed=True.
+            backed_off = go.classify_worktree(
+                str(wt), "worktree/x", fetch=True, remote="origin",
+                default_branch="main", active_paths=set(),
+            )
+            assert backed_off.fetch_requested and backed_off.fetch_failed and fetch_calls == 2
+
+        # 3. Forced refresh through build_cached_compute runs outside backoff scope and clears
+        # backoff ONLY for the refreshed checkout, preserving unrelated offline checkouts.
+        other_key = (str(tmp_path / "other-wt"), "origin", "main")
+        git_classification_memo.note_fetch_timeout(other_key)
+        mode = "ok"
+        cache = status_cache.WorktreeStatusCache(tmp_path / "status.sqlite3")
+        try:
+            compute_fn = status_daemon.build_cached_compute(
+                cache,
+                lambda _proj, _wid: {
+                    "ok": True,
+                    "info": go.classify_worktree(
+                        str(wt), "worktree/x", fetch=True, remote="origin",
+                        default_branch="main", active_paths=set(),
+                    ).fetch_failed,
+                },
+            )
+            refreshed = compute_fn("worktree_status", {"project": "p", "worktree_id": "w", "force": True})
+            assert refreshed["info"] is False and fetch_calls == 3
+            assert not git_classification_memo.fetch_backed_off((str(wt), "origin", "main"))
+            assert git_classification_memo.fetch_backed_off(other_key)
+        finally:
+            cache.close()
+    finally:
+        git_classification_memo.clear()
+
+
+def test_rotate_live_log_bounds_running_append_handle_without_restart(tmp_path: Path) -> None:
+    log_path = tmp_path / "status-monitor.log"
+    backup = tmp_path / "status-monitor.log.1"
+    # Use r+b (non-O_APPEND) to simulate Windows inherited Win32 handles that retain
+    # their write position unless explicitly lseek(0)'d after ftruncate(0).
+    log_path.write_bytes(b"")
+    with log_path.open("r+b") as out_h, log_path.open("r+b") as err_h:
+        out_h.write(b"a" * 50)
+        out_h.flush()
+        err_h.seek(50)
+        assert log_rotation.rotate_live_log(log_path, max_bytes=100, streams=(out_h, err_h)) is False
+        assert not backup.exists()
+
+        err_h.write(b"b" * 70)
+        err_h.flush()
+        assert log_rotation.rotate_live_log(log_path, max_bytes=100, streams=(out_h, err_h)) is True
+        # Backup retains at most max_bytes (the tail of the snapshot) so huge logs stay bounded.
+        assert backup.read_bytes() == (b"a" * 30) + (b"b" * 70)
+        assert log_path.stat().st_size == 0
+
+        err_h.write(b"after-rotation\n")
+        err_h.flush()
+    assert log_path.read_bytes() == b"after-rotation\n"
+
+
+def test_rotate_live_log_two_cycles_on_inherited_child_stdout_and_stderr(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    log_path = tmp_path / "daemon.log"
+    backup = tmp_path / "daemon.log.1"
+    src_root = Path(__file__).resolve().parents[1] / "src"
+    child_code = (
+        "import pathlib, sys\n"
+        "from agent_worktrees.status_monitor_log_rotation import rotate_live_log\n"
+        f"p = pathlib.Path({str(log_path)!r})\n"
+        "sys.stdout.write('A' * 60 + '\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('B' * 60 + '\\n'); sys.stderr.flush()\n"
+        "assert rotate_live_log(p, max_bytes=100) is True\n"
+        "sys.stdout.write('C' * 60 + '\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('D' * 60 + '\\n'); sys.stderr.flush()\n"
+        "assert rotate_live_log(p, max_bytes=100) is True\n"
+        "sys.stdout.write('final-out\\n'); sys.stdout.flush()\n"
+        "sys.stderr.write('final-err\\n'); sys.stderr.flush()\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(src_root)}
+    with log_path.open("ab") as log_handle:
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            stdout=log_handle,
+            stderr=log_handle,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    assert proc.returncode == 0
+    final_bytes = log_path.read_bytes()
+    backup_bytes = backup.read_bytes()
+    assert b"\x00" not in final_bytes and b"\x00" not in backup_bytes
+    assert len(backup_bytes) == 100 and b"D" * 60 in backup_bytes
+    assert final_bytes.splitlines() == [b"final-out", b"final-err"]
+    assert len(final_bytes) < 100
+
+
+def test_observation_only_update_still_enforces_v1_wire_platform_byte_bound(tmp_path: Path) -> None:
+    import json
+    from agent_worktrees.worktrees_projection import MAX_ROW_BYTES, WorktreesProjection
+    from agent_worktrees.worktrees_projection_index import ProjectionError
+
+    store = WorktreesProjection(tmp_path / "wire-bound.sqlite3", wire_platform="windows")
+    store.activate()
+    base = _sample_row(1.0)
+    base.pop("platform")
+    base["claims_assets"] = {f"p{i}": "a" * 3900 for i in range(16)}
+    base["claims_assets"]["tail"] = ""
+    overhead = len(json.dumps({"platform": "windows", **base}, ensure_ascii=False, separators=(",", ":")).encode())
+    base["claims_assets"]["tail"] = "a" * (MAX_ROW_BYTES - overhead)
+    store.publish("project", [base], observed_at=1.0)
+
+    # Grow only observation timestamp (semantic_row unchanged, full v1 wire payload exceeds 64 KiB).
+    grown = copy.deepcopy(base)
+    grown["fact_provenance"]["session"]["observed_at"] = 1000000000.0
+    with pytest.raises(ProjectionError, match="byte bound"):
+        store.publish("project", [grown], observed_at=2.0)

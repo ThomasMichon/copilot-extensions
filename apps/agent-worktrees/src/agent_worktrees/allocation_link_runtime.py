@@ -19,6 +19,7 @@ from .tracking_allocation_write import apply_worktree_allocation
 CAPABILITY = "worktree-allocation-linker-v1"
 _LOG = logging.getLogger(__name__)
 _LINK_POLL_S = 60.0
+_LINK_ERROR_MAX_BACKOFF_S = 900.0
 _DISCOVERY_FAILURES = (
     OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError, yaml.YAMLError,
 )
@@ -39,6 +40,10 @@ def _may_hold_allocation(claim: tracking.ResourceClaim) -> bool:
 
 def _backoff(failures: int) -> float:
     return min(_LINK_POLL_S, 5.0 * (1 << min(failures, 4)))
+
+
+def _error_backoff(failures: int) -> float:
+    return min(_LINK_ERROR_MAX_BACKOFF_S, 5.0 * (1 << min(failures, 8)))
 
 
 @dataclass(frozen=True)
@@ -72,8 +77,9 @@ class AllocationLinkRuntime:
         self._finished = threading.Event()
         self._finished.set()
         self._candidates: dict[tuple[str, str], Candidate] = {}
-        # key -> (next attempt due, consecutive unproductive attempts, last phase)
+        # key -> (next attempt due, consecutive unacknowledged bound polls, last phase)
         self._retry: dict[tuple[str, str], tuple[float, int, str | None]] = {}
+        self._error_streaks: dict[tuple[str, str], int] = {}
         self._discover: dict[str, float] = {}
         self._startup_pending: set[str] = set()
         self._initialized = False
@@ -146,6 +152,7 @@ class AllocationLinkRuntime:
             for key in closed:
                 self._candidates.pop(key, None)
                 self._retry.pop(key, None)
+                self._error_streaks.pop(key, None)
                 self._claim_errors.pop(key, None)
             self._candidates.update(found)
             if malformed:
@@ -248,7 +255,8 @@ class AllocationLinkRuntime:
                 self._complete_attempt(key, candidate, result, error)
             finally:
                 finished.set()
-                self._wake.set()
+                if error is None or not self._admitting:
+                    self._wake.set()
 
     def _complete_attempt(
         self, key: tuple[str, str], candidate: Candidate, result: dict[str, Any] | None,
@@ -261,25 +269,28 @@ class AllocationLinkRuntime:
             phase = result.get("phase") if isinstance(result, dict) else None
             phase = phase if isinstance(phase, str) else None
             if error is not None:
-                failures += 1
                 self._claim_errors[key] = error
+                err_streak = self._error_streaks.get(key, 0) + 1
+                self._error_streaks[key] = err_streak
+                failures += 1
+                delay = _error_backoff(err_streak)
             else:
                 self._claim_errors.pop(key, None)
-            if error is None and phase == "bound" and previous != "bound":
-                # Ask the receiver to acknowledge a fresh binding at once.
-                failures, delay = 0, 0.0
-            elif error is None and phase == "bound":
-                # The receiver has not acknowledged yet; each retry is a remote
-                # round trip that also wakes a full resident sweep, so back off.
-                failures += 1
-                delay = _backoff(failures)
-            elif error is not None:
-                delay = _backoff(failures)
-            else:
-                failures, delay = 0, _LINK_POLL_S
+                self._error_streaks.pop(key, None)
+                if phase == "bound" and previous != "bound":
+                    # Ask the receiver to acknowledge a fresh binding at once.
+                    failures, delay = 0, 0.0
+                elif phase == "bound":
+                    # The receiver has not acknowledged yet; each retry is a remote
+                    # round trip that also wakes a full resident sweep, so back off.
+                    failures += 1
+                    delay = _backoff(failures)
+                else:
+                    failures, delay = 0, _LINK_POLL_S
             if phase == "closed":
                 self._candidates.pop(key, None)
                 self._retry.pop(key, None)
+                self._error_streaks.pop(key, None)
             else:
                 self._retry[key] = (self._now() + delay, failures, phase or previous)
         if error is not None:

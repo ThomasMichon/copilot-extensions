@@ -839,6 +839,11 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 continue
             try:
                 core._status_monitor_recheck(governance, "iteration-boundary")
+                from . import status_monitor_log_rotation
+
+                status_monitor_log_rotation.rotate_live_log(
+                    status_monitor_cutover.monitor_log_path(status_monitor_runtime._daemon_cwd()),
+                )
                 core._status_monitor_recheck(governance, "pre-mutation:lock-renewal")
                 _publish_lock()
                 sweep_mux_pane_args()

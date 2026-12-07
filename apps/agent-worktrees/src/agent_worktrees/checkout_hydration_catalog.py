@@ -351,15 +351,7 @@ def _build_index(directory: Path) -> CatalogIndex:
     return CatalogIndex(claims, tuple(branches), tuple(unreadable))
 
 
-def catalog_index(worktree_root: str | os.PathLike[str], *, fresh: bool = False) -> CatalogIndex:
-    """The (cached) index of one root's catalog.
-
-    Observation batches such as ``prune.assess`` over every inactive record
-    reuse one parse per root; the cache is revalidated by a cheap directory
-    signature on every call, and ``fresh=True`` (mutation boundaries) always
-    re-reads every entry.
-    """
-    directory = catalog_dir(worktree_root)
+def _catalog_index_uncached(directory: Path, *, fresh: bool) -> CatalogIndex:
     try:
         signature = _signature(directory)
     except (FileNotFoundError, NotADirectoryError):
@@ -375,6 +367,24 @@ def catalog_index(worktree_root: str | os.PathLike[str], *, fresh: bool = False)
     index = _build_index(directory)
     _INDEX_CACHE[_key(directory)] = (signature, index)
     return index
+
+
+def catalog_index(worktree_root: str | os.PathLike[str], *, fresh: bool = False) -> CatalogIndex:
+    """The (cached) index of one root's catalog.
+
+    Observation batches such as ``prune.assess`` over every inactive record
+    reuse one parse per root; the cache is revalidated by a cheap directory
+    signature on every call (shared once per root inside a display sweep),
+    and ``fresh=True`` (mutation boundaries) always re-reads every entry.
+    """
+    directory = catalog_dir(worktree_root)
+    if not fresh:
+        from . import display_observation_memo
+
+        return display_observation_memo.shared_catalog_index(
+            _key(directory), lambda: _catalog_index_uncached(directory, fresh=False),
+        )
+    return _catalog_index_uncached(directory, fresh=True)
 
 
 def is_dehydrated_checkout(checkout_path: str | os.PathLike[str]) -> bool:

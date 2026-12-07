@@ -204,6 +204,47 @@ policy, lifecycle serialization and fresh mutation-time checks. No entrypoint
 calls this reader yet; isolated-systemd qualification, effective loaded-definition
 binding and Linux retirement admission remain separate work.
 
+`systemd_referenced_reader.read_referenced_manager_definitions()` is a separate,
+explicitly effectful API: `RefUnit` may load an initially absent or disappeared
+unit. It never substitutes for the non-loading reader or unloaded preflight.
+One dedicated connection references all addressed units before reading their
+complete `Unit` and `Service`/`Timer` property dictionaries. Exact `Id` and
+`LoadState=loaded` are required; returned D-Bus signatures and nested values
+are retained in immutable snapshots. Initial loaded/unloaded observations,
+manager identity and search scope remain attributable, and a changed manager
+owner or search path discards the result.
+
+Success requires explicit reverse-order `UnrefUnit` replies and disconnect
+settlement. Failure, timeout or cancellation disconnects the dedicated
+connection, whose references are tracked by systemd against that connection.
+The existing shared deadline covers the entire sequence, including cleanup;
+there is no unbounded asynchronous unref in a cancellation handler.
+References prevent garbage collection, not concurrent reload or mutation.
+The released result is not a lease, complete owned-definition recognition,
+inactivity proof or retirement admission. This API has no existing caller:
+effect authority, lifecycle serialization, complete property/file recognition,
+activity/recorded-lock checks and fresh mutation-time protection still precede
+retirement integration. It never vetoes incoming installation readiness.
+Private-bus controls exercise the real transport, not native systemd semantics
+or installed-manager acceptance.
+
+`systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
+comparison of the complete supported `Timer` interface against a supplied
+canonical timer rendering. It compares the target service, hourly or daily
+recurrence, persistence and timing options; the implicit accuracy must come
+from the addressed manager's `DefaultTimerAccuracyUSec`. Actual renderer output
+retains the different self-update and fleet-update daily times.
+Next-elapse/last-trigger timestamps and the last result are typed observations,
+not recurrence. Missing, duplicate, unknown or malformed properties and
+unsupported renderer forms refuse instead of silently omitting options.
+The supported property schema corresponds to systemd 255; an additional
+property on another release requires explicit support, not an ignored field.
+This covers only the type-specific `Timer` interface. Common `Unit` properties,
+the `Service` interface, file/manager binding, inactivity, mutation freshness
+and native qualification remain separate requirements. A matching timer is
+neither complete owned-definition recognition nor retirement admission, and
+an unmatched timer must not veto an incoming installation.
+
 `linux_scheduler_preflight.inspect_unloaded_linux_definition()` combines that
 reader with the existing exact file recognizer and recorded-lock observations
 for one self/fleet tier. Its caller explicitly selects the account and bus
