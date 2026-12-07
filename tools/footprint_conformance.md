@@ -47,6 +47,10 @@ residual -> service-survival -> isolation-guard`.
   application dependencies (required dependencies, requested extras and
   `application-sources` associations), so a subset run never lets registry
   resolution substitute an unrelated distribution with the same name.
+- `plan` projects the prepared footprint onto the selected applications and
+  their declared IPC dependencies. Dependencies composed only for resolution
+  are not installed: some applications share one install root by design, and
+  the Manager refuses to plan them together.
 - `stage` must leave a prepared slot without selecting it; `activate` must
   select exactly the planned version.
 - `health` reads the fixture's own endpoint (and holds a real consumer

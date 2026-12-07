@@ -283,6 +283,36 @@ def test_subset_composition_includes_first_party_application_dependencies(tmp_pa
     assert conformance.application_closure(tmp_path, ["extra-app"], sources) == ["extra-app"]
 
 
+def test_footprint_projection_drops_composed_dependencies_but_keeps_ipc_edges(tmp_path: Path) -> None:
+    prepared = tmp_path / "prepared"
+    rows = [
+        {"name": "svc", "version": "1.0", "dependencies": []},
+        {"name": "shared-root-lib", "version": "1.0", "dependencies": []},
+        {"name": "broker", "version": "1.0", "dependencies": []},
+        {"name": "client", "version": "1.0", "dependencies": ["broker"]},
+    ]
+    for name in ("svc", "shared-root-lib", "broker", "client"):
+        (prepared / "apps" / name).mkdir(parents=True)
+        (prepared / "apps" / name / "application.json").write_text(name, encoding="utf-8")
+    record = {"schema": "copilot-extensions.application-footprint", "version": 1, "apps": rows}
+    (prepared / "footprint.json").write_text(json.dumps(record), encoding="utf-8")
+
+    path, kept = conformance.select_footprint(prepared, ["client", "svc"], tmp_path / "selected")
+
+    assert (path, kept) == (tmp_path / "selected", ["svc", "broker", "client"])
+    assert json.loads((path / "footprint.json").read_text(encoding="utf-8")) == {
+        **record, "apps": [rows[0], rows[2], rows[3]],
+    }
+    assert sorted(p.name for p in (path / "apps").iterdir()) == ["broker", "client", "svc"]
+    assert (path / "apps" / "client" / "application.json").read_text(encoding="utf-8") == "client"
+    assert conformance.select_footprint(prepared, ["svc", "shared-root-lib", "client"], tmp_path / "all") == (
+        prepared, ["svc", "shared-root-lib", "broker", "client"],
+    )
+    assert not (tmp_path / "all").exists()
+    with pytest.raises(ValueError, match="no application"):
+        conformance.select_footprint(prepared, ["absent"], tmp_path / "absent")
+
+
 def test_main_mode_requires_one_exact_promoted_source_commit() -> None:
     commit = "a" * 40
 

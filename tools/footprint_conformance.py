@@ -165,6 +165,42 @@ def application_closure(tree: Path, apps: Sequence[str], sources: Mapping[str, S
     return result
 
 
+def select_footprint(footprint: Path, apps: Sequence[str], destination: Path) -> tuple[Path, list[str]]:
+    """Project a prepared footprint onto the selected applications and their IPC dependencies.
+
+    Composition includes first-party dependencies only so they resolve to first-party
+    projects. They are not under test, and some applications share one install root by
+    design, which the Manager refuses to plan together. The projection copies the
+    producer's prepared applications unchanged; it never builds or rewrites them.
+    """
+    record = json.loads((footprint / "footprint.json").read_text(encoding="utf-8"))
+    rows = [row for row in _table(record).get("apps") or [] if isinstance(row, dict)]
+    by_name = {row["name"]: row for row in rows if isinstance(row.get("name"), str)}
+    missing = [app for app in apps if app not in by_name]
+    if missing:
+        raise ValueError(f"footprint {footprint} has no application(s) {missing}")
+    keep: set[str] = set()
+    pending = list(apps)
+    while pending:
+        name = pending.pop()
+        if name in keep or name not in by_name:
+            continue  # the Manager's plan rejects an undeclared dependency itself
+        keep.add(name)
+        pending.extend(dep for dep in by_name[name].get("dependencies") or [] if isinstance(dep, str))
+    selected = [row for row in rows if row.get("name") in keep]
+    names = [row["name"] for row in selected]
+    if keep == set(by_name):
+        return footprint, names
+    destination.mkdir(parents=True)
+    (destination / "apps").mkdir()
+    for name in names:
+        shutil.copytree(footprint / "apps" / name, destination / "apps" / name, symlinks=True)
+    (destination / "footprint.json").write_text(
+        json.dumps({**record, "apps": selected}, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+    )
+    return destination, names
+
+
 def changed_apps(paths: Iterable[str], sources: Mapping[str, Source]) -> list[str]:
     """Applications whose sources changed; shared tooling alone falls back to the Manager."""
     prefixes = sorted(
@@ -622,6 +658,7 @@ class Conformance:
 
         if self.footprint is None:
             raise RuntimeError("no footprint to plan")
+        footprint, kept = select_footprint(self.footprint, self.apps, self.work / "footprint-selected")
         env = fixture_environment(self.real_env, self.fixture, selected=self.apps)
         os.environ.clear()
         os.environ.update(env)
@@ -630,12 +667,13 @@ class Conformance:
         selector.parent.mkdir(parents=True, exist_ok=True)
         selector.write_bytes(b"new\n")
         self.applications = plan(
-            self.footprint, self.home / ".copilot-extensions" / "apps", selected=tuple(self.apps),
+            footprint, self.home / ".copilot-extensions" / "apps", selected=tuple(self.apps),
         )
         for app in self.applications:
             os.environ.pop(app.environment, None)
             self.kinds[app.name] = classify(app.name, self._declaration(app))
-        return ", ".join(f"{app.name}@{app.version}" for app in self.applications)
+        projected = f" (projected footprint onto {','.join(kept)})" if footprint != self.footprint else ""
+        return ", ".join(f"{app.name}@{app.version}" for app in self.applications) + projected
 
     def stage(self) -> str:
         self._install(stage=True)
