@@ -1,0 +1,549 @@
+"""Owned Windows scheduler lifecycle controls, without Manager ownership changes."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_machines import fleet_update, fleet_update_tasks, self_update_tasks
+from agent_machines.legacy_fleet_definitions import historical_windows_arguments
+from agent_machines.scheduler_retirement import RetirementBusy, RetirementRefused
+from agent_machines.scheduler_retirement import WINDOWS_MUTATION_MARKER
+from agent_machines.self_update_state import TIER_SPECS
+
+@pytest.fixture(autouse=True)
+def isolated_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+
+
+def windows_payload(home: Path, **overrides: Any) -> dict[str, Any]:
+    return {
+        "present": True,
+        "task_name": fleet_update_tasks.TIER_SPECS["sweep"].task_name,
+        "observed_user": r"EXAMPLE\User",
+        "user_id": r"EXAMPLE\User",
+        "enabled": True,
+        "state": "Ready",
+        "task_path": "\\",
+        "action_count": 1,
+        "trigger_count": 1,
+        "run_level": "Limited",
+        "logon_type": "Interactive",
+        "description": fleet_update_tasks.task_description("sweep"),
+        "execute": "conhost.exe",
+        "arguments": fleet_update_tasks.task_action_arguments("sweep", home=home),
+        "working_directory": fleet_update_tasks.task_working_directory(home),
+        "trigger_kind": "daily",
+        "trigger_value": 1,
+        "start_boundary": "2026-01-02T04:00:00",
+        "end_boundary": "",
+        "repetition_seconds": 0,
+        "execution_limit_seconds": 0,
+        "random_delay_seconds": 0,
+        "disallow_start_if_on_batteries": False,
+        "stop_if_going_on_batteries": False,
+        "start_when_available": True,
+        **overrides,
+    }
+
+
+
+def windows_runner(
+    payload: dict[str, Any],
+    calls: list[str],
+    *,
+    failure: str | None = None,
+) -> Any:
+    state = dict(payload)
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        script = argv[-1]
+        calls.append(script)
+        if "Unregister-ScheduledTask" not in script:
+            return fleet_update.CommandResult(argv, 0, json.dumps(state))
+        assert "Unregister-ScheduledTask" in script
+        if not failure:
+            state["present"] = False
+        return fleet_update.CommandResult(argv, 1 if failure else 0, "", failure or "")
+
+    return runner
+
+
+
+def use_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fleet_update, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(fleet_update_tasks, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
+
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"state": "Running"},
+        {"state": "Queued"},
+        {"state": None},
+        {"arguments": "cmd.exe /c foreign.exe"},
+        {"execute": "foreign.exe"},
+        {"action_count": 2},
+        {"task_path": "\\Foreign\\"},
+        {"run_level": "Highest"},
+        {"present": "false"},
+        {"enabled": None},
+    ],
+)
+def test_scheduler_retirement_windows_blocks_unproved_or_busy_definition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, Any],
+) -> None:
+    use_windows(monkeypatch)
+    calls: list[str] = []
+    result = fleet_update.reconcile_scheduled_task(
+        "sweep",
+        desired_present=False,
+        home=tmp_path,
+        runner=windows_runner(windows_payload(tmp_path, **changes), calls),
+    )
+    assert not result.ok
+    assert not result.changed
+    if changes.get("state") in {"Running", "Queued"}:
+        assert result.status == "deferred"
+    assert not any(
+        "Unregister-ScheduledTask" in call or "Stop-ScheduledTask" in call for call in calls
+    )
+
+
+
+def test_scheduler_retirement_windows_live_lock_preserved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    use_windows(monkeypatch)
+    path = tmp_path / ".agent-machines" / "fleet-update" / "sweep.lock.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    calls: list[str] = []
+    result = fleet_update.reconcile_scheduled_task(
+        "sweep",
+        desired_present=False,
+        home=tmp_path,
+        runner=windows_runner(windows_payload(tmp_path), calls),
+    )
+    assert result.status == "deferred"
+    assert path.exists()
+    assert not any("Unregister-ScheduledTask" in call for call in calls)
+
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_scheduler_retirement_windows_exact_owned_definition_can_retire_after_adoption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: bool,
+) -> None:
+    use_windows(monkeypatch)
+    policy = tmp_path / "manager" / "automatic-updates.json"
+    policy.parent.mkdir(parents=True)
+    policy.write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.automatic-updates",
+                "version": 1,
+                "owner": "manager",
+                "provenance": "explicit-user",
+                "user_disabled": False,
+                "interval_seconds": 3600,
+                "project": "example",
+                "external_controller": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = windows_payload(tmp_path)
+    if old:
+        payload["arguments"] = historical_windows_arguments(fleet_update_tasks, home=tmp_path)[0]
+    calls: list[str] = []
+    result = fleet_update.reconcile_scheduled_task(
+        "sweep",
+        desired_present=False,
+        home=tmp_path,
+        runner=windows_runner(payload, calls),
+    )
+    assert result.ok and result.changed
+    assert sum("Unregister-ScheduledTask" in call for call in calls) == 1
+    assert not any("Stop-ScheduledTask" in call for call in calls)
+    assert json.loads(policy.read_text())["owner"] == "manager"
+
+
+
+def test_scheduler_retirement_windows_unregister_failure_visible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    use_windows(monkeypatch)
+    calls: list[str] = []
+    result = fleet_update.reconcile_scheduled_task(
+        "sweep",
+        desired_present=False,
+        home=tmp_path,
+        runner=windows_runner(windows_payload(tmp_path), calls, failure="access denied"),
+    )
+    assert result.status == "error"
+    assert not result.changed
+    assert "access denied" in result.detail
+
+
+
+def test_scheduler_retirement_windows_read_failure_never_unregisters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    use_windows(monkeypatch)
+    calls: list[str] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        calls.append(argv[-1])
+        return fleet_update.CommandResult(argv, 1, "", "query denied")
+
+    result = fleet_update.reconcile_scheduled_task(
+        "sweep",
+        desired_present=False,
+        home=tmp_path,
+        runner=runner,
+    )
+    assert result.status == "error"
+    assert not any("Unregister-ScheduledTask" in call for call in calls)
+
+
+
+def test_scheduler_retirement_direct_windows_boundary_preserves_running_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    use_windows(monkeypatch)
+    calls: list[str] = []
+    with pytest.raises(RetirementBusy):
+        fleet_update_tasks.unregister_scheduled_task(
+            "sweep",
+            home=tmp_path,
+            runner=windows_runner(windows_payload(tmp_path, state="Running"), calls),
+            resolve_binary=lambda binary: binary,
+        )
+    assert not any("Unregister-ScheduledTask" in call for call in calls)
+
+
+
+def windows_registration_runner(
+    home: Path,
+    initial: dict[str, Any],
+    calls: list[str],
+    *,
+    registered: dict[str, Any] | None = None,
+) -> Any:
+    state = dict(initial)
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        script = argv[-1]
+        calls.append(script)
+        if "Register-ScheduledTask" not in script:
+            return fleet_update.CommandResult(argv, 0, json.dumps(state))
+        assert "Register-ScheduledTask" in script
+        assert "Stop-ScheduledTask" not in script
+        assert "Unregister-ScheduledTask" not in script
+        assert "if ($matches.Count -eq 0) { exit 0 }" not in script
+        state.clear()
+        state.update(windows_payload(home) if registered is None else registered)
+        return fleet_update.CommandResult(argv, 0)
+
+    return runner
+
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_scheduler_registration_windows_absent_or_owned_inactive_old_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: bool,
+) -> None:
+    use_windows(monkeypatch)
+    initial = (
+        windows_payload(
+            tmp_path,
+            arguments=historical_windows_arguments(fleet_update_tasks, home=tmp_path)[0],
+        )
+        if old
+        else windows_payload(tmp_path, present=False)
+    )
+    calls: list[str] = []
+    result = fleet_update.reconcile_scheduled_task(
+        "sweep",
+        desired_present=True,
+        home=tmp_path,
+        runner=windows_registration_runner(tmp_path, initial, calls),
+    )
+    assert result.ok and result.changed, result.detail
+    assert result.snapshot is not None and result.snapshot.matching
+    assert sum("Register-ScheduledTask" in script for script in calls) == 1
+
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "Running"},
+        {"state": "Queued"},
+        {"state": None},
+        {"arguments": "cmd.exe /c foreign.exe"},
+        {"action_count": 2},
+    ],
+)
+def test_scheduler_registration_windows_foreign_busy_unknown_preserved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, Any],
+) -> None:
+    use_windows(monkeypatch)
+    initial = windows_payload(
+        tmp_path,
+        arguments=historical_windows_arguments(fleet_update_tasks, home=tmp_path)[0],
+    )
+    initial.update(change)
+    calls: list[str] = []
+    result = fleet_update.reconcile_scheduled_task(
+        "sweep",
+        desired_present=True,
+        home=tmp_path,
+        runner=windows_registration_runner(tmp_path, initial, calls),
+    )
+    assert not result.ok and not result.changed
+    assert not any("Register-ScheduledTask" in script for script in calls)
+
+
+
+def test_scheduler_registration_direct_windows_boundary_refuses_running_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    use_windows(monkeypatch)
+    calls: list[str] = []
+    with pytest.raises(RetirementBusy):
+        fleet_update_tasks.register_scheduled_task(
+            "sweep",
+            home=tmp_path,
+            resolve_binary=lambda name: name,
+            runner=windows_registration_runner(
+                tmp_path,
+                windows_payload(tmp_path, state="Running"),
+                calls,
+            ),
+        )
+    assert not any("Register-ScheduledTask" in script for script in calls)
+
+
+
+def self_windows_payload(
+    home: Path, machine: str | None, **overrides: Any,
+) -> dict[str, Any]:
+    return windows_payload(
+        home,
+        task_name=TIER_SPECS["sweep"].task_name,
+        start_boundary="2026-01-02T03:00:00",
+        description=self_update_tasks.task_description("sweep"),
+        arguments=self_update_tasks.task_action_arguments("sweep", home=home, machine=machine),
+        working_directory=self_update_tasks.task_working_directory(home),
+        **overrides,
+    )
+
+
+
+@pytest.mark.parametrize("old,new", [("old-box", "new-box"), ("old-box", None), (None, "new-box")])
+@pytest.mark.parametrize("direct", [False, True])
+def test_self_registration_windows_rebinds_exact_owned_inactive_definition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: str | None,
+    new: str | None,
+    direct: bool,
+) -> None:
+    use_windows(monkeypatch)
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="win32"))
+    initial = self_windows_payload(tmp_path, old)
+    calls: list[str] = []
+    runner = windows_registration_runner(
+        tmp_path, initial, calls, registered=self_windows_payload(tmp_path, new),
+    )
+    if direct:
+        registered = self_update_tasks.register_scheduled_task(
+            "sweep", home=tmp_path, machine=new, runner=runner, resolve_binary=lambda name: name,
+        )
+        assert registered.returncode == 0
+    else:
+        result = self_update_tasks.reconcile_scheduled_task(
+            "sweep", desired_present=True, home=tmp_path, machine=new, runner=runner,
+            resolve_binary=lambda name: name, record_task_config=lambda *args, **kwargs: None,
+        )
+        assert result.ok and result.changed, result.detail
+        assert result.snapshot is not None and result.snapshot.matching
+    scripts = [script for script in calls if "Register-ScheduledTask" in script]
+    assert len(scripts) == 1
+    guard, action = scripts[0].split("$action = New-ScheduledTaskAction", 1)
+    from agent_machines.windows_scheduler_query import _ps_literal
+
+    old_arguments = _ps_literal(initial["arguments"])
+    new_arguments = self_update_tasks._ps_literal(
+        self_update_tasks.task_action_arguments("sweep", home=tmp_path, machine=new),
+    )
+    assert f"arguments = {old_arguments}" in guard
+    assert new_arguments not in guard
+    assert f"-Argument {new_arguments}" in action
+    assert "Scheduled Task changed or cannot be verified" in guard
+
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "Running"},
+        {"state": "Queued"},
+        {"state": None},
+        {"enabled": None},
+        {"execute": "foreign.exe"},
+        {"arguments": "cmd.exe /c foreign.exe --machine old-box"},
+        {"action_count": 2},
+        {"task_path": "\\Foreign\\"},
+    ],
+)
+@pytest.mark.parametrize("direct", [False, True])
+def test_self_registration_windows_rebind_preserves_unsafe_definition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: dict[str, Any],
+    direct: bool,
+) -> None:
+    use_windows(monkeypatch)
+    monkeypatch.setattr(self_update_tasks, "sys", SimpleNamespace(platform="win32"))
+    initial = self_windows_payload(tmp_path, "old-box")
+    initial.update(change)
+    calls: list[str] = []
+    runner = windows_registration_runner(tmp_path, initial, calls)
+    kwargs = dict(
+        home=tmp_path, machine="new-box", runner=runner, resolve_binary=lambda name: name,
+    )
+    if direct:
+        with pytest.raises(RetirementRefused):
+            self_update_tasks.register_scheduled_task("sweep", **kwargs)
+    else:
+        result = self_update_tasks.reconcile_scheduled_task(
+            "sweep", desired_present=True, **kwargs,
+            record_task_config=lambda *args, **kwargs: None,
+        )
+        assert not result.ok and not result.changed
+    assert not any("Register-ScheduledTask" in script for script in calls)
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("operation", ["register", "enable", "remove", "post-registration-query"])
+def test_caller_failure_after_mutation_boundary_never_claims_no_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, operation: str,
+) -> None:
+    use_windows(monkeypatch)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    payload = (
+        self_windows_payload(tmp_path, None) if kind == "self" else windows_payload(tmp_path)
+    )
+    if operation in {"register", "post-registration-query"}:
+        payload["present"] = False
+    if operation == "enable":
+        payload.update(enabled=False, state="Disabled")
+    mutated = False
+    records: list[Any] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        nonlocal mutated
+        if "Write-Output '" + WINDOWS_MUTATION_MARKER + "'" not in argv[-1]:
+            if mutated:
+                raise RuntimeError("controlled post-registration query failure")
+            return fleet_update.CommandResult(argv, 0, json.dumps(payload))
+        mutated = True
+        return fleet_update.CommandResult(
+            argv, 0 if operation == "post-registration-query" else 1,
+            WINDOWS_MUTATION_MARKER + "\n", "controlled native mutation failure",
+        )
+
+    result = tasks.reconcile_scheduled_task(
+        "sweep", desired_present=operation != "remove", home=tmp_path,
+        runner=runner, resolve_binary=lambda name: name,
+        record_task_config=lambda *args, **kwargs: records.append((args, kwargs)),
+    )
+    assert mutated and not result.ok and result.changed
+    assert result.status == "error"
+    assert records == []
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("operation", ["register", "enable", "remove"])
+def test_caller_requires_post_mutation_state_before_recording_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, operation: str,
+) -> None:
+    use_windows(monkeypatch)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    payload = (
+        self_windows_payload(tmp_path, None) if kind == "self" else windows_payload(tmp_path)
+    )
+    if operation == "register":
+        payload["present"] = False
+    elif operation == "enable":
+        payload.update(enabled=False, state="Disabled")
+    mutated = False
+    records: list[Any] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        nonlocal mutated
+        if "Write-Output '" + WINDOWS_MUTATION_MARKER + "'" not in argv[-1]:
+            return fleet_update.CommandResult(argv, 0, json.dumps(payload))
+        mutated = True
+        if operation == "register":
+            payload.update(present=True, user_id=r"EXAMPLE\Foreign")
+        return fleet_update.CommandResult(argv, 0, WINDOWS_MUTATION_MARKER + "\n")
+
+    result = tasks.reconcile_scheduled_task(
+        "sweep", desired_present=operation != "remove", home=tmp_path,
+        runner=runner, resolve_binary=lambda name: name,
+        record_task_config=lambda *args, **kwargs: records.append((args, kwargs)),
+    )
+    assert mutated and result.status == "error" and result.changed
+    assert "could not be verified" in result.detail
+    assert records == []
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_caller_does_not_record_an_unknown_enabled_state_as_a_successful_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    use_windows(monkeypatch)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    payload = (
+        self_windows_payload(tmp_path, None) if kind == "self" else windows_payload(tmp_path)
+    )
+    payload["enabled"] = None
+    calls: list[str] = []
+    records: list[Any] = []
+    result = tasks.reconcile_scheduled_task(
+        "sweep", desired_present=True, home=tmp_path,
+        runner=windows_runner(payload, calls), resolve_binary=lambda name: name,
+        record_task_config=lambda *args, **kwargs: records.append((args, kwargs)),
+    )
+    assert result.status == "error" and not result.changed
+    assert "enablement cannot be verified" in result.detail
+    assert len(calls) == 1 and records == []
