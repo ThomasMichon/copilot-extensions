@@ -636,6 +636,15 @@ def test_partially_removed_checkout_finishes_removal(env: SimpleNamespace) -> No
     assert (env.checkout / "wip.txt").read_text(encoding="utf-8") == "wip\n"
 
 
+def test_partial_removal_with_retained_history_is_a_hold(env: SimpleNamespace) -> None:
+    _interrupt_before_remove(env)
+    (env.checkout / "wip.txt").unlink()
+    (env.checkout / ".effort-agenda").mkdir()  # ignored, so status still shows only the deletion
+    report = hydration.reconcile(WT_ID, env.config)
+    assert report["state"] == "hold" and report["reason"].startswith("retained-data")
+    assert (env.checkout / ".effort-agenda").is_dir() and _registered(env) and env.entry.exists()
+
+
 def test_partial_removal_without_git_file_is_settled_by_reconcile(env: SimpleNamespace) -> None:
     _interrupt_before_remove(env)
     (env.checkout / ".git").unlink()  # `worktree remove` deletes the pointer early

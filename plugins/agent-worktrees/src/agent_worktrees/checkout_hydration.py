@@ -794,6 +794,13 @@ def _settle_removal(
                 return _hold(worktree_id, entry, f"{exc.code}: {exc}")
             in_use = True
         if not in_use:
+            from . import checkout_data
+
+            # Ignored retained history (e.g. `.effort-agenda`) is invisible to Git
+            # status, so recheck it fresh before the forced removal.
+            hold = checkout_data.preservation_hint(checkout)
+            if hold:
+                return _hold(worktree_id, entry, f"retained-data: {hold}")
             # --force only skips the dirty check, which here sees nothing but the deletions.
             _git(anchor, "worktree", "remove", "--force", str(checkout), check=False)
             if not checkout.exists() and not _is_registered(anchor, checkout):

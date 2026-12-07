@@ -172,7 +172,10 @@ Reconcile never removes a complete checkout:
   remove` deletes the checkout's `.git` file early, so reconcile first
   rewrites it from the still-registered, unlocked Git admin dir (on the
   recorded branch). If the index matches HEAD and the only differences are
-  deleted tracked files, reconcile finishes the removal
+  deleted tracked files, reconcile reruns the same retained-data check that
+  ordinary dehydration runs before removal. Retained checkout-local history,
+  such as an ignored `.effort-agenda`, is a hold (`retained-data`) that keeps
+  the checkout and the catalog entry. Otherwise reconcile finishes the removal
   (`interrupted-dehydrate-completed`). If that removal fails, or Windows
   reports a file in use, it restores the files with `git reset --hard HEAD`
   (`interrupted-dehydrate-rolled-back`). Modified or untracked files, hidden
