@@ -1,0 +1,9 @@
+{
+  "comment": "Keep application footprint installs from crashing when relayed setup output contains non-ASCII text on a redirected Windows stream.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
