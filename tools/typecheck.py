@@ -197,9 +197,7 @@ def _import_directory(root: Path, relative: str, *, declared: bool = False) -> P
         directory /= part
         _import_identity(directory, directory=True)
     if os.pathsep in str(directory.absolute()):
-        raise TypecheckError(
-            f"Import root contains the native path-list separator: {directory}"
-        )
+        raise TypecheckError(f"Import root contains the native path-list separator: {directory}")
     return directory
 
 
