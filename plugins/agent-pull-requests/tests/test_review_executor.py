@@ -1,5 +1,6 @@
 """Real durable store and synthetic existing protected transport; zero live effects."""
 
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import copy
 import importlib
@@ -7,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import time
+from typing import Any, cast
 
 import pytest
 
@@ -15,9 +17,17 @@ from agent_pull_requests.review_workspace import _digest, build_generation
 from agent_pull_requests.watch_replay_store import ReplayStore
 from test_review_owner_store import prepared_intent as prepared_intent
 
+Environment = tuple[ReplayStore, dict[str, Any], dict[str, Any], dict[str, Any], Any, type[object]]
+
+
+def _url_id(pattern: str, url: str) -> int:
+    match = re.search(pattern, url)
+    assert match is not None
+    return int(match[1])
+
 
 @pytest.fixture
-def environment(tmp_path, monkeypatch, request):
+def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Environment:
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / "plugins" / "agent-worktrees" / "src"))
     from agent_worktrees.providers.azure_owned_review import AdoReviewContext, NativeReviewResponse, ReviewContextUnavailable
@@ -31,12 +41,12 @@ def environment(tmp_path, monkeypatch, request):
     evidence["sections"]["changes"]["data"] = []
     generation = build_generation(evidence)["generation"]
     scope = generation["scope"]
-    source = {"schema": "agent-pull-requests.local-source", "version": 1, "scope": copy.deepcopy(scope),
+    source: dict[str, Any] = {"schema": "agent-pull-requests.local-source", "version": 1, "scope": copy.deepcopy(scope),
               "revision": copy.deepcopy(generation["revision"]), "complete": True, "errors": [],
               "files": [], "workspace_id": "synthetic-existing-source"}
     source["id"] = _digest(source)
-    attachment = {"state": "ready", "scope": copy.deepcopy(scope), "generation_id": generation["id"], "source": source}
-    selected = {
+    attachment: dict[str, Any] = {"state": "ready", "scope": copy.deepcopy(scope), "generation_id": generation["id"], "source": source}
+    selected: dict[str, Any] = {
         "schema": "agent-pull-requests.review-intent", "version": 1, "operation_id": "selected-operation",
         "scope": copy.deepcopy(scope), "generation_id": generation["id"], "source_id": source["id"],
         "revision": {key: generation["revision"][key] for key in ("head_sha", "common_sha", "iteration")},
@@ -57,45 +67,47 @@ def environment(tmp_path, monkeypatch, request):
 
     class Backend:
         credential = Credential()
-        observer = None
-        denied = None
+        observer: object | None = None
+        denied: BaseException | None = None
         lose_reply = False
         drift_after_comment = False
-        on_policy = None
-        before_dispatch = None
-        after_write = None
+        on_policy: Callable[..., Any] | None = None
+        before_dispatch: Callable[..., Any] | None = None
+        after_write: Callable[..., Any] | None = None
         partial_reply = False
         mismatched_reply = False
         require_policy = False
         policy_failed = False
         emit_vote_thread = False
         vote_reply = "complete"
-        vote_thread_actor = None
+        vote_thread_actor: str | None = None
         vote_identity_mode = "legacy"
-        system_comment_type = 3
+        system_comment_type: int | str = 3
         malformed_author_reply = False
-        singleton_continuation = None
-        response_ids = None
+        singleton_continuation: str | None = None
+        response_ids: tuple[object, object] | None = None
         read_late = False
         empty_read = False
         versioned_reply = False
-        readback_policies = None
-        on_changes = None
+        readback_policies: list[dict[str, Any]] | None = None
+        on_changes: Callable[..., Any] | None = None
 
-        def __init__(self):
+        def __init__(self) -> None:
             self.pr = copy.deepcopy(evidence["sections"]["pull_request"]["data"])
             self.iterations = copy.deepcopy(evidence["sections"]["iterations"]["data"])
-            self.threads = []
-            self.calls = []
-            self.other_reviewer = {"id": "other-reviewer", "vote": 5}
-            self.policy_calls = []
-            self.vote = None
+            self.threads: list[dict[str, Any]] = []
+            self.calls: list[tuple[Any, ...]] = []
+            self.other_reviewer: dict[str, Any] = {"id": "other-reviewer", "vote": 5}
+            self.policy_calls: list[str] = []
+            self.vote: int | None = None
 
-        def checkpoint(self):
+        def checkpoint(self) -> None:
             if self.denied is not None:
                 raise self.denied
 
-        def review_check(self, operation, action, current, *, context):
+        def review_check(
+            self, operation: dict[str, Any], action: dict[str, Any], current: dict[str, Any], *, context: Any,
+        ) -> None:
             self.policy_calls.append(action["id"])
             if self.require_policy:
                 from agent_pull_requests.review_executor import ReviewCandidateChanged
@@ -107,7 +119,9 @@ def environment(tmp_path, monkeypatch, request):
             if self.on_policy is not None:
                 self.on_policy(self, action)
 
-        def request(self, method, url, body, *, query, expected_binding, remaining):
+        def request(
+            self, method: str, url: str, body: Any, *, query: object, expected_binding: object, remaining: object,
+        ) -> NativeReviewResponse:
             self.checkpoint()
             if method != "GET" and self.before_dispatch is not None:
                 self.before_dispatch(self)
@@ -143,7 +157,7 @@ def environment(tmp_path, monkeypatch, request):
                 self.vote = body["vote"]
                 if self.emit_vote_thread:
                     actor = self.vote_thread_actor or scope["principal_id"]
-                    event = {
+                    event: dict[str, Any] = {
                         "id": 200 + len(self.threads), "status": 1,
                         "publishedDate": "2026-10-30T00:01:00Z",
                         "properties": {
@@ -202,10 +216,10 @@ def environment(tmp_path, monkeypatch, request):
                     malformed["comments"][0]["author"] = "not-an-author-object"
                     return NativeReviewResponse(201, malformed)
                 return NativeReviewResponse(201, original_reply if self.versioned_reply else copy.deepcopy(thread))
-            thread_id = int(re.search(r"/threads/(\d+)/", url)[1])
+            thread_id = _url_id(r"/threads/(\d+)/", url)
             thread = next(row for row in self.threads if row["id"] == thread_id)
             if method == "PATCH":
-                comment_id = int(re.search(r"/comments/(\d+)", url)[1])
+                comment_id = _url_id(r"/comments/(\d+)", url)
                 comment = next(row for row in thread["comments"] if row["id"] == comment_id)
                 comment["content"] = body["content"]
             else:
@@ -218,8 +232,9 @@ def environment(tmp_path, monkeypatch, request):
             return NativeReviewResponse(200, reply)
 
         @contextmanager
-        def context(self):
-            yield AdoReviewContext(
+        def context(self) -> Iterator[AdoReviewContext]:
+            # The existing protected context constructor is an untyped dynamic boundary.
+            yield cast(Any, AdoReviewContext)(
                 scope, request=self.request, credential_binding=lambda: self.credential,
                 checkpoint=self.checkpoint, review_check=self.review_check,
             )
@@ -227,17 +242,17 @@ def environment(tmp_path, monkeypatch, request):
     return store, selected, generation, attachment, Backend(), Credential
 
 
-def run(environment):
+def run(environment: Environment) -> dict[str, Any]:
     store, selected, generation, attachment, backend, _ = environment
     return execute_review(store, selected, generation, attachment, context_factory=backend.context,
                           checkpoint=backend.checkpoint, expires_at=int(time.time()) + 600, budget_seconds=120)
 
 
-def writes(backend):
+def writes(backend: Any) -> list[tuple[Any, ...]]:
     return [call for call in backend.calls if call[0] != "GET"]
 
 
-def test_legacy_protected_context_without_native_policy_extension_keeps_original_callback(environment, monkeypatch):
+def test_legacy_protected_context_without_native_policy_extension_keeps_original_callback(environment: Environment, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees.providers.azure_owned_review import AdoReviewContext
 
     monkeypatch.delattr(AdoReviewContext, "check_review")
@@ -248,25 +263,25 @@ def test_legacy_protected_context_without_native_policy_extension_keeps_original
 
 
 @pytest.mark.parametrize("outcome", ["complete", "policy_refusal", "unknown", "candidate_changed"])
-def test_reused_context_restores_original_policy_after_each_action(environment, outcome):
+def test_reused_context_restores_original_policy_after_each_action(environment: Environment, outcome: str) -> None:
     store, selected, generation, attachment, backend, _ = environment
     with backend.context() as context:
         original_policy = context.review_check
 
         @contextmanager
-        def reused_context():
+        def reused_context() -> Iterator[Any]:
             assert context.review_check is original_policy
             yield context
 
         if outcome == "policy_refusal":
-            def refuse(_backend, _action):
+            def refuse(_backend: object, _action: object) -> None:
                 raise PermissionError("selected policy withdrawn")
             backend.on_policy = refuse
         elif outcome == "unknown":
             backend.partial_reply = True
         elif outcome == "candidate_changed":
             backend.drift_after_comment = True
-        kwargs = dict(
+        kwargs: dict[str, Any] = dict(
             context_factory=reused_context, checkpoint=backend.checkpoint,
             expires_at=int(time.time()) + 600, budget_seconds=30,
         )
@@ -284,16 +299,16 @@ def test_reused_context_restores_original_policy_after_each_action(environment, 
             assert {"finding", "verdict"} <= set(backend.policy_calls)
 
 
-def test_fresher_native_policy_inputs_recheck_exact_candidate_before_effect(environment):
+def test_fresher_native_policy_inputs_recheck_exact_candidate_before_effect(environment: Environment) -> None:
     backend = environment[4]
     original_context = backend.context
 
     @contextmanager
-    def context():
+    def context() -> Iterator[Any]:
         with original_context() as selected:
             original_perform = selected.perform
 
-            def perform(operation, action):
+            def perform(operation: dict[str, Any], action: dict[str, Any]) -> Any:
                 fresh = selected.read_state()
                 fresh["revision"]["head_sha"] = "d" * 40
                 selected.review_check(operation, action, fresh, context=selected)
@@ -310,7 +325,7 @@ def test_fresher_native_policy_inputs_recheck_exact_candidate_before_effect(envi
 
 
 @pytest.fixture
-def prepared_environment(environment: tuple, prepared_intent: dict) -> tuple:
+def prepared_environment(environment: Environment, prepared_intent: dict[str, Any]) -> Environment:
     store, selected, _, _, _, _ = environment
     selected["version"] = 2
     selected["actions"][0].update({
@@ -320,7 +335,7 @@ def prepared_environment(environment: tuple, prepared_intent: dict) -> tuple:
     return environment
 
 
-def run_prepared(environment: tuple) -> dict:
+def run_prepared(environment: Environment) -> dict[str, Any]:
     store, selected, generation, attachment, backend, _ = environment
     return execute_review(
         store, selected, generation, attachment, context_factory=backend.context,
@@ -330,7 +345,7 @@ def run_prepared(environment: tuple) -> dict:
 
 
 def test_prepared_native_delivery_and_original_receipt_survive_restart_without_another_send(
-    prepared_environment: tuple,
+    prepared_environment: Environment,
 ) -> None:
     store, selected, _, _, backend, _ = prepared_environment
     assert run_prepared(prepared_environment)["status"] == "complete"
@@ -359,7 +374,7 @@ def test_prepared_native_delivery_and_original_receipt_survive_restart_without_a
 
 
 def test_lost_prepared_result_uses_original_native_attribution_not_new_comment_guids(
-    prepared_environment: tuple,
+    prepared_environment: Environment,
 ) -> None:
     store, selected, _, _, backend, _ = prepared_environment
     backend.lose_reply = True
@@ -381,7 +396,7 @@ def test_lost_prepared_result_uses_original_native_attribution_not_new_comment_g
 
 
 def test_copied_prepared_body_or_wrong_scope_cannot_invent_original_native_delivery(
-    prepared_environment: tuple,
+    prepared_environment: Environment,
 ) -> None:
     store, selected, _, _, backend, _ = prepared_environment
     store.admit_review(selected, expires_at=int(time.time()) + 600)
@@ -405,7 +420,7 @@ def test_copied_prepared_body_or_wrong_scope_cannot_invent_original_native_deliv
 
 
 def test_partial_prepared_response_keeps_original_identity_and_partial_native_ids(
-    prepared_environment: tuple,
+    prepared_environment: Environment,
 ) -> None:
     store, selected, _, _, backend, _ = prepared_environment
     backend.partial_reply = True
@@ -421,7 +436,7 @@ def test_partial_prepared_response_keeps_original_identity_and_partial_native_id
 
 @pytest.mark.parametrize("kind", ["reply", "edit_owned_comment"])
 def test_prepared_reply_and_owned_edit_use_actual_target_and_original_receipt(
-    prepared_environment: tuple, kind: str,
+    prepared_environment: Environment, kind: str,
 ) -> None:
     from agent_pull_requests.review_workspace import _record
 
@@ -471,7 +486,7 @@ def test_prepared_reply_and_owned_edit_use_actual_target_and_original_receipt(
 
 
 def test_prepared_execution_is_explicit_and_legacy_markers_do_not_gain_original_identity(
-    environment: tuple, prepared_intent: dict,
+    environment: Environment, prepared_intent: dict[str, Any],
 ) -> None:
     store, selected, _, _, backend, _ = environment
     selected["actions"][0]["body"] = prepared_intent["actions"][0]["body"]
@@ -497,7 +512,7 @@ def test_prepared_execution_is_explicit_and_legacy_markers_do_not_gain_original_
 
 
 def test_unadopted_prepared_storage_refuses_native_execution_without_io_or_mutation(
-    environment: tuple, prepared_intent: dict,
+    environment: Environment, prepared_intent: dict[str, Any],
 ) -> None:
     store, selected, _, _, backend, _ = environment
     selected["version"] = 2
@@ -512,7 +527,7 @@ def test_unadopted_prepared_storage_refuses_native_execution_without_io_or_mutat
 
 @pytest.mark.parametrize("endpoint", ["identity", "pr"])
 @pytest.mark.parametrize("after_effect", [False, True])
-def test_singleton_continuation_retains_structured_action_state(environment, endpoint, after_effect):
+def test_singleton_continuation_retains_structured_action_state(environment: Environment, endpoint: str, after_effect: bool) -> None:
     _, _, _, _, backend, _ = environment
     if after_effect:
         backend.after_write = lambda value: setattr(value, "singleton_continuation", endpoint)
@@ -527,11 +542,11 @@ def test_singleton_continuation_retains_structured_action_state(environment, end
 
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("after_effect", [False, True])
-def test_late_native_read_buffer_is_not_readiness_or_effect_confirmation(environment, empty, after_effect):
+def test_late_native_read_buffer_is_not_readiness_or_effect_confirmation(environment: Environment, empty: bool, after_effect: bool) -> None:
     _, _, _, _, backend, _ = environment
     backend.pr["status"] = "completed"
 
-    def lose_read_completion(value):
+    def lose_read_completion(value: Any) -> None:
         value.read_late = True
         value.empty_read = empty
 
@@ -552,7 +567,7 @@ def test_late_native_read_buffer_is_not_readiness_or_effect_confirmation(environ
     ((False, 1), {"comment_id": 1}),
     ((100, 2**63), {"thread_id": 100}),
 ])
-def test_invalid_response_id_does_not_discard_other_native_id(environment, ids, retained):
+def test_invalid_response_id_does_not_discard_other_native_id(environment: Environment, ids: tuple[object, object], retained: dict[str, int]) -> None:
     _, _, _, _, backend, _ = environment
     backend.response_ids = ids
     result = run(environment)
@@ -563,7 +578,7 @@ def test_invalid_response_id_does_not_discard_other_native_id(environment, ids, 
 
 
 @pytest.mark.parametrize("target,value", [("thread", None), ("comment", None), ("thread", 0), ("comment", True)])
-def test_marked_readback_without_valid_native_ids_retains_unknown(environment, target, value):
+def test_marked_readback_without_valid_native_ids_retains_unknown(environment: Environment, target: str, value: int | bool | None) -> None:
     _, _, _, _, backend, _ = environment
     backend.lose_reply = True
     assert run(environment)["status"] == "unknown"
@@ -580,10 +595,10 @@ def test_marked_readback_without_valid_native_ids_retains_unknown(environment, t
 
 @pytest.mark.parametrize("shape", ["duplicate", "source", "common", "metadata"])
 @pytest.mark.parametrize("after_effect", [False, True])
-def test_malformed_or_duplicate_iteration_evidence_retains_action_states(environment, shape, after_effect):
+def test_malformed_or_duplicate_iteration_evidence_retains_action_states(environment: Environment, shape: str, after_effect: bool) -> None:
     _, _, _, _, backend, _ = environment
 
-    def corrupt(value):
+    def corrupt(value: Any) -> None:
         latest = max(value.iterations, key=lambda row: row["id"])
         if shape == "duplicate":
             conflict = copy.deepcopy(latest)
@@ -605,18 +620,19 @@ def test_malformed_or_duplicate_iteration_evidence_retains_action_states(environ
 
 
 @pytest.mark.parametrize("field", ["threadContext", "pullRequestThreadContext", "properties", "parentCommentId", "commentType"])
-def test_unrelated_metadata_on_confirmed_new_thread_cannot_advance_selection(environment, field):
+def test_unrelated_metadata_on_confirmed_new_thread_cannot_advance_selection(environment: Environment, field: str) -> None:
     _, _, _, _, backend, _ = environment
 
-    def drift(value):
+    def drift(value: Any) -> None:
         thread = value.threads[0]
         if field in ("parentCommentId", "commentType"):
             thread["comments"][0][field] = 2
         else:
-            thread[field] = (
+            unrelated: dict[str, Any] = (
                 {"CodeReviewThreadType": {"$value": "UnrelatedType"}}
                 if field == "properties" else {"filePath": "/unselected.txt"}
             )
+            thread[field] = unrelated
 
     backend.after_write = drift
     result = run(environment)
@@ -629,7 +645,7 @@ def test_unrelated_metadata_on_confirmed_new_thread_cannot_advance_selection(env
     assert len(writes(backend)) == 1
 
 
-def test_real_store_and_bound_transport_complete_without_completion_or_other_reviewer_changes(environment):
+def test_real_store_and_bound_transport_complete_without_completion_or_other_reviewer_changes(environment: Environment) -> None:
     store, selected, generation, attachment, backend, _ = environment
     original = copy.deepcopy((generation, attachment, backend.pr, backend.other_reviewer))
     result = run(environment)
@@ -645,7 +661,7 @@ def test_real_store_and_bound_transport_complete_without_completion_or_other_rev
 
 
 @pytest.mark.parametrize("drift", ["head", "discussion", "observer_material", "renewal"])
-def test_pre_send_source_discussion_and_actual_write_binding_drift_never_votes(environment, drift):
+def test_pre_send_source_discussion_and_actual_write_binding_drift_never_votes(environment: Environment, drift: str) -> None:
     _, _, _, _, backend, Credential = environment
     if drift == "head":
         backend.pr["lastMergeSourceCommit"]["commitId"] = "c" * 40
@@ -660,7 +676,7 @@ def test_pre_send_source_discussion_and_actual_write_binding_drift_never_votes(e
     assert writes(backend) == []
 
 
-def test_lost_native_comment_reply_is_attributed_read_only_without_reposting(environment):
+def test_lost_native_comment_reply_is_attributed_read_only_without_reposting(environment: Environment) -> None:
     _, _, _, _, backend, _ = environment
     backend.lose_reply = True
     first = run(environment)
@@ -673,7 +689,7 @@ def test_lost_native_comment_reply_is_attributed_read_only_without_reposting(env
 
 
 @pytest.mark.parametrize("action", ["finding", "verdict"])
-def test_unknown_vote_value_or_unmarked_matching_content_never_confirms_or_replays(environment, action):
+def test_unknown_vote_value_or_unmarked_matching_content_never_confirms_or_replays(environment: Environment, action: str) -> None:
     store, selected, _, _, backend, _ = environment
     if action == "verdict":
         selected["actions"].reverse()
@@ -688,7 +704,7 @@ def test_unknown_vote_value_or_unmarked_matching_content_never_confirms_or_repla
     assert writes(backend) == []
 
 
-def test_unrelated_reply_after_known_effect_preserves_receipt_and_stops_verdict(environment):
+def test_unrelated_reply_after_known_effect_preserves_receipt_and_stops_verdict(environment: Environment) -> None:
     _, _, _, _, backend, _ = environment
     backend.drift_after_comment = True
     result = run(environment)
@@ -698,7 +714,7 @@ def test_unrelated_reply_after_known_effect_preserves_receipt_and_stops_verdict(
     assert len(writes(backend)) == 1 and backend.vote is None
 
 
-def test_existing_owner_denial_is_original_and_does_not_create_effect(environment):
+def test_existing_owner_denial_is_original_and_does_not_create_effect(environment: Environment) -> None:
     _, _, _, _, backend, _ = environment
     denied = PermissionError("existing owner cancelled")
     backend.denied = denied
@@ -707,7 +723,7 @@ def test_existing_owner_denial_is_original_and_does_not_create_effect(environmen
     assert error.value is denied and writes(backend) == []
 
 
-def test_existing_transport_refuses_credential_change_at_actual_dispatch(environment):
+def test_existing_transport_refuses_credential_change_at_actual_dispatch(environment: Environment) -> None:
     _, _, _, _, backend, Credential = environment
     backend.before_dispatch = lambda value: setattr(value, "credential", Credential())
     result = run(environment)
@@ -717,7 +733,7 @@ def test_existing_transport_refuses_credential_change_at_actual_dispatch(environ
 
 
 @pytest.mark.parametrize("error_type", [PermissionError, RuntimeError])
-def test_owner_loss_after_backend_acceptance_keeps_durable_unknown_and_no_following_vote(environment, error_type):
+def test_owner_loss_after_backend_acceptance_keeps_durable_unknown_and_no_following_vote(environment: Environment, error_type: type[Exception]) -> None:
     store, selected, _, _, backend, _ = environment
     denied = error_type("existing owner lost/cancelled after acceptance")
     backend.after_write = lambda value: setattr(value, "denied", denied)
@@ -728,7 +744,7 @@ def test_owner_loss_after_backend_acceptance_keeps_durable_unknown_and_no_follow
     assert state["actions"][0]["state"] == "unknown" and state["actions"][1]["state"] == "unattempted"
 
 
-def test_partial_native_reply_retains_ids_and_is_never_automatically_reposted(environment):
+def test_partial_native_reply_retains_ids_and_is_never_automatically_reposted(environment: Environment) -> None:
     store, selected, _, _, backend, _ = environment
     backend.partial_reply = True
     result = run(environment)
@@ -741,7 +757,7 @@ def test_partial_native_reply_retains_ids_and_is_never_automatically_reposted(en
 
 
 @pytest.mark.parametrize("kind,owned", [("reply", True), ("edit_owned_comment", True), ("edit_owned_comment", False)])
-def test_selected_reply_and_edit_apply_only_to_fresh_native_owned_target(environment, kind, owned):
+def test_selected_reply_and_edit_apply_only_to_fresh_native_owned_target(environment: Environment, kind: str, owned: bool) -> None:
     from agent_pull_requests.review_workspace import _record
     _, selected, generation, attachment, backend, _ = environment
     principal = selected["scope"]["principal_id"]
@@ -766,7 +782,7 @@ def test_selected_reply_and_edit_apply_only_to_fresh_native_owned_target(environ
         assert writes(backend) == [] and backend.threads == [thread]
 
 
-def test_unverified_native_response_retains_complete_ids_without_confirming(environment):
+def test_unverified_native_response_retains_complete_ids_without_confirming(environment: Environment) -> None:
     _, _, _, _, backend, _ = environment
     backend.mismatched_reply = True
     result = run(environment)
@@ -777,7 +793,7 @@ def test_unverified_native_response_retains_complete_ids_without_confirming(envi
 
 
 @pytest.mark.parametrize("kind", ["reply", "edit_owned_comment"])
-def test_multiple_confirmed_own_updates_advance_only_their_expected_thread_state(environment, kind):
+def test_multiple_confirmed_own_updates_advance_only_their_expected_thread_state(environment: Environment, kind: str) -> None:
     from agent_pull_requests.review_workspace import _record
     _, selected, generation, attachment, backend, _ = environment
     principal = selected["scope"]["principal_id"]
@@ -788,7 +804,7 @@ def test_multiple_confirmed_own_updates_advance_only_their_expected_thread_state
     generation["sections"]["discussions"]["data"] = [_record("discussions", thread)]
     generation["id"] = _digest({key: value for key, value in generation.items() if key != "id"})
     selected["generation_id"] = attachment["generation_id"] = generation["id"]
-    actions = []
+    actions: list[dict[str, Any]] = []
     for index, body in enumerate(("First selected update", "Second selected update")):
         action = {"id": f"update-{index}", "kind": kind, "thread_id": 50, "body": body}
         if kind == "edit_owned_comment":
@@ -801,12 +817,12 @@ def test_multiple_confirmed_own_updates_advance_only_their_expected_thread_state
     assert run(environment)["status"] == "complete" and len(writes(backend)) == 3
 
 
-def test_pre_send_store_failure_never_enters_mutation_transport(environment, monkeypatch):
+def test_pre_send_store_failure_never_enters_mutation_transport(environment: Environment, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_pull_requests import watch_replay_store as storage
     store, selected, _, _, backend, _ = environment
     original = storage._atomic_write_json
 
-    def fail(path, document):
+    def fail(path: Path, document: dict[str, Any]) -> None:
         if document.get("reviews") and document["reviews"][0]["actions"][0]["state"] == "unknown":
             raise OSError("synthetic durable-fence failure")
         original(path, document)
@@ -818,9 +834,9 @@ def test_pre_send_store_failure_never_enters_mutation_transport(environment, mon
                                 expires_at=int(time.time()) + 600)["actions"][0]["state"] == "unattempted"
 
 
-def test_full_receipt_reservation_refuses_before_any_backend_context(environment):
+def test_full_receipt_reservation_refuses_before_any_backend_context(environment: Environment) -> None:
     _, _, _, _, backend, _ = environment
-    def unavailable_context():
+    def unavailable_context() -> None:
         raise AssertionError("backend opened after rejected data admission")
     store, selected, generation, attachment, _, _ = environment
     document = json.loads(store.path.read_text())
@@ -832,7 +848,7 @@ def test_full_receipt_reservation_refuses_before_any_backend_context(environment
     assert writes(backend) == []
 
 
-def test_existing_caller_policy_refreshes_actual_evaluations_through_the_same_bound_context(environment):
+def test_existing_caller_policy_refreshes_actual_evaluations_through_the_same_bound_context(environment: Environment) -> None:
     _, _, _, _, backend, _ = environment
     backend.require_policy = backend.policy_failed = True
     result = run(environment)
@@ -841,7 +857,7 @@ def test_existing_caller_policy_refreshes_actual_evaluations_through_the_same_bo
     assert evaluations and all(call[3] is backend.credential for call in evaluations)
 
 
-def test_ambiguous_native_marker_matches_remain_unknown_without_new_writes(environment):
+def test_ambiguous_native_marker_matches_remain_unknown_without_new_writes(environment: Environment) -> None:
     _, _, _, _, backend, _ = environment
     backend.lose_reply = True
     assert run(environment)["status"] == "unknown"
@@ -855,7 +871,7 @@ def test_ambiguous_native_marker_matches_remain_unknown_without_new_writes(envir
 
 
 @pytest.mark.parametrize("vote_first", [False, True])
-def test_late_native_reply_does_not_report_success_or_repeat_a_write(environment, vote_first):
+def test_late_native_reply_does_not_report_success_or_repeat_a_write(environment: Environment, vote_first: bool) -> None:
     store, selected, generation, attachment, backend, _ = environment
     now = [1.0]
     if vote_first:
@@ -872,7 +888,7 @@ def test_late_native_reply_does_not_report_success_or_repeat_a_write(environment
 
 
 @pytest.mark.parametrize("other_actor", [False, True])
-def test_only_confirmed_own_vote_system_events_advance_expected_discussions(environment, other_actor):
+def test_only_confirmed_own_vote_system_events_advance_expected_discussions(environment: Environment, other_actor: bool) -> None:
     _, selected, _, _, backend, _ = environment
     selected["actions"].reverse()
     backend.emit_vote_thread = True
@@ -887,7 +903,7 @@ def test_only_confirmed_own_vote_system_events_advance_expected_discussions(envi
 
 
 @pytest.mark.parametrize("reply", ["missing", "contradictory"])
-def test_unverified_vote_reply_keeps_native_reviewer_id_without_value_based_confirmation(environment, reply):
+def test_unverified_vote_reply_keeps_native_reviewer_id_without_value_based_confirmation(environment: Environment, reply: str) -> None:
     _, selected, _, _, backend, _ = environment
     selected["actions"].reverse()
     backend.emit_vote_thread = True
@@ -902,7 +918,7 @@ def test_unverified_vote_reply_keeps_native_reviewer_id_without_value_based_conf
 
 
 @pytest.mark.parametrize("identity_mode,system_type", [("indexed", 3), ("indexed", "system"), ("conflict", 3)])
-def test_native_indexed_vote_identity_and_system_enum_are_resolved_before_normalization(environment, identity_mode, system_type):
+def test_native_indexed_vote_identity_and_system_enum_are_resolved_before_normalization(environment: Environment, identity_mode: str, system_type: int | str) -> None:
     _, selected, _, _, backend, _ = environment
     selected["actions"].reverse()
     backend.emit_vote_thread = True
@@ -913,7 +929,7 @@ def test_native_indexed_vote_identity_and_system_enum_are_resolved_before_normal
 
 
 @pytest.mark.parametrize("kind", ["comment", "reply", "edit_owned_comment"])
-def test_malformed_native_author_retains_known_ids_as_unconfirmed(environment, kind):
+def test_malformed_native_author_retains_known_ids_as_unconfirmed(environment: Environment, kind: str) -> None:
     from agent_pull_requests.review_workspace import _record
     _, selected, generation, attachment, backend, _ = environment
     if kind != "comment":

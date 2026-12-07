@@ -3,18 +3,24 @@
 from copy import deepcopy
 import base64
 import json
+from email.message import Message
 from io import BytesIO
+from collections.abc import Iterable
+from typing import Any, cast
 from urllib.error import HTTPError
+from urllib.request import Request
 
 import pytest
 
 from agent_worktrees.pr_observation_config import ObservationConfig, PolicyRule
 from agent_worktrees.pr_contract import Baseline, compute_events
+from agent_worktrees.pr_observation import Gate, Observation
 from agent_worktrees.pr_observation_events import read_cursor
 from agent_worktrees.providers import azure_observation as ado
 from agent_worktrees.providers.azure_devops import AzureDevOpsProvider
 from agent_worktrees.providers.azure_observation_reads import AdoReader, Collection
 from agent_worktrees.providers.base import ProviderError
+from agent_worktrees.pr_snapshot import PRSnapshot
 
 
 HEAD, MERGE = "a" * 40, "b" * 40
@@ -23,12 +29,14 @@ APPROVED = "2026-01-01T10:01:00Z"
 EARLIER = "2026-01-01T09:59:00Z"
 
 
-def vote(actor, value=10, *, required=False, group=False, groups=()):
+def vote(
+    actor: str, value: object = 10, *, required: bool = False, group: bool = False, groups: Iterable[str] = (),
+) -> dict[str, Any]:
     return {"id": actor, "displayName": actor, "vote": value, "isRequired": required,
             "isContainer": group, "votedFor": [{"id": member} for member in groups]}
 
 
-def event(number=1, actor="reviewer", value=10, at=APPROVED):
+def event(number: int = 1, actor: str = "reviewer", value: object = 10, at: object = APPROVED) -> dict[str, Any]:
     return {
         "id": number, "publishedDate": at, "comments": [{"commentType": "system"}],
         "properties": {
@@ -39,7 +47,7 @@ def event(number=1, actor="reviewer", value=10, at=APPROVED):
     }
 
 
-def thread(status="active", *, iteration=1, actor="reviewer"):
+def thread(status: str = "active", *, iteration: object = 1, actor: str = "reviewer") -> dict[str, Any]:
     return {
         "id": 5, "status": status, "lastUpdatedDate": APPROVED,
         "comments": [{"id": 1, "commentType": "text", "author": {"id": actor},
@@ -49,7 +57,10 @@ def thread(status="active", *, iteration=1, actor="reviewer"):
     }
 
 
-def policy(number=1, state="approved", *, name="Build", settings=None, source=HEAD, required=True):
+def policy(
+    number: int = 1, state: str = "approved", *, name: str = "Build", settings: dict[str, Any] | None = None,
+    source: object = HEAD, required: bool = True,
+) -> dict[str, Any]:
     type_id = (ado.MINIMUM_APPROVAL_POLICY if settings and
                any(key in settings for key in ("minimumApproverCount", "requireVoteOnLastIteration",
                                                "requireVoteOnEachIteration"))
@@ -66,8 +77,8 @@ def policy(number=1, state="approved", *, name="Build", settings=None, source=HE
 
 
 class Reader:
-    def __init__(self):
-        self.data = {
+    def __init__(self) -> None:
+        self.data: dict[str, Any] = {
             "status": "active", "mergeStatus": "succeeded", "title": "Example",
             "createdBy": {"id": "author"}, "lastMergeSourceCommit": {"commitId": HEAD},
             "lastMergeCommit": {"commitId": MERGE}, "targetRefName": "refs/heads/main",
@@ -82,48 +93,48 @@ class Reader:
         self.thread_rows = Collection((event(),))
         self.policy_rows = Collection((policy(),))
         self.status_rows = Collection()
-        self.configuration_rows = None
-        self.after = None
-        self.calls = []
+        self.configuration_rows: Collection | None = None
+        self.after: dict[str, Any] | None = None
+        self.calls: list[str] = []
 
-    def pr(self):
+    def pr(self) -> dict[str, Any]:
         self.calls.append("pr")
         return deepcopy(self.after if self.after and self.calls.count("pr") > 1 else self.data)
 
-    def iterations(self):
+    def iterations(self) -> Collection:
         self.calls.append("iterations")
         return self.iteration_rows
 
-    def threads(self):
+    def threads(self) -> Collection:
         self.calls.append("threads")
         return self.thread_rows
 
-    def statuses(self):
+    def statuses(self) -> Collection:
         self.calls.append("statuses")
         return self.status_rows
 
-    def evaluations(self, project, number):
+    def evaluations(self, project: str, number: int) -> Collection:
         self.calls.append("policies")
         assert project == "project-id" and number == 7
         return self.policy_rows
 
-    def configurations(self, repository, ref):
+    def configurations(self, repository: str, ref: str) -> Collection:
         self.calls.append("configurations")
         assert repository == "repository-id" and ref == "refs/heads/main"
         if self.configuration_rows is not None:
             return self.configuration_rows
         return Collection(tuple(row["configuration"] for row in self.policy_rows.records))
 
-    def build(self, number):
+    def build(self, number: object) -> dict[str, Any]:
         self.calls.append("build")
         return {"sourceVersion": MERGE}
 
-    def failed_tasks(self, number):
+    def failed_tasks(self, number: object) -> tuple[dict[str, Any], ...]:
         self.calls.append("timeline")
         return ({"task": "Compile", "errors": ["Example compile failure"], "log": ""},)
 
 
-def read(reader, config=None):
+def read(reader: Reader, config: ObservationConfig | None = None) -> PRSnapshot:
     return ado.get_snapshot(
         AzureDevOpsProvider(), "Project/repository", 7,
         api_base="https://dev.azure.com/example", token=None, observation=config,
@@ -131,22 +142,27 @@ def read(reader, config=None):
     )
 
 
-def gates(snapshot):
-    return {gate.id: gate for gate in snapshot.observation.gates}
+def observed(snapshot: PRSnapshot) -> Observation:
+    assert snapshot.observation is not None
+    return snapshot.observation
 
 
-def test_native_current_evidence_is_shared_with_status_and_wait():
+def gates(snapshot: PRSnapshot) -> dict[str, Gate]:
+    return {gate.id: gate for gate in observed(snapshot).gates}
+
+
+def test_native_current_evidence_is_shared_with_status_and_wait() -> None:
     reader = Reader()
     result = read(reader)
     assert result.head_sha == HEAD and result.checks_state == "success"
-    assert result.observation.to_dict()["all_required_satisfied"]
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert observed(result).to_dict()["all_required_satisfied"]
+    assert not observed(result).to_dict()["ready_for_human"]
     assert reader.calls.count("pr") == 2
-    assert result.observation.source_push_at == POSTED
+    assert observed(result).source_push_at == POSTED
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_native_indexed_vote_identity_is_resolved_without_losing_discussions(legacy):
+def test_native_indexed_vote_identity_is_resolved_without_losing_discussions(legacy: bool) -> None:
     reader = Reader()
     row = event()
     if not legacy:
@@ -156,76 +172,76 @@ def test_native_indexed_vote_identity_is_resolved_without_losing_discussions(leg
     reader.thread_rows = Collection((row, thread("fixed")))
 
     result = read(reader)
-    assert result.observation.complete
-    assert result.observation.approval_events[0].actor_id == "reviewer"
+    assert observed(result).complete
+    assert observed(result).approval_events[0].actor_id == "reviewer"
     assert gates(result)["comments_resolved"].state == "satisfied"
-    assert result.observation.to_dict()["all_required_satisfied"]
+    assert observed(result).to_dict()["all_required_satisfied"]
 
 
 @pytest.mark.parametrize("identities", [None, {}, {"1": {}}, {"1": {"id": ""}}, {"1": {"id": 1}}])
-def test_invalid_indexed_vote_identity_cannot_fall_back_to_a_legacy_actor(identities):
+def test_invalid_indexed_vote_identity_cannot_fall_back_to_a_legacy_actor(identities: object) -> None:
     reader = Reader()
     row = event()
     row["properties"]["CodeReviewVotedByIdentity"] = {"$value": "1"}
     row["identities"] = identities
     reader.thread_rows = Collection((row,))
     result = read(reader)
-    assert not result.observation.complete
-    assert "read_evidence" in result.observation.to_dict()["unknown"]
+    assert not observed(result).complete
+    assert "read_evidence" in observed(result).to_dict()["unknown"]
 
 
-def test_conflicting_native_and_legacy_vote_actors_remain_unknown():
+def test_conflicting_native_and_legacy_vote_actors_remain_unknown() -> None:
     reader = Reader()
     row = event(actor="another-reviewer")
     row["properties"]["CodeReviewVotedByIdentity"] = {"$value": "1"}
     row["identities"] = {"1": {"id": "reviewer"}}
     reader.thread_rows = Collection((row,))
-    assert not read(reader).observation.complete
+    assert not observed(read(reader)).complete
 
 
 @pytest.mark.parametrize("value", [None, {}, {"$value": None}, {"$value": ""}, {"$value": False}, ""])
-def test_present_malformed_index_property_cannot_fall_back_to_legacy_actor(value):
+def test_present_malformed_index_property_cannot_fall_back_to_legacy_actor(value: object) -> None:
     reader = Reader()
     row = event()
     row["properties"]["CodeReviewVotedByIdentity"] = value
     reader.thread_rows = Collection((row,))
     result = read(reader)
-    assert not result.observation.complete
-    assert "read_evidence" in result.observation.to_dict()["unknown"]
-    assert not result.observation.to_dict()["all_required_satisfied"]
+    assert not observed(result).complete
+    assert "read_evidence" in observed(result).to_dict()["unknown"]
+    assert not observed(result).to_dict()["all_required_satisfied"]
 
 
 @pytest.mark.parametrize("reference,actor", [("", "reviewer"), (" ", "reviewer"), ("1", " ")])
-def test_empty_index_or_actor_is_not_native_identity_evidence(reference, actor):
+def test_empty_index_or_actor_is_not_native_identity_evidence(reference: str, actor: str) -> None:
     reader = Reader()
     row = event()
     row["properties"]["CodeReviewVotedByIdentity"] = {"$value": reference}
     row["identities"] = {reference: {"id": actor}}
     reader.thread_rows = Collection((row,))
-    assert not read(reader).observation.complete
+    assert not observed(read(reader)).complete
 
 
 @pytest.mark.parametrize("value", [10.5, True, None, "010", " 10 "])
-def test_malformed_native_vote_value_does_not_become_an_approval(value):
+def test_malformed_native_vote_value_does_not_become_an_approval(value: object) -> None:
     reader = Reader()
     row = event()
     row["properties"]["CodeReviewVoteResult"] = {"$value": value}
     reader.thread_rows = Collection((row,))
-    assert not read(reader).observation.complete
+    assert not observed(read(reader)).complete
 
 
 @pytest.mark.parametrize("value", [-5, -10])
-def test_enabling_reviews_does_not_invent_an_existing_negative_vote_event(value):
+def test_enabling_reviews_does_not_invent_an_existing_negative_vote_event(value: object) -> None:
     reader = Reader()
     reader.data["reviewers"] = [vote("reviewer", value)]
     reader.thread_rows = Collection()
     skipped = read(reader, ObservationConfig(reviews=False))
-    assert skipped.observation.complete
-    assert not skipped.observation.to_dict()["votes_known"]
+    assert observed(skipped).complete
+    assert not observed(skipped).to_dict()["votes_known"]
     baseline = Baseline.from_cursor(Baseline.from_snapshot(skipped).to_cursor())
     reader.calls.clear()
     recovered = read(reader)
-    assert recovered.observation.to_dict()["votes_known"]
+    assert observed(recovered).to_dict()["votes_known"]
     assert compute_events(baseline, recovered, ("changes_requested",)) == []
     assert read_cursor(baseline.observation_cursor)["negative_votes"] is None
     known = Baseline.from_snapshot(recovered)
@@ -233,7 +249,7 @@ def test_enabling_reviews_does_not_invent_an_existing_negative_vote_event(value)
 
 
 @pytest.mark.parametrize("updated_field", ["content", "lastUpdatedDate", "isDeleted"])
-def test_edit_before_last_reply_wakes_wait_without_persisting_comment_bodies(updated_field):
+def test_edit_before_last_reply_wakes_wait_without_persisting_comment_bodies(updated_field: str) -> None:
     reader = Reader()
     original = thread()
     original["comments"][0]["content"] = "Original earlier comment body"
@@ -253,27 +269,27 @@ def test_edit_before_last_reply_wakes_wait_without_persisting_comment_bodies(upd
     }[updated_field]
     reader.thread_rows = Collection((event(), edited))
     after = read(reader)
-    assert before.observation.discussions[0].comment_id == after.observation.discussions[0].comment_id
-    assert before.observation.discussions[0].updated_at == after.observation.discussions[0].updated_at
+    assert observed(before).discussions[0].comment_id == observed(after).discussions[0].comment_id
+    assert observed(before).discussions[0].updated_at == observed(after).discussions[0].updated_at
     assert compute_events(baseline, after, ("threads_changed",)) == [{"event": "threads_changed"}]
     for result in (before, after):
-        serialized = json.dumps(result.observation.to_dict())
+        serialized = json.dumps(observed(result).to_dict())
         assert "earlier comment body" not in serialized
         assert "Unchanged last reply body" not in serialized
 
 
-def test_persisted_approval_is_not_reset_but_does_not_establish_latest_push_approval():
+def test_persisted_approval_is_not_reset_but_does_not_establish_latest_push_approval() -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     result = read(reader)
     assert gates(result)["minimum_approvals"].state == "satisfied"
     assert gates(result)["latest_push_approval"].state == "blocked"
-    assert result.observation.to_dict()["ready_for_human"]
-    assert result.observation.votes[0].vote == 10
+    assert observed(result).to_dict()["ready_for_human"]
+    assert observed(result).votes[0].vote == 10
 
 
 @pytest.mark.parametrize("requirement", ["requireVoteOnLastIteration", "requireVoteOnEachIteration"])
-def test_current_native_latest_iteration_policy_can_prove_a_same_vote_reapproval(requirement):
+def test_current_native_latest_iteration_policy_can_prove_a_same_vote_reapproval(requirement: str) -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     reader.policy_rows = Collection((policy(
@@ -287,7 +303,7 @@ def test_current_native_latest_iteration_policy_can_prove_a_same_vote_reapproval
     assert gates(read(reader))["latest_push_approval"].state != "satisfied"
 
 
-def test_policy_without_latest_iteration_requirement_or_fresh_binding_is_not_proof():
+def test_policy_without_latest_iteration_requirement_or_fresh_binding_is_not_proof() -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     old = policy(name="Reviewers", settings={"minimumApproverCount": 1})
@@ -299,7 +315,7 @@ def test_policy_without_latest_iteration_requirement_or_fresh_binding_is_not_pro
     assert gates(read(reader))["latest_push_approval"].state == "blocked"
 
 
-def test_custom_policy_cannot_impersonate_native_latest_iteration_semantics_with_an_unused_setting():
+def test_custom_policy_cannot_impersonate_native_latest_iteration_semantics_with_an_unused_setting() -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     custom = policy(name="Custom", settings={"requireVoteOnLastIteration": True})
@@ -308,7 +324,7 @@ def test_custom_policy_cannot_impersonate_native_latest_iteration_semantics_with
     assert gates(read(reader))["latest_push_approval"].state != "satisfied"
 
 
-def test_superseded_native_approval_policy_cannot_prove_a_newer_rejected_gate():
+def test_superseded_native_approval_policy_cannot_prove_a_newer_rejected_gate() -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     old = policy(name="Reviewers", settings={"requireVoteOnLastIteration": True})
@@ -323,7 +339,7 @@ def test_superseded_native_approval_policy_cannot_prove_a_newer_rejected_gate():
     ("2026-01-01T12:00:00+02:00", "2026-01-01T09:01:00-01:00"),
 ])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_evaluation_chronology_uses_instants_not_string_or_evaluation_id(older, newer, reverse):
+def test_evaluation_chronology_uses_instants_not_string_or_evaluation_id(older: str, newer: str, reverse: bool) -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     old = policy(name="Reviewers", settings={"requireVoteOnLastIteration": True})
@@ -338,7 +354,7 @@ def test_evaluation_chronology_uses_instants_not_string_or_evaluation_id(older, 
 
 @pytest.mark.parametrize("at", [None, "", "invalid", "2026-01-01T10:00:00",
                                "2026-01-01T11:01:00+01:00"])
-def test_missing_or_ambiguous_evaluation_chronology_cannot_prove_readiness(at):
+def test_missing_or_ambiguous_evaluation_chronology_cannot_prove_readiness(at: object) -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     old = policy(name="Reviewers", settings={"requireVoteOnLastIteration": True})
@@ -348,14 +364,14 @@ def test_missing_or_ambiguous_evaluation_chronology_cannot_prove_readiness(at):
     result = read(reader)
     assert gates(result)["latest_push_approval"].state == "blocked"
     assert gates(result)["policy_evidence"].state == "unknown"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
 @pytest.mark.parametrize(("older", "newer"), [
     ("2026-01-01T10:00:00Z", "2026-01-01T10:00:00.5Z"),
     ("2026-01-01T12:00:00+02:00", "2026-01-01T09:01:00-01:00"),
 ])
-def test_native_status_chronology_uses_instants(older, newer):
+def test_native_status_chronology_uses_instants(older: str, newer: str) -> None:
     reader = Reader()
     reader.policy_rows = Collection((policy(settings={
         "statusName": "example", "invalidateOnSourceUpdate": True,
@@ -368,7 +384,7 @@ def test_native_status_chronology_uses_instants(older, newer):
 
 
 @pytest.mark.parametrize("at", [None, "invalid", "2026-01-01T11:01:00+01:00"])
-def test_unrankable_native_status_cannot_prove_readiness(at):
+def test_unrankable_native_status_cannot_prove_readiness(at: object) -> None:
     reader = Reader()
     reader.policy_rows = Collection((policy(settings={
         "statusName": "example", "invalidateOnSourceUpdate": True,
@@ -379,10 +395,10 @@ def test_unrankable_native_status_cannot_prove_readiness(at):
     ))
     result = read(reader)
     assert gates(result)["policy_evidence"].state == "unknown"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
-def test_author_fresh_approval_is_independent_of_non_author_minimum():
+def test_author_fresh_approval_is_independent_of_non_author_minimum() -> None:
     reader = Reader()
     reader.data["reviewers"].append(vote("author"))
     reader.thread_rows = Collection((event(1, at=EARLIER), event(2, actor="author")))
@@ -395,7 +411,7 @@ def test_author_fresh_approval_is_independent_of_non_author_minimum():
     assert gates(result)["latest_push_approval"].state == "satisfied"
 
 
-def test_branch_roster_does_not_impose_unrelated_repository_or_path_scoped_policies():
+def test_branch_roster_does_not_impose_unrelated_repository_or_path_scoped_policies() -> None:
     reader = Reader()
     conditional = policy(2, settings={"filenamePatterns": ["/other/**"]})["configuration"]
     repository_setting = policy(3, settings={"scope": [{"repositoryId": "repository-id"}]})["configuration"]
@@ -403,12 +419,12 @@ def test_branch_roster_does_not_impose_unrelated_repository_or_path_scoped_polic
         policy()["configuration"], conditional, repository_setting,
     ))
     result = read(reader)
-    assert result.observation.complete
-    assert result.observation.to_dict()["all_required_satisfied"]
-    assert set(p.id for p in result.observation.policies) == {"1"}
+    assert observed(result).complete
+    assert observed(result).to_dict()["all_required_satisfied"]
+    assert set(p.id for p in observed(result).policies) == {"1"}
 
 
-def test_discussion_report_exposes_native_thread_bound_reply_fingerprint():
+def test_discussion_report_exposes_native_thread_bound_reply_fingerprint() -> None:
     from agent_worktrees.providers.azure_discussions import get_report
     from agent_worktrees.providers.azure_remediation import thread_fingerprint
     reader = Reader()
@@ -419,7 +435,7 @@ def test_discussion_report_exposes_native_thread_bound_reply_fingerprint():
     row["isDeleted"] = False
     row["pullRequestThreadContext"]["iterationContext"]["firstComparingIteration"] = 1
     reader.thread_rows = Collection((row,))
-    report = get_report(AzureDevOpsProvider(), "Project/repository", 7,
+    report = cast(Any, get_report)(AzureDevOpsProvider(), "Project/repository", 7,
                         api_base="https://dev.azure.com/example", token=None,
                         reader_factory=lambda *args: reader)
     assert report["complete"]
@@ -429,13 +445,13 @@ def test_discussion_report_exposes_native_thread_bound_reply_fingerprint():
     assert report["threads"][0]["fingerprint"] != thread_fingerprint(changed)
 
 
-def test_readable_discussion_with_incomplete_reply_evidence_remains_readable():
+def test_readable_discussion_with_incomplete_reply_evidence_remains_readable() -> None:
     from agent_worktrees.providers.azure_discussions import get_report
     reader = Reader()
     row = thread()
     row["comments"][0]["content"] = "Readable feedback"
     reader.thread_rows = Collection((row,))
-    report = get_report(AzureDevOpsProvider(), "Project/repository", 7,
+    report = cast(Any, get_report)(AzureDevOpsProvider(), "Project/repository", 7,
                         api_base="https://dev.azure.com/example", token=None,
                         reader_factory=lambda *args: reader)
     assert report["complete"]
@@ -444,7 +460,7 @@ def test_readable_discussion_with_incomplete_reply_evidence_remains_readable():
     assert report["threads"][0]["reply_error"]
 
 
-def test_applicable_conditional_policy_retains_rejection_and_configuration_freshness():
+def test_applicable_conditional_policy_retains_rejection_and_configuration_freshness() -> None:
     reader = Reader()
     row = policy(2, "rejected", settings={"filenamePatterns": ["/example/**"]})
     row["configuration"]["revision"] = 1
@@ -455,7 +471,7 @@ def test_applicable_conditional_policy_retains_rejection_and_configuration_fresh
     result = read(reader)
     assert gates(result)["policy:2"].state == "blocked"
     assert gates(result)["policy_evidence"].state == "unknown"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
 @pytest.mark.parametrize("settings", [
@@ -464,15 +480,15 @@ def test_applicable_conditional_policy_retains_rejection_and_configuration_fresh
     {"filenamePatterns": "invalid"},
     {"filenamePatterns": [""]},
 ])
-def test_invalid_roster_applicability_evidence_remains_unknown(settings):
+def test_invalid_roster_applicability_evidence_remains_unknown(settings: dict[str, Any]) -> None:
     reader = Reader()
     reader.configuration_rows = Collection((policy(2, settings=settings)["configuration"],))
     result = read(reader)
     assert gates(result)["policy_evidence"].state == "unknown"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
-def test_one_person_may_satisfy_multiple_native_required_sets_without_disjoint_assignment():
+def test_one_person_may_satisfy_multiple_native_required_sets_without_disjoint_assignment() -> None:
     reader = Reader()
     reader.data["reviewers"] = [
         vote("reviewer", groups=("group-a", "group-b")),
@@ -489,40 +505,40 @@ def test_one_person_may_satisfy_multiple_native_required_sets_without_disjoint_a
 
 
 @pytest.mark.parametrize("value", [-5, -10])
-def test_blocking_or_rejected_review_is_actionable_even_with_another_approval(value):
+def test_blocking_or_rejected_review_is_actionable_even_with_another_approval(value: object) -> None:
     reader = Reader()
     reader.data["reviewers"].append(vote("other", value))
     result = read(reader)
     assert gates(result)["no_blocking_votes"].state == "blocked"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
-def test_unresolved_old_round_thread_blocks_even_after_author_reply():
+def test_unresolved_old_round_thread_blocks_even_after_author_reply() -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(), thread(actor="author", iteration=1)))
     result = read(reader)
     assert gates(result)["comments_resolved"].state == "blocked"
-    assert result.observation.discussions[0].iteration == 1
-    assert not result.observation.discussions[0].awaiting_author
-    assert not result.observation.to_dict()["all_required_satisfied"]
+    assert observed(result).discussions[0].iteration == 1
+    assert not observed(result).discussions[0].awaiting_author
+    assert not observed(result).to_dict()["all_required_satisfied"]
 
 
 @pytest.mark.parametrize("status", ["fixed", "closed", "wontFix", "byDesign"])
-def test_native_resolution_not_overall_verdict_clears_discussion(status):
+def test_native_resolution_not_overall_verdict_clears_discussion(status: str) -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(), thread(status)))
     assert gates(read(reader))["comments_resolved"].state == "satisfied"
 
 
-def test_unknown_discussion_status_is_not_silently_resolved():
+def test_unknown_discussion_status_is_not_silently_resolved() -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(), thread("unknown")))
     result = read(reader)
     assert gates(result)["comments_resolved"].state == "unknown"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
-def test_composite_policy_waits_for_human_prerequisites_but_is_not_ignored():
+def test_composite_policy_waits_for_human_prerequisites_but_is_not_ignored() -> None:
     reader = Reader()
     reader.thread_rows = Collection((event(at=EARLIER),))
     reader.policy_rows = Collection((policy(name="Compliance", state="rejected"),))
@@ -530,16 +546,16 @@ def test_composite_policy_waits_for_human_prerequisites_but_is_not_ignored():
     result = read(reader, config)
     assert gates(result)["policy:1"].state == "waiting"
     assert gates(result)["policy:1"].waiting_for == ("latest_push_approval",)
-    assert result.observation.to_dict()["ready_for_human"]
-    assert not result.observation.to_dict()["all_required_satisfied"]
+    assert observed(result).to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["all_required_satisfied"]
     assert result.checks_state != "failure"
     reader.thread_rows = Collection((event(),))
     result = read(reader, config)
     assert gates(result)["policy:1"].state == "blocked"
-    assert "policy:1" in result.observation.to_dict()["agent_actionable"]
+    assert "policy:1" in observed(result).to_dict()["agent_actionable"]
 
 
-def test_stale_build_or_missing_policy_evidence_never_greens_current_push():
+def test_stale_build_or_missing_policy_evidence_never_greens_current_push() -> None:
     reader = Reader()
     reader.policy_rows = Collection((policy(source="old-head"),))
     result = read(reader)
@@ -547,23 +563,25 @@ def test_stale_build_or_missing_policy_evidence_never_greens_current_push():
     assert gates(result)["policy:1"].state == "pending"
     reader.policy_rows = Collection(error="Policy page unavailable")
     result = read(reader)
-    assert not result.observation.complete
+    assert not observed(result).complete
     assert gates(result)["policy_evidence"].state == "unknown"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
 @pytest.mark.parametrize("invalid", [
     None, "different-source-head", "expired", "missing-expiry", "wrong-iteration",
     "queued", "unrelated-build",
 ])
-def test_native_current_approval_can_retain_its_validated_merge_candidate(invalid):
+def test_native_current_approval_can_retain_its_validated_merge_candidate(
+    monkeypatch: pytest.MonkeyPatch, invalid: str | None,
+) -> None:
     reader = Reader()
     candidate = "c" * 40
     row = policy()
     row["context"].update(
         buildId=42, lastMergeCommitId=candidate, isExpired=False,
     )
-    reader.build = lambda number: {"sourceVersion": candidate}
+    monkeypatch.setattr(reader, "build", lambda number: {"sourceVersion": candidate})
     if invalid == "different-source-head":
         row["context"]["lastMergeSourceCommitId"] = "d" * 40
     elif invalid == "expired":
@@ -575,55 +593,55 @@ def test_native_current_approval_can_retain_its_validated_merge_candidate(invali
     elif invalid == "queued":
         row["status"] = "queued"
     elif invalid == "unrelated-build":
-        reader.build = lambda number: {"sourceVersion": "e" * 40}
+        monkeypatch.setattr(reader, "build", lambda number: {"sourceVersion": "e" * 40})
     reader.policy_rows = Collection((row,))
 
     result = read(reader)
-    assert result.observation.to_dict()["all_required_satisfied"] is (invalid is None)
+    assert observed(result).to_dict()["all_required_satisfied"] is (invalid is None)
     assert (result.checks_state == "success") is (invalid is None)
 
 
-def test_required_configuration_without_an_evaluation_is_unknown_not_green():
+def test_required_configuration_without_an_evaluation_is_unknown_not_green() -> None:
     reader = Reader()
     reader.configuration_rows = Collection((policy()["configuration"],))
     reader.policy_rows = Collection()
     result = read(reader)
-    assert not result.observation.complete
+    assert not observed(result).complete
     assert gates(result)["policy_evidence"].state == "unknown"
-    assert not result.observation.to_dict()["ready_for_human"]
+    assert not observed(result).to_dict()["ready_for_human"]
 
 
-def test_policy_configuration_revision_mismatch_cannot_reuse_an_old_pass():
+def test_policy_configuration_revision_mismatch_cannot_reuse_an_old_pass() -> None:
     reader = Reader()
     expected = deepcopy(policy()["configuration"])
     expected["revision"] = 2
     reader.configuration_rows = Collection((expected,))
     result = read(reader)
-    assert not result.observation.complete
+    assert not observed(result).complete
     assert gates(result)["policy_evidence"].state == "unknown"
 
 
-def test_authoritative_empty_target_roster_is_distinct_from_missing_evidence():
+def test_authoritative_empty_target_roster_is_distinct_from_missing_evidence() -> None:
     reader = Reader()
     reader.configuration_rows = Collection()
     reader.policy_rows = Collection()
     result = read(reader)
-    assert result.observation.complete and result.checks_state == "none"
-    assert result.observation.to_dict()["all_required_satisfied"]
+    assert observed(result).complete and result.checks_state == "none"
+    assert observed(result).to_dict()["all_required_satisfied"]
 
 
-def test_failed_current_build_includes_bounded_native_diagnostics():
+def test_failed_current_build_includes_bounded_native_diagnostics() -> None:
     reader = Reader()
     failed = policy(state="rejected")
     failed["context"]["buildId"] = 42
     reader.policy_rows = Collection((failed,))
     result = read(reader)
     assert result.checks_state == "failure"
-    assert result.observation.policies[0].failed_tasks[0]["task"] == "Compile"
+    assert observed(result).policies[0].failed_tasks[0]["task"] == "Compile"
     assert reader.calls.count("timeline") == 1
 
 
-def test_moved_head_refuses_mixed_revision_snapshot():
+def test_moved_head_refuses_mixed_revision_snapshot() -> None:
     reader = Reader()
     reader.after = deepcopy(reader.data)
     reader.after["lastMergeSourceCommit"]["commitId"] = "new-head"
@@ -632,7 +650,7 @@ def test_moved_head_refuses_mixed_revision_snapshot():
     assert error.value.transient
 
 
-def test_closed_pr_wakes_without_requiring_unrelated_policy_access():
+def test_closed_pr_wakes_without_requiring_unrelated_policy_access() -> None:
     reader = Reader()
     reader.data["status"] = "completed"
     result = read(reader)
@@ -640,13 +658,13 @@ def test_closed_pr_wakes_without_requiring_unrelated_policy_access():
     assert reader.calls == ["pr"]
 
 
-def test_closed_pr_does_not_need_a_retained_source_head():
+def test_closed_pr_does_not_need_a_retained_source_head() -> None:
     reader = Reader()
     reader.data.update(status="completed", lastMergeSourceCommit=None)
     assert read(reader).merged
 
 
-def test_new_pr_queued_merge_without_source_metadata_is_retryable():
+def test_new_pr_queued_merge_without_source_metadata_is_retryable() -> None:
     reader = Reader()
     reader.data.update(mergeStatus="queued", lastMergeSourceCommit=None)
     with pytest.raises(ProviderError) as error:
@@ -654,7 +672,7 @@ def test_new_pr_queued_merge_without_source_metadata_is_retryable():
     assert error.value.transient
 
 
-def test_retarget_without_source_push_does_not_reset_approval_clock():
+def test_retarget_without_source_push_does_not_reset_approval_clock() -> None:
     rows = [
         {"id": 1, "reason": "push", "sourceRefCommit": {"commitId": HEAD}, "createdDate": POSTED},
         {"id": 2, "reason": "retarget", "sourceRefCommit": {"commitId": HEAD}, "createdDate": APPROVED},
@@ -662,15 +680,15 @@ def test_retarget_without_source_push_does_not_reset_approval_clock():
     assert ado.source_iteration(rows, HEAD) == (2, POSTED)
 
 
-def test_duplicate_identity_is_unknown_not_an_extra_approval():
+def test_duplicate_identity_is_unknown_not_an_extra_approval() -> None:
     reader = Reader()
     reader.data["reviewers"].append(vote("reviewer"))
     result = read(reader)
     assert gates(result)["minimum_approvals"].state == "unknown"
-    assert not result.observation.complete
+    assert not observed(result).complete
 
 
-def test_author_guid_casing_cannot_turn_a_self_vote_into_non_author_approval():
+def test_author_guid_casing_cannot_turn_a_self_vote_into_non_author_approval() -> None:
     reader = Reader()
     actor = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
     reader.data["createdBy"]["id"] = actor
@@ -683,7 +701,7 @@ def test_author_guid_casing_cannot_turn_a_self_vote_into_non_author_approval():
 
 
 @pytest.mark.parametrize("kind", ["absent", None, 0, "unknown"])
-def test_untyped_bot_comment_is_informational_without_failing_the_read(kind):
+def test_untyped_bot_comment_is_informational_without_failing_the_read(kind: object) -> None:
     reader = Reader()
     bot = thread(actor="bot")
     if kind == "absent":
@@ -692,38 +710,38 @@ def test_untyped_bot_comment_is_informational_without_failing_the_read(kind):
         bot["comments"][0]["commentType"] = kind
     reader.thread_rows = Collection((event(), bot))
     result = read(reader)
-    assert result.observation.complete
-    assert result.observation.discussions == ()
+    assert observed(result).complete
+    assert observed(result).discussions == ()
     assert gates(result)["comments_resolved"].state == "satisfied"
 
 
 @pytest.mark.parametrize("kind", ["bogus", 4, -1, True, 1.0])
-def test_invalid_comment_type_is_incomplete_not_no_unresolved_comments(kind):
+def test_invalid_comment_type_is_incomplete_not_no_unresolved_comments(kind: object) -> None:
     reader = Reader()
     invalid = thread()
     invalid["comments"][0]["commentType"] = kind
     reader.thread_rows = Collection((invalid,))
     result = read(reader)
-    assert not result.observation.complete
+    assert not observed(result).complete
     assert gates(result)["comments_resolved"].state == "unknown"
 
 
-def test_native_thread_bodies_are_on_demand_not_persisted_in_watch_evidence():
+def test_native_thread_bodies_are_on_demand_not_persisted_in_watch_evidence() -> None:
     from agent_worktrees.providers.azure_discussions import get_report
     reader = Reader()
     discussion = thread()
     discussion["comments"][0]["content"] = "Please fix the boundary condition."
     reader.thread_rows = Collection((event(), discussion))
-    report = get_report(AzureDevOpsProvider(), "Project/repository", 7,
+    report = cast(Any, get_report)(AzureDevOpsProvider(), "Project/repository", 7,
                         api_base="https://dev.azure.com/example", token=None,
                         reader_factory=lambda *args: reader)
     assert report["complete"] and len(report["threads"]) == 1
     assert report["threads"][0]["comments"][0]["text"] == "Please fix the boundary condition."
     assert report["threads"][0]["iteration_context"]["secondComparingIteration"] == 1
-    assert "text" not in read(reader).observation.to_dict()["discussions"][0]
+    assert "text" not in observed(read(reader)).to_dict()["discussions"][0]
 
 
-def test_discussion_read_retains_round_identity_when_source_moves():
+def test_discussion_read_retains_round_identity_when_source_moves() -> None:
     from agent_worktrees.providers.azure_discussions import get_report
     reader = Reader()
     discussion = thread()
@@ -731,7 +749,7 @@ def test_discussion_read_retains_round_identity_when_source_moves():
     reader.thread_rows = Collection((discussion,))
     reader.after = deepcopy(reader.data)
     reader.after["lastMergeSourceCommit"]["commitId"] = "new-head"
-    report = get_report(AzureDevOpsProvider(), "Project/repository", 7,
+    report = cast(Any, get_report)(AzureDevOpsProvider(), "Project/repository", 7,
                         api_base="https://dev.azure.com/example", token=None,
                         reader_factory=lambda *args: reader)
     assert report["complete"] and report["candidate_changed"]
@@ -741,24 +759,26 @@ def test_discussion_read_retains_round_identity_when_source_moves():
 class Response(BytesIO):
     status = 200
 
-    def __init__(self, data, continuation=""):
+    def __init__(self, data: bytes, continuation: str = "") -> None:
         super().__init__(data)
         self.headers = {"x-ms-continuationtoken": continuation}
 
 
-def test_native_transport_keeps_real_auth_value_out_of_process_arguments():
+def test_native_transport_keeps_real_auth_value_out_of_process_arguments() -> None:
     provider = AzureDevOpsProvider()
-    seen = []
+    seen: list[Request] = []
 
     class Opener:
-        def open(self, request, timeout):
+        def open(self, request: Request, timeout: float) -> Response:
             seen.append(request)
             return Response(b'{"value":[],"count":0}')
 
     reader = AdoReader(provider, "Project/repository", 7, "https://dev.azure.com/example",
                        "fixture-token", opener=Opener())
     assert reader.threads().complete
-    scheme, encoded = seen[0].get_header("Authorization").split(" ", 1)
+    header = seen[0].get_header("Authorization")
+    assert header is not None
+    scheme, encoded = header.split(" ", 1)
     assert scheme == "Bas" + "ic"
     assert base64.b64decode(encoded) == b":fixture-token"
     assert seen[0].get_method() == "GET"
@@ -771,14 +791,14 @@ def test_native_transport_keeps_real_auth_value_out_of_process_arguments():
     ids=["False", "True", "expired-before-connect"],
 )
 def test_native_transport_absolute_deadline_bounds_slow_stream(
-    monkeypatch, framing, slow, preconnect_delay,
-):
+    monkeypatch: pytest.MonkeyPatch, framing: str, slow: bool, preconnect_delay: float,
+) -> None:
     import http.client
     import socketserver
     import ssl
     import threading
     import time
-    from urllib.request import ProxyHandler
+    from urllib.request import BaseHandler, HTTPSHandler, OpenerDirector, ProxyHandler, build_opener
     from agent_worktrees.providers import azure_observation_reads as reads
 
     body = b'{"value":[' + b" " * 80 + b"]}"
@@ -786,7 +806,7 @@ def test_native_transport_absolute_deadline_bounds_slow_stream(
     stop = threading.Event()
 
     class Handler(socketserver.BaseRequestHandler):
-        def handle(self):
+        def handle(self) -> None:
             self.request.settimeout(2)
             self.request.recv(8192)
             received.set()
@@ -814,15 +834,15 @@ def test_native_transport_absolute_deadline_bounds_slow_stream(
     # fixture so this deadline test needs neither external TLS nor certificates.
     monkeypatch.setattr(http.client.HTTPSConnection, "connect", http.client.HTTPConnection.connect)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    initialize = reads.HTTPSHandler.__init__
+    initialize = HTTPSHandler.__init__
 
-    def initialize_fixture_context(self):
+    def initialize_fixture_context(self: HTTPSHandler) -> None:
         initialize(self, context=context)
 
-    monkeypatch.setattr(reads.HTTPSHandler, "__init__", initialize_fixture_context)
-    build = reads.build_opener
+    monkeypatch.setattr(HTTPSHandler, "__init__", initialize_fixture_context)
+    build = build_opener
 
-    def fixture_opener(*handlers):
+    def fixture_opener(*handlers: BaseHandler) -> OpenerDirector:
         if preconnect_delay:
             time.sleep(preconnect_delay)
         return build(ProxyHandler({}), *handlers)
@@ -852,38 +872,38 @@ def test_native_transport_absolute_deadline_bounds_slow_stream(
         assert received.is_set() is not bool(preconnect_delay), "unexpected request-arrival state"
 
 
-def test_native_deadline_checks_request_arrival_after_worker_join(monkeypatch):
+def test_native_deadline_checks_request_arrival_after_worker_join(monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
 
     event = threading.Event
-    events = []
+    events: list[threading.Event] = []
 
-    def fixture_event():
+    def fixture_event() -> threading.Event:
         value = event()
         events.append(value)
         return value
 
     class DeferredWorker:
-        def __init__(self, *, target):
+        def __init__(self, *, target: object) -> None:
             pass
 
-        def start(self):
+        def start(self) -> None:
             pass
 
-        def join(self, *, timeout):
+        def join(self, *, timeout: float) -> None:
             assert timeout == 2
             events[0].set()
 
-        def is_alive(self):
+        def is_alive(self) -> bool:
             return False
 
     class ExpiredReader:
         base = "https://fixture"
 
-        def __init__(self, *args, **kwargs):
+        def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        def json(self, url):
+        def json(self, url: str) -> tuple[dict[str, Any], str]:
             raise ProviderError("budget exhausted")
 
     monkeypatch.setattr(threading, "Event", fixture_event)
@@ -895,60 +915,62 @@ def test_native_deadline_checks_request_arrival_after_worker_join(monkeypatch):
         )
 
 
-def test_native_policy_skip_paging_and_repeated_page_refusal():
+def test_native_policy_skip_paging_and_repeated_page_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = AzureDevOpsProvider()
-    provider._auth_header = lambda token: ("Authorization: fixture", "")
+    monkeypatch.setattr(provider, "_auth_header", lambda token: ("Authorization: fixture", ""))
     reader = AdoReader(provider, "Project/repository", 7, "https://dev.azure.com/example", None)
-    calls = []
+    calls: list[dict[str, Any]] = []
 
-    def pages(url, query=None):
+    def pages(url: str, query: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+        assert query is not None
         calls.append(query)
         values = [{"id": i} for i in range(100)] if query["$skip"] == 0 else [{"id": 100}]
         return {"value": values, "count": len(values)}, ""
 
-    reader.json = pages
+    monkeypatch.setattr(reader, "json", pages)
     result = reader.evaluations("project", 7)
     assert result.complete and len(result.records) == 101
     assert [call["$skip"] for call in calls] == [0, 100]
-    reader.json = lambda url, query=None: ({"value": [{"id": i} for i in range(100)]}, "")
+    monkeypatch.setattr(reader, "json", lambda url, query=None: ({"value": [{"id": i} for i in range(100)]}, ""))
     assert not reader.evaluations("project", 7).complete
 
 
-def test_target_policy_roster_uses_documented_scope_and_continuation():
+def test_target_policy_roster_uses_documented_scope_and_continuation(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = AzureDevOpsProvider()
-    provider._auth_header = lambda token: ("Authorization: fixture", "")
+    monkeypatch.setattr(provider, "_auth_header", lambda token: ("Authorization: fixture", ""))
     reader = AdoReader(provider, "Project/repository", 7, "https://dev.azure.com/example", None)
-    calls = []
+    calls: list[tuple[str, dict[str, Any]]] = []
 
-    def pages(url, query=None):
+    def pages(url: str, query: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
+        assert query is not None
         calls.append((url, query))
         if not query.get("continuationToken"):
             return {"value": [{"id": 1}], "count": 1}, "next"
         return {"value": [{"id": 2}], "count": 1}, ""
 
-    reader.json = pages
+    monkeypatch.setattr(reader, "json", pages)
     result = reader.configurations("repository-id", "refs/heads/main")
     assert result.complete and len(result.records) == 2
     assert "repositoryId=repository-id" in calls[0][0]
     assert calls[1][1]["continuationToken"] == "next"
 
 
-def test_continuation_cannot_be_mistaken_for_a_complete_empty_result():
+def test_continuation_cannot_be_mistaken_for_a_complete_empty_result(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = AzureDevOpsProvider()
-    provider._auth_header = lambda token: ("Authorization: fixture", "")
+    monkeypatch.setattr(provider, "_auth_header", lambda token: ("Authorization: fixture", ""))
     reader = AdoReader(provider, "Project/repository", 7, "https://dev.azure.com/example", None)
-    reader.json = lambda *args, **kwargs: ({"value": []}, "unhandled")
+    monkeypatch.setattr(reader, "json", lambda *args, **kwargs: ({"value": []}, "unhandled"))
     result = reader.threads()
     assert not result.complete and "continuation" in result.error
 
 
-def test_http_failure_is_explicit_and_never_contains_raw_response_body():
+def test_http_failure_is_explicit_and_never_contains_raw_response_body(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = AzureDevOpsProvider()
-    provider._auth_header = lambda token: ("Authorization: fixture", "")
+    monkeypatch.setattr(provider, "_auth_header", lambda token: ("Authorization: fixture", ""))
 
     class Opener:
-        def open(self, request, timeout):
-            raise HTTPError(request.full_url, 403, "Forbidden", {}, BytesIO(b"private-body"))
+        def open(self, request: Request, timeout: float) -> Response:
+            raise HTTPError(request.full_url, 403, "Forbidden", Message(), BytesIO(b"private-body"))
 
     reader = AdoReader(provider, "Project/repository", 7, "https://dev.azure.com/example",
                        None, opener=Opener())

@@ -273,7 +273,7 @@ def test_unavailable_or_inapplicable_native_evidence_never_dispatches(backend: B
     elif damage in ("closed", "pending"):
         row["status"] = damage
     elif damage == "system":
-        row["comments"][0]["commentType"] = 3
+        row["comments"][0]["commentType"] = 2
     elif damage == "vote":
         row["properties"] = {"CodeReviewThreadType": {"$value": "VoteUpdate"}}
     elif damage == "iteration":

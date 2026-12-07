@@ -6,6 +6,8 @@ import copy
 import math
 import time
 from collections import Counter
+from collections.abc import Callable
+from typing import Any
 
 from . import review_intent
 from .review_feedback import FeedbackUnavailable, ReviewFeedback
@@ -16,7 +18,9 @@ class ReviewCandidateChanged(RuntimeError):
     """Current source/discussion evidence no longer matches selected intent."""
 
 
-def _check_review(context, operation: dict, action: dict, current: dict) -> None:
+def _check_review(
+    context: Any, operation: dict[str, Any], action: dict[str, Any], current: dict[str, Any],
+) -> None:
     check = getattr(context, "check_review", None)
     if check is None:
         context.review_check(operation, action, current, context=context)
@@ -24,10 +28,10 @@ def _check_review(context, operation: dict, action: dict, current: dict) -> None
         check(operation, action, current)
 
 
-def _threads(values):
+def _threads(values: object) -> dict[Any, dict[Any, Any]]:
     if not isinstance(values, list):
         raise ValueError("current discussions must be a complete list")
-    result = {}
+    result: dict[Any, dict[Any, Any]] = {}
     for value in values:
         item = _record("discussions", value)
         identity = item.get("id")
@@ -43,11 +47,14 @@ def _threads(values):
     return result
 
 
-def _expected_discussions(baseline, actual, operation, raw_discussions):
+def _expected_discussions(
+    baseline: dict[Any, dict[Any, Any]], actual: dict[Any, dict[Any, Any]],
+    operation: dict[str, Any], raw_discussions: list[dict[str, Any]],
+) -> dict[Any, dict[Any, Any]]:
     """Accept only exactly verified prior self-effects, never arbitrary fresh state."""
     expected = copy.deepcopy(baseline)
     principal = operation["intent"]["scope"]["principal_id"]
-    affected = set()
+    affected: set[Any] = set()
     for selected, state in zip(operation["intent"]["actions"], operation["actions"]):
         if state["state"] != "confirmed" or selected["kind"] == "verdict":
             continue
@@ -132,7 +139,9 @@ def _expected_discussions(baseline, actual, operation, raw_discussions):
     return expected
 
 
-def _check_candidate(current, operation, baseline):
+def _check_candidate(
+    current: dict[str, Any], operation: dict[str, Any], baseline: dict[Any, dict[Any, Any]],
+) -> dict[Any, dict[Any, Any]]:
     if current["revision"] != operation["intent"]["revision"]:
         raise ReviewCandidateChanged("native source range changed")
     actual = _threads(current["discussions"])
@@ -142,7 +151,7 @@ def _check_candidate(current, operation, baseline):
     return actual
 
 
-def _check_selected_ownership(action, actual, principal):
+def _check_selected_ownership(action: dict[str, Any], actual: dict[Any, dict[Any, Any]], principal: object) -> None:
     if action["kind"] not in ("reply", "edit_owned_comment"):
         return
     thread = actual.get(action["thread_id"])
@@ -158,7 +167,9 @@ def _check_selected_ownership(action, actual, principal):
             raise ReviewCandidateChanged("selected owned comment differs from reviewed baseline")
 
 
-def validate_review_selection(selected: dict, generation: dict, source_attachment: object) -> tuple[dict, dict]:
+def validate_review_selection(
+    selected: dict[str, Any], generation: dict[str, Any], source_attachment: object,
+) -> tuple[dict[str, Any], dict[Any, dict[Any, Any]]]:
     """Pure existing selection/source validation; no admission, authority or native IO."""
     scope = _scope(generation.get("scope"))
     _generation(generation, scope)
@@ -190,11 +201,12 @@ def validate_review_selection(selected: dict, generation: dict, source_attachmen
 
 
 def execute_review(
-    store, selected, generation, source_attachment, *, context_factory, checkpoint,
-    expires_at: int, budget_seconds: float, clock=time.monotonic, feedback=None,
-    feedback_position=None, feedback_current=None, enclosing_deadline: float | None = None,
-    prepared_intent: bool = False,
-):
+    store: Any, selected: object, generation: Any, source_attachment: Any, *,
+    context_factory: Callable[..., Any], checkpoint: Callable[[], None],
+    expires_at: int, budget_seconds: float, clock: Callable[[], float] = time.monotonic,
+    feedback: Any = None, feedback_position: Any = None, feedback_current: Any = None,
+    enclosing_deadline: float | None = None, prepared_intent: bool = False,
+) -> dict[str, Any]:
     """Existing owner factory supplies actual pinned auth/input/transport, not caller labels."""
     from agent_worktrees.providers.azure_owned_review import (
         ReviewContextUnavailable, protected_review_context,
@@ -218,7 +230,7 @@ def execute_review(
     if enclosing_deadline is not None:
         deadline = min(deadline, enclosing_deadline)
 
-    def remaining():
+    def remaining() -> float:
         checkpoint()
         result = deadline - clock()
         if result <= 0:
@@ -228,7 +240,7 @@ def execute_review(
     remaining()
     admitted = store.admit_review(selected, expires_at=expires_at, checkpoint=checkpoint)
     operation_id = selected["operation_id"]
-    result = {
+    result: dict[str, Any] = {
         "schema": "agent-pull-requests.review-execution", "version": 1,
         "operation_id": operation_id, "scope": scope,
         "reviewed_revision": copy.deepcopy(selected["revision"]),
@@ -301,7 +313,10 @@ def execute_review(
                 _check_selected_ownership(action, actual, scope["principal_id"])
                 policy_check = context.review_check
 
-                def checked_policy(selected_operation, selected_action, fresh, *, context):
+                def checked_policy(
+                    selected_operation: dict[str, Any], selected_action: dict[str, Any],
+                    fresh: dict[str, Any], *, context: Any,
+                ) -> Any:
                     # The native transport can observe fresher inputs after connecting.
                     if tracking is not None:
                         tracking.check_target(fresh)
