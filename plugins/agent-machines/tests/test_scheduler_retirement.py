@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -296,6 +297,7 @@ def test_scheduler_retirement_linux_blocks_without_disable_or_delete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
+    private_retirement_manager: Callable[..., list[Any]],
 ) -> None:
     monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
     directory = linux_units(tmp_path, old=True)
@@ -303,26 +305,36 @@ def test_scheduler_retirement_linux_blocks_without_disable_or_delete(
         next(directory.glob("*.service")).write_text("ExecStart=/foreign\n", encoding="utf-8")
     before = {path.name: path.read_bytes() for path in directory.iterdir()}
     calls: list[list[str]] = []
-    service: dict[str, Any] = (
-        {"active": "active", "sub": "running", "pid": 123}
-        if case == "running"
-        else {"job": 123}
-        if case == "queued"
-        else {"drop_ins": "/foreign/override.conf"}
-        if case == "drop-in"
-        else {}
-    )
-    malformed = "unknown" if case == "unknown" else "" if case == "empty" else None
+    def change(request: Any, reply: Any) -> Any:
+        if request.member == "GetAll" and request.path != "/org/freedesktop/systemd1":
+            values = reply.body[0]
+            if request.body[0].endswith(".Unit"):
+                if case == "running" and values["Id"].value.endswith(".service"):
+                    values["ActiveState"].value, values["SubState"].value = "active", "running"
+                elif case == "queued":
+                    values["Job"].value = [123, "/org/freedesktop/systemd1/job/123"]
+                elif case == "unknown":
+                    values["ActiveState"].value = "unknown"
+                elif case == "drop-in":
+                    values["DropInPaths"].value = ["/foreign/override.conf"]
+            if case == "empty":
+                values.clear()
+        return reply
+
+    buses = private_retirement_manager(tmp_path, change=change)
     result = fleet_update.reconcile_scheduled_task(
         "sweep",
         desired_present=False,
         home=tmp_path,
-        runner=linux_runner(directory, calls, service=service, malformed=malformed),
+        runner=linux_runner(directory, calls),
     )
     assert not result.ok and not result.changed
     if case in {"running", "queued"}:
         assert result.status == "deferred"
     assert not any(call[2] in {"disable", "daemon-reload"} for call in calls)
+    assert buses and not any(
+        call.member in {"Reload", "StopUnit", "RefUnit"} for bus in buses for call in bus.calls
+    )
     assert before == {path.name: path.read_bytes() for path in directory.iterdir()}
 
 
@@ -331,10 +343,16 @@ def test_scheduler_retirement_linux_exact_owned_idle_definition(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     old: bool,
+    private_retirement_manager: Callable[..., list[Any]],
 ) -> None:
     monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
     directory = linux_units(tmp_path, old=old)
     calls: list[list[str]] = []
+    wants = directory / "timers.target.wants"
+    wants.mkdir()
+    timer = fleet_update_tasks.TIER_SPECS["sweep"].task_name + ".timer"
+    (wants / timer).symlink_to("../" + timer)
+    buses = private_retirement_manager(tmp_path)
     result = fleet_update.reconcile_scheduled_task(
         "sweep",
         desired_present=False,
@@ -342,34 +360,57 @@ def test_scheduler_retirement_linux_exact_owned_idle_definition(
         runner=linux_runner(directory, calls),
     )
     assert result.ok and result.changed, result.detail
-    assert not list(directory.iterdir())
-    assert any(call[2] == "disable" for call in calls)
+    assert list(directory.iterdir()) == [wants] and not list(wants.iterdir())
+    assert not calls
+    assert sum(bus.stop_count for bus in buses) == 1
+    assert not any(
+        call.member == "DisableUnitFiles" for bus in buses for call in bus.calls
+    )
+    assert all(bus.disconnected and bus.settled for bus in buses)
 
 
 def test_scheduler_retirement_linux_failed_disable_retains_owned_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    private_retirement_manager: Callable[..., list[Any]],
 ) -> None:
     monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
     directory = linux_units(tmp_path, old=True)
     before = {path.name: path.read_bytes() for path in directory.iterdir()}
     calls: list[list[str]] = []
+    def denied(request: Any, reply: Any) -> Any:
+        if request.member == "StopUnit":
+            error = type(reply).new_error(
+                request, "org.freedesktop.DBus.Error.AccessDenied", "fixture stop denied",
+            )
+            error.sender = reply.sender
+            return error
+        return reply
+
+    buses = private_retirement_manager(tmp_path, change=denied)
     result = fleet_update.reconcile_scheduled_task(
         "sweep",
         desired_present=False,
         home=tmp_path,
-        runner=linux_runner(directory, calls, disable_failure=True),
+        runner=linux_runner(directory, calls),
     )
     assert result.status == "error"
-    assert "disable denied" in result.detail
+    assert result.changed and "method-error" in result.detail
+    assert sum(bus.stop_count for bus in buses) == 1 and not calls
     assert before == {path.name: path.read_bytes() for path in directory.iterdir()}
 
 
 def test_scheduler_retirement_direct_linux_boundary_preserves_queued_job(
-    tmp_path: Path,
+    tmp_path: Path, private_retirement_manager: Callable[..., list[Any]],
 ) -> None:
     directory = linux_units(tmp_path, old=True)
     calls: list[list[str]] = []
+    def queued(request: Any, reply: Any) -> Any:
+        if request.member == "GetAll" and request.body[0].endswith(".Unit"):
+            reply.body[0]["Job"].value = [123, "/org/freedesktop/systemd1/job/123"]
+        return reply
+
+    buses = private_retirement_manager(tmp_path, change=queued)
     with pytest.raises(RetirementBusy):
         fleet_update_tasks.unregister_systemd_timer(
             "sweep",
@@ -378,6 +419,9 @@ def test_scheduler_retirement_direct_linux_boundary_preserves_queued_job(
             resolve_binary=lambda binary: binary,
         )
     assert not any(call[2] == "disable" for call in calls)
+    assert buses and not any(
+        call.member in {"Reload", "StopUnit", "RefUnit"} for bus in buses for call in bus.calls
+    )
     assert list(directory.iterdir())
 
 
@@ -400,6 +444,7 @@ def test_scheduler_retirement_unknown_is_never_inactive_proof(
 def test_scheduler_retirement_not_found_properties_prove_absent_without_mutation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    private_retirement_manager: Callable[..., list[Any]],
 ) -> None:
     monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
     calls: list[list[str]] = []
@@ -415,6 +460,7 @@ def test_scheduler_retirement_not_found_properties_prove_absent_without_mutation
             unit_properties(argv[3], tmp_path, load="not-found"),
         )
 
+    buses = private_retirement_manager(tmp_path, loaded=False)
     result = fleet_update.reconcile_scheduled_task(
         "sweep",
         desired_present=False,
@@ -423,11 +469,15 @@ def test_scheduler_retirement_not_found_properties_prove_absent_without_mutation
     )
     assert result.ok and not result.changed, result.detail
     assert not any(call[2] in {"disable", "daemon-reload"} for call in calls)
+    assert buses and not any(
+        call.member in {"Reload", "StopUnit", "RefUnit"} for bus in buses for call in bus.calls
+    )
 
 
 def test_scheduler_retirement_malformed_lock_is_a_blocker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    private_retirement_manager: Callable[..., list[Any]],
 ) -> None:
     monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
     directory = linux_units(tmp_path)
@@ -435,6 +485,7 @@ def test_scheduler_retirement_malformed_lock_is_a_blocker(
     lock.parent.mkdir(parents=True)
     lock.write_text("malformed", encoding="utf-8")
     calls: list[list[str]] = []
+    private_retirement_manager(tmp_path)
     result = fleet_update.reconcile_scheduled_task(
         "sweep",
         desired_present=False,
@@ -449,6 +500,7 @@ def test_scheduler_retirement_malformed_lock_is_a_blocker(
 def test_scheduler_retirement_xdg_gap_is_an_observable_blocker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    private_retirement_manager: Callable[..., list[Any]],
 ) -> None:
     directory = linux_units(tmp_path)
     xdg = tmp_path / "xdg-config"
@@ -456,6 +508,7 @@ def test_scheduler_retirement_xdg_gap_is_an_observable_blocker(
     monkeypatch.setattr(fleet_update, "shutil_which", lambda binary: binary)
     calls: list[list[str]] = []
     runner = linux_runner(directory, calls)
+    private_retirement_manager(tmp_path)
     artifacts = legacy_update_inventory.inventory_legacy_updates(home=tmp_path, runner=runner)
     assert artifacts[0].blocks_adoption
     assert artifacts[0].in_flight is None

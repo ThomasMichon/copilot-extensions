@@ -154,9 +154,12 @@ def unit_properties(
         "Job": str(job),
         "FragmentPath": str(directory / unit) if load == "loaded" else "",
         "DropInPaths": drop_ins,
+        "NeedDaemonReload": "no",
     }
     if not timer:
         properties["MainPID"] = str(pid)
+        properties["ControlPID"] = "0"
+        properties["ControlGroup"] = ""
     return "\n".join(f"{key}={value}" for key, value in properties.items()) + "\n"
 
 
