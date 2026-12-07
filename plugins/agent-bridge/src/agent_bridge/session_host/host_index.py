@@ -33,7 +33,12 @@ from typing import Any
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.claims import ClaimConflict, decide_acquire
 
-from .host_inventory import MAX_PID, HostInventory, HostInventoryError
+from .host_inventory import (
+    MAX_PID,
+    HostInventory,
+    HostInventoryError,
+    strict_index_hosts,
+)
 
 __all__ = ["ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "launch_identity"]
 
@@ -271,33 +276,28 @@ class HostIndex:
         except _READ_ERRORS:
             pass
 
-    def _load_or_raise(self, *, require_envelope: bool = False) -> None:
+    def _load_or_raise(self, *, require_file: bool = False) -> None:
         """Like :meth:`_load`, but raises on a read failure of an existing
         file instead of silently keeping stale in-memory state.
 
-        ``require_envelope`` (launch fences) treats a missing file or an
-        envelope without a version-1 ``hosts`` mapping as unknown storage and
-        raises, never as an empty index: only explicit provisioning
+        Every read -- lenient load, read-modify-write and launch fence alike
+        -- parses the file with the strict reader :func:`strict_index_hosts`
+        shares with the inventory: a duplicate key at any depth, a non-finite
+        number or anything but an exact version-1 envelope makes the whole
+        file unknown storage, so a fence fails closed and no flush rewrites
+        it. ``require_file`` (launch fences) treats a missing file as unknown
+        storage too, never as an empty index: only explicit provisioning
         (:meth:`provision_root`, a first :meth:`register`) may create one.
         """
         if not self._path.exists():
-            if require_envelope:
+            if require_file:
                 raise FileNotFoundError("Session Host index is missing")
             self._records, self._undecodable = {}, {}
             return
-        try:
-            raw = json.loads(self._path.read_text())
-        except RecursionError:
-            raise ValueError("Session Host index nests deeper than JSON can parse") from None
-        if require_envelope and (
-            type(raw) is not dict
-            or type(raw.get("hosts")) is not dict
-            or raw.get("version") != 1
-        ):
-            raise ValueError("Session Host index envelope is not a version-1 host map")
+        hosts = strict_index_hosts(self._path.read_bytes())
         records: dict[str, HostRecord] = {}
         undecodable: dict[str, Any] = {}
-        for sid, rec in raw.get("hosts", {}).items():
+        for sid, rec in hosts.items():
             record = _decode_record(sid, rec)
             if record is None:
                 # Not a launch this build can read, or one filed under another
@@ -329,7 +329,8 @@ class HostIndex:
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh)
+                # Never write what the strict reader would refuse to read back.
+                json.dump(payload, fh, allow_nan=False)
             os.replace(tmp, self._path)
         finally:
             if os.path.exists(tmp):
@@ -521,7 +522,7 @@ class HostIndex:
                 # Explicit provisioning of a first launch creates the index.
                 self._records, self._undecodable = {}, {}
             else:
-                self._load_or_raise(require_envelope=True)
+                self._load_or_raise(require_file=True)
         except _READ_ERRORS:
             raise HostIndexFenceError("read") from None
         if self._unreadable(session_id):
@@ -780,7 +781,7 @@ class HostIndex:
             except (AlreadyRunningError, OSError):
                 raise HostIndexFenceError("lock") from None
             try:
-                self._load_or_raise(require_envelope=True)
+                self._load_or_raise(require_file=True)
             except _READ_ERRORS:
                 raise HostIndexFenceError("read") from None
             if self._unreadable(session_id):

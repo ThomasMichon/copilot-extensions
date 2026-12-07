@@ -1297,7 +1297,7 @@ def _index_with(root: Path, row: object) -> HostIndex:
     "change",
     [
         {"nonce": 17}, {"port": True}, {"port": 70000}, {"host_pid": -1}, {"child_pid": 71.0},
-        {"owner_pid": False}, {"created_at": "yesterday"}, {"created_at": float("inf")},
+        {"owner_pid": False}, {"created_at": "yesterday"},
         {"created_at": 10**400}, {"host_pid": 2**31},
         {"resume_on_reattach": 1}, {"endpoint": None}, {"extra": []},
         {"extra": {"child_process_start": 17}}, {"extra": {"host_process_start": ["t"]}},
@@ -1309,12 +1309,13 @@ def test_a_mistyped_row_is_unknown_storage_not_a_launch(tmp_path: Path, change: 
     """4821811249 / 4822279075: dataclass construction checks no types, so admission does.
 
     A row whose field has the wrong type (a ``bool`` is not an ``int``), a
-    negative or oversized pid, an impossible port, a non-finite age or one
-    too large for a float (whose check raises rather than failing), or whose
+    negative or oversized pid, an impossible port, an age too large for a
+    float (whose check raises rather than failing), or whose
     fenced ``extra`` entries are mistyped is kept verbatim as undecodable:
     loading the index does not raise, strict admission reports ``read``
     instead of handing a reattach a record it then fails on, and the row
-    survives other sessions' writes.
+    survives other sessions' writes. (A non-finite number makes the whole
+    file unreadable instead: see ``test_host_index_strict_json``.)
     """
     row = {**asdict(_record(boundary="local")), **change}
     index = _index_with(tmp_path / "hosts", row)
@@ -1840,19 +1841,21 @@ async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
         ("undecodable", "reattach"), ("undecodable", "no-acp"), ("undecodable", "cold"),
         ("mismatched", "reattach"), ("mistyped", "reattach"), ("mistyped", "cold"),
         ("overflowing", "reattach"), ("retiring", "no-acp"), ("retiring", "cold"),
+        ("duplicated", "reattach"), ("duplicated", "cold"),
     ],
 )
 async def test_resume_admits_the_stored_launch_before_any_respawn(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     stored: str, path: str,
 ) -> None:
-    """4820355400 / 4820355425 / 4821219798 / 4821811249 / 4822279075: every resume reads the index strictly first.
+    """4820355400 / 4820355425 / 4821219798 / 4821811249 / 4822279075 / 4822792349: every resume reads the index strictly first.
 
     An undecodable row (written by a newer bridge), one filed under this
     session's key that names another session, or one with a field of the
     wrong type or out of range (which would only fail later, at the
-    reattach, or raise while the index loads) is unknown
-    storage, not an absent launch or that other session's Host, and a
+    reattach, or raise while the index loads), like an envelope whose
+    repeated ``hosts`` key would hide the launch from a plain JSON read, is
+    unknown storage, not an absent launch or that other session's Host, and a
     ``retiring`` row is a
     committed reap whose Host may still run. Whether the resume would reattach, recreate a session that
     never recorded an ACP id, or skip reattach for a cold relaunch, it
@@ -1874,7 +1877,12 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
         "mistyped": {**asdict(old), "nonce": 17},
         "overflowing": {**asdict(old), "created_at": 10**400},
     }.get(stored, {})
-    if stored != "retiring":
+    live = json.dumps({"s1": asdict(old)})
+    duplicated = f'{{"version": 1, "hosts": {live}, "hosts": {{}}}}'
+    if stored == "duplicated":
+        manager._host_index._path.write_text(duplicated)
+        manager._host_index.refresh()
+    elif stored != "retiring":
         raw = json.loads(manager._host_index._path.read_text())
         raw["hosts"]["s1"] = row
         manager._host_index._path.write_text(json.dumps(raw))
@@ -1896,7 +1904,10 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
     with pytest.raises(LaunchFencePendingError) as raised:
         await manager.resume_session("s1", allow_recreate=path == "no-acp")
     respawn.assert_not_awaited()
-    if stored != "retiring":
+    if stored == "duplicated":
+        assert raised.value.reason == "read"
+        assert manager._host_index._path.read_text() == duplicated
+    elif stored != "retiring":
         assert raised.value.reason == "read"
         _assert_raw_row(manager, row)
     else:

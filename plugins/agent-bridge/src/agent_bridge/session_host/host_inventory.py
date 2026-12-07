@@ -74,6 +74,32 @@ def _finite(number: float) -> bool:
         return False
 
 
+def strict_index_hosts(wire: bytes) -> dict[str, object]:
+    """The ``hosts`` map of ``wire`` read as an exact version-1 Host index envelope.
+
+    The one JSON reading every Host index reader shares. ``json`` keeps the
+    last of a repeated key, so a duplicate at any depth (envelope, ``hosts``
+    map, record, ``extra``) could hide a live launch; it, a non-finite
+    number, a version that is not exactly the integer ``1`` (``true`` and
+    ``1.0`` compare equal to it) and any other envelope field are unknown
+    storage, raised as :class:`HostInventoryError` (a ``ValueError``).
+    """
+    try:
+        raw = json.loads(
+            wire.decode("utf-8"), object_pairs_hook=_unique,
+            parse_constant=_invalid_constant, parse_float=_finite_float,
+        )
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise HostInventoryError("Host inventory is not valid strict JSON") from exc
+    if (
+        type(raw) is not dict or set(raw) != {"version", "hosts"}
+        or type(raw["version"]) is not int or raw["version"] != 1
+        or type(raw["hosts"]) is not dict
+    ):
+        raise HostInventoryError("Unsupported host inventory schema")
+    return raw["hosts"]
+
+
 def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
     from .host_index import HostRecord
 
@@ -100,22 +126,10 @@ def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
             or _identity(path.lstat()) != _identity(opened)
         ):
             raise HostInventoryError("Host inventory changed or exceeds its bound")
-    try:
-        raw = json.loads(
-            wire.decode("utf-8"), object_pairs_hook=_unique,
-            parse_constant=_invalid_constant, parse_float=_finite_float,
-        )
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        raise HostInventoryError("Host inventory is not valid strict JSON") from exc
-    if (
-        type(raw) is not dict or set(raw) != {"version", "hosts"}
-        or type(raw["version"]) is not int or raw["version"] != 1
-        or type(raw["hosts"]) is not dict
-    ):
-        raise HostInventoryError("Unsupported host inventory schema")
+    hosts = strict_index_hosts(wire)
     expected = {item.name for item in fields(HostRecord)}
     records = []
-    for sid, row in sorted(raw["hosts"].items()):
+    for sid, row in sorted(hosts.items()):
         if (
             not sid or "\0" in sid or type(row) is not dict or set(row) != expected
             or row["session_id"] != sid
