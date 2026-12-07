@@ -12,6 +12,10 @@ _original = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _original
 _spec.loader.exec_module(_original)
 
+PROMOTION_UNIT_EXCLUSIONS = {
+    "test_file_pointer_discovery_preserves_full_scan_and_caller_context[False-True-61]": 'starts worker threads; the packet keeps the serial case',
+    "test_file_pointer_discovery_preserves_full_scan_and_caller_context[True-True-61]": 'starts worker threads; the packet keeps the serial case',
+}
 _SELECTED = (
     "test_file_pointer_discovery_preserves_full_scan_and_caller_context",
 )

@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+PROMOTION_UNIT_EXCLUSIONS = {
+    "test_whole_tree_candidates_and_diagnostics_equal_legacy": "reads actual Git storage",
+}
 _specification = importlib.util.spec_from_file_location(
     "promotion_original_docs_consistency", ROOT / "tools/test_check_docs_consistency.py"
 )

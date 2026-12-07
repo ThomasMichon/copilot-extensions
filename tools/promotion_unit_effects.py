@@ -34,6 +34,43 @@ def canonical_path(value: str | os.PathLike[str]) -> Path:
     return Path(path_spelling(str(Path(value).resolve()), sys.platform))
 
 
+EXCLUSIONS = "PROMOTION_UNIT_EXCLUSIONS"
+
+
+def in_file_exclusions(items: Sequence[pytest.Item]) -> set[str]:
+    """Node IDs a packet file excludes in its own source, each with a reason.
+
+    A packet module may set ``PROMOTION_UNIT_EXCLUSIONS`` to a mapping from a
+    node name relative to the file (``Class::test[param]``) to the reason the
+    case cannot run in-process. An entry that names no collected node fails.
+    """
+    import pytest
+
+    collected = {item.nodeid for item in items}
+    excluded: set[str] = set()
+    seen: set[str] = set()
+    for item in items:
+        path = item.nodeid.partition("::")[0]
+        module = item.getparent(pytest.Module)
+        if path in seen or module is None:
+            continue
+        seen.add(path)
+        declared: object = getattr(module.obj, EXCLUSIONS, None)
+        if declared is None:
+            continue
+        if not isinstance(declared, dict) or not declared or any(
+            not isinstance(name, str) or not name or not isinstance(reason, str) or not reason.strip()
+            for name, reason in cast(dict[object, object], declared).items()
+        ):
+            raise UnitEvidenceError(f"{path}: {EXCLUSIONS} must map node names to reasons")
+        for name in cast(dict[str, str], declared):
+            node = f"{path}::{name}"
+            if node not in collected:
+                raise UnitEvidenceError(f"unit exclusion names no collected node: {node}")
+            excluded.add(node)
+    return excluded
+
+
 class _OpenPaths(threading.local):
     def __init__(self) -> None:
         self.paths: list[tuple[str, Path]] = []
@@ -227,6 +264,10 @@ class UnitRun(CoveragePlugin):
         self, session: pytest.Session, config: pytest.Config, items: list[pytest.Item],
     ) -> None:
         if self.sources is None:
+            excluded = in_file_exclusions(items)
+            if excluded:
+                config.hook.pytest_deselected(items=[item for item in items if item.nodeid in excluded])
+                items[:] = [item for item in items if item.nodeid not in excluded]
             return
         ranks = {node: rank for rank, node in enumerate(self.nodes)}
         selected = [item for item in items if item.nodeid in ranks]

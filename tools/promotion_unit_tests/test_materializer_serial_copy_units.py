@@ -12,6 +12,9 @@ _original = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _original
 _spec.loader.exec_module(_original)
 
+PROMOTION_UNIT_EXCLUSIONS = {
+    "test_plugin_copy_workers_preserve_tree_logs_and_standalone_dependency_order[True]": 'starts worker threads; the packet keeps the serial case',
+}
 _SELECTED = (
     "test_plugin_copy_workers_preserve_tree_logs_and_standalone_dependency_order",
 )

@@ -13,3 +13,7 @@ sys.modules[_spec.name] = _original
 _spec.loader.exec_module(_original)
 
 ConstructionInventoryTests = _original.ConstructionInventoryTests
+PROMOTION_UNIT_EXCLUSIONS = {
+    "ConstructionInventoryTests::test_real_cli_uses_the_tracked_tree_and_refuses_an_unclassified_project":
+        "runs the real CLI in a subprocess",
+}

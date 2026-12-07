@@ -25,3 +25,11 @@ test_workers_share_one_unchanged_containment_budget = (
     _original.test_workers_share_one_unchanged_containment_budget
 )
 TestCoverageGuidedSelectionCli = _original.TestCoverageGuidedSelectionCli
+PROMOTION_UNIT_EXCLUSIONS = {
+    f"TestCoverageGuidedSelectionCli::{name}": "runs the real CLI in a subprocess"
+    for name in (
+        "test_a_real_full_baseline_fetch_failure_is_reported_as_fallback_not_a_crash",
+        "test_an_unresolvable_head_ref_is_reported_as_an_error_not_a_crash",
+        "test_commit_resolution_timeout_is_reported_as_error_not_a_crash",
+    )
+}
