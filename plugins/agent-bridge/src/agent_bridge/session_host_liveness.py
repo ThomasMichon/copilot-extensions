@@ -241,7 +241,7 @@ class _HostLivenessMixin:
             if self._db.retained_recovery_held(r.session_id) or self._launch_lock_busy(r.session_id):
                 continue
             if is_hosted_transport(r):
-                self._reap_unless_busy(r, "Session Host exited", require_exit=True)
+                self._reap_unless_busy(r, "Session Host exited")
                 continue
             with contextlib.suppress(Exception):
                 self._fence_launch(r.session_id, r, retire=True)
@@ -258,7 +258,7 @@ class _HostLivenessMixin:
             if is_retiring(r) and self._reap_unless_busy(r, "finishing an interrupted retirement")
         )
 
-    def _reap_unless_busy(self, rec: Any, reason: str, *, require_exit: bool = False) -> bool:
+    def _reap_unless_busy(self, rec: Any, reason: str, *, require_exit: bool = True) -> bool:
         """Reap ``rec`` from a background pass unless its session is busy.
 
         A background pass (startup reattach, the stranded-host sweep) never
@@ -273,9 +273,11 @@ class _HostLivenessMixin:
         wait blocks the loop for at most 0.5 s. A local hosted transport's
         stop (its cleanup ledger, lease and Host exit wait) never runs on the
         loop: it is handed to :meth:`_schedule_hosted_reap`, which reaps
-        off-loop under the session's launch lock; with ``require_exit`` (a
-        liveness verdict, not a committed decision) it first requires
-        :func:`hosted_reap_authorized`. Returns whether the reap was admitted
+        off-loop under the session's launch lock, and by default (fail
+        closed: ``require_exit``) first requires :func:`hosted_reap_authorized`,
+        since a liveness reading treats an unqueryable process as gone. Only a
+        caller whose decision rests on no liveness reading (an age or orphan
+        policy) opts out; a ``retiring`` record is authorized either way. Returns whether the reap was admitted
         (for a hosted transport: scheduled).
         """
         self = cast("SessionManager", self)
@@ -301,7 +303,7 @@ class _HostLivenessMixin:
             return False
         return True
 
-    def _schedule_hosted_reap(self, rec: Any, reason: str, *, require_exit: bool = False) -> bool:
+    def _schedule_hosted_reap(self, rec: Any, reason: str, *, require_exit: bool = True) -> bool:
         """Reap a local hosted transport's launch off the loop for a background pass.
 
         Its stop admits the cleanup ledger (a thread lock and a cross-process
@@ -342,7 +344,7 @@ class _HostLivenessMixin:
         return True
 
     async def _hosted_reap(
-        self, rec: Any, reason: str, lock: Any, *, require_exit: bool = False,
+        self, rec: Any, reason: str, lock: Any, *, require_exit: bool = True,
     ) -> None:
         """:meth:`_schedule_hosted_reap`'s task: re-admit under ``lock``, then reap.
 

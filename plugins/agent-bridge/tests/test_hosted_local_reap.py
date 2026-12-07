@@ -214,10 +214,10 @@ async def _reap_in_background(session_manager: Any, rec: HostRecord) -> float:
     stop = asyncio.Event()
     ticker = asyncio.create_task(_max_tick_gap(stop))
     await asyncio.sleep(0.02)
-    assert session_manager._reap_unless_busy(rec, "stranded host") is True
+    assert session_manager._reap_unless_busy(rec, "stranded host", require_exit=False) is True
     # The session reads busy to other passes until its reap finishes.
     assert session_manager._launch_lock_busy("s1")
-    assert session_manager._reap_unless_busy(rec, "stranded host") is False
+    assert session_manager._reap_unless_busy(rec, "stranded host", require_exit=False) is False
     await _background_reaps(session_manager)
     stop.set()
     return await ticker
@@ -312,7 +312,7 @@ async def test_a_relaunch_waits_for_an_in_flight_background_hosted_reap(
     threading.Thread(target=hold_lock, daemon=True).start()
     assert held.wait(5)
     try:
-        assert session_manager._reap_unless_busy(rec, "stranded host") is True
+        assert session_manager._reap_unless_busy(rec, "stranded host", require_exit=False) is True
         session_manager._sessions["s1"] = session
 
         async def relaunch() -> Any:
@@ -555,3 +555,22 @@ async def test_a_resume_never_respawns_over_an_unqueryable_hosted_launch(
     async with launch_lock_scope(session):
         assert await session_manager._try_reattach_live_host(session) is False
     assert _stored(session_manager) is None and world.signals == []
+
+
+@pytest.mark.asyncio
+async def test_startup_reattach_needs_exit_evidence_for_a_stopped_verdict(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """4829336447: an incompatible launch with an unqueryable live child."""
+    _unqueryable_live_launch(session_manager, world, monkeypatch, protocol=0)
+    monkeypatch.setattr(session_manager, "_rec_host_alive", lambda _r: True)
+    session_manager._sessions["s1"].background_recovery_enabled = True
+    await session_manager.reattach_session_hosts()
+    await _background_reaps(session_manager)
+    _kept_unmarked(session_manager, world, tmp_path)
+
+    world.gone |= {_CHILD}  # the child's pinned exit then authorizes the reap
+    world.host_stops = True
+    await session_manager.reattach_session_hosts()
+    await _background_reaps(session_manager)
+    assert _stored(session_manager) is None and world.signals == [(_HOST, "tok-host")]

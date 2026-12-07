@@ -277,7 +277,7 @@ class _SessionMonitoringMixin:
                 # positive exit evidence. FORCE_REAP is the age bound's policy.
                 if self._reap_unless_busy(
                     rec, plan.reason,
-                    require_exit=plan.disposition is HostDisposition.REAP_STOPPED,
+                    require_exit=plan.disposition is not HostDisposition.FORCE_REAP,
                 ):
                     reaped += 1
         return reaped
