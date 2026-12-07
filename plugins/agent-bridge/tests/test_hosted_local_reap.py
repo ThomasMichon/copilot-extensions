@@ -475,3 +475,83 @@ async def test_an_absent_remote_verdict_never_signals_a_live_local_host(
     assert stored is not None and not is_retiring(stored)
     assert world.signals == [] and not list((tmp_path / "ledger").glob("*.json"))
     assert "s1" in session_manager._remote_recovery_inconclusive
+
+
+def _unqueryable_live_launch(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, *, protocol: int = 1,
+) -> HostRecord:
+    """A live hosted launch whose process queries fail (Windows ``pid_alive`` reads dead)."""
+    world.host_stops = False
+    monkeypatch.setattr(session_manager, "_rec_host_alive", lambda _r: False)
+    monkeypatch.setattr(session_manager, "_rec_child_alive", lambda _r: False)
+    rec = _hosted(session_manager)
+    if protocol != 1:
+        rec = HostRecord(**{**rec.__dict__, "protocol_version": protocol})
+        session_manager._host_index.register(rec)
+    return rec
+
+
+def _kept_unmarked(session_manager: Any, world: _World, tmp_path: Path) -> None:
+    stored = _stored(session_manager)
+    assert stored is not None and stored.nonce == "launch-1" and not is_retiring(stored)
+    assert world.signals == [] and world.kills == []
+    assert not list((tmp_path / "ledger").glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_an_unqueryable_live_host_is_neither_pruned_nor_marked_retiring(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """4828959264: a failed liveness query is not exit evidence."""
+    _unqueryable_live_launch(session_manager, world, monkeypatch)
+    for _ in range(2):  # a later pass does not escalate an unknown Host either
+        session_manager._prune_dead_hosts()
+        await _background_reaps(session_manager)
+        _kept_unmarked(session_manager, world, tmp_path)
+
+    # Positive pinned exit evidence then authorizes the custody reap.
+    world.gone |= {_HOST, _CHILD}
+    session_manager._prune_dead_hosts()
+    await _background_reaps(session_manager)
+    assert _stored(session_manager) is None and world.signals == []
+
+
+@pytest.mark.asyncio
+async def test_a_stranded_sweep_needs_exit_evidence_for_a_stopped_verdict(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _unqueryable_live_launch(session_manager, world, monkeypatch, protocol=0)
+    monkeypatch.setattr(session_manager, "_rec_host_alive", lambda _r: True)
+    session_manager.sweep_stranded_hosts()
+    await _background_reaps(session_manager)
+    _kept_unmarked(session_manager, world, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_settling_a_dead_child_needs_exit_evidence_for_a_hosted_launch(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _unqueryable_live_launch(session_manager, world, monkeypatch)
+    session = session_manager._sessions["s1"]
+    assert await session_manager.settle_dead_local_session(session) is False
+    _kept_unmarked(session_manager, world, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_a_resume_never_respawns_over_an_unqueryable_hosted_launch(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.session_manager import RemoteHostRecoveryPendingError
+
+    _unqueryable_live_launch(session_manager, world, monkeypatch)
+    session = session_manager._sessions["s1"]
+    session.acp_session_id = "native-1"
+    with pytest.raises(RemoteHostRecoveryPendingError):
+        async with launch_lock_scope(session):
+            await session_manager._try_reattach_live_host(session)
+    _kept_unmarked(session_manager, world, tmp_path)
+
+    world.gone |= {_HOST, _CHILD}
+    async with launch_lock_scope(session):
+        assert await session_manager._try_reattach_live_host(session) is False
+    assert _stored(session_manager) is None and world.signals == []

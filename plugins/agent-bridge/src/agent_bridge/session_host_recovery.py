@@ -609,6 +609,19 @@ class _SessionHostRecoveryMixin:
                 "duplicate Copilot process"
             )
         if not self._rec_host_alive(rec) or not self._rec_child_alive(rec):
+            from .hosted_transport_launch import hosted_reap_authorized, is_hosted_transport
+
+            if not is_hosted_transport(rec):
+                return False
+            # A failed liveness query is not an exit: a hosted launch is
+            # retired only on positive exit evidence, and never respawned
+            # alongside an unknown one.
+            if not await asyncio.to_thread(hosted_reap_authorized, rec):
+                raise RemoteHostRecoveryPendingError(
+                    f"Hosted Session Host for {session.session_id} is not confirmed "
+                    "gone; refusing to spawn a duplicate Copilot process"
+                )
+            await self._reap_launch(rec, "hosted Session Host exited before resume")
             return False
         from .session_host.version_mux import HostDisposition, plan_host
 

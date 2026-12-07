@@ -1311,6 +1311,14 @@ client, a command target or an elevated relay) under one model:
   confirmed (PID and pinned start token) or the record is already `retiring`.
   Otherwise nothing is signalled and the record is kept for a later reattach
   or sweep, so a transient reconnect failure never stops live work.
+- **An unreadable process is unknown, not dead.** `pid_alive` reads a denied
+  or failed process query as dead on Windows, so a liveness verdict alone
+  never authorizes a hosted reap. The dead-Host prune, a stranded sweep's
+  stopped-child verdict, settling a dead child and a resume's liveness check
+  first require `hosted_reap_authorized` (checked in a worker thread): a
+  committed `retiring` record or positive pinned exit evidence for the Host
+  or child. Otherwise the record is neither marked `retiring` nor signalled,
+  and a resume raises recovery-pending instead of spawning a duplicate.
 - **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
   environment and working directory (plain, sudo-wrapped or the elevated
   relay) without spawning it. The child starts in the bridge's working
