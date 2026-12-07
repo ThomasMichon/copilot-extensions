@@ -12,7 +12,6 @@ hydrate-before-entry (Phase 4) live in :mod:`checkout_hydration_auto`; UI
 from __future__ import annotations
 
 import base64
-import math
 import os
 import secrets
 import shutil
@@ -21,7 +20,6 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, NoReturn
@@ -29,6 +27,12 @@ from typing import Any, Callable, NoReturn
 from machine_transport import detect_platform
 
 from . import checkout_hydration_catalog as catalog
+from . import checkout_hydration_timeout as timeouts
+from .checkout_hydration_timeout import GIT_TIMEOUT as GIT_TIMEOUT
+from .checkout_hydration_timeout import TREE_GIT_TIMEOUT as TREE_GIT_TIMEOUT
+from .checkout_hydration_timeout import TREE_TIMEOUT_ENV as TREE_TIMEOUT_ENV
+from .checkout_hydration_timeout import TREE_TIMEOUT_KEY as TREE_TIMEOUT_KEY
+from .checkout_hydration_timeout import tree_timeout as tree_timeout
 from . import config as cfg
 
 SCHEMA = "agent-worktrees.checkout-hydration.v1"
@@ -76,47 +80,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-GIT_TIMEOUT = 60.0
-# Whole-checkout steps scale with the file count: removing or materializing a
-# checkout of ~250k files takes minutes on ordinary disks.
-TREE_GIT_TIMEOUT = 1800.0
-TREE_TIMEOUT_KEY = "git_timeout_seconds"
-TREE_TIMEOUT_ENV = "AGENT_WORKTREES_HYDRATION_GIT_TIMEOUT"
-_TREE_COMMANDS = (("worktree", "remove"), ("worktree", "add"), ("reset",), ("status",))
-_tree_timeout: ContextVar[float | None] = ContextVar("checkout_hydration_tree_timeout", default=None)
-
-
-def _positive_seconds(value: object) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        seconds = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return seconds if math.isfinite(seconds) and seconds > 0 else None
-
-
-def tree_timeout(repo_name: str | None) -> float:
-    """Timeout for whole-checkout git steps: env override, then project config, then the default."""
-    from .checkout_hydration_auto import policy_section
-
-    return (
-        _positive_seconds(os.environ.get(TREE_TIMEOUT_ENV))
-        or _positive_seconds(policy_section(repo_name).get(TREE_TIMEOUT_KEY))
-        or TREE_GIT_TIMEOUT
-    )
-
-
-def _timeout_for(args: tuple[str, ...]) -> float:
-    if any(args[:len(command)] == command for command in _TREE_COMMANDS):
-        return _tree_timeout.get() or tree_timeout(None)
-    return GIT_TIMEOUT
-
-
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     from . import git_longpaths, git_ops
 
-    timeout = _timeout_for(args)
+    timeout = timeouts.timeout_for(args)
     try:
         return git_ops.git(
             "--no-optional-locks", "-c", "core.fsmonitor=false", *git_longpaths.invocation_args(), *args,
@@ -199,15 +166,11 @@ def _locked(ledger: Path, worktree_root: Path, config: Any) -> Iterator[None]:
     from . import launch_admission, worktree_lifecycle
     from .finalize_lock import FinalizeLock
 
-    scope = _tree_timeout.set(tree_timeout(getattr(config, "repo_name", None)))
-    try:
-        with FinalizeLock(
-            worktree_root / ".finalize.lock", timeout=3,
-            on_stale=lambda message: print(message, file=sys.stderr),
-        ), worktree_lifecycle.guard(ledger), launch_admission.guard(ledger):
-            yield
-    finally:
-        _tree_timeout.reset(scope)
+    with timeouts.scoped(getattr(config, "repo_name", None)), FinalizeLock(
+        worktree_root / ".finalize.lock", timeout=3,
+        on_stale=lambda message: print(message, file=sys.stderr),
+    ), worktree_lifecycle.guard(ledger), launch_admission.guard(ledger):
+        yield
 
 
 def _is_registered(anchor: Path, checkout: Path) -> bool:
