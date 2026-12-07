@@ -9,10 +9,11 @@ Windows.
 
 The script-contract jobs run every `install/new-footprint/test_*.py` case:
 selector policy, handoff failure and onboarding contracts under bash,
-PowerShell 7 and Windows PowerShell. Run them locally with:
+PowerShell 7 and Windows PowerShell. Run them locally through the repository's
+seasoned Python wrapper (Windows shells resolve `tools/run-python.cmd`):
 
 ```text
-uv run --no-project --with pytest --with "pyyaml>=6.0.3" --with "packaging>=25" python -m pytest install/new-footprint -p no:cacheprovider -rs
+tools/run-python --with pytest --with "pyyaml>=6.0.3" --with "packaging>=25" -m pytest install/new-footprint -p no:cacheprovider -rs
 ```
 
 ## Cold bootstrap
@@ -26,8 +27,11 @@ Each cold-bootstrap job starts from a fresh hosted runner, an empty
    `bootstrap.ps1 -ForceNewFootprint` into a runner-temporary root;
 3. checks the selector is exactly `new` plus a newline, and that exactly one
    Manager version imports and runs its footprint entry;
-4. reruns without the opt-in flag and requires the same single version and an
-   unchanged selector.
+4. reruns without the opt-in flag and requires the same installed versions and
+   an unchanged selector. Each run reports the published `main` commit it
+   selected. If a promotion moved `main` between runs, the rerun legitimately
+   installs the newer release, so the lane converges again against that result
+   (at most three runs) instead of failing on unrelated publication activity.
 
 The bootstrap entry and driver come from the exact checked-out source, but
 bootstrap has no local-release source: the Manager it installs is the published

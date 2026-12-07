@@ -18,6 +18,7 @@ on:
       - install/new-footprint/**
       - tools/application_footprint.py
       - tools/artifact_attestation.py
+      - tools/artifact_bundle_validation.py
       - tools/artifact_release_discovery.py
       - tools/bootstrap_manager_release.py
       - tools/seasoned_uv.py
@@ -139,18 +140,23 @@ jobs:
           $entry = Join-Path 'install' 'new-footprint' $env:ENTRY
           $started = Get-Date
           if ($IsWindows) {
-            & pwsh -NoProfile -NonInteractive -File $entry -Root $env:CE_ROOT -SrcRoot $env:CE_SRCROOT $env:OPT_IN
+            & pwsh -NoProfile -NonInteractive -File $entry -Root $env:CE_ROOT -SrcRoot $env:CE_SRCROOT $env:OPT_IN | Tee-Object -Variable output
           } else {
-            & bash $entry --root $env:CE_ROOT --srcroot $env:CE_SRCROOT $env:OPT_IN
+            & bash $entry --root $env:CE_ROOT --srcroot $env:CE_SRCROOT $env:OPT_IN | Tee-Object -Variable output
           }
           if ($LASTEXITCODE) { throw "cold bootstrap exited $LASTEXITCODE" }
           "cold bootstrap completed in $([int]((Get-Date) - $started).TotalSeconds)s"
+          $selected = @($output | Select-String -Pattern '^Selected \S+ \S+ at ([0-9a-f]{40})\s*$')
+          if ($selected.Count -ne 1) { throw 'cold bootstrap did not report exactly one selected source commit' }
+          "CE_COMMIT=$($selected[0].Matches[0].Groups[1].Value)" | Add-Content -LiteralPath $env:GITHUB_ENV
       - name: Opt-in selector and installed Manager are real
         run: |
           $selector = [IO.File]::ReadAllBytes($env:CE_SELECTOR)
           if ([Text.Encoding]::ASCII.GetString($selector) -cne "new`n") { throw 'selector is not exactly new\n' }
           $versions = @(Get-ChildItem -LiteralPath (Join-Path $env:CE_ROOT 'apps' 'worktree-manager' 'versions') -Directory)
-          if ($versions.Count -ne 1) { throw "expected one installed Manager version, found $($versions.Count)" }
+          if ($versions.Count -ne 1) {
+            throw "expected one installed Manager version, found $($versions.Count): $($versions.Name -join ', ')"
+          }
           $venv = Join-Path $versions[0].FullName '.venv'
           $python = if ($IsWindows) { Join-Path $venv 'Scripts' 'python.exe' } else { Join-Path $venv 'bin' 'python' }
           $version = & $python -I -B -c "import worktree_manager; print(worktree_manager.__version__)"
@@ -166,25 +172,58 @@ jobs:
           $env:HOME = $env:CE_PROFILE
           $env:USERPROFILE = $env:CE_PROFILE
           $entry = Join-Path 'install' 'new-footprint' $env:ENTRY
-          if ($IsWindows) {
-            & pwsh -NoProfile -NonInteractive -File $entry -Root $env:CE_ROOT -SrcRoot $env:CE_SRCROOT
-          } else {
-            & bash $entry --root $env:CE_ROOT --srcroot $env:CE_SRCROOT
+          $versionsRoot = Join-Path $env:CE_ROOT 'apps' 'worktree-manager' 'versions'
+          # Every run resolves the published main again. If a promotion lands
+          # between runs, the rerun correctly installs that newer release, so
+          # converge again against the state it produced instead of failing.
+          $commit = $env:CE_COMMIT
+          $expected = @($env:CE_VERSION)
+          for ($attempt = 1; ; $attempt++) {
+            if ($IsWindows) {
+              & pwsh -NoProfile -NonInteractive -File $entry -Root $env:CE_ROOT -SrcRoot $env:CE_SRCROOT | Tee-Object -Variable output
+            } else {
+              & bash $entry --root $env:CE_ROOT --srcroot $env:CE_SRCROOT | Tee-Object -Variable output
+            }
+            if ($LASTEXITCODE) { throw "opted-in rerun exited $LASTEXITCODE" }
+            if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($env:CE_SELECTOR)) -cne "new`n") {
+              throw 'rerun changed the selector'
+            }
+            $selected = @($output | Select-String -Pattern '^Selected \S+ \S+ at ([0-9a-f]{40})\s*$')
+            if ($selected.Count -ne 1) { throw 'rerun did not report exactly one selected source commit' }
+            $rerunCommit = $selected[0].Matches[0].Groups[1].Value
+            $installed = @(Get-ChildItem -LiteralPath $versionsRoot -Directory | ForEach-Object Name | Sort-Object)
+            if ($rerunCommit -eq $commit) {
+              if (($installed -join "`n") -cne ($expected -join "`n")) {
+                throw "rerun of $commit changed installed versions: $($expected -join ', ') -> $($installed -join ', ')"
+              }
+              "rerun of $commit converged on $($installed -join ', ')"
+              break
+            }
+            if ($attempt -ge 3) { throw "published main kept moving ($commit -> $rerunCommit); no stable rerun to compare" }
+            "published main moved $commit -> $rerunCommit between runs; converging again against its result"
+            $commit = $rerunCommit
+            $expected = $installed
           }
-          if ($LASTEXITCODE) { throw "opted-in rerun exited $LASTEXITCODE" }
-          $versions = @(Get-ChildItem -LiteralPath (Join-Path $env:CE_ROOT 'apps' 'worktree-manager' 'versions') -Directory)
-          if ($versions.Count -ne 1 -or $versions[0].Name -ne $env:CE_VERSION) {
-            throw "rerun changed installed versions: $($versions.Name -join ', ')"
-          }
-          if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($env:CE_SELECTOR)) -cne "new`n") {
-            throw 'rerun changed the selector'
-          }
-          "rerun converged on $env:CE_VERSION"
       - name: Show update-driver request logs on failure
         if: failure()
         run: |
           # "transaction returned with unclosed participants" only names the
           # symptom; the participant's own failure is in its request log.
+          $apps = Join-Path $env:CE_ROOT 'apps'
+          if (Test-Path -LiteralPath $apps) {
+            Get-ChildItem -LiteralPath $apps -Directory | ForEach-Object {
+              $versionsRoot = Join-Path $_.FullName 'versions'
+              if (Test-Path -LiteralPath $versionsRoot) {
+                "===== $($_.Name)/versions"
+                Get-ChildItem -LiteralPath $versionsRoot -Force | ForEach-Object {
+                  "$($_.Mode) $($_.Name)"
+                  if ($_.PSIsContainer) {
+                    Get-ChildItem -LiteralPath $_.FullName -Force | ForEach-Object { "    $($_.Mode) $($_.Name)" }
+                  }
+                }
+              }
+            }
+          }
           $logs = Join-Path $env:CE_PROFILE '.copilot-extensions' 'update-driver'
           if (-not (Test-Path -LiteralPath $logs)) { 'no update-driver request logs'; exit 0 }
           Get-ChildItem -LiteralPath $logs -Filter '*.log' -File | Sort-Object LastWriteTime | ForEach-Object {
