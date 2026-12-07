@@ -7,7 +7,9 @@ import json
 import os
 import re
 import sys
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+from types import ModuleType
 from typing import Any, cast
 
 import pytest
@@ -289,11 +291,29 @@ def test_observation_without_inventory_records_reads_and_collects_the_directory(
     run.audit("open", (str(root / "data.json"), "r", 0))
     run.audit("open", (str(root / tests[0]), "r", 0))
     run.audit("open", (str(root / "<unknown>"), "r", 0))
+    run.audit("open", (str(root / "optional.py"), "r", 0))
     run.audit("open", (str(root / "tools"), None, os.O_RDONLY))
     assert run.opened_files == {"data.json", tests[0]} and run.opened_sources == {tests[0]}
     assert run.effects == []
     with pytest.raises(UnitEvidenceError, match="either an admitted inventory or test files"):
         UnitRun(cast(Any, None), root, None, tmp_path, nodes=[tests[0] + "::test_case"], test_files=tests)
+
+
+def test_repository_extension_modules_are_refused_before_loading(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    run = UnitRun(cast(Any, None), root, None, tmp_path / "temporary", test_files=_tests(root, "test_alpha.py"))
+    loaded: list[str] = []
+
+    def load(_loader: Any, spec: ModuleSpec) -> ModuleType:
+        loaded.append(spec.name)
+        return ModuleType(spec.name)
+
+    create = run.guarded_extension(load)
+    run.active = True
+    create(None, ModuleSpec("outside", None, origin=str(tmp_path / "outside.so")))
+    with pytest.raises(UnitEvidenceError, match="repository extension module load: native"):
+        create(None, ModuleSpec("native", None, origin=str(root / "libs" / "native.so")))
+    assert loaded == ["outside"] and run.effects == ["repository extension module load: native"]
 
 
 def test_derived_helper_contract_binds_a_copy_through_its_read_origin() -> None:
@@ -375,3 +395,21 @@ def test_commit_bound_evidence_requires_both_commits_without_manifest_and_one_te
     with pytest.raises(ValueError):
         qualification.qualify_units(**arguments)
     assert not unit_case["downloads"]
+
+
+@pytest.mark.parametrize("derived_mode", [True, False], ids=["derived", "listed"])
+def test_hosted_archive_bound_follows_the_evidence_mode(
+    unit_case: dict[str, Any], monkeypatch: pytest.MonkeyPatch, derived_mode: bool,
+) -> None:
+    import promotion_unit_contract
+
+    if derived_mode:
+        _derived_packet(unit_case)
+    coverage = unit_case["args"]["unit_packet_dir"] / "coverage.json"
+    monkeypatch.setattr(promotion_unit_contract, "MAX_UNIT_EVIDENCE_FILE_BYTES", coverage.stat().st_size - 1)
+    if derived_mode:
+        value = qualification.qualify_units(**unit_case["args"], profile=qualification.CANDIDATE_UNIT_PROFILE)
+        assert value["unit_profile"] == derived.CANDIDATE_PROFILE
+    else:
+        with pytest.raises(ValueError, match="unexpected member inventory"):
+            qualification.qualify_units(**unit_case["args"])

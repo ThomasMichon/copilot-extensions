@@ -7,6 +7,7 @@ import argparse
 import _thread
 import hashlib
 import importlib
+import importlib.machinery
 import json
 import os
 import py_compile
@@ -140,6 +141,10 @@ def execute(prepare: Callable[[Path], tuple[Coverage, UnitRun]]) -> tuple[Covera
             patch.object(tempfile, "tempdir", temporary),
             patch.object(sys, "pycache_prefix", temporary),
             patch.object(os, "open", run.guarded_open),
+            patch.object(
+                importlib.machinery.ExtensionFileLoader, "create_module",
+                run.guarded_extension(importlib.machinery.ExtensionFileLoader.create_module),
+            ),
             patch.object(threading.Thread, "start", lambda *_a, **_k: run.refuse("thread start")),
             patch.object(_thread, "start_new_thread", lambda *_a, **_k: run.refuse("thread start")),
             patch.object(time, "sleep", lambda *_a, **_k: run.refuse("sleep")),

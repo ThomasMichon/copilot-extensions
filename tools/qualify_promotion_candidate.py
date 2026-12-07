@@ -199,6 +199,15 @@ def _unit_artifact_bytes(repository: str, artifact_id: int, *, timeout: float) -
     return result.stdout
 
 
+def _derived_units(profile: str, dev_root: Path, unit_manifest: str) -> bool:
+    """Candidate qualification of a Dev commit that carries no unit manifest."""
+    import promotion_commit_units
+
+    return profile == CANDIDATE_UNIT_PROFILE and unit_manifest == promotion_commit_units.LEGACY_MANIFEST and (
+        promotion_commit_units.manifest_absent(dev_root)
+    )
+
+
 def _unit_binding(
     *, profile: str, candidate_root: Path, dev_root: Path, dev_sha: str, candidate_tree: str,
     unit_packet_dir: Path, unit_manifest: str,
@@ -207,9 +216,7 @@ def _unit_binding(
     from candidate_qualification_receipt import input_equivalence, load_manifest, packet_binding, regular_bytes
     import promotion_commit_units
 
-    if profile == CANDIDATE_UNIT_PROFILE and unit_manifest == promotion_commit_units.LEGACY_MANIFEST and (
-        promotion_commit_units.manifest_absent(dev_root)
-    ):
+    if _derived_units(profile, dev_root, unit_manifest):
         def derived() -> tuple[dict[str, Any], str, str | None]:
             packet, inputs = promotion_commit_units.packet_binding(
                 unit_packet_dir, dev_root=dev_root, candidate_root=candidate_root,
@@ -251,8 +258,10 @@ def qualify_units(
     profile: str = UNIT_PROFILE,
 ) -> dict[str, Any]:
     from candidate_qualification_receipt import (
-        artifact_identity, owner_identity, producer_binding, verify_archive,
+        MAX_ARCHIVE_BYTES, MAX_PACKET_BYTES, artifact_identity, owner_identity, producer_binding, verify_archive,
     )
+    from promotion_unit_contract import MAX_UNIT_EVIDENCE_FILE_BYTES
+    import promotion_commit_units
 
     run_id, attempt = owner_identity(
         repository, candidate_ref, candidate_sha, dev_sha, main_before, control_sha, promotion_run,
@@ -270,6 +279,11 @@ def qualify_units(
         candidate_tree=identity["tree"], unit_packet_dir=unit_packet_dir, unit_manifest=unit_manifest,
     )
     packet, inputs, source_manifest_digest = bind()
+    member_bytes, packet_bytes = (
+        (promotion_commit_units.MAX_DERIVED_FILE_BYTES, promotion_commit_units.MAX_DERIVED_PACKET_BYTES)
+        if _derived_units(profile, dev_root, unit_manifest)
+        else (MAX_UNIT_EVIDENCE_FILE_BYTES, MAX_PACKET_BYTES)
+    )
     deadline = time.monotonic() + 120
 
     def read(path: str) -> Any:
@@ -288,6 +302,7 @@ def qualify_units(
         repository=repository, run_id=run_id, attempt=attempt, control_sha=control_sha,
         artifact_id=unit_artifact_id, artifact_digest=unit_artifact_digest,
         workflow=workflow, run=run, jobs=jobs, artifact=artifact,
+        max_archive_bytes=packet_bytes + MAX_ARCHIVE_BYTES - MAX_PACKET_BYTES,
     )
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -296,6 +311,7 @@ def qualify_units(
         _unit_artifact_bytes(repository, unit_artifact_id, timeout=min(60, remaining)),
         expected_digest=producer["unit_artifact_digest"],
         expected_size=producer["unit_artifact_size"], packet_files=packet["packet_files"],
+        max_member_bytes=member_bytes, max_packet_bytes=packet_bytes,
     )
     if (
         validate(candidate_root, candidate_sha, dev_sha, main_before) != identity

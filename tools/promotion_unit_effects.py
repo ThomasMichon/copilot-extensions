@@ -7,8 +7,9 @@ import os
 import sys
 import threading
 from pathlib import Path
-from collections.abc import Iterator, Sequence
-from types import CodeType, FrameType
+from collections.abc import Callable, Iterator, Sequence
+from importlib.machinery import ModuleSpec
+from types import CodeType, FrameType, ModuleType
 from typing import Any, NoReturn, TYPE_CHECKING, cast
 
 from coverage import CoveragePlugin
@@ -103,6 +104,17 @@ class UnitRun(CoveragePlugin):
         finally:
             self._open_paths.pop()
 
+    def guarded_extension(
+        self, create: Callable[[Any, ModuleSpec], ModuleType],
+    ) -> Callable[[Any, ModuleSpec], ModuleType]:
+        """Refuse a repository extension module before its native code loads."""
+        def create_module(loader: Any, spec: ModuleSpec) -> ModuleType:
+            if self.active and spec.origin and canonical_path(spec.origin).is_relative_to(self.root):
+                self.refuse("repository extension module load: " + spec.name)
+            return create(loader, spec)
+
+        return create_module
+
     def audit(self, event: str, args: tuple[Any, ...]) -> None:
         if not self.active or event == "object.__getattr__":
             return
@@ -179,9 +191,13 @@ class UnitRun(CoveragePlugin):
                 self.opened_files.add(path.relative_to(self.root).as_posix())
             if path.suffix == ".py" and path.is_relative_to(self.root):
                 relative = path.relative_to(self.root).as_posix()
-                self.opened_sources.add(relative)
-                if self.sources is not None and relative not in self.sources:
-                    self.refuse("unadmitted source read: " + relative)
+                if self.sources is not None:
+                    self.opened_sources.add(relative)
+                    if relative not in self.sources:
+                        self.refuse("unadmitted source read: " + relative)
+                elif not writing and path.is_file():
+                    # A caught failed open of an optional module read nothing.
+                    self.opened_sources.add(relative)
 
     def pytest_collect_directory(self, path: Path, parent: pytest.Collector) -> pytest.Directory | None:
         if path != self.root / "tools/promotion_unit_tests":

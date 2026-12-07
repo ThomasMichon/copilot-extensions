@@ -27,7 +27,8 @@ MAX_SECONDS = 300
 PACKET_FILES = ("unit-manifest.json", "unit-proof.json", "coverage.json")
 # Derived coverage measures every module the run executes, not a reviewed
 # subset, so its line contexts outgrow the listed packet's file bound.
-MAX_PACKET_FILE_BYTES = 384 * 1024 * 1024
+MAX_DERIVED_FILE_BYTES = 384 * 1024 * 1024
+MAX_DERIVED_PACKET_BYTES = len(PACKET_FILES) * MAX_DERIVED_FILE_BYTES
 PROOF_FIELDS = frozenset({
     "profile", "source_sha", "manifest_sha256", "elapsed_seconds", "collected",
     "reports", "effects", "imported_sources", "coverage_file", "coverage_sha256",
@@ -297,23 +298,29 @@ def verify_selection(manifest: Manifest, root: Path) -> None:
         )
 
 
-def _read_packet_file(directory: Path, name: str) -> tuple[bytes, dict[str, Any]]:
-    from promotion_unit_contract import decode_json
-
+def _packet_bytes(directory: Path, name: str) -> bytes:
+    """Read one regular, bounded packet file without decoding it."""
     path = directory / name
     try:
         before = path.lstat()
-        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_PACKET_FILE_BYTES:
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_DERIVED_FILE_BYTES:
             raise UnitEvidenceError(f"packet file must be regular, unlinked and bounded: {name}")
         with path.open("rb") as stream:
             opened = os.fstat(stream.fileno())
             if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
                 raise UnitEvidenceError(f"packet file changed during opening: {name}")
-            raw = bounded_bytes(stream, MAX_PACKET_FILE_BYTES)
+            raw = bounded_bytes(stream, MAX_DERIVED_FILE_BYTES)
     except OSError as error:
         raise UnitEvidenceError(f"cannot read packet file {name}: {error}") from error
-    if len(raw) > MAX_PACKET_FILE_BYTES:
+    if len(raw) > MAX_DERIVED_FILE_BYTES:
         raise UnitEvidenceError(f"packet file exceeds its size limit: {name}")
+    return raw
+
+
+def _read_packet_file(directory: Path, name: str) -> tuple[bytes, dict[str, Any]]:
+    from promotion_unit_contract import decode_json
+
+    raw = _packet_bytes(directory, name)
     try:
         data = decode_json(raw, finite=True)
     except ValueError as error:
@@ -436,7 +443,7 @@ def packet_binding(
         raise UnitEvidenceError("the candidate does not keep the reviewed Dev test directory")
 
     def snapshot() -> dict[str, bytes]:
-        return {name: _read_packet_file(directory, name)[0] for name in PACKET_FILES}
+        return {name: _packet_bytes(directory, name) for name in PACKET_FILES}
 
     before = snapshot()
     verified = verify_packet(
