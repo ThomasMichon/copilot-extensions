@@ -1,8 +1,0 @@
-{
-  "version": 1,
-  "encoding": "utf-8",
-  "entrypoint": "init.ps1",
-  "entrypoint_sha256": "056a926b264d12b8d5cd3d25fc21e97c445df2b17ad026569fba43ba495c0b69",
-  "initializer": "installer-human-output.ps1",
-  "initializer_sha256": "dec20240d84b19aed644d4c879950b96e5f0f171ccbd579904bc2a54b4c6c015"
-}

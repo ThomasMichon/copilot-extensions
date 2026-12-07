@@ -676,7 +676,7 @@ def _attributed_library_sources(tmp_path: Path, layout: str) -> SourceLayout:
     for name in ("plugin.json", "pyproject.toml", "README.md"):
         shutil.copyfile(PLUGIN / name, payload / name)
     retained_scripts = (
-        "install.sh", "install.ps1", "installer-human-output.ps1", "install.human-output.json",
+        "install.sh", "install.ps1", "installer-human-output.ps1",
         "installer_dependency_policy.py", "installer_dependency_config.py",
         "installer_dependency_arguments.py", "installer_retained_content.py",
     )

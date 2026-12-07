@@ -212,20 +212,23 @@ and never replace the native command's exit or launch-continuation policy.
 
 ### Native producer admission
 
-Captured PowerShell installers opt in through generated
-`scripts/install.human-output.json`, bound to the original entrypoint and its
+Captured PowerShell installers opt in through materialized
+`scripts/install.human-output.json`, bound to the shipped entrypoint and its
 packaged `installer-human-output.ps1` initializer. The digests normalize only
 CRLF to LF for portable checkouts. These are fixed build declarations, not user
-configuration or an alternative signature/trust authority.
+configuration or an alternative signature/trust authority. A present declaration
+must match. A `dev` source tree tracks none; there the probe admits only the
+exact strict prologue that sources a present initializer, the same structure
+materialization binds.
 `update_telemetry.capabilities` owns the shared declaration probe; payload
 generation copies that canonical source without depending on a plugin's
 runtime package.
 Standalone build/validation callers load this stdlib-only source directly;
 the Worktrees compatibility re-export is a runtime API with its declared dependencies.
-`tools/sync-installer-engine.py` owns the helper copies and declarations.
-Re-run it when a declaring installer changes. Materialization refreshes the
-declaration after rewriting an engine reference and refuses linked, missing
-or conflicting helper assets.
+`tools/sync-installer-engine.py` owns the helper copies; materialization writes
+the declarations after rewriting engine references and refuses linked, missing
+or conflicting helper assets. Changing a declaring installer needs no
+regeneration step.
 
 The updater requests UTF-8 only in the admitted child's process environment.
 That original producer dot-sources its own helper before installer output;

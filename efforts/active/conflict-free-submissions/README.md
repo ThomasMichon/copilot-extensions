@@ -117,7 +117,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 - [ ] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this.
 
 ### Phase 3 — Central lists
-- [ ] Workflow path filters, typecheck projects, human-output declarations and installer asset lists use globs or per-directory declarations.
+- [ ] Workflow path filters and installer asset lists use globs or per-directory declarations. Human-output declarations were hash pins (below). `tools/typecheck-projects.json` stays: it holds per-project settings, not an enumeration, and caused 2 of 942 replayed conflicts.
 
 ### Phase 4 — Monolithic docs
 - [x] `TESTING.md`: one page per topic under `docs/testing/` behind an index (#15700).
@@ -138,6 +138,7 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 - [ ] `plugins/copilot-extensions-maintainer/python-emitted-inputs.json` digests.
 - [ ] Agent Bridge wire-contract evidence (`plugins/agent-bridge/contract/`) and captured test fixtures (`plugins/agent-bridge/tests/fixtures/`): classify whether captures are contributor steps.
 - [ ] Inline digest constants in source (for example `plugins/agent-mcp/scripts/installer_dependency_policy.py`).
+- [x] Installer human-output declarations (`*.human-output.json`: entrypoint and initializer digests, 51 rehash commits in 14 days) — generated at materialization; Dev tracks none.
 
 ## Validation Plan
 
@@ -151,6 +152,8 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 _Pending._
 
 ## Journal
+
+Entries after 1c are one file each under [`journal/`](journal/), so concurrent PRs do not edit one list.
 
 ### 2026-12-07 — Kickoff
 - Conflict replay measured; effort created with operator-approved full plan.

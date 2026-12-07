@@ -545,7 +545,8 @@ explicit canonical and already-materialized source fixtures. Both use the real
 producer, materializer and runtime admission checker, including complete local
 engine/support assets, byte-stable reapplication and tamper refusal. A
 materialized installer correctly needs no second reference rewrite; a canonical
-installer must still demonstrate that rewrite and declaration rebinding.
+installer must still demonstrate that rewrite and the declaration its source
+line implies.
 
 Before the checkout-free merger can advance `main`, the exact pushed candidate
 has a separate consumer gate. `materialized-candidate-plan` validates its

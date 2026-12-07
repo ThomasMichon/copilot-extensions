@@ -24,7 +24,7 @@ the Python-free foundation does not own another prerequisite downloader.
 Usage::
 
     python tools/sync-installer-engine.py          # copy canonical -> plugins
-    python tools/sync-installer-engine.py --check  # verify in sync
+    python tools/sync-installer-engine.py --check  # verify the dev source tree
 """
 from __future__ import annotations
 
@@ -343,9 +343,12 @@ def verify(*, phase: str = "materialized") -> list[str]:
             declaration = script.with_suffix(".human-output.json")
             try:
                 if development:
-                    if problem := materializer.derived_path_problem(declaration, REPO, required=True):
+                    # Dev tracks no declaration; materialization writes the bound one.
+                    if problem := materializer.derived_path_problem(declaration, REPO, required=False):
                         raise ValueError(problem)
-                    materializer.validate_human_output_sources(REPO, consumers=(scripts.parent,))
+                    if scripts.parent.resolve() not in materializer.validate_human_output_sources(
+                            REPO, consumers=(scripts.parent,)):
+                        raise ValueError(f"{script}: human-output adopter does not source {ier.HUMAN_HELPER}")
                     continue
                 for path in (source, helper, script, declaration):
                     if uer._find_symlinked_ancestor(path, REPO.resolve()) is not None:
@@ -478,10 +481,7 @@ def sync() -> list[str]:
             if not helper.is_file() or helper.read_bytes() != source.read_bytes():
                 shutil.copyfile(source, helper)
                 written.append(helper.relative_to(REPO).as_posix())
-            expected = ier.human_output_json(script)
-            if not declaration.is_file() or declaration.read_text(encoding="utf-8") != expected:
-                declaration.write_text(expected, encoding="utf-8")
-                written.append(declaration.relative_to(REPO).as_posix())
+            # Materialization writes the declaration bound to the packaged bytes.
     for consumer in ier.python_adopter_dirs(REPO, plugins=PYTHON_ADOPTERS):
         for name in (*ier.PYTHON_FILES, *ier.SUPPORT_FILES):
             source = CANONICAL_DIR / name
@@ -583,7 +583,7 @@ def main() -> int:
         print(f"Python installer-engine scope: {len(pairs)} files, {len(drift)} differences.")
         return 0
     if arguments.check:
-        problems = verify()
+        problems = verify(phase="development")
         if problems:
             print("installer-engine vendoring is out of sync:", file=sys.stderr)
             for problem in problems:
