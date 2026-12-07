@@ -427,8 +427,10 @@ takes its streams from the inherited operating system handles, not from
 with piped stdio. On Windows it launches with `require_job=True`, so the
 client and every broker child run in kill-on-close Jobs the helper holds,
 and ending the helper ends them. A failed assignment exits 255 before
-the client runs. Closing the client's stdin ends the session
-gracefully. The spec carries only the argv and routing fields: no
+the client runs. Closing the client's stdin only sends EOF to the remote
+command, so the session ends when that command exits; a command that
+ignores EOF keeps it running. End the helper to stop the session
+unconditionally. The spec carries only the argv and routing fields: no
 environment (the helper and its children inherit the owner's) and no broker
 capability, which the helper generates. Spawn the helper in the launch's
 working directory with its returned environment. Its command line must fit

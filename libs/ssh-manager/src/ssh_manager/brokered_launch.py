@@ -23,7 +23,9 @@ On Windows the client and every process the broker starts -- ProxyCommand
 programs and ProxyJump hops -- must start inside a kill-on-close Job the
 helper holds (``require_job``): one whose Job assignment fails is killed
 before it runs, so ending the helper always ends them too. Closing the
-client's stdin ends the session gracefully on every platform.
+client's stdin only sends EOF to the remote command; the session ends when
+that command exits, so a command that ignores EOF keeps it running. End the
+helper to stop the session unconditionally.
 
 The spec carries only the argv and the routing fields of the
 :class:`~ssh_manager.config_sources.SSHConfig`. It never carries an
