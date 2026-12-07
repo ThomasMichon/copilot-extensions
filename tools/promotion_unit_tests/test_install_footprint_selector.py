@@ -81,40 +81,51 @@ def test_selector_content(
     assert READERS[reader](tmp_path, monkeypatch) == expected
 
 
-def _absent_profile(profile: Path) -> None:
-    pass
+def _absent_profile(root: Path) -> Path:
+    return root / "missing-profile"
 
 
-def _absent_selector(profile: Path) -> None:
-    (profile / ".copilot-extensions").mkdir()
+def _absent_settings_directory(root: Path) -> Path:
+    return root
 
 
-def _selector_is_directory(profile: Path) -> None:
-    (profile / ".copilot-extensions" / "install-footprint").mkdir(parents=True)
+def _absent_selector(root: Path) -> Path:
+    (root / ".copilot-extensions").mkdir()
+    return root
 
 
-def _settings_is_file(profile: Path) -> None:
-    (profile / ".copilot-extensions").write_bytes(b"new")
+def _selector_is_directory(root: Path) -> Path:
+    (root / ".copilot-extensions" / "install-footprint").mkdir(parents=True)
+    return root
 
 
-def _selector_symlink(profile: Path) -> None:
-    (profile / ".copilot-extensions").mkdir()
-    (profile / "real").write_bytes(b"new")
-    _link(profile / ".copilot-extensions" / "install-footprint", profile / "real", directory=False)
+def _settings_is_file(root: Path) -> Path:
+    (root / ".copilot-extensions").write_bytes(b"new")
+    return root
 
 
-def _dangling_selector_symlink(profile: Path) -> None:
-    (profile / ".copilot-extensions").mkdir()
-    _link(profile / ".copilot-extensions" / "install-footprint", profile / "missing", directory=False)
+def _selector_symlink(root: Path) -> Path:
+    (root / ".copilot-extensions").mkdir()
+    (root / "real").write_bytes(b"new")
+    _link(root / ".copilot-extensions" / "install-footprint", root / "real", directory=False)
+    return root
 
 
-def _settings_symlink(profile: Path) -> None:
-    _selector(profile / "real", b"new")
-    _link(profile / ".copilot-extensions", profile / "real" / ".copilot-extensions", directory=True)
+def _dangling_selector_symlink(root: Path) -> Path:
+    (root / ".copilot-extensions").mkdir()
+    _link(root / ".copilot-extensions" / "install-footprint", root / "missing", directory=False)
+    return root
+
+
+def _settings_symlink(root: Path) -> Path:
+    _selector(root / "real", b"new")
+    _link(root / ".copilot-extensions", root / "real" / ".copilot-extensions", directory=True)
+    return root
 
 
 LAYOUTS = [
     (_absent_profile, "legacy"),
+    (_absent_settings_directory, "legacy"),
     (_absent_selector, "legacy"),
     (_selector_is_directory, "invalid"),
     (_settings_is_file, "invalid"),
@@ -128,13 +139,13 @@ LAYOUTS = [
 @pytest.mark.parametrize(("layout", "expected"), LAYOUTS, ids=[f.__name__.strip("_") for f, _ in LAYOUTS])
 def test_selector_layout(
     reader: str,
-    layout: Callable[[Path], None],
+    layout: Callable[[Path], Path],
     expected: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout(tmp_path)
-    assert READERS[reader](tmp_path, monkeypatch) == expected
+    profile = layout(tmp_path)
+    assert READERS[reader](profile, monkeypatch) == expected
 
 
 @pytest.mark.parametrize("reader", sorted(READERS))
