@@ -7,9 +7,10 @@ engine clients.  For API search, see ``agent_index.server.app.search``.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from agent_index.store.source_layout import source_fts_read, source_read
+from agent_index.store.source_layout import source_read
 
 if TYPE_CHECKING:
     from agent_index_engine.query_embedder import InProcessQueryEmbedder
@@ -20,6 +21,19 @@ if TYPE_CHECKING:
     from agent_index.store.store import SearchResult
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SearchExecution:
+    """One truthful search execution and the route that produced it."""
+
+    hits: list[SearchResult]
+    mode: str
+    score_type: str
+    degraded: bool = False
+    degradation_reason: str | None = None
+    used_engines: list[str] = field(default_factory=list)
+    unavailable_engines: list[str] = field(default_factory=list)
 
 
 class SearchEngine:
@@ -38,7 +52,195 @@ class SearchEngine:
         self._engine_clients = engine_clients
         self._store = store
 
-    @source_fts_read
+    def _fts_available(self) -> bool:
+        """Resolve FTS readiness without weakening source-read guards."""
+        from agent_index.store.source_layout import SourceLayoutError
+
+        if self._store.fts_available:
+            return True
+        domain = getattr(self._store, "_source_domain", None)
+        if domain is None:
+            return False
+        try:
+            content = (self._store._content
+                       if hasattr(self._store, "_content")
+                       else self._store)
+            return bool(domain.require_fts(content))
+        except SourceLayoutError:
+            return False
+
+    @source_read
+    def search_detailed(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        source: str | None = None,
+        language: str | None = None,
+        file_path_glob: str | None = None,
+        repo: str | None = None,
+        labels: list[str] | None = None,
+        camera: list[str] | None = None,
+        voice: list[str] | None = None,
+        model: str | None = None,
+        mode: str = "hybrid",
+    ) -> SearchExecution:
+        """Run an explicit search mode and report the actual execution quality."""
+        from agent_index.engine.client import EngineUnavailableError
+
+        filter_kwargs = {
+            "source": source,
+            "language": language,
+            "file_path_glob": file_path_glob,
+            "repo": repo,
+            "labels": labels,
+            "camera": camera,
+            "voice": voice,
+        }
+
+        if mode not in ("vector", "fts", "hybrid"):
+            raise ValueError("invalid search mode")
+
+        if mode == "fts":
+            if not self._fts_available():
+                raise RuntimeError("FTS index is not available")
+            hits = self._store.fts_search(query, limit=limit, **filter_kwargs)
+            return SearchExecution(
+                hits=hits,
+                mode="fts",
+                score_type="bm25",
+            )
+
+        target_models = [model] if model else list(self._engine_clients)
+        unknown = [model_id for model_id in target_models
+                   if model_id not in self._engine_clients]
+        if unknown:
+            raise ValueError(
+                f"Unknown model: {unknown[0]}. "
+                f"Available: {list(self._engine_clients)}"
+            )
+
+        vectors = {}
+        unavailable: list[str] = []
+        for model_id in target_models:
+            client = self._engine_clients.get(model_id)
+            if client is None:
+                continue
+            try:
+                vectors[model_id] = client.embed_query(query)
+                # Record successful query embedding separately from configured
+                # engines, so degraded and unavailable replies stay truthful.
+            except EngineUnavailableError:
+                logger.warning("Engine for model '%s' unavailable", model_id)
+                unavailable.append(model_id)
+
+        used = list(vectors)
+        if mode == "vector":
+            if not vectors:
+                raise EngineUnavailableError(
+                    "No vector engines available for strict vector search"
+                )
+            result_lists = [
+                self._store.search(
+                    model_id,
+                    vector,
+                    limit=limit,
+                    **filter_kwargs,
+                )
+                for model_id, vector in vectors.items()
+            ]
+            hits = self._merge_vector_results(result_lists, limit)
+            return SearchExecution(
+                hits=hits,
+                mode="vector",
+                score_type="cosine",
+                degraded=bool(unavailable),
+                degradation_reason="partial_engine_failure" if unavailable else None,
+                used_engines=used,
+                unavailable_engines=unavailable,
+            )
+
+        fts_available = self._fts_available()
+
+        if not vectors:
+            if fts_available and (unavailable or not target_models):
+                try:
+                    lexical = self._store.fts_search(query, limit=limit, **filter_kwargs)
+                except Exception:
+                    logger.warning("Lexical fallback failed", exc_info=True)
+                    lexical = []
+                return SearchExecution(
+                    hits=lexical,
+                    mode="fts_fallback",
+                    score_type="bm25",
+                    degraded=True,
+                    degradation_reason="all_engines_unavailable_fts_fallback",
+                    used_engines=[],
+                    unavailable_engines=target_models,
+                )
+            raise EngineUnavailableError(
+                "No embedding engines available"
+                + (" and FTS index is not built" if not fts_available else "")
+            )
+
+        if fts_available:
+            hits = self._store.search_all(
+                vectors, query, limit=limit, **filter_kwargs,
+            )
+            actual_mode = "hybrid"
+            score_type = "rrf_normalized"
+            degraded = bool(unavailable)
+            degradation_reason = (
+                "partial_engine_failure" if unavailable else None
+            )
+        else:
+            result_lists = [
+                self._store.search(
+                    model_id,
+                    vector,
+                    limit=limit,
+                    **filter_kwargs,
+                )
+                for model_id, vector in vectors.items()
+            ]
+            hits = self._merge_vector_results(result_lists, limit)
+            actual_mode = "multi_vector"
+            score_type = "cosine"
+            degraded = True
+            degradation_reason = (
+                "partial_engine_failure"
+                if unavailable
+                else "fts_unavailable"
+            )
+
+        return SearchExecution(
+            hits=hits,
+            mode=actual_mode,
+            score_type=score_type,
+            degraded=degraded,
+            degradation_reason=degradation_reason,
+            used_engines=used,
+            unavailable_engines=unavailable,
+        )
+
+    @staticmethod
+    def _merge_vector_results(
+        result_lists: list[list[SearchResult]],
+        limit: int,
+    ) -> list[SearchResult]:
+        """Merge multi-model vector lists without introducing FTS."""
+        seen: set[str] = set()
+        merged: list[SearchResult] = []
+        for results in result_lists:
+            for result in results:
+                if result.chunk_id in seen:
+                    continue
+                seen.add(result.chunk_id)
+                merged.append(result)
+                if len(merged) >= limit:
+                    return merged
+        return merged
+
     def search(
         self,
         query: str,
@@ -52,56 +254,22 @@ class SearchEngine:
         camera: list[str] | None = None,
         voice: list[str] | None = None,
         model: str | None = None,
+        mode: str = "hybrid",
     ) -> list[SearchResult]:
-        """Run hybrid search across all models (or a specific model).
-
-        Falls back to pure vector search if FTS is unavailable.
-        """
-        from agent_index.engine.client import EngineUnavailableError
-
-        filter_kwargs = {
-            "source": source,
-            "language": language,
-            "file_path_glob": file_path_glob,
-            "repo": repo,
-            "labels": labels,
-            "camera": camera,
-            "voice": voice,
-        }
-
-        target_models = [model] if model else list(self._engine_clients)
-
-        vectors = {}
-        engine_down = False
-        for model_id in target_models:
-            client = self._engine_clients.get(model_id)
-            if client is None:
-                continue
-            try:
-                vectors[model_id] = client.embed_query(query)
-            except EngineUnavailableError:
-                logger.warning("Engine for model '%s' unavailable", model_id)
-                engine_down = True
-
-        if not vectors:
-            if engine_down:
-                # Lexical-first degrade: the engine is unreachable, but full-text
-                # search needs no embedding -- return BM25 hits so a client whose
-                # remote engine is cold/down still gets results rather than nothing
-                # (vision §responsive-when-cold, §local-first-standalone).
-                try:
-                    lexical = self._store.fts_search(query, limit=limit, **filter_kwargs)
-                except Exception:
-                    logger.warning("Lexical fallback failed", exc_info=True)
-                    lexical = []
-                if lexical:
-                    logger.info("Engine down -- returned %d lexical (BM25) hits", len(lexical))
-                return lexical
-            return []
-
-        return self._store.search_all(
-            vectors, query, limit=limit, **filter_kwargs,
-        )
+        """Preserve the list API while exposing explicit mode through details."""
+        return self.search_detailed(
+            query,
+            limit=limit,
+            source=source,
+            language=language,
+            file_path_glob=file_path_glob,
+            repo=repo,
+            labels=labels,
+            camera=camera,
+            voice=voice,
+            model=model,
+            mode=mode,
+        ).hits
 
     @source_read
     def search_authorized(
