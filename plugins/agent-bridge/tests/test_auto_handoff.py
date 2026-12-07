@@ -8,17 +8,21 @@ default (no opt-in -> pressure changes nothing).
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from agent_bridge.db import Database
-from agent_bridge.models import AutoHandoffPolicy, SessionStatus
+from agent_bridge.events import SseEvent
+from agent_bridge.models import AutoHandoffPolicy
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 
-def _mock_agent_proc():
+def _mock_agent_proc() -> MagicMock:
     proc = MagicMock()
     proc.proc = MagicMock()
     proc.proc.pid = 12345
@@ -31,18 +35,20 @@ def _mock_agent_proc():
 
 
 @pytest.fixture
-def _patch_spawn():
+def _patch_spawn() -> Iterator[MagicMock]:
     with patch("agent_bridge.session_manager.spawn") as mock_spawn:
         mock_spawn.return_value = _mock_agent_proc()
         yield mock_spawn
 
 
 @pytest.fixture
-def _patch_acp(mock_acp_client):
+def _patch_acp(mock_acp_client: MagicMock) -> Iterator[MagicMock]:
     # Session Hosts are always on (dotfiles#1478): a local start now connects via
     # _connect_via_session_host, which can't stand up in a unit test. Stub it to
     # return the mock client + a stable acp id so the predecessor start lands IDLE.
-    async def _fake_host_connect(self, target, **kwargs):
+    async def _fake_host_connect(
+        self: SessionManager, target: SpawnTarget, **kwargs: Any,
+    ) -> tuple[MagicMock, str]:
         return mock_acp_client, mock_acp_client.acp_session_id
 
     with patch("agent_bridge.session_manager.AcpClient") as mock_cls, \
@@ -53,11 +59,12 @@ def _patch_acp(mock_acp_client):
         yield mock_cls
 
 
-def _events(session, event_type):
+def _events(session: Session, event_type: str) -> list[SseEvent]:
+    assert session.event_log is not None
     return [e for e in session.event_log.get_events() if e.event == event_type]
 
 
-def _sm(tmp_db: Database, **policy) -> SessionManager:
+def _sm(tmp_db: Database, **policy: Any) -> SessionManager:
     """A SessionManager with an explicit auto-handoff policy."""
     return SessionManager(tmp_db, auto_handoff=AutoHandoffPolicy(**policy))
 
@@ -79,7 +86,8 @@ class TestOptInFailSafe:
 
     @pytest.mark.asyncio
     async def test_critical_without_optin_does_not_hand_off(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         sm = SessionManager(tmp_db)  # policy off by default
         pred = await sm.start_session(spawn_target, caller_id="wt-1")
@@ -91,13 +99,13 @@ class TestOptInFailSafe:
         assert pred._handoff_pending is False
         assert not sm._auto_handoff_tasks
 
-    def test_single_checkout_agent_is_ineligible(self, tmp_db) -> None:
+    def test_single_checkout_agent_is_ineligible(self, tmp_db: Database) -> None:
         sm = _sm(tmp_db, enabled=True)
         cmd_target = SpawnTarget(type="command", spawn_command=["x"])
         s = Session("id", "n", cmd_target, agent_name="cs", caller_id="wt")
         assert sm._auto_handoff_eligible(s) is False
 
-    def test_local_worktree_agent_is_eligible_when_enabled(self, tmp_db) -> None:
+    def test_local_worktree_agent_is_eligible_when_enabled(self, tmp_db: Database) -> None:
         sm = _sm(tmp_db, enabled=True)
         s = Session("id", "n", SpawnTarget(type="local", cwd="/tmp/x"),
                     caller_id="wt")
@@ -109,7 +117,8 @@ class TestProactiveHandoff:
 
     @pytest.mark.asyncio
     async def test_fires_with_existing_self_authored_brief_path(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp, mock_acp_client
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock, mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(side_effect=[
             {
@@ -135,7 +144,8 @@ class TestProactiveHandoff:
 
     @pytest.mark.asyncio
     async def test_fires_when_idle_and_unwatched(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp, mock_acp_client
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock, mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(return_value={
             "response_text": "## Objective\nShip it\n## Next steps\nGo",
@@ -151,7 +161,7 @@ class TestProactiveHandoff:
         await _drain_auto_tasks(sm)
 
         # Predecessor retired (resumable), changeover announced, successor up.
-        assert pred.status == SessionStatus.STOPPED
+        assert cast(SessionStatus, pred.status) == SessionStatus.STOPPED
         ho = _events(pred, "session_handoff")
         assert ho and ho[0].data["reason"] == "context-pressure"
         succ = sm.get_session(ho[0].data["rolled_to"])
@@ -161,7 +171,8 @@ class TestProactiveHandoff:
 
     @pytest.mark.asyncio
     async def test_deferred_when_watched(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         sm = _sm(tmp_db, enabled=True)  # unwatched_only defaults True
         pred = await sm.start_session(spawn_target, caller_id="wt-1")
@@ -175,7 +186,8 @@ class TestProactiveHandoff:
 
     @pytest.mark.asyncio
     async def test_watched_fires_when_unwatched_only_disabled(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp, mock_acp_client
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock, mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(return_value={
             "response_text": "## Objective\nX", "stop_reason": "end_turn",
@@ -199,7 +211,8 @@ class TestPromptTriggeredHandoff:
 
     @pytest.mark.asyncio
     async def test_prompt_rolls_then_delivers_to_successor(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp, mock_acp_client
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock, mock_acp_client: MagicMock,
     ) -> None:
         mock_acp_client.send_prompt = AsyncMock(return_value={
             "response_text": "## Objective\nX", "stop_reason": "end_turn",
@@ -226,7 +239,8 @@ class TestPromptTriggeredHandoff:
 
     @pytest.mark.asyncio
     async def test_prompt_without_optin_is_normal_delivery(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         sm = SessionManager(tmp_db)  # policy off
         pred = await sm.start_session(spawn_target, caller_id="wt-1")
@@ -246,7 +260,8 @@ class TestNoResume:
 
     @pytest.mark.asyncio
     async def test_a_stopped_session_refuses_instead_of_resuming(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         from agent_bridge.session_prompts import SessionStoppedError
 
@@ -262,7 +277,8 @@ class TestNoResume:
 
     @pytest.mark.asyncio
     async def test_a_saturated_session_is_never_handed_off_for_a_no_resume_prompt(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         sm = _sm(tmp_db, enabled=True)
         pred = await sm.start_session(spawn_target, caller_id="wt-1")
@@ -275,7 +291,8 @@ class TestNoResume:
 
     @pytest.mark.asyncio
     async def test_a_stop_landing_after_admission_is_refused_at_turn_start(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         """The stop serializes on a different lock than admission, so the turn
         start re-checks: a session stopped in between is refused, not resumed."""
@@ -285,53 +302,58 @@ class TestNoResume:
         session = await sm.start_session(spawn_target, caller_id="wt-1")
         real = sm._submit_or_queue_prompt_locked
 
-        async def stop_then_admit(sess, prompt, **kw):
-            await sm.stop_session(sess.session_id)  # lands between the check and the turn start
-            return await real(sess, prompt, **kw)
+        async def stop_then_admit(
+            session: Session, prompt: str, *, caller_id: str | None = None, no_resume: bool = False,
+        ) -> tuple[dict[str, Any], Session | None]:
+            await sm.stop_session(session.session_id)  # lands between the check and the turn start
+            return await real(session, prompt, caller_id=caller_id, no_resume=no_resume)
 
-        sm._submit_or_queue_prompt_locked = stop_then_admit
+        sm._submit_or_queue_prompt_locked = stop_then_admit  # type: ignore[method-assign]
         with pytest.raises(SessionStoppedError):
             await sm.submit_or_queue_prompt(session.session_id, "wind down", no_resume=True)
         assert session.status == SessionStatus.STOPPED
 
     @pytest.mark.asyncio
     async def test_the_drain_kick_never_resumes_for_a_no_resume_prompt(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         sm = SessionManager(tmp_db)
         session = await sm.start_session(spawn_target, caller_id="wt-1")
         await sm.stop_session(session.session_id)
-        resumed = []
+        resumed: list[Any] = []
 
-        async def resume(*a, **k):
+        async def resume(*a: Any, **k: Any) -> None:
             resumed.append(a)
 
-        sm.resume_session = resume
+        sm.resume_session = resume  # type: ignore[method-assign]
         await sm._kick_pending_drain(session, allow_resume=False)
         assert resumed == [] and session.status == SessionStatus.STOPPED
 
     @pytest.mark.asyncio
     async def test_a_dead_client_is_reported_as_not_running_and_never_respawned(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         from agent_bridge.session_prompts import SessionNotRunningError
 
         sm = SessionManager(tmp_db)
         session = await sm.start_session(spawn_target, caller_id="wt-1")
         session.client = None  # crashed: still IDLE, not STOPPED
-        resumed = []
+        resumed: list[Any] = []
 
-        async def resume(*a, **k):
+        async def resume(*a: Any, **k: Any) -> None:
             resumed.append(a)
 
-        sm.resume_session = resume
+        sm.resume_session = resume  # type: ignore[method-assign]
         with pytest.raises(SessionNotRunningError, match="^session_not_running"):
             await sm.submit_or_queue_prompt(session.session_id, "wind down", no_resume=True)
         assert resumed == [] and session.status == SessionStatus.IDLE
 
     @pytest.mark.asyncio
     async def test_a_stop_notice_suppresses_a_deferred_handoff_until_the_stop(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         """Usage can cross critical during the notice's own turn: the settle must
         not roll a successor the stop would then leave running."""
@@ -347,7 +369,8 @@ class TestNoResume:
 
     @pytest.mark.asyncio
     async def test_a_refused_stop_rolls_the_stop_marker_back(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         from agent_bridge.session_manager import SessionBusyError
 
@@ -357,16 +380,21 @@ class TestNoResume:
         assert session._stop_requested is True
         monkeypatched = type(session).has_active_background_tasks
         try:
-            type(session).has_active_background_tasks = property(lambda self: True)
+            type(session).has_active_background_tasks = property(  # type: ignore[method-assign,assignment]
+                lambda self: True,
+            )
             with pytest.raises(SessionBusyError):
                 await sm.stop_session(session.session_id)
         finally:
-            type(session).has_active_background_tasks = monkeypatched
+            type(session).has_active_background_tasks = (  # type: ignore[method-assign]
+                monkeypatched
+            )
         assert session._stop_requested is False  # later handoffs behave normally again
 
     @pytest.mark.asyncio
     async def test_an_in_flight_handoff_yields_to_a_stop_requested_meanwhile(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp, mock_acp_client
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock, mock_acp_client: MagicMock,
     ) -> None:
         """A handoff whose brief was being authored when the stop's notice
         arrived must not spawn a successor the stop would never reach."""
@@ -387,7 +415,8 @@ class TestNoResume:
 
     @pytest.mark.asyncio
     async def test_a_prompt_queued_behind_the_notice_keeps_the_stop_marker(
-        self, tmp_db, spawn_target, _patch_spawn, _patch_acp
+        self, tmp_db: Database, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
     ) -> None:
         sm = _sm(tmp_db, enabled=True)
         session = await sm.start_session(spawn_target, caller_id="wt-1")

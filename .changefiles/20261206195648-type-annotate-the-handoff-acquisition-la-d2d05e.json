@@ -1,0 +1,9 @@
+{
+  "comment": "Type-annotate the handoff, acquisition-launch and caller-session test modules for the strict typecheck ratchet, and import the session_host package's protocol re-exports from their canonical driver module; no behavior change.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
