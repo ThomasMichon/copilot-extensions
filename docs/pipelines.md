@@ -1714,14 +1714,23 @@ adopter-page links into unreleased paths; link those through a Dev URL.
 
 Plugin test suites are also excluded, one reviewed `plugins/<plugin>/tests`
 pattern per plugin. Installs, hooks, extensions and runtimes never read them,
-and CI runs them from Dev. The tests of `agent-index`, `agent-machines`,
-`agent-remote-driver`, `agent-vault` and `agent-worktrees` stay released
-because candidate units in `tools/promotion-unit-manifest.json` execute their
-original modules; the checker fails if a unit source becomes unreleased.
-Agent-bridge recorded evidence is excluded too: the contract `fixtures`,
+and CI runs them from Dev. The original plugin test modules that candidate
+units in `tools/promotion-unit-manifest.json` execute live under
+`tools/promotion_unit_originals/`, which stays released; thin Dev-only
+shims at their former plugin paths re-export them for the plugin suites. The
+checker fails if a unit source becomes unreleased.
+Agent-bridge recorded evidence is excluded too: the contract `fixtures/http`,
 `inputs`, `provenance` and `source-blobs` folders, which only Dev-side
 contract checkers, capture tools and bridge tests read. The contract README,
-registry and schemas stay released. `plugins/agent-bridge/spikes` stays
+registry and schemas stay released, and so does the small
+`contract/fixtures/session-host` tree that a Driver test reads.
+`tools/check-bridge-release-footprint.py` (Dev CI, and PR CI when Bridge,
+`libs/`, `worktree-manager/bin/`, an asset source named by a Bridge asset
+manifest, or the scope/materializer/checker inputs change) fails if these Bridge trees
+become released, a Bridge manifest names an unreleased path, or the Bridge
+plugin composed by Main's materialization exceeds 25 MiB. Bridge's
+`run-plugin-tests.py --prepare-only` works without the excluded test tree.
+`plugins/agent-bridge/spikes` stays
 released because `tools/daemon-coverage.json` names launch sites in it and
 the Main-push daemon-coverage guard validates them. Because the default
 branch is `main`, scheduled workflows that run excluded plugin tests check out

@@ -157,12 +157,14 @@ class _ProxyBroker:
         capability: str | None = None,
         ssh_route: JumpRoute | None = None,
         redact_diagnostics: bool = False,
+        require_job: bool = False,
     ) -> None:
         self._command = command
         self._env = env
         self._cwd = cwd
         self._ssh_route = ssh_route
         self._redact = bool(redact_diagnostics)
+        self._require_job = bool(require_job)
         self.capability = capability or secrets.token_hex(32)
         self._server: asyncio.Server | None = None
         self._clients: set[asyncio.Task[None]] = set()
@@ -199,14 +201,15 @@ class _ProxyBroker:
             "env": self._env,
             "cwd": self._cwd,
         }
+        policy = _job_policy(self._require_job)
         if self._ssh_route is not None:
             process = await _create_prepared_ssh(
                 self._command, self._ssh_route.config, self._ssh_route.upstream, options,
-                **({"redact": True} if self._redact else {}),
+                **({"redact": True} if self._redact else {}), **policy,
             )
             return process, None
         return await _spawn_owned(
-            self._redact, *self._command, **options,
+            self._redact, *self._command, **options, **policy,
             **(no_window_kwargs() if _is_windows() else ssh_subprocess_kwargs()),
         )
 
@@ -467,7 +470,8 @@ def redaction_kwargs(redact: bool) -> dict[str, bool]:
 
 
 async def create_ssh_subprocess(
-    *args: str, config: SSHConfig, redact_diagnostics: bool = False, **kwargs: Any,
+    *args: str, config: SSHConfig, redact_diagnostics: bool = False,
+    require_job: bool = False, **kwargs: Any,
 ) -> asyncio.subprocess.Process:
     """Launch SSH, owning any Windows native proxy outside OpenSSH's child spawn.
 
@@ -476,23 +480,36 @@ async def create_ssh_subprocess(
     the exception type, and the Windows proxy broker -- nested ProxyJump hops
     included -- and its watchers log exit codes and exception type names
     only, never proxy stderr, profile, destination or traceback.
+
+    ``require_job`` (default off) makes Windows kill-on-close Job containment
+    mandatory for the client and for every process its broker starts --
+    ProxyCommand programs and nested ProxyJump hops included. A process whose
+    Job assignment fails is killed and settled before it ever runs: the
+    client launch then raises, and a broker connection is refused, so the
+    client's proxy sees end of file. Off Windows it changes nothing.
     """
     return await redacted_call(
         redact_diagnostics, "launch",
-        _launch_ssh(args, config, kwargs, redact=redact_diagnostics),
+        _launch_ssh(args, config, kwargs, redact=redact_diagnostics, require_job=require_job),
         redacted=RedactedSSHLaunchError,
     )
 
 
+def _job_policy(require_job: bool) -> dict[str, bool]:
+    # Empty when off, so default launches keep their call shapes.
+    return {"require_job": True} if require_job else {}
+
+
 async def _spawn_owned(
-    redact: bool, *args: str, **kwargs: Any,
+    redact: bool, *args: str, require_job: bool = False, **kwargs: Any,
 ) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
     with withheld_launch_program(redact, args[0] if args else None):
-        return await spawn_in_kill_on_close_job(*args, **kwargs)
+        return await spawn_in_kill_on_close_job(*args, **kwargs, **_job_policy(require_job))
 
 
 async def _launch_ssh(
     args: Sequence[str], config: SSHConfig, kwargs: dict[str, Any], *, redact: bool,
+    require_job: bool = False,
 ) -> asyncio.subprocess.Process:
     route: JumpRoute | None = None
     if _is_windows():
@@ -504,12 +521,14 @@ async def _launch_ssh(
             config, kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
             environment=_redirected_environment(config, kwargs.get("env")),
         )
-    return await _create_prepared_ssh(args, config, route, kwargs, redact=redact)
+    return await _create_prepared_ssh(
+        args, config, route, kwargs, redact=redact, **_job_policy(require_job),
+    )
 
 
 async def _create_prepared_ssh(
     args: Sequence[str], config: SSHConfig, route: JumpRoute | None,
-    kwargs: dict[str, Any], *, redact: bool = False,
+    kwargs: dict[str, Any], *, redact: bool = False, require_job: bool = False,
 ) -> asyncio.subprocess.Process:
     kwargs["env"] = _redirected_environment(config, kwargs.get("env"))
     proxy = getattr(config, "proxy_command", None)
@@ -522,7 +541,7 @@ async def _create_prepared_ssh(
         ):
             args = _broker_args(args, "none")
         process, job_handle = await _spawn_owned(
-            redact, *args, **ssh_subprocess_kwargs(**kwargs)
+            redact, *args, **ssh_subprocess_kwargs(**kwargs), **_job_policy(require_job),
         )
         _track_redacted_job(process, job_handle, redact)
         return process
@@ -540,6 +559,7 @@ async def _create_prepared_ssh(
     broker_options: dict[str, Any] = {"cwd": kwargs.get("cwd"), "capability": capability}
     if redact:
         broker_options["redact_diagnostics"] = True
+    broker_options.update(_job_policy(require_job))
     if route is not None:
         broker_options["ssh_route"] = route
     broker = _ProxyBroker(command, kwargs.get("env"), **broker_options)
@@ -548,7 +568,7 @@ async def _create_prepared_ssh(
         process, job_handle = await _spawn_owned(
             redact,
             *_broker_args(args, _client_command(port, capability, shell=shell is not None)),
-            **ssh_subprocess_kwargs(**kwargs),
+            **ssh_subprocess_kwargs(**kwargs), **_job_policy(require_job),
         )
         _track_redacted_job(process, job_handle, redact)
     except BaseException:

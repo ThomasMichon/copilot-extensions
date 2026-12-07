@@ -9,7 +9,10 @@ _command="@@COMMAND@@"
 _module="@@MODULE@@"
 _self_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 _payload_root="$(CDPATH= cd -- "$_self_dir/@@PAYLOAD_UP@@" && pwd -P)"
-_runtime_root="$HOME/@@RUNTIME_ROOT@@"
+case "${AGENT_HOME:-}" in
+    /*) _runtime_root="$AGENT_HOME/@@RUNTIME_ROOT@@" ;;
+    *) _runtime_root="$HOME/@@RUNTIME_ROOT@@" ;;
+esac
 _boot_trace_log_path="$_runtime_root/@@BOOT_TRACE_LOG_FILE@@"
 
 _boot_trace_ms() {

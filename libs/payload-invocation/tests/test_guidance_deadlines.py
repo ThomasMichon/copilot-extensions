@@ -74,6 +74,7 @@ def test_guidance_deadline_settles_actual_hook(
         "GUIDANCE_TEST_PROOFS": str(proofs), "GUIDANCE_TEST_PYTHON": str(selected),
         "COPILOT_EXTENSIONS_GUIDANCE_DEADLINE": "invalid-inherited-deadline",
     }
+    env.pop("COPILOT_HOME", None)
     if scenario == "slow-selection":
         selector = scripts / "_bootstrap_python/select.ps1"
         selector.write_text(

@@ -95,7 +95,23 @@ try {
             $key = -join ($hashBytes | ForEach-Object { $_.ToString('x2') })
             $key = $key.Substring(0, 16)
 
-            $cacheDir = Join-Path (Join-Path $resolvedHome '.copilot') 'ai-attribution-cache'
+            $copilotBase = Join-Path $resolvedHome '.copilot'
+            if ($env:COPILOT_HOME -and $env:COPILOT_HOME.Trim()) {
+                $ch = $env:COPILOT_HOME.Trim()
+                if ($ch -notmatch '^[A-Za-z]:[\\/]') { throw 'Invalid COPILOT_HOME' }
+                $anc = [IO.Path]::GetFullPath($ch)
+                while ($anc) {
+                    if (Test-Path -LiteralPath $anc) {
+                        $ancItem = Get-Item -LiteralPath $anc -Force -ErrorAction Stop
+                        if ($ancItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+                            throw 'COPILOT_HOME traverses a reparse point'
+                        }
+                    }
+                    $anc = [IO.Path]::GetDirectoryName($anc)
+                }
+                $copilotBase = [IO.Path]::GetFullPath($ch)
+            }
+            $cacheDir = Join-Path $copilotBase 'ai-attribution-cache'
             $cachePath = Join-Path $cacheDir "$key.json"
             if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
                 $cacheItem = Get-Item -LiteralPath $cachePath -Force -ErrorAction Stop
@@ -176,7 +192,7 @@ try {
                         # Session-scoped target: create each level and refuse
                         # (falling through to the unchanged python path) at
                         # the first sign of a symlink/reparse point.
-                        $copilotRoot = Join-Path $resolvedHome '.copilot'
+                        $copilotRoot = $copilotBase
                         $stateRoot = Join-Path $copilotRoot 'session-state'
                         $sessionRoot = Join-Path $stateRoot $sessionId
                         $instructionsDir = Join-Path $sessionRoot 'instructions'

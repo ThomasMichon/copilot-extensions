@@ -1524,7 +1524,8 @@ released (`recover_gone`) so the next cycle re-embodies it — resuming from the
 task's `progress_log`. As always, an `unknown` probe (ssh/bridge unreachable,
 lagging reconcile) is never treated as death, so recovery cannot double-spawn a
 live body. `--headless-agent AGENT` names the headless spawn profile
-(default `task-worker`).
+(default `task-worker`); on a fleet lane, `@host` targets the agent named after
+each selected pool host.
 
 For local headless bodies, a settled ACP turn is an implicit suspension
 boundary. The supervisor publishes `IDLE`, suspends the task, and uses

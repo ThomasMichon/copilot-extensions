@@ -19,6 +19,7 @@ primary policy file (an isolated fixture) is left unchanged.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterable
@@ -127,6 +128,18 @@ def load_scope(root: Path) -> ReleaseScope | None:
         return scope
     return replace(scope, excluded_patterns=parse_patterns(
         json.loads(patterns.read_text(encoding="utf-8"))))
+
+
+def omits(root: Path, relative: str) -> bool:
+    """Whether ``relative`` is absent from ``root`` only because its release scope excludes it.
+
+    A promoted tree lacks Dev-only paths that Dev manifests may still name; a
+    path missing for any other reason is not explained by the release scope.
+    """
+    if os.path.lexists(root / relative):
+        return False
+    scope = load_scope(root)
+    return scope is not None and not scope.released(relative)
 
 
 def removed_paths(scope: ReleaseScope, tracked: Iterable[str]) -> list[str]:

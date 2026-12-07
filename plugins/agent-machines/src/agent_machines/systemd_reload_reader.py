@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -13,6 +14,7 @@ from . import systemd_referenced_reader as referenced
 if TYPE_CHECKING:
     from dbus_fast import Message
     from dbus_fast.aio import MessageBus
+    from .systemd_manager_defaults import ManagerDefaults
 
 
 class ManagerReloadError(reader.ManagerReadError):
@@ -38,6 +40,7 @@ class ReloadedManagerObservation:
     before: reader.ManagerObservation
     definitions: referenced.ReferencedManagerObservation
     reload_cycles: int
+    defaults: ManagerDefaults | None = None
 
 
 class _ReloadGuard(Protocol):
@@ -78,6 +81,85 @@ class _ReloadSignals:
     def require_complete(self) -> None:
         if self.invalid or self.active or not self.completed:
             raise reader.ManagerReadError("reload-cycle-unverified")
+
+
+@dataclass
+class _ReloadProgress:
+    submitted: bool = False
+
+
+async def _reload_on_bus(
+    bus: MessageBus, before: reader.ManagerObservation, deadline: float,
+    progress: _ReloadProgress, *, before_effect: Callable[[], Awaitable[None]] | None = None,
+    subscribed: bool = False,
+) -> _ReloadSignals:
+    signals = _ReloadSignals(before.manager_owner)
+    bus.add_message_handler(signals.observe)
+    rule = (
+        f"type='signal',sender='{before.manager_owner}',"
+        f"path='{reader._MANAGER_PATH}',interface='{reader._MANAGER_INTERFACE}',"
+        "member='Reloading'"
+    )
+    _require_void(await reader._call(
+        bus, reader._BUS, reader._BUS_PATH, reader._BUS, "AddMatch", "s", [rule],
+    ))
+    if not subscribed:
+        _require_void(await reader._call(
+            bus, before.manager_owner, reader._MANAGER_PATH, reader._MANAGER_INTERFACE, "Subscribe",
+        ))
+    if before_effect is not None:
+        await before_effect()
+    reader._require_operation_time(deadline)
+    progress.submitted = True
+    _require_void(await reader._call(
+        bus, before.manager_owner, reader._MANAGER_PATH, reader._MANAGER_INTERFACE, "Reload",
+    ))
+    signals.require_complete()
+    return signals
+
+
+async def _reload_and_read_on_bus(
+    bus: MessageBus, path: Path, uid: int, units: tuple[str, ...], deadline: float,
+    progress: _ReloadProgress, *, guard: _ReloadGuard | None = None,
+    include_defaults: bool = False, retain_references: bool = False,
+    before_effect: Callable[[], Awaitable[None]] | None = None,
+    subscribed: bool = False, retained_units: tuple[reader.LoadedUnit, ...] = (),
+) -> ReloadedManagerObservation:
+    before = await reader._observe(bus, path, uid, units)
+    defaults = None
+    if include_defaults:
+        from .systemd_manager_defaults import read_manager_defaults
+
+        defaults = await read_manager_defaults(bus, before)
+    if guard is not None:
+        guard.before_reload(before)
+
+    async def check() -> None:
+        if before_effect is not None:
+            await before_effect()
+        if guard is not None:
+            guard.before_reload(before)
+
+    signals = await _reload_on_bus(
+        bus, before, deadline, progress, before_effect=check, subscribed=subscribed,
+    )
+    after = await reader._observe(bus, path, uid, units)
+    if replace(after, units=before.units) != before:
+        raise reader.ManagerReadError("manager-changed")
+    definitions = await referenced._observe_units(
+        bus, after, units, retain_references=retain_references, retained_units=retained_units,
+    )
+    if include_defaults:
+        if await read_manager_defaults(bus, after) != defaults:
+            raise reader.ManagerReadError("manager-defaults-changed")
+        final = await reader._observe(bus, path, uid, units)
+        if replace(final, units=before.units) != before:
+            raise reader.ManagerReadError("manager-changed")
+    result = ReloadedManagerObservation(before, definitions, signals.completed, defaults)
+    if guard is not None:
+        guard.after_read(result)
+    signals.require_complete()
+    return result
 
 
 def _require_void(reply: Message) -> None:
@@ -121,54 +203,24 @@ async def reload_and_read_manager_definitions(
 async def _reload_and_read_manager_definitions(
     names: tuple[str, ...], *, bus_path: Path, account_uid: int, timeout: float,
     guard: _ReloadGuard | None = None,
+    include_defaults: bool = False,
 ) -> ReloadedManagerObservation:
-    submitted = False
+    progress = _ReloadProgress()
 
     async def operation(
         bus: MessageBus, path: Path, uid: int, units: tuple[str, ...],
         operation_deadline: float,
     ) -> ReloadedManagerObservation:
-        nonlocal submitted
-        before = await reader._observe(bus, path, uid, units)
-        if guard is not None:
-            guard.before_reload(before)
-            reader._require_operation_time(operation_deadline)
-        signals = _ReloadSignals(before.manager_owner)
-        bus.add_message_handler(signals.observe)
-        rule = (
-            f"type='signal',sender='{before.manager_owner}',"
-            f"path='{reader._MANAGER_PATH}',interface='{reader._MANAGER_INTERFACE}',"
-            "member='Reloading'"
+        return await _reload_and_read_on_bus(
+            bus, path, uid, units, operation_deadline, progress, guard=guard,
+            include_defaults=include_defaults,
         )
-        _require_void(await reader._call(
-            bus, reader._BUS, reader._BUS_PATH, reader._BUS, "AddMatch", "s", [rule],
-        ))
-        _require_void(await reader._call(
-            bus, before.manager_owner, reader._MANAGER_PATH, reader._MANAGER_INTERFACE, "Subscribe",
-        ))
-        if guard is not None:
-            guard.before_reload(before)
-        reader._require_operation_time(operation_deadline)
-        submitted = True
-        _require_void(await reader._call(
-            bus, before.manager_owner, reader._MANAGER_PATH, reader._MANAGER_INTERFACE, "Reload",
-        ))
-        signals.require_complete()
-        after = await reader._observe(bus, path, uid, units)
-        if replace(after, units=before.units) != before:
-            raise reader.ManagerReadError("manager-changed")
-        definitions = await referenced._observe_units(bus, after, units)
-        result = ReloadedManagerObservation(before, definitions, signals.completed)
-        if guard is not None:
-            guard.after_read(result)
-        signals.require_complete()
-        return result
 
     try:
         return await reader._read_manager_bus(
             names, operation, bus_path=bus_path, account_uid=account_uid, timeout=timeout,
         )
     except asyncio.CancelledError as exc:
-        raise ManagerReloadCancelled(reload_submitted=submitted) from exc
+        raise ManagerReloadCancelled(reload_submitted=progress.submitted) from exc
     except reader.ManagerReadError as exc:
-        raise ManagerReloadError(exc, reload_submitted=submitted) from exc
+        raise ManagerReloadError(exc, reload_submitted=progress.submitted) from exc

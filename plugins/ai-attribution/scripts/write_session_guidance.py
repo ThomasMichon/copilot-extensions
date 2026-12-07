@@ -138,8 +138,27 @@ def _repo_cache_key(cwd: str, *, root: str | None = None) -> str:
     return digest[:16]
 
 
+def _copilot_root(home: Path, *, explicit_home: bool = False) -> Path | None:
+    if not explicit_home:
+        override = os.environ.get("COPILOT_HOME", "").strip()
+        if override:
+            if not os.path.isabs(override):
+                return None
+            copilot_root = Path(override)
+            cursor = copilot_root
+            while True:
+                if cursor.exists() and _is_link_or_reparse(cursor):
+                    return None
+                if cursor.parent == cursor:
+                    break
+                cursor = cursor.parent
+            return copilot_root
+    return home / ".copilot"
+
+
 def _cache_dir(home: Path) -> Path:
-    return home / ".copilot" / "ai-attribution-cache"
+    resolved = _copilot_root(home, explicit_home=home != Path.home())
+    return (resolved if resolved is not None else home / ".copilot") / "ai-attribution-cache"
 
 
 def _read_cached_guidance(home: Path, cwd: str, *, key: str | None = None) -> str | None:
@@ -256,12 +275,16 @@ def _is_link_or_reparse(path: Path) -> bool:
 
 
 def write_session_guidance(payload: Mapping[str, object], *, home: Path | None = None) -> bool:
+    explicit_home = home is not None
     home = home or Path.home()
     session_id = payload.get("sessionId")
     if (
         not isinstance(session_id, str)
         or not _SESSION_IDENTIFIER.fullmatch(session_id)
     ):
+        return False
+    copilot_root = _copilot_root(home, explicit_home=explicit_home)
+    if copilot_root is None:
         return False
 
     raw_payload = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -319,8 +342,7 @@ def write_session_guidance(payload: Mapping[str, object], *, home: Path | None =
 
     temporary: Path | None = None
     try:
-        copilot_root = home / ".copilot"
-        copilot_root.mkdir(exist_ok=True)
+        copilot_root.mkdir(parents=True, exist_ok=True)
         if _is_link_or_reparse(copilot_root):
             return False
 

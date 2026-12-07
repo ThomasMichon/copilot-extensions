@@ -26,7 +26,7 @@ Not applied to ACP sessions -- see the ``_build_launch_cmd`` call site.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path as Path
 
 # Maps each persisted settings.json key to the CLI flag that carries the
 # same value explicitly. Order matters: this is also the order flags are
@@ -79,7 +79,9 @@ def _user_copilot_settings() -> dict[str, object]:
     rather than a launch failure. Tolerates ``//`` line comments, which a
     plain ``json.loads`` would otherwise reject wholesale.
     """
-    path = Path.home() / ".copilot" / "settings.json"
+    from . import config as cfg
+
+    path = cfg.copilot_home() / "settings.json"
     try:
         data = json.loads(_strip_line_comments(path.read_text(encoding="utf-8")))
     except Exception:

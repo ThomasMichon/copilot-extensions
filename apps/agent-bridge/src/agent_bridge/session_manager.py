@@ -25,6 +25,7 @@ from .events import EventLog
 from .session_status import SessionStatus
 from .provider_process import run_captured
 from .session_host_liveness import _HostLivenessMixin
+from .session_launch_lock import SessionLaunchLock
 from .session_lifecycle_cli import _agent_worktrees_environment, _agent_worktrees_launch_prefix
 from .session_recovery_dormancy import (
     _BACKGROUND_RECOVERY_IDLE_DORMANCY_AFTER,  # noqa: F401 -- re-exported for tests
@@ -824,7 +825,7 @@ class Session:
         # captured from agent_message text and surfaced in status (#46.3).
         self.progress: dict[str, str] = {}
         self._prompt_task: asyncio.Task[None] | None = None
-        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_lock = SessionLaunchLock()
         self._codespace_ownership_lock = asyncio.Lock()
         self._turn_start_lock = asyncio.Lock()
         # Set when a context-pressure handoff is owed but the session is not yet

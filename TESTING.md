@@ -1,7 +1,6 @@
 # Testing copilot-extensions
 
-Tests: [Bridge](plugins/agent-bridge/tests/README.md),
-[Containers](plugins/agent-containers/tests/README.md),
+Tests: [Containers](plugins/agent-containers/tests/README.md),
 [SSH](plugins/agent-ssh/tests/README.md), [Logger](plugins/agent-logger/tests/README.md),
 [Machines](plugins/agent-machines/tests/README.md).
 
@@ -10514,8 +10513,8 @@ contribute actual library call coverage under the same observer and budget.
 This qualifies that bounded library cohort, not the whole historical census.
 
 `tools/promotion_unit_tests/test_pr_target_probes.py` re-exports the nine
-original in-process controls from Worktrees' `test_pr_target_probes.py`.
-Their source, adapter and canonical import closure are hash-bound. Each case
+original in-process controls (now in `tools/promotion_unit_originals/`;
+Worktrees keeps a shim). Their source, adapter and canonical import closure are hash-bound. Each case
 must contribute actual `pr_publish` call coverage under the unchanged effect
 observer and unit budget. The controls preserve fresh destination authority
 and lock coverage while rejecting redundant target enumeration and nested

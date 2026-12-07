@@ -99,7 +99,7 @@ _application.global_connector = _load_source(  # type: ignore[attr-defined]
 )
 _original = _load_source(
     "promotion_original_driver_global_connector",
-    ROOT / "plugins/agent-remote-driver/tests/test_global_connector.py",
+    ROOT / "tools/promotion_unit_originals/agent_remote_driver_global_connector.py",
 )
 _OWN_MODULES = {name: sys.modules.pop(name) for name in _owned_names()}
 sys.modules.update(_previous)

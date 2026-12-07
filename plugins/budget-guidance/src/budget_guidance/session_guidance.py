@@ -107,8 +107,20 @@ def write_session_guidance(
     else:
         posture = startup_posture(cwd, evaluated_at)
     content = render_guidance(posture)
-    directory = home or Path.home()
-    for part in (".copilot", "session-state", session_id, "instructions", "budget-guidance"):
+    copilot_override = os.environ.get("COPILOT_HOME", "").strip() if home is None else ""
+    if copilot_override:
+        if not os.path.isabs(copilot_override):
+            raise ModelError("COPILOT_HOME must be an absolute path")
+        directory = Path(copilot_override)
+        for ancestor in reversed(directory.parents):
+            if ancestor.parent != ancestor:
+                _plain_directory(ancestor)
+        _plain_directory(directory)
+        parts: tuple[str, ...] = ("session-state", session_id, "instructions", "budget-guidance")
+    else:
+        directory = home or Path.home()
+        parts = (".copilot", "session-state", session_id, "instructions", "budget-guidance")
+    for part in parts:
         directory = directory / part
         _plain_directory(directory)
     target = directory / "session-guidance.instructions.md"

@@ -414,8 +414,34 @@ def _write_cache(cache_file: Path, content: str, *, now: float) -> None:
     _atomic_write_text(cache_file, payload)
 
 
+def _safe_copilot_dir(home_dir: Path) -> Path | None:
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and home_dir == Path.home():
+        if not os.path.isabs(override):
+            return None
+        copilot_root = Path(override)
+        cursor = copilot_root
+        while True:
+            if cursor.exists() and _is_link_or_reparse(cursor):
+                return None
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+        try:
+            copilot_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        if _is_link_or_reparse(copilot_root):
+            return None
+        try:
+            return copilot_root.resolve(strict=True)
+        except OSError:
+            return None
+    return _safe_subdir(home_dir, ".copilot")
+
+
 def _session_instructions_dir(home_dir: Path, session_id: str) -> Path | None:
-    copilot_dir = _safe_subdir(home_dir, ".copilot")
+    copilot_dir = _safe_copilot_dir(home_dir)
     if copilot_dir is None:
         return None
     state_root = _safe_subdir(copilot_dir, "session-state")
@@ -500,6 +526,7 @@ def _run_dynamic_writer(
     env["PLUGIN_ROOT"] = str(plugin_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HOME"] = str(home_dir)
+    env["COPILOT_HOME"] = str(staged_output.parents[4])
     # Sibling writers (e.g. agent-ssh) compare COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
     # against time.perf_counter() and reserve their own cleanup margin before this
     # exact outer cutoff so separate-session contributors are reaped cleanly.

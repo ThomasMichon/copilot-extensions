@@ -248,7 +248,7 @@ def execution_context_properties_match(
     Missing, duplicate, extra, malformed or changed values refuse. Some stored
     fields are not exposed (for example file-backed stdio paths), and getters
     can mask defaults. A match is not complete stored-definition/file/manager
-    binding, inactivity, ownership or retirement permission. This pure unwired
+    binding, inactivity, ownership or retirement permission. This pure
     helper performs no I/O and must not veto an incoming installation.
     """
     if (

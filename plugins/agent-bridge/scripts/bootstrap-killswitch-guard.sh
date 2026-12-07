@@ -113,13 +113,17 @@ resolve_state_path() {
   printf '%s/%s\n' "$resolved" "$leaf"
 }
 
-StateFile="${BOOTSTRAP_KILLSWITCH_STATE_FILE:-$HOME/.copilot-extensions/killSwitches/bootstrap-killswitch.json}"
+case "${COPILOT_EXTENSIONS_DURABLE_HOME:-}" in
+  /*) _DurableRoot="$COPILOT_EXTENSIONS_DURABLE_HOME" ;;
+  *) _DurableRoot="$HOME/.copilot-extensions" ;;
+esac
+StateFile="${BOOTSTRAP_KILLSWITCH_STATE_FILE:-$_DurableRoot/killSwitches/bootstrap-killswitch.json}"
 if [ -n "${BOOTSTRAP_KILLSWITCH_STATE_FILE:-}" ]; then
   StateFile="$(resolve_state_path "$StateFile")"
 fi
 LegacyStateFile=""
 if [ -z "${BOOTSTRAP_KILLSWITCH_STATE_FILE:-}" ]; then
-  LegacyStateFile="$HOME/.copilot-extensions/bootstrap-killswitch.json"
+  LegacyStateFile="$_DurableRoot/bootstrap-killswitch.json"
 fi
 ReadStateFile="$StateFile"
 if [ ! -e "$StateFile" ] && [ -n "$LegacyStateFile" ] && [ -f "$LegacyStateFile" ]; then
@@ -152,8 +156,12 @@ _live_reconciling_plugins() {
   # adopters (agent-bridge, agent-machines, agent-worktrees) don't use this
   # exact lock convention and aren't detected here -- see README.md's Known
   # limitations.
-  local scan_root lock pid name
-  scan_root="${BOOTSTRAP_KILLSWITCH_RECONCILE_SCAN_ROOT:-$HOME}"
+  local scan_root lock pid name _default_scan_root
+  case "${AGENT_HOME:-}" in
+    /*) _default_scan_root="$AGENT_HOME" ;;
+    *) _default_scan_root="$HOME" ;;
+  esac
+  scan_root="${BOOTSTRAP_KILLSWITCH_RECONCILE_SCAN_ROOT:-$_default_scan_root}"
   for lock in "$scan_root"/.*/reconcile.lock; do
     [ -f "$lock" ] || continue
     pid="$(tr -d '[:space:]' < "$lock" 2>/dev/null)"

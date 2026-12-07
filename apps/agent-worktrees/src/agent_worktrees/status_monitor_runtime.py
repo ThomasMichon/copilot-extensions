@@ -898,7 +898,7 @@ def _monitor_session_state_handoff_path(
     if not session_id:
         return None
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(session_id))[:160] or "unknown"
-    return Path.home() / ".copilot" / "session-state" / safe / "handoff-request.json"
+    return cfg.copilot_home() / "session-state" / safe / "handoff-request.json"
 
 
 def _monitor_read_session_state_handoff(

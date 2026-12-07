@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from . import self_update as _self_update
+from .self_update_types import CommandResult
 from .resources import (
     ResolvedResource,
     ResourceContext,
@@ -19,7 +21,7 @@ from .resources import (
 class SelfUpdateResourceHandler(ResourceHandler):
     TYPE = "self-update"
 
-    def identity(self, decl: dict[str, Any]) -> tuple:
+    def identity(self, decl: dict[str, Any]) -> tuple[str, str]:
         return (self.TYPE, str(decl.get("tier")))
 
     def display_id(self, decl: dict[str, Any]) -> str:
@@ -57,6 +59,7 @@ class SelfUpdateResourceHandler(ResourceHandler):
             )
         if decision:
             decisions.append(decision)
+            assert info is not None
             findings.append(info)
         return {
             "tier": ident[1],
@@ -79,10 +82,12 @@ class SelfUpdateResourceHandler(ResourceHandler):
             "systemd --user timer" if ctx.platform in ("linux", "wsl") else "Scheduled Task"
         )
 
-        def runner(argv: list[str], *, cwd=None, timeout=1800):
+        def runner(
+            argv: list[str], *, cwd: Path | None = None, timeout: int = 1800,
+        ) -> CommandResult:
             _ = cwd, timeout
             outcome = ctx.runner(argv)
-            return _self_update.CommandResult(
+            return CommandResult(
                 argv=list(argv),
                 returncode=outcome.returncode,
                 stdout=outcome.stdout,
@@ -92,24 +97,24 @@ class SelfUpdateResourceHandler(ResourceHandler):
         if dry_run:
             task = _self_update.query_task_state(resolved.id, runner=runner, home=ctx.home)
             if task.unavailable:
-                # Mirrors reconcile_scheduled_task()'s own "skipped" outcome
-                # for this exact case (self_update_tasks._reconcile_linux_timer)
-                # -- no reachable systemd --user manager, so this dry-run must
-                # report unavailable rather than crash or claim a spurious
-                # install/enable action (review finding).
                 return ResourceResult(
                     self.TYPE,
                     resolved.id,
                     False,
                     True,
                     "none",
+                    detail=f"{backend_label} inspection is unavailable; no action is verified",
+                    skipped_reason="scheduler inspection unavailable",
+                )
+            if task.present and not task.definition_verified:
+                action = "refresh" if desired_present else "remove"
+                return ResourceResult(
+                    self.TYPE, resolved.id, True, True,
+                    "install" if desired_present else "uninstall",
                     detail=(
-                        "no reachable systemd --user manager on this host; "
-                        "self-update scheduling is unavailable here (Windows "
-                        "uses Scheduled Tasks; Linux/WSL needs a running "
-                        "`systemctl --user` session)"
+                        f"would {action} the {backend_label} if admitted by lifecycle checks; "
+                        "its definition is unverified"
                     ),
-                    skipped_reason="no reachable systemd --user manager on this host",
                 )
             if desired_present and not task.present:
                 return ResourceResult(

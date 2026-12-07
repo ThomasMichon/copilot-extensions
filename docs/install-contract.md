@@ -5677,7 +5677,11 @@ source/trust policy. Named environment credentials, retained URL credentials,
 bounded netrc input and native UV credential lookup remain private.
 
 The initial adapter supports Windows/Linux system certificate trust plus
-captured native explicit CA certificates. If UV omits certificate bytes from
+captured native explicit CA certificates. Linux system trust includes roots
+exposed only through OpenSSL's hash-named certificate directory; capture loads
+them eagerly, bounded per file, file count and total size. An oversized
+directory or an empty platform root set is acquisition-unavailable, never an
+empty trust store. If UV omits certificate bytes from
 its settings projection, capture uses only the retained transaction's absolute
 `SSL_CERT_FILE`, with ordinary-file, mutation and 1 MiB size checks. Ambient
 certificate-file settings never replace that selection; unprojected

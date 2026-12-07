@@ -687,6 +687,31 @@ frontmatter skips the rule with only a warning.
 The full specification is
 `plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`.
 
+### No same-PR hash pins (repository invariant)
+
+Opening a PR must never require computing a hash of files in the PR's own tree
+and committing that hash in the same PR. Such pins make every unrelated edit to
+a pinned file touch a shared file, so concurrent PRs conflict even when they
+change different sources. Reviewers reject new systems and extensions of
+existing ones that work this way.
+
+- **Bind evidence to commits, not to stored digests.** A test run, build or
+  qualification records the commit SHA or tree it ran on. Changes since a
+  previous run come from `git diff` between recorded commits; equal content
+  between two trees comes from Git object IDs (`git ls-tree`, `git diff`).
+- **Lock in hashes only after merge.** A system that must record digests
+  (release evidence, compatibility captures, cross-repository pins) writes them
+  from a post-merge workflow or its own sync PR, never as a contributor step.
+- **Recorded hashes are change triggers only.** A mismatch starts a refresh or
+  re-qualification workflow. It never fails a contributor's PR and never asks
+  the contributor to update the hash.
+- **Allowed:** digests of external inputs (downloaded packages, action
+  pins), digests of CI outputs (artifacts, packets) and Git's own object IDs.
+
+Existing systems that still need same-PR pins are tracked as exceptions in
+`efforts/active/conflict-free-submissions/README.md` and are being retired.
+Do not add to them beyond what an existing exception already requires.
+
 ### Documentation impact (required before opening a PR)
 
 Dependency changes also run `tools/run-python tools/check-dependency-age.py`: external

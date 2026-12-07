@@ -223,8 +223,13 @@ function Test-PreparedManagedWorktreesSession {
         } else {
             $registry = Get-PreparedWorktreesPath ([IO.Path]::Combine($registryHome, '.agent-worktrees'))
         }
+        $copilotHome = if ($env:COPILOT_HOME -and $env:COPILOT_HOME.Trim()) {
+            Get-PreparedWorktreesPath $env:COPILOT_HOME.Trim()
+        } else {
+            [IO.Path]::Combine($userHome, '.copilot')
+        }
         $marker = [IO.Path]::Combine(
-            $userHome, '.copilot', 'session-state', $session, 'agent-worktrees', 'managed-session.json'
+            $copilotHome, 'session-state', $session, 'agent-worktrees', 'managed-session.json'
         )
         $null = Get-PreparedWorktreesPath $marker
         if ([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::Directory) { return $false }

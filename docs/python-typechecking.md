@@ -509,6 +509,11 @@ For example, `["tools", "plugins/agent-worktrees/scripts"]` exposes those ordina
 first-party helper directories after the existing checker import roots. These
 are real source directories, not module aliases, stubs or arbitrary MyPy options.
 Malformed, duplicate, missing, non-directory and redirected roots are refused.
+One narrow exception applies while loading the manifest: a missing declared
+root that the promotion release scope excludes (a Dev-only path omitted from a
+promoted Main tree) is tolerated, so the portfolio still loads there. Such a
+root remains required for checking; a project that is actually checked
+revalidates its roots and refuses the missing one.
 An explicit root's absolute path must not contain the native path-list separator,
 including in a repository ancestor. For explicit-root projects, the checker also
 refuses that separator in any final search component, including inherited source

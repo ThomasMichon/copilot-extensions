@@ -112,7 +112,9 @@ try {
     if (-not $CopilotHome) {
         $CopilotHome = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $userHomePath '.copilot' }
     }
-    if (-not $DurableHome) { $DurableHome = Join-Path $userHomePath '.copilot-extensions' }
+    if (-not $DurableHome) {
+        $DurableHome = if ($env:COPILOT_EXTENSIONS_DURABLE_HOME) { $env:COPILOT_EXTENSIONS_DURABLE_HOME } else { Join-Path $userHomePath '.copilot-extensions' }
+    }
     if (-not [IO.Path]::IsPathRooted($CopilotHome) -or
         -not [IO.Path]::IsPathRooted($DurableHome)) {
         Fail '-CopilotHome and -DurableHome must be absolute.'

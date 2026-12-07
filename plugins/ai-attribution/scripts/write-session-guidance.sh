@@ -76,7 +76,24 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
             key="$(printf '%s' "$repo_root" | sha256sum | cut -c1-16)"
         fi
 
-        cache_dir="$resolved_home/.copilot/ai-attribution-cache"
+        copilot_base="$resolved_home/.copilot"
+        if [[ -n "${COPILOT_HOME:-}" ]]; then
+            if [[ "$COPILOT_HOME" != /* ]]; then
+                run_python_fallback "$stdin_text"
+                exit 0
+            fi
+            anc="$COPILOT_HOME"
+            while [[ "$anc" != "/" && "$anc" != "." ]]; do
+                if [[ -L "$anc" ]]; then
+                    run_python_fallback "$stdin_text"
+                    exit 0
+                fi
+                anc="${anc%/*}"
+                anc="${anc:-/}"
+            done
+            copilot_base="$COPILOT_HOME"
+        fi
+        cache_dir="$copilot_base/ai-attribution-cache"
         cache_path="$cache_dir/$key.json"
         if [[ -f "$cache_path" && ! -L "$cache_path" ]]; then
             if data="$(cat "$cache_path" 2>/dev/null)" && [[ -n "$data" ]]; then
@@ -168,7 +185,7 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                     # Session-scoped target: create each level and refuse
                     # (falling through to the unchanged python path) at the
                     # first sign of a symlink.
-                    copilot_root="$resolved_home/.copilot"
+                    copilot_root="$copilot_base"
                     state_root="$copilot_root/session-state"
                     session_root="$state_root/$session_id"
                     instructions_dir="$session_root/instructions"

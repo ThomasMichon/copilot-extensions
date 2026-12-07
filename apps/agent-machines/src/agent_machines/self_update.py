@@ -57,7 +57,6 @@ from .self_update_tasks import (
     ScheduledTaskSnapshot,
     ScheduledTaskStatus,
 )
-from .self_update_tasks import linux_systemd_user_available as _linux_systemd_user_available
 from .self_update_tasks import (
     query_scheduled_task as _query_scheduled_task,
 )
@@ -117,11 +116,6 @@ def query_task_state(
     """
     resolved_runner = runner or default_command_runner
     if sys.platform == "linux":
-        # Guard mirrors _reconcile_linux_timer/_linux_timer_status's own check.
-        if not _linux_systemd_user_available(resolve_binary=shutil_which, runner=resolved_runner):
-            return _tasks.ScheduledTaskSnapshot(
-                task_name=_tasks._linux_timer_name(tier), present=False, unavailable=True
-            )
         return _tasks.query_systemd_timer(
             tier,
             machine=machine,

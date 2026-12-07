@@ -207,7 +207,9 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 def _copilot_home() -> Path:
-    return _home() / ".copilot"
+    from . import config as cfg
+
+    return cfg.copilot_home(fallback_home=_home())
 
 
 def _versions_equal(a: str | None, b: str | None) -> bool:

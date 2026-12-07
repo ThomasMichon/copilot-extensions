@@ -16,7 +16,10 @@ _command="budget-guidance"
 _module="budget_guidance"
 _self_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 _payload_root="$(CDPATH= cd -- "$_self_dir/.." && pwd -P)"
-_runtime_root="$HOME/.budget-guidance"
+case "${AGENT_HOME:-}" in
+    /*) _runtime_root="$AGENT_HOME/.budget-guidance" ;;
+    *) _runtime_root="$HOME/.budget-guidance" ;;
+esac
 _boot_trace_log_path="$_runtime_root/logs/boot-trace.jsonl"
 
 _boot_trace_ms() {

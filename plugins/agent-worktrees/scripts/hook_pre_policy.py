@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import os
 import json
+from collections.abc import Callable
 from pathlib import Path
 import time
+from types import ModuleType
+from typing import Any, cast
+
+Payload = dict[str, Any]
+Loader = Callable[[str], ModuleType | None]
+Merger = Callable[[Payload, Payload], Payload]
 
 
 def valid_decision(value: object) -> bool:
@@ -28,21 +35,21 @@ def valid_decision(value: object) -> bool:
     )
 
 
-def unavailable(boundary: str) -> dict:
+def unavailable(boundary: str) -> Payload:
     return {"additionalContext": (
         f"[agent-worktrees pre-tool] Boundary: {boundary}. "
         "Effect: this component could not evaluate policy; missing evidence is not authorization. This hook did not execute the tool; independent policy decisions remain in force. Next: inspect the selected installation pre-tool files and existing repairing-worktrees guidance; use its catalog command read-only doctor only if available. Retry: do not repeat the tool solely for this warning; inspect its result first, and retry evaluation only after this boundary changes."
     )}
 
 
-def deferred_frame(payload):
+def deferred_frame(payload: Payload) -> tuple[Payload, Payload]:
     initial = payload.get("initial")
     if set(payload) != {"event", "initial"} or not isinstance(initial, dict) or not valid_decision(initial) or not isinstance(payload["event"], dict):
         raise ValueError("invalid deferred policy frame")
     return payload["event"], initial
 
 
-def hold_pending(error):
+def hold_pending(error: BaseException) -> None:
     pending = getattr(error, "pretool_decision", None)
     if isinstance(pending, dict) and valid_decision(pending):
         import sys
@@ -53,7 +60,9 @@ def hold_pending(error):
         Event().wait()
 
 
-def execute_owned_observations(payload, raw, load_sibling, merge_decisions):
+def execute_owned_observations(
+    payload: Payload, raw: str, load_sibling: Loader, merge_decisions: Merger,
+) -> int | None:
     """Give legacy PR observations the same enclosing settlement owner."""
     guard = load_sibling("pr_supersede_guard.py")
     needs = getattr(guard, "needs_observations", None)
@@ -61,6 +70,8 @@ def execute_owned_observations(payload, raw, load_sibling, merge_decisions):
         return None
     try:
         forms = load_sibling("tool_call_forms.py")
+        if forms is None:
+            return None
         events = forms.tool_events(payload) if "toolCalls" in payload else [payload]
         if not any(needs(event) for event in events):
             return None
@@ -83,28 +94,29 @@ def execute_owned_observations(payload, raw, load_sibling, merge_decisions):
         sys.stdout.write(json.dumps(merge_decisions(initial, unavailable("supersede SDK unavailable"))))
         return 0
     worker = load_sibling("hook_policy_process.py")
-    if callable(getattr(worker, "execute", None)):
-        return worker.execute(
+    if worker is not None and callable(getattr(worker, "execute", None)):
+        return cast(int, worker.execute(
             raw.encode("utf-8"), legacy=True, initial_decision=initial, settlement_deadline=deadline,
-        )
+        ))
     print(json.dumps(merge_decisions(initial, unavailable("supersede worker unavailable"))), end="")
     return 0
 
 
 def decide(
-    payload: dict,
+    payload: Payload,
     *,
     home: Path,
-    load_sibling,
-    merge_decisions,
+    load_sibling: Loader,
+    merge_decisions: Merger,
     budget_seconds: float,
     require_policy: bool = False,
     observe_pr: bool = True,
     only_observations: bool = False,
-    initial_decision: dict | None = None,
+    initial_decision: Payload | None = None,
     settlement_deadline: float | None = None,
-) -> dict:
-    combined: dict = dict(initial_decision or {})
+    observation_events: list[Payload] | None = None,
+) -> Payload:
+    combined: Payload = dict(initial_decision or {})
     if "toolCalls" in payload:
         deadline = min(
             time.monotonic() + budget_seconds - 2.0,
@@ -112,6 +124,8 @@ def decide(
         )
         try:
             forms = load_sibling("tool_call_forms.py")
+            if forms is None:
+                raise AttributeError("tool call forms unavailable")
             events = forms.tool_events(payload)
         except (AttributeError, ValueError):
             return merge_decisions(combined, unavailable("native tool batch is invalid"))
@@ -119,12 +133,20 @@ def decide(
             combined = decide(
                 event, home=home, load_sibling=load_sibling,
                 merge_decisions=merge_decisions, budget_seconds=budget_seconds,
-                require_policy=require_policy, observe_pr=observe_pr,
+                require_policy=require_policy, observe_pr=False,
                 only_observations=only_observations, initial_decision=combined,
                 settlement_deadline=deadline,
             )
             if combined.get("permissionDecision") == "deny":
                 break
+        if observe_pr and events and combined.get("permissionDecision") != "deny":
+            combined = decide(
+                events[0], home=home, load_sibling=load_sibling,
+                merge_decisions=merge_decisions, budget_seconds=budget_seconds,
+                require_policy=require_policy, only_observations=True,
+                initial_decision=combined, settlement_deadline=deadline,
+                observation_events=events,
+            )
         return combined
     contextual = bool(os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
     if contextual:
@@ -160,14 +182,16 @@ def decide(
         ):
             continue
         module = load_sibling(name)
-        if not callable(getattr(module, "decide", None)):
+        if module is None or not callable(getattr(module, "decide", None)):
             combined = merge_decisions(combined, unavailable(f"{name} unavailable"))
             continue
         try:
-            kwargs = {"deadline": execution_deadline} if name == "cross_repo_guard.py" else {}
+            kwargs: dict[str, Any] = {"deadline": execution_deadline} if name == "cross_repo_guard.py" else {}
             if name == "pr_supersede_guard.py":
                 needs = getattr(module, "needs_observations", None)
-                if callable(needs) and not needs(payload):
+                if callable(needs) and not any(needs(event) for event in (
+                    observation_events if observation_events is not None else [payload]
+                )):
                     continue
                 try:
                     from agent_procutil.owned_budget import OwnedExecutionBudget
@@ -175,12 +199,18 @@ def decide(
                     combined = merge_decisions(combined, unavailable("supersede SDK unavailable"))
                     continue
                 kwargs = {"deadline": execution_deadline, "budget": OwnedExecutionBudget(deadline, 3.0)}
+                if observation_events is not None:
+                    kwargs["events"] = observation_events
             decision = module.decide(payload, home=home, **kwargs)
         except BaseException as error:
+            pending = getattr(error, "pretool_decision", None)
+            if isinstance(pending, dict) and valid_decision(pending):
+                combined = merge_decisions(combined, pending)
             if getattr(module, "owned_cleanup_failure", lambda value: False)(error):
-                error.pretool_decision = merge_decisions(
-                    combined, unavailable("PR observation cleanup requires enclosing settlement"),
-                )
+                setattr(error, "pretool_decision", merge_decisions(
+                    combined,
+                    unavailable("PR observation cleanup requires enclosing settlement"),
+                ))
                 raise
             if not isinstance(error, Exception):
                 raise

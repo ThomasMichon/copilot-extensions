@@ -817,6 +817,32 @@ def test_embedded_manager_build_bundle_candidate_roundtrip(tmp_path: Path, monke
     ) == manifest
 
 
+@pytest.mark.skipif(os.name != "nt", reason="extended-length and 8.3 short names are Windows spellings")
+@pytest.mark.parametrize("spelling", ["extended", "short"])
+def test_embedded_manager_binding_accepts_native_candidate_root_spellings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str,
+) -> None:
+    import ctypes
+
+    _source_dir, wheels, manifest = _build(
+        tmp_path, monkeypatch, "worktree-manager", embedded=True, materialized=True,
+    )
+    root = tmp_path.resolve()
+    if spelling == "short":
+        buffer = ctypes.create_unicode_buffer(32768)
+        if not getattr(ctypes, "windll").kernel32.GetShortPathNameW(str(tmp_path), buffer, len(buffer)):
+            pytest.skip("volume does not expose 8.3 short names")
+        root = Path(buffer.value)
+        if str(root).casefold() == str(tmp_path.resolve()).casefold():
+            pytest.skip("candidate root has no distinct short-name spelling")
+    output = tmp_path / "bundles"
+    output.mkdir()
+    entry = artifacts.bundle_wheels(manifest, wheels, output)
+    assert artifacts.validate_bundle(
+        output / entry["filename"], entry, candidate_root=Path("\\\\?\\" + str(root)),
+    ) == manifest
+
+
 @pytest.mark.parametrize("resource", [
     "libs/unknown", "libs/../foreign", "foreign/agent-procutil", "libs/versioned-runtime",
     "worktree-manager/libs/unknown", "services/ssh/libs/agent-procutil",

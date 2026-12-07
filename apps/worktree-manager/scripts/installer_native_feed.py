@@ -278,6 +278,38 @@ def _configured_index(name: str | None, location: str, raw: list[tuple[str | Non
     return False
 
 
+_HASHED_CERTIFICATE = re.compile(r"[0-9a-f]{8}\.\d+")
+_DIRECTORY_MAX_FILES = 4096
+_DIRECTORY_MAX_BYTES = 1 << 24
+_DIRECTORY_MAX_FILE_BYTES = 1 << 20
+
+
+def _load_hashed_directory(context: ssl.SSLContext, directory: Path, *, deadline: float) -> None:
+    # OpenSSL loads capath entries lazily, so get_ca_certs() (and the trust
+    # record handed to the acquisition worker) would otherwise omit them.
+    files = total = 0
+    for entry in sorted(directory.iterdir()):
+        _check_deadline(deadline)
+        if not _HASHED_CERTIFICATE.fullmatch(entry.name):
+            continue
+        files += 1
+        if files > _DIRECTORY_MAX_FILES:
+            raise AcquisitionUnavailable("native platform certificate directory is too large")
+        try:
+            if not entry.is_file() or entry.stat().st_size > _DIRECTORY_MAX_FILE_BYTES:
+                continue
+            content = entry.read_bytes()
+        except OSError:
+            continue
+        total += len(content)
+        if total > _DIRECTORY_MAX_BYTES:
+            raise AcquisitionUnavailable("native platform certificate directory is too large")
+        try:
+            context.load_verify_locations(cadata=content.decode("ascii"))
+        except (ValueError, ssl.SSLError):
+            continue
+
+
 def _tls(network: dict[str, str], *, environment: dict[str, str], deadline: float) -> ssl.SSLContext:
     _check_deadline(deadline)
     if network.get("allow_insecure_host") != "[]":
@@ -299,6 +331,10 @@ def _tls(network: dict[str, str], *, environment: dict[str, str], deadline: floa
         if cafile is None and capath is None:
             raise AcquisitionUnavailable("native platform certificate roots are unavailable")
         context.load_verify_locations(cafile=cafile, capath=capath)
+        if capath is not None:
+            _load_hashed_directory(context, Path(capath), deadline=deadline)
+        if not context.get_ca_certs():
+            raise AcquisitionUnavailable("native platform certificate roots are unavailable")
     certificates = network.get("custom_certificates")
     if certificates is None:
         # Newer UV settings omit certificate bytes; use only the held selection.

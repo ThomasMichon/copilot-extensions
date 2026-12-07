@@ -60,10 +60,16 @@ def _freeze(value: object) -> FrozenValue:
 async def _properties(
     bus: MessageBus, owner: str, unit: reader.LoadedUnit, interface: str,
 ) -> tuple[tuple[str, FrozenVariant], ...]:
+    return await _path_properties(bus, owner, unit.object_path, interface)
+
+
+async def _path_properties(
+    bus: MessageBus, owner: str, path: str, interface: str,
+) -> tuple[tuple[str, FrozenVariant], ...]:
     from dbus_fast import Variant
 
     values = reader._value(await reader._call(
-        bus, owner, unit.object_path, _PROPERTIES, "GetAll", "s", [interface],
+        bus, owner, path, _PROPERTIES, "GetAll", "s", [interface],
     ), "a{sv}")
     if not isinstance(values, dict) or not values:
         raise reader.ManagerReadError("invalid-unit-properties")
@@ -97,16 +103,27 @@ async def _observe(
 
 async def _observe_units(
     bus: MessageBus, before: reader.ManagerObservation, names: tuple[str, ...],
+    *, retain_references: bool = False,
+    retained_units: tuple[reader.LoadedUnit, ...] = (),
 ) -> ReferencedManagerObservation:
     owner = before.manager_owner
+    held = {unit.name: unit for unit in retained_units}
+    if retained_units and (
+        not retain_references or len(held) != len(retained_units)
+        or any(unit not in before.units or unit.name not in names for unit in retained_units)
+    ):
+        raise reader.ManagerReadError("invalid-retained-references")
     # RefUnit may load a disappeared unit; this API deliberately owns that effect.
     for name in names:
-        await _reference(bus, owner, "RefUnit", name)
+        if name not in held:
+            await _reference(bus, owner, "RefUnit", name)
     units: list[ReferencedUnit] = []
     for name in names:
         unit = await reader._lookup(bus, owner, name)
         if not isinstance(unit, reader.LoadedUnit):
             raise reader.ManagerReadError("unit-missing-after-reference")
+        if name in held and unit != held[name]:
+            raise reader.ManagerReadError("retained-unit-changed")
         common = await _properties(bus, owner, unit, _UNIT)
         values = dict(common)
         if (
@@ -122,8 +139,9 @@ async def _observe_units(
         or await reader._owner(bus) != owner
     ):
         raise reader.ManagerReadError("manager-changed")
-    for name in reversed(names):
-        await _reference(bus, owner, "UnrefUnit", name)
+    if not retain_references:
+        for name in reversed(names):
+            await _reference(bus, owner, "UnrefUnit", name)
     return ReferencedManagerObservation(before, tuple(units))
 
 

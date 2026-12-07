@@ -145,7 +145,7 @@ def service_control_properties_match(
     those exposed values does not prove the stored WatchdogSec/NotifyAccess
     directives. The execution and cgroup contexts, common Unit properties,
     stored-definition binding and mutation admission remain separate requirements.
-    This pure, unwired helper grants no ownership or retirement permission and
+    This pure helper grants no ownership or retirement permission and
     an unmatched outgoing registration must not veto an incoming installation.
     """
     if (

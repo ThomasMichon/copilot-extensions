@@ -6,7 +6,8 @@ $_plugin = '@@PLUGIN@@'
 $_command = '@@COMMAND@@'
 $_module = '@@MODULE@@'
 $_payloadRoot = (Resolve-Path (Join-Path $PSScriptRoot '@@PAYLOAD_UP_PS@@')).Path
-$_runtimeRoot = Join-Path $env:USERPROFILE '@@RUNTIME_ROOT@@'
+$_runtimeHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }
+$_runtimeRoot = Join-Path $_runtimeHome '@@RUNTIME_ROOT@@'
 # Old providers cannot admit managed cache ownership; keep those launches read-only.
 function Select-PythonCache([string]$Python) {
     $selector = @'

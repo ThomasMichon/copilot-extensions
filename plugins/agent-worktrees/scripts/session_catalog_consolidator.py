@@ -507,6 +507,32 @@ def _safe_unlink_owned(
         pass
 
 
+def _safe_copilot_dir(home_dir: Path) -> Path | None:
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and home_dir == Path.home():
+        if not os.path.isabs(override):
+            return None
+        copilot_root = Path(override)
+        cursor = copilot_root
+        while True:
+            if cursor.exists() and _is_link_or_reparse(cursor):
+                return None
+            if cursor.parent == cursor:
+                break
+            cursor = cursor.parent
+        try:
+            copilot_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        if _is_link_or_reparse(copilot_root):
+            return None
+        try:
+            return copilot_root.resolve(strict=True)
+        except OSError:
+            return None
+    return _safe_subdir(home_dir, ".copilot")
+
+
 def materialize_session_launchers_and_catalogs(
     session_id: str,
     *,
@@ -531,10 +557,7 @@ def materialize_session_launchers_and_catalogs(
     if root is None:
         return None
 
-    # Keep artifact placement under home/.copilot/session-state to match
-    # hook_runtime.guidance_target() and standalone writers even when
-    # COPILOT_HOME points elsewhere for settings and payload discovery.
-    copilot_dir = _safe_subdir(home_dir, ".copilot")
+    copilot_dir = _safe_copilot_dir(home_dir)
     if copilot_dir is None:
         return None
     state_root = _safe_subdir(copilot_dir, "session-state")

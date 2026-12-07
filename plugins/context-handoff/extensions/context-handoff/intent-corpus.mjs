@@ -3,7 +3,7 @@ import {
   readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
@@ -95,7 +95,12 @@ function commit(path, text) {
 
 export class IntentCorpus {
   constructor(cwd, {
-    storageRoot = join(homedir(), ".copilot", "context-handoff", "intent"), scope, sessionId,
+    storageRoot = join(
+      process.env.COPILOT_HOME?.trim() && isAbsolute(process.env.COPILOT_HOME.trim())
+        ? process.env.COPILOT_HOME.trim()
+        : join(homedir(), ".copilot"),
+      "context-handoff", "intent",
+    ), scope, sessionId,
   } = {}) {
     const resolved = scope ? { identity: scope, anchor: false } : intentScope(cwd);
     this.sessionId = resolved.anchor ? sessionId : null;

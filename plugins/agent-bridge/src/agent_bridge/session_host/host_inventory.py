@@ -14,6 +14,9 @@ if TYPE_CHECKING:
     from .host_index import HostRecord
 
 MAX_INDEX_BYTES = 16 * 1024 * 1024
+# The largest pid any supported OS issues (a signed 32-bit ``pid_t``); a larger
+# one overflows every process call that would check or signal it.
+MAX_PID = 2**31 - 1
 
 
 class HostInventoryError(ValueError):
@@ -64,6 +67,39 @@ def _finite_float(value: str) -> float:
     return number
 
 
+def _finite(number: float) -> bool:
+    try:
+        return math.isfinite(number)
+    except OverflowError:  # an integer too large for a float
+        return False
+
+
+def strict_index_hosts(wire: bytes) -> dict[str, object]:
+    """The ``hosts`` map of ``wire`` read as an exact version-1 Host index envelope.
+
+    The one JSON reading every Host index reader shares. ``json`` keeps the
+    last of a repeated key, so a duplicate at any depth (envelope, ``hosts``
+    map, record, ``extra``) could hide a live launch; it, a non-finite
+    number, a version that is not exactly the integer ``1`` (``true`` and
+    ``1.0`` compare equal to it) and any other envelope field are unknown
+    storage, raised as :class:`HostInventoryError` (a ``ValueError``).
+    """
+    try:
+        raw = json.loads(
+            wire.decode("utf-8"), object_pairs_hook=_unique,
+            parse_constant=_invalid_constant, parse_float=_finite_float,
+        )
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise HostInventoryError("Host inventory is not valid strict JSON") from exc
+    if (
+        type(raw) is not dict or set(raw) != {"version", "hosts"}
+        or type(raw["version"]) is not int or raw["version"] != 1
+        or type(raw["hosts"]) is not dict
+    ):
+        raise HostInventoryError("Unsupported host inventory schema")
+    return raw["hosts"]
+
+
 def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
     from .host_index import HostRecord
 
@@ -90,22 +126,10 @@ def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
             or _identity(path.lstat()) != _identity(opened)
         ):
             raise HostInventoryError("Host inventory changed or exceeds its bound")
-    try:
-        raw = json.loads(
-            wire.decode("utf-8"), object_pairs_hook=_unique,
-            parse_constant=_invalid_constant, parse_float=_finite_float,
-        )
-    except (ValueError, UnicodeError) as exc:
-        raise HostInventoryError("Host inventory is not valid strict JSON") from exc
-    if (
-        type(raw) is not dict or set(raw) != {"version", "hosts"}
-        or type(raw["version"]) is not int or raw["version"] != 1
-        or type(raw["hosts"]) is not dict
-    ):
-        raise HostInventoryError("Unsupported host inventory schema")
+    hosts = strict_index_hosts(wire)
     expected = {item.name for item in fields(HostRecord)}
     records = []
-    for sid, row in sorted(raw["hosts"].items()):
+    for sid, row in sorted(hosts.items()):
         if (
             not sid or "\0" in sid or type(row) is not dict or set(row) != expected
             or row["session_id"] != sid
@@ -113,8 +137,9 @@ def read_inventory(path: Path, *, storage_only: bool = False) -> HostInventory:
                    for key in ("port", "host_pid", "child_pid", "protocol_version"))
             or row["port"] > 65535 or (not storage_only and row["protocol_version"] != 1)
             or type(row["owner_pid"]) is not int or row["owner_pid"] < 0
+            or any(row[key] > MAX_PID for key in ("host_pid", "child_pid", "owner_pid"))
             or type(row["created_at"]) not in (int, float)
-            or not math.isfinite(row["created_at"]) or row["created_at"] < 0
+            or not _finite(row["created_at"]) or row["created_at"] < 0
             or type(row["resume_on_reattach"]) is not bool
             or any(type(row[key]) is not dict for key in ("endpoint", "extra"))
             or any(type(row[key]) is not str or "\0" in row[key] for key in (

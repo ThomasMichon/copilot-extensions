@@ -6,8 +6,8 @@ from pathlib import Path
 import sys
 
 _path = (
-    Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees"
-    / "tests" / "test_launch_trace_support_units.py"
+    Path(__file__).resolve().parents[1] / "promotion_unit_originals"
+    / "agent_worktrees_launch_trace_support_units.py"
 )
 _spec = importlib.util.spec_from_file_location("promotion_original_launch_trace_support", _path)
 assert _spec is not None and _spec.loader is not None

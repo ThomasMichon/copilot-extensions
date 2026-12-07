@@ -55,6 +55,7 @@ claims commands, exactly like the pivot and claim-kind registries.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -69,6 +70,7 @@ from agent_procutil import no_window_kwargs
 from dropin_registry import EntryDecision, EntryStatus, Finding, scan_directory
 from plugin_activation import ActivationReport, resolve_active_plugins
 
+from . import config as cfg
 from ._peer_launch import ContextRefused, PEERS
 from .claim_kinds_registry import installed_plugins_dir
 from . import peer_launch_adapter
@@ -441,7 +443,13 @@ def discover_claim_providers(
     def current_activation() -> ActivationReport:
         nonlocal activation_report
         if activation_report is None:
-            activation_report = resolve_active_plugins()
+            params = inspect.signature(resolve_active_plugins).parameters
+            if "copilot_home" in params:
+                activation_report = resolve_active_plugins(
+                    copilot_home=cfg.copilot_home(fallback_home=cfg._home()),
+                )
+            else:
+                activation_report = resolve_active_plugins()
         return activation_report
 
     for plugin_dir in plugin_dirs:

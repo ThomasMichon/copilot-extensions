@@ -802,6 +802,14 @@ def _home() -> Path:
     return Path.home()
 
 
+def copilot_home(*, fallback_home: Path | None = None) -> Path:
+    """Return Copilot CLI home ($COPILOT_HOME if absolute, else ~/.copilot)."""
+    override = os.environ.get("COPILOT_HOME", "").strip()
+    if override and os.path.isabs(override):
+        return Path(override)
+    return (fallback_home if fallback_home is not None else Path.home()) / ".copilot"
+
+
 # ── Active project (in-process, git-like context) ───────────────────────
 # The active project is resolved once per invocation from the current working
 # directory (or an explicit ``--project``) and threaded in-process here -- it is
