@@ -7,7 +7,7 @@ engine clients.  For API search, see ``agent_index.server.app.search``.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from agent_index.store.source_layout import source_read
@@ -54,18 +54,18 @@ class SearchEngine:
 
     def _fts_available(self) -> bool:
         """Resolve FTS readiness without weakening source-read guards."""
-        from agent_index.store.source_layout import SourceLayoutError
-
         domain = getattr(self._store, "_source_domain", None)
         if domain is not None:
-            try:
-                content = (self._store._content
-                           if hasattr(self._store, "_content")
-                           else self._store)
-                return bool(domain.require_fts(content))
-            except SourceLayoutError:
-                return False
-        return bool(getattr(self._store, "fts_available", False))
+            content = (self._store._content
+                       if hasattr(self._store, "_content")
+                       else self._store)
+            return bool(domain.require_fts(content))
+        if hasattr(self._store, "fts_available"):
+            return bool(self._store.fts_available)
+        # Compatibility with lightweight/legacy stores used by focused callers:
+        # if a store exposes FTS retrieval but no availability property, it is
+        # safe to attempt FTS and let backend errors propagate.
+        return callable(getattr(self._store, "fts_search", None))
 
     @source_read
     def search_detailed(
@@ -220,6 +220,10 @@ class SearchEngine:
                         labels=labels,
                         camera=camera,
                         voice=voice,
+                        fts_hits=[
+                            (hit.chunk_id, hit.score)
+                            for hit in fts_hits
+                        ],
                     )
                     actual_mode = "hybrid"
                     score_type = "rrf_normalized"
@@ -302,6 +306,8 @@ class SearchEngine:
         limit: int,
     ) -> list[SearchResult]:
         """Merge multi-model vector lists without introducing FTS."""
+        from agent_index.store.multi_model_store import _deduplicate_by_content
+
         by_id: dict[str, SearchResult] = {}
         for results in result_lists:
             for result in results:
@@ -309,17 +315,7 @@ class SearchEngine:
                 if prior is None or result.score > prior.score:
                     by_id[result.chunk_id] = result
         ranked = sorted(by_id.values(), key=lambda result: result.score, reverse=True)
-        if not ranked:
-            return []
-        max_score = ranked[0].score
-        if max_score <= 0:
-            normalized = ranked
-        else:
-            normalized = [
-                replace(result, score=result.score / max_score)
-                for result in ranked
-            ]
-        return normalized[:limit]
+        return _deduplicate_by_content(ranked)[:limit]
 
     def search(
         self,

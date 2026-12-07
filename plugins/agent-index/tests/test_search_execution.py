@@ -11,6 +11,7 @@ import pytest
 from agent_index.engine.client import EngineUnavailableError
 from agent_index.search.engine import SearchEngine
 from agent_index.store.store import SearchResult
+from agent_index.store.source_layout import SourceLayoutError
 
 
 class _DetailedTestStore:
@@ -26,6 +27,7 @@ class _DetailedTestStore:
         self.fts_hits = fts_hits
         self.fts_calls = 0
         self.search_all_calls = 0
+        self.search_all_fts_hits: list[tuple[str, float]] | None = None
         self.search_calls: list[str] = []
 
     def _result(self, chunk_id: str = "fixture") -> SearchResult:
@@ -58,6 +60,12 @@ class _DetailedTestStore:
         **kwargs: object,
     ) -> list[SearchResult]:
         self.search_all_calls += 1
+        fts_hits = kwargs.get("fts_hits")
+        if isinstance(fts_hits, list):
+            self.search_all_fts_hits = cast(
+                list[tuple[str, float]],
+                fts_hits,
+            )
         return [self._result("hybrid")]
 
     def search(
@@ -187,6 +195,20 @@ def test_source_domain_fts_coverage_overrides_cached_availability() -> None:
     assert execution.score_type == "cosine"
 
 
+class _BrokenFtsDomain(_StaleFtsDomain):
+    def require_fts(self, content: object) -> bool:
+        raise SourceLayoutError("source-aware FTS is stale")
+
+
+def test_source_domain_fts_coverage_error_is_not_suppressed() -> None:
+    store = _DetailedTestStore(fts_available=True)
+    setattr(store, "_source_domain", _BrokenFtsDomain())
+    engine = _engine({"prose": _QueryClient()}, store)
+
+    with pytest.raises(SourceLayoutError, match="source-aware FTS is stale"):
+        engine.search_detailed("needle", mode="hybrid")
+
+
 def test_hybrid_partial_engine_failure_reports_degradation() -> None:
     store = _DetailedTestStore(fts_available=True)
     engine = _engine(
@@ -250,6 +272,29 @@ def test_strict_fts_unavailable_refuses_before_embedding() -> None:
     assert store.fts_calls == 0
 
 
+def test_strict_fts_backend_error_is_propagated() -> None:
+    store = _DetailedTestStore(
+        fts_available=True,
+        fts_error=RuntimeError("FTS backend failure"),
+    )
+    engine = _engine({"prose": _QueryClient()}, store)
+
+    with pytest.raises(RuntimeError, match="FTS backend failure"):
+        engine.search_detailed("needle", mode="fts")
+
+
+def test_single_engine_hybrid_reuses_fts_hits() -> None:
+    store = _DetailedTestStore(fts_available=True)
+    engine = _engine({"prose": _QueryClient()}, store)
+
+    execution = engine.search_detailed("needle", mode="hybrid")
+
+    assert execution.mode == "hybrid"
+    assert store.fts_calls == 1
+    assert store.search_all_calls == 1
+    assert store.search_all_fts_hits is not None
+
+
 def test_strict_vector_unavailable_engine_refuses_fallback() -> None:
     store = _DetailedTestStore(fts_available=True)
     engine = _engine(
@@ -293,4 +338,4 @@ def test_merge_vector_results_collects_later_model_before_limit() -> None:
     merged = SearchEngine._merge_vector_results([[first], [later]], limit=1)
 
     assert [hit.chunk_id for hit in merged] == ["later"]
-    assert merged[0].score == 1.0
+    assert merged[0].score == 0.9
