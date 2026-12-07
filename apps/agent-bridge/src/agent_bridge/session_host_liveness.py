@@ -195,12 +195,15 @@ class _HostLivenessMixin:
         A conservative, in-memory superset of the sessions that
         ``note_heartbeats``, ``recover_disconnected_hosts``,
         ``refresh_host_reapable`` (including the managed-message drain
-        backstop) and ``reconcile_wedged_running`` would touch: a RUNNING
-        session, any session holding a client, or a non-terminal session with a
-        Session Host record. When it is False every one of those steps is a
-        no-op, so the heartbeat skips them (and their host probes) safely.
+        backstop), ``retry_remote_retirements`` and ``reconcile_wedged_running``
+        would touch: a RUNNING session, any session holding a client, a due
+        far-side retirement, or a non-terminal session with a Session Host
+        record. When it is False every one of those steps is a no-op, so the
+        heartbeat skips them (and their host probes) safely.
         """
         self = cast("SessionManager", self)
+        if self._remote_retirement_due():
+            return True
         for session in list(self._sessions.values()):
             if session.status == SessionStatus.RUNNING or session.client is not None:
                 return True
@@ -246,17 +249,55 @@ class _HostLivenessMixin:
             with contextlib.suppress(Exception):
                 self._fence_launch(r.session_id, r, retire=True)
 
+    def _reserve_retiring_targets(self) -> int:
+        """Restore the target lock of every retiring remote launch.
+
+        Runs before admission opens on a claiming start, so a restarted daemon
+        holds each retiring far-side launch's container/CodeSpace reservation
+        (:func:`reserve_retiring_target`) before another session or a local
+        CLI can take that venue. A retained or acquisition-held launch keeps
+        its own custody. Returns how many reservations are held.
+        """
+        self = cast("SessionManager", self)
+        if self._host_index is None:
+            return 0
+        from .session_host.host_index import is_retiring
+        from .session_host_recovery_outcomes import reserve_retiring_target
+
+        held = 0
+        for r in list(self._host_index.all()):
+            if is_retiring(r) and getattr(r, "boundary", "local") != "local":
+                held += bool(reserve_retiring_target(self, r))
+        return held
+
     def _finish_interrupted_retirements(self) -> int:
-        """Finish each reap interrupted after committing its ``retiring`` intent."""
+        """Finish each reap interrupted after committing its ``retiring`` intent.
+
+        A local one is reaped now (:meth:`_reap_unless_busy`). A remote one is
+        noted for the heartbeat's verified far-side stop, which keeps the
+        record until that stop is confirmed and honours its retry backoff; its
+        target lock is reserved first (:func:`reserve_retiring_target`) and
+        held until that confirmed stop releases it. Returns how many local
+        retirements finished.
+        """
         self = cast("SessionManager", self)
         if self._host_index is None:
             return 0
         from .session_host_launch_fence import is_retiring
+        from .session_host_recovery_outcomes import reserve_retiring_target
 
-        return sum(
-            1 for r in list(self._host_index.all())
-            if is_retiring(r) and self._reap_unless_busy(r, "finishing an interrupted retirement")
-        )
+        finished = 0
+        for r in list(self._host_index.all()):
+            if not is_retiring(r):
+                continue
+            if getattr(r, "boundary", "local") != "local":
+                if not self._db.retained_recovery_held(r.session_id):
+                    reserve_retiring_target(self, r)  # idempotent
+                    self._note_remote_retirement(r)
+                continue
+            if self._reap_unless_busy(r, "finishing an interrupted retirement"):
+                finished += 1
+        return finished
 
     def _reap_unless_busy(self, rec: Any, reason: str, *, require_exit: bool = True) -> bool:
         """Reap ``rec`` from a background pass unless its session is busy.

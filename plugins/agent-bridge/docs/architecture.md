@@ -1430,21 +1430,34 @@ with five rules:
    ledger defers the stop instead of waiting for it.
    A launch's target locks and launch-pending marker are released only inside
    its own admitted retirement, never before the compare-and-set and never by
-   session id alone. A background far-side reap settles them after confirmed
-   exit under the session lock and a fresh fence. It is admitted only while
-   nothing can have taken them since the retirement: the same session object,
-   no other operation has held the session lock (the lock counts acquisitions,
-   and the settle's own hold must be the only one since), no launch-pending
-   marker set since, and no launch indexed. Otherwise the targets stay held
-   until the session's stop or end, so a replacement keeps them.
+   session id alone. A background far-side reap keeps the record, marked
+   `retiring`, until its stop is confirmed, then retires exactly that record
+   under the session lock and a fresh fence. The retained record blocks any
+   replacement launch meanwhile, so the targets it releases are its own; a
+   retirement another operation finished first is not released again. Before
+   each stop, whether the heartbeat or a resume finishes it (including one
+   another writer marked), the forward and relays this daemon still holds for
+   the launch are detached by object identity and killed, outside the index
+   lock and before its targets are released. Only handles installed while a
+   strict read shows that launch's own `retiring` row are taken, so a
+   replacement's handles are never touched.
 5. **Durable intent before irreversible effects.** A local reap first commits a
    `retiring` marker on the record, then signals, and retires the record only
    once exit is confirmed. A record already marked `retiring` (a retry) is
-   re-admitted against fresh durable state before any signal. The stranded-Host
-   sweep and startup recovery finish an interrupted retirement before anything
-   else; resume (with or without an ACP session id, recreation included)
-   never reattaches to or respawns beside a `retiring` record, and stays
-   pending while its exit is unproven. The admitted retirement of a local
+   re-admitted against fresh durable state before any signal. A remote reap
+   commits the same marker and retires the record only once the far-side stop
+   is confirmed. Once committed, the marker is final: the index's commit-time
+   fence refuses any replacement that clears it and any removal (a recovery
+   finding no authority, a prune, a sweep or an explicit end) unless the
+   committer passes `confirmed_stop` after verifying that launch's exit, on a
+   commit fenced to that launch's identity (never a removal by session id). A
+   refused removal keeps the record and its target reservation and is logged
+   once per launch. The stranded-Host sweep and startup recovery finish an
+   interrupted retirement before anything else; resume (with or without an ACP
+   session id, recreation included) never reattaches to or respawns beside a
+   `retiring` record, and stays pending while its exit (for a remote record,
+   its far-side stop) is unproven or another launch was indexed during that
+   stop. The admitted retirement of a local
    launch also clears its session's recovery holds, which no remote recovery
    could ever clear, and a retired local launch is never held afresh. A
    failure before signalling changes nothing; a failure after it, or an exit
@@ -1558,11 +1571,50 @@ refused attach, a Host that does not exit, a survivor, a census that does not
 settle, a `/proc` view that may hide processes, a different or unreadable
 authority, an unreadable `/proc`, or malformed output. Launch abort, cold recovery and an explicit or idle stop
 await the verdict; unless it is `gone` they keep the record and the target's
-ownership and refuse a relaunch as pending. A fire-and-forget reaping stop (a
-version-mux sweep, or startup's reap of a record with no adoptable session)
-keeps its earlier record handling: the record is removed when the stop is
-scheduled, and a Host the stop cannot confirm gone lingers until its CodeSpace
-stops. Such a stop still never signals.
+ownership and refuse a relaunch as pending.
+
+A background reaping stop also keeps the record (`session_host_retirement.py`).
+That is every far-side reap that does not await the verdict, for example a
+stranded-host sweep, a recovery, reattach or liveness reap, or startup's reap
+of a record with no adoptable session. Under the launch fence the reap marks the
+record `retiring`, then runs the stop in the background. It retires the record only on
+`gone`, by the same compare-and-set, and releases the session's container and
+CodeSpace locks only when no other launch is indexed. Before each stop, from
+the heartbeat or from a resume finishing the retirement, it reads the record
+strictly from the durable index, not this daemon's cache: a re-adoption of the
+same far-side Host by any writer cancels the stop, with no teardown or
+retirement (a resume then stays pending and the next one reattaches), and an
+unreadable index leaves the attempt pending. A recovered record keeps its
+launch's nonce, PIDs and creation time, so the stop treats the same launch
+without the `retiring` marker as re-adopted, and the index's commit-time fence
+refuses any replacement that clears a committed marker. The fence also
+refuses to delete a `retiring` record without a verified stop. A recovery
+that finds no authority file has not proved exit, so if another writer marks
+the launch during that inspection, the record and its target locks stay for
+the retirement. A pending, failed or
+unschedulable stop leaves the record as an outstanding retirement. The
+heartbeat retries it under the session's launch lock with bounded backoff: six
+attempts per launch and daemon, 30 s apart at first and doubling. This includes
+orphan records and a record a restarted daemon finds already `retiring`. Each
+attempt can wake a stopped CodeSpace, so an exhausted launch is marked: a later
+sweep cannot reset its count. The record stays as the cleanup obligation for an
+explicit end or the next daemon. Recovery never adopts or rebuilds a `retiring`
+launch, but it keeps the launch's venue reserved: the container or CodeSpace
+target lock is held whenever a durable row is `retiring` and its stop is
+unconfirmed. The launch fence takes it before committing the marker (so a
+startup reap of an unmarked orphan reserves the venue before its stop is
+scheduled), and again when a commit is refused by a row that is `retiring`, so
+a recovery that raced another writer's marker keeps the lock it reclaimed. A
+restarted daemon re-acquires the lock of each `retiring` record before
+admission opens. Reattach, remote recovery, the interrupted-retirement pass
+(run at startup and by the stranded-host sweep), each retry attempt and a
+resume finishing the retirement re-acquire it too, all without adopting the
+launch. The predecessor's lock names a dead PID, so without this
+another session or a local CLI could take the venue while the old Host's stop
+is unconfirmed. Only the confirmed stop, or a refusal proving that a different
+launch replaced the record, releases it. A lock a live competitor already holds
+is not taken over; the refusal is logged once per launch and the stop still
+runs. Mesh SSH targets take no target lock.
 
 A failed launch also retires its authority file. The file is renamed
 atomically to a private name and removed only if it still names this session

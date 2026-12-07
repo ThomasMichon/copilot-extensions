@@ -66,14 +66,24 @@ makes that interleaving impossible:
    retiring record: the startup pass and the stranded-host sweep finish it
    when no operation holds the session's launch lock, and a resume -- with
    or without an ACP session id, on every reattach or skip path -- finishes
-   it before it may respawn (pending while exit is unproven). A launch's
-   target locks and launch-pending marker are released only by the fenced
-   retirement of a confirmed-exited launch (for a background remote reap:
-   once the far side confirms exit, under the session lock, and only while
-   the session object, its lock's acquisition count and its launch-pending
-   marker show no operation since the retirement could have taken those
-   targets). The same admitted retirement of a local launch clears the
-   session's recovery holds, which no remote recovery could clear.
+   it before it may respawn (pending while exit is unproven). A remote
+   launch is marked ``retiring`` the same way and keeps its record until its
+   far-side stop is confirmed (``session_host_retirement``), so a retained
+   record blocks any replacement until then. The index refuses any removal
+   of a ``retiring`` record that does not declare a verified stop
+   (``confirmed_stop``) of that same launch (never by session id alone), so
+   a writer that read the launch before it was marked -- a recovery finding
+   its authority missing, a dead-host prune -- leaves the record and its
+   target reservation to the retirement. That
+   reservation holds while a durable row is ``retiring`` and its stop is
+   unconfirmed: the fence takes a far-side launch's venue lock before it
+   commits the marker and again when a ``retiring`` row refuses a commit
+   (:func:`reserve_retiring_target`), and a refusal releases a lock only
+   when it proves a different launch replaced the record
+   (:attr:`LaunchFencePendingError.replaced`). A launch's target locks and
+   launch-pending marker are otherwise released only by the fenced
+   retirement of a confirmed-exited launch. The same admitted retirement of a local launch
+   clears the session's recovery holds, which no remote recovery could clear.
 
 Anything that cannot complete the fence raises
 :class:`LaunchFencePendingError`, which never adopts the launch indexed now and
@@ -93,7 +103,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
-from .session_host_recovery_outcomes import capture_launch_handles
+from .session_host.host_index import is_retiring
+from .session_host_recovery_outcomes import capture_launch_handles, reserve_retiring_target
 from .session_manager import RemoteHostRecoveryPendingError, log
 
 if TYPE_CHECKING:
@@ -108,12 +119,18 @@ class LaunchFencePendingError(RemoteHostRecoveryPendingError):
     """A launch-bound mutation was not admitted; ownership is retained.
 
     ``reason`` is ``lock``, ``read``, ``flush``, ``superseded`` (the expected
-    launch is no longer the indexed one) or ``exit`` (signalled processes did
-    not exit). ``signalled`` means local processes were already signalled, so
-    the failure is a pending cleanup obligation rather than "no effects".
+    launch is no longer the indexed one), ``retiring`` (a removal without a
+    confirmed stop, or a replacement that would clear the marker, met a
+    committed ``retiring`` marker; :attr:`superseded` too, as that retirement
+    now owns the launch) or ``exit`` (signalled processes did not exit).
+    ``standing`` is the indexed record that refused the commit, when known.
+    ``signalled`` means local processes were already signalled, so the
+    failure is a pending cleanup obligation rather than "no effects".
     """
 
-    def __init__(self, session_id: str, reason: str, *, signalled: bool = False) -> None:
+    def __init__(
+        self, session_id: str, reason: str, *, signalled: bool = False, standing: Any = None,
+    ) -> None:
         retained = (
             "signalled processes remain a cleanup obligation" if signalled
             else "retained session and target ownership"
@@ -124,16 +141,21 @@ class LaunchFencePendingError(RemoteHostRecoveryPendingError):
         self.session_id = session_id
         self.reason = reason
         self.signalled = signalled
+        self.standing = standing
 
     @property
     def superseded(self) -> bool:
-        return self.reason == "superseded"
+        return self.reason in {"superseded", "retiring"}
 
+    @property
+    def replaced(self) -> bool:
+        """A different, non-retiring launch (or none) now stands for the session.
 
-def is_retiring(rec: Any) -> bool:
-    """Whether ``rec`` carries a committed local reap decision."""
-    extra = getattr(rec, "extra", None)
-    return isinstance(extra, dict) and extra.get("retiring") is True
+        Only this proves the session's venue reservation is no longer the
+        captured launch's to keep: a refusal by a ``retiring`` row leaves a
+        stop pending, and the fence keeps that row's reservation held.
+        """
+        return self.reason == "superseded" and not is_retiring(self.standing)
 
 
 def _is_zombie(pid: int) -> bool | None:
@@ -213,20 +235,24 @@ class _SessionHostLaunchFenceMixin:
         replacement: Any = None,
         allow_absent: bool = False,
         apply: Apply | None = None,
+        confirmed_stop: bool = False,
     ) -> None:
         """Commit one launch-bound mutation only while ``expected`` is indexed.
 
         ``expected`` is the record (``None``: no record) the caller captured.
         ``retire`` removes it and ``replacement`` overwrites it (keeping its
         durable ownership); either is flushed before ``apply`` runs. With
-        ``allow_absent`` an already-retired launch is admitted too. ``apply``
+        ``allow_absent`` an already-retired launch is admitted too. A
+        ``retire`` of a launch marked ``retiring`` is admitted only with
+        ``confirmed_stop``: the caller verified that launch's stop. ``apply``
         runs under the index lock, so it must be synchronous, must not
         re-enter the index and must only detach handles, never stop them.
         An admitted retirement of a local launch also clears the session's
         recovery holds: that launch has exited, and remote recovery has
-        nothing to inspect that could ever clear them. Raises
-        :class:`LaunchFencePendingError` with nothing changed when the fence
-        cannot be completed.
+        nothing to inspect that could ever clear them. A commit or refusal
+        that leaves a ``retiring`` row standing keeps that launch's venue
+        reserved (module rule 5). Raises :class:`LaunchFencePendingError`
+        with nothing else changed when the fence cannot be completed.
         """
         self = cast("SessionManager", self)
         if retire and expected is not None and getattr(expected, "boundary", "local") == "local":
@@ -241,14 +267,44 @@ class _SessionHostLaunchFenceMixin:
             raise LaunchFencePendingError(session_id, "read")
         from .session_host.host_index import HostIndexFenceError
 
+        # A row committed (or re-admitted) as ``retiring`` keeps its venue
+        # reserved until its stop is confirmed, so the reservation is taken
+        # before the marker can stand. TargetLock acquisition never blocks.
+        marking = replacement if replacement is not None else expected
+        reserved = None
+        if not retire and is_retiring(marking):
+            had = self._holds_venue_lock(session_id)
+            reserved = reserve_retiring_target(self, marking) and not had
         try:
             fenced(
                 session_id, expected, retire=retire, replacement=replacement,
                 allow_absent=allow_absent, apply=apply,
                 owner=getattr(self, "_generation_id", "") or None,
+                confirmed_stop=confirmed_stop,
             )
         except HostIndexFenceError as exc:
-            raise LaunchFencePendingError(session_id, exc.reason) from None
+            standing = getattr(exc, "current", None)
+            if is_retiring(standing):
+                # The refusing row's stop is unconfirmed: it keeps the venue.
+                reserve_retiring_target(self, standing)
+            elif reserved and exc.reason == "superseded":
+                self._release_venue_lock(session_id)  # a different launch stands
+            raise LaunchFencePendingError(session_id, exc.reason, standing=standing) from None
+        if reserved and not is_retiring(index.get(session_id)):
+            self._release_venue_lock(session_id)  # admitted as already retired
+
+    def _holds_venue_lock(self, session_id: str) -> bool:
+        self = cast("SessionManager", self)
+        return (
+            session_id in self._container_lock_sessions
+            or session_id in self._codespace_lock_sessions
+        )
+
+    def _release_venue_lock(self, session_id: str) -> None:
+        """Drop a venue lock this fence call took for a marker that never stood."""
+        self = cast("SessionManager", self)
+        self._release_container_lock(session_id)
+        self._release_codespace_lock(session_id)
 
     def _clearing_local_holds(self, session_id: str, apply: Apply | None) -> Apply:
         """``apply``, then drop the recovery holds of a retired local launch."""
@@ -312,15 +368,20 @@ class _SessionHostLaunchFenceMixin:
         # Admission/teardown still owns the claim after the host dies.
         self._release_unprotected_codespace_lock(session_id)
 
-    def _retire_index_launch(self, rec: Any, *, apply: Apply | None = None) -> bool:
+    def _retire_index_launch(
+        self, rec: Any, *, apply: Apply | None = None, confirmed_stop: bool = False,
+    ) -> bool:
         """Retire ``rec`` (or settle its already-retired launch) and run ``apply``.
 
-        ``False``: another launch is indexed; it keeps its record, locks and
-        handles. Any other fence failure raises :class:`LaunchFencePendingError`.
+        ``False``: another launch is indexed, or -- without ``confirmed_stop``
+        -- ``rec``'s launch is marked ``retiring``; either keeps its record,
+        locks and handles. Any other fence failure raises
+        :class:`LaunchFencePendingError`.
         """
         try:
             self._fence_launch(
                 rec.session_id, rec, retire=True, allow_absent=True, apply=apply,
+                confirmed_stop=confirmed_stop,
             )
         except LaunchFencePendingError as exc:
             if exc.superseded:
@@ -330,6 +391,9 @@ class _SessionHostLaunchFenceMixin:
 
     def _retire_reaped_record(self, rec: Any, also: Apply | None = None) -> None:
         """Retire exactly a confirmed-reaped record, then settle its launch state.
+
+        Callers invoke it only after :meth:`_reap_remote_launch` confirmed the
+        stop, so the retirement carries ``confirmed_stop``.
 
         The launch's targets (:meth:`_release_launch_targets`) and ``also``
         are released inside the admitted retirement, never before it. Raises
@@ -346,7 +410,9 @@ class _SessionHostLaunchFenceMixin:
                 also()
 
         try:
-            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+            self._fence_launch(
+                sid, rec, retire=True, allow_absent=True, apply=settle, confirmed_stop=True,
+            )
         except LaunchFencePendingError as exc:
             log.warning("Session Host record retirement for %s was not admitted (%s); "
                         "retaining the session", sid, exc.reason)
@@ -368,10 +434,12 @@ class _SessionHostLaunchFenceMixin:
         :meth:`_reap_launch` to keep the wait off the event loop. A failure after
         signalling raises with ``signalled`` set and leaves the marked record
         as the cleanup obligation. A **remote** launch's pids live on the far
-        side: its record is retired with the captured
-        forward and relays detached under the fence; those are then killed
-        and the remote Host stopped in the background, which releases the
-        launch's targets only after the far side confirms exit. Raises
+        side: its record is marked ``retiring`` the same way, with the
+        captured forward and relays detached under the fence; those are then
+        killed, and the far-side Host is stopped in the background. The record
+        is retired -- releasing the launch's targets -- only once that stop is
+        confirmed (a launch with no endpoint has nothing to stop and is
+        retired at once). Raises
         :class:`LaunchFencePendingError` when the launch is not admitted, so a
         caller (holding the session's launch lock) settles its session only
         after a successful return.
@@ -390,10 +458,18 @@ class _SessionHostLaunchFenceMixin:
                 self._detach_launch_handles(sid, *handles)
             self._disconnected_reattach_failures.pop(sid, None)
 
+        marked = _marked_retiring(rec)
         if not local:
-            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+            if not (getattr(rec, "endpoint", None) or {}):
+                self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+                self._kill_launch_handles_sync(*handles)
+                return
+            self._fence_launch(
+                sid, rec, replacement=None if marked is rec else marked,
+                allow_absent=True, apply=settle,
+            )
             self._kill_launch_handles_sync(*handles)
-            self._schedule_remote_reap(rec, reason)
+            self._schedule_remote_reap(marked, reason)
             return
         if is_hosted_transport(rec) and _on_event_loop():
             log.warning("Hosted Session Host reap for %s requested on the event loop; "
@@ -403,8 +479,7 @@ class _SessionHostLaunchFenceMixin:
         # retiring, perhaps read from a stale snapshot -- against the freshly
         # read index before any signal. An absent launch was retired already
         # and is not rewritten; only its still-pinned processes are reaped.
-        if is_dataclass(rec) and not isinstance(rec, type):
-            marked = replace(rec, extra={**(getattr(rec, "extra", None) or {}), "retiring": True})
+        if marked is not rec:
             self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
         else:
             self._fence_launch(sid, rec, allow_absent=True)
@@ -413,7 +488,9 @@ class _SessionHostLaunchFenceMixin:
                         "retiring record as a cleanup obligation", sid)
             raise LaunchFencePendingError(sid, "exit", signalled=True)
         try:
-            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
+            self._fence_launch(
+                sid, rec, retire=True, allow_absent=True, apply=settle, confirmed_stop=True,
+            )
         except LaunchFencePendingError as exc:
             raise LaunchFencePendingError(sid, exc.reason, signalled=True) from None
 
@@ -481,11 +558,12 @@ class _SessionHostLaunchFenceMixin:
 
         Under the caller's launch lock: a strict fresh read
         (:meth:`_admitted_record`), then an interrupted retirement is finished
-        (:meth:`_reap_launch`, pending while exit is unproven) and ``None`` is
-        returned. A live, non-retiring launch is returned for the caller to
-        reattach or retire through its own fenced path. A background pass's
-        off-loop hosted reap of this session (:meth:`_schedule_hosted_reap`)
-        not serialized by this lock is waited out first.
+        (:meth:`_finish_retirement`, pending while exit is unproven) and
+        ``None`` is returned. A live, non-retiring launch is returned for the
+        caller to reattach or retire through its own fenced path. A background
+        pass's off-loop hosted reap of this session
+        (:meth:`_schedule_hosted_reap`) not serialized by this lock is waited
+        out first.
         """
         self = cast("SessionManager", self)
         await self._await_hosted_reap(
@@ -493,9 +571,27 @@ class _SessionHostLaunchFenceMixin:
         )
         rec = self._admitted_record(session.session_id)
         if rec is not None and is_retiring(rec):
-            await self._reap_launch(rec, "finishing an interrupted retirement before relaunch")
+            await self._finish_retirement(rec, "finishing an interrupted retirement before relaunch")
             return None
         return rec
+
+    async def _finish_retirement(self, rec: Any, reason: str) -> None:
+        """Finish ``rec``'s committed reap now, for an operation about to relaunch.
+
+        A local launch is reaped (:meth:`_reap_launch`). A remote one is retired
+        only once its far-side stop is confirmed now
+        (:meth:`_finish_remote_retirement`); until then, or when another launch
+        was indexed during that stop, this raises
+        :class:`LaunchFencePendingError` (``exit``), so nothing respawns beside
+        a far-side Host that may still run or over a replacement launch.
+        """
+        self = cast("SessionManager", self)
+        if getattr(rec, "boundary", "local") == "local":
+            await self._reap_launch(rec, reason)
+            return
+        reserve_retiring_target(self, rec)  # held until the stop is confirmed
+        if not await self._finish_remote_retirement(rec):
+            raise LaunchFencePendingError(rec.session_id, "exit")
 
     async def _reap_if_current(self, rec: Any, reason: str) -> bool:
         """:meth:`_reap_launch` for callers that settle on success only.
@@ -545,6 +641,18 @@ class _SessionHostLaunchFenceMixin:
                 f"{kind} Session Host reap is inconclusive; "
                 f"retained session {sid} and target ownership"
             )
+        self._retirement_book().forget(rec)  # a background retry is no longer needed
+
+
+def _marked_retiring(rec: Any) -> Any:
+    """A copy of ``rec`` carrying its ``retiring`` intent (``rec`` if not a dataclass).
+
+    A copy even for a record already marked, so the fence re-commits the
+    marker against the fresh index.
+    """
+    if not is_dataclass(rec) or isinstance(rec, type):
+        return rec
+    return replace(rec, extra={**(getattr(rec, "extra", None) or {}), "retiring": True})
 
 
 def _stop_local_launch(rec: Any) -> bool:

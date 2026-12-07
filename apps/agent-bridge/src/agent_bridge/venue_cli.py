@@ -140,7 +140,10 @@ def _fault_frontend_restart_hostindex_loss(
             raise RuntimeError("frontend did not stop; HostIndex was not modified")
         removed = HostIndex(index_path).remove(session_id)
         if not removed:
-            raise RuntimeError("target HostIndex record disappeared before fault injection")
+            # A retiring record is left to its retirement's confirmed stop.
+            raise RuntimeError(
+                "target HostIndex record disappeared or is retiring; fault not injected"
+            )
     finally:
         if not core._service_is_running():
             quiet_service_call(core._service_start)

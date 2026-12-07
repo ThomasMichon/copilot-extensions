@@ -3,7 +3,8 @@
 Each tick runs owned cold recovery and then, once session maintenance is
 ready, the per-session maintenance steps. Those steps only act on a session
 that is RUNNING, holds a client, or has a retained non-terminal Session Host
-record (see ``heartbeat_work_pending``). While no session qualifies they are
+record, and on a far-side Host stop that is due for a retry (see
+``heartbeat_work_pending``). While no session qualifies they are
 provable no-ops, so a tick skips them and their governance rechecks. Once a
 full (ready) cold-recovery pass has run, an idle tick also stays entirely in
 memory until that pass is ``idle_interval`` old.
@@ -29,6 +30,8 @@ class HeartbeatSessions(Protocol):
     async def recover_disconnected_hosts(self) -> int: ...
 
     async def refresh_host_reapable(self) -> None: ...
+
+    async def retry_remote_retirements(self) -> int: ...
 
     async def reconcile_wedged_running(self, now: float | None = None) -> int: ...
 
@@ -101,6 +104,13 @@ async def _maintain(
             "pre-mutation:recover-disconnected-hosts",
             sessions.recover_disconnected_hosts,
             "Liveness-driven reattach failed",
+        ),
+        # Retry each far-side Host stop that is still unconfirmed; its record
+        # is retired only once the stop proves that exact launch gone.
+        (
+            "pre-mutation:retry-remote-retirements",
+            sessions.retry_remote_retirements,
+            "Remote Session Host retirement retry failed",
         ),
         # Reconcile each host-backed session's reapable state to its host so a
         # subsequently-lost front can self-reap an idle child (#51). Backstop
