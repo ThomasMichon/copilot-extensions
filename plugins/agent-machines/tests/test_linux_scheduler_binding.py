@@ -183,6 +183,53 @@ def test_nondefault_user_umask_binds_to_pinned_process(
     assert bus.disconnected and bus.settled
 
 
+def timer_slack_getters(
+    bus: BindingBus, *, raw: int, service: int, after_reload: int | None = None,
+) -> None:
+    def getters(request: Message, reply: Message) -> Message:
+        if request.member == "GetAll" and request.path == reader._MANAGER_PATH:
+            changed = after_reload is not None and any(
+                call.member == "Reload" for call in bus.calls
+            )
+            reply.body[0]["TimerSlackNSec"] = Variant(
+                "t", after_reload if changed else raw,
+            )
+        elif request.member == "GetAll" and request.body == [reader._MANAGER + ".Service"]:
+            reply.body[0]["TimerSlackNSec"] = Variant("t", service)
+        return reply
+
+    bus.change = getters
+
+
+def test_service_timer_slack_uses_v255_signed_getter(bus: BindingBus) -> None:
+    raw = 2**64 + 3_000_000_000 - 2**32
+    timer_slack_getters(bus, raw=raw, service=0)
+    result = query(bus)
+    assert result.manager.defaults is not None
+    assert result.manager.defaults.execution.timer_slack_nsec == 0
+    assert result.manager.defaults.raw_timer_slack_nsec == raw
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled
+
+
+def test_changed_raw_timer_slack_is_not_hidden_by_service_clamping(bus: BindingBus) -> None:
+    timer_slack_getters(bus, raw=2**64 - 1, service=0, after_reload=2**64 - 2)
+    with pytest.raises(reload_reader.ManagerReloadError, match="manager-defaults-changed") as raised:
+        query(bus)
+    assert raised.value.reload_submitted
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled
+
+
+def test_unsupported_timer_slack_encoding_refuses_before_reload(bus: BindingBus) -> None:
+    timer_slack_getters(bus, raw=2**31, service=0)
+    with pytest.raises(reload_reader.ManagerReloadError, match="TimerSlackNSec") as raised:
+        query(bus)
+    assert not raised.value.reload_submitted
+    assert not any(call.member == "Reload" for call in bus.calls)
+    assert bus.disconnected and bus.settled
+
+
 @pytest.mark.parametrize("kind", ["self", "fleet"])
 def test_current_and_historical_owned_bodies_reach_complete_effective_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,

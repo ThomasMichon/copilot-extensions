@@ -35,6 +35,7 @@ class ManagerDefaults:
     start_limit_burst: int
     version: str
     features: str
+    raw_timer_slack_nsec: int
 
 
 def _get(values: dict[str, FrozenVariant], name: str, signature: str) -> str | int | bool:
@@ -78,6 +79,15 @@ def _boolean(values: dict[str, FrozenVariant], name: str) -> bool:
     return value
 
 
+def _service_timer_slack(raw: int) -> int:
+    # v255 exposes the manager's signed C-int result as uint64, but clamps the Service getter.
+    if raw <= 2**31 - 1:
+        return raw
+    if raw >= 2**64 - 2**31:
+        return 0
+    raise reader.ManagerReadError("invalid-manager-default: TimerSlackNSec")
+
+
 async def read_manager_defaults(
     bus: MessageBus, manager: reader.ManagerObservation,
 ) -> ManagerDefaults:
@@ -107,6 +117,7 @@ async def read_manager_defaults(
         _integer(values, "DefaultTimeoutAbortUSec"),
         _string(values, "DefaultOOMPolicy"),
     )
+    raw_timer_slack = _integer(values, "TimerSlackNSec")
     execution = ExecContextDefaults(
         # User-manager unit_init overrides exec_context_init with its process mask.
         umask=process.umask,
@@ -120,7 +131,7 @@ async def read_manager_defaults(
         io_scheduling_priority=process.io_scheduling_priority,
         cpu_scheduling_policy=process.cpu_scheduling_policy,
         cpu_scheduling_priority=process.cpu_scheduling_priority,
-        timer_slack_nsec=_integer(values, "TimerSlackNSec"),
+        timer_slack_nsec=_service_timer_slack(raw_timer_slack),
         standard_output=_string(values, "DefaultStandardOutput"),
         standard_error=_string(values, "DefaultStandardError"),
         word_bits=process.word_bits, seccomp=seccomp[0] == "+SECCOMP",
@@ -139,5 +150,5 @@ async def read_manager_defaults(
     return ManagerDefaults(
         process, service, execution, cgroup, _integer(values, "DefaultTimerAccuracyUSec"),
         _integer(values, "DefaultStartLimitIntervalUSec"),
-        _integer(values, "DefaultStartLimitBurst", "u"), version, features,
+        _integer(values, "DefaultStartLimitBurst", "u"), version, features, raw_timer_slack,
     )

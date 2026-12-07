@@ -44,7 +44,7 @@ def fixture_defaults() -> defaults.ManagerDefaults:
         replace(
             CGROUP_DEFAULTS, memory_accounting=False, memory_pressure_threshold_usec=200_000,
         ),
-        60_000_000, 10_000_000, 5, "255.4 (fixture)", "+PAM +SECCOMP -APPARMOR",
+        60_000_000, 10_000_000, 5, "255.4 (fixture)", "+PAM +SECCOMP -APPARMOR", 60000,
     )
 
 
@@ -129,6 +129,21 @@ def test_user_umask_comes_from_addressed_process(
     assert value.execution.umask == mask
 
 
+@pytest.mark.parametrize("raw,expected", [
+    (0, 0), (2**31 - 1, 2**31 - 1),
+    (2**64 - 2**31, 0), (2**64 + 3_000_000_000 - 2**32, 0), (2**64 - 1, 0),
+])
+def test_timer_slack_uses_v255_signed_service_getter(
+    query: Callable[[dict[str, FrozenVariant]], defaults.ManagerDefaults],
+    raw: int, expected: int,
+) -> None:
+    values = properties()
+    values["TimerSlackNSec"] = FrozenVariant("t", raw)
+    observed = query(values)
+    assert observed.execution.timer_slack_nsec == expected
+    assert observed.raw_timer_slack_nsec == raw
+
+
 @pytest.mark.parametrize("name,value", [
     ("Version", FrozenVariant("s", "256")),
     ("Version", FrozenVariant("s", "2550")),
@@ -140,6 +155,8 @@ def test_user_umask_comes_from_addressed_process(
     ("DefaultRestartUSec", FrozenVariant("t", -1)),
     ("DefaultOOMScoreAdjust", FrozenVariant("i", 2**31)),
     ("DefaultStandardOutput", FrozenVariant("s", "bad\0mode")),
+    ("TimerSlackNSec", FrozenVariant("t", 2**31)),
+    ("TimerSlackNSec", FrozenVariant("t", 2**64 - 2**31 - 1)),
 ])
 def test_bad_independent_default_refuses(
     query: Callable[[dict[str, FrozenVariant]], defaults.ManagerDefaults],

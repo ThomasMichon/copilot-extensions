@@ -315,6 +315,11 @@ PAM or `user@.service` customization. Missing, malformed or changed masks refuse
 without changing any process umask. A changed default/profile/process snapshot
 discards the rebuilt result without replaying reload. These reads are not native
 qualification or a mutation lease; production loaded retirement remains refused.
+The raw manager `TimerSlackNSec` remains part of that snapshot. For the Service
+expectation, the reader matches v255's differing getters: the manager converts
+the signed C `prctl()` result to unsigned 64-bit, while the Service clamps a
+negative result to zero. Values outside those signed-int encodings refuse
+before reload; different raw values remain changes even if both clamp to zero.
 
 `systemd_unit_definition.unit_properties_match_rendered()` is a pure
 comparison of all 99 common `Unit` properties exposed by systemd 255's `GetAll`.
