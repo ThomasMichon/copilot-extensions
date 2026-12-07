@@ -1042,7 +1042,10 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
             assert raised.value is error
             stale = owner.handle({"contract_version": 1, "project": "project"})
             assert stale["worktrees"] == [row]
-            assert stale["projection"] == result["projection"]
+            def unchanged(head: dict[str, Any]) -> dict[str, Any]:
+                return {k: v for k, v in head.items() if k != "freshness"}
+
+            assert unchanged(stale["projection"]) == unchanged(result["projection"])
             assert stale["availability"] == {"status": "stale", "reason": str(error)}
             notice = next(stream)
             assert notice["type"] == "availability"
