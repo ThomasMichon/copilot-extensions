@@ -4,12 +4,18 @@ function Invoke-NativeSessionEnd {
     param(
         [Parameter(Mandatory = $true)][string]$RuntimeRoot,
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$RawPayload,
-        [Parameter(Mandatory = $true)][Text.UTF8Encoding]$Utf8
+        [Parameter(Mandatory = $true)][Text.UTF8Encoding]$Utf8,
+        [Parameter(Mandatory = $true)][Diagnostics.Stopwatch]$HookTimer
     )
     $stream = $null
     $socket = $null
     $response = $null
     try {
+        # Keep warm resident IPC bounded inside the 1.5 s sessionEnd shutdown ceiling.
+        $totalBudgetMs = 900
+        $ipcCapMs = 500
+        $connectCapMs = 250
+        if ($HookTimer.ElapsedMilliseconds -ge $totalBudgetMs) { return $false }
         $lockPath = [IO.Path]::Combine($RuntimeRoot, 'status-monitor.lock')
         $null = Get-PreparedWorktreesPath $lockPath
         if (-not [IO.File]::Exists($lockPath)) { return $false }
@@ -80,15 +86,17 @@ function Invoke-NativeSessionEnd {
                 environment = $bindEnv
             }
         }
-        $connectBudgetMs = 500
-        $ioBudgetMs = 8000
-        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $elapsedNow = [int]$HookTimer.ElapsedMilliseconds
+        $ipcDeadlineMs = [Math]::Min($totalBudgetMs, $elapsedNow + $ipcCapMs)
+        $remAtStart = $ipcDeadlineMs - $elapsedNow
+        if ($remAtStart -le 0) { return $false }
+        $connectDeadlineMs = [Math]::Min($ipcDeadlineMs, $elapsedNow + $connectCapMs)
         $requestObj = @{
             version = 1
             token = $lock['hook_token']
             kind = 'sessionEnd'
             payload = $eventObj
-            deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 + ($ioBudgetMs / 1000.0)
+            deadline = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 + ($remAtStart / 1000.0)
         }
         $frameBytes = $Utf8.GetBytes((ConvertTo-PreparedWorktreesJson -InputObject $requestObj -Depth 20) + "`n")
         if ($frameBytes.Length -gt 1048576) { return $false }
@@ -108,7 +116,7 @@ function Invoke-NativeSessionEnd {
                     [Net.Sockets.SocketError]::InProgress,
                     [Net.Sockets.SocketError]::AlreadyInProgress)) { return $false }
         }
-        $connectRem = $connectBudgetMs - [int]$timer.ElapsedMilliseconds
+        $connectRem = $connectDeadlineMs - [int]$HookTimer.ElapsedMilliseconds
         if ($connectRem -le 0 -or
             -not $socket.Poll($connectRem * 1000, [Net.Sockets.SelectMode]::SelectWrite) -or
             [int]$socket.GetSocketOption(
@@ -118,7 +126,7 @@ function Invoke-NativeSessionEnd {
         }
         $offset = 0
         while ($offset -lt $frameBytes.Length) {
-            $rem = $ioBudgetMs - [int]$timer.ElapsedMilliseconds
+            $rem = $ipcDeadlineMs - [int]$HookTimer.ElapsedMilliseconds
             if ($rem -le 0 -or -not $socket.Poll($rem * 1000, [Net.Sockets.SelectMode]::SelectWrite)) {
                 return $false
             }
@@ -138,7 +146,7 @@ function Invoke-NativeSessionEnd {
         $buffer = [byte[]]::new(4096)
         $complete = $false
         while ($response.Length -lt 65536 -and -not $complete) {
-            $rem = $ioBudgetMs - [int]$timer.ElapsedMilliseconds
+            $rem = $ipcDeadlineMs - [int]$HookTimer.ElapsedMilliseconds
             if ($rem -le 0 -or -not $socket.Poll($rem * 1000, [Net.Sockets.SelectMode]::SelectRead)) {
                 return $false
             }
@@ -192,6 +200,7 @@ function Invoke-NativeSessionEnd {
 }
 
 try {
+    $hookTimer = [Diagnostics.Stopwatch]::StartNew()
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $OutputEncoding = $utf8
     [Console]::OutputEncoding = $utf8
@@ -203,7 +212,7 @@ try {
     if (-not (Test-ManagedWorktreesSession -Raw $payload)) { exit 0 }
     $runtimeRoot = Get-ManagedWorktreesRuntimeRoot
     if (-not $env:COPILOT_EXTENSIONS_CONTEXT -and
-        (Invoke-NativeSessionEnd -RuntimeRoot $runtimeRoot -RawPayload $payload -Utf8 $utf8)) {
+        (Invoke-NativeSessionEnd -RuntimeRoot $runtimeRoot -RawPayload $payload -Utf8 $utf8 -HookTimer $hookTimer)) {
         exit 0
     }
     if ($env:COPILOT_EXTENSIONS_CONTEXT) {

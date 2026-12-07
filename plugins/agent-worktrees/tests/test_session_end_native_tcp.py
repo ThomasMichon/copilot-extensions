@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,22 @@ def _base_env(home: Path, repo: Path, *, extra: dict[str, str] | None = None) ->
     return env
 
 
+def _copy_payload_with_canary_resolver(tmp_path: Path) -> tuple[Path, Path]:
+    """Copy deregister-session scripts with an instrumented resolve-runtime.ps1 canary."""
+    scripts_copy = tmp_path / "payload-canary" / "scripts"
+    scripts_copy.mkdir(parents=True)
+    for name in ("deregister-session.ps1", "managed-session.ps1"):
+        shutil.copy2(SCRIPTS / name, scripts_copy / name)
+    resolver_marker = tmp_path / "resolver-invoked"
+    escaped = str(resolver_marker).replace("'", "''")
+    (scripts_copy / "resolve-runtime.ps1").write_text(
+        f"[IO.File]::WriteAllText('{escaped}', 'invoked')\n"
+        "throw 'legacy fallback resolver must not run'\n",
+        encoding="utf-8",
+    )
+    return scripts_copy / "deregister-session.ps1", resolver_marker
+
+
 def test_managed_session_runtime_root_avoids_powershell_management_cmdlets() -> None:
     text = (SCRIPTS / "managed-session.ps1").read_text(encoding="utf-8")
     start = text.index("function Get-ManagedWorktreesRuntimeRoot")
@@ -157,7 +174,8 @@ def test_deregister_session_sends_direct_tcp_without_spawning_python(
     if not shell:
         pytest.skip(f"{shell_name} unavailable")
     home, repo, event = _prepare_managed_fixture(tmp_path)
-    # Place a canary python.cmd ahead on PATH; the TCP fast-path must never invoke it.
+    script_path, resolver_marker = _copy_payload_with_canary_resolver(tmp_path)
+    # Also place a canary python.cmd ahead on PATH; neither resolver nor Python may run.
     shims = tmp_path / "shims"
     shims.mkdir()
     marker = shims / "python-invoked"
@@ -191,9 +209,8 @@ def test_deregister_session_sends_direct_tcp_without_spawning_python(
                 "AGENT_WORKTREES_BIND_WORKTREE_ID": "wt-1",
             },
         )
-        script_path = str(SCRIPTS / "deregister-session.ps1")
         proc = subprocess.run(
-            [shell, "-NoProfile", "-NonInteractive", "-File", script_path],
+            [shell, "-NoProfile", "-NonInteractive", "-File", str(script_path)],
             input=json.dumps(event),
             capture_output=True,
             text=True,
@@ -207,6 +224,7 @@ def test_deregister_session_sends_direct_tcp_without_spawning_python(
         thread.join(timeout=5)
 
     assert proc.returncode == 0, proc.stderr
+    assert not resolver_marker.exists(), "deregister-session.ps1 entered resolve-runtime.ps1"
     assert not marker.exists(), "deregister-session.ps1 invoked Python despite reachable resident"
     assert "[agent-worktrees] stub-end-note" in proc.stderr
     assert len(seen) == 1
@@ -237,6 +255,7 @@ def test_deregister_session_refuses_unqualified_lock_without_python_fallback(
     if not shell:
         pytest.skip("PowerShell unavailable")
     home, repo, event = _prepare_managed_fixture(tmp_path)
+    script_path, resolver_marker = _copy_payload_with_canary_resolver(tmp_path)
     shims = tmp_path / "shims"
     shims.mkdir()
     marker = shims / "python-invoked"
@@ -257,9 +276,8 @@ def test_deregister_session_refuses_unqualified_lock_without_python_fallback(
         repo,
         extra={"PATH": str(shims) + os.pathsep + os.environ.get("PATH", "")},
     )
-    script_path = str(SCRIPTS / "deregister-session.ps1")
     proc = subprocess.run(
-        [shell[0], "-NoProfile", "-NonInteractive", "-File", script_path],
+        [shell[0], "-NoProfile", "-NonInteractive", "-File", str(script_path)],
         input=json.dumps(event),
         capture_output=True,
         text=True,
@@ -269,6 +287,7 @@ def test_deregister_session_refuses_unqualified_lock_without_python_fallback(
         creationflags=NO_WINDOW,
     )
     assert proc.returncode == 0
+    assert not resolver_marker.exists()
     assert not marker.exists()
     assert "Resident native sessionEnd is unqualified here." in proc.stderr
 
@@ -400,6 +419,7 @@ def test_deregister_session_refuses_unqualified_reply_without_python_fallback(
     if not shell:
         pytest.skip("PowerShell unavailable")
     home, repo, event = _prepare_managed_fixture(tmp_path)
+    script_path, resolver_marker = _copy_payload_with_canary_resolver(tmp_path)
     shims = tmp_path / "shims"
     shims.mkdir()
     marker = shims / "python-invoked"
@@ -419,12 +439,11 @@ def test_deregister_session_refuses_unqualified_reply_without_python_fallback(
             }),
             encoding="utf-8",
         )
-        script_path = str(SCRIPTS / "deregister-session.ps1")
         env = _base_env(
             home, repo, extra={"PATH": str(shims) + os.pathsep + os.environ.get("PATH", "")},
         )
         proc = subprocess.run(
-            [shell[0], "-NoProfile", "-NonInteractive", "-File", script_path],
+            [shell[0], "-NoProfile", "-NonInteractive", "-File", str(script_path)],
             input=json.dumps(event),
             capture_output=True,
             text=True,
@@ -439,6 +458,81 @@ def test_deregister_session_refuses_unqualified_reply_without_python_fallback(
 
     assert proc.returncode == 0
     assert len(seen) == 1
+    assert not resolver_marker.exists()
     assert not marker.exists()
     assert "Resident native sessionEnd is unqualified here." in proc.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell sessionEnd fast-path test")
+def test_deregister_session_bounds_stalled_resident_and_falls_back(tmp_path: Path) -> None:
+    shell = _powershell_executables()
+    if not shell:
+        pytest.skip("PowerShell unavailable")
+    home, repo, event = _prepare_managed_fixture(tmp_path)
+    scripts_copy = tmp_path / "payload-stalled" / "scripts"
+    scripts_copy.mkdir(parents=True)
+    for name in ("deregister-session.ps1", "managed-session.ps1"):
+        shutil.copy2(SCRIPTS / name, scripts_copy / name)
+    (scripts_copy / "resolve-runtime.ps1").write_text(
+        f"$AwPy = '{os.path.abspath(shutil.which('python') or '')}'\n",
+        encoding="utf-8",
+    )
+    fallback_marker = tmp_path / "fallback-stalled.json"
+    (scripts_copy / "hook_client.py").write_text(
+        "import json, pathlib, sys\n"
+        f"pathlib.Path(r'{fallback_marker}').write_text("
+        "json.dumps({'arg': sys.argv[1]}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    release = threading.Event()
+    accepted = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(10.0)
+    port = int(srv.getsockname()[1])
+
+    def _stall() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                accepted.set()
+                release.wait(10.0)
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=_stall, daemon=True)
+    thread.start()
+    try:
+        (home / ".agent-worktrees" / "status-monitor.lock").write_text(
+            json.dumps({
+                "hook_transport": "tcp",
+                "hook_endpoint": f"127.0.0.1:{port}",
+                "hook_token": "tok-stall",
+                "hook_capabilities": ["session-end-source-v1"],
+            }),
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        dereg_copy = str(scripts_copy / "deregister-session.ps1")
+        proc = subprocess.run(
+            [shell[0], "-NoProfile", "-NonInteractive", "-File", dereg_copy],
+            input=json.dumps(event),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            env=_base_env(home, repo),
+            creationflags=NO_WINDOW,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        srv.close()
+        thread.join(timeout=5)
+
+    assert proc.returncode == 0, proc.stderr
+    assert accepted.is_set()
+    assert fallback_marker.is_file()
+    assert elapsed < 5.0, f"stalled resident held sessionEnd for {elapsed:.2f}s"
 
