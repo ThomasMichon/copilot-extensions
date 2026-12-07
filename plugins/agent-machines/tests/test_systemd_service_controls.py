@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import pytest
@@ -117,7 +117,10 @@ def matches(
 
 
 @pytest.mark.parametrize(("kind", "tasks"), [("self", self_update_tasks), ("fleet", fleet_update_tasks)])
-def test_current_and_every_historical_command_helper(kind: str, tasks: ModuleType) -> None:
+def test_current_and_every_historical_command_helper(
+    kind: str, tasks: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="linux"))
     for tier in tasks.TIER_SPECS:
         machine = 'quoted "node" \\path' if kind == "self" else None
         current = tuple(
