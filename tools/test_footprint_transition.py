@@ -1,8 +1,10 @@
 """Footprint transition matrix (T2): retirement, overlap and duplicate-daemon logic with fakes."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,6 +14,7 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
 
 import footprint_conformance as conformance  # noqa: E402
+import footprint_conformance_guard as guard  # noqa: E402
 import footprint_transition as transition  # noqa: E402
 
 conformance.bootstrap_paths()
@@ -31,12 +34,12 @@ def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, name: str = "ag
     run.applications = run.plans["A"]
     run.kinds = {name: kind}
     run.pids, run.seen, run.evidence = {}, set(), {}
-    run.subscribers = conformance.ExitStack()
+    run.subscribers = ExitStack()
     run.own = set()
-    run.installs = []
+    installs: list[tuple[bool, str]] = []
 
     def install(*, stage: bool, applications: Any = None) -> None:
-        run.installs.append((stage, (applications or run.applications)[0].version))
+        installs.append((stage, (applications or run.applications)[0].version))
         if not stage:
             (root / "current-version").write_text((applications or run.applications)[0].version)
 
@@ -51,7 +54,7 @@ def test_move_proves_the_outgoing_service_retires(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(run, "_current_pids", lambda app: live[app.name], raising=False)
     monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: [])
     alive = {11}
-    monkeypatch.setattr(transition.guard, "pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: pid in alive)
 
     def install(*, stage: bool, applications: Any = None) -> None:
         if not stage:
@@ -79,7 +82,7 @@ def test_move_fails_when_the_outgoing_service_keeps_running(
     live = {"agent-dispatch-service": {11}}
     monkeypatch.setattr(run, "_current_pids", lambda app: live[app.name], raising=False)
     monkeypatch.setattr(conformance, "fixture_endpoints", lambda *args: [])
-    monkeypatch.setattr(transition.guard, "pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: pid in alive)
     original = run._install
 
     def install(*, stage: bool, applications: Any = None) -> None:
@@ -123,7 +126,7 @@ def test_overlap_is_refused_when_the_first_transition_already_finished(
     run = _harness(tmp_path, monkeypatch, name="worktree-manager")
     monkeypatch.setattr(run, "_live", lambda: {"worktree-manager": {11}}, raising=False)
     monkeypatch.setattr(run, "_remaining", lambda cap=None: 5.0, raising=False)
-    monkeypatch.setattr(transition.guard, "pid_alive", lambda pid: False)
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: False)
     from worktree_manager import mux_daemon_cutover as cutover
 
     monkeypatch.setattr(cutover, "routed_endpoint", lambda root: SimpleNamespace(pid=22, version="2.0"))
@@ -141,7 +144,7 @@ def test_overlap_is_refused_when_the_first_transition_already_finished(
         def join(self, timeout: float | None = None) -> None:
             pass
 
-    monkeypatch.setattr(transition.threading, "Thread", Finished)
+    monkeypatch.setattr(threading, "Thread", Finished)
 
     with pytest.raises(conformance.StepRefused, match="overlap not achieved"):
         run.overlap()
@@ -150,7 +153,7 @@ def test_overlap_is_refused_when_the_first_transition_already_finished(
 def test_a_duplicate_manager_daemon_fails_with_every_pid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run = _harness(tmp_path, monkeypatch, name="worktree-manager")
     monkeypatch.setattr(run, "_manager_daemons", lambda: {22: "new", 11: "legacy"}, raising=False)
-    monkeypatch.setattr(transition.guard, "wait_until", lambda check, **_: check())
+    monkeypatch.setattr(guard, "wait_until", lambda check, **_: check())
 
     with pytest.raises(AssertionError, match=r"daemons \[11, 22\], expected only 22 \(duplicate daemon\)"):
         run._single_daemon(22, "legacy -> new")
@@ -177,7 +180,7 @@ def test_held_subscriber_tolerates_release_only_after_its_daemon_exits(
     monkeypatch.setattr(client, "release", release)
     endpoint = SimpleNamespace(client_host="127.0.0.1", port=1, pid=7)
     alive = {7}
-    monkeypatch.setattr(transition.guard, "pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(guard, "pid_alive", lambda pid: pid in alive)
 
     monkeypatch.setattr(transition, "RETIRE_SECONDS", 0.1)
     with pytest.raises(RuntimeError, match="while it was alive"), transition.held_subscriber(endpoint, tmp_path):
@@ -191,7 +194,11 @@ def test_previous_main_is_the_last_release_that_changed_the_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[str, ...]] = []
-    monkeypatch.setattr(transition, "git", lambda cwd, *args, **_: calls.append(args) or "a" * 40)
+    def git(cwd: Path, *args: str, **_: Any) -> str:
+        calls.append(args)
+        return "a" * 40
+
+    monkeypatch.setattr(transition, "git", git)
 
     assert transition.previous_main(tmp_path, "b" * 40, "budget-guidance") == "a" * 40
     assert calls == [("rev-list", "--first-parent", "-n", "1", "b" * 40 + "^", "--",

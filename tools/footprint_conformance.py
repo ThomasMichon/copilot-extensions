@@ -51,9 +51,9 @@ ACTIVE_PROFILE_NOISE = (
     "copilot-extensions/worktrees/*", "copilot-extensions/logs/*",
     "copilot-extensions/workspace-creation.sqlite3*", "copilot-extensions/update*",
     "daemon-registry/*",
-    # Windows maintains its own tasks (for example OneSettings cache refreshes).
-    "scheduled-tasks/\\Microsoft\\Windows\\*",
 )
+# Windows maintains its own tasks on every host (OneSettings, SoftwareProtectionPlatform, ...).
+OS_NOISE = ("scheduled-tasks/\\Microsoft\\Windows\\*",)
 PASSED, FAILED, SKIPPED, NOT_APPLICABLE, REFUSED = (
     "passed", "failed", "skipped", "not-applicable", "refused",
 )
@@ -736,7 +736,7 @@ class Conformance:
     def isolation_guard(self) -> str:
         if not self.isolation.before:
             raise NotApplicable("no real-profile baseline")
-        allow = [*self.args.guard_allow, *(ACTIVE_PROFILE_NOISE if self.args.tolerate_active_profile else ())]
+        allow = [*OS_NOISE, *self.args.guard_allow, *(ACTIVE_PROFILE_NOISE if self.args.tolerate_active_profile else ())]
         self.guard_result = self.isolation.finish(
             allow=allow, isolation_root=self.work, read_file=guard.file_reader(self.profile),
         )

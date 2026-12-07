@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import sys
@@ -38,7 +38,6 @@ from typing import Any
 
 import footprint_conformance as base
 from footprint_conformance import (
-    REPO,
     NotApplicable,
     Routing,
     ROUTING,
@@ -49,6 +48,7 @@ from footprint_conformance import (
     run_command,
 )
 import footprint_conformance_guard as guard
+from footprint_conformance_roster import REPO
 from footprint_conformance_producer import git
 
 CASES = ("update", "overlap", "legacy")
@@ -140,6 +140,7 @@ class Transition(base.Conformance):
     def execute(self) -> dict[str, Any]:
         started = time.monotonic()
         step = self.recorder.run
+        middle: tuple[tuple[str, Callable[[], str]], ...]
         if self.case == "legacy":
             middle = (("legacy-start", self.legacy_start), ("legacy-to-new", self.legacy_to_new),
                       ("new-to-legacy", self.new_to_legacy))
@@ -222,7 +223,9 @@ class Transition(base.Conformance):
             return f"new={note}; legacy root {self.legacy_root}"
         if self.case == "overlap" and not ROUTING.get(self.apps[0], Routing()).manager:
             raise ValueError("the overlap case covers the resident Manager only (--app worktree-manager)")
-        footprint, _kept = select_footprint(self.sources["B"], self.apps, self.work / "footprint-selected-b")
+        source_b = self.sources["B"]
+        assert source_b is not None
+        footprint, _kept = select_footprint(source_b, self.apps, self.work / "footprint-selected-b")
         self.plans["B"] = plan(footprint, self.home / ".copilot-extensions" / "apps", selected=tuple(self.apps))
         same = [a.name for a, b in zip(self.plans["A"], self.plans["B"]) if a.version == b.version]
         if same:
@@ -395,7 +398,7 @@ class Transition(base.Conformance):
 
         def single() -> bool:
             state["daemons"] = sorted(self._manager_daemons())
-            return state["daemons"] == [endpoint.pid]
+            return bool(state["daemons"] == [endpoint.pid])
 
         converged = guard.wait_until(single, timeout=RETIRE_SECONDS, interval=2)
         self.pids[app.name] = {endpoint.pid}
@@ -456,7 +459,7 @@ class Transition(base.Conformance):
     def legacy_start(self) -> str:
         from agent_procutil.daemon_instances import daemon_test_lifecycle
 
-        self.lifecycle = base.ExitStack()
+        self.lifecycle = ExitStack()
         lease = self.lifecycle.enter_context(daemon_test_lifecycle(
             owner="footprint-transition", registry_root=self.fixture / "daemon-instances",
             deadline=self.deadline, cleanup_results=self.cleanup,

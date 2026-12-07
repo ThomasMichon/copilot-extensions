@@ -70,13 +70,13 @@ def test_isolation_guard_fails_untolerated_and_run_attributed_changes(tmp_path: 
     assert [change.label for change in result.tolerated] == ["copilot-extensions/logs/session.log"]
 
 
-def test_active_profile_noise_tolerates_only_unattributed_os_owned_tasks(tmp_path: Path) -> None:
+def test_os_noise_tolerates_only_unattributed_os_owned_tasks(tmp_path: Path) -> None:
     root = tmp_path / "run"
     os_task = guard.Change("scheduled-tasks", "\\Microsoft\\Windows\\Flighting\\OneSettings\\RefreshCache", "changed", "")
     named = guard.Change("scheduled-tasks", "\\Microsoft\\Windows\\Other", "changed", f"<Command>{root}</Command>")
     ours = guard.Change("scheduled-tasks", "\\worktree-manager", "added", "")
 
-    result = guard.evaluate([os_task, named, ours], allow=conformance.ACTIVE_PROFILE_NOISE, isolation_root=root)
+    result = guard.evaluate([os_task, named, ours], allow=conformance.OS_NOISE, isolation_root=root)
 
     assert result.tolerated == [os_task] and result.violations == [named, ours]
 

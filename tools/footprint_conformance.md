@@ -172,8 +172,8 @@ python tools/footprint_conformance.py select --changed-paths-file changed.txt
   it short: version slots become process working directories, and `plan`
   fails when a slot path exceeds the 258-character `CreateProcess` limit.
 - `--tolerate-active-profile` ignores ordinary activity from other sessions on
-  a developer profile (worktree state, logs, update state, daemon registries,
-  Windows' own `\Microsoft\Windows\` scheduled tasks).
+  a developer profile (worktree state, logs, update state, daemon registries).
+  Windows' own `\Microsoft\Windows\` scheduled tasks are always tolerated.
   Such changes still fail the run if they name its work root. Add narrower
   exceptions with `--guard-allow <glob>`.
 - `--cold-cache` uses a private uv cache, `--timeout` bounds the whole run
