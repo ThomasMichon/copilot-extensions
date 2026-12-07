@@ -90,7 +90,15 @@ def checkout(tree: Path, work: Path, seeds: Seeds) -> Path:
     return clone
 
 
-def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) -> list[str]:
+def supports_toolchain_source(clone: Path) -> bool:
+    """Whether the cloned producer accepts ``--toolchain-source`` (older promoted sources do not)."""
+    producer = clone / "tools" / "bootstrap_manager_release.py"
+    return producer.is_file() and '"--toolchain-source"' in producer.read_text(encoding="utf-8")
+
+
+def produce_prerequisites(
+    work: Path, environ: Mapping[str, str], *, cwd: Path, toolchain_source: str = "governed",
+) -> list[str]:
     """Environment the promotion producer refuses without, found before it spends the budget."""
     from agent_procutil import python_cache_permissions
     from governed_feed_trust import _validated_trusted_index_url
@@ -102,6 +110,8 @@ def produce_prerequisites(work: Path, environ: Mapping[str, str], *, cwd: Path) 
     except (OSError, ValueError) as error:
         missing.append(f"work root or an ancestor is not privately owned ({error}); "
                        "use a --work-root under the current user's profile")
+    if toolchain_source != "governed":
+        return missing
     previous = os.getcwd()
     os.chdir(cwd)  # uv's project configuration is discovered from the producer's cwd
     try:
@@ -180,7 +190,7 @@ def producer_environment(
 
 def produce(
     clone: Path, work: Path, components: Sequence[str], seeds: Seeds, *,
-    deadline: float, cold_cache: bool, environ: Mapping[str, str],
+    deadline: float, cold_cache: bool, environ: Mapping[str, str], toolchain_source: str = "governed",
 ) -> Path:
     """Compose the frozen candidate through the promotion producer, from the private clone."""
     from agent_procutil.owned_process import run_owned
@@ -194,6 +204,8 @@ def produce(
     ]
     if seeds.published:
         argv.append("--published-applications")
+    if toolchain_source != "governed":
+        argv.extend(["--toolchain-source", toolchain_source])
     result = run_owned(
         argv, timeout=max(1.0, deadline - time.monotonic()), cwd=str(clone), env=env, errors="replace",
     )

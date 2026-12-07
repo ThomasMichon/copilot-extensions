@@ -172,6 +172,66 @@ def test_host_flag_requires_its_component(
     assert not (tmp_path / "output").exists()
 
 
+@pytest.mark.parametrize(("runner", "frozen", "message"), [
+    ("self-hosted", True, "only for GitHub-hosted runners"),
+    (None, True, "only for GitHub-hosted runners"),
+    ("github-hosted", False, "--toolchain-source requires a component roster and --frozen-seeds"),
+])
+def test_public_toolchain_is_refused_off_hosted_runners_and_outside_frozen_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    runner: str | None, frozen: bool, message: str,
+) -> None:
+    import application_footprint
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    if runner is None:
+        monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
+    else:
+        monkeypatch.setenv("RUNNER_ENVIRONMENT", runner)
+    monkeypatch.setattr(release, "prepare_snapshot", lambda *_a, **_k: pytest.fail("refused first"))
+    monkeypatch.setattr(application_footprint, "prepare_frozen", lambda *_a, **_k: pytest.fail("refused first"))
+    with pytest.raises(SystemExit) as caught:
+        release.main([
+            "--checkout", str(tmp_path), "--commit", "a" * 40,
+            "--repository", "example/repository", "--output", str(tmp_path / "output"),
+            "--uv", str(tmp_path / "uv"), "--component", "worktree-manager",
+            *(["--frozen-seeds", "b" * 40, "c" * 40] if frozen else []),
+            "--toolchain-source", "seasoned-public",
+        ])
+    assert caught.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize(("flags", "policy"), [
+    ([], "governed"), (["--toolchain-source", "seasoned-public"], "seasoned-public"),
+])
+def test_frozen_preparation_builds_with_the_selected_toolchain_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    flags: list[str], policy: str,
+) -> None:
+    import application_footprint
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    seen: dict[str, Any] = {}
+
+    def prepare(*_args: Any, **options: Any) -> dict[str, str]:
+        seen.update(options)
+        return {"worktree-manager": str(tmp_path / "snapshot")}
+
+    monkeypatch.setattr(application_footprint, "prepare_frozen", prepare)
+    monkeypatch.setattr(application_footprint, "export_prepared", lambda *_a, **_k: "footprint")
+    assert release.main([
+        "--checkout", str(tmp_path), "--commit", "a" * 40,
+        "--repository", "example/repository", "--output", str(tmp_path / "output"),
+        "--uv", str(tmp_path / "uv"), "--deadline", str(time.monotonic() + 60),
+        "--component", "worktree-manager", "--frozen-seeds", "b" * 40, "c" * 40, *flags,
+    ]) == 0
+    assert seen["source_policy"] == policy
+    assert capsys.readouterr().out.strip() == "footprint"
+
+
 @pytest.mark.parametrize("binary", [False, True])
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
 @pytest.mark.parametrize("warning", [

@@ -366,10 +366,12 @@ def frozen_repo(tmp_path: Path) -> tuple[Path, str, str]:
     return repository, dev, commit
 
 
-@pytest.mark.parametrize("parent_components", [False, True])
+@pytest.mark.parametrize(("parent_components", "policy"), [
+    (False, "governed"), (True, "seasoned-public"),
+])
 def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen_repo: tuple[Path, str, str],
-    parent_components: bool,
+    parent_components: bool, policy: str,
 ) -> None:
     import local_install_source as preparation
     import prepare_runtime_source as source
@@ -392,7 +394,7 @@ def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
         assert built == output / "inputs" and record["source_commit"] == commit
         assert options == {
             "projects": ("standalone:worktree-manager",), "uv": "fixture-uv",
-            "deadline": deadline, "retain_toolchain": True,
+            "deadline": deadline, "retain_toolchain": True, "source_policy": policy,
         }
         seen.append("build")
         yield record, "toolchain"
@@ -415,6 +417,7 @@ def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
         selected_output = tmp_path / "intermediate" / ".." / output.name
     result = footprint.prepare_frozen(
         repository, commit, dev, dev, selected_output, uv="fixture-uv", deadline=deadline,
+        **({} if policy == "governed" else {"source_policy": policy}),
     )
     assert result == {"worktree-manager": str(output / "snapshot")}
     assert seen == ["compose", "build", "profile", "settled"]

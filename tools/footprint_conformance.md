@@ -36,7 +36,8 @@ runs independently: its own `run` process, work root, fixture profile and
 `--timeout 1800` deadline, its own receipt and console log. One failing
 application does not stop the rest of the shard; the job exits with the worst
 verdict (failed over incomplete over passed), except that a hosted runner's
-missing governed feed is neutral (see "Hosted-runner prerequisites").
+missing governed feed for a Main source that predates the public-runner
+toolchain option is neutral (see "Hosted-runner prerequisites").
 
 In Main mode the harness driver comes from the checked-out workflow commit,
 while the composed bytes come from the single source commit recorded by every
@@ -189,16 +190,30 @@ The harness checks both before composing and refuses the step (`produce
 skipped: environment prerequisites missing`, verdict incomplete, exit `2`)
 when either is missing, instead of failing deep inside the producer:
 
-- **A governed package feed.** The producer resolves only from a non-public
-  HTTPS default index and refuses public PyPI by design. GitHub-hosted runners
-  have no such feed and the workflow admits no feed secret, so there
-  `produce` is refused. When that is the only thing that stopped an
-  application (`feed-gap --receipt <receipt>` exits `0`) and the runner is
-  GitHub-hosted, the workflow records it as neutral with the notice
-  `incomplete: no governed feed on hosted runner` instead of failing the
-  job; every other incomplete or failed verdict still fails it. The CLI
-  itself still exits `2`. `--footprint` with an already prepared footprint
-  needs no feed.
+- **A build-toolchain source.** By default the producer resolves its build
+  toolchain only from a non-public HTTPS governed default index and refuses
+  public PyPI by design; the harness checks for that feed first. GitHub-hosted
+  runners have no such feed and the workflow admits no feed secret, so there
+  the workflow passes `--toolchain-source seasoned-public`: the producer then
+  resolves its build toolchain from public PyPI releases at least 7 days old
+  (`tools/public_toolchain_source.py`), the same sanctioned policy the
+  promotion pipeline's frozen candidate uses on public runners, and never
+  falls back to a feed. Third-party runtime dependencies of the composed
+  applications resolve the same seasoned way, from public PyPI, because the
+  runner configures no other default index. That option is honoured only on
+  a disposable GitHub-hosted runner (`GITHUB_ACTIONS=true` and
+  `RUNNER_ENVIRONMENT=github-hosted`): both the harness and
+  `bootstrap_manager_release.py` refuse it anywhere else, so a managed machine
+  stays governed and fails closed without its feed. Promoted Main sources that
+  predate the option keep the governed policy. When the missing governed feed
+  is then the only thing that stopped an application (`feed-gap --receipt
+  <receipt>` exits `0`) and the runner is GitHub-hosted, the workflow records
+  it as neutral with the notice `incomplete: no governed feed on hosted
+  runner` instead of failing the job; every other incomplete or failed verdict
+  still fails it. The CLI itself still exits `2`. `--footprint` with an
+  already prepared footprint needs no feed. `local_install_source.py
+  --prepare-applications` keeps its governed-only refusal; the harness does
+  not use it.
 - **A privately owned work root.** Every ancestor of `--work-root` must be
   owned by the current user or the system and grant no write, delete or
   ownership rights to other principals. On Windows runners the workflow

@@ -701,6 +701,28 @@ def test_produce_prerequisites_name_a_missing_feed_and_a_shared_work_root(
     assert "not privately owned" in missing[0]
     assert "governed package feed" in missing[1]
 
+    # The public-runner toolchain needs no governed feed; the work root must still be private.
+    consulted.clear()
+    public = producer.produce_prerequisites(work, {}, cwd=clone, toolchain_source="seasoned-public")
+    assert len(public) == 1 and "not privately owned" in public[0]
+    assert consulted == []
+
+
+def test_public_toolchain_source_is_refused_off_github_hosted_runners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "self-hosted")
+    work = tmp_path / "work"
+
+    with pytest.raises(SystemExit, match="only for GitHub-hosted runners"):
+        conformance.main([
+            "run", "--app", "worktree-manager", "--work-root", str(work),
+            "--toolchain-source", "seasoned-public",
+        ])
+    assert not work.exists()
+    assert guard.github_hosted({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"})
+
 
 def test_preexisting_services_must_survive_with_their_identity(tmp_path: Path) -> None:
     before = {
@@ -796,11 +818,47 @@ def test_applications_are_discovered_from_the_resolved_source_not_the_working_tr
     monkeypatch.setattr(conformance, "produce", produce)
     run = SimpleNamespace(
         footprint=None, apps=["agent-x"], work=tmp_path / "work", deadline=0.0, real_env={},
-        args=SimpleNamespace(tree=str(tree), main=False, commit=None, cold_cache=False),
+        args=SimpleNamespace(tree=str(tree), main=False, commit=None, cold_cache=False, toolchain_source="governed"),
     )
 
     conformance.Conformance.produce(run)  # type: ignore[arg-type]
     assert produced == {"source": clone, "components": ["agent-x"]}
+
+
+@pytest.mark.parametrize(("supported", "expected"), [(True, "seasoned-public"), (False, "governed")])
+def test_public_toolchain_reaches_the_producer_only_when_its_source_supports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supported: bool, expected: str,
+) -> None:
+    clone = tmp_path / "work" / "src"
+    (clone / "tools").mkdir(parents=True)
+    option = '"--toolchain-source"' if supported else '"--published-applications"'
+    (clone / "tools" / "bootstrap_manager_release.py").write_text(
+        f"parser.add_argument({option})\n", encoding="utf-8",
+    )
+    (clone / "plugins" / "agent-x").mkdir(parents=True)
+    (clone / "plugins" / "agent-x" / "application-source.json").write_text(
+        json.dumps({"schema": roster.SOURCE_SCHEMA, "name": "agent-x"}), encoding="utf-8",
+    )
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(conformance, "resolve_seeds", lambda *args, **kwargs: producer.Seeds(
+        "c" * 40, "a" * 40, "b" * 40, "d" * 40, True,
+    ))
+    monkeypatch.setattr(conformance, "checkout", lambda *args: clone)
+    monkeypatch.setattr(conformance, "produce_prerequisites", lambda *args, toolchain_source, **kwargs: (
+        seen.update(prerequisites=toolchain_source) or []
+    ))
+    monkeypatch.setattr(conformance, "produce", lambda *args, toolchain_source, **kwargs: (
+        seen.update(producer=toolchain_source) or tmp_path / "footprint"
+    ))
+    run = SimpleNamespace(
+        footprint=None, apps=["agent-x"], work=tmp_path / "work", deadline=0.0, real_env={},
+        args=SimpleNamespace(tree=str(tmp_path), main=True, commit=None, cold_cache=False,
+                             toolchain_source="seasoned-public"),
+    )
+
+    detail = conformance.Conformance.produce(run)  # type: ignore[arg-type]
+    assert seen == {"prerequisites": expected, "producer": expected}
+    assert ("predates --toolchain-source" in detail) is not supported
 
 
 def test_fixture_endpoints_must_be_new_owned_and_off_global_ports() -> None:

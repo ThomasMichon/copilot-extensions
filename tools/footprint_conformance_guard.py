@@ -633,12 +633,14 @@ def private_endpoint_problems(
     return problems
 
 
+def github_hosted(environ: Mapping[str, str]) -> bool:
+    """A GitHub-hosted runner, discarded after the job."""
+    return environ.get("GITHUB_ACTIONS") == "true" and environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+
+
 def disposable_host(environ: Mapping[str, str], explicit: bool = False) -> bool:
     """An explicit operator flag, or a GitHub-hosted runner discarded after the job."""
-    return explicit or (
-        environ.get("GITHUB_ACTIONS") == "true"
-        and environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    )
+    return explicit or github_hosted(environ)
 
 
 def wait_until(predicate: Callable[[], bool], *, timeout: float, interval: float = 0.5) -> bool:

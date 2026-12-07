@@ -11,12 +11,15 @@
 # manual dispatch without `ref` run the full roster against Main's exact
 # promoted apps/ bytes; a dispatch with `ref` runs that candidate instead.
 #
-# Producing a footprint needs a non-public governed package feed (the
-# producer refuses public PyPI by design). Hosted runners have none, so an
-# application that stops only for that reason ends neutral there with the
-# notice "incomplete: no governed feed on hosted runner"; any other
-# incomplete or failed verdict stays red. See "Hosted-runner prerequisites"
-# in the doc above.
+# The producer's build toolchain comes from the governed package feed by
+# default and fails closed without it. GitHub-hosted runners have no such
+# feed, so here (and only here) the harness passes --toolchain-source
+# seasoned-public, the promotion pipeline's sanctioned public-runner policy;
+# both the harness and the producer refuse it anywhere else. Main sources
+# promoted before that option keep the governed policy, and an application
+# that then stops only for the missing feed ends neutral with the notice
+# "incomplete: no governed feed on hosted runner"; any other incomplete or
+# failed verdict stays red. See "Hosted-runner prerequisites" in the doc above.
 name: Footprint conformance
 
 on:
@@ -203,6 +206,10 @@ jobs:
           set +e -uf
           mode=(--commit "$(git rev-parse HEAD)")
           if [ "$MODE" = main ]; then mode=(--main); fi
+          # A disposable GitHub-hosted runner has no governed feed; it builds with the
+          # seasoned public toolchain instead (refused on any other host).
+          toolchain=()
+          if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then toolchain=(--toolchain-source seasoned-public); fi
           # The producer requires privately owned work-root ancestors; on Windows
           # runners that is the runner user's profile, not the shared temp drive.
           root="$RUNNER_TEMP/fc"
@@ -214,11 +221,12 @@ jobs:
           for app in $SHARD; do
             index=$((index + 1))
             # Each application gets its own short work root, process and profile.
-            python tools/footprint_conformance.py run --app "$app" "${mode[@]}" \
+            python tools/footprint_conformance.py run --app "$app" "${mode[@]}" "${toolchain[@]}" \
               --work-root "$root/$index" --receipt "$root/receipts/$app.json" \
               --timeout 1800 --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$root/console/$app.log"
             code=${PIPESTATUS[0]}
-            # Hosted runners have no governed feed by policy: that one gap is neutral, not red.
+            # A Main source that predates --toolchain-source still needs the governed feed
+            # hosted runners lack by policy: that one gap is neutral, not red.
             if [ "$code" -eq 2 ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] \
               && python tools/footprint_conformance.py feed-gap --receipt "$root/receipts/$app.json"; then
               echo "::notice title=$app::incomplete: no governed feed on hosted runner"
