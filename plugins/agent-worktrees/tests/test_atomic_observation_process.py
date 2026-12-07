@@ -369,3 +369,50 @@ def test_creation_refusal_with_uncertain_job_close_settles_through_owned_job(lau
     assert not any(isinstance(event, tuple) and event[0] == "create" for event in launch.calls)
     assert [error.try_settle() for _ in range(2)] == [True, True]
     assert launch.calls.count("zero-job") == 1 and error.job.closed
+
+
+class _EmptyJob:
+    closed = False
+
+    def try_terminate_and_confirm_empty(self) -> bool:
+        return True
+
+
+def _refused_spawn(monkeypatch: pytest.MonkeyPatch, root: Any) -> None:
+    from agent_procutil import _windows_caller_owned
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    def refused(*args: Any, **kwargs: Any) -> None:
+        raise OwnedCleanupError(root, _EmptyJob())
+
+    monkeypatch.setattr(_windows_caller_owned, "spawn", refused)
+
+
+def test_interrupted_attachment_keeps_returned_root_custody(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Root()
+    root.returncode = 0
+    _refused_spawn(monkeypatch, root)
+    attach = pt._ObservationProcess.attach
+    calls = []
+
+    def interrupted_attach(self: Any, native: Any, job: Any) -> None:
+        calls.append(native)
+        if len(calls) == 1:
+            raise KeyboardInterrupt("before the root was stored")
+        attach(self, native, job)
+
+    monkeypatch.setattr(pt._ObservationProcess, "attach", interrupted_attach)
+    with pytest.raises(pt.ObservationCleanupError) as captured:
+        pt._spawn_observation(["git"], cwd=None, env={}, deadline=1e20, command_deadline=1e20)
+    error = captured.value
+    assert error.process.native is None and not error.creation_refused
+    assert isinstance(error.operation_error, KeyboardInterrupt)
+    assert error.try_settle() is True
+    assert calls == [root, root] and error.process.native is root and root.closed
+
+
+def test_missing_root_without_refusal_evidence_never_settles() -> None:
+    facade = pt._ObservationProcess(["git"], command_deadline=1e20, cleanup_deadline=1e20)
+    error = pt.ObservationCleanupError("retained")
+    error.process, error.job, error._job_empty_confirmed = facade, None, True
+    assert [error.try_settle() for _ in range(2)] == [False, False]

@@ -183,6 +183,10 @@ def _spawn_observation(
             attachment_error = interrupted_attachment
         failure = ObservationCleanupError("atomic creation cleanup was not confirmed")
         failure.process, failure.job = process, error.job
+        # Explicit evidence about the native root procutil returned, kept apart
+        # from the facade so an interrupted attachment cannot hide it.
+        failure.creation_root = error.process
+        failure.creation_refused = error.process is None
         failure.cleanup_resources = error.cleanup_resources
         failure.operation_error = getattr(error, "operation_error", error.__cause__)
         cleanup_error = getattr(error, "cleanup_error", None)
@@ -218,6 +222,8 @@ class ObservationCleanupError(subprocess.SubprocessError):
     operation_error: BaseException | None
     cleanup_error: BaseException
     attachment_error: BaseException | None
+    creation_root: Any
+    creation_refused: bool
     observation_deadline: float
     observation_path: Any
     _job_empty_confirmed: bool
@@ -239,12 +245,20 @@ class ObservationCleanupError(subprocess.SubprocessError):
             # An interrupted close may already have released a reusable handle.
             return False
         if getattr(self.process, "native", True) is None:
-            # Creation was refused before procutil returned a native root, so the
-            # confirmed-empty owned Job is the only custody to settle.
-            if getattr(self.process, "readers", ()):
+            root = getattr(self, "creation_root", None)
+            if root is not None:
+                # Attachment was interrupted before it stored the returned root;
+                # resume that custody instead of releasing it.
+                self.process.attach(root, self.job)
+            elif getattr(self, "creation_refused", False):
+                # Creation was refused before procutil returned a native root, so
+                # the confirmed-empty owned Job is the only custody to settle.
+                if getattr(self.process, "readers", ()):
+                    return False
+                self._settled = True
+                return True
+            else:
                 return False
-            self._settled = True
-            return True
         try:
             if hasattr(self.process, "begin_cleanup"):
                 self.process.begin_cleanup()
