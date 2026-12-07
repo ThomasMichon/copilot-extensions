@@ -52,16 +52,106 @@ assert module.powershell_human_utf8_supported(pathlib.Path(sys.argv[2]))
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_human_output_declarations_bind_real_packaged_entrypoints() -> None:
+def test_real_packaged_entrypoints_declare_human_output_by_source_line() -> None:
     contract = sync_installer_engine.ier
     source = REPO / "libs" / "installer-engine" / contract.HUMAN_HELPER
     supports = _human_admission()
-    for name in contract.human_output_adopters(REPO, contract.ADOPTERS):
+    adopters = contract.human_output_adopters(REPO, contract.ADOPTERS)
+    for name in adopters:
         script = contract.human_output_entrypoint(REPO / "plugins" / name)
         assert (script.parent / contract.HUMAN_HELPER).read_bytes() == source.read_bytes()
+        # Dev tracks no digest-bound declaration; materialization generates it.
+        assert not script.with_suffix(".human-output.json").exists(), name
         assert supports(script), name
-        declaration = json.loads(script.with_suffix(".human-output.json").read_text("utf-8"))
-        assert declaration == contract.human_output_declaration(script)
+        contract.human_output_declaration(script)
+    declared = sync_installer_engine.materializer.validate_human_output_sources(REPO)
+    assert declared == {(REPO / "plugins" / name).resolve() for name in adopters}
+
+
+def test_human_capability_source_prologue_matches_the_generator() -> None:
+    spec = importlib.util.spec_from_file_location("prologue_capability", HUMAN_CAPABILITY_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    contract = sync_installer_engine.ier
+    assert module.HUMAN_SOURCE_PROLOGUE == (
+        "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE
+    )
+
+
+@pytest.mark.parametrize("case", (
+    "source", "crlf", "no-helper", "loose-prologue", "two-lines", "stale-declaration",
+    "bound-declaration",
+))
+def test_human_capability_admits_only_exact_source_or_bound_declaration(
+    case: str, tmp_path: Path,
+) -> None:
+    contract = sync_installer_engine.ier
+    supports = _human_admission()
+    script = tmp_path / "install.ps1"
+    prologue = "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE
+    body = {
+        "loose-prologue": contract.HUMAN_PROLOGUE + "\n$ErrorActionPreference = 'Stop'\n",
+        "two-lines": prologue + "\n" + contract.HUMAN_SOURCE_LINE + "\n",
+    }.get(case, prologue + "\nWrite-Output 'ready'\n")
+    if case == "crlf":
+        body = body.replace("\n", "\r\n")
+    script.write_bytes(body.encode("utf-8"))
+    if case != "no-helper":
+        shutil.copyfile(
+            REPO / "libs" / "installer-engine" / contract.HUMAN_HELPER,
+            tmp_path / contract.HUMAN_HELPER,
+        )
+    if case == "bound-declaration":
+        script.with_suffix(".human-output.json").write_text(
+            contract.human_output_json(script), encoding="utf-8",
+        )
+    if case == "stale-declaration":
+        script.with_suffix(".human-output.json").write_text(
+            contract.human_output_json(script), encoding="utf-8",
+        )
+        script.write_bytes(body.encode("utf-8") + b"Write-Output 'changed'\n")
+    assert supports(script) is (case in {"source", "crlf", "bound-declaration"})
+
+
+def test_undeclared_source_line_is_declared_and_materialized(tmp_path: Path) -> None:
+    contract = sync_installer_engine.ier
+    materializer = sync_installer_engine.materializer
+    root = tmp_path / "repo"
+    engine = root / "libs" / "installer-engine"
+    engine.mkdir(parents=True)
+    shutil.copyfile(REPO / "libs/installer-engine" / contract.HUMAN_HELPER, engine / contract.HUMAN_HELPER)
+    sourcing, plain, malformed = (
+        root / "plugins" / name for name in ("agent-bridge", "agent-ssh", "agent-vault")
+    )
+    prologue = "$ErrorActionPreference = 'Stop'\n\n" + contract.HUMAN_PROLOGUE + "\n"
+    for consumer, text in (
+        (sourcing, prologue),
+        (plain, "$ErrorActionPreference = 'Stop'\n"),
+        (malformed, contract.HUMAN_SOURCE_LINE + "\n"),
+    ):
+        (consumer / "scripts").mkdir(parents=True)
+        (consumer / "scripts/install.ps1").write_text(text, encoding="utf-8")
+    assert materializer.validate_human_output_sources(
+        root, consumers=(sourcing, plain),
+    ) == {sourcing.resolve()}
+    with pytest.raises(ValueError, match="conflicting native human-output assets"):
+        materializer.validate_human_output_sources(root, consumers=(malformed,))
+    dest = tmp_path / "dest"
+    for consumer in (sourcing, plain):
+        shutil.copytree(consumer, dest / "plugins" / consumer.name)
+    materializer.materialize_human_output_declarations(
+        dest, canonical_root=root, human_sources=frozenset({sourcing.resolve()}),
+    )
+    scripts = dest / "plugins" / sourcing.name / "scripts"
+    assert (scripts / contract.HUMAN_HELPER).read_bytes() == (
+        engine / contract.HUMAN_HELPER
+    ).read_bytes()
+    assert (scripts / "install.human-output.json").read_text(encoding="utf-8") == (
+        contract.human_output_json(scripts / "install.ps1")
+    )
+    assert not (dest / "plugins" / plain.name / "scripts/install.human-output.json").exists()
+    assert not (sourcing / "scripts/install.human-output.json").exists()
 
 
 @pytest.mark.parametrize("plugin", (
@@ -758,8 +848,11 @@ def test_same_root_invalid_human_source_fails_before_any_rewrite(
         "declaration": Path(entrypoint).with_suffix(".human-output.json").name,
         "initializer": "installer-human-output.ps1",
     }
-    for name in assets.values():
+    for name in (assets["entrypoint"], assets["initializer"]):
         shutil.copyfile(source / name, scripts / name)
+    (scripts / assets["declaration"]).write_text(
+        sync_installer_engine.ier.human_output_json(scripts / entrypoint), encoding="utf-8",
+    )
     canonical = root / "libs" / "installer-engine"
     canonical.mkdir(parents=True)
     shutil.copyfile(source / "installer-human-output.ps1", canonical / "installer-human-output.ps1")
@@ -1410,7 +1503,7 @@ def test_materialized_vault_copied_recognizer_preserves_foreign_commands(tmp_pat
     scripts = source_payload / "scripts"
     actual_scripts = REPO / "plugins/agent-vault/scripts"
     (source_payload / "plugin.json").write_bytes((actual_scripts.parent / "plugin.json").read_bytes())
-    for name in ("install.sh", "install.ps1", "install.human-output.json", "installer-human-output.ps1"):
+    for name in ("install.sh", "install.ps1", "installer-human-output.ps1"):
         (scripts / name).write_bytes((actual_scripts / name).read_bytes())
     if initial == "dev-copy":
         (scripts / "installer_engine_commands.py").write_bytes(

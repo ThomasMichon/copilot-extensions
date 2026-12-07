@@ -174,6 +174,8 @@ therefore receives current Installer assets before its caller can consume it;
 its reviewed library source, not a missing developer mirror, supplies the
 admitted preimage. This works with shared or separate source/candidate roots.
 
+On `dev`, an entrypoint whose strict prologue sources the initializer is
+declared by that line alone; materialization writes its bound declaration.
 Native human-output declarations bind the original entrypoint and initializer
 preimage, not equality with today's canonical initializer. An absent initializer
 retains its declared digest; an existing one must match that digest. Promotion

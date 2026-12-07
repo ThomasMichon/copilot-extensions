@@ -343,9 +343,12 @@ def verify(*, phase: str = "materialized") -> list[str]:
             declaration = script.with_suffix(".human-output.json")
             try:
                 if development:
-                    if problem := materializer.derived_path_problem(declaration, REPO, required=True):
+                    # Dev tracks no declaration; materialization writes the bound one.
+                    if problem := materializer.derived_path_problem(declaration, REPO, required=False):
                         raise ValueError(problem)
-                    materializer.validate_human_output_sources(REPO, consumers=(scripts.parent,))
+                    if scripts.parent.resolve() not in materializer.validate_human_output_sources(
+                            REPO, consumers=(scripts.parent,)):
+                        raise ValueError(f"{script}: human-output adopter does not source {ier.HUMAN_HELPER}")
                     continue
                 for path in (source, helper, script, declaration):
                     if uer._find_symlinked_ancestor(path, REPO.resolve()) is not None:
@@ -478,10 +481,7 @@ def sync() -> list[str]:
             if not helper.is_file() or helper.read_bytes() != source.read_bytes():
                 shutil.copyfile(source, helper)
                 written.append(helper.relative_to(REPO).as_posix())
-            expected = ier.human_output_json(script)
-            if not declaration.is_file() or declaration.read_text(encoding="utf-8") != expected:
-                declaration.write_text(expected, encoding="utf-8")
-                written.append(declaration.relative_to(REPO).as_posix())
+            # Materialization writes the declaration bound to the packaged bytes.
     for consumer in ier.python_adopter_dirs(REPO, plugins=PYTHON_ADOPTERS):
         for name in (*ier.PYTHON_FILES, *ier.SUPPORT_FILES):
             source = CANONICAL_DIR / name

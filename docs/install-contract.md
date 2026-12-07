@@ -4623,8 +4623,8 @@ invent that handoff or prune those attempts from root exit alone.
 
 These helpers are canonical in `libs/installer-engine/`; the initial adoption
 list in `tools/installer_engine_ref.py` is deliberately limited to Worktrees.
-`tools/sync-installer-engine.py` synchronizes helpers, the existing canonical
-redactor projection and native human-output declarations. This initial boundary
+`tools/sync-installer-engine.py` synchronizes helpers and the existing canonical
+redactor projection. This initial boundary
 does not assert complete coverage of legacy staging, every diagnostic producer,
 every standalone installer, or all interrupted-capture recovery paths.
 
@@ -4635,13 +4635,15 @@ ordinary standalone invocation does not load the helper and retains its
 existing output encoding. Requested missing helpers fail closed. The initializer
 changes only the producer's stdout/stderr text writers, preserving native
 command decoding and pipeline stdin encoding.
-`tools/sync-installer-engine.py` vendors this helper and generates
-`<entrypoint-stem>.human-output.json`, binding the declaration to both source files
-(for example, `install.human-output.json` or Containers' and MCP's
+`tools/sync-installer-engine.py` vendors this helper. On `dev`, the exact strict
+prologue that sources it is the declaration: no digest-bound file is tracked, so
+editing an installer never requires regenerating one. Materialization writes
+`<entrypoint-stem>.human-output.json`, binding the declaration to both shipped
+files (for example, `install.human-output.json` or Containers' and MCP's
 `init.human-output.json`). Standalone adopters declare their actual entrypoint;
 using the output initializer does not adopt the shared installer engine.
-Regenerate after changing either file. Release materialization validates all
-original declarations before any owner rewrites the tree, including when the
+Release materialization validates every sourcing entrypoint and any present
+declaration before any owner rewrites the tree, including when the
 source and destination are the same promotion scratch tree. It refreshes the
 entrypoint digests after all owning materializers finish (including the engine's
 own installer, which has no engine reference) and refuses conflicting helper
