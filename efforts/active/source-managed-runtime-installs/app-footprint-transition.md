@@ -673,8 +673,16 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    and a hash for each file, with every pair recorded in a journal under the
    suite root. Legacy files stay in place, unchanged.
 6. **Switch.** Write the selector `new`, run each app's full setup (global
-   launchers and services), and route both legacy launcher kinds to the new
-   root while the selector is `new`.
+   launchers and services) except the SSH carriers, and route both legacy
+   launcher kinds to the new root while the selector is `new`. The SSH
+   carriers (`agent-ssh` and `agent-ssh-service`) keep their legacy
+   installation, launchers and running service through apply, soak and
+   rollback: the managed receiver refuses to take over a native-relay
+   configuration (`native-relay-transfer-unsupported`), so activating the new
+   service would drop relay-backed connectivity. The selector records them as
+   a protected-connectivity exception that update and the launchers honor.
+   They move only through their own qualified non-disruptive path, validated
+   in both directions with a held SSH stream and a fresh connection.
 7. **Verify** each app's status and the session command catalog against the
    new roots, release maintenance and write a receipt.
 
@@ -686,8 +694,9 @@ apply and rollback, and the next entry into maintenance overwrites it.
 
 Rollback reverses steps 6 and 5: quiesce new services, copy changed durable
 state back by the journal (so work done during the soak is kept), restore the
-selector and legacy launchers, and restart legacy services. Removing the new
-roots is a separate cleanup after the soak.
+selector and legacy launchers, and restart legacy services. The SSH carriers
+never left legacy, so rollback leaves them running. Removing the new roots is
+a separate cleanup after the soak.
 
 Fleet _(agent-recommended)_: one machine at a time after the dogfood soak.
 Each machine reviews its own plan and migrates locally, reached over SSH,
@@ -698,6 +707,9 @@ update performs it.
 
 - [ ] Fix #15681: activation retires a running legacy Manager daemon.
 - [ ] Legacy global and payload launchers honor the selector.
+- [ ] The selector's protected-connectivity exception keeps the SSH carriers
+  on legacy; their own non-disruptive migration (held stream and fresh
+  connection, legacy->new and new->legacy, relay-backed included) follows.
 - [ ] `footprint migrate` with plan, apply, rollback, journal and the combined
   maintenance record, tested in isolated roots with a legacy->new->legacy
   state round trip that includes the agent-worktrees registries and project
