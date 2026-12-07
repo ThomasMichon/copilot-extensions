@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import importlib.util
 import json
 import os
@@ -77,24 +76,29 @@ def _legacy_entry_templates(root: Path) -> None:
     )
 
 
-def test_command_evidence_inputs_have_exact_unit_source_admission() -> None:
+def test_command_evidence_inputs_are_released_unit_sources() -> None:
+    import promotion_release_scope
+
     spec = importlib.util.spec_from_file_location(
         "_unit_evidence_inputs", ROOT / "libs/payload-invocation/command_evidence.py",
     )
     assert spec and spec.loader
     producer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(producer)
-    sources = json.loads((ROOT / "tools/promotion-unit-manifest.json").read_bytes())["sources"]
-    for package, library, names in producer.INPUTS:
-        for name in names:
-            relative = (Path("libs") / library / "src" / package / name).as_posix()
-            assert relative in sources, relative
-            assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == sources[relative]
-    for relative in (
+    scope = promotion_release_scope.load_scope(ROOT)
+    assert scope is not None
+    inputs = [
+        (Path("libs") / library / "src" / package / name).as_posix()
+        for package, library, names in producer.INPUTS for name in names
+    ]
+    inputs += [
         *producer.NATIVE_INPUTS.values(),
         "libs/process-telemetry/src/process_telemetry/command_errors_assets.py",
-    ):
-        assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == sources[relative]
+    ]
+    # The unit run's commit binds these bytes; each must ship with the release it qualifies.
+    for relative in inputs:
+        assert (ROOT / relative).is_file(), relative
+        assert scope.released(relative), relative
 
 
 def test_native_evidence_provider_matches_pinned_materialization(monkeypatch: pytest.MonkeyPatch) -> None:

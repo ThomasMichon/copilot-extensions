@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -24,15 +25,15 @@ import promotion_artifact_readiness as readiness
 import promote_release as promotion
 import promotion_python_artifacts as artifacts
 import publish_python_artifacts as publisher
-from test_promotion_python_artifacts import (
-    DEV, TREE, _git, _identity_fixture, _publish_fixture, _repo_fixture, _write_index,
-)
+import artifact_attestation
+from test_promotion_python_artifacts import DEV, TREE, _git, _publish_fixture, _write_index
+from test_promote_release import no_ambient_git_identity as _identity_fixture, repo as _repo_fixture
 
 repo = _repo_fixture
 no_ambient_git_identity = _identity_fixture
 
 
-def _pr_profile(jobs):
+def _pr_profile(jobs: dict[str, Any]) -> str:
     promote = jobs["promote"]
     publication = jobs["publish-python-artifacts"]
     early = promote["outputs"].get("pr_number") == "${{ steps.land.outputs.pr_number }}"
@@ -54,18 +55,18 @@ def _pr_profile(jobs):
     return "legacy"
 
 
-def _materializer_git(root, *args):
+def _materializer_git(root: Path, *args: str) -> bytes:
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     return subprocess.run(
         ["git", "--no-replace-objects", *args], cwd=root, env=env,
         capture_output=True, check=True, timeout=10,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     ).stdout
 
 
-def _materializer_controller(root):
-    workflow = yaml.safe_load((root / ".github/workflows/validate-and-promote.yml").read_text())
+def _materializer_controller(root: Path) -> dict[str, Any]:
+    workflow: dict[str, Any] = yaml.safe_load((root / ".github/workflows/validate-and-promote.yml").read_text())
     if not source_owned(workflow["jobs"]):
         workflow = yaml.safe_load(_materializer_git(
             root, "show", "refs/remotes/origin/main:.github/workflows/validate-and-promote.yml",
@@ -73,7 +74,7 @@ def _materializer_controller(root):
     return workflow
 
 
-def _materializer_source(root, destination):
+def _materializer_source(root: Path, destination: Path) -> Path:
     if not source_owned_controller(root):
         return root
     state = json.loads((root / ".github/release-pipeline-state.json").read_text())
@@ -90,7 +91,7 @@ def _materializer_source(root, destination):
 
 
 @pytest.fixture
-def generated_materializer_checkout(tmp_path):
+def generated_materializer_checkout(tmp_path: Path) -> Path:
     root = Path(__file__).resolve().parent.parent
     dev = (
         json.loads((root / ".github/release-pipeline-state.json").read_text())["last_promotion"]["dev_head"]
@@ -127,7 +128,7 @@ def generated_materializer_checkout(tmp_path):
     return generated
 
 
-def _assert_pinned_materializer(root, tmp_path, helper):
+def _assert_pinned_materializer(root: Path, tmp_path: Path, helper: str) -> Path | None:
     workflow = _materializer_controller(root)
     source = _materializer_source(root, tmp_path / "validated-dev")
     pin = workflow.get("env", {}).get("RELEASE_HELPERS_SHA")
@@ -173,14 +174,14 @@ print(json.dumps(report))
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", script, str(tools), str(source), str(destination)],
         cwd=tmp_path, capture_output=True, text=True, check=True, timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     report = json.loads(result.stdout)
     refusals = [line for line in report if line.startswith("SKIP")]
     if helper == "obsolete":
         assert any("agent-installation-context" in line and "editable = true" in line
                    for line in refusals), report
-        return
+        return None
     assert report and not refusals, f"pinned release helpers cannot materialize current source: {report}"
     context = destination / "libs/installation-context"
     assert (context / "installation_context.py").read_bytes() == (
@@ -194,11 +195,13 @@ print(json.dumps(report))
 
 
 @pytest.mark.parametrize("helper", ["workflow", "obsolete"])
-def test_native_pinned_materializer_expands_current_flat_sources(tmp_path, helper, monkeypatch):
-    selected = []
+def test_native_pinned_materializer_expands_current_flat_sources(
+    tmp_path: Path, helper: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected: list[str] = []
     read_git = _materializer_git
 
-    def observe(root, *arguments):
+    def observe(root: Path, *arguments: str) -> bytes:
         if arguments[0] == "show" and ":tools/" in arguments[1]:
             selected.append(arguments[1].split(":", 1)[0])
         return read_git(root, *arguments)
@@ -209,12 +212,13 @@ def test_native_pinned_materializer_expands_current_flat_sources(tmp_path, helpe
         assert selected and set(selected) == {"c2caa135dbb5c1d6bbacfee5c48f9b6a0c17d104"}
 
 
-def test_source_artifact_builder_accepts_actual_pinned_materializer_output(tmp_path):
+def test_source_artifact_builder_accepts_actual_pinned_materializer_output(tmp_path: Path) -> None:
     import build_python_artifacts as builder
 
     destination = _assert_pinned_materializer(
         Path(__file__).resolve().parent.parent, tmp_path, "workflow",
     )
+    assert destination is not None
     libraries = dict(builder.resolve_vendored_libs(destination))
     assert {"installation-context", "installer-readiness"} <= libraries.keys()
     assert all(
@@ -224,15 +228,15 @@ def test_source_artifact_builder_accepts_actual_pinned_materializer_output(tmp_p
 
 @pytest.mark.parametrize("helper", ["workflow", "obsolete"])
 def test_native_generated_checkout_replays_unmaterialized_dev(
-    tmp_path, generated_materializer_checkout, helper,
-):
+    tmp_path: Path, generated_materializer_checkout: Path, helper: str,
+) -> None:
     _assert_pinned_materializer(generated_materializer_checkout, tmp_path, helper)
 
 
 @pytest.mark.parametrize("dev", [None, "", "../outside", "f" * 40])
 def test_native_generated_checkout_requires_available_recorded_dev(
-    tmp_path, generated_materializer_checkout, dev,
-):
+    tmp_path: Path, generated_materializer_checkout: Path, dev: str | None,
+) -> None:
     state = generated_materializer_checkout / ".github/release-pipeline-state.json"
     state.write_text(json.dumps({"last_promotion": {"dev_head": dev}}))
     expected = subprocess.CalledProcessError if dev == "f" * 40 else AssertionError
@@ -242,20 +246,20 @@ def test_native_generated_checkout_requires_available_recorded_dev(
 
 
 class HostedRelease:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path) -> None:
         self.directory = directory
-        self.tag = None
-        self.target = None
-        self.release = None
-        self.assets = {}
-        self.calls = []
-        self.failure = None
+        self.tag: str | None = None
+        self.target: str | None = None
+        self.release: dict[str, Any] | None = None
+        self.assets: dict[str, dict[str, Any]] = {}
+        self.calls: list[tuple[list[str], dict[str, Any]]] = []
+        self.failure: str | None = None
 
-    def gh(self, argv, **kwargs):
+    def gh(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         self.calls.append((argv, kwargs))
         binary = kwargs.get("binary", False)
 
-        def result(payload="", code=0, error=""):
+        def result(payload: Any = "", code: int = 0, error: str = "") -> subprocess.CompletedProcess[Any]:
             if not binary and not isinstance(payload, str):
                 payload = json.dumps(payload)
             return subprocess.CompletedProcess(argv, code, payload, error)
@@ -314,22 +318,25 @@ class HostedRelease:
         raise AssertionError(argv)
 
     @property
-    def writes(self):
+    def writes(self) -> list[list[str]]:
         return [argv for argv, _ in self.calls if argv[0] == "release"]
 
 
+Hosted = tuple[Path, HostedRelease, dict[str, Any]]
+
+
 @pytest.fixture
-def hosted(tmp_path, monkeypatch):
+def hosted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Hosted:
     directory, _ = _publish_fixture(tmp_path, monkeypatch)
     server = HostedRelease(directory)
     monkeypatch.setattr(publisher, "_gh", server.gh)
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         repository="example/plugins", candidate_commit=TREE, dev_head=DEV, repo=tmp_path,
     )
     return directory, server, kwargs
 
 
-def test_prepare_uploads_signed_index_and_bundles_then_reads_every_byte_with_read_authority(hosted):
+def test_prepare_uploads_signed_index_and_bundles_then_reads_every_byte_with_read_authority(hosted: Hosted) -> None:
     directory, server, kwargs = hosted
     tag = readiness.prepare_artifacts(directory, **kwargs)
     assert tag == "python-artifacts-" + TREE
@@ -349,7 +356,7 @@ def test_prepare_uploads_signed_index_and_bundles_then_reads_every_byte_with_rea
     assert all(options["timeout"] == 120 for _, options in server.calls if "timeout" in options)
 
 
-def test_retry_batches_only_missing_assets_even_when_the_index_is_missing(hosted):
+def test_retry_batches_only_missing_assets_even_when_the_index_is_missing(hosted: Hosted) -> None:
     directory, server, kwargs = hosted
     readiness.prepare_artifacts(directory, **kwargs)
     del server.assets[artifacts.INDEX_NAME]
@@ -365,7 +372,7 @@ def test_retry_batches_only_missing_assets_even_when_the_index_is_missing(hosted
 @pytest.mark.parametrize("failure", [
     "permission", "create", "tag-race", "upload", "download", "download-digest",
 ])
-def test_premerge_fault_never_returns_a_readiness_receipt(hosted, failure):
+def test_premerge_fault_never_returns_a_readiness_receipt(hosted: Hosted, failure: str) -> None:
     directory, server, kwargs = hosted
     server.failure = failure
     with pytest.raises(artifacts.PromotionArtifactError):
@@ -386,14 +393,18 @@ def test_premerge_fault_never_returns_a_readiness_receipt(hosted, failure):
     "tag", "draft", "not-prerelease", "missing", "digest", "state", "asset-id", "extra",
     "bytes",
 ])
-def test_postmerge_readiness_check_is_read_only_and_rejects_conflicts(hosted, mutation):
+def test_postmerge_readiness_check_is_read_only_and_rejects_conflicts(
+    hosted: Hosted, mutation: str,
+) -> None:
     directory, server, kwargs = hosted
     readiness.prepare_artifacts(directory, **kwargs)
     if mutation == "tag":
         server.target = "d" * 40
     elif mutation == "draft":
+        assert server.release is not None
         server.release["draft"] = True
     elif mutation == "not-prerelease":
+        assert server.release is not None
         server.release["prerelease"] = False
     elif mutation == "missing":
         server.assets.pop(artifacts.INDEX_NAME)
@@ -413,7 +424,7 @@ def test_postmerge_readiness_check_is_read_only_and_rejects_conflicts(hosted, mu
     assert server.writes == writes
 
 
-def test_source_mismatch_refuses_before_any_release_request(hosted):
+def test_source_mismatch_refuses_before_any_release_request(hosted: Hosted) -> None:
     directory, server, kwargs = hosted
     (kwargs["repo"] / "plugins" / "demo" / "src" / "demo" / "__init__.py").write_bytes(b"changed")
     with pytest.raises(artifacts.PromotionArtifactError):
@@ -422,8 +433,8 @@ def test_source_mismatch_refuses_before_any_release_request(hosted):
 
 
 def test_cli_preparation_failure_is_nonzero_and_final_publication_never_repairs_readiness(
-    hosted, monkeypatch, capsys,
-):
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     directory, server, _ = hosted
     server.failure = "upload"
     args = [
@@ -439,7 +450,7 @@ def test_cli_preparation_failure_is_nonzero_and_final_publication_never_repairs_
     assert server.writes == writes
 
 
-def test_publish_cli_requires_a_nonempty_premerge_identity(hosted):
+def test_publish_cli_requires_a_nonempty_premerge_identity(hosted: Hosted) -> None:
     directory, server, _ = hosted
     with pytest.raises(SystemExit) as refused:
         publisher.main([
@@ -451,28 +462,31 @@ def test_publish_cli_requires_a_nonempty_premerge_identity(hosted):
     assert not server.calls
 
 
-def test_binary_read_uses_real_subprocess_bytes_and_read_token(monkeypatch):
+def test_binary_read_uses_real_subprocess_bytes_and_read_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GH_TOKEN", "synthetic-write")
     monkeypatch.setenv("ARTIFACT_VERIFY_TOKEN", "synthetic-read")
     run = subprocess.run
-    observed = {}
+    observed: dict[str, Any] = {}
 
-    def invoke(argv, **kwargs):
+    def invoke(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         observed.update(kwargs)
         return run(
             [sys.executable, "-c", "import sys;sys.stdout.buffer.write(bytes(range(256)))"],
             **kwargs,
         )
 
-    monkeypatch.setattr(publisher.subprocess, "run", invoke)
-    result = publisher._gh(["api", "synthetic"], verification=True, binary=True, timeout=10)
+    # publisher re-exports artifact_attestation's _gh and the shared subprocess module.
+    monkeypatch.setattr(subprocess, "run", invoke)
+    result = artifact_attestation._gh(["api", "synthetic"], verification=True, binary=True, timeout=10)
     assert result.stdout == bytes(range(256))
     assert observed["env"]["GH_TOKEN"] == "synthetic-read"
     assert "ARTIFACT_VERIFY_TOKEN" not in observed["env"]
     assert observed["text"] is False
 
 
-def test_native_git_candidate_and_nonancestor_squash_bind_the_same_ready_bytes(repo, monkeypatch):
+def test_native_git_candidate_and_nonancestor_squash_bind_the_same_ready_bytes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     with monkeypatch.context() as fixture_patches:
         directory, _ = _publish_fixture(repo, fixture_patches)
     main_before = _git(["rev-parse", "HEAD"], repo)
@@ -520,7 +534,7 @@ def test_native_git_candidate_and_nonancestor_squash_bind_the_same_ready_bytes(r
     assert server.writes == writes
 
 
-def test_workflow_readiness_precedes_pr_creation_and_pins_the_merge_head():
+def test_workflow_readiness_precedes_pr_creation_and_pins_the_merge_head() -> None:
     root = Path(__file__).resolve().parent.parent
     jobs = yaml.safe_load(
         (root / ".github" / "workflows" / "validate-and-promote.yml").read_text(),
@@ -594,7 +608,7 @@ def test_workflow_readiness_precedes_pr_creation_and_pins_the_merge_head():
     assert 'git fetch origin "$CANDIDATE_SHA"' in final["run"]
 
 
-def test_workflow_pr_profile_refuses_missing_or_ambiguous_ownership():
+def test_workflow_pr_profile_refuses_missing_or_ambiguous_ownership() -> None:
     import copy
 
     root = Path(__file__).resolve().parent.parent
@@ -623,8 +637,8 @@ def test_workflow_pr_profile_refuses_missing_or_ambiguous_ownership():
     ("opaque-first-result\nopaque-second-result", "multiple-refs"),
 ])
 def test_native_ready_step_refuses_moved_or_deleted_remote_before_publication(
-    tmp_path, remote, observed,
-):
+    tmp_path: Path, remote: str, observed: str,
+) -> None:
     bash = shutil.which("bash")
     git = shutil.which("git")
     if os.name == "nt" and git:
@@ -655,7 +669,7 @@ def test_native_ready_step_refuses_moved_or_deleted_remote_before_publication(
     result = subprocess.run(
         [bash, "--noprofile", "--norc"], input=script, text=True, capture_output=True,
         env=env, timeout=10,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Remote branch does not match the trusted promoter's candidate" in result.stdout
@@ -676,8 +690,9 @@ def test_native_ready_step_refuses_moved_or_deleted_remote_before_publication(
     ([{}, {}], False), (["invalid"], False),
 ])
 def test_retry_pr_lookup_reuses_only_the_exact_eligible_candidate(
-    monkeypatch, capsys, candidates, accepted,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    candidates: list[Any], accepted: bool,
+) -> None:
     root = Path(__file__).resolve().parent.parent
     jobs = yaml.safe_load(
         (root / ".github" / "workflows" / "validate-and-promote.yml").read_text(),
@@ -693,7 +708,8 @@ def test_retry_pr_lookup_reuses_only_the_exact_eligible_candidate(
         harness = QualifiedPRLifecycleTests(
             "test_literal_pr_opening_and_existing_pr_recovery_are_idempotent",
         )
-        harness.opening = land["run"]
+        # setUpClass normally assigns this class attribute, which mypy cannot see.
+        setattr(harness, "opening", land["run"])
         rows = [
             {**harness.existing_pr(), **candidate} if isinstance(candidate, dict) else candidate
             for candidate in candidates
@@ -721,7 +737,7 @@ def test_retry_pr_lookup_reuses_only_the_exact_eligible_candidate(
             exec(compile(code.group(1), "promotion-pr-lookup", "exec"), {})
 
 
-def _assert_readiness_ci(jobs, *, builder_minutes, split_publication):
+def _assert_readiness_ci(jobs: dict[str, Any], *, builder_minutes: int, split_publication: bool) -> None:
     if "unit-tests" in jobs:
         assert set(jobs) == {"checks", "unit-tests", "pr-gate"}
         assert jobs["unit-tests"]["timeout-minutes"] == 5
@@ -731,10 +747,12 @@ def _assert_readiness_ci(jobs, *, builder_minutes, split_publication):
             "(github.event_name != 'pull_request' || github.event.pull_request.state != 'closed')"
         )
         assert set(jobs["pr-gate"]["needs"]) == {"checks", "unit-tests"}
-        manifest = json.loads((Path(__file__).resolve().parent / "promotion-unit-manifest.json").read_bytes())
-        assert {
-            "tools/promotion_artifact_readiness.py", "tools/promotion_candidate.py",
-        } <= set(manifest["coverage_targets"])
+        packet = [
+            path.read_text(encoding="utf-8")
+            for path in (Path(__file__).resolve().parent / "promotion_unit_tests").glob("test_*.py")
+        ]
+        for module in ("promotion_artifact_readiness", "promotion_candidate"):
+            assert any(re.search(rf"\b{module}\b", text) for text in packet), module
         return
     paths = [
         ".github/workflows/ci.yml", "tools/promotion_artifact_readiness.py",
@@ -806,7 +824,7 @@ def _assert_readiness_ci(jobs, *, builder_minutes, split_publication):
             assert f"tools/{name}" in selected["run"]
 
 
-def test_required_ci_collects_readiness_and_retry_in_their_changed_path_lanes():
+def test_required_ci_collects_readiness_and_retry_in_their_changed_path_lanes() -> None:
     root = Path(__file__).resolve().parent.parent
     declared = source_workflow(root, "ci.yml")["jobs"]
     _assert_readiness_ci(declared, builder_minutes=10, split_publication=True)
@@ -821,8 +839,8 @@ def test_required_ci_collects_readiness_and_retry_in_their_changed_path_lanes():
     ("workflow_dispatch", "docs/unrelated.md", "run=true"),
 ])
 def test_native_source_impact_keeps_units_only_and_manual_selection_conservative(
-    repo, tmp_path, job_id, event, changed, expected,
-):
+    repo: Path, tmp_path: Path, job_id: str, event: str, changed: str, expected: str,
+) -> None:
     base = _git(["rev-parse", "HEAD"], repo)
     target = repo / changed
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -850,15 +868,15 @@ def test_native_source_impact_keeps_units_only_and_manual_selection_conservative
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-"], cwd=repo,
         input=script, text=True, capture_output=True, env=environment, timeout=15,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert output.read_text().strip() == expected
 
 
 def test_native_generated_main_impact_uses_recorded_dev_recipe(
-    repo, tmp_path, generated_materializer_checkout, monkeypatch,
-):
+    repo: Path, tmp_path: Path, generated_materializer_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     generated = generated_materializer_checkout
     (generated / ".github/workflows/ci.yml").write_text(
         "name: Preserved Main CI\njobs:\n  metadata:\n    name: metadata\n",

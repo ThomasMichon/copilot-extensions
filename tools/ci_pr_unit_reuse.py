@@ -22,21 +22,18 @@ from typing import Any, Literal, TypeGuard, TypedDict
 import zipfile
 
 from candidate_qualification_receipt import (
-    MAX_ARCHIVE_BYTES,
     PACKET_FILES,
     UnitQualificationError,
     canonical_digest,
-    packet_binding,
     verify_archive,
 )
+import promotion_commit_units as derived_units
+from promotion_release_helpers import verify_helper_contract
 from promotion_unit_contract import (
-    MAX_UNIT_EVIDENCE_FILE_BYTES,
     UnitEvidenceError,
-    admit_manifest,
     decode_json,
     manifest_digest,
     source_sha,
-    verify_sources,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +42,7 @@ EXECUTE_STEP = "Qualify exact-input PR units"
 UPLOAD_STEP = "Upload freshly executed PR unit evidence"
 UNIT_JOB = "Eligible units with coverage"
 MAX_LOOKUP_SECONDS = 8
+MAX_ARCHIVE_BYTES = derived_units.MAX_DERIVED_PACKET_BYTES + 64 * 1024
 JsonObject = dict[str, Any]
 LookupPhase = Literal[
     "run_inventory", "artifact_inventory", "job_inventory",
@@ -134,7 +132,6 @@ def _timestamp(value: object) -> datetime:
 def context(
     environment: dict[str, str],
     event: object,
-    manifest: JsonObject,
     runtime: object,
 ) -> JsonObject:
     """Bind semantic unit inputs, excluding only the current provider execution."""
@@ -221,7 +218,7 @@ def context(
         "head_sha": source_sha(head.get("sha", "")),
         "base_ref": base["ref"],
         "source_root": environment["GITHUB_WORKSPACE"],
-        "manifest_sha256": manifest_digest(admit_manifest(manifest)),
+        "unit_profile": derived_units.PROFILE,
         "runtime": runtime,
         "image": image,
         "environment": unit_environment(environment),
@@ -418,9 +415,10 @@ def producer(
 
 
 def verify_download(
-    raw: bytes, artifact: JsonObject, identity: JsonObject, manifest: JsonObject, root: Path
+    raw: bytes, artifact: JsonObject, identity: JsonObject, root: Path,
+    controllers: tuple[str, ...] = (),
 ) -> JsonObject:
-    """Verify immutable archive bytes and the unchanged canonical three-file packet."""
+    """Verify immutable archive bytes and the commit-bound three-file packet."""
     if len(raw) > MAX_ARCHIVE_BYTES:
         raise ReuseUnavailable("oversized-unit-archive")
     files = {}
@@ -428,8 +426,8 @@ def verify_download(
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             for name in PACKET_FILES:
                 with archive.open(name) as stream:
-                    body = stream.read(MAX_UNIT_EVIDENCE_FILE_BYTES + 1)
-                if len(body) > MAX_UNIT_EVIDENCE_FILE_BYTES:
+                    body = stream.read(derived_units.MAX_DERIVED_FILE_BYTES + 1)
+                if len(body) > derived_units.MAX_DERIVED_FILE_BYTES:
                     raise ReuseUnavailable("oversized-unit-packet-file")
                 files[name] = body
     except (zipfile.BadZipFile, KeyError, RuntimeError, NotImplementedError) as error:
@@ -441,17 +439,24 @@ def verify_download(
         packet_files={
             name: hashlib.sha256(body).hexdigest() for name, body in files.items()
         },
+        max_member_bytes=derived_units.MAX_DERIVED_FILE_BYTES,
+        max_packet_bytes=derived_units.MAX_DERIVED_PACKET_BYTES,
     )
     with tempfile.TemporaryDirectory(prefix="verified-pr-units-") as temporary:
         directory = Path(temporary)
         for name, body in files.items():
             (directory / name).write_bytes(body)
-        return packet_binding(
-            directory,
-            source_sha=identity["source_sha"],
-            manifest=manifest,
-            source_root=root,
-        )
+        return verify_packet(directory, identity["source_sha"], root, controllers)
+
+
+def verify_packet(
+    directory: Path, source: str, root: Path, controllers: tuple[str, ...] = (),
+) -> JsonObject:
+    """Bind the packet to the checkout commit and to every controller that runs its helpers."""
+    verified = derived_units.verify_packet(directory, source_sha_value=source, source_root=root)
+    if controllers:
+        verify_helper_contract(root, verified["manifest"], controllers=controllers)
+    return verified
 
 
 def qualification_epoch(runs: list[JsonObject], current_run: int) -> list[list[object]]:
@@ -495,9 +500,10 @@ def qualification_epoch(runs: list[JsonObject], current_run: int) -> list[list[o
 
 
 def resolve(
-    identity: JsonObject, manifest: JsonObject, root: Path, current_run: int,
+    identity: JsonObject, root: Path, current_run: int,
     read: Callable[..., Any], now: datetime,
     phase: Callable[[LookupPhase], AbstractContextManager[None]] | None = None,
+    controllers: tuple[str, ...] = (),
 ) -> JsonObject:
     """Fence complete bounded head history, then inspect at most three artifact inventories."""
     measure: Callable[[LookupPhase], AbstractContextManager[None]] = (
@@ -574,12 +580,12 @@ def resolve(
             with measure("artifact_download"):
                 raw = read(prefix + f"artifacts/{artifact['id']}/zip", binary=True)
             with measure("packet_verification"):
-                verified = verify_download(raw, artifact, identity, manifest, root)
+                verified = verify_download(raw, artifact, identity, root, controllers)
             return {
                 "mode": "reused",
                 "artifact_name": artifact["name"],
                 **origin,
-                "packet_sha256": verified["packet_digest"],
+                "packet_sha256": verified["packet_sha256"],
             }
         inspected += 1
         if inspected == 3:
@@ -605,11 +611,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-sha", required=True, type=source_sha)
     parser.add_argument("--output-dir", required=True, type=Path)
-    args = parser.parse_args()
-    manifest = admit_manifest(
-        decode_json((ROOT / "tools/promotion-unit-manifest.json").read_bytes())
+    parser.add_argument(
+        "--main-controller", type=Path,
+        help="Main's active release controller, whose helpers the packet must also qualify",
     )
-    verify_sources(ROOT, manifest["sources"])
+    args = parser.parse_args()
+    controllers = (
+        () if args.main_controller is None
+        else (args.main_controller.read_text(encoding="utf-8"),)
+    )
     is_pr = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
     environment = (
         unit_environment(dict(os.environ))
@@ -664,7 +674,7 @@ def main() -> int:
         if attempt > 1:
             raise ReuseUnavailable("rerun-requires-fresh-execution")
         event = decode_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-        identity = context(dict(os.environ), event, manifest, runtime_identity())
+        identity = context(dict(os.environ), event, runtime_identity())
         print(
             json.dumps(
                 {"pr_unit_context": context_fingerprint(identity)}, sort_keys=True
@@ -697,12 +707,12 @@ def main() -> int:
 
         resolved = resolve(
             identity,
-            manifest,
             ROOT,
             int(os.environ["GITHUB_RUN_ID"]),
             read,
             datetime.now(timezone.utc),
             timings.phase,
+            controllers,
         )
         if time.monotonic() >= deadline:
             raise ReuseUnavailable("provider-lookup-budget-exhausted")
@@ -745,16 +755,11 @@ def main() -> int:
         )
         if completed.returncode:
             return completed.returncode
-        verified = packet_binding(
-            args.output_dir,
-            source_sha=args.source_sha,
-            manifest=manifest,
-            source_root=ROOT,
-        )
+        verified = verify_packet(args.output_dir, args.source_sha, ROOT, controllers)
         result.update(
             origin_run=os.environ.get("GITHUB_RUN_ID", ""),
             origin_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
-            packet_sha256=verified["packet_digest"],
+            packet_sha256=verified["packet_sha256"],
         )
     print(json.dumps(result, sort_keys=True))
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:

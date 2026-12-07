@@ -109,7 +109,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Phase 1 — Derived unit packet ([design](unit-packet-derivation.md))
 - [x] 1a. Unit evidence binds to commits, not per-file digests: the qualifier accepts a Dev commit without the manifest, anchors the packet to the Dev SHA and candidate tree, maps each candidate file read to its Dev origin, and recomputes selection from the reviewed test directory. A local probe composes and qualifies a candidate from a manifest-less Dev commit, and the next real promotion still qualifies on the unchanged path. (A digest-based draft was withdrawn.)
-- [ ] 1b. Only after 1a's probe and promotion: the runner selects every case in the test directory minus in-file exclusions (`PROMOTION_UNIT_EXCLUSIONS`, landed first), records the commit and the files it read, and emits no per-file digests; delete `tools/promotion-unit-manifest.json` and move its readers; PR-CI reuse compares the evidence commit to the new head with `git diff` over the files read and the whole test directory, so an added test forces a fresh run; update docs and contributor guidance.
+- [x] 1b. Only after 1a's probe and promotion: the runner selects every case in the test directory minus in-file exclusions (`PROMOTION_UNIT_EXCLUSIONS`, landed first), records the commit and the files it read, and emits no per-file digests; delete `tools/promotion-unit-manifest.json` and move its readers; PR-CI reuse keys on the commit and the derivation profile; update docs and contributor guidance. (Cross-commit reuse by `git diff` is a separate optimization, parked below.)
 - [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
 ### Phase 2 — Footprint producer digests
@@ -131,7 +131,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Same-PR hash pin exceptions
 Found by scanning tracked files for the SHA-256 of another tracked file's current bytes, plus the conflict replay. Each is retired, moved to a post-merge workflow, or shown not to require contributor updates.
-- [ ] `tools/promotion-unit-manifest.json` source digests (1,657) — Phase 1.
+- [x] `tools/promotion-unit-manifest.json` source digests (1,657) — Phase 1.
 - [x] Agent MCP uninstall-profile `producers` digests — Phase 2.
 - [ ] `# payload-command-catalog-sha256:` headers (41 files).
 - [ ] `plugins/copilot-extensions-maintainer/python-emitted-inputs.json` digests.
@@ -189,3 +189,14 @@ _Pending._
 - The first promotion after the repository-wide fix (validate-and-promote on Dev `abd00e8c26`, manifest present) qualified on the unchanged path and landed as #15694. 1a is complete.
 - A whole-directory derived run on current Dev failed 13 cases the manifest deselects (subprocesses, worker threads, Git storage, unattributable bytecode), skipped one opt-in case, and could not collect `test_pr_target_probes.py`. That file only imported `worktree_identity` because an earlier module in the manifest's order had put it on the path; it now adds `libs/worktree-identity/src` itself.
 - Packet files now name their in-process-ineligible cases in a module-level `PROMOTION_UNIT_EXCLUSIONS` (node name → reason); the derived runner deselects them and refuses stale or unexplained entries. The excluded cases still run in their original suites. With this, the derived run on a manifest-less scratch commit passes 11,761 cases in 210 s; the only failure is the test that reads the manifest, which 1b replaces. That leaves about 90 s of the 300 s budget on this machine, so 1b watches the hosted time.
+
+### 2026-12-07 — 1b manifest retired
+- `tools/promotion-unit-manifest.json` is deleted. Without it the runner already took the derived path from 1a, so the change moves its readers:
+  - PR-CI reuse (`ci_pr_unit_reuse.py`) keys its identity on the derivation profile instead of the manifest digest, verifies downloaded packets with the commit-bound verifier and the derived archive bounds, and still reuses only evidence for the same commit, PR and toolchain.
+  - The checks job's release-controller compatibility step bound Main's active controller helpers to the manifest's sources and coverage targets. A static check cannot know what a run reads, so the unit job now reads Main's controller (a depth-1 fetch into a separate temporary repository, so the checked-out history stays complete) and binds its helpers to the fresh or reused packet; the trusted-CI guard pins the new step.
+  - The release-scope check requires the packet's test files to ship; the run itself refuses any other unreleased read. The AST-guard selector and native-lane selector drop their manifest special cases. Tests that read the real manifest now check the packet directory or `BUILD_SOURCE_DATA` instead.
+  - `TESTING.md`, `docs/pipelines.md`, `CONTRIBUTING.md` and an Agent Bridge doc no longer describe enrolling cases in the manifest. The promotion workflow keeps passing `--unit-manifest`; the qualifier and publisher accept its absence (1a), so no Main controller change is needed.
+- The first complete derived run on this change (11,770 cases passed, 226 s of the 300 s budget locally) failed evidence verification: five construction-inventory cases use unittest `subTest`, whose reports repeat the call phase that evidence admits once per case. The manifest never enrolled them; they are now in-file exclusions and still run in their original suite. Earlier derived census runs stopped at a test failure before reaching this check.
+- The next run passed evidence phases but not call coverage: 15 cases never call production code (they read workflow or fixture text). The manifest never admitted them. `test_candidate_workflow.py` and `test_unittest_lifecycle.py`, which the manifest never collected, move out of the packet directory to `tools/test_promotion_candidate_workflow.py` and `tools/test_promotion_unit_lifecycle.py`; the two remaining text-only cases are in-file exclusions. The derived run then qualifies.
+- Decided: PR-CI reuse stays exact-commit. Reuse across commits by `git diff` over the files read is an optimization unrelated to conflicts; parked until fresh-run cost shows it is worth it.
+- Not changed: the lagging Agent Worktrees copy of `promotion_unit_contract.py` (promotion materializes the canonical file over it; Phase 5) and the legacy manifest readers that explicit `--manifest` runs still use.

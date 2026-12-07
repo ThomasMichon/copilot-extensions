@@ -22,7 +22,6 @@ from typing import Any, NoReturn, TypedDict
 import pytest
 import yaml
 from plugin_test_containment import Limits
-from promotion_unit_contract import admit_manifest, decode_json
 from _pytest.mark.expression import Expression
 
 _CREATION_FLAGS = 0
@@ -801,6 +800,7 @@ def test_native_jobs_do_not_reenter_required_unit_only_ci(retired_job: str) -> N
     assert execution["run"].split() == [
         "python", "tools/ci_pr_unit_reuse.py", "--source-sha", '"$GITHUB_SHA"',
         "--output-dir", '"$RUNNER_TEMP/promotion-unit-evidence"',
+        "--main-controller", '"$RUNNER_TEMP/main-release-controller.yml"',
     ]
     assert not execution.get("continue-on-error", False)
 
@@ -1631,16 +1631,16 @@ def test_constructor_groups_and_mutations_move_to_existing_lanes_without_droppin
         backend = next(step for step in job["steps"] if step.get("name", "").startswith("Acquire the pinned real backend"))
         assert backend["if"] == "${{ matrix.suite != 'manager' && matrix.suite != 'toolkit' && matrix.suite != 'overlap' }}"
         assert job["steps"].index(backend) < job["steps"].index(refusal)
-    unit_manifest = admit_manifest(decode_json((HERE / "promotion-unit-manifest.json").read_text()))
+    packet = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in (HERE / "promotion_unit_tests").glob("test_*.py")
+    }
     assert not any(
-        "::test_posix_fresh_lease_root_passes_strict_private_admission[" in node
-        or node.endswith("::test_posix_existing_root_is_not_repaired_for_private_admission")
-        for node in unit_manifest["nodes"]
+        "test_posix_fresh_lease_root_passes_strict_private_admission" in text
+        or "test_posix_existing_root_is_not_repaired_for_private_admission" in text
+        for text in packet.values()
     )
-    assert (
-        "tools/promotion_unit_tests/test_windows_lease_acl.py"
-        "::test_posix_lease_requests_private_root_before_descendants"
-    ) in unit_manifest["nodes"]
+    assert "def test_posix_lease_requests_private_root_before_descendants(" in packet["test_windows_lease_acl.py"]
     for key in ("source-cache-linux", "source-cache-windows"):
         matrix = workflow["jobs"][key]["strategy"]["matrix"]
         assert matrix == {"suite": ["normal"]}

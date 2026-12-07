@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 import promotion_release_helpers as helpers
-from promotion_unit_contract import COMPACT_PROFILE, PROFILE, UnitEvidenceError, admit_manifest, compact_manifest, relative_file
+from promotion_unit_contract import UnitEvidenceError, admit_manifest, relative_file
 import release_controller_contract as control
 
 JsonObject = dict[str, Any]
@@ -230,21 +230,8 @@ def test_real_cli_validates_main_only_helpers_against_main_inventory(
     _source(tmp_path, "tools/promotion_frozen_candidate.py", b'parser.add_argument("--dev-sha", required=True)')
     _source(tmp_path, "tools/typecheck.py", b'parser.add_argument("--enforced", action="store_true")')
     _source(tmp_path, "tools/main_only.py", b'parser.add_argument("--main-input", required=True)')
-    test = "tools/promotion_unit_tests/test_example.py"
-    manifest = {
-        "profile": PROFILE, "max_seconds": 300, "nodes": [test + "::test_example"],
-        "sources": {test: "a" * 64, "tools/example.py": "b" * 64},
-        "coverage_targets": ["tools/example.py"],
-    }
-    compact = {**manifest, "profile": COMPACT_PROFILE, "node_groups": [[test, ["test_example"]]]}
-    del compact["nodes"]
+    # The unit run binds Main's helpers to the packet it reads; this CLI needs no unit inventory.
     monkeypatch.setattr(cli, "ROOT", tmp_path)
-
-    def verify_helpers(root: Path, admitted: JsonObject, **kwargs: Any) -> set[str]:
-        assert root == tmp_path and admitted == manifest
-        return set()
-
-    monkeypatch.setattr(cli, "verify_helper_contract", verify_helpers)
     monkeypatch.setattr(sys, "argv", ["check-controller", "--main-ref", "origin/main"])
 
     def read_git(arguments: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
@@ -253,17 +240,15 @@ def test_real_cli_validates_main_only_helpers_against_main_inventory(
         return subprocess.CompletedProcess(arguments, 0, result, "")
 
     monkeypatch.setattr(subprocess, "run", read_git)
-    for selected in (manifest, compact, compact_manifest(manifest)):
-        _source(tmp_path, "tools/promotion-unit-manifest.json", json.dumps(selected).encode())
-        if provided:
-            assert cli.main() == 0
-            result = json.loads(capsys.readouterr().out)
-            assert result["active_compatible"] is True
-            assert result["candidate_types_active"] is False
-            assert result["candidate_types_prepared"] is True
-        else:
-            with pytest.raises(UnitEvidenceError, match="main_only.py missing required inputs: --main-input"):
-                cli.main()
+    if provided:
+        assert cli.main() == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["active_compatible"] is True
+        assert result["candidate_types_active"] is False
+        assert result["candidate_types_prepared"] is True
+    else:
+        with pytest.raises(UnitEvidenceError, match="main_only.py missing required inputs: --main-input"):
+            cli.main()
 
 
 @pytest.mark.parametrize("separator", ["\n", "; ", " && ", " || "],

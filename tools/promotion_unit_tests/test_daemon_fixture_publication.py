@@ -12,6 +12,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "libs/agent-procutil/tests/test_daemon_shell_lifetime_native.py"
 FIXTURE = ROOT / "libs/agent-procutil/tests/fixture_daemon_instance_shell.ps1"
+PROMOTION_UNIT_EXCLUSIONS = {
+    "test_daemon_producer_closes_ready_before_publishing_admission":
+        "reads reviewed text without calling production code; unit evidence requires production call coverage",
+}
 
 
 def ready_reader() -> Callable[[Path], dict[str, Any] | None]:
@@ -22,7 +26,8 @@ def ready_reader() -> Callable[[Path], dict[str, Any] | None]:
     namespace: dict[str, Any] = {"Path": Path, "json": json}
     module = ast.Module(body=[node], type_ignores=[])
     exec(compile(module, str(SOURCE), "exec"), namespace)
-    return namespace["_ready_report"]
+    reader: Callable[[Path], dict[str, Any] | None] = namespace["_ready_report"]
+    return reader
 
 
 def test_daemon_ready_name_does_not_admit_unclosed_publication(
