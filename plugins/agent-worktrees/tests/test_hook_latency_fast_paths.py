@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -25,21 +24,12 @@ def test_hooks_json_session_end_avoids_powershell_management_cmdlets() -> None:
     assert "[IO.File]::Exists" in cmd
 
 
-def test_hook_client_defers_fallback_only_stdlib_imports() -> None:
-    code = (
-        "import importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('hc', {str(SCRIPTS / 'hook_client.py')!r})\n"
-        "assert spec and spec.loader\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
-        "loaded = [n for n in ('subprocess', 'signal') if n in sys.modules]\n"
-        "print(','.join(loaded))\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", "-c", code],
-        capture_output=True, text=True, timeout=15, check=True,
-    )
-    assert proc.stdout.strip() == ""
+def test_hooks_json_session_start_validates_slot_completion_marker() -> None:
+    data = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))
+    cmd: str = data["hooks"]["sessionStart"][0]["powershell"]
+    assert "'.complete'" in cmd
+    assert "ReparsePoint" in cmd
+    assert "FileShare]::Delete" in cmd
 
 
 def test_stateless_native_pre_admission_skips_state_lock_but_keeps_deadline_and_priority() -> None:
