@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,7 @@ from footprint_conformance_producer import (
     produce,
     produce_prerequisites,
     resolve_seeds,
+    supports_toolchain_source,
 )
 from footprint_conformance_roster import (
     REPO,
@@ -61,6 +63,9 @@ ALWAYS = frozenset({"stop", "cleanup", "native-cleanup", "residual", "service-su
 EXIT_CODES = {"passed": 0, "failed": 1, "incomplete": 2}
 NO_PRIVATE_ROUTING = "lifecycle skipped: no private routing"
 PRODUCE_PREREQUISITES = "produce skipped: environment prerequisites missing"
+# Appended to produce's detail, refused or not, when a source predating --toolchain-source keeps
+# the governed policy; feed-gap still recognizes a refusal that carries it.
+_GOVERNED_FALLBACK = re.compile(r" toolchain=governed \([0-9a-f]{12} predates --toolchain-source\)")
 COMMAND_TIMEOUT = 120.0
 # Teardown's own budget per retained native cleanup, independent of the run deadline and lease.
 NATIVE_CLEANUP_SECONDS = 60.0
@@ -293,6 +298,26 @@ def fixture_environment(
     return env
 
 
+def native_scope_route(env: dict[str, str], sandbox: Path, *, disposable: bool) -> dict[str, str]:
+    """Let a Linux resident's own systemd user scope reach this disposable host's user manager.
+
+    A caller inside a system unit (as a hosted runner's step is) launches residents through
+    `systemd-run --user --scope`, which needs the user manager the fixture's private
+    XDG_RUNTIME_DIR lacks. The committed native-application lane binds the existing manager;
+    the transient scope is collected when the resident ends. Never on a host that is kept.
+    """
+    if not disposable:
+        return env
+    from plugin_test_lifecycle import _bind_native_scope_bus, _native_scope_environment
+
+    try:
+        routed = _native_scope_environment(env)
+        _bind_native_scope_bus(routed, sandbox)
+    except ValueError as error:
+        raise ValueError(f"{error} Start this disposable host's user manager first.") from None
+    return routed
+
+
 @contextmanager
 def manager_subscriber(endpoint: Any, root: Path) -> Iterator[None]:
     """Hold real consumer demand so the Manager's idle linger cannot end it mid-run."""
@@ -369,13 +394,20 @@ def _pids(entries: Iterable[str], exclude: set[int]) -> set[int]:
 def compose(
     tree: Path, work: Path, apps: list[str], *, main_mode: bool, commit: str | None, deadline: float,
     cold_cache: bool, environ: Mapping[str, str], main_ref: str | None = None,
+    toolchain_source: str = "governed",
 ) -> tuple[Path, Seeds, str]:
     """Produce a footprint for ``apps`` (and their closure) under ``work``; refuse without a feed."""
     seeds = resolve_seeds(tree, apps, main_mode=main_mode, commit=commit, main_ref=main_ref)
     clone = checkout(tree, work, seeds)
-    missing = produce_prerequisites(work, environ, cwd=clone)
+    toolchain, fallback = toolchain_source, ""
+    if toolchain != "governed" and not supports_toolchain_source(clone):
+        # Main's promoted source can predate the option; it then keeps the governed policy.
+        toolchain = "governed"
+        fallback = f" toolchain=governed ({seeds.commit[:12]} predates --toolchain-source)"
+        print(f"produce:{fallback}", flush=True)
+    missing = produce_prerequisites(work, environ, cwd=clone, toolchain_source=toolchain)
     if missing:
-        raise StepRefused(f"{PRODUCE_PREREQUISITES}: {'; '.join(missing)}")
+        raise StepRefused(f"{PRODUCE_PREREQUISITES}: {'; '.join(missing)}{fallback}")
     sources = discover(clone)
     unknown = [app for app in apps if app not in sources]
     if unknown:
@@ -386,10 +418,11 @@ def compose(
         resolve_seeds(tree, composed, main_mode=True, commit=None, main_ref=main_ref)
     footprint = produce(
         clone, work, [sources[app].component for app in composed], seeds,
-        deadline=deadline, cold_cache=cold_cache, environ=environ,
+        deadline=deadline, cold_cache=cold_cache, environ=environ, toolchain_source=toolchain,
     )
     note = (f"commit={seeds.commit[:12]} main={seeds.main[:12]} dev={seeds.dev[:12]}"
-            f" published-applications={seeds.published} composed={','.join(composed)}")
+            f" published-applications={seeds.published} composed={','.join(composed)}"
+            + (fallback or f" toolchain={toolchain}"))
     return footprint, seeds, note
 
 
@@ -497,6 +530,7 @@ class Conformance:
         self.footprint, self.seeds, note = compose(
             tree, self.work, self.apps, main_mode=self.args.main, commit=self.args.commit,
             deadline=self.deadline, cold_cache=self.args.cold_cache, environ=self.real_env,
+            toolchain_source=self.args.toolchain_source,
         )
         return note
 
@@ -506,7 +540,10 @@ class Conformance:
         if self.footprint is None:
             raise RuntimeError("no footprint to plan")
         footprint, kept = select_footprint(self.footprint, self.apps, self.work / "footprint-selected")
-        env = fixture_environment(self.real_env, self.fixture, selected=self.apps)
+        env = native_scope_route(
+            fixture_environment(self.real_env, self.fixture, selected=self.apps), self.fixture / "i",
+            disposable=guard.disposable_host(self.real_env, self.args.disposable_host),
+        )
         os.environ.clear()
         os.environ.update(env)
         self.home = Path(env["HOME"])
@@ -786,10 +823,14 @@ def summary_markdown(receipt: Mapping[str, Any]) -> str:
 def only_governed_feed_missing(receipt: Mapping[str, Any]) -> bool:
     """Whether the run stopped solely because no governed package feed is configured."""
     blocking = [step for step in receipt["steps"] if step["status"] in {FAILED, REFUSED}]
+    feed_gap = f"{PRODUCE_PREREQUISITES}: {NO_GOVERNED_FEED}"
+    if len(blocking) != 1 or blocking[0]["name"] != "produce":
+        return False
+    detail = blocking[0]["detail"]
     return (
         receipt["verdict"] == "incomplete" and not receipt["unsettled_native_cleanup"]
-        and [(step["name"], step["detail"]) for step in blocking]
-        == [("produce", f"{PRODUCE_PREREQUISITES}: {NO_GOVERNED_FEED}")]
+        and detail.startswith(feed_gap)
+        and (detail == feed_gap or _GOVERNED_FALLBACK.fullmatch(detail[len(feed_gap):]) is not None)
     )
 
 
@@ -798,6 +839,9 @@ def run_command(args: argparse.Namespace, factory: Callable[..., Conformance] | 
         raise SystemExit("--footprint excludes --tree, --main and --commit")
     if args.main and args.commit:
         raise SystemExit("--main and --commit are mutually exclusive")
+    if args.toolchain_source != "governed" and not guard.github_hosted(os.environ):
+        raise SystemExit("--toolchain-source seasoned-public is only for GitHub-hosted runners; "
+                         "managed machines keep the governed package feed")
     work = Path(args.work_root).absolute()
     if work.exists() and any(work.iterdir()):
         raise SystemExit(f"--work-root must be new or empty: {work}")
@@ -861,6 +905,10 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--tolerate-active-profile", action="store_true")
     run.add_argument("--disposable-host", action="store_true")
     run.add_argument("--cold-cache", action="store_true")
+    run.add_argument(
+        "--toolchain-source", choices=("governed", "seasoned-public"), default="governed",
+        help="build-toolchain source for produce; seasoned-public is honoured only on GitHub-hosted runners",
+    )
     run.add_argument("--keep", action="store_true")
     select = commands.add_parser("select", allow_abbrev=False, help="map changes to the app matrix")
     select.add_argument("--changed-paths-file")
