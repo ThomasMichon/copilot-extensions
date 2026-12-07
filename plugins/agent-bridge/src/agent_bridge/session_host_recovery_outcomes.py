@@ -110,6 +110,7 @@ def _apply_live(
 async def _apply_absent(
     manager: SessionManager, session: Session, existing: Any, status: str,
 ) -> None:
+    from .hosted_transport_launch import is_hosted_transport
     from .session_host_launch_fence import LaunchFencePendingError
 
     sid = session.session_id
@@ -129,7 +130,14 @@ async def _apply_absent(
             manager._disconnected_reattach_failures.pop(sid, None)
 
     try:
-        manager._fence_launch(sid, existing, retire=True, apply=settle)
+        if existing is not None and is_hosted_transport(existing):
+            # A local hosted record is its child's only custody; a far-side
+            # verdict never drops it. Its Host stops and observes every pinned
+            # member, retiring the record only once each is confirmed gone.
+            await manager._reap_launch(existing, f"Session Host {status}")
+            settle()
+        else:
+            manager._fence_launch(sid, existing, retire=True, apply=settle)
     except LaunchFencePendingError as exc:
         if not exc.superseded:
             raise

@@ -187,11 +187,21 @@ class _SessionHostReattachMixin:
         A replacement indexed meanwhile (by this or another bridge) keeps its
         record, handles and target locks; only the handles installed for this
         launch when the prune began are stopped.
+
+        A local hosted transport's record is never dropped while its Host or
+        child may survive: the caller holds the launch lock, so it is reaped
+        through its custody (:meth:`_reap_launch`), which retires the record
+        only once every pinned member is confirmed gone and otherwise raises
+        pending with the record retained.
         """
         self = cast("SessionManager", self)
+        from .hosted_transport_launch import is_hosted_transport
         from .session_manager import log
 
         sid = rec.session_id
+        if getattr(rec, "boundary", "local") == "local" and is_hosted_transport(rec):
+            await self._reap_launch(rec, "failed reattach")
+            return
         fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))
 
         def release_targets() -> None:

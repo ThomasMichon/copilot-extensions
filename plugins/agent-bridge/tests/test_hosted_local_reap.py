@@ -330,3 +330,68 @@ async def test_a_relaunch_waits_for_an_in_flight_background_hosted_reap(
     assert world.signals == [(_HOST, "tok-host")]
     assert _stored(session_manager) is None
     assert session_manager._hosted_reap_tasks == {}
+
+
+def _dead_host_live_child(session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch) -> HostRecord:
+    world.host_stops = False
+    world.gone.add(_HOST)
+    monkeypatch.setattr(session_manager, "_rec_host_alive", lambda r: r.host_pid not in world.gone)
+    return _hosted(session_manager)
+
+
+def _held_until_child_gone(session_manager: Any, world: _World, tmp_path: Path) -> None:
+    stored = _stored(session_manager)
+    assert stored is not None and is_retiring(stored)
+    assert len(list((tmp_path / "ledger").glob("*.json"))) == 1
+    # The Host was already gone: nothing is signalled, least of all its child.
+    assert world.signals == [] and world.kills == []
+
+
+@pytest.mark.asyncio
+async def test_a_dead_host_prune_keeps_custody_of_a_surviving_hosted_child(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _dead_host_live_child(session_manager, world, monkeypatch)
+    session = session_manager._sessions["s1"]
+    session_manager._prune_dead_hosts()
+    await _background_reaps(session_manager)
+    _held_until_child_gone(session_manager, world, tmp_path)
+
+    # No relaunch alongside the survivor.
+    with pytest.raises(LaunchFencePendingError):
+        async with launch_lock_scope(session):
+            await session_manager._admit_relaunch(session)
+    _held_until_child_gone(session_manager, world, tmp_path)
+
+    world.gone.add(_CHILD)
+    assert session_manager._finish_interrupted_retirements() == 1
+    await _background_reaps(session_manager)
+    assert _stored(session_manager) is None
+    assert not list((tmp_path / "ledger").glob("*.json"))
+    async with launch_lock_scope(session):
+        assert await session_manager._admit_relaunch(session) is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_reattach_keeps_custody_of_a_surviving_hosted_child(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    rec = _dead_host_live_child(session_manager, world, monkeypatch)
+    with pytest.raises(LaunchFencePendingError):
+        async with launch_lock_scope(session_manager._sessions["s1"]):
+            await session_manager._prune_failed_reattach(rec)
+    _held_until_child_gone(session_manager, world, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_an_absent_remote_verdict_keeps_custody_of_a_local_hosted_child(
+    session_manager: Any, world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_bridge.session_host_recovery_outcomes import _apply_absent
+
+    rec = _dead_host_live_child(session_manager, world, monkeypatch)
+    session = session_manager._sessions["s1"]
+    with pytest.raises(LaunchFencePendingError):
+        async with launch_lock_scope(session):
+            await _apply_absent(session_manager, session, rec, "dead")
+    _held_until_child_gone(session_manager, world, tmp_path)

@@ -1292,6 +1292,13 @@ client, a command target or an elevated relay) under one model:
   other passes until it finishes, and a relaunch waits for it. A retry that
   re-sends the one `SIGTERM` (which a stopping Host ignores) observes once
   without the grace; the next pass confirms a slower stop.
+- **A dead Host is not a gone launch.** Its child (or a sudo-wrapped tree)
+  can survive a Host crash, and the record is then its only custody. No path
+  drops a hosted record on its Host's death or on a failed attach alone: the
+  dead-Host prune schedules the custody reap, a failed reattach reaps under
+  its launch lock, and a far-side absent verdict never retires a local hosted
+  record. The reap holds every pinned member and keeps the `retiring` record,
+  refusing relaunch, until each is confirmed gone.
 - **Launch.** `hosted_transport_prepare.py` resolves a command target's argv,
   environment and working directory (plain, sudo-wrapped or the elevated
   relay) without spawning it. The child starts in the bridge's working

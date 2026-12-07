@@ -214,16 +214,27 @@ class _HostLivenessMixin:
         the reattach probe, never by a local pid check). A session whose launch
         operation is in flight is left to it; a retiring record is left to
         :meth:`_finish_interrupted_retirements`. Runs on the event loop: the
-        busy sample and the fenced retirement have no await between them."""
+        busy sample and the fenced retirement have no await between them.
+
+        A hosted transport's record is never dropped on its Host's death
+        alone: its child (or a sudo-wrapped tree) may survive the Host, and
+        the record is its only durable custody. It is reaped through its
+        custody instead (:meth:`_reap_unless_busy`, off the loop), which
+        holds every pinned member and retires the record only once each is
+        confirmed gone."""
         self = cast("SessionManager", self)
         if self._host_index is None:
             return
+        from .hosted_transport_launch import is_hosted_transport
         from .session_host_launch_fence import is_retiring
 
         for r in list(self._host_index.all()):
             if is_retiring(r) or self._rec_host_alive(r):
                 continue
             if self._db.retained_recovery_held(r.session_id) or self._launch_lock_busy(r.session_id):
+                continue
+            if is_hosted_transport(r):
+                self._reap_unless_busy(r, "Session Host exited")
                 continue
             with contextlib.suppress(Exception):
                 self._fence_launch(r.session_id, r, retire=True)
