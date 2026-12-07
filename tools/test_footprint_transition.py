@@ -208,8 +208,21 @@ def test_a_duplicate_manager_daemon_fails_with_every_pid(tmp_path: Path, monkeyp
     monkeypatch.setattr(guard, "wait_until", lambda check, **_: check())
 
     with pytest.raises(AssertionError, match=r"daemons \[11, 22\], expected only 22 \(duplicate daemon\)"):
-        run._single_daemon(22, "legacy -> new")
+        run._single_daemon(22, "legacy -> new", outgoing={11})
     assert run.seen == {11, 22}
+    assert run.evidence["census"]["legacy -> new"] == {"expected": 22, "outgoing": [11], "daemons": [11, 22]}
+
+
+@pytest.mark.parametrize("census", [{}, {11: "legacy"}])
+def test_a_missing_successor_is_not_called_a_duplicate(
+    census: dict[int, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _harness(tmp_path, monkeypatch, name="worktree-manager")
+    monkeypatch.setattr(run, "_manager_daemons", lambda: census, raising=False)
+    monkeypatch.setattr(guard, "wait_until", lambda check, **_: check())
+
+    with pytest.raises(AssertionError, match=r"expected only 22 \(expected daemon missing\)"):
+        run._single_daemon(22, "legacy -> new", outgoing={11})
 
 
 def test_legacy_must_survive_staging_the_new_footprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,6 +349,7 @@ def _defect_receipt(**changes: Any) -> dict[str, Any]:
             {"name": "new-to-legacy", "status": "skipped", "detail": "blocked by legacy-to-new"},
             {"name": "isolation-guard", "status": "passed", "detail": ""},
         ],
+        "transition": {"census": {"legacy -> new": {"expected": 22, "outgoing": [11], "daemons": [11, 22]}}},
     }
     receipt.update(changes)
     return receipt
@@ -352,6 +366,8 @@ def _defect_receipt(**changes: Any) -> dict[str, Any]:
     ({"steps": [*_defect_receipt()["steps"], {"name": "residual", "status": "failed", "detail": "pid 11"}]}, None),
     ({"steps": [*_defect_receipt()["steps"], {"name": "native-cleanup", "status": "refused", "detail": "x"}]},
      None),
+    # The marker alone is not evidence: the census must show the outgoing daemon beside its successor.
+    ({"transition": {}}, None),
 ])
 def test_only_the_exact_open_defect_shape_is_reported_against_its_issue(
     changes: dict[str, Any], expected: int | None, tmp_path: Path, capsys: pytest.CaptureFixture[str],
@@ -361,6 +377,27 @@ def test_only_the_exact_open_defect_shape_is_reported_against_its_issue(
     receipt.write_text(json.dumps(_defect_receipt(**changes)), encoding="utf-8")
     assert conformance.main(["known-defect", "--receipt", str(receipt)]) == (0 if expected else 1)
     assert capsys.readouterr().out.strip() == (str(expected) if expected else "")
+
+
+@pytest.mark.parametrize(("census", "expected"), [
+    ({22: "new", 11: "legacy"}, 15681),
+    # Losing service is not the duplicate-daemon defect, nor is a daemon other than the outgoing one.
+    ({}, None),
+    ({11: "legacy"}, None),
+    ({22: "new", 11: "legacy", 33: "new"}, None),
+])
+def test_only_the_outgoing_daemon_beside_its_successor_is_the_known_defect(
+    census: dict[int, str], expected: int | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _harness(tmp_path, monkeypatch, name="worktree-manager")
+    monkeypatch.setattr(run, "_manager_daemons", lambda: census, raising=False)
+    monkeypatch.setattr(guard, "wait_until", lambda check, **_: check())
+    with pytest.raises(AssertionError) as failure:
+        run._single_daemon(22, "legacy -> new", outgoing={11})
+
+    receipt = _defect_receipt(transition=json.loads(json.dumps(run.evidence)))
+    receipt["steps"][1]["detail"] = f"AssertionError: {failure.value}"
+    assert transition.known_defect(receipt) == expected
 
 
 def test_a_service_introduced_by_b_is_checked_as_a_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

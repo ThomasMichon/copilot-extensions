@@ -58,9 +58,9 @@ RENEW_SECONDS = 10.0
 RENEW_JOIN_SECONDS = 15.0
 LEGACY_SELECTOR = b"legacy\n"
 NEW_SELECTOR = b"new\n"
-# Open product defects a case reproduces, matched exactly: (case, app) -> (issue, failing step, detail marker).
-# Remove an entry once its issue is fixed; the case must then pass.
-KNOWN_DEFECTS = {("legacy", "worktree-manager"): (15681, "legacy-to-new", "(duplicate daemon)")}
+# Open product defects a case reproduces, matched exactly: (case, app) -> (issue, failing step, detail marker,
+# daemon census). Remove an entry once its issue is fixed; the case must then pass.
+KNOWN_DEFECTS = {("legacy", "worktree-manager"): (15681, "legacy-to-new", "(duplicate daemon)", "legacy -> new")}
 
 
 def known_defect(receipt: dict[str, Any]) -> int | None:
@@ -69,9 +69,15 @@ def known_defect(receipt: dict[str, Any]) -> int | None:
     known = KNOWN_DEFECTS.get((case, apps[0])) if isinstance(case, str) and len(apps) == 1 else None
     if known is None or receipt.get("verdict") != "failed" or receipt.get("unsettled_native_cleanup"):
         return None
-    issue, name, marker = known
+    issue, name, marker, when = known
     blocking = [step for step in receipt["steps"] if step["status"] in {base.FAILED, base.REFUSED}]
-    if len(blocking) == 1 and blocking[0]["name"] == name and marker in blocking[0]["detail"]:
+    if len(blocking) != 1 or blocking[0]["name"] != name or marker not in blocking[0]["detail"]:
+        return None
+    # Only the outgoing daemon still running beside its routed successor, and nothing else, is the defect;
+    # a missing successor or any other daemon is a different failure.
+    census = ((receipt.get("transition") or {}).get("census") or {}).get(when) or {}
+    expected, outgoing = census.get("expected"), set(census.get("outgoing") or [])
+    if outgoing and expected not in outgoing and set(census.get("daemons") or []) == {expected, *outgoing}:
         return issue
     return None
 
@@ -575,7 +581,7 @@ class Transition(base.Conformance):
                                      generation=endpoint.version):
             raise AssertionError(f"{when}: legacy Manager stopped serving on port {endpoint.port}")
 
-    def _single_daemon(self, expected: int, when: str) -> list[int]:
+    def _single_daemon(self, expected: int, when: str, outgoing: set[int] | None = None) -> list[int]:
         state: dict[str, list[int]] = {}
 
         def single() -> bool:
@@ -583,9 +589,12 @@ class Transition(base.Conformance):
             return state["daemons"] == [expected]
 
         if not guard.wait_until(single, timeout=self._remaining(RETIRE_SECONDS), interval=2):
-            self.seen |= set(state["daemons"])
-            raise AssertionError(f"{when}: fixture Manager daemons {state['daemons']}, expected only {expected}"
-                                 f" (duplicate daemon)")
+            daemons = state["daemons"]
+            self.seen |= set(daemons)
+            self.evidence.setdefault("census", {})[when] = {
+                "expected": expected, "outgoing": sorted(outgoing or ()), "daemons": daemons}
+            shape = "duplicate daemon" if expected in daemons else "expected daemon missing"
+            raise AssertionError(f"{when}: fixture Manager daemons {daemons}, expected only {expected} ({shape})")
         return state["daemons"]
 
     def legacy_start(self) -> str:
@@ -618,7 +627,7 @@ class Transition(base.Conformance):
         self._expect_versions("B", "after legacy -> new")
         app = self.applications[0]
         endpoint = self._hold(app)
-        daemons = self._single_daemon(endpoint.pid, "legacy -> new")
+        daemons = self._single_daemon(endpoint.pid, "legacy -> new", outgoing=legacy)
         self.pids[app.name] = {endpoint.pid}
         self.evidence["new"] = {"pid": endpoint.pid, "legacy-alive-after-staging": alive, "daemons": daemons}
         return (f"legacy pid {sorted(legacy)} kept serving through staging; new pid={endpoint.pid} "
@@ -630,7 +639,7 @@ class Transition(base.Conformance):
         endpoint = self._legacy_ensure()
         assert self.legacy_root is not None
         self.subscribers.enter_context(self.subscriber(endpoint, self.legacy_root))
-        daemons = self._single_daemon(endpoint.pid, "new -> legacy")
+        daemons = self._single_daemon(endpoint.pid, "new -> legacy", outgoing=new)
         self.pids["worktree-manager@legacy"] = {endpoint.pid}
         self.evidence["restored"] = {"pid": endpoint.pid, "version": endpoint.version, "daemons": daemons}
         return (f"legacy restored pid={endpoint.pid} version={endpoint.version}; new pid {sorted(new)} retired; "

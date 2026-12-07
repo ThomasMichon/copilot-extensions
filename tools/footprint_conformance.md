@@ -294,20 +294,24 @@ records whether B was built.
   (`--legacy-commit`, default Main) into the isolated `~/.worktree-manager`
   and held. The selector moves to `new` and B is staged while legacy keeps
   serving, then activated; then back to `legacy`. After each move exactly one
-  fixture Manager daemon may run (a second is a duplicate-daemon failure).
+  fixture Manager daemon may run (a second is a duplicate-daemon failure; the
+  successor absent is an expected-daemon-missing failure).
 
 **Known product defects.** `KNOWN_DEFECTS` in `tools/footprint_transition.py`
 names open product issues a case is known to reproduce, as the exact case,
-application, failing step and failure marker. `known-defect --receipt
-<receipt>` prints the issue number and exits `0` only for a failed receipt
-whose single failed or refused step is that one, with no unsettled native
-cleanup; any other shape exits `1`. The workflow reports such a case as a
+application, failing step, failure marker and recorded daemon census.
+`known-defect --receipt <receipt>` prints the issue number and exits `0` only
+for a failed receipt whose single failed or refused step is that one, with no
+unsettled native cleanup, and whose census shows exactly the expected shape;
+any other shape exits `1`. The workflow reports such a case as a
 warning naming the issue (`failed: known product defect #<n> reproduced`)
 rather than a harness failure, and every other failure still fails the job.
 The CLI verdict is unchanged. The current entry is the `legacy` case for
 `worktree-manager`: switching a running legacy Manager to the new footprint
-leaves two Manager daemons (#15681). Remove the entry when that issue is
-fixed; the case must then pass.
+leaves the legacy Manager daemon running beside its routed successor (#15681).
+Only that census matches: a missing successor (`expected daemon missing`), or
+any daemon other than the outgoing one, stays a failure. Remove the entry when
+that issue is fixed; the case must then pass.
 
 Every case holds an authenticated subscriber on each serving daemon across
 staging and activation, so the Manager's idle linger cannot end a daemon and
