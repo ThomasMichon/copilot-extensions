@@ -2,27 +2,31 @@
 
 from __future__ import annotations
 
-import os
 import asyncio
 import io
-from dataclasses import replace
+import os
 import sys
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from test_acquisition_foundation import request
+from test_runtime_custody import close, installation
 from zdd.diagnostics import process_start_time
 
 from agent_bridge.acp_client import AcpClient
 from agent_bridge.acquisition_journal import AcquisitionJournal
 from agent_bridge.acquisition_launch_owner import AcquisitionFrontend
-from agent_bridge.local_launch_owner import LocalLaunchOwner
 from agent_bridge.acquisition_runtime import AcquisitionRuntime
-from agent_bridge.models import SessionStatus
+from agent_bridge.local_launch_owner import LocalLaunchOwner, require_local
 from agent_bridge.runtime_custody import RuntimeCustodyError, RuntimeProducer
-from agent_bridge.session_manager import Session
-from test_acquisition_foundation import request
-from test_runtime_custody import close, installation
+from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.transport import SpawnTarget
 
 
 def retain_synthetic_transport(owner: LocalLaunchOwner, client: AcpClient, host: SimpleNamespace) -> None:
@@ -35,9 +39,12 @@ def retain_synthetic_transport(owner: LocalLaunchOwner, client: AcpClient, host:
     owner.attach_transport(client, host)
 
 
-def test_acquisition_launch_unselected_host_keeps_requested_reap_timeouts(tmp_path, monkeypatch):
-    from agent_bridge.session_host import launcher
+def test_acquisition_launch_unselected_host_keeps_requested_reap_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_remote_driver.session_host import launcher_spawn
+
+    from agent_bridge.session_host import launcher
 
     process = SimpleNamespace(pid=os.getpid(), poll=lambda: 1, returncode=1)
     spawn = Mock(return_value=(process, io.BytesIO(b"expected test exit")))
@@ -53,11 +60,13 @@ def test_acquisition_launch_unselected_host_keeps_requested_reap_timeouts(tmp_pa
 
 
 @pytest.fixture
-def local_launch(session_manager, spawn_target):
+def local_launch(session_manager: SessionManager, spawn_target: SpawnTarget) -> SimpleNamespace:
     db = session_manager.db
     identity = installation(db)
     epoch = db.initialize_runtime_epoch(identity)
-    producer = RuntimeProducer("local-frontend", os.getpid(), process_start_time(os.getpid()))
+    start = process_start_time(os.getpid())
+    assert start is not None
+    producer = RuntimeProducer("local-frontend", os.getpid(), start)
     admission = db.enroll_runtime_producer(identity, epoch.epoch, producer)
     runtime = AcquisitionRuntime(session_manager, None, db)
     frontend = AcquisitionFrontend.capture(runtime, identity, admission)
@@ -84,7 +93,9 @@ def local_launch(session_manager, spawn_target):
     )
 
 
-def test_acquisition_launch_final_host_fence_observes_closure(local_launch):
+def test_acquisition_launch_final_host_fence_observes_closure(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     close(rig.db, rig.identity, rig.producer)
     with pytest.raises(RuntimeCustodyError, match="open epoch"):
@@ -92,7 +103,9 @@ def test_acquisition_launch_final_host_fence_observes_closure(local_launch):
     assert AcquisitionJournal(rig.db).read_launch(rig.original)["started_at"] is None
 
 
-def test_acquisition_launch_shared_owner_keeps_concrete_original_journal(local_launch):
+def test_acquisition_launch_shared_owner_keeps_concrete_original_journal(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     assert isinstance(rig.owner, LocalLaunchOwner)
     assert rig.owner.worktree_id == rig.original.worktree_id
@@ -105,7 +118,9 @@ def test_acquisition_launch_shared_owner_keeps_concrete_original_journal(local_l
     assert not rig.db.execute_read("SELECT * FROM workspace_embodiments")
 
 
-def test_acquisition_launch_final_host_is_once_and_keeps_unknown(local_launch):
+def test_acquisition_launch_final_host_is_once_and_keeps_unknown(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     rig.owner.begin_host()
     with pytest.raises(RuntimeCustodyError, match="held"):
@@ -114,7 +129,9 @@ def test_acquisition_launch_final_host_is_once_and_keeps_unknown(local_launch):
 
 
 @pytest.mark.parametrize("change", ["none", "epoch", "argv", "session", "environment", "host"])
-def test_original_host_live_channel_rechecks_exact_journal_and_execution(local_launch, change):
+def test_original_host_live_channel_rechecks_exact_journal_and_execution(
+    local_launch: SimpleNamespace, change: str,
+) -> None:
     rig = local_launch
     argv = [sys.executable, "-c", "pass"]
     context = rig.owner.child_context(argv, rig.target.cwd)
@@ -146,54 +163,62 @@ def test_original_host_live_channel_rechecks_exact_journal_and_execution(local_l
 
 
 @pytest.mark.asyncio
-async def test_acquisition_launch_native_checks_inside_scheduled_rpc(local_launch):
+async def test_acquisition_launch_native_checks_inside_scheduled_rpc(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     rig.owner.begin_host()
     client = AcpClient()
     client._host_mode, client._host_transport_alive, client._host_child_pid = True, True, os.getpid()
-    client._connection = SimpleNamespace(new_session=AsyncMock())
+    connection = SimpleNamespace(new_session=AsyncMock())
+    client._connection = cast(Any, connection)
     host = SimpleNamespace(
         host_pid=os.getpid(), child_pid=os.getpid(),
         proc=SimpleNamespace(pid=os.getpid(), poll=lambda: None), boundary="local",
     )
     retain_synthetic_transport(rig.owner, client, host)
-    invoke = rig.owner.native_method(client, "new", client._connection.new_session)
+    invoke = rig.owner.native_method(client, "new", connection.new_session)
     pending = invoke(cwd=rig.target.cwd, mcp_servers=[])
     close(rig.db, rig.identity, rig.producer)
     with pytest.raises(RuntimeCustodyError, match="open epoch"):
         await pending
-    client._connection.new_session.assert_not_awaited()
+    connection.new_session.assert_not_awaited()
     assert AcquisitionJournal(rig.db).read_launch(rig.original)["result"] is None
 
 
 @pytest.mark.asyncio
-async def test_acquisition_launch_native_acceptance_survives_closed_reply(local_launch):
+async def test_acquisition_launch_native_acceptance_survives_closed_reply(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     rig.owner.begin_host()
     client = AcpClient()
     client._host_mode, client._host_transport_alive, client._host_child_pid = True, True, os.getpid()
 
-    async def accepted(**_kwargs):
+    async def accepted(**_kwargs: Any) -> SimpleNamespace:
         close(rig.db, rig.identity, rig.producer)
         return SimpleNamespace(session_id="native-new")
 
-    client._connection = SimpleNamespace(new_session=AsyncMock(side_effect=accepted))
+    connection = SimpleNamespace(new_session=AsyncMock(side_effect=accepted))
+    client._connection = cast(Any, connection)
     host = SimpleNamespace(
         host_pid=os.getpid(), child_pid=os.getpid(),
         proc=SimpleNamespace(pid=os.getpid(), poll=lambda: None), boundary="local",
     )
     retain_synthetic_transport(rig.owner, client, host)
-    invoke = rig.owner.native_method(client, "new", client._connection.new_session)
+    invoke = rig.owner.native_method(client, "new", connection.new_session)
     assert (await invoke(cwd=rig.target.cwd, mcp_servers=[])).session_id == "native-new"
     report = AcquisitionJournal(rig.db).read_launch(rig.original)
     assert report["result"]["native_session_id"] == "native-new"
     with pytest.raises(RuntimeCustodyError):
         await invoke(cwd=rig.target.cwd, mcp_servers=[])
-    client._connection.new_session.assert_awaited_once()
+    connection.new_session.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_acquisition_launch_thread_scheduling_cannot_bypass_final_popen(local_launch, monkeypatch):
+async def test_acquisition_launch_thread_scheduling_cannot_bypass_final_popen(
+    local_launch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge.session_host.spawner import LocalSpawner
 
     rig = local_launch
@@ -201,7 +226,7 @@ async def test_acquisition_launch_thread_scheduling_cannot_bypass_final_popen(lo
     popen = AsyncMock(side_effect=AssertionError("must not spawn"))
     monkeypatch.setattr("agent_bridge.session_host.launcher.subprocess.Popen", popen)
 
-    async def after_scheduling(func, *args, **kwargs):
+    async def after_scheduling(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         close(rig.db, rig.identity, rig.producer)
         return await original_thread(func, *args, **kwargs)
 
@@ -215,11 +240,13 @@ async def test_acquisition_launch_thread_scheduling_cannot_bypass_final_popen(lo
     assert rig.runtime.store.journal.read_launch(rig.original)["started_at"] is None
 
 
-def test_acquisition_launch_closure_after_original_commit_keeps_unknown(local_launch, monkeypatch):
+def test_acquisition_launch_closure_after_original_commit_keeps_unknown(
+    local_launch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = local_launch
     begin = rig.runtime.store.journal.begin_launch
 
-    def close_after_begin(*args, **kwargs):
+    def close_after_begin(*args: Any, **kwargs: Any) -> bool:
         assert begin(*args, **kwargs)
         close(rig.db, rig.identity, rig.producer)
         return True
@@ -233,8 +260,8 @@ def test_acquisition_launch_closure_after_original_commit_keeps_unknown(local_la
 @pytest.mark.asyncio
 @pytest.mark.parametrize("closed", [False, True])
 async def test_acquisition_launch_host_child_rechecks_and_strips_original_context(
-    local_launch, monkeypatch, closed,
-):
+    local_launch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, closed: bool,
+) -> None:
     from agent_bridge.acquisition_host_admission import CONTEXT_ENV
     from agent_bridge.session_host.launcher import _spawn_child
 
@@ -266,13 +293,15 @@ async def test_acquisition_launch_host_child_rechecks_and_strips_original_contex
 @pytest.mark.parametrize("change", [
     "session", "target", "cwd", "native", "connection", "host-handle", "host-pid", "child-pid", "stage", "handoff", "draining",
 ])
-async def test_acquisition_launch_native_retains_exact_live_references(local_launch, change):
+async def test_acquisition_launch_native_retains_exact_live_references(
+    local_launch: SimpleNamespace, change: str,
+) -> None:
     rig = local_launch
     rig.owner.begin_host()
     client = AcpClient()
     client._host_mode, client._host_transport_alive, client._host_child_pid = True, True, os.getpid()
-    client._connection = SimpleNamespace(new_session=AsyncMock())
-    original = client._connection
+    original = SimpleNamespace(new_session=AsyncMock())
+    client._connection = cast(Any, original)
     host = SimpleNamespace(
         host_pid=os.getpid(), child_pid=os.getpid(),
         proc=SimpleNamespace(pid=os.getpid(), poll=lambda: None), boundary="local",
@@ -288,7 +317,7 @@ async def test_acquisition_launch_native_retains_exact_live_references(local_lau
     elif change == "native":
         rig.session.acp_session_id = "other"
     elif change == "connection":
-        client._connection = SimpleNamespace(new_session=AsyncMock())
+        client._connection = cast(Any, SimpleNamespace(new_session=AsyncMock()))
     elif change == "host-handle":
         host.proc = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
     elif change == "host-pid":
@@ -307,7 +336,9 @@ async def test_acquisition_launch_native_retains_exact_live_references(local_lau
 
 
 @pytest.mark.asyncio
-async def test_acquisition_launch_invalid_params_cannot_repeat_actual_native_call(local_launch, monkeypatch):
+async def test_acquisition_launch_invalid_params_cannot_repeat_actual_native_call(
+    local_launch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from acp.exceptions import RequestError
 
     rig = local_launch
@@ -318,7 +349,10 @@ async def test_acquisition_launch_invalid_params_cannot_repeat_actual_native_cal
     rig.owner.begin_host()
     client = AcpClient()
     client._host_mode, client._host_transport_alive, client._host_child_pid = True, True, os.getpid()
-    client._connection = SimpleNamespace(new_session=AsyncMock(side_effect=RequestError(-32602, "Invalid params")))
+    connection = SimpleNamespace(
+        new_session=AsyncMock(side_effect=RequestError(-32602, "Invalid params")),
+    )
+    client._connection = cast(Any, connection)
     host = SimpleNamespace(
         host_pid=os.getpid(), child_pid=os.getpid(),
         proc=SimpleNamespace(pid=os.getpid(), poll=lambda: None), boundary="local",
@@ -326,12 +360,14 @@ async def test_acquisition_launch_invalid_params_cannot_repeat_actual_native_cal
     retain_synthetic_transport(rig.owner, client, host)
     with pytest.raises(RuntimeCustodyError, match="held"):
         await client.new_session(rig.target.cwd, acquisition_launch=rig.owner)
-    client._connection.new_session.assert_awaited_once()
+    connection.new_session.assert_awaited_once()
     assert rig.runtime.store.journal.read_launch(rig.original)["result"] is None
 
 
 @pytest.mark.asyncio
-async def test_acquisition_launch_configuration_rechecks_each_actual_effect(local_launch, monkeypatch):
+async def test_acquisition_launch_configuration_rechecks_each_actual_effect(
+    local_launch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     rig = local_launch
     monkeypatch.delenv("AGENT_BRIDGE_MODEL_PROPAGATE", raising=False)
     rig.owner.begin_host()
@@ -344,14 +380,15 @@ async def test_acquisition_launch_configuration_rechecks_each_actual_effect(loca
          "options": [{"value": "low"}, {"value": "high"}]},
     ]
 
-    async def close_after_first_config(**_kwargs):
+    async def close_after_first_config(**_kwargs: Any) -> SimpleNamespace:
         close(rig.db, rig.identity, rig.producer)
         return SimpleNamespace()
 
-    client._connection = SimpleNamespace(
+    connection = SimpleNamespace(
         new_session=AsyncMock(return_value=SimpleNamespace(session_id="native-new", config_options=options)),
         set_config_option=AsyncMock(side_effect=close_after_first_config),
     )
+    client._connection = cast(Any, connection)
     host = SimpleNamespace(
         host_pid=os.getpid(), child_pid=os.getpid(),
         proc=SimpleNamespace(pid=os.getpid(), poll=lambda: None), boundary="local",
@@ -359,8 +396,8 @@ async def test_acquisition_launch_configuration_rechecks_each_actual_effect(loca
     retain_synthetic_transport(rig.owner, client, host)
     with pytest.raises(RuntimeCustodyError, match="open epoch"):
         await client.new_session(rig.target.cwd, acquisition_launch=rig.owner)
-    client._connection.new_session.assert_awaited_once()
-    client._connection.set_config_option.assert_awaited_once()
+    connection.new_session.assert_awaited_once()
+    connection.set_config_option.assert_awaited_once()
     assert rig.runtime.store.journal.read_launch(rig.original)["result"]["native_session_id"] == "native-new"
 
 
@@ -370,9 +407,9 @@ async def test_acquisition_launch_configuration_rechecks_each_actual_effect(loca
     {"host": "remote"}, {"remote_acp": {"url": "https://example.invalid"}},
     {"venue": {"instance_id": "remote"}},
 ])
-def test_acquisition_launch_unsupported_targets_never_begin(local_launch, changes):
-    from agent_bridge.acquisition_launch_owner import require_local
-
+def test_acquisition_launch_unsupported_targets_never_begin(
+    local_launch: SimpleNamespace, changes: dict[str, Any],
+) -> None:
     rig = local_launch
     with pytest.raises(RuntimeCustodyError, match="exact local"):
         require_local(replace(rig.target, **changes))
@@ -380,7 +417,9 @@ def test_acquisition_launch_unsupported_targets_never_begin(local_launch, change
 
 
 @pytest.mark.asyncio
-async def test_acquisition_launch_pending_association_cannot_downgrade_to_ordinary(local_launch):
+async def test_acquisition_launch_pending_association_cannot_downgrade_to_ordinary(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     with pytest.raises(RuntimeCustodyError, match="actual original frontend"):
         await rig.runtime.acquire(rig.original)
@@ -388,7 +427,9 @@ async def test_acquisition_launch_pending_association_cannot_downgrade_to_ordina
 
 
 @pytest.mark.asyncio
-async def test_acquisition_launch_associated_session_cannot_auto_resume(local_launch):
+async def test_acquisition_launch_associated_session_cannot_auto_resume(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     rig.session.status = SessionStatus.STOPPED
     rig.db.update_session_status(rig.session.session_id, "stopped", 2.0)
@@ -400,8 +441,8 @@ async def test_acquisition_launch_associated_session_cannot_auto_resume(local_la
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late_association", [False, True])
 async def test_acquisition_launch_resync_rechecks_original_association_before_teardown(
-    local_launch, monkeypatch, late_association,
-):
+    local_launch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, late_association: bool,
+) -> None:
     from agent_bridge import session_manager as core
 
     rig = local_launch
@@ -416,12 +457,14 @@ async def test_acquisition_launch_resync_rechecks_original_association_before_te
 
         original_association = acquisition_launch_owner.session_association
 
-        def observe_association_under_lock(manager, session):
+        def observe_association_under_lock(
+            manager: SessionManager, session: Session,
+        ) -> str | None:
             if not session._lifecycle_lock.locked():
                 return None
             return original_association(manager, session)
 
-        async def prepared(*_args, **_kwargs):
+        async def prepared(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
             return SimpleNamespace()
 
         monkeypatch.setattr(acquisition_launch_owner, "session_association", observe_association_under_lock)
@@ -436,9 +479,9 @@ async def test_acquisition_launch_resync_rechecks_original_association_before_te
     assert rig.session.status == SessionStatus.IDLE
 
 
-def test_acquisition_launch_durable_association_keeps_recovery_excluded(local_launch):
-    from agent_bridge.session_manager import SessionManager
-
+def test_acquisition_launch_durable_association_keeps_recovery_excluded(
+    local_launch: SimpleNamespace,
+) -> None:
     rig = local_launch
     sid = rig.session.session_id
     assert not rig.db.get_session(sid)["background_recovery_enabled"]
@@ -448,5 +491,6 @@ def test_acquisition_launch_durable_association_keeps_recovery_excluded(local_la
     rig.db.execute_write(
         "UPDATE sessions SET background_recovery_enabled=1 WHERE id=?", (sid,),
     )
-    successor = SessionManager(rig.db)
-    assert not successor.get_session(sid).background_recovery_enabled
+    recovered = SessionManager(rig.db).get_session(sid)
+    assert recovered is not None
+    assert not recovered.background_recovery_enabled
