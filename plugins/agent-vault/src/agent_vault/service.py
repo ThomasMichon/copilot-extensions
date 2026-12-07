@@ -1323,7 +1323,7 @@ def main() -> None:
     if args.ensure_selected:
         from .service_generation import ensure_selected
 
-        sys.exit(0 if ensure_selected() else 1)
+        sys.exit(0 if ensure_selected(timeout=300.0) else 1)
 
     if args.ping:
         resp = send_command({"action": "ping"})

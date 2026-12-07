@@ -685,7 +685,7 @@ class ServiceGeneration:
 
 
 def ensure_selected(timeout: float = 60.0) -> bool:
-    """Ensure this installed generation without stopping or relying on its peer."""
+    """Ensure the selected generation, waiting up to timeout seconds (60 by default)."""
     from . import service
     from .launch import spawn_service
 
