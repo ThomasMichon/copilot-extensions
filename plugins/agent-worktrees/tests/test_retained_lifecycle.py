@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -169,3 +170,33 @@ def test_cwd_discovery_reads_existing_records_without_adopting(
         assert "existing tracked worktree" in rendered["error"]
         assert not (cfg.tracking_dir() / "external.yaml").exists()
     assert {path.relative_to(records): path.read_bytes() for path in records.rglob("*") if path.is_file()} == before
+
+
+def test_receiving_recovery_keeps_the_shared_cached_ledger_unrecovered(
+    graph: Graph, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import receiving_allocation, record_cache, retained_checkout
+
+    record = graph.records["child"]
+    config = graph.select("child")
+    ledger = cfg.project_dir(record.repo) / "worktrees" / f"{record.worktree_id}.yaml"
+    receipt = {"token": "a" * 32}
+    claimed = copy.deepcopy(record)
+    claimed.receiving_allocation = receipt
+    claimed.receiving_allocation_present = True
+
+    def recover(current: tracking.WorktreeRecord, records: Path, *, upgrade_journal: bool = True) -> bool:
+        current.receiving_allocation = receipt
+        current.receiving_allocation_present = True
+        return True
+
+    def require(current: tracking.WorktreeRecord, config: cfg.Config, *, local_record: bool = False) -> None:
+        return None
+
+    monkeypatch.setattr(receiving_allocation, "recover_missing", recover)
+    monkeypatch.setattr(receiving_allocation, "require_record", require)
+
+    assert retained_checkout._receiving_repo(claimed, config) is config.repos[record.repo]
+    cached = record_cache.cached_load(ledger, tracking._load_record_uncached, copy_result=False)
+    assert not cached.receiving_allocation_present
+    assert cached.receiving_allocation is None
