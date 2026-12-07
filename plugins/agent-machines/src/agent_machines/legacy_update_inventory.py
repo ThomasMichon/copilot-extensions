@@ -167,6 +167,7 @@ def inventory_legacy_updates(
                     snapshot,
                     "sweep",
                     home=home,
+                    expected_user=snapshot.observed_user,
                 ):
                     raise RetirementRefused("same-name task ownership cannot be verified")
                 if present and (snapshot.state or "").casefold() not in {

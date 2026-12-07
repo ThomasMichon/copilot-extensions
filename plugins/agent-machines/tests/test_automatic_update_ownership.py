@@ -662,6 +662,19 @@ def test_automatic_ownership_windows_inventory_preserves_uncertainty(
                 working_directory=_tasks.task_working_directory(tmp_path),
                 trigger_kind="daily",
                 trigger_value=1,
+                observed_user=r"EXAMPLE\User",
+                user_id=r"EXAMPLE\User",
+                start_boundary=(
+                    "2026-01-02T04:00:00" if _tasks is fleet_update_tasks
+                    else "2026-01-02T03:00:00"
+                ),
+                end_boundary="",
+                repetition_seconds=0,
+                execution_limit_seconds=0,
+                random_delay_seconds=0,
+                disallow_start_if_on_batteries=False,
+                stop_if_going_on_batteries=False,
+                start_when_available=True,
             )
 
         monkeypatch.setattr(

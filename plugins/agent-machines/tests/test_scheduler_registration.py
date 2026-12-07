@@ -37,7 +37,7 @@ def windows_registration_runner(
     def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
         script = argv[-1]
         calls.append(script)
-        if "ConvertTo-Json" in script:
+        if "Register-ScheduledTask" not in script:
             return fleet_update.CommandResult(argv, 0, json.dumps(state))
         assert "Register-ScheduledTask" in script
         assert "Stop-ScheduledTask" not in script
@@ -63,7 +63,7 @@ def test_scheduler_registration_windows_absent_or_owned_inactive_old_allowed(
             arguments=historical_windows_arguments(fleet_update_tasks, home=tmp_path)[0],
         )
         if old
-        else {"present": False}
+        else windows_payload(tmp_path, present=False)
     )
     calls: list[str] = []
     result = fleet_update.reconcile_scheduled_task(
@@ -272,6 +272,8 @@ def self_windows_payload(
 ) -> dict[str, Any]:
     return windows_payload(
         home,
+        task_name=TIER_SPECS["sweep"].task_name,
+        start_boundary="2026-01-02T03:00:00",
         description=self_update_tasks.task_description("sweep"),
         arguments=self_update_tasks.task_action_arguments("sweep", home=home, machine=machine),
         working_directory=self_update_tasks.task_working_directory(home),
@@ -310,14 +312,16 @@ def test_self_registration_windows_rebinds_exact_owned_inactive_definition(
     scripts = [script for script in calls if "Register-ScheduledTask" in script]
     assert len(scripts) == 1
     guard, action = scripts[0].split("$action = New-ScheduledTaskAction", 1)
-    old_arguments = self_update_tasks._ps_literal(initial["arguments"])
+    from agent_machines.windows_scheduler_query import _ps_literal
+
+    old_arguments = _ps_literal(initial["arguments"])
     new_arguments = self_update_tasks._ps_literal(
         self_update_tasks.task_action_arguments("sweep", home=tmp_path, machine=new),
     )
-    assert f"-notin @({old_arguments})" in guard
+    assert f"arguments = {old_arguments}" in guard
     assert new_arguments not in guard
     assert f"-Argument {new_arguments}" in action
-    assert "'Ready', 'Disabled'" in guard
+    assert "Scheduled Task changed or cannot be verified" in guard
 
 
 @pytest.mark.parametrize(

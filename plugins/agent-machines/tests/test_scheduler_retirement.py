@@ -33,6 +33,9 @@ def isolated_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def windows_payload(home: Path, **overrides: Any) -> dict[str, Any]:
     return {
         "present": True,
+        "task_name": fleet_update_tasks.TIER_SPECS["sweep"].task_name,
+        "observed_user": r"EXAMPLE\User",
+        "user_id": r"EXAMPLE\User",
         "enabled": True,
         "state": "Ready",
         "task_path": "\\",
@@ -46,6 +49,14 @@ def windows_payload(home: Path, **overrides: Any) -> dict[str, Any]:
         "working_directory": fleet_update_tasks.task_working_directory(home),
         "trigger_kind": "daily",
         "trigger_value": 1,
+        "start_boundary": "2026-01-02T04:00:00",
+        "end_boundary": "",
+        "repetition_seconds": 0,
+        "execution_limit_seconds": 0,
+        "random_delay_seconds": 0,
+        "disallow_start_if_on_batteries": False,
+        "stop_if_going_on_batteries": False,
+        "start_when_available": True,
         **overrides,
     }
 
@@ -59,7 +70,7 @@ def windows_runner(
     def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
         script = argv[-1]
         calls.append(script)
-        if "ConvertTo-Json" in script:
+        if "Unregister-ScheduledTask" not in script:
             return fleet_update.CommandResult(argv, 0, json.dumps(payload))
         assert "Unregister-ScheduledTask" in script
         return fleet_update.CommandResult(argv, 1 if failure else 0, "", failure or "")
