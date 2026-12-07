@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import subprocess
+import types
 import typing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -596,26 +597,31 @@ def test_provisional_fallback_outlives_cherry_backoff_until_the_tier_dirty_windo
 ) -> None:
     _common, _git_dir, worktree = layout
     fake.overrides["rev-list"] = f"1\t{go._CHERRY_MAX_BEHIND + 50}\n"
+    monkeypatch.setattr(git_classification_memo, "time", types.SimpleNamespace(monotonic=clock))
 
     def cherry_times_out(*args: str, **options: typing.Any) -> subprocess.CompletedProcess[str]:
         if args and args[0] == "cherry":
+            fake.calls.append("cherry")
             raise subprocess.TimeoutExpired(["git", *args], go._FAR_BEHIND_CHERRY_TIMEOUT)
         return fake(*args, **options)
 
     monkeypatch.setattr(go, "git", cherry_times_out)
     backoff = git_classification_memo.CHERRY_BACKOFF_SECONDS
-    assert memo.DORMANT.dirty_ttl > backoff
-    assert _classify(worktree, tier=memo.DORMANT).state == WorktreeState.WIP
+    assert memo.DORMANT.dirty_ttl > backoff > memo.HOT.dirty_ttl
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
     # A roster pass longer than the cherry backoff still reuses the dormant fallback.
     clock.now += backoff + 1
     assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
     clock.now += memo.DORMANT.dirty_ttl - backoff - 1
-    assert "merge-base" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
 
     # Expiry follows the tier of each lookup, not the tier at store time.
     clock.now += backoff
-    assert "merge-base" in _calls(fake, lambda: _classify(worktree, tier=memo.HOT))
-    assert _calls(fake, lambda: _classify(worktree, tier=memo.HOT)) == []
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.HOT))
+    clock.now += backoff - 1
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.HOT)) == ["status"]
+    clock.now += 1
+    assert "cherry" in _calls(fake, lambda: _classify(worktree, tier=memo.HOT))
     clock.now += backoff + 1
     assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
 
