@@ -117,14 +117,14 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 - [ ] Check the legacy installer's produced footprint: an isolated install, inventory of what it creates, and uninstall, compared with the declaration. Neither the digests nor any current test did this.
 
 ### Phase 3 — Central lists
-- [ ] Workflow path filters and installer asset lists use globs or per-directory declarations. Human-output declarations were hash pins (below). `tools/typecheck-projects.json` stays: it holds per-project settings, not an enumeration, and caused 2 of 942 replayed conflicts.
+- [x] Workflow path filters and installer asset lists use globs or per-directory declarations. Dropped ([journal](<journal/2026/12.07 replay-residual-and-validation.md>)): the only such conflicts left in the replay were 2 PRs on a deliberately narrow native-lane path filter. Human-output declarations were hash pins (below). `tools/typecheck-projects.json` stays: it holds per-project settings, not an enumeration, and caused 2 of 942 replayed conflicts.
 
 ### Phase 4 — Monolithic docs
-- [x] `TESTING.md`: one page per topic under `docs/testing/` behind an index (#15700).
-- [ ] `docs/pipelines.md`: per-component documents behind an index.
+- [x] `TESTING.md`: one page per topic under `docs/testing/` behind an index (#15700, #15713).
+- [x] `docs/pipelines.md`: dropped ([journal](<journal/2026/12.07 replay-residual-and-validation.md>)); each of its 3 replayed conflicts also collided on real source.
 
 ### Phase 5 — Vendored copies
-- [ ] Materialize shared-library copies at build or package time instead of checking them in.
+- [x] Materialize shared-library copies at build or package time instead of checking them in. Dropped ([journal](<journal/2026/12.07 replay-residual-and-validation.md>)): no replayed PR conflicted only on a vendored copy.
 
 ### Phase 6 — Keep it fixed
 - [ ] Scheduled conflict-hotspot report using the measurement above.
@@ -134,7 +134,7 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 Found by scanning tracked files for the SHA-256 of another tracked file's current bytes, plus the conflict replay. Each is retired, moved to a post-merge workflow, or shown not to require contributor updates.
 - [x] `tools/promotion-unit-manifest.json` source digests (1,657) — Phase 1.
 - [x] Agent MCP uninstall-profile `producers` digests — Phase 2.
-- [ ] `# payload-command-catalog-sha256:` headers (41 files).
+- [x] `# payload-command-catalog-sha256:` headers (41 files) — not a contributor step: Dev CI only source-checks them and release materialization regenerates them.
 - [ ] `plugins/copilot-extensions-maintainer/python-emitted-inputs.json` digests.
 - [ ] Agent Bridge wire-contract evidence (`plugins/agent-bridge/contract/`) and captured test fixtures (`plugins/agent-bridge/tests/fixtures/`): classify whether captures are contributor steps.
 - [ ] Inline digest constants in source (for example `plugins/agent-mcp/scripts/installer_dependency_policy.py`).
@@ -142,8 +142,8 @@ Found by scanning tracked files for the SHA-256 of another tracked file's curren
 
 ## Validation Plan
 
-- [ ] Each phase keeps its derived file's objective: tests prove the same refusals (missing/skipped/extra tests, unadmitted imports, changed bytes during a run, unreleased closure, stale reuse evidence).
-- [ ] A PR that edits only production source in the packet's closure needs no other file change and passes required CI.
+- [x] Each phase keeps its derived file's objective: tests prove the same refusals (missing/skipped/extra tests, unadmitted imports, changed bytes during a run, unreleased closure, stale reuse evidence).
+- [x] A PR that edits only production source in the packet's closure needs no other file change and passes required CI (#15711, #15713; [journal](<journal/2026/12.07 replay-residual-and-validation.md>)).
 - [x] Promotion qualifies and publishes a candidate end to end after Phase 1.
 - [ ] Re-run the conflict replay on PRs merged after Phase 1 and after Phase 6; the non-source conflict share falls toward zero.
 
