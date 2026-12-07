@@ -91,7 +91,7 @@ def timer_properties_match_rendered(
     Unknown/missing/duplicate properties and unsupported renderer forms refuse.
     Next-elapse and last-trigger timestamps describe execution, not recurrence.
 
-    This function performs no I/O and has no scheduler callers. A match covers
+    This function performs no I/O. A match covers
     only the Timer interface, never the common Unit or Service definitions,
     file ownership, manager identity/freshness, inactivity or effect authority.
     Uncertainty here must not veto an incoming installation.

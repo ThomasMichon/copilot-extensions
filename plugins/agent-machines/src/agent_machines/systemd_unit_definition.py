@@ -204,7 +204,7 @@ def unit_properties_match_rendered(
     State, capabilities, jobs, references, timestamps and reload hints are typed
     observations, not activity admission or definition freshness. A match does
     not cover Service/Timer properties, file ownership, endpoint identity or
-    effect authority. No scheduler caller uses this function; an unmatched
+    effect authority. Rebuild binding composes this with those checks; an unmatched
     outgoing unit must not veto an incoming installation.
     """
     if (

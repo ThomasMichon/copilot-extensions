@@ -60,10 +60,16 @@ def _freeze(value: object) -> FrozenValue:
 async def _properties(
     bus: MessageBus, owner: str, unit: reader.LoadedUnit, interface: str,
 ) -> tuple[tuple[str, FrozenVariant], ...]:
+    return await _path_properties(bus, owner, unit.object_path, interface)
+
+
+async def _path_properties(
+    bus: MessageBus, owner: str, path: str, interface: str,
+) -> tuple[tuple[str, FrozenVariant], ...]:
     from dbus_fast import Variant
 
     values = reader._value(await reader._call(
-        bus, owner, unit.object_path, _PROPERTIES, "GetAll", "s", [interface],
+        bus, owner, path, _PROPERTIES, "GetAll", "s", [interface],
     ), "a{sv}")
     if not isinstance(values, dict) or not values:
         raise reader.ManagerReadError("invalid-unit-properties")

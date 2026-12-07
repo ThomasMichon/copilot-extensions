@@ -141,7 +141,7 @@ def cgroup_properties_match(
     Getters can hide stored fields (DelegateControllers is empty when delegation
     is off); this exposed-value comparison is not stored-definition proof.
     Other Service contexts, common Unit properties, file/manager binding and
-    fresh mutation admission remain separate. This unwired helper performs no
+    fresh mutation admission remain separate. This comparison performs no
     I/O, grants no ownership or retirement permission and must not turn an
     unmatched outgoing registration into an incoming-installation veto.
     """

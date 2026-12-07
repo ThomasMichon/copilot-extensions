@@ -13,6 +13,7 @@ from . import systemd_referenced_reader as referenced
 if TYPE_CHECKING:
     from dbus_fast import Message
     from dbus_fast.aio import MessageBus
+    from .systemd_manager_defaults import ManagerDefaults
 
 
 class ManagerReloadError(reader.ManagerReadError):
@@ -38,6 +39,7 @@ class ReloadedManagerObservation:
     before: reader.ManagerObservation
     definitions: referenced.ReferencedManagerObservation
     reload_cycles: int
+    defaults: ManagerDefaults | None = None
 
 
 class _ReloadGuard(Protocol):
@@ -121,6 +123,7 @@ async def reload_and_read_manager_definitions(
 async def _reload_and_read_manager_definitions(
     names: tuple[str, ...], *, bus_path: Path, account_uid: int, timeout: float,
     guard: _ReloadGuard | None = None,
+    include_defaults: bool = False,
 ) -> ReloadedManagerObservation:
     submitted = False
 
@@ -130,6 +133,11 @@ async def _reload_and_read_manager_definitions(
     ) -> ReloadedManagerObservation:
         nonlocal submitted
         before = await reader._observe(bus, path, uid, units)
+        defaults = None
+        if include_defaults:
+            from .systemd_manager_defaults import read_manager_defaults
+
+            defaults = await read_manager_defaults(bus, before)
         if guard is not None:
             guard.before_reload(before)
             reader._require_operation_time(operation_deadline)
@@ -158,7 +166,13 @@ async def _reload_and_read_manager_definitions(
         if replace(after, units=before.units) != before:
             raise reader.ManagerReadError("manager-changed")
         definitions = await referenced._observe_units(bus, after, units)
-        result = ReloadedManagerObservation(before, definitions, signals.completed)
+        if include_defaults:
+            if await read_manager_defaults(bus, after) != defaults:
+                raise reader.ManagerReadError("manager-defaults-changed")
+            final = await reader._observe(bus, path, uid, units)
+            if replace(final, units=before.units) != before:
+                raise reader.ManagerReadError("manager-changed")
+        result = ReloadedManagerObservation(before, definitions, signals.completed, defaults)
         if guard is not None:
             guard.after_read(result)
         signals.require_complete()

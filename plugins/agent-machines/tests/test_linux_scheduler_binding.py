@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 import os
 from pathlib import Path
+import shlex
 import sys
 import time
+from typing import Any
 
 import pytest
 
@@ -16,6 +19,8 @@ from agent_machines import linux_scheduler_binding as binding
 from agent_machines import scheduler_retirement as retirement
 from agent_machines import systemd_manager_reader as reader
 from agent_machines import systemd_reload_reader as reload_reader
+from agent_machines import systemd_manager_defaults as defaults
+from agent_machines.systemd_referenced_reader import FrozenValue, FrozenVariant
 from agent_machines.self_update_state import TIER_SPECS
 
 if sys.platform != "linux":
@@ -25,6 +30,21 @@ from dbus_fast import Message, Variant
 
 from .test_systemd_manager_reader import BUS_PATH
 from .test_systemd_reload_reader import ReloadBus
+from .test_systemd_manager_defaults import PROCESS, fixture_defaults, properties as manager_properties
+from .test_systemd_unit_definition import properties as unit_properties
+from .test_systemd_execution_context import properties as execution_properties
+from .test_systemd_service_controls import properties as service_properties
+from .test_systemd_cgroup_definition import properties as cgroup_properties
+from .test_systemd_timer_definition import properties as timer_properties
+
+
+def _thaw(value: FrozenValue) -> Any:
+    return [_thaw(item) for item in value] if isinstance(value, tuple) else value
+
+
+@pytest.fixture(autouse=True)
+def addressed_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(defaults, "read_process_defaults", lambda manager: PROCESS)
 
 
 class BindingBus(ReloadBus):
@@ -60,22 +80,51 @@ class BindingBus(ReloadBus):
             (self.directory / f"{stem}.timer").write_bytes(
                 tasks.render_linux_timer_unit(tier).encode("utf-8"),
             )
+        self.bodies = {name: (self.directory / name).read_text() for name in self.names}
+
+    async def call(self, request: Message) -> Message:
+        if request.member == "GetAll" and request.path == reader._MANAGER_PATH:
+            request.serial = len(self.calls) + 1
+            self.calls.append(request)
+            values = manager_properties()
+            reply = Message.new_method_return(
+                request, "a{sv}",
+                [{key: Variant(value.signature, _thaw(value.value)) for key, value in values.items()}],
+            )
+            assert request.destination is not None
+            reply.sender = request.destination
+            return self.change(request, reply)
+        return await super().call(request)
+
+    def _definition(self, name: str, interface: str) -> dict[str, Variant]:
+        inherited = fixture_defaults()
+        body = self.bodies[name] if name in self.bodies else (self.directory / name).read_text()
+        fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+        stem = name.rsplit(".", 1)[0]
+        if interface == reader._MANAGER + ".Unit":
+            values = unit_properties(
+                name=name, description=fields["Description"],
+                directory=fields.get("WorkingDirectory", ""),
+            )
+            values["FragmentPath"] = FrozenVariant("s", str(self.directory / name))
+        elif name.endswith(".service"):
+            argv = tuple(shlex.split(fields["ExecStart"]))
+            environment = tuple(shlex.split(fields.get("Environment", "")))
+            values = {
+                **service_properties(argv, inherited.service),
+                **execution_properties(inherited.execution, fields["WorkingDirectory"], environment),
+                **cgroup_properties(inherited.cgroup),
+            }
+        else:
+            values = timer_properties(service=stem + ".service", calendar=fields.get("OnCalendar"))
+        return {key: Variant(value.signature, _thaw(value.value)) for key, value in values.items()}
 
     def _binding_reply(self, request: Message, reply: Message) -> Message:
         if request.member == "Get":
             reply.body = [Variant("as", [str(path) for path in self.paths])]
-        elif request.member == "GetAll" and request.body == [reader._MANAGER + ".Unit"]:
+        elif request.member == "GetAll":
             name = self.names[self.objects.index(request.path)]
-            reply.body = [{
-                "Id": Variant("s", name),
-                "Names": Variant("as", [name]),
-                "LoadState": Variant("s", "loaded"),
-                "FragmentPath": Variant("s", str(self.directory / name)),
-                "SourcePath": Variant("s", ""),
-                "Following": Variant("s", ""),
-                "DropInPaths": Variant("as", []),
-                "Transient": Variant("b", False),
-            }]
+            reply.body = [self._definition(name, request.body[0])]
         return self.change(request, reply)
 
 
@@ -112,6 +161,105 @@ def test_complete_batch_binds_one_reload_without_changing_canonical_bytes(
     result.verify_files()
     assert len(bus.calls) == calls
     assert bus.disconnected and bus.settled and not bus.references and not bus.subscribed
+
+
+def test_nondefault_user_umask_binds_to_pinned_process(
+    bus: BindingBus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        defaults, "read_process_defaults", lambda manager: replace(PROCESS, umask=0o077),
+    )
+
+    def configured_mask(request: Message, reply: Message) -> Message:
+        if request.member == "GetAll" and request.body == [reader._MANAGER + ".Service"]:
+            reply.body[0]["UMask"] = Variant("u", 0o077)
+        return reply
+
+    bus.change = configured_mask
+    result = query(bus)
+    assert result.manager.defaults is not None
+    assert result.manager.defaults.execution.umask == 0o077
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled
+
+
+def timer_slack_getters(
+    bus: BindingBus, *, raw: int, service: int, after_reload: int | None = None,
+) -> None:
+    def getters(request: Message, reply: Message) -> Message:
+        if request.member == "GetAll" and request.path == reader._MANAGER_PATH:
+            changed = after_reload is not None and any(
+                call.member == "Reload" for call in bus.calls
+            )
+            reply.body[0]["TimerSlackNSec"] = Variant(
+                "t", after_reload if changed else raw,
+            )
+        elif request.member == "GetAll" and request.body == [reader._MANAGER + ".Service"]:
+            reply.body[0]["TimerSlackNSec"] = Variant("t", service)
+        return reply
+
+    bus.change = getters
+
+
+def test_service_timer_slack_uses_v255_signed_getter(bus: BindingBus) -> None:
+    raw = 2**64 + 3_000_000_000 - 2**32
+    timer_slack_getters(bus, raw=raw, service=0)
+    result = query(bus)
+    assert result.manager.defaults is not None
+    assert result.manager.defaults.execution.timer_slack_nsec == 0
+    assert result.manager.defaults.raw_timer_slack_nsec == raw
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled
+
+
+def test_changed_raw_timer_slack_is_not_hidden_by_service_clamping(bus: BindingBus) -> None:
+    timer_slack_getters(bus, raw=2**64 - 1, service=0, after_reload=2**64 - 2)
+    with pytest.raises(reload_reader.ManagerReloadError, match="manager-defaults-changed") as raised:
+        query(bus)
+    assert raised.value.reload_submitted
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled
+
+
+def test_unsupported_timer_slack_encoding_refuses_before_reload(bus: BindingBus) -> None:
+    timer_slack_getters(bus, raw=2**31, service=0)
+    with pytest.raises(reload_reader.ManagerReloadError, match="TimerSlackNSec") as raised:
+        query(bus)
+    assert not raised.value.reload_submitted
+    assert not any(call.member == "Reload" for call in bus.calls)
+    assert bus.disconnected and bus.settled
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_current_and_historical_owned_bodies_reach_complete_effective_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    variants = retirement.owned_linux_service_bodies(
+        kind, tasks, "sweep", home=tmp_path / "home with spaces",
+    )
+    for index in range(len(variants)):
+        bus = BindingBus(tmp_path / f"case {index} with spaces", kind)
+        bus_body = sorted(retirement.owned_linux_service_bodies(
+            kind, tasks, "sweep", home=bus.home,
+        ))[index]
+        stem = tasks.TIER_SPECS["sweep"].task_name
+        bus.tiers = ("sweep",)
+        bus.names = (stem + ".service", stem + ".timer")
+        bus.objects = tuple(f"/org/freedesktop/systemd1/unit/unit{i}" for i in range(2))
+        bus.loaded = set(bus.names)
+        bus.bodies = {
+            bus.names[0]: bus_body,
+            bus.names[1]: tasks.render_linux_timer_unit("sweep"),
+        }
+        for name, contents in bus.bodies.items():
+            (bus.directory / name).write_bytes(contents.encode())
+        monkeypatch.setattr(reader, "_new_bus", lambda address: bus)
+        result = query(bus)
+        assert result.pairs[0].service_body == bus_body and result.manager.defaults is not None
+        assert sum(call.member == "Reload" for call in bus.calls) == 1
+        assert bus.disconnected and bus.settled
 
 
 @pytest.mark.parametrize("change", ["missing-service", "missing-timer", "foreign", "symlink"])
@@ -176,7 +324,10 @@ def test_mid_interval_changes_discard_binding_without_replay_or_registration_mut
 
     def mutate(request: Message, reply: Message) -> Message:
         nonlocal changed
-        if request.member != member or changed:
+        if (
+            request.member != member or changed
+            or request.member == "GetAll" and request.path == reader._MANAGER_PATH
+        ):
             return reply
         changed = True
         if change == "file":
@@ -225,6 +376,69 @@ def test_rebuilt_fragment_identity_must_match_the_captured_scope(
     assert raised.value.reload_submitted
     assert sum(call.member == "Reload" for call in bus.calls) == 1
     assert bus.disconnected and bus.settled and not bus.references
+
+
+@pytest.mark.parametrize("interface,name,value", [
+    ("Unit", "DefaultDependencies", Variant("b", False)),
+    ("Service", "Nice", Variant("i", 5)),
+    ("Service", "Environment", Variant("as", ["FOREIGN=value"])),
+    ("Service", "CPUAccounting", Variant("b", False)),
+    ("Service", "ExecStop", Variant("a(sasbttttuii)", [
+        ["/foreign", ["/foreign"], False, 0, 0, 0, 0, 0, 0, 0],
+    ])),
+    ("Timer", "RandomizedDelayUSec", Variant("t", 1)),
+    ("Service", "UnknownConfiguration", Variant("s", "foreign")),
+])
+def test_full_loaded_definitions_cannot_qualify_from_fragment_identity_alone(
+    bus: BindingBus, interface: str, name: str, value: Variant,
+) -> None:
+    def change(request: Message, reply: Message) -> Message:
+        if request.member == "GetAll" and request.body == [reader._MANAGER + "." + interface]:
+            reply.body[0][name] = value
+        return reply
+
+    bus.change = change
+    with pytest.raises(reload_reader.ManagerReloadError, match="effective") as raised:
+        query(bus)
+    assert raised.value.reload_submitted
+    assert sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled and not bus.references
+
+
+@pytest.mark.parametrize("name", ["DefaultRestartUSec", "TimerSlackNSec", "DefaultLimitCPUSoft"])
+def test_changed_defaults_discard_rebuilt_binding_without_replaying_reload(
+    bus: BindingBus, name: str,
+) -> None:
+    reads = 0
+
+    def change(request: Message, reply: Message) -> Message:
+        nonlocal reads
+        if request.member == "GetAll" and request.path == reader._MANAGER_PATH:
+            reads += 1
+            if reads == 2:
+                reply.body[0][name] = Variant("t", reply.body[0][name].value + 1)
+        return reply
+
+    bus.change = change
+    with pytest.raises(reload_reader.ManagerReloadError, match="manager-defaults-changed") as raised:
+        query(bus)
+    assert raised.value.reload_submitted
+    assert reads == 2 and sum(call.member == "Reload" for call in bus.calls) == 1
+    assert bus.disconnected and bus.settled and not bus.references
+
+
+def test_unsupported_profile_refuses_before_submitting_global_effect(bus: BindingBus) -> None:
+    def change(request: Message, reply: Message) -> Message:
+        if request.member == "GetAll" and request.path == reader._MANAGER_PATH:
+            reply.body[0]["Version"] = Variant("s", "256")
+        return reply
+
+    bus.change = change
+    with pytest.raises(reload_reader.ManagerReloadError, match="unsupported-manager-version") as raised:
+        query(bus)
+    assert not raised.value.reload_submitted
+    assert not any(call.member in {"Reload", "RefUnit"} for call in bus.calls)
+    assert bus.disconnected and bus.settled
 
 
 def test_unrelated_generator_output_does_not_invalidate_the_selected_names(bus: BindingBus) -> None:

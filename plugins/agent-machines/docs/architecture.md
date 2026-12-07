@@ -277,8 +277,15 @@ The caller still owns global-effect authority and lifecycle/file serialization
 for the entire operation. File identity checks detect stale inputs, not an
 adversarial writer's transient ABA. Returned evidence binds newly read stored
 configuration, not old cached ownership or all runtime-aware property getters.
-Independent manager defaults, effective-property comparison, activity admission,
-native qualification and fresh mutation-time protection remain separate.
+`linux_scheduler_effective.require_effective_linux_pair()` now composes the
+complete common Unit, Service controls/execution/cgroup and Timer comparisons.
+The exact Service property set must equal the union of those projections:
+unknown or missing configuration cannot disappear between comparators.
+Expected command parts come from the existing current/historical helpers and
+must re-render the admitted command exactly; environment and working-directory
+values come from the complete admitted body, not the compared unit.
+Activity admission, native qualification and fresh mutation-time protection
+remain separate.
 The released result's `verify_files()` only rechecks files/search entries; it
 does not retain manager references or acquire a lease. Errors and cancellation
 retain whether reload may have been submitted, with no replay. This API has no
@@ -290,7 +297,31 @@ pre-submission guard sends no reload and retains `reload_submitted=False`;
 expiry during the final guard discards the result with submission uncertainty
 preserved. These checks do not preempt a synchronous filesystem read itself.
 
-`systemd_unit_definition.unit_properties_match_rendered()` is a pure, unwired
+`systemd_manager_defaults.read_manager_defaults()` reads the pinned manager's
+properties on that same dedicated connection, around the rebuild interval.
+The supported version is 255 with explicit seccomp feature reporting.
+Resource limits, accounting, timeouts, output modes, OOM, timing and start-limit
+defaults come from that manager, never the unit being compared.
+`systemd_process_defaults.read_process_defaults()` pins the addressed manager's
+proc directory and checks its account, PID/start time and executable identity
+around inherited coredump, nice, I/O-priority and CPU-scheduling reads. Executable
+ELF architecture must match the manager's report. Supported executable and
+reader ABIs are 64-bit little-endian x86-64 and arm64; unsupported or unavailable
+evidence refuses. The I/O-priority syscall uses the reader's ABI and the
+addressed manager PID, not the reader process's own defaults. The user-unit
+umask comes from the pinned manager's proc status: systemd 255's `unit_init()`
+overrides the execution-context initializer with that process value, including
+PAM or `user@.service` customization. Missing, malformed or changed masks refuse
+without changing any process umask. A changed default/profile/process snapshot
+discards the rebuilt result without replaying reload. These reads are not native
+qualification or a mutation lease; production loaded retirement remains refused.
+The raw manager `TimerSlackNSec` remains part of that snapshot. For the Service
+expectation, the reader matches v255's differing getters: the manager converts
+the signed C `prctl()` result to unsigned 64-bit, while the Service clamps a
+negative result to zero. Values outside those signed-int encodings refuse
+before reload; different raw values remain changes even if both clamp to zero.
+
+`systemd_unit_definition.unit_properties_match_rendered()` is a pure
 comparison of all 99 common `Unit` properties exposed by systemd 255's `GetAll`.
 It compares canonical identity/description, fragment address, configuration and
 the supported non-instance user-unit graph: basic.target/app.slice service
@@ -321,7 +352,7 @@ not inactivity. `WatchdogUSec` reports the last-start/runtime override,
 initially infinity, not the stored watchdog setting; `NotifyAccess` also has a
 runtime override. Matching these exposed values cannot prove their stored
 directives. Missing, duplicate, extra, malformed or foreign controls refuse.
-The helper is pure and unwired. Execution-environment and cgroup contexts,
+The helper is pure. Execution-environment and cgroup contexts,
 common Unit properties, stored-definition/file/manager binding, retirement
 admission and native qualification remain open; a partial match grants no ownership or effect
 permission and cannot veto incoming installation.
@@ -335,7 +366,7 @@ explicit inputs from the addressed manager. Usage counters, effective CPU/node
 masks and cgroup path/id are typed observations, not inactivity or resource
 admission. Missing, duplicate, extra, malformed or changed configuration refuses.
 Getter matches do not prove stored fields: for example, `DelegateControllers`
-is empty whenever delegation is off. This pure, unwired comparison does not
+is empty whenever delegation is off. This pure comparison does not
 complete Service recognition, establish stored-definition/file/manager binding,
 authorize retirement or qualify native behavior. An unmatched outgoing
 registration must not veto an incoming installation.
@@ -345,18 +376,18 @@ registration must not veto an incoming installation.
 five hidden obsolete aliases. The caller supplies the canonical decoded
 working directory and environment (including historical no-PATH variants),
 the addressed user manager's 16 soft/hard resource defaults, and inherited
-umask, OOM, coredump, scheduling, timer-slack and stdio defaults. Explicit build
+profile umask, OOM, coredump, scheduling, timer-slack and stdio defaults. Explicit build
 word size and seccomp support select their build-dependent initial values.
 Other exposed execution controls must match canonical unset/default values;
 missing, duplicate, extra, malformed or changed properties refuse. It does not
 parse unit-file syntax or infer defaults from the compared unit. Getter masking
 and unexposed stored fields, such as file-backed stdio paths, mean a matching
-projection is not stored-definition/file/manager binding. The helper is pure and
-unwired: native qualification, complete recognition, inactivity and retirement
+projection is not stored-definition/file/manager binding. The helper is pure:
+native qualification, complete recognition, inactivity and retirement
 admission remain separate. A match grants no ownership or effect permission;
 an unmatched outgoing registration must not veto incoming installation.
 
-`systemd_timer_definition.timer_properties_match_rendered()` is a pure, unwired
+`systemd_timer_definition.timer_properties_match_rendered()` is a pure
 comparison of the complete supported `Timer` interface against a supplied
 canonical timer rendering. It compares the target service, hourly or daily
 recurrence, persistence and timing options; the implicit accuracy must come
