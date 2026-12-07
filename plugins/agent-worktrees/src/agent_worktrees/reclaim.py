@@ -242,7 +242,7 @@ def _session_cwd(entry: Path) -> str:
     try:
         import yaml
         with open(ws, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     except Exception:
         return ""
     if not isinstance(data, dict):

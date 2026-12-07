@@ -80,10 +80,10 @@ def test_primary_policy_keeps_the_v1_shape_installed_readers_accept(tmp_path: Pa
     assert scope_io.SCHEMA == "copilot-extensions.promotion-release-scope/v1"
     with pytest.raises(scope_io.ReleaseScopeError, match="exactly schema, release_roots and excluded"):
         scope_io.parse_scope({**_policy(), "excluded_patterns": {}})
-    without = scope_io.load_scope(tmp_path)
+    without = scope_io.load_policy(tmp_path)
     assert without is not None and without.excluded_patterns == ()
     (tmp_path / scope_io.PATTERNS_PATH).write_text(json.dumps(_patterns()), encoding="utf-8")
-    combined = scope_io.load_scope(tmp_path)
+    combined = scope_io.load_policy(tmp_path)
     assert combined is not None and combined.excluded == without.excluded
     assert combined.excluded_patterns == (("*", "*", "libs", "*", "tests"), ("*", "libs", "*", "tests"))
 
@@ -126,3 +126,92 @@ def test_tree_without_a_policy_is_not_projected(tmp_path: Path) -> None:
 
     assert scope_io.project_index(tmp_path, git) == []
 
+
+
+def _ignore(root: Path, files: dict[str, str]) -> scope_io.IgnoreScope:
+    for relative, text in files.items():
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text, encoding="utf-8")
+    return scope_io.IgnoreScope(root)
+
+
+def test_promotionignore_follows_gitignore_precedence(tmp_path: Path) -> None:
+    scope = _ignore(tmp_path, {
+        ".promotionignore": (
+            "# Dev only until named.\n/*\n\n# Released.\n!/plugins\n!/tools\n!/.github\n\n"
+            "# Planning.\n/efforts\n\n# Vendored tests.\n/*/*/libs/*/tests\n\n# Caches anywhere.\n"
+            "__pycache__\n*.py?\n"),
+        "plugins/.promotionignore": "# Plugin suites.\n/*/tests\n",
+        "plugins/keep/.promotionignore": "# This suite ships.\n!/tests\n",
+        "plugins/a/tests/.promotionignore": "# Cannot re-include under an excluded directory.\n!keep.py\n",
+        "tools/.promotionignore": (
+            "# Fixtures at any depth below tools.\n**/fixtures/*.json\n!/x/fixtures/kept.json\n\n"
+            "# Build outputs.\n/build/**\n"),
+    })
+    expected = {
+        "plugins/a/src/main.py": True, "plugins/a/tests/test_a.py": False,
+        "plugins/a/tests/keep.py": False, "plugins/a/testsuite/x.py": True,
+        "plugins/keep/tests/test_k.py": True, "plugins/b/libs/ssh/tests/t.py": False,
+        "plugins/b/libs/ssh/src/s.py": True, "tools/a/__pycache__/m.cpython-311.pyc": False,
+        "tools/m.pyc": False, "tools/m.py": True, "tools/fixtures": True,
+        "tools/fixtures/a.json": False, "tools/x/y/fixtures/b.json": False,
+        "tools/x/fixtures/kept.json": True, "tools/fixtures/a.txt": True,
+        "tools/build": True, "tools/build/x/y.txt": False, "efforts/x/README.md": False,
+        "brand-new/x.py": False, ".github/x/__pycache__/y.pyc": True,
+    }
+    assert {path: scope.released(path) for path in expected} == expected
+    excluding = scope.excluding_rule("plugins/a/tests/keep.py")
+    assert excluding is not None and excluding.source == "plugins/.promotionignore:2"
+    assert scope.unclassified(["plugins/x", "efforts/y", "brand-new/z", ".github/w"]) == ["brand-new"]
+
+
+@pytest.mark.parametrize("text, message", [
+    ("/efforts\n", "reason line"),
+    ("# Reason.\n/a\n\n/b\n", "reason line"),
+    ("#\n/a\n", "reason line"),
+    ("# Reason.\n/tests/\n", "trailing '/'"),
+    ("# Reason.\n/[ab]\n", "character classes"),
+    ("# Reason.\n\\#x\n", "escapes"),
+    ("# Reason.\n/a** \n", "trailing whitespace"),
+    ("# Reason.\n/a**/b\n", "whole path segment"),
+    ("# Reason.\n/a/../b\n", "not a relative path"),
+    ("# Reason.\n!\n", "not supported"),
+])
+def test_promotionignore_refuses_unsupported_or_unexplained_patterns(text: str, message: str) -> None:
+    with pytest.raises(scope_io.ReleaseScopeError, match=message):
+        scope_io.parse_ignore(text, "x/.promotionignore")
+
+
+def test_promotionignore_must_be_a_regular_file(tmp_path: Path) -> None:
+    (tmp_path / "plugins/.promotionignore").mkdir(parents=True)
+    with pytest.raises(scope_io.ReleaseScopeError, match="regular file"):
+        scope_io.IgnoreScope(tmp_path).released("plugins/a.py")
+
+
+def test_load_scope_selects_promotionignore_and_holds_it_to_the_json_policy(tmp_path: Path) -> None:
+    (tmp_path / "tools").mkdir()
+    (tmp_path / scope_io.POLICY_PATH).write_text(json.dumps(_policy()), encoding="utf-8")
+    assert isinstance(scope_io.load_scope(tmp_path), scope_io.ReleaseScope)
+    agreeing = (
+        "# Dev only until named.\n/*\n\n# Released.\n!/plugins\n!/tools\n!/README.md\n\n"
+        "# Planning.\n/efforts\n\n# Evidence.\n/plugins/agent-bridge/contract\n")
+    (tmp_path / scope_io.IGNORE_FILE).write_text(agreeing, encoding="utf-8")
+    checked = scope_io.load_scope(tmp_path)
+    assert isinstance(checked, scope_io.CheckedScope)
+    tracked = ["README.md", "efforts/a.md", "plugins/agent-bridge/contract/x.json", "tools/a.py", "new/b"]
+    assert scope_io.removed_paths(checked, tracked) == [
+        "efforts/a.md", "new/b", "plugins/agent-bridge/contract/x.json"]
+    assert checked.unclassified(tracked) == ["new"]
+    (tmp_path / "tools" / scope_io.IGNORE_FILE).write_text("# Drift.\n/a.py\n", encoding="utf-8")
+    drifted = scope_io.load_scope(tmp_path)
+    assert drifted is not None
+    with pytest.raises(scope_io.ReleaseScopeError, match="disagree about tools/a.py"):
+        drifted.released("tools/a.py")
+    (tmp_path / scope_io.IGNORE_FILE).write_text(agreeing.replace("!/README.md\n", ""), encoding="utf-8")
+    renamed = scope_io.load_scope(tmp_path)
+    assert renamed is not None
+    with pytest.raises(scope_io.ReleaseScopeError, match="classify top-level entries differently"):
+        renamed.unclassified(["README.md"])
+    (tmp_path / scope_io.POLICY_PATH).unlink()
+    assert isinstance(scope_io.load_scope(tmp_path), scope_io.IgnoreScope)
+    assert scope_io.omits(tmp_path, "efforts/plan.md")

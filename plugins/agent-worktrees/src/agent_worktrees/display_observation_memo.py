@@ -116,24 +116,36 @@ class _PackedReads:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._reads: dict[str, tuple[tuple[int, ...], dict[str, str]]] = {}
+        self._reads: dict[str, tuple[tuple[int, ...], dict[str, str], bool]] = {}
         self._closed = False
 
     def get(self, common: Path) -> dict[str, str] | None:
         """``_refs._packed_refs(common)``, reusing a read while the file is unchanged."""
+        read = self.shared(common)
+        return None if read is None else dict(read[0])
+
+    def shared(self, common: Path) -> tuple[dict[str, str], bool] | None:
+        """The read-only shared map and whether it names any ``refs/replace/`` ref.
+
+        The replace-ref scan runs once per stable read rather than once per
+        stamp validation; callers must not mutate the returned map.
+        """
         target = common / "packed-refs"
         key = os.path.normcase(os.path.normpath(target))
         before = _file_identity(target)
         with self._lock:
             reusable = None if self._closed or before is None else self._reads.get(key)
         if reusable is not None and reusable[0] == before:
-            return dict(reusable[1])
+            return reusable[1], reusable[2]
         packed = _refs._packed_refs(common)
-        if packed is not None and before is not None and _file_identity(target) == before:
+        if packed is None:
+            return None
+        replaced = _has_replace_refs(packed)
+        if before is not None and _file_identity(target) == before:
             with self._lock:
                 if not self._closed:
-                    self._reads[key] = (before, dict(packed))
-        return packed
+                    self._reads[key] = (before, packed, replaced)
+        return packed, replaced
 
     def close(self) -> None:
         with self._lock:
@@ -485,6 +497,10 @@ def _is_active(worktree_path: str, active_paths: set[str] | None) -> bool:
     return norm in active_paths
 
 
+def _has_replace_refs(packed: dict[str, str]) -> bool:
+    return any(name.startswith("refs/replace/") for name in packed)
+
+
 def _file_identity(target: Path) -> tuple[int, ...] | None:
     try:
         stat = os.stat(target)
@@ -503,9 +519,15 @@ def _layout(
     git_dir, common = dirs
     if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
         return None
-    packed = _refs._packed_refs(common) if packed_reads is None else packed_reads.get(common)
-    if packed is None or any(name.startswith("refs/replace/") for name in packed):
-        return None
+    if packed_reads is None:
+        packed = _refs._packed_refs(common)
+        if packed is None or _has_replace_refs(packed):
+            return None
+    else:
+        read = packed_reads.shared(common)
+        if read is None or read[1]:
+            return None
+        packed = read[0]
     try:
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip(_refs._WS)
     except (OSError, UnicodeDecodeError):

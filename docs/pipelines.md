@@ -193,7 +193,7 @@ relative to the file (`Class::test[param]`) to its reason. The runner deselects
 them and fails when an entry names no collected node or gives no reason. The
 excluded cases still run in their original suites.
 
-See [the unit packet reference](../TESTING.md#unit-only-promotion-packet).
+See [the unit packet reference](testing/unit-only-promotion-packet.md).
 The [reviewed burndown](../efforts/active/dev-branch-release-pipeline/promotion-burndown.md)
 owns the migration and completion gate. Source CI changes do not activate,
 resume or bypass Main's separately governed controller. Inspect its actual
@@ -545,7 +545,8 @@ explicit canonical and already-materialized source fixtures. Both use the real
 producer, materializer and runtime admission checker, including complete local
 engine/support assets, byte-stable reapplication and tamper refusal. A
 materialized installer correctly needs no second reference rewrite; a canonical
-installer must still demonstrate that rewrite and declaration rebinding.
+installer must still demonstrate that rewrite and the declaration its source
+line implies.
 
 Before the checkout-free merger can advance `main`, the exact pushed candidate
 has a separate consumer gate. `materialized-candidate-plan` validates its
@@ -1602,7 +1603,7 @@ contributions do not restart an executing source-admission run.
 | `maintainer-approval.yml` | `workflow_run` (signal), `push` to `dev` touching `.github/CODEOWNERS`, `schedule` (every 5 minutes), `workflow_dispatch` | Publishes the author-aware `maintainer-approval` commit status on the PR head from the default-branch evaluator. Signal runs, and the schedule as a backstop, catch up collaborators' PRs with a review (typically Copilot's, whose own signal is held for approval) that their latest status did not read. No PR code executes. |
 | `base-branch-reminder.yml` | `pull_request_target` → `main` | Hosts the trusted `main source gate`, the existing one-time retarget reminder, and identifier reporting for owner-authored PRs that pass admission. Gate permissions are contents-read only; any checkout is pinned trusted main, and PR commits are fetched only as Git data. No PR code executes. This replaces main-PR CI admission and post-CI scanning. |
 | `trusted-ci.yml` | `workflow_dispatch` | Routing metadata only: the old self-hosted PR integration route is retired; hardened periodic Linux integration belongs to `windows-coverage-rotation.yml`. |
-| `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](../TESTING.md#owner-only-hosted-windows-escape-hatch). |
+| `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](testing/owner-only-hosted-windows-escape-hatch.md). |
 
 `base-branch-reminder.yml` and `promote-trigger.yml` still use `pull_request_target`. Public repositories block that event by default, so a repository Actions event policy (Settings → Actions → Policies) allows it only for those workflow paths and the other events they use. Adding a new `pull_request_target` workflow requires extending that policy.
 
@@ -1646,8 +1647,8 @@ already-merged PRs' branches):
 | `module-health-watchdog.yml` | `schedule` (daily), `workflow_dispatch` | Proactively finds the single worst module-size-ceiling offender (organic drift no PR-time gate catches) and files/updates one tracking issue for it. |
 | `stale-branch-sweep.yml` | Weekly branch sweep, hourly label backstop, `label: [created, edited]`, `workflow_dispatch` | Deletes lingering merged-PR branches and independently removes exact label names configured through private policy. Label events and hourly runs never sweep branches. |
 | `installation-context-full.yml` | `schedule` (daily), `workflow_dispatch` | Full-sweep variant of the installation-context contract smoke check `ci.yml` runs per-PR. |
-| `installation-context-acceptance.yml` | `workflow_dispatch` | Explicit all-copy native diagnostic acceptance on fixed GitHub-hosted POSIX and Windows PowerShell 5.1 routes, partitioned by mode and pointer evidence. [Portfolio and exact-ref gate](../TESTING.md#derived-native-installation-diagnostics). |
-| `installer-diagnostics-acceptance.yml` | `workflow_dispatch` | Focused Worktrees capture/caller/guardian/real-UV controls through native Windows containment and the hardened Linux wrapper. Separate dispatch stays within GitHub's 25-input limit without changing required CI or the disabled Windows portfolio. [Focused installer scope](../TESTING.md#focused-installer-diagnostics). |
+| `installation-context-acceptance.yml` | `workflow_dispatch` | Explicit all-copy native diagnostic acceptance on fixed GitHub-hosted POSIX and Windows PowerShell 5.1 routes, partitioned by mode and pointer evidence. [Portfolio and exact-ref gate](testing/the-turn-key-runner.md#derived-native-installation-diagnostics). |
+| `installer-diagnostics-acceptance.yml` | `workflow_dispatch` | Focused Worktrees capture/caller/guardian/real-UV controls through native Windows containment and the hardened Linux wrapper. Separate dispatch stays within GitHub's 25-input limit without changing required CI or the disabled Windows portfolio. [Focused installer scope](testing/focused-installer-diagnostics.md). |
 | `context-handoff-exhaustive.yml` | `schedule` (weekly), `workflow_dispatch` | The real-git/child-process/lock-race exhaustive suite for `context-handoff`'s exhaustive test tree — deliberately its own workflow so its `schedule` trigger doesn't apply to the rest of `ci.yml`'s matrix. |
 | `crash-diagnostics-stress.yml` | `schedule` (daily), `workflow_dispatch` | Stress-tests `context-handoff` crash-diagnostics paths. |
 | `agent-dispatch-pwsh-race-exhaustive.yml` | `schedule` (weekly), `workflow_dispatch` | Runs `agent-dispatch`'s multi-process `pwsh` mutex-race tests (self-skipped by default in `ci.yml`'s smoke lane) on both `ubuntu-latest` and `windows-latest` — deliberately its own workflow for the same reason as `context-handoff-exhaustive.yml`. |
@@ -1703,26 +1704,36 @@ condition changes live admission.
 
 ### Main release scope
 
-`main` is the install form, not a full copy of `dev`. The reviewed policy
-`tools/promotion-release-scope.json` lists the top-level `release_roots`
-that promotion copies to `main`, and the `excluded` paths that stay on `dev`
-only. The separate reviewed `tools/promotion-release-scope-patterns.json`
-lists `excluded_patterns` for repeated dev-only shapes: each `*` matches
-exactly one path segment, and a match removes everything under that prefix.
-The patterns have their own file so the primary policy keeps its v1 shape. An
-installed Manager packages its own reader for local runtime promotion; a
-reader that predates patterns still composes newer source and only keeps those
-paths. Each exclusion and pattern carries a review reason. `build_promotion_tree` applies
-the policy to the composed index before control pinning, so the candidate,
-its signed `content_tree`, qualification and the complete-source proof all
-describe the same projected tree.
+`main` is the install form, not a full copy of `dev`. Per-directory
+`.promotionignore` files say what stays on `dev`, in gitignore syntax: a
+deeper file overrides a shallower one, a later line an earlier one, `!`
+re-includes, and nothing under an excluded directory can be re-included.
+Patterns use `*`, `?` and whole-segment `**`; escapes, character classes and
+trailing `/` are refused (a pattern names files and directories alike), and
+each block of patterns starts with a `#` review reason.
+`tools/promotion_release_scope.py` answers path queries from these files
+without an index, so generated `apps/` paths and extracted trees are covered.
+`build_promotion_tree` applies the scope to the composed index before control
+pinning, so the candidate, its signed `content_tree`, qualification and the
+complete-source proof all describe the same projected tree.
 
-The policy is an allowlist. A new top-level entry stays off `main` until a
-reviewer classifies it; the required CI step
-`tools/check-promotion-release-scope.py` fails on Dev when a tracked entry is
-unclassified, or when a candidate unit source falls outside the scope. The
-policy refuses ambiguous entries, exclusion of the Main-owned `.github`
-control and nested `release_roots`.
+Installed Managers package an older reader that loads the JSON policy instead:
+`tools/promotion-release-scope.json` (top-level `release_roots` and
+`excluded` paths) and `tools/promotion-release-scope-patterns.json`
+(`excluded_patterns`, where each `*` is one path segment and a match removes
+everything under that prefix). Until every supported reader selects
+`.promotionignore`, the JSON files stay as a mirror: every query evaluates
+both and refuses a disagreement, so a release-scope change edits both.
+
+The root `.promotionignore` is an allowlist. Its `/*` keeps every top-level
+entry on `dev`, and each released or excluded entry is named literally below
+it. The required CI step `tools/check-promotion-release-scope.py` fails on Dev
+when a tracked top-level entry is decided only by `/*`, when a candidate unit
+source falls outside the scope, when a `.promotionignore` sits under the
+Main-owned `.github` or excludes a path there, or when the reader disagrees
+with Git (`git ls-files --cached --ignored
+--exclude-per-directory=.promotionignore`) or the JSON mirror on any tracked
+path.
 
 Excluded today: `.changefiles`, `efforts/` and the `tests/` folders inside
 vendored library copies (`<consumer>/libs/<lib>/tests` and
@@ -1732,14 +1743,15 @@ a copy's `src` and metadata, and test runners and workflows run only the
 canonical `libs/<lib>/tests`, which stay released. The same guard rejects
 adopter-page links into unreleased paths; link those through a Dev URL.
 
-Plugin test suites are also excluded, one reviewed `plugins/<plugin>/tests`
-pattern per plugin. Installs, hooks, extensions and runtimes never read them,
+Plugin test suites are also excluded (`/*/tests` in
+`plugins/.promotionignore`, mirrored as `plugins/*/tests`). Installs, hooks, extensions and runtimes never read them,
 and CI runs them from Dev. The original plugin test modules that candidate
 units in `tools/promotion_unit_tests/` execute live under
 `tools/promotion_unit_originals/`, which stays released; thin Dev-only
 shims at their former plugin paths re-export them for the plugin suites. The
 checker fails if a unit source becomes unreleased.
-Agent-bridge recorded evidence is excluded too: the contract `fixtures/http`,
+Agent-bridge recorded evidence is excluded too
+(`plugins/agent-bridge/contract/.promotionignore`): the contract `fixtures/http`,
 `inputs`, `provenance` and `source-blobs` folders, which only Dev-side
 contract checkers, capture tools and bridge tests read. The contract README,
 registry and schemas stay released, and so does the small
