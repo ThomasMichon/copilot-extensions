@@ -1,8 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { open as fsOpen, stat as fsStat } from "node:fs/promises";
+import { access as fsAccess, open as fsOpen, realpath as fsRealpath, stat as fsStat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 
 export const DECISION_BUDGET_MS = 1500;
@@ -71,27 +70,59 @@ function expandUser(raw, home = homedir()) {
   return raw;
 }
 
+const WIN32_EXTENDED_REGULAR_RE = /^\\\\\?\\(?:[A-Za-z]:\\|UNC\\[^\\]+\\[^\\]+(?:\\|$))/i;
+
 function isAbsolutePath(raw, platform = process.platform) {
   if (typeof raw !== "string" || !raw) return false;
   if (platform === "win32") {
-    return /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/.test(raw);
+    return (
+      WIN32_EXTENDED_REGULAR_RE.test(raw) ||
+      /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/.test(raw)
+    );
   }
   return isAbsolute(raw);
 }
 
-function resolvePhysical(raw) {
+function isDisallowedDevicePath(resolved) {
+  return /^\\\\[.?]\\/.test(resolved) && !WIN32_EXTENDED_REGULAR_RE.test(resolved);
+}
+
+function rebaseRelativePath(cwd, filePath) {
+  if (!cwd || isAbsolutePath(filePath)) return filePath;
+  // Concatenate without lexically collapsing `..` across symlinks, matching OS/Path(cwd) / path.
+  const needsSep = !cwd.endsWith("/") && !cwd.endsWith("\\");
+  return needsSep ? `${cwd}${sep}${filePath}` : `${cwd}${filePath}`;
+}
+
+function raceDeadline(promise, deadlineMs, fallback) {
+  if (deadlineMs === undefined || !Number.isFinite(deadlineMs)) return promise;
+  const remaining = deadlineMs - performance.now();
+  if (remaining <= 0) {
+    promise.catch(() => {});
+    return Promise.resolve(fallback);
+  }
+  let timer;
+  const timeout = new Promise(resolvePromise => {
+    timer = setTimeout(() => resolvePromise(fallback), remaining);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function resolvePhysicalAsync(raw, deadlineMs) {
   let current = resolve(raw);
   const tail = [];
   for (let depth = 0; depth < 128; depth++) {
-    try {
-      const real = realpathSync(current);
+    if (deadlineMs !== undefined && performance.now() >= deadlineMs) return null;
+    const real = await raceDeadline(fsRealpath(current).catch(() => undefined), deadlineMs, null);
+    if (real === null) return null;
+    if (typeof real === "string") {
       return tail.length ? join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) return resolve(raw);
-      tail.push(basename(current));
-      current = parent;
     }
+    const parent = dirname(current);
+    if (parent === current) return resolve(raw);
+    tail.push(basename(current));
+    current = parent;
   }
   return resolve(raw);
 }
@@ -408,9 +439,10 @@ async function readBounded(
 ) {
   const remaining = deadlineMs !== undefined ? deadlineMs - performance.now() : Infinity;
   if (remaining <= 0) return null;
-  const resolved = cwd && !isAbsolutePath(filePath) ? join(cwd, filePath) : filePath;
-  // Device and pipe paths (such as Windows \\.\pipe\...) are non-regular and unscannable.
-  if (/^\\\\[.?]\\/.test(resolved)) return null;
+  const resolved = rebaseRelativePath(cwd, filePath);
+  // Device and pipe paths (such as Windows \\.\pipe\...) are non-regular and unscannable,
+  // while extended-length drive/UNC regular paths (\\?\C:\..., \\?\UNC\...) stay allowed.
+  if (isDisallowedDevicePath(resolved)) return null;
   let handle = null;
   let timedOut = false;
 
@@ -436,7 +468,8 @@ async function readBounded(
       }
       if (totalBytes > byteLimit) return null;
       const raw = Buffer.concat(chunks, totalBytes);
-      const text = (strict ? strictDecoder : replaceDecoder).decode(raw);
+      const decoded = (strict ? strictDecoder : replaceDecoder).decode(raw);
+      const text = decoded.replace(/\r\n?/g, "\n");
       return codePointCount(text) <= limit ? text : null;
     } catch {
       return null;
@@ -702,7 +735,8 @@ export function currentRepoCandidates(
 export async function adoptingHarness(cwd, deadlineMs, env = process.env) {
   const raw = cwd || env.COPILOT_PROJECT_DIR;
   if (typeof raw !== "string" || !raw || !isAbsolutePath(raw)) return false;
-  let current = resolvePhysical(raw);
+  let current = await resolvePhysicalAsync(raw, deadlineMs);
+  if (!current) return false;
   for (let depth = 0; depth < 128; depth++) {
     if (performance.now() >= deadlineMs) return false;
     const settingsDir = join(current, ".github", "copilot");
@@ -710,11 +744,13 @@ export async function adoptingHarness(cwd, deadlineMs, env = process.env) {
     let found = false;
     for (const name of ["settings.json", "settings.local.json"]) {
       const candidate = join(settingsDir, name);
-      try {
-        if (!statSync(candidate).isFile()) continue;
-      } catch {
-        continue;
-      }
+      const statResult = await raceDeadline(
+        fsStat(candidate).then(info => info.isFile(), () => false),
+        deadlineMs,
+        null,
+      );
+      if (statResult === null) return false;
+      if (!statResult) continue;
       found = true;
       const text = await readBounded(candidate, { deadlineMs, strict: true });
       if (text === null) return false;
@@ -736,7 +772,12 @@ export async function adoptingHarness(cwd, deadlineMs, env = process.env) {
         return Boolean(suffix) && value === true;
       });
     }
-    if (existsSync(join(current, ".git"))) return false;
+    const gitMarker = await raceDeadline(
+      fsAccess(join(current, ".git")).then(() => true, () => false),
+      deadlineMs,
+      null,
+    );
+    if (gitMarker === null || gitMarker === true) return false;
     const parent = dirname(current);
     if (parent === current) return false;
     current = parent;
