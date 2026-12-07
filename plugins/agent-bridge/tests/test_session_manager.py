@@ -1155,7 +1155,7 @@ async def test_stopped_container_is_authoritative_remote_host_death(
         def fenced_launch(
             self, session_id: str, expected: object, *, retire: bool = False,
             replacement: object = None, allow_absent: bool = False,
-            apply: Any = None, owner: object = None,
+            apply: Any = None, owner: object = None, confirmed_stop: bool = False,
         ) -> None:
             if replacement is not None or expected is not self.existing:
                 raise AssertionError("only the observed launch may be retired")
@@ -1221,7 +1221,7 @@ async def test_container_state_probe_failure_retains_remote_authority(
         def fenced_launch(
             self, session_id: str, expected: object, *, retire: bool = False,
             replacement: object = None, allow_absent: bool = False,
-            apply: Any = None, owner: object = None,
+            apply: Any = None, owner: object = None, confirmed_stop: bool = False,
         ) -> None:
             if replacement is not None or expected is not self.existing:
                 raise AssertionError("only the observed launch may be retired")
@@ -1298,7 +1298,7 @@ async def test_confirmed_absent_remote_host_drops_stale_authority(
         def fenced_launch(
             self, session_id: str, expected: object, *, retire: bool = False,
             replacement: object = None, allow_absent: bool = False,
-            apply: Any = None, owner: object = None,
+            apply: Any = None, owner: object = None, confirmed_stop: bool = False,
         ) -> None:
             if replacement is not None or expected is not self.existing:
                 raise AssertionError("only the observed launch may be retired")

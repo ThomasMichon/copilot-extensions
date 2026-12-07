@@ -15,6 +15,7 @@ from repository_policy import AgentHostingError
 from .connect import ConnectTracker
 from .session_status import SessionStatus
 from .session_host.codespace_transport import codespace_session_operation
+from .session_host_launch_fence import is_retiring
 from .session_manager import (
     _append_plugin_dirs,
     _container_remote_child_argv,
@@ -149,6 +150,9 @@ class _SessionHostRecoveryMixin:
         # reload cannot discover a session id absent from the stale scan
         # below in the first place.
         self._host_index.refresh()
+        if claim_hosts:
+            # Before the first await: retiring venues are reserved again.
+            self._reserve_retiring_targets()
         from .privileged_plugins import PrivilegedLaunchRefused
         from .session_host.version_mux import HostDisposition, plan_host
         from .session_host_launch_fence import LaunchFencePendingError
@@ -376,7 +380,10 @@ class _SessionHostRecoveryMixin:
         )
         from .session_host.container_transport import build_container_spawner
         from .session_host.spawner import RemoteHostDeadError
-        from .session_host_recovery_outcomes import apply_remote_recovery_outcome
+        from .session_host_recovery_outcomes import (
+            apply_remote_recovery_outcome,
+            reserve_retiring_target,
+        )
         from .session_launch_lock import launch_lock_epoch
 
         groups: dict[str, tuple[Any, list[tuple[Session, Any]]]] = {}
@@ -394,7 +401,10 @@ class _SessionHostRecoveryMixin:
             if not session.acp_session_id and not has_container_target:
                 continue
             existing = self._host_index.get(session.session_id)
-            if existing is not None and not _authority_v2(existing):
+            if existing is not None and (not _authority_v2(existing) or is_retiring(existing)):
+                # A retiring launch is never rebuilt from far-side authority,
+                # but keeps its venue reserved until its stop is confirmed.
+                reserve_retiring_target(self, existing)
                 continue
             cs_target = None
             container_target = (
@@ -589,13 +599,12 @@ class _SessionHostRecoveryMixin:
                 )
             if rec is None:
                 return False
-        from .session_host_launch_fence import is_retiring
-
         if is_retiring(rec):
             # A committed reap decision is finished, never reattached or
-            # respawned over: the old launch must be proven gone first, and
-            # an unfinished retirement raises pending to the resume.
-            await self._reap_launch(rec, "finishing an interrupted retirement before resume")
+            # respawned over: the old launch (a remote one's far side too)
+            # must be proven gone first, and an unfinished retirement raises
+            # pending to the resume.
+            await self._finish_retirement(rec, "finishing an interrupted retirement before resume")
             return False
         container_target = (
             session.target.container

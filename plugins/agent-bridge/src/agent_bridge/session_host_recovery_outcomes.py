@@ -26,7 +26,10 @@ from .session_manager import log
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
 
-__all__ = ["LaunchHandles", "apply_remote_recovery_outcome", "capture_launch_handles"]
+__all__ = [
+    "LaunchHandles", "apply_remote_recovery_outcome", "capture_launch_handles",
+    "reserve_retiring_target",
+]
 
 LaunchHandles = tuple[Any, tuple[Any, ...]]
 
@@ -71,6 +74,80 @@ def _reclaim_target_lock(manager: SessionManager, session: Session) -> bool | No
     return None
 
 
+def _retiring_venue(manager: SessionManager, rec: Any) -> tuple[str, str] | None:
+    """The locked venue of a retiring far-side launch: its own endpoint first."""
+    kind = str(getattr(rec, "boundary", "") or "")
+    if kind not in {"container", "codespace"}:
+        return None  # a mesh SSH launch has no same-machine target lock
+    name = (getattr(rec, "endpoint", None) or {}).get(kind)
+    if isinstance(name, str) and name:
+        return kind, name
+    session = manager._sessions.get(rec.session_id)
+    if session is None:
+        return None
+    named = _named(getattr(session.target, kind))
+    return None if named is None else (kind, named)
+
+
+def _retained_custody(manager: SessionManager, session_id: str) -> bool:
+    """Whether a retained or acquisition-held launch keeps its own custody."""
+    held = getattr(manager._db, "retained_recovery_held", None)
+    if not callable(held):
+        return False
+    try:
+        return bool(held(session_id))
+    except Exception:  # unreadable custody: reserve, the safe side
+        return False
+
+
+def reserve_retiring_target(manager: SessionManager, rec: Any) -> bool | None:
+    """Hold a retiring far-side launch's same-machine target lock.
+
+    The reservation is an invariant of "the durable row is ``retiring`` and its
+    stop is unconfirmed": every commit of the marker and every refusal that
+    leaves a retiring row standing goes through here
+    (``_fence_launch``), as do the startup and recovery passes that find one.
+    A restarted daemon holds no TargetLock, and its predecessor's lock names a
+    dead PID, so another session or a local CLI could otherwise take the venue
+    while the retiring Host may still be running. This acquires the lock under
+    the record's session id without rebuilding or adopting the launch, and is
+    idempotent. The confirmed retirement releases it
+    (``_release_launch_targets``); a re-adoption of the same Host keeps it.
+    ``None`` when no lock applies (a local or mesh SSH launch, or a retained
+    or acquisition-held launch that keeps its own custody), otherwise whether
+    it is held: a venue another owner holds is left to that owner and logged
+    once per launch, and a later pass retries.
+    """
+    from .session_host.host_index import is_retiring, launch_identity
+
+    if not is_retiring(rec):
+        return None
+    venue = _retiring_venue(manager, rec)
+    if venue is None:
+        return None
+    kind, name = venue
+    sid = rec.session_id
+    if _retained_custody(manager, sid):
+        return None
+    refused: set[Any] = vars(manager).setdefault("_retiring_target_refusals", set())
+    try:
+        if kind == "container":
+            manager._acquire_container_lock(sid, name)
+        else:
+            manager._acquire_codespace_lock(sid, name)
+    except (RuntimeError, OSError) as exc:  # TargetBusyError is a RuntimeError
+        if launch_identity(rec) not in refused:
+            refused.add(launch_identity(rec))
+            log.warning(
+                "Retiring Session Host for %s cannot reserve %s '%s' (%s); its "
+                "stop proceeds and the reservation is retried",
+                sid, kind, name, type(exc).__name__,
+            )
+        return False
+    refused.discard(launch_identity(rec))
+    return True
+
+
 def _drop_reclaimed_lock(manager: SessionManager, session: Session) -> None:
     if _named(session.target.container) is not None:
         manager._release_container_lock(session.session_id)
@@ -101,7 +178,9 @@ def _apply_live(
     except LaunchFencePendingError as exc:
         if not exc.superseded:
             raise  # Unproven either way: keep the reclaimed lock; the caller holds.
-        if pre_held is False:
+        if pre_held is False and exc.replaced:
+            # Only a different launch (or none) frees the venue; a retiring
+            # row keeps the reservation the fence holds for its stop.
             _drop_reclaimed_lock(manager, session)
         _late(sid)
         return 0

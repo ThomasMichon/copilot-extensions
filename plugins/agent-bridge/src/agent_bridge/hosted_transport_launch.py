@@ -549,12 +549,14 @@ def retire_index_record(index: Any, session_id: str, matches: Callable[[Any], bo
     the session meanwhile keeps its record. Returns ``None`` when no record
     exists, ``True`` once the matched record is removed, and ``False`` when
     the slot holds another Host or the index could not be read (unreadable is
-    never absent). Blocking (index lock, disk): run it off the event loop.
+    never absent). Callers retire only a launch whose processes are confirmed
+    gone, so the removal declares a verified stop (even for a record marked
+    ``retiring``). Blocking (index lock, disk): run it off the event loop.
     """
     if index is None:
         return None
     try:
-        retired: bool | None = index.retire_matching(session_id, matches)
+        retired: bool | None = index.retire_matching(session_id, matches, confirmed_stop=True)
         return retired
     except Exception:
         log.warning("Could not settle session %s's Host index record", session_id, exc_info=True)
