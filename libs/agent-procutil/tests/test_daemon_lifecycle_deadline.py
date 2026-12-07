@@ -139,7 +139,8 @@ def test_lifecycle_exposes_held_cleanup_without_retrying_it(
     monkeypatch.setattr(store, "_read", lambda _path: {
         "deadline": "100", "state": "bound", "pid": "99", "runtime_root": str(tmp_path),
     })
-    monkeypatch.setattr(store, "_write", lambda *_args: None)
+    writes: list[dict[str, Any]] = []
+    monkeypatch.setattr(store, "_write", lambda *_args, **kwargs: writes.append(kwargs))
     monkeypatch.setattr(store, "cleanup", cleanup)
     outcomes: list[InstanceCleanupResult] = []
     with store.test_lifecycle(
@@ -154,6 +155,7 @@ def test_lifecycle_exposes_held_cleanup_without_retrying_it(
         record["run_id"] = context["run_id"]
         assert "qualification_deadline" not in context
     assert len(calls) == 1 and calls[0][1] == {"deadline": 30}
+    assert writes == [{"deadline": 30}]
     assert outcomes == [InstanceCleanupResult("a" * 32, "held", "unconfirmed")]
     assert store._owners == {}
     diagnostic = next(item.message for item in caplog.records if "cleanup held" in item.message)
