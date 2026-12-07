@@ -380,6 +380,75 @@ def test_real_retirement_adapter_refuses_loaded_names_before_any_command(
     )
 
 
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_real_retirement_adapter_accepts_only_recognized_unloaded_files(
+    tmp_path: Path, adapter_reader: AsyncMock, kind: str,
+) -> None:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    service, _ = put_units(tmp_path, kind)
+    retirement.require_linux_retirement(
+        kind, tasks, "sweep", runner=no_scheduler_command, home=tmp_path,
+    )
+    service.write_bytes(b"foreign body")
+    with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
+        retirement.require_linux_retirement(
+            kind, tasks, "sweep", runner=no_scheduler_command, home=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_real_legacy_inventory_does_not_load_scheduler_units(
+    tmp_path: Path, observation: ManagerObservation, adapter_reader: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch, loaded: bool,
+) -> None:
+    from agent_machines import legacy_update_inventory as inventory
+
+    monkeypatch.setattr(inventory, "sys", SimpleNamespace(platform="linux"))
+    put_units(tmp_path, "fleet")
+    if loaded:
+        async def read(
+            names: tuple[str, ...], *, bus_path: Path, account_uid: int, timeout: float,
+        ) -> ManagerObservation:
+            return replace(
+                observation, bus_path=bus_path, account_uid=account_uid,
+                units=(
+                    LoadedUnit(names[0], "/org/freedesktop/systemd1/unit/example"),
+                    UnloadedUnit(names[1]),
+                ),
+            )
+        adapter_reader.side_effect = read
+    artifacts = inventory.inventory_legacy_updates(home=tmp_path, runner=no_scheduler_command)
+    fleet, own = artifacts
+    assert fleet.present and fleet.retirement_required and fleet.blocks_adoption
+    assert fleet.enabled is None and own.present is loaded
+    assert fleet.inspection_complete is (not loaded)
+    assert own.inspection_complete is (not loaded)
+    assert fleet.in_flight is (None if loaded else False)
+    assert adapter_reader.await_count == 2
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_legacy_inventory_does_not_hide_activation_without_unit_files(
+    tmp_path: Path, adapter_reader: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    from agent_machines import legacy_update_inventory as inventory
+
+    monkeypatch.setattr(inventory, "sys", SimpleNamespace(platform="linux"))
+    tasks: Any = self_update_tasks if kind == "self" else fleet_update_tasks
+    parent = tmp_path / ".config/systemd/user/timers.target.wants"
+    parent.mkdir(parents=True)
+    link = parent / (tasks.TIER_SPECS["sweep"].task_name + ".timer")
+    link.symlink_to("../" + link.name)
+    artifacts = inventory.inventory_legacy_updates(home=tmp_path, runner=no_scheduler_command)
+    selected = next(artifact for artifact in artifacts if artifact.kind == kind)
+    assert selected.present and not selected.inspection_complete
+    assert "activation link" in selected.detail
+    assert selected.enabled is None and selected.in_flight is None
+    assert selected.blocks_adoption and link.is_symlink()
+    assert adapter_reader.await_count == 2
+
+
 def test_sync_cli_adapter_refuses_nested_event_loop_without_leaking_a_coroutine(
     tmp_path: Path, adapter_reader: AsyncMock,
 ) -> None:

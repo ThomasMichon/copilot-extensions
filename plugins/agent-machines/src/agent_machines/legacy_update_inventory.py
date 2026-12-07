@@ -10,12 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from .legacy_fleet_definitions import classify_fleet_trigger
+from .linux_scheduler_preflight import read_linux_scheduler_presence
 from .scheduler_retirement import (
     RetirementRefused,
-    inspect_linux_definition,
-    linux_unit_directories,
+    _inspect_linux_definition_proof,
     live_tier_lock_owner,
-    query_unit_activity,
     windows_definition_owned,
 )
 
@@ -73,83 +72,27 @@ def inventory_legacy_updates(
             lock_pid = _live_lock_owner(kind, home)
             if sys.platform == "linux":
                 identity += ".timer"
-                directories = linux_unit_directories(tasks, home)
-                present = any(
-                    (directory / f"{tasks.TIER_SPECS['sweep'].task_name}.{suffix}").exists()
-                    for directory in directories
-                    for suffix in ("timer", "service")
-                )
-                if not tasks.linux_systemd_user_available(
-                    resolve_binary=engine.shutil_which, runner=resolved_runner
-                ):
+                observed = read_linux_scheduler_presence(kind, "sweep", home=home)
+                present = observed.definition_present or observed.loaded
+                if observed.loaded:
                     artifacts.append(
                         LegacyUpdateArtifact(
-                            kind,
-                            identity,
-                            present,
-                            None,
-                            True if lock_pid is not None else None,
-                            None,
+                            kind, identity, present, None,
+                            True if lock_pid is not None else None, None,
                             kind == "fleet" and present,
-                            "user systemd manager unavailable; complete in-flight state "
-                            "cannot be verified"
-                            + (
-                                "; XDG_CONFIG_HOME differs from legacy scheduler directory"
-                                if len(directories) > 1
-                                else ""
-                            ),
-                            lock_pid,
+                            "loaded unit definition/activity is not proved; "
+                            "no scheduler artifacts were changed", lock_pid,
                             inspection_complete=False,
                         )
                     )
                     continue
-                present, units, arguments = inspect_linux_definition(
-                    kind,
-                    tasks,
-                    "sweep",
-                    home=home,
+                present, _, arguments = _inspect_linux_definition_proof(
+                    kind, tasks, "sweep", observed.files,
+                    directory=observed.directory, home=home,
                 )
-                name = tasks.TIER_SPECS["sweep"].task_name
-                activity = {}
-                for suffix in ("service", "timer"):
-                    unit = f"{name}.{suffix}"
-                    current = query_unit_activity(unit, runner=resolved_runner)
-                    if current.load_state == "loaded" and (
-                        current.drop_ins
-                        or not (units / unit).is_file()
-                        or current.fragment_path != str(units / unit)
-                    ):
-                        raise RetirementRefused(f"loaded {unit} ownership cannot be verified")
-                    activity[suffix] = current
-                timer = activity["timer"]
-                if timer.load_state == "not-found":
-                    enabled = False
-                else:
-                    probe = resolved_runner(
-                        ["systemctl", "--user", "is-enabled", name + ".timer"],
-                        timeout=30,
-                    )
-                    value = probe.stdout.strip()
-                    if value not in {
-                        "enabled",
-                        "enabled-runtime",
-                        "disabled",
-                        "masked",
-                        "static",
-                        "indirect",
-                    }:
-                        raise RetirementRefused("legacy timer enablement cannot be verified")
-                    enabled = value in {"enabled", "enabled-runtime"}
-                    if probe.returncode not in {0, 1} or (enabled and probe.returncode != 0):
-                        raise RetirementRefused("legacy timer enablement query failed")
-                in_flight = (
-                    activity["service"].in_flight
-                    or bool(timer.job)
-                    or (
-                        timer.active_state in {"activating", "reloading", "deactivating"}
-                        or (timer.active_state == "active" and timer.sub_state != "waiting")
-                    )
-                )
+                observed.verify_files()
+                enabled = None if present else False
+                in_flight = False
                 execute = tasks.task_binstub_path(home)
             elif sys.platform == "win32":
                 snapshot = tasks.query_scheduled_task(
