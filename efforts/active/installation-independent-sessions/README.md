@@ -730,22 +730,27 @@ Current bounded #9470/#9479 literal-forwarding and blanket-renderer-removal cred
 #### Tier 1 local hosting slices (A-D)
 
 On operator direction (2026-12-04) that every agent-bridge ACP flow use a
-Session Host, Tier 1 runs SSH and command sessions (including both elevated
-launches) under a **local** Session Host and removes the process-owned ACP
-branch. Slice contents, ordering and scoring against the retained rows above
-are in [tier-1-local-hosting.md](tier-1-local-hosting.md).
+Session Host, Tier 1 runs command sessions whose agent runs unelevated on the
+bridge's machine (local providers) under a **local** Session Host and removes
+the process-owned ACP branch. A Session Host runs on the machine of the agent
+it hosts, with that agent's privilege, and never runs `ssh` (operator
+direction, 2026-12-07): mesh SSH and CodeSpace targets reach their agent only
+through a Host on the target machine, and an elevated agent runs under an
+elevated Session Host that the bridge connects to directly. Slice contents,
+ordering and scoring against the retained rows above are in
+[tier-1-local-hosting.md](tier-1-local-hosting.md).
 
 - [x] **A - ssh-manager self-contained stdio command**
 - [x] **B - Session Host child environment and stderr**
 - [x] **C - launch preparation split**
-- [ ] **D - hosted SSH and command sessions** (originally #15539), merged as
-  six pull requests. Only D-S1 edits this record, so D-S5 ticks D-S2 to D-S4
-  once they have merged:
+- [ ] **D - hosted command sessions** (originally #15539), merged as six
+  slices, each ticked here once it has merged:
   - [x] **D-S1 - elevated relay token**
   - [x] **D-S2 - session-owned auth-hook forwards**
   - [x] **D-S3 - verified far-side reap**
   - [x] **D-S4 - local custody primitives**
-  - [ ] **D-S5 - hosted launch wiring**
+  - [x] **D-S5 - hosted launch wiring** (command launches; the SSH half is
+    dropped)
   - [ ] **D-S6 - cutover**
 
 ## Validation Plan

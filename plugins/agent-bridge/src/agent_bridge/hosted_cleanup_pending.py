@@ -1,6 +1,6 @@
 """Durable custody of a hosted transport launch until it is confirmed gone.
 
-Stopping a hosted SSH/command transport asks its Session Host to stop its own
+Stopping a hosted command transport asks its Session Host to stop its own
 tree (see :mod:`.hosted_transport_launch`), but processes can outlive that
 request: a sudo-wrapped elevated child runs as another user and exits only on
 the stdin EOF its Host's death delivers, and a Host may be unreachable. Until
