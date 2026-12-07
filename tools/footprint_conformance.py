@@ -270,8 +270,13 @@ def fixture_environment(
     real_env: Mapping[str, str], fixture: Path, *, selected: Iterable[str],
 ) -> dict[str, str]:
     from plugin_test_environment import isolated_environment
+    from worktree_manager.git_routing import checkout_environment
 
-    env = isolated_environment(dict(real_env), fixture / "i", allow_explicit_tiers=True)
+    env = checkout_environment(isolated_environment(dict(real_env), fixture / "i", allow_explicit_tiers=True))
+    # Activation writes global Git options (core.longpaths); an inherited path would reach the real file.
+    for name in [name for name in env if name.upper() == "GIT_CONFIG_GLOBAL"]:
+        env.pop(name)
+    env["GIT_CONFIG_GLOBAL"] = str(Path(env["HOME"]) / ".gitconfig")
     env["AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR"] = str(fixture / "providers")
     env["WORKTREE_NO_UPDATE"] = "1"
     env["AGENT_WORKTREES_NO_SELFPROVISION"] = "1"

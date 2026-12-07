@@ -59,7 +59,7 @@ def test_isolation_guard_fails_untolerated_and_run_attributed_changes(tmp_path: 
 
     result = isolation.finish(
         allow=["copilot-extensions/logs/*", "hkcu-run/*"], isolation_root=root,
-        read_file=lambda change: escaped.get(change.label),
+        read_file=lambda change: [escaped.get(change.label, "")],
     )
 
     assert not result.ok
@@ -252,23 +252,53 @@ def test_scheduled_task_definitions_detect_disabled_and_retriggered_tasks() -> N
 
 
 def test_global_git_config_writes_to_the_real_profile_are_detected(tmp_path: Path) -> None:
-    home, config = tmp_path / "home", tmp_path / "xdg"
+    home, config, inherited = tmp_path / "home", tmp_path / "xdg", tmp_path / "inherited.gitconfig"
     home.mkdir()
     (home / ".gitconfig").write_text("[user]\n", encoding="utf-8")
     profile = guard.RealProfile(
-        home=home, daemon_registry=tmp_path / "registry", environment={"XDG_CONFIG_HOME": str(config)},
+        home=home, daemon_registry=tmp_path / "registry",
+        environment={"XDG_CONFIG_HOME": str(config), "GIT_CONFIG_GLOBAL": str(inherited)},
     )
     isolation = guard.IsolationGuard(profile, providers={"git-config": profile.providers()["git-config"]})
     isolation.start()
     (home / ".gitconfig").write_text("[user]\n[core]\n\tlongpaths = true\n", encoding="utf-8")
     (config / "git").mkdir(parents=True)
     (config / "git" / "config").write_text("[core]\n", encoding="utf-8")
+    inherited.write_text("[core]\n\tlongpaths = true\n", encoding="utf-8")
 
     result = isolation.finish(allow=[], isolation_root=tmp_path / "run")
 
     assert [(change.label, change.kind) for change in result.violations] == [
-        ("git-config/.gitconfig", "changed"), ("git-config/git/config", "added"),
+        ("git-config/.gitconfig", "changed"), ("git-config/GIT_CONFIG_GLOBAL", "added"),
+        ("git-config/git/config", "added"),
     ]
+    discarded = guard.RealProfile(home=home, daemon_registry=tmp_path / "registry", environment={
+        "XDG_CONFIG_HOME": str(config), "GIT_CONFIG_GLOBAL": os.devnull,
+    })
+    assert "GIT_CONFIG_GLOBAL" not in discarded.providers()["git-config"]()
+
+
+def test_the_fixture_routes_global_git_writes_and_repository_selectors_away_from_the_caller(
+    tmp_path: Path,
+) -> None:
+    conformance.bootstrap_paths()
+    real = tmp_path / "real.gitconfig"
+    real.write_text("[user]\n", encoding="utf-8")
+    inherited = {
+        **os.environ, "GIT_CONFIG_GLOBAL": str(real), "GIT_DIR": str(tmp_path / "caller.git"),
+        "GIT_WORK_TREE": str(tmp_path / "caller"),
+    }
+
+    env = conformance.fixture_environment(inherited, tmp_path / "fixture", selected=["worktree-manager"])
+    subprocess.run(
+        ["git", "config", "--global", "core.longpaths", "true"], env=env, check=True, capture_output=True,
+        cwd=tmp_path, creationflags=guard.NO_WINDOW,
+    )
+
+    assert real.read_text(encoding="utf-8") == "[user]\n"
+    assert Path(env["GIT_CONFIG_GLOBAL"]).is_relative_to(tmp_path / "fixture")
+    assert "longpaths = true" in Path(env["GIT_CONFIG_GLOBAL"]).read_text(encoding="utf-8")
+    assert not {"GIT_DIR", "GIT_WORK_TREE"} & {name.upper() for name in env}
 
 
 def test_git_and_the_producer_ignore_inherited_repository_selectors(
@@ -400,6 +430,71 @@ def test_an_unreadable_changed_file_fails_the_guard_but_a_vanished_one_is_tolera
 
     assert not result.ok and result.violations == [unreadable] and result.tolerated == [vanished]
     assert len(result.errors) == 1 and result.errors[0].startswith("copilot-extensions/logs/unreadable:")
+
+
+def test_attribution_scans_the_complete_file_across_chunk_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, run = tmp_path / "home", tmp_path / "run"
+    logs = home / ".copilot-extensions" / "logs"
+    logs.mkdir(parents=True)
+    filler = b"x" * (5 << 20)
+    (logs / "late.log").write_bytes(filler + f"\nstarted under {run}\n".encode())
+    (logs / "other.log").write_bytes(filler + b"\nunrelated\n")
+    (logs / "split.log").write_text(f"\u00e9 started under {run} \u00e9", encoding="utf-8")
+    read = guard.file_reader(guard.RealProfile(home=home, daemon_registry=tmp_path / "registry", environment={}))
+    late, other, split = (guard.Change("copilot-extensions", f"logs/{name}.log", "changed") for name in (
+        "late", "other", "split",
+    ))
+
+    def judge(*changes: guard.Change) -> guard.GuardResult:
+        return guard.evaluate(
+            list(changes), allow=["copilot-extensions/logs/*"], isolation_root=run, read_file=read,
+        )
+
+    result = judge(late, other)
+    assert result.violations == [late] and result.tolerated == [other] and not result.errors
+    monkeypatch.setattr(guard, "_CHUNK_BYTES", 5)
+    assert judge(split).violations == [split]
+
+
+def test_attribution_that_cannot_read_a_file_completely_fails_the_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, registry, run = tmp_path / "home", tmp_path / "registry", tmp_path / "run"
+    (home / ".copilot-extensions" / "logs").mkdir(parents=True)
+    (home / ".copilot-extensions" / "logs" / "flaky.log").write_bytes(b"x" * 64)
+    registry.mkdir()
+    (registry / "large.instance").write_bytes(b"x" * 64)
+    read = guard.file_reader(guard.RealProfile(home=home, daemon_registry=registry, environment={}))
+    flaky = guard.Change("copilot-extensions", "logs/flaky.log", "changed")
+    large = guard.Change("daemon-registry", "large.instance", "added")
+
+    class FailingHandle:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def __enter__(self) -> FailingHandle:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read(self, size: int) -> bytes:
+            self.reads += 1
+            if self.reads > 1:
+                raise OSError("device error")
+            return b"x" * 4
+
+    monkeypatch.setattr(guard, "_CHUNK_BYTES", 4)
+    monkeypatch.setattr(guard, "_RECORD_LIMIT", 16)
+    oversized = guard.evaluate([large], allow=["daemon-registry/*"], isolation_root=run, read_file=read)
+    monkeypatch.setattr(guard, "open", lambda *_: FailingHandle(), raising=False)
+    interrupted = guard.evaluate([flaky], allow=["copilot-extensions/logs/*"], isolation_root=run, read_file=read)
+
+    for result, change in ((oversized, large), (interrupted, flaky)):
+        assert result.violations == [change] and not result.tolerated
+        assert len(result.errors) == 1 and result.errors[0].startswith(f"{change.label}:")
 
 
 def test_daemon_instance_records_are_attributed_by_their_decoded_fields(tmp_path: Path) -> None:

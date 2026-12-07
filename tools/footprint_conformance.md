@@ -118,13 +118,20 @@ layers four protections.
    per-user state directory (`copilot-extensions/build-python-artifacts` under
    `LOCALAPPDATA` or `XDG_STATE_HOME`).
    Afterwards any difference fails the run, and a tolerated difference still
-   fails when it names the run's work root (daemon-instance records are
-   judged by their decoded field values, not their base64 encoding). An
-   unreadable surface, an interrupted registry enumeration or a changed file
-   that cannot be read is an error, never treated as clean; only a file
-   removed since the snapshot is skipped.
+   fails when it names the run's work root. Attribution scans each changed
+   file's complete content in bounded chunks, overlapping by the longest
+   work-root form, so a mention anywhere in a large log is found;
+   daemon-instance records are judged by their decoded field values, not
+   their base64 encoding. An unreadable surface, an interrupted registry
+   enumeration, or a changed file that cannot be read to its end (including a
+   daemon-instance record too large to decode) is an error, never treated as
+   clean; only a file removed since the snapshot is skipped. A
+   `GIT_CONFIG_GLOBAL` set in the caller's environment is watched as well.
 2. **Fixture-private routing.** Inherited routing overrides
-   (`WORKTREE_MANAGER_ROOT`, `AGENT_DISPATCH_*`, ...) are removed. For
+   (`WORKTREE_MANAGER_ROOT`, `AGENT_DISPATCH_*`, ...) and repository selectors
+   (`GIT_DIR`, `GIT_WORK_TREE`, ...) are removed, and `GIT_CONFIG_GLOBAL` is
+   rebound to the fixture home, so global Git options an installer writes
+   during activation land in the fixture. For
    applications with proved root-relative routing (`worktree-manager`,
    `agent-worktrees`, `agent-dispatch-service`), `private-endpoint` requires the
    published endpoint to be owned by a fixture process, not a pre-existing

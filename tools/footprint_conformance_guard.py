@@ -11,14 +11,17 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Callable, Iterable, Mapping
+import codecs
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 import fnmatch
+import itertools
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -27,7 +30,8 @@ from typing import Any
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 Snapshot = dict[str, dict[str, str]]
 Provider = Callable[[], dict[str, str]]
-_CONTENT_LIMIT = 4 << 20
+_CHUNK_BYTES = 1 << 20
+_RECORD_LIMIT = 1 << 20
 _ERROR_NO_MORE_ITEMS = 259
 
 
@@ -41,6 +45,10 @@ class Change:
     @property
     def label(self) -> str:
         return f"{self.surface}/{self.key}"
+
+
+# A changed file's content as text parts in order; raising means it could not be read completely.
+ContentReader = Callable[[Change], Iterable[str]]
 
 
 @dataclass
@@ -95,14 +103,15 @@ def tree_entries(root: Path) -> dict[str, str]:
 
 
 def file_entries(files: Mapping[str, Path]) -> dict[str, str]:
-    """Named files fingerprinted by size and mtime; an absent file is omitted."""
+    """Named regular files fingerprinted by size and mtime; an absent file or device is omitted."""
     entries: dict[str, str] = {}
     for key, path in files.items():
         try:
             info = path.stat()
         except FileNotFoundError:
             continue
-        entries[key] = f"{info.st_size}:{info.st_mtime_ns}"
+        if stat.S_ISREG(info.st_mode):
+            entries[key] = f"{info.st_size}:{info.st_mtime_ns}"
     return entries
 
 
@@ -225,12 +234,14 @@ class RealProfile:
     def providers(self) -> dict[str, Provider]:
         home = self.home
         config = Path(self.environment.get("XDG_CONFIG_HOME") or home / ".config")
+        git_files = {".gitconfig": home / ".gitconfig", "git/config": config / "git" / "config"}
+        inherited = self.environment.get("GIT_CONFIG_GLOBAL")
+        if inherited and Path(inherited) not in git_files.values():
+            git_files["GIT_CONFIG_GLOBAL"] = Path(inherited)
         providers: dict[str, Provider] = {
             "home": lambda: top_level_entries(home),
             # Installers set global Git options (for example core.longpaths) in the profile.
-            "git-config": lambda: file_entries({
-                ".gitconfig": home / ".gitconfig", "git/config": config / "git" / "config",
-            }),
+            "git-config": lambda: file_entries(git_files),
             "copilot-extensions": lambda: tree_entries(home / ".copilot-extensions"),
             "local-bin": lambda: tree_entries(home / ".local" / "bin"),
             "daemon-registry": lambda: tree_entries(self.daemon_registry),
@@ -280,9 +291,16 @@ def diff(before: Snapshot, after: Snapshot) -> list[Change]:
     return changes
 
 
-def _mentions(text: str, needles: Iterable[str]) -> bool:
-    folded = text.casefold() if sys.platform == "win32" else text
-    return any(needle and needle in folded for needle in needles)
+def _attributed(parts: Iterable[str], needles: tuple[str, ...]) -> bool:
+    """Whether the concatenated parts mention a needle, holding one part plus a short tail at a time."""
+    keep = max((len(needle) for needle in needles), default=1) - 1
+    tail = ""
+    for part in parts:
+        window = tail + (part.casefold() if sys.platform == "win32" else part)
+        if any(needle and needle in window for needle in needles):
+            return True
+        tail = window[-keep:] if keep else ""
+    return False
 
 
 def root_needles(root: Path) -> tuple[str, ...]:
@@ -293,9 +311,13 @@ def root_needles(root: Path) -> tuple[str, ...]:
 
 def evaluate(
     changes: list[Change], *, allow: Iterable[str], isolation_root: Path,
-    read_file: Callable[[Change], str | None] | None = None,
+    read_file: ContentReader | None = None,
 ) -> GuardResult:
-    """Every change fails unless allowlisted; allowlisted ones still fail when attributed to the run."""
+    """Every change fails unless allowlisted; allowlisted ones still fail when attributed to the run.
+
+    Attribution scans the change's value and, through ``read_file``, its complete current content;
+    a read that fails or cannot finish leaves the change unattributable, which fails the guard.
+    """
     patterns = tuple(allow)
     needles = root_needles(isolation_root)
     result = GuardResult()
@@ -303,15 +325,16 @@ def evaluate(
         if not any(fnmatch.fnmatchcase(change.label, pattern) for pattern in patterns):
             result.violations.append(change)
             continue
-        content = change.value
-        if read_file is not None and change.kind != "removed":
-            try:
-                content += "\n" + (read_file(change) or "")
-            except Exception as error:  # unread content cannot prove the change is unrelated
-                result.errors.append(f"{change.label}: {type(error).__name__}: {error}")
-                result.violations.append(change)
-                continue
-        (result.violations if _mentions(content, needles) else result.tolerated).append(change)
+        try:
+            content: Iterable[str] = [change.value]
+            if read_file is not None and change.kind != "removed":
+                content = itertools.chain(content, ["\n"], read_file(change))
+            attributed = _attributed(content, needles)
+        except Exception as error:  # unread content cannot prove the change is unrelated
+            result.errors.append(f"{change.label}: {type(error).__name__}: {error}")
+            result.violations.append(change)
+            continue
+        (result.violations if attributed else result.tolerated).append(change)
     return result
 
 
@@ -332,7 +355,7 @@ def decoded_record(data: str) -> str:
     return "\n".join(fields)
 
 
-def file_reader(profile: RealProfile) -> Callable[[Change], str | None]:
+def file_reader(profile: RealProfile) -> ContentReader:
     roots = {
         "copilot-extensions": profile.home / ".copilot-extensions",
         "local-bin": profile.home / ".local" / "bin",
@@ -341,21 +364,32 @@ def file_reader(profile: RealProfile) -> Callable[[Change], str | None]:
         "autostart": profile.home / ".config" / "autostart",
     }
 
-    def read(change: Change) -> str | None:
-        """The changed file's text; only a file removed since the snapshot reads as empty."""
+    def read(change: Change) -> Iterator[str]:
+        """The changed file's complete text in bounded chunks; a file removed since the snapshot is empty.
+
+        Daemon-instance records are small and are also yielded with their fields decoded; one too
+        large to decode completely raises rather than passing unattributed.
+        """
         root = roots.get(change.surface)
         if root is None or change.key.endswith("/"):
-            return None
+            return
         try:
-            with open(root / change.key, "rb") as handle:
-                text = handle.read(_CONTENT_LIMIT).decode("utf-8", "replace")
+            handle = open(root / change.key, "rb")
         except FileNotFoundError:
-            return None
-        if change.surface == "daemon-registry":
-            decoded = decoded_record(text)
-            if decoded:
-                text += "\n" + decoded
-        return text
+            return  # nothing of it remains on the real profile to attribute
+        with handle:
+            if change.surface == "daemon-registry":
+                data = handle.read(_RECORD_LIMIT + 1)
+                if len(data) > _RECORD_LIMIT:
+                    raise ValueError(f"daemon-instance record exceeds {_RECORD_LIMIT} bytes")
+                text = data.decode("utf-8", "replace")
+                yield text
+                yield "\n" + decoded_record(text)
+                return
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            while chunk := handle.read(_CHUNK_BYTES):
+                yield decoder.decode(chunk)
+            yield decoder.decode(b"", final=True)
 
     return read
 
@@ -373,8 +407,7 @@ class IsolationGuard:
         self.before, self.errors = snapshot(self.providers)
 
     def finish(
-        self, *, allow: Iterable[str], isolation_root: Path,
-        read_file: Callable[[Change], str | None] | None = None,
+        self, *, allow: Iterable[str], isolation_root: Path, read_file: ContentReader | None = None,
     ) -> GuardResult:
         after, errors = snapshot(self.providers)
         result = evaluate(
