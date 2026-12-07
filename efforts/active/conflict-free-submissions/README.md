@@ -98,8 +98,8 @@ their proposed replacements; phases 2–6 follow the operator's choice in (6).
 
 ### Phase 1 — Derived unit packet ([design](unit-packet-derivation.md))
 - [ ] 1a. Main's controller derives the template from the run's packet when the checked-in manifest is absent; promote to Main.
-- [ ] 1b. Runner derives selection, closure, coverage and budget; delete `tools/promotion-unit-manifest.json` and move its readers; update docs and contributor guidance.
-- [ ] 1c. Per-directory `.promotionignore` replaces the central release-scope JSON files.
+- [ ] 1b. Only after 1a is live on Main: runner derives selection, closure, coverage and budget; delete `tools/promotion-unit-manifest.json` and move its readers; update docs and contributor guidance.
+- [ ] 1c. Per-directory `.promotionignore` with a path-query reader; JSON scope files kept and checked for agreement until supported Manager readers select it.
 
 ### Phase 2 — Footprint producer digests
 - [ ] Replace `producers` source digests with a check of the produced footprint.

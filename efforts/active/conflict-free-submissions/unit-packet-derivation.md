@@ -34,8 +34,8 @@ conflict.
 | Objective | Today | Derived replacement |
 |---|---|---|
 | Exact required test set | Enumerated nodes | The directory is the selection. Every node collected under `tools/promotion_unit_tests/` is required; collection errors, skips, xfails, a `test_*.py` that collects nothing and any non-passing phase fail. Ineligible tests live outside the directory. The run's artifact lists the nodes; the PR summary reports the count change against the base. |
-| Import closure is eligible (no native loads, no unadmitted modules) | Enrollment review of the `sources` list | Runtime policy on the observed closure (imports and guarded opens): regular files inside the repository, shipped by release scope, and no extension-module or `ctypes` loads from repository paths. |
-| Evidence binds exact bytes | Checked-in SHA-256 pins | The checkout must be clean at start and end; the artifact records each closure file's SHA-256 computed from the committed bytes. Git's commit and blob IDs make the binding immutable. |
+| Import closure is eligible (no native loads, no unadmitted modules) | Enrollment review of the `sources` list | Runtime policy on the observed closure (imports and guarded opens): regular files inside the repository, shipped by release scope, and no extension-module loads from repository paths. The existing effects audit (`tools/promotion_unit_effects.py`) keeps refusing every active-run `ctypes` load regardless of location; validation includes an outside-repository library path. |
+| Evidence binds exact bytes | Checked-in SHA-256 pins | The checkout must be clean at start and end. The artifact records the SHA-256 of the bytes the run actually read, separately from the Git commit that identifies the source revision. Checkout can transform bytes (`.gitattributes` gives `*.ps1` CRLF), so the binding never substitutes blob IDs for consumed bytes; validation includes a CRLF-transformed input. |
 | Reuse of PR evidence | Commit identity plus manifest digest | Commit identity plus the derivation profile and packet-tree ID. |
 | Candidate composition binds Dev bytes | Template from the checked-in file | Template from the Dev run's artifact, verified against the clean Dev checkout. |
 | Production coverage | Enumerated targets | Every production `.py` file in the observed closure; the existing per-test production-call check stays. |
@@ -45,17 +45,29 @@ conflict.
 ## Release scope as `.promotionignore`
 
 Everything tracked ships unless a `.promotionignore` in its directory or an
-ancestor excludes it, using gitignore syntax and negation. Git evaluates the
-files itself:
+ancestor excludes it, using gitignore syntax and negation. Each pattern carries
+a preceding `#` reason line, which the checker requires. The root file covers
+today's `excluded` entries (`efforts/`, `.changefiles/`); plugin and library
+directories carry their own `tests/` patterns.
+
+Release scope is queried for paths Git does not track: generated
+`apps/<name>/...` paths before they exist, and extracted source trees without
+an index. The reader is therefore a path-query interface that evaluates the
+per-directory files for any relative path. In a checkout, CI cross-checks it
+against Git's own evaluation:
 
 ```
 git ls-files --cached --ignored --exclude-per-directory=.promotionignore
 ```
 
-Each pattern carries a preceding `#` reason line, which the checker requires.
-The root file replaces `excluded` in `tools/promotion-release-scope.json`
-(`efforts/`, `.changefiles/`); plugin and library directories carry their own
-`tests/` patterns from `tools/promotion-release-scope-patterns.json`.
+Independently installed Manager readers load `tools/promotion-release-scope.json`
+through `promotion_release_scope.load_scope()`, which returns `None` when the
+file is missing; an older reader would then skip materialization filtering and
+source-binding scope checks. The JSON files therefore stay, with a CI check that
+they and the `.promotionignore` files agree, until every supported Manager reader
+selects `.promotionignore`. Their removal is a later step with mixed-version and
+rollback validation. Release scope is not itself a conflict source (one change
+in the measured window), so this window costs little.
 
 ## Delivery order
 
@@ -76,8 +88,9 @@ form before Dev stops writing pins.
    (PR reuse identity, release-scope and controller checks, native-lane and
    AST-guard selection) to the packet directory or the run artifact, and
    updates `TESTING.md`, `docs/pipelines.md` and contributor guidance.
-3. **1c — `.promotionignore`.** Per-directory release scope replaces both
-   central JSON files.
+3. **1c — `.promotionignore`.** Per-directory files and a path-query reader
+   become the source of release scope; the JSON files remain, checked for
+   agreement, until supported Manager readers select the new form.
 
 Rejected: storing the manifest one entry per line. Replaying the 146 manifest
 conflicts that way leaves 74 still conflicting (adjacent sorted entries and
