@@ -8,8 +8,10 @@ worktrees (half with a commit, half unused), ``--extra-refs`` tags packed into
 and that carry ``--claims-per-record`` resource claims (large ledger records),
 and ``--sessions-per-worktree`` Copilot session directories per worktree,
 each with a ``workspace.yaml``. All harness state lives under the run
-directory (``AGENT_HOME``, ``COPILOT_HOME``); host Git configuration and the
-identity key are excluded.
+directory (``AGENT_HOME``, ``COPILOT_HOME``). Inherited Git, agent-worktrees and
+installation/cell context variables, host Git configuration and the identity
+key are excluded, and the probe refuses to run if project state would resolve
+outside the run directory.
 
 Each ``--source`` checkout (default: this one) then runs in a fresh
 interpreter that imports that checkout's ``agent_worktrees`` and calls the real
@@ -17,13 +19,14 @@ producer ``--sweeps`` times against the same fixture. A stub runtime captures
 the published rows instead of publishing them. Each sweep records wall time,
 this process's CPU, reaped child (Git) CPU (unavailable on Windows), Git
 starts, ``workspace.yaml`` and ``packed-refs`` opens and top-level
-``copy.deepcopy`` calls. The display memo
-clock advances ``--interval`` simulated seconds per sweep. Rows from every
-source are compared with the first source's after removing the fields listed
-in ``_VOLATILE``, which carry the sweep's own wall-clock time.
+``copy.deepcopy`` calls. The display memo clock advances ``--interval``
+simulated seconds per sweep. Each sweep's published rows, cold and warm, are
+compared with the same sweep of the first source after removing the fields
+listed in ``_VOLATILE``, which carry the sweep's own wall-clock time.
 
-Scope: multiplexer listing and the host process-table orphan scan are stubbed
-empty; resident IPC, roster publication and any Picker frame are not exercised.
+Scope: multiplexer status is stubbed confirmed-absent on every platform and the
+host process-table orphan scan is stubbed empty; resident IPC, roster
+publication and any Picker frame are not exercised.
 The fixture is written by this checkout's ``agent_worktrees``. Libraries other
 than ``agent_worktrees`` come from the interpreter's environment for every
 source.
@@ -51,8 +54,11 @@ _PROJECT = "sweep-probe"
 _PACKAGE = Path("plugins") / "agent-worktrees" / "src"
 # Fields stamped with the sweep's own wall-clock time; compared nowhere else.
 _VOLATILE = frozenset({"computed_at", "observed_at"})
+# Inherited installation context would route project state to a cell or app
+# footprint instead of the sandbox, so every variable with these prefixes is dropped.
+_INHERITED_CONTEXT = ("GIT_", "AGENT_WORKTREES_", "COPILOT_EXTENSIONS_", "COPILOT_PLUGIN_", "AGENT_RT_")
 _UNAVAILABLE = {
-    "multiplexer": "the mux listing is stubbed empty; no tmux/psmux server is contacted",
+    "multiplexer": "mux status is stubbed confirmed-absent; no tmux/psmux server is contacted",
     "orphan_scan": "the host process-table scan for bare Copilot orphans is stubbed empty",
     "publication": "rows are captured by a stub runtime; no resident IPC or Picker frame",
 }
@@ -64,7 +70,8 @@ def _git(cwd: Path, *args: str, stdin: str | None = None) -> None:
 
 
 def _isolated_env(run_dir: Path) -> dict[str, str]:
-    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+    env = {name: value for name, value in os.environ.items()
+           if not name.upper().startswith(_INHERITED_CONTEXT)}
     env.update({
         "AGENT_HOME": str(run_dir / "home"),
         "COPILOT_HOME": str(run_dir / "copilot"),
@@ -74,6 +81,28 @@ def _isolated_env(run_dir: Path) -> dict[str, str]:
         "GIT_CONFIG_NOSYSTEM": "1",
     })
     return env
+
+
+def _require_sandboxed(project_dir: Path, run_dir: Path) -> None:
+    if not project_dir.resolve().is_relative_to(run_dir.resolve()):
+        raise SystemExit(f"probe project state resolved to {project_dir}, outside {run_dir}")
+
+
+def _launched_program(executable: object, args: object) -> str:
+    """Name the program in a ``subprocess.Popen`` audit event, lower-cased."""
+    target = executable
+    if target is None:
+        if isinstance(args, (str, bytes)):
+            # Windows audits the rendered command line; take its first token.
+            line = os.fsdecode(args).lstrip()
+            target = line[1:].split('"', 1)[0] if line.startswith('"') else (line.split() or [""])[0]
+        elif isinstance(args, (list, tuple)) and args:
+            target = args[0]
+        else:
+            target = args
+    if not isinstance(target, (str, bytes, os.PathLike)):
+        return ""
+    return os.fsdecode(target).replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
 class _Omissions(logging.Handler):
@@ -113,6 +142,7 @@ def _build_fixture(run_dir: Path, options: argparse.Namespace) -> dict[str, Any]
     _git(anchor, "commit", "-q", "-m", "base")
     _git(anchor, "update-ref", "refs/remotes/origin/main", "HEAD")
     project_dir = cfg.project_dir(_PROJECT)
+    _require_sandboxed(project_dir, run_dir)
     (project_dir / "worktrees").mkdir(parents=True)
     (project_dir / "config.yaml").write_text(json.dumps({
         "repo_name": _PROJECT, "machine": machine, "platform": platform_name,
@@ -194,7 +224,7 @@ def _normalize(value: Any) -> Any:
     return value
 
 
-def _child(source: Path, out: Path, sweeps: int, interval: float) -> int:
+def _child(source: Path, run_dir: Path, out: Path, sweeps: int, interval: float) -> int:
     sys.path.insert(0, str(source / _PACKAGE))
     import agent_worktrees
     from agent_worktrees import config as cfg, display_observation_memo as memo
@@ -206,7 +236,14 @@ def _child(source: Path, out: Path, sweeps: int, interval: float) -> int:
         raise SystemExit(f"agent_worktrees resolved to {package}, not under {source}")
     logs = _Omissions()
     logging.getLogger("agent_worktrees").addHandler(logs)
+    _require_sandboxed(cfg.project_dir(_PROJECT), run_dir)
+
+    def absent_mux(worktree_ids: list[str], *, strict: bool = False) -> dict[str, Any]:
+        return {wt_id: sessions.MuxInfo(exists=False, clients=0) for wt_id in worktree_ids}
+
+    # Replacing mux_status_many also routes Windows display lookups through it.
     sessions._list_mux_sessions = lambda **_kwargs: {}
+    sessions.mux_status_many = absent_mux
     reclaim.bare_orphan_worktree_ids = lambda **_kwargs: set()
     cfg.set_active_project(_PROJECT)
     offset = [0.0]
@@ -250,8 +287,7 @@ def _child(source: Path, out: Path, sweeps: int, interval: float) -> int:
             if name in ("workspace.yaml", "packed-refs") and not str(args[1]).startswith(("w", "a")):
                 counts[f"{name}_opens"] += 1
         elif event == "subprocess.Popen":
-            program = os.path.basename(os.fsdecode(args[0] or args[1][0])).lower()
-            if program in ("git", "git.exe"):
+            if _launched_program(args[0], args[1]) in ("git", "git.exe"):
                 counts["git_starts"] += 1
 
     sys.addaudithook(audit)
@@ -268,7 +304,8 @@ def _child(source: Path, out: Path, sweeps: int, interval: float) -> int:
             depth[0] -= 1
 
     setattr(copy, "deepcopy", counted_deepcopy)
-    samples, rows = [], []
+    samples: list[dict[str, Any]] = []
+    sweep_rows: list[Any] = []
     for sweep in range(sweeps):
         counts.clear()
         children = _child_cpu_ns()
@@ -285,13 +322,14 @@ def _child(source: Path, out: Path, sweeps: int, interval: float) -> int:
             "child_cpu_ms": None if children is None or after is None else (after - children) / 1e6,
             **counts,
         })
-        rows = Runtime.rows
+        sweep_rows.append(_normalize(json.loads(json.dumps(
+            Runtime.rows, default=lambda item: getattr(item, "__dict__", repr(item))))))
+        Runtime.rows = []
         offset[0] += interval
     setattr(copy, "deepcopy", real_deepcopy)
-    normalized = json.loads(json.dumps(rows, default=lambda item: getattr(item, "__dict__", repr(item))))
     out.write_text(json.dumps({
         "source": str(source), "package": str(package), "samples": samples,
-        "logged": dict(logs.messages), "rows": _normalize(normalized),
+        "logged": dict(logs.messages), "sweep_rows": sweep_rows,
     }), encoding="utf-8")
     return 0
 
@@ -339,7 +377,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--child-out", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args(argv)
     if options.child_source is not None:
-        return _child(options.child_source, options.child_out, options.sweeps, options.interval)
+        return _child(options.child_source, options.run_dir, options.child_out,
+                      options.sweeps, options.interval)
     if options.sweeps < 2 or options.worktrees < 1:
         parser.error("--sweeps must include a warm sweep and --worktrees must be positive")
     run_dir = options.run_dir.resolve()
@@ -384,9 +423,10 @@ def main(argv: list[str] | None = None) -> int:
             "warm_wall_ms_median": statistics.median(s["wall_ms"] for s in warm),
         })
         if reference is None:
-            reference = child["rows"]
+            reference = child["sweep_rows"]
         else:
-            diffs = _differences(reference, child["rows"])
+            # Corresponding sweeps share the fixture and simulated clock, so each must match.
+            diffs = _differences(reference, child["sweep_rows"], "$sweep")
             entry["rows_match_reference"] = not diffs
             entry["row_differences"] = diffs[:20]
             failed = failed or bool(diffs)

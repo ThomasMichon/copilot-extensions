@@ -147,16 +147,19 @@ interpreter and a **fresh** directory:
 It builds one fixture: a real repository with linked worktrees, extra tags in
 `packed-refs`, tracking records with many resource claims to model large ledger
 records, and Copilot session directories with `workspace.yaml` files. All harness
-state stays under the run directory. Each `--source` checkout (default: this
+state stays under the run directory: the probe drops inherited Git,
+agent-worktrees and installation/cell context variables and refuses to run if
+project state would resolve elsewhere. Each `--source` checkout (default: this
 one) runs the real producer in a fresh interpreter for `--sweeps` sweeps and
 records per-sweep wall time, process CPU, reaped child CPU, Git starts, opens of
-`workspace.yaml` and `packed-refs`, and top-level `copy.deepcopy` calls. Rows from
-every source are compared with the first source's, ignoring only the sweep's
-`computed_at` and `observed_at` wall-clock stamps. A failed source or a row
-difference makes the probe exit non-zero. To compare a change with its base,
+`workspace.yaml` and `packed-refs`, and top-level `copy.deepcopy` calls. Every
+sweep's rows, cold and warm, are compared with the same sweep of the first
+source, ignoring only the sweep's `computed_at` and `observed_at` wall-clock
+stamps. A failed source or a row difference makes the probe exit non-zero. To compare a change with its base,
 extract the base's `plugins/agent-worktrees/src` (for example with `git archive`)
-and pass it as the first `--source`. The multiplexer listing and the host
-process scan for orphaned sessions are stubbed empty. Resident IPC, publication
+and pass it as the first `--source`. Multiplexer status is stubbed
+confirmed-absent on every platform, and the host process scan for orphaned
+sessions is stubbed empty. Resident IPC, publication
 and any visible frame are reported unavailable, as is reaped child CPU on
 Windows.
 Selected facts also omit machine/environment naming snapshots. The selected
