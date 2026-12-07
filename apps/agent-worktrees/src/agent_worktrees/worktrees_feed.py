@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import threading
 from collections import Counter
+from collections.abc import Callable, Generator, Iterator
+from typing import Any
 
 from .worktrees_projection import MAX_COLLECTION_ITEMS
 from .worktrees_projection_index import ProjectionError
@@ -17,7 +19,9 @@ MAX_SUBSCRIBERS = 32
 HEARTBEAT_SECONDS = 2.0
 
 
-def publication_frames(result: dict, previous: dict | None = None):
+def publication_frames(
+    result: dict[str, Any], previous: dict[str, Any] | None = None,
+) -> Iterator[dict[str, Any]]:
     """A transaction is visible only after its done/commit barrier."""
     head = result["projection"]
     rows = result["worktrees"]
@@ -64,11 +68,11 @@ def publication_frames(result: dict, previous: dict | None = None):
 class WorktreesFeed:
     """No queued row copies: slow readers diff their last commit against latest."""
 
-    def __init__(self, owner) -> None:
+    def __init__(self, owner: Any) -> None:
         self._owner = owner
         self._condition = threading.Condition()
-        self._subscribers: dict[object, dict] = {}
-        self._stamps: Counter = Counter()
+        self._subscribers: dict[object, dict[str, Any]] = {}
+        self._stamps: Counter[str] = Counter()
         self._closed: str | None = "unready"
 
     def activate(self) -> None:
@@ -99,7 +103,7 @@ class WorktreesFeed:
         with self._condition:
             return self._condition.wait_for(lambda: not self._subscribers, timeout=timeout)
 
-    def _notice(self, reason: str, previous: dict | None) -> dict:
+    def _notice(self, reason: str, previous: dict[str, Any] | None) -> dict[str, Any]:
         return {
             "type": "going-away",
             "reason": reason,
@@ -110,7 +114,9 @@ class WorktreesFeed:
             "cursor": None if previous is None else previous["projection"]["revision"],
         }
 
-    def stream(self, payload: dict, disconnected):
+    def stream(
+        self, payload: dict[str, Any], disconnected: Callable[[], bool],
+    ) -> Generator[dict[str, Any], None, None]:
         try:
             project, _selection = request_selection(payload)
             if payload.get("passive") is True:
@@ -143,6 +149,11 @@ class WorktreesFeed:
                     yield self._notice(reason, previous)
                     return
                 result = self._owner.handle(payload)
+                if isinstance(result.get("projection"), dict):
+                    # A demand read's per-call age would make every poll a change.
+                    result["projection"] = {
+                        k: v for k, v in result["projection"].items() if k != "freshness"
+                    }
                 with self._condition:
                     reason = subscriber["closed"]
                 if reason is not None:
@@ -171,8 +182,8 @@ class WorktreesFeed:
                         yield {"type": "pending", "reason": "Waiting for the resident's first current roster"}
                         with self._condition:
                             self._condition.wait_for(
-                                lambda seen=stamp: (
-                                    subscriber["closed"] is not None or self._stamps[project] != seen
+                                lambda: (
+                                    subscriber["closed"] is not None or self._stamps[project] != stamp
                                 ), timeout=HEARTBEAT_SECONDS,
                             )
                             stamp = self._stamps[project]
@@ -196,8 +207,8 @@ class WorktreesFeed:
                 while not disconnected():
                     with self._condition:
                         self._condition.wait_for(
-                            lambda seen=stamp: (
-                                subscriber["closed"] is not None or self._stamps[project] != seen
+                            lambda: (
+                                subscriber["closed"] is not None or self._stamps[project] != stamp
                             ),
                             timeout=HEARTBEAT_SECONDS,
                         )

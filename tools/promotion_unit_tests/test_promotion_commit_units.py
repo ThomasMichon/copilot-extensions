@@ -345,6 +345,52 @@ def test_observation_without_inventory_records_reads_and_collects_the_directory(
         UnitRun(cast(Any, None), root, None, tmp_path, nodes=[tests[0] + "::test_case"], test_files=tests)
 
 
+class _Item:
+    def __init__(self, nodeid: str, module: object) -> None:
+        self.nodeid, self.module = nodeid, module
+
+    def getparent(self, _kind: object) -> object:
+        return self.module
+
+
+class _Module:
+    def __init__(self, **attributes: object) -> None:
+        self.obj = type("Module", (), attributes)
+
+
+def _collection(tests: list[str], exclusions: object) -> list[Any]:
+    excluding, plain = _Module(PROMOTION_UNIT_EXCLUSIONS=exclusions), _Module()
+    return [
+        _Item(f"{tests[0]}::test_case[a]", excluding), _Item(f"{tests[0]}::Case::test_case", excluding),
+        _Item(f"{tests[0]}::test_case[b]", excluding), _Item(f"{tests[1]}::test_case[a]", plain),
+    ]
+
+
+def test_in_file_exclusions_deselect_only_the_named_nodes(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    tests = _tests(root, "test_alpha.py", "test_beta.py")
+    items = _collection(tests, {"Case::test_case": "starts a subprocess", "test_case[b]": "reads Git"})
+    deselected: list[Any] = []
+    config = type("Config", (), {"hook": type("Hook", (), {
+        "pytest_deselected": staticmethod(lambda items: deselected.extend(items)),
+    })})
+    run = UnitRun(cast(Any, None), root, None, tmp_path / "temporary", test_files=tests)
+    run.pytest_collection_modifyitems(cast(Any, None), cast(Any, config), items)
+    assert [item.nodeid for item in items] == [f"{tests[0]}::test_case[a]", f"{tests[1]}::test_case[a]"]
+    assert [item.nodeid for item in deselected] == [f"{tests[0]}::Case::test_case", f"{tests[0]}::test_case[b]"]
+
+
+@pytest.mark.parametrize("exclusions", [
+    {"test_case[c]": "stale"}, {"test_case[a]": " "}, {"test_case[a]": None}, ["test_case[a]"], {},
+])
+def test_in_file_exclusions_need_a_reason_and_a_collected_node(tmp_path: Path, exclusions: object) -> None:
+    from promotion_unit_effects import in_file_exclusions
+
+    tests = _tests(tmp_path / "root", "test_alpha.py", "test_beta.py")
+    with pytest.raises(UnitEvidenceError, match="PROMOTION_UNIT_EXCLUSIONS|names no collected node"):
+        in_file_exclusions(_collection(tests, exclusions))
+
+
 def test_repository_bytecode_is_refused_in_derived_observation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

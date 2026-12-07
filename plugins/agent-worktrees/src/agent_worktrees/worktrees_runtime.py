@@ -627,11 +627,11 @@ class WorktreesRuntime:
             result["project"] = project
         if publication_error is not None:
             result["availability"] = {"status": "stale", "reason": publication_error}
-        if not demand:
-            self._label_passive_freshness(result, refreshed_at)
+        if not demand or refreshed_at is not None:  # demand reads: age only, unlabeled
+            self._label_passive_freshness(result, refreshed_at, label=not demand)
         return result
 
-    def _label_passive_freshness(self, result: _Document, refreshed_at: float | None) -> None:
+    def _label_passive_freshness(self, result: _Document, refreshed_at: float | None, *, label: bool = True) -> None:
         """Prove a demand-free read current only from this resident's recent publish.
 
         Passive readers renew no demand, so a project whose demand lapsed (or
@@ -648,7 +648,7 @@ class WorktreesRuntime:
                 "bound_s": bound,
             },
         }
-        if "availability" in result:
+        if not label or "availability" in result:
             return
         if age is None:
             reason = "current roster has not been refreshed by this resident"

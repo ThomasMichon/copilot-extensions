@@ -14,7 +14,7 @@ try:
         str(WORKTREES / "src"),
         *(str(ROOT / "libs" / name / "src") for name in (
             "config-migrate", "configuration-layers", "dropin-registry",
-            "machine-transport", "update-telemetry",
+            "machine-transport", "update-telemetry", "worktree-identity",
         )),
     ]
     _spec = importlib.util.spec_from_file_location(
