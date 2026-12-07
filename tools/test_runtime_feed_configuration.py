@@ -161,6 +161,34 @@ def test_native_tls_materializes_hashed_platform_directory_roots(
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
+@pytest.mark.parametrize("limit", ["_DIRECTORY_MAX_FILES", "_DIRECTORY_MAX_BYTES"])
+def test_native_tls_refuses_oversized_hashed_platform_directory(
+    limit: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import installer_native_feed
+    from installer_wheel_acquisition import AcquisitionUnavailable
+
+    directory = tmp_path / "certs"
+    directory.mkdir()
+    shutil.copyfile(CERTIFICATE, directory / "0123abcd.0")
+    shutil.copyfile(CERTIFICATE, directory / "0123abcd.1")
+    paths = ssl.DefaultVerifyPaths(
+        cast(str, None), cast(str, None),
+        "SSL_CERT_FILE", str(tmp_path / "missing.pem"), "SSL_CERT_DIR", str(directory),
+    )
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    monkeypatch.setattr(
+        installer_native_feed, limit, 1 if limit == "_DIRECTORY_MAX_FILES" else CERTIFICATE.stat().st_size,
+    )
+    with pytest.raises(AcquisitionUnavailable, match="too large"):
+        installer_native_feed._tls(
+            {"allow_insecure_host": "[]", "system_certs": "true"}, environment={},
+            deadline=time.monotonic() + 10,
+        )
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="native certificate provider is unsupported on macOS")
 def test_native_tls_refuses_unprojected_certificate_directory(tmp_path: Path) -> None:
     from installer_native_feed import _tls
 

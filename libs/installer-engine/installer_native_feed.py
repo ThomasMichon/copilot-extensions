@@ -279,6 +279,9 @@ def _configured_index(name: str | None, location: str, raw: list[tuple[str | Non
 
 
 _HASHED_CERTIFICATE = re.compile(r"[0-9a-f]{8}\.\d+")
+_DIRECTORY_MAX_FILES = 4096
+_DIRECTORY_MAX_BYTES = 1 << 24
+_DIRECTORY_MAX_FILE_BYTES = 1 << 20
 
 
 def _load_hashed_directory(context: ssl.SSLContext, directory: Path, *, deadline: float) -> None:
@@ -290,15 +293,20 @@ def _load_hashed_directory(context: ssl.SSLContext, directory: Path, *, deadline
         if not _HASHED_CERTIFICATE.fullmatch(entry.name):
             continue
         files += 1
+        if files > _DIRECTORY_MAX_FILES:
+            raise AcquisitionUnavailable("native platform certificate directory is too large")
         try:
-            if not entry.is_file() or entry.stat().st_size > 1 << 20:
+            if not entry.is_file() or entry.stat().st_size > _DIRECTORY_MAX_FILE_BYTES:
                 continue
             content = entry.read_bytes()
-            total += len(content)
-            if files > 4096 or total > 1 << 24:
-                raise AcquisitionUnavailable("native platform certificate directory is too large")
+        except OSError:
+            continue
+        total += len(content)
+        if total > _DIRECTORY_MAX_BYTES:
+            raise AcquisitionUnavailable("native platform certificate directory is too large")
+        try:
             context.load_verify_locations(cadata=content.decode("ascii"))
-        except (OSError, ValueError, ssl.SSLError):
+        except (ValueError, ssl.SSLError):
             continue
 
 
