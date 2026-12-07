@@ -1,0 +1,248 @@
+name: New-footprint bootstrap acceptance
+
+# Cold, first-touch acceptance for the opt-in new-footprint bootstrap
+# (install/new-footprint). Each job starts from a fresh hosted runner and a
+# fresh, empty user profile: no prior selector, Manager, uv-managed Python or
+# registry state. The bootstrap entry and its driver come from the exact
+# checked-out source; the Manager it installs is the published release that
+# the selected repository's main resolves to (bootstrap has no local-release
+# source). Nothing here touches a real operator profile or machine.
+# See install/new-footprint/TESTING.md.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/new-footprint-bootstrap-acceptance.yml
+      - install/new-footprint/**
+      - tools/application_footprint.py
+      - tools/artifact_attestation.py
+      - tools/artifact_bundle_validation.py
+      - tools/artifact_release_discovery.py
+      - tools/bootstrap_manager_release.py
+      - tools/seasoned_uv.py
+      - worktree-manager/src/worktree_manager/application_footprints.py
+      - worktree-manager/src/worktree_manager/application_install_phase.py
+      - worktree-manager/src/worktree_manager/bootstrap_harness.py
+      - worktree-manager/src/worktree_manager/bootstrap_pairing.py
+      - worktree-manager/src/worktree_manager/harness_onboarding.py
+      - worktree-manager/src/worktree_manager/onboarding_failure.py
+      - worktree-manager/src/worktree_manager/registered_suite.py
+      - worktree-manager/src/worktree_manager/runtime_source_repository.py
+      - worktree-manager/src/worktree_manager/source_config.py
+
+concurrency:
+  group: new-footprint-bootstrap-acceptance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  script-contracts-linux:
+    name: Bootstrap script contracts (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env: &qualification-env
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps: &script-contract-steps
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+      - name: Record exact qualification source
+        run: >-
+          python -c "import os,subprocess; actual=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(); assert actual == os.environ['QUALIFICATION_SHA']; print('source='+actual)"
+      - name: Install seasoned test tooling
+        run: python tools/seasoned_uv.py --uv uv --registry-only -- --system pytest pyyaml packaging
+      - name: Selector policy, handoff failure and onboarding contracts (bash, pwsh, Windows PowerShell)
+        run: python -m pytest install/new-footprint -p no:cacheprovider -rs -vv
+
+  script-contracts-windows:
+    name: Bootstrap script contracts (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env: *qualification-env
+    steps: *script-contract-steps
+
+  cold-bootstrap-linux:
+    name: Cold bootstrap (Linux, bootstrap.sh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      ENTRY: bootstrap.sh
+      OPT_IN: --force-new-footprint
+    defaults: &cold-bootstrap-defaults
+      run:
+        shell: pwsh
+    steps: &cold-bootstrap-steps
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # Bootstrap requires uv on PATH and never uses a system Python: no
+      # setup-python here, so uv installs its own managed interpreter. No uv
+      # cache either, so dependency acquisition is cold too.
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
+          enable-cache: false
+      - name: Record exact qualification source
+        run: |
+          $actual = git rev-parse HEAD
+          if ($actual -ne $env:QUALIFICATION_SHA) { throw "checked out $actual, expected $env:QUALIFICATION_SHA" }
+          "source=$actual"
+      - name: Create a fresh empty profile and isolated roots
+        run: |
+          $profileDir = Join-Path $env:RUNNER_TEMP 'fresh-profile'
+          New-Item -ItemType Directory -Path $profileDir | Out-Null
+          @(
+            "CE_PROFILE=$profileDir"
+            "CE_ROOT=$(Join-Path $env:RUNNER_TEMP 'ce-root')"
+            "CE_SRCROOT=$(Join-Path $env:RUNNER_TEMP 'ce-src')"
+            "CE_SELECTOR=$(Join-Path $profileDir '.copilot-extensions' 'install-footprint')"
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Fresh profile without opt-in is refused before any change
+        run: |
+          $env:HOME = $env:CE_PROFILE
+          $env:USERPROFILE = $env:CE_PROFILE
+          $entry = Join-Path 'install' 'new-footprint' $env:ENTRY
+          if ($IsWindows) {
+            & pwsh -NoProfile -NonInteractive -File $entry -Root $env:CE_ROOT -SrcRoot $env:CE_SRCROOT
+          } else {
+            & bash $entry --root $env:CE_ROOT --srcroot $env:CE_SRCROOT
+          }
+          $code = $LASTEXITCODE
+          if ($code -eq 0) { throw 'bootstrap ran on a legacy profile without explicit opt-in' }
+          if (Test-Path -LiteralPath (Join-Path $env:CE_PROFILE '.copilot-extensions')) {
+            throw 'refused bootstrap still wrote profile state'
+          }
+          if (Test-Path -LiteralPath $env:CE_ROOT) { throw 'refused bootstrap still created the installation root' }
+          "refused without opt-in (exit $code)"
+          exit 0
+      - name: Cold bootstrap with explicit opt-in
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:HOME = $env:CE_PROFILE
+          $env:USERPROFILE = $env:CE_PROFILE
+          $entry = Join-Path 'install' 'new-footprint' $env:ENTRY
+          $started = Get-Date
+          if ($IsWindows) {
+            & pwsh -NoProfile -NonInteractive -File $entry -Root $env:CE_ROOT -SrcRoot $env:CE_SRCROOT $env:OPT_IN | Tee-Object -Variable output
+          } else {
+            & bash $entry --root $env:CE_ROOT --srcroot $env:CE_SRCROOT $env:OPT_IN | Tee-Object -Variable output
+          }
+          if ($LASTEXITCODE) { throw "cold bootstrap exited $LASTEXITCODE" }
+          "cold bootstrap completed in $([int]((Get-Date) - $started).TotalSeconds)s"
+          $selected = @($output | Select-String -Pattern '^Selected \S+ \S+ at ([0-9a-f]{40})\s*$')
+          if ($selected.Count -ne 1) { throw 'cold bootstrap did not report exactly one selected source commit' }
+          "CE_COMMIT=$($selected[0].Matches[0].Groups[1].Value)" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Opt-in selector and installed Manager are real
+        run: |
+          $selector = [IO.File]::ReadAllBytes($env:CE_SELECTOR)
+          if ([Text.Encoding]::ASCII.GetString($selector) -cne "new`n") { throw 'selector is not exactly new\n' }
+          # Dot-named entries such as .construction-leases are persistent
+          # coordination state beside the slots, not versions. -Force keeps the
+          # enumeration identical on Unix, where pwsh hides dot-names by default.
+          $versions = @(Get-ChildItem -LiteralPath (Join-Path $env:CE_ROOT 'apps' 'worktree-manager' 'versions') -Directory -Force |
+            Where-Object { -not $_.Name.StartsWith('.') })
+          if ($versions.Count -ne 1) {
+            throw "expected one installed Manager version, found $($versions.Count): $($versions.Name -join ', ')"
+          }
+          $venv = Join-Path $versions[0].FullName '.venv'
+          $python = if ($IsWindows) { Join-Path $venv 'Scripts' 'python.exe' } else { Join-Path $venv 'bin' 'python' }
+          $version = & $python -I -B -c "import worktree_manager; print(worktree_manager.__version__)"
+          if ($LASTEXITCODE) { throw 'installed Manager does not import' }
+          & $python -I -B -m worktree_manager.application_footprints --help | Out-Null
+          if ($LASTEXITCODE) { throw 'installed Manager footprint entry does not run' }
+          "installed slot=$($versions[0].Name) worktree_manager=$version"
+          "CE_VERSION=$($versions[0].Name)" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Opted-in rerun converges on the same installation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:HOME = $env:CE_PROFILE
+          $env:USERPROFILE = $env:CE_PROFILE
+          $entry = Join-Path 'install' 'new-footprint' $env:ENTRY
+          $versionsRoot = Join-Path $env:CE_ROOT 'apps' 'worktree-manager' 'versions'
+          # Every run resolves the published main again. If a promotion lands
+          # between runs, the rerun correctly installs that newer release, so
+          # converge again against the state it produced instead of failing.
+          $commit = $env:CE_COMMIT
+          $expected = @($env:CE_VERSION)
+          for ($attempt = 1; ; $attempt++) {
+            if ($IsWindows) {
+              & pwsh -NoProfile -NonInteractive -File $entry -Root $env:CE_ROOT -SrcRoot $env:CE_SRCROOT | Tee-Object -Variable output
+            } else {
+              & bash $entry --root $env:CE_ROOT --srcroot $env:CE_SRCROOT | Tee-Object -Variable output
+            }
+            if ($LASTEXITCODE) { throw "opted-in rerun exited $LASTEXITCODE" }
+            if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($env:CE_SELECTOR)) -cne "new`n") {
+              throw 'rerun changed the selector'
+            }
+            $selected = @($output | Select-String -Pattern '^Selected \S+ \S+ at ([0-9a-f]{40})\s*$')
+            if ($selected.Count -ne 1) { throw 'rerun did not report exactly one selected source commit' }
+            $rerunCommit = $selected[0].Matches[0].Groups[1].Value
+            $installed = @(Get-ChildItem -LiteralPath $versionsRoot -Directory -Force |
+              Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object Name | Sort-Object)
+            if ($rerunCommit -eq $commit) {
+              if (($installed -join "`n") -cne ($expected -join "`n")) {
+                throw "rerun of $commit changed installed versions: $($expected -join ', ') -> $($installed -join ', ')"
+              }
+              "rerun of $commit converged on $($installed -join ', ')"
+              break
+            }
+            if ($attempt -ge 3) { throw "published main kept moving ($commit -> $rerunCommit); no stable rerun to compare" }
+            "published main moved $commit -> $rerunCommit between runs; converging again against its result"
+            $commit = $rerunCommit
+            $expected = $installed
+          }
+      - name: Show update-driver request logs on failure
+        if: failure()
+        run: |
+          # "transaction returned with unclosed participants" only names the
+          # symptom; the participant's own failure is in its request log.
+          $apps = Join-Path $env:CE_ROOT 'apps'
+          if (Test-Path -LiteralPath $apps) {
+            Get-ChildItem -LiteralPath $apps -Directory | ForEach-Object {
+              $versionsRoot = Join-Path $_.FullName 'versions'
+              if (Test-Path -LiteralPath $versionsRoot) {
+                "===== $($_.Name)/versions"
+                Get-ChildItem -LiteralPath $versionsRoot -Force | ForEach-Object {
+                  "$($_.Mode) $($_.Name)"
+                  if ($_.PSIsContainer) {
+                    Get-ChildItem -LiteralPath $_.FullName -Force | ForEach-Object { "    $($_.Mode) $($_.Name)" }
+                  }
+                }
+              }
+            }
+          }
+          $logs = Join-Path $env:CE_PROFILE '.copilot-extensions' 'update-driver'
+          if (-not (Test-Path -LiteralPath $logs)) { 'no update-driver request logs'; exit 0 }
+          Get-ChildItem -LiteralPath $logs -Filter '*.log' -File | Sort-Object LastWriteTime | ForEach-Object {
+            "===== $($_.Name) ($($_.Length) bytes)"
+            Get-Content -LiteralPath $_.FullName -Tail 200
+          }
+
+  cold-bootstrap-windows:
+    name: Cold bootstrap (Windows, bootstrap.ps1)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      ENTRY: bootstrap.ps1
+      OPT_IN: -ForceNewFootprint
+    defaults: *cold-bootstrap-defaults
+    steps: *cold-bootstrap-steps

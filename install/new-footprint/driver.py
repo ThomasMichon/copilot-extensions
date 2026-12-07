@@ -51,14 +51,15 @@ def main() -> None:
     if not uv:
         parser.error("uv is required")
     with tempfile.TemporaryDirectory(prefix="ce-onboard-") as raw:
-        work = Path(raw)
+        # Expand 8.3 short TEMP names (e.g. RUNNER~1) so every derived path agrees.
+        work = Path(raw).resolve()
         env = work / "tooling"
         run(uv, "venv", "--python", sys.executable, str(env))
         py = str(env / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
         run(sys.executable, "-I", "-B", str(kit / "tools/seasoned_uv.py"), "--registry-only",
             "--uv", uv, "--", "--python", py, "--only-binary", ":all:", "packaging>=25", "pyyaml>=6.0.3")
         run(py, "-I", "-B", str(kit / "install/new-footprint/onboard.py"), *sys.argv[1:],
-            "--workspace", raw)
+            "--workspace", str(work))
 
 
 if __name__ == "__main__":

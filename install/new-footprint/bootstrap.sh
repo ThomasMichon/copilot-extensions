@@ -76,7 +76,7 @@ if ! "$cleanup"; then
     if [[ ! -t 1 || -n ${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}${COPILOT_AGENT_SESSION_ID:-} ]]; then
         export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
         if [[ -n ${GH_TOKEN:-}${GITHUB_TOKEN:-} ]]; then
-            export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:-} 'credential.https://github.com.helper=' 'credential.https://github.com.helper=!gh auth git-credential'"
+            export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'credential.https://github.com.helper=' 'credential.https://github.com.helper=!gh auth git-credential'"
         fi
     fi
     for selected in "$repo" "$knowledge"; do
