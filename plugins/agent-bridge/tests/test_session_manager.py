@@ -1152,6 +1152,18 @@ async def test_stopped_container_is_authoritative_remote_host_death(
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
 
+        def fenced_launch(
+            self, session_id: str, expected: object, *, retire: bool = False,
+            replacement: object = None, allow_absent: bool = False,
+            apply: Any = None, owner: object = None,
+        ) -> None:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            if retire:
+                self.removed.append(session_id)
+            if apply is not None:
+                apply()
+
         def register(self, record: object) -> None:
             raise AssertionError("dead container record must not be registered")
 
@@ -1205,6 +1217,18 @@ async def test_container_state_probe_failure_retains_remote_authority(
 
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
+
+        def fenced_launch(
+            self, session_id: str, expected: object, *, retire: bool = False,
+            replacement: object = None, allow_absent: bool = False,
+            apply: Any = None, owner: object = None,
+        ) -> None:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            if retire:
+                self.removed.append(session_id)
+            if apply is not None:
+                apply()
 
         def register(self, record: object) -> None:
             raise AssertionError("unknown authority must not be replaced")
@@ -1270,6 +1294,18 @@ async def test_confirmed_absent_remote_host_drops_stale_authority(
 
         def remove(self, session_id: str) -> None:
             self.removed.append(session_id)
+
+        def fenced_launch(
+            self, session_id: str, expected: object, *, retire: bool = False,
+            replacement: object = None, allow_absent: bool = False,
+            apply: Any = None, owner: object = None,
+        ) -> None:
+            if replacement is not None or expected is not self.existing:
+                raise AssertionError("only the observed launch may be retired")
+            if retire:
+                self.removed.append(session_id)
+            if apply is not None:
+                apply()
 
         def register(self, record: object) -> None:
             raise AssertionError("confirmed-absent record must not be registered")
@@ -2537,6 +2573,15 @@ class TestRemoteForwardRelaySupervision:
         self._Relay.instances.clear()
 
     @staticmethod
+    def _indexed(manager: SessionManager, **fields: Any) -> Any:
+        """A real launch record, indexed so the launch fence admits it."""
+        from agent_bridge.session_host.host_index import HostRecord
+
+        rec = HostRecord(port=49555, host_pid=111, child_pid=222, **fields)
+        manager._host_index.register(rec)
+        return rec
+
+    @staticmethod
     def _endpoint(reverse_forwards: list[str] | None = None) -> dict[str, Any]:
         return {
             "kind": "codespace",
@@ -2562,7 +2607,8 @@ class TestRemoteForwardRelaySupervision:
         manager = SessionManager(
             tmp_db, session_host_state_dir=str(tmp_path),
         )
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="codespace",
             endpoint=self._endpoint(["9857:127.0.0.1:9857"]),
@@ -2585,7 +2631,8 @@ class TestRemoteForwardRelaySupervision:
         manager = SessionManager(
             tmp_db, session_host_state_dir=str(tmp_path),
         )
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="codespace",
             endpoint=self._endpoint(["9857:127.0.0.1:9857"]),
@@ -2609,7 +2656,8 @@ class TestRemoteForwardRelaySupervision:
         manager = SessionManager(
             tmp_db, session_host_state_dir=str(tmp_path),
         )
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="codespace",
             endpoint=self._endpoint(["9857:127.0.0.1:9857"]),
@@ -2637,7 +2685,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint(["9857:127.0.0.1:60000"])
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,
@@ -2692,7 +2741,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint(["9857:127.0.0.1:60000"])
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,
@@ -2735,7 +2785,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint()
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,
@@ -2763,7 +2814,8 @@ class TestRemoteForwardRelaySupervision:
         )
         endpoint = self._endpoint()
         endpoint["kind"] = "container"
-        rec = SimpleNamespace(
+        rec = self._indexed(
+            manager,
             session_id="s1",
             boundary="container",
             endpoint=endpoint,
@@ -2918,7 +2970,7 @@ async def test_startup_reattach_skips_session_with_inflight_lifecycle_op(
 async def test_explicit_stop_stays_dormant_until_explicit_resume(
     tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     target = SpawnTarget(type="local", cwd=str(tmp_path))
     session = Session("session-1", "agent", target)
     session.status = SessionStatus.IDLE
@@ -2941,7 +2993,7 @@ async def test_explicit_stop_stays_dormant_until_explicit_resume(
     await manager.stop_session(session.session_id)
     assert _db_row(tmp_db, session.session_id)["background_recovery_enabled"] == 0
 
-    restarted = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    restarted = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     reattach = AsyncMock(return_value=True)
     rec = SimpleNamespace(
         session_id=session.session_id,
@@ -3304,7 +3356,7 @@ async def test_stop_serializes_with_inflight_reattach(
     """
     from agent_remote_driver.session_host.protocol import PROTOCOL_VERSION
 
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session("session-1", "agent", SpawnTarget(type="local", cwd=str(tmp_path)))
     session.status = SessionStatus.IDLE
     session.acp_session_id = "acp-1"
@@ -3472,7 +3524,7 @@ async def test_stop_persists_status_and_dormancy_atomically(
     """Status and the dormancy gate must land in one write (review of #3058)
     -- two separate writes could leave a row 'stopped' but still recovery-
     enabled if the daemon were interrupted between them."""
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     target = SpawnTarget(type="local", cwd=str(tmp_path))
     session = Session("session-1", "agent", target)
     session.status = SessionStatus.IDLE
@@ -3644,7 +3696,7 @@ async def test_stopped_container_resume_reattaches_without_refresh(
     the codespace contract in
     ``test_resume_does_not_refresh_surviving_provider_host``.
     """
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session(
         "session-1",
         "agent",
@@ -3713,7 +3765,7 @@ async def test_stopped_legacy_container_resume_reattaches_despite_missing_overri
     resume outright and permanently blocking reattach even though a live
     Session Host was reachable on the other end.
     """
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session(
         "session-1",
         "agent",
@@ -3815,7 +3867,7 @@ async def test_stopped_container_live_host_applies_current_relay_policy(
 async def test_stopped_container_relay_failure_prevents_prompt_admission(
     tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
     session = Session(
         "session-1",
         "agent",

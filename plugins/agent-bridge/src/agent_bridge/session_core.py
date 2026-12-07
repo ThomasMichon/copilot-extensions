@@ -626,13 +626,19 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         """The backing database (used by routes for cursor persistence)."""
         return self._db
 
-    def _mark_session_failed(self, session: Session, *, trigger: str) -> None:
-        """Persist and publish one authoritative failed transition."""
+    def _mark_session_failed(
+        self, session: Session, *, trigger: str, stop_relays: bool = True,
+    ) -> None:
+        """Persist and publish one authoritative failed transition.
+
+        ``stop_relays=False`` is for a caller that already detached exactly
+        its launch's relays (any relays installed now belong to another one).
+        """
         session.status = SessionStatus.FAILED
         # A failed session no longer owns a live credential relay: stop its
         # reconnect supervisor so it cannot keep re-waking a stopped CodeSpace.
         # A later resume re-supervises the relay from the durable endpoint.
-        kill_relays = getattr(self, "_kill_relays_sync", None)
+        kill_relays = getattr(self, "_kill_relays_sync", None) if stop_relays else None
         if callable(kill_relays):
             with contextlib.suppress(Exception):
                 kill_relays(session.session_id)

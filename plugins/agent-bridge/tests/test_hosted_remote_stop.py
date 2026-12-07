@@ -1062,7 +1062,8 @@ async def test_remote_reap_asks_the_records_own_host(
         "nonce_sha256": hashlib.sha256(NONCE.encode()).hexdigest(),
         "pids": [900, 901], "wait": 10.0, "retire": False, "boot": "",
     }
-    released.assert_called_once_with("s1")
+    # Only the caller's admitted retirement may release the launch's targets.
+    released.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1102,9 +1103,8 @@ async def test_an_unconfirmed_remote_stop_retains_custody(
 
 @pytest.mark.asyncio
 async def test_a_scheduled_reap_asks_the_host_and_never_sends_a_signal(
-    session_manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    session_manager: Any, far_side: dict[str, Any],
 ) -> None:
-    monkeypatch.setattr("agent_bridge.bridge_lock.remove_sync", lambda _sid: None)
     session_manager._kill_forward_sync = MagicMock()
     record = _remote_record()
 

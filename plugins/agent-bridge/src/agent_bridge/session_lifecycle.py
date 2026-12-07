@@ -8,6 +8,8 @@ import time
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
+from .session_host_recovery_outcomes import capture_launch_handles
+from .session_launch_lock import deadline_scope, end_lock_scope
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .session_manager import (
@@ -292,9 +294,10 @@ class _SessionLifecycleMixin:
         async def before_deadline(operation: Awaitable[object]) -> object:
             if deadline is None:
                 return await operation
-            return await asyncio.wait_for(
-                operation, timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
-            )
+            # In this task, not in a ``wait_for`` child task (Python 3.11), so
+            # the launch lock's hold mark stays visible to this operation.
+            async with deadline_scope(deadline):
+                return await operation
 
         if not exact:
             session_id = self._resolve_ref(session_id) or session_id
@@ -399,58 +402,61 @@ class _SessionLifecycleMixin:
                     require_exact_stop()
                 except ValueError as exc:
                     raise RuntimeError("native_stop_unconfirmed") from exc
-            # An explicit (dormant) stop has no turn left that needs the
-            # credential relay; retire its supervisor so it cannot re-wake a
-            # stopped CodeSpace. A resume re-supervises it from the endpoint.
-            # Redeploy detaches keep it: their turn survives for reattach.
-            if not allow_background_recovery:
-                if exact:
-                    try:
-                        await before_deadline(self._stop_relays(session_id))
-                    except Exception as exc:
-                        raise RuntimeError("native_stop_unconfirmed") from exc
-                else:
-                    with contextlib.suppress(Exception):
-                        await self._stop_relays(session_id)
+            # The launch lock is held, so ``rec`` stays this session's launch in
+            # this process; the single commit below compares it with durable
+            # state, so a launch another bridge indexed is never marked stopped.
+            relays: list[Any] = []
+
+            def commit_stopped() -> None:
+                # An explicit (dormant) stop has no turn left that needs the
+                # credential relay; retire its supervisor so it cannot re-wake a
+                # stopped CodeSpace. A resume re-supervises it from the
+                # endpoint. Redeploy detaches keep it: their turn survives.
+                if not allow_background_recovery:
+                    relays.extend(self._relays.pop(session_id, []))
+                session.status = SessionStatus.STOPPED
+                session._stop_requested = False  # the stop a notice announced has happened
+                session.background_recovery_enabled = self._db.update_session_stopped(
+                    session_id, time.time(), allow_background_recovery,
+                )
+                if not allow_background_recovery:
+                    self._clear_disconnected_reattach_retry_state(session_id)
+                # Release the per-worktree ownership reservation (#2912): a
+                # stopped owned session no longer controls the worktree. It is
+                # committed with the stop, so a replacement launch keeps it.
+                self._db.release_worktree_ownership(session_id=session_id)
 
             if reap_host and rec is not None:
                 require_automatic_reap()
                 if rec.boundary == "local":
-                    self._reap_host_record(rec, "idle reap (#1826)")
+                    await self._reap_launch(rec, "idle reap (#1826)")
+                    commit_stopped()
                 else:
-                    self._kill_forward_sync(session_id, release_container_lock=False)
-                    try:
-                        confirmed_dead = await self._remote_reap(rec, getattr(rec, "endpoint", None) or {})
-                    except Exception:
-                        log.warning("Remote stop retirement failed for %s", session_id, exc_info=True)
-                        confirmed_dead = False
-                    if not confirmed_dead:
-                        self._mark_session_failed(session, trigger="remote_reap_inconclusive")
-                        raise RemoteHostRecoveryPendingError(
-                            "Remote Session Host reap is inconclusive; "
-                            f"retained session {session_id} and target ownership"
-                        )
-                    self._host_index.remove(session_id)
-                    with contextlib.suppress(Exception):
-                        from . import bridge_lock
-                        bridge_lock.remove_sync(session_id)
-                    # The conversation and provider claim remain reserved;
-                    # only its confirmed-retired connection is now free.
-                    self._release_codespace_lock(session_id)
-                    self._remote_recovery_inconclusive.discard(session_id)
+                    await self._reap_remote_launch(session, rec, contain_errors=True)
 
-            session.status = SessionStatus.STOPPED
-            session._stop_requested = False  # the stop a notice announced has happened
-            now = time.time()
-            session.background_recovery_enabled = self._db.update_session_stopped(
-                session_id, now, allow_background_recovery,
-            )
-            if not allow_background_recovery:
-                self._clear_disconnected_reattach_retry_state(session_id)
-        # Release the per-worktree ownership reservation (#2912): a stopped
-        # owned session is no longer actively controlling the worktree, so free
-        # it for a live CLI (or a later fresh owner) to claim.
-        self._db.release_worktree_ownership(session_id=session_id)
+                    def free_connection() -> None:
+                        # The conversation and provider claim remain reserved;
+                        # only its confirmed-retired connection is now free.
+                        self._release_codespace_lock(session_id)
+                        self._remote_recovery_inconclusive.discard(session_id)
+                        commit_stopped()
+
+                    self._retire_reaped_record(rec, free_connection)
+            else:
+                self._fence_launch(session_id, rec, allow_absent=True, apply=commit_stopped)
+
+            async def stop_detached() -> None:
+                for relay in relays:
+                    with contextlib.suppress(Exception):
+                        await relay.stop()
+
+            if exact:
+                try:
+                    await before_deadline(stop_detached())
+                except Exception as exc:
+                    raise RuntimeError("native_stop_unconfirmed") from exc
+            else:
+                await stop_detached()
         if session.event_log:
             session.event_log.append("session_state_changed", {
                 "status": SessionStatus.STOPPED.value,
@@ -500,26 +506,39 @@ class _SessionLifecycleMixin:
 
         if self._db.retained_recovery_held(session_id):
             raise RuntimeCustodyError("Retained recovery requires outcome reconciliation before teardown")
-        if (
-            session.target.type == "local" and session.target.worktree_id
-            and (session.target.venue or {}).get(JOURNAL_KEY)
-        ):
-            from .acquisition_executor import executor
-            with executor(self._db, f"retained-recovery:{session.target.worktree_id}"):
-                if self._db.retained_recovery_held(session_id):
-                    raise RuntimeCustodyError("Retained recovery requires outcome reconciliation before teardown")
-                await self._end_session_owned(session_id, force=force)
-            return
-        if self._is_codespace_target(session.target):
-            async with session._codespace_ownership_lock:
-                if self._sessions.get(session_id) is not session:
-                    return
-                claim_key = _codespace_claim_key(session.target)
-                if claim_key is not None:
-                    self._acquire_codespace_lock(session_id, claim_key[0])
-                await self._end_session_owned(session_id, force=force)
-        else:
+        from .remote_relationships import owned
+
+        if owned(session):
+            # A relationship end takes its own turn and launch locks.
             await self._end_session_owned(session_id, force=force)
+            return
+        # The session launch lock is held for the whole end and taken before
+        # CodeSpace ownership or the executor (the documented lock order).
+        async with end_lock_scope(session):
+            if self._sessions.get(session_id) is not session:
+                return
+            if (
+                session.target.type == "local" and session.target.worktree_id
+                and (session.target.venue or {}).get(JOURNAL_KEY)
+            ):
+                from .acquisition_executor import executor
+                with executor(self._db, f"retained-recovery:{session.target.worktree_id}"):
+                    if self._db.retained_recovery_held(session_id):
+                        raise RuntimeCustodyError(
+                            "Retained recovery requires outcome reconciliation before teardown"
+                        )
+                    await self._end_session_owned(session_id, force=force)
+                return
+            if self._is_codespace_target(session.target):
+                async with session._codespace_ownership_lock:
+                    if self._sessions.get(session_id) is not session:
+                        return
+                    claim_key = _codespace_claim_key(session.target)
+                    if claim_key is not None:
+                        self._acquire_codespace_lock(session_id, claim_key[0])
+                    await self._end_session_owned(session_id, force=force)
+            else:
+                await self._end_session_owned(session_id, force=force)
 
     async def _end_session_owned(self, session_id: str, *, force: bool = False) -> None:
         """End a session -- shut down client and clean up all state.
@@ -566,7 +585,18 @@ class _SessionLifecycleMixin:
         if owned(session):
             await end_relationship(self, session)
             return
+        # The whole end holds the session's launch lock (reusing an
+        # end_session caller's hold), so no launch is indexed for it here
+        # during any await below; the retirement commit is its one fence.
+        async with end_lock_scope(session):
+            if self._sessions.get(session_id) is not session:
+                raise KeyError(f"Session {session_id} not found")
+            await self._end_session_launch_locked(session)
 
+    async def _end_session_launch_locked(self, session: Session) -> None:
+        """:meth:`_end_session_owned`'s teardown, under the session launch lock."""
+        self = cast("SessionManager", self)
+        session_id = session.session_id
         container = (
             session.target.container
             if isinstance(session.target.container, dict)
@@ -607,116 +637,102 @@ class _SessionLifecycleMixin:
                     "Remote Session Host cleanup is inconclusive; retained "
                     f"session {session_id} and remote ownership"
                 )
-            if (
-                self._host_index.get(session_id) is None
-                and session_id not in self._remote_recovery_inconclusive
-            ):
-                self._set_container_launch_pending(session_id, False)
-                container = (
-                    session.target.container
-                    if isinstance(session.target.container, dict)
-                    else {}
-                )
 
+        # The launch this end retires is captured before its first await; the
+        # retirement commit compares it with durable state, so a launch
+        # another bridge indexes meanwhile is never adopted (or reaped) here.
+        rec = self._host_index.get(session_id) if self._host_index is not None else None
         await self._quiesce_session(session)
         # Ending a session always retires its credential-relay supervisors,
         # even when no Session Host record remains (e.g. a failed session):
         # left running, they reconnect via ``gh codespace ssh`` and re-wake a
-        # stopped CodeSpace.
-        with contextlib.suppress(Exception):
-            await self._stop_relays(session_id)
+        # stopped CodeSpace. Under the launch lock they are this launch's.
+        _fwd, relays = capture_launch_handles(self, session_id)
+        self._detach_launch_handles(session_id, None, relays)
+        for relay in relays:
+            with contextlib.suppress(Exception):
+                await relay.stop()
 
         # Session-Host mode: an explicit end is a *sanctioned terminate*, so it
         # must REAP the child -- unlike stop, whose host-mode shutdown only
         # detaches to keep the child reattachable. Without this the host + child
         # survive with a dangling index record and are never collected (#1786;
         # goal 1: termination is intentional, not inadvertent).
-        rec = None
-        if self._host_index is not None:
-            rec = self._host_index.get(session_id)
-            if rec is not None:
-                container = (
-                    session.target.container
-                    if isinstance(session.target.container, dict)
-                    else {}
-                )
-                if (
-                    rec.boundary == "container"
-                    and container.get("authoritative_identity_removed") is True
-                ):
-                    self._kill_forward_sync(session_id)
-                    with contextlib.suppress(Exception):
-                        self._host_index.remove(session_id)
-                elif rec.boundary == "container":
-                    self._kill_forward_sync(
-                        session_id,
-                        release_container_lock=False,
-                    )
-                    confirmed_dead = await self._remote_reap(
-                        rec,
-                        getattr(rec, "endpoint", None) or {},
-                    )
-                    if not confirmed_dead:
-                        self._mark_session_failed(
-                            session, trigger="remote_reap_inconclusive"
-                        )
-                        raise RemoteHostRecoveryPendingError(
-                            "Container Session Host reap is inconclusive; "
-                            f"retained session {session_id} and target ownership"
-                        )
-                    with contextlib.suppress(Exception):
-                        self._host_index.remove(session_id)
-                    with contextlib.suppress(Exception):
-                        from . import bridge_lock
-                        bridge_lock.remove_sync(session_id)
-                    self._set_container_launch_pending(session_id, False)
-                elif rec.boundary == "local":
-                    self._reap_host_record(rec, "session ended")
-                else:
-                    # Remote, non-container boundary (CodeSpace/mesh): mirror
-                    # the container branch above -- await and VERIFY the
-                    # far-side kill rather than firing it off via
-                    # _reap_host_record's fire-and-forget
-                    # _schedule_remote_reap. That path never joins the
-                    # background task, so an explicit end_session() could
-                    # return (and e.g. a short-lived caller's event loop could
-                    # close) before the SSH kill round-trip ever ran, silently
-                    # leaving the far-side Session Host + child alive on real
-                    # infrastructure (production-pollution risk for the
-                    # CodeSpace e2e smoke test specifically).
-                    self._kill_forward_sync(
-                        session_id,
-                        release_container_lock=False,
-                    )
-                    confirmed_dead = await self._remote_reap(
-                        rec,
-                        getattr(rec, "endpoint", None) or {},
-                    )
-                    if not confirmed_dead:
-                        self._mark_session_failed(
-                            session, trigger="remote_reap_inconclusive"
-                        )
-                        raise RemoteHostRecoveryPendingError(
-                            "Remote Session Host reap is inconclusive; "
-                            f"retained session {session_id} and target ownership"
-                        )
-                    with contextlib.suppress(Exception):
-                        self._host_index.remove(session_id)
-                    with contextlib.suppress(Exception):
-                        from . import bridge_lock
-                        bridge_lock.remove_sync(session_id)
+        container = (
+            session.target.container
+            if isinstance(session.target.container, dict)
+            else {}
+        )
 
-        if (
-            container
-            and container.get("launch_pending_session_id") != session_id
-            and (
+        def settle_targets() -> None:
+            if rec is None and self._host_index is not None and not explicit_absence:
+                # Only while durable state still has no launch for it.
+                self._set_container_launch_pending(session_id, False)
+            if container and container.get("launch_pending_session_id") != session_id and (
                 (self._host_index is not None and rec is None)
-                or
-                container.get("authoritative_identity_removed") is True
+                or container.get("authoritative_identity_removed") is True
                 or container.get("recreate_failed_without_host") is True
-            )
+            ):
+                # The released lock belongs to the retired (or absent) launch.
+                self._release_container_lock(session_id)
+
+        # The one commit-time compare-and-set: retire exactly the launch
+        # captured above, or -- with none -- admit only while there still is
+        # none. Refusal raises pending and retains everything.
+        if rec is None:
+            self._fence_launch(session_id, None, apply=settle_targets)
+        elif (
+            rec.boundary == "container"
+            and container.get("authoritative_identity_removed") is True
         ):
-            self._release_container_lock(session_id)
+            handles = capture_launch_handles(self, session_id)
+
+            def retire_container() -> None:
+                self._detach_launch_handles(session_id, *handles)
+                self._release_container_lock(session_id)
+                self._release_unprotected_codespace_lock(session_id)
+
+            self._fence_launch(
+                session_id, rec, retire=True, allow_absent=True,
+                apply=retire_container,
+            )
+            self._kill_launch_handles_sync(*handles)
+        elif rec.boundary == "local":
+            await self._reap_launch(rec, "session ended")
+            settle_targets()
+        else:
+            # Remote boundary (container/CodeSpace/mesh): await and VERIFY the
+            # far-side kill rather than firing it off in the background, so an
+            # explicit end cannot return before the kill round-trip ran and
+            # leave the far-side Host + child alive. The admitted retirement
+            # releases the launch's targets and launch-pending marker.
+            kind = "Container" if rec.boundary == "container" else "Remote"
+            await self._reap_remote_launch(session, rec, kind=kind)
+            self._retire_reaped_record(rec, settle_targets)
+
+        # The launch lock is held across the provider await below, so no
+        # launch is indexed for this session meanwhile; each outcome still
+        # commits through the one compare-and-set against "no launch", which
+        # refuses (pending, everything retained) a cross-process adoption.
+        committed: list[bool] = []
+
+        def mark_released() -> None:
+            # A successfully released session must never resume, even if
+            # deferred cancellation interrupts the remaining cleanup.
+            committed.append(True)
+            session.status = SessionStatus.ENDED
+            self._db.update_session_status(
+                session_id, SessionStatus.ENDED.value, time.time(),
+            )
+            if session.target.venue is None:
+                session.target.venue = {}
+            session.target.venue.setdefault(
+                _REQUEST_OVERRIDES_KEY, {},
+            )["codespace_claim"] = None
+            self._db.update_session_target(
+                session_id, session.target.to_json(), session.target.cwd,
+            )
+            self._release_codespace_lock(session_id)
 
         cancellation = None
         claim_key = _codespace_claim_key(session.target)
@@ -728,53 +744,54 @@ class _SessionLifecycleMixin:
                     core._release_codespace_claim, *claim_key,
                 ) as released:
                     if released is not True:
-                        self._mark_session_failed(session, trigger="codespace_release_unconfirmed")
+                        # This launch's relays were already detached above.
+                        self._fence_launch(session_id, None, apply=lambda: (
+                            self._mark_session_failed(
+                                session, trigger="codespace_release_unconfirmed",
+                                stop_relays=False,
+                            )
+                        ))
                         raise RemoteHostRecoveryPendingError(
                             "CodeSpace claim release is unconfirmed; retained session "
                             f"{session_id}, claim receipt and TargetLock"
                         )
-                    # A successfully released session must never resume, even
-                    # if deferred cancellation interrupts the remaining cleanup.
-                    session.status = SessionStatus.ENDED
-                    self._db.update_session_status(
-                        session_id, SessionStatus.ENDED.value, time.time(),
-                    )
-                    if session.target.venue is None:
-                        session.target.venue = {}
-                    session.target.venue.setdefault(
-                        _REQUEST_OVERRIDES_KEY, {},
-                    )["codespace_claim"] = None
-                    self._db.update_session_target(
-                        session_id, session.target.to_json(), session.target.cwd,
-                    )
-                    self._release_codespace_lock(session_id)
+                    self._fence_launch(session_id, None, apply=mark_released)
             except asyncio.CancelledError as exc:
-                if session.status != SessionStatus.ENDED:
+                if not committed:
                     raise
                 cancellation = exc
-        session.status = SessionStatus.ENDED
+
+        def commit_ended() -> None:
+            session.status = SessionStatus.ENDED
+            # Same-machine mirror of the container lock release above (claim-
+            # consistency sweep, agent-bridge-cli-mode-sessions Phase 4
+            # follow-up): idempotent no-op if this session never held one.
+            with contextlib.suppress(Exception):
+                self._release_codespace_lock(session_id)
+            with contextlib.suppress(Exception):
+                self._db.update_session_status(
+                    session_id, SessionStatus.ENDED.value, time.time()
+                )
+            with contextlib.suppress(Exception):
+                self._db.release_worktree_ownership(session_id=session_id)
+            with contextlib.suppress(Exception):
+                self._db.delete_session(session_id)
+            self._sessions.pop(session_id, None)
+
+        if committed:
+            # The released claim already committed; its row must not survive.
+            commit_ended()
+        else:
+            self._fence_launch(session_id, None, apply=commit_ended)
         with contextlib.suppress(Exception):
             self._clear_pending_queue(session, reason="ended")
-        # codespace-venue-pool Phase 2b: same release, container-keyed.
+        # codespace-venue-pool Phase 2b: same release, container-keyed. A
+        # provider subprocess, so it runs after the commit, outside the lock.
         with contextlib.suppress(Exception):
-            claim_key = _container_claim_key(session.target)
-            if claim_key is not None:
+            container_claim = _container_claim_key(session.target)
+            if container_claim is not None:
                 core = _core()
-                core._release_container_claim(*claim_key)
-        # Same-machine mirror of the container lock release above (claim-
-        # consistency sweep, agent-bridge-cli-mode-sessions Phase 4
-        # follow-up): idempotent no-op if this session never held one.
-        with contextlib.suppress(Exception):
-            self._release_codespace_lock(session_id)
-        with contextlib.suppress(Exception):
-            self._db.update_session_status(
-                session_id, SessionStatus.ENDED.value, time.time()
-            )
-        with contextlib.suppress(Exception):
-            self._db.release_worktree_ownership(session_id=session_id)
-        with contextlib.suppress(Exception):
-            self._db.delete_session(session_id)
-        self._sessions.pop(session_id, None)
+                core._release_container_claim(*container_claim)
         log.info("Session %s (%s) ended and cleaned up", session_id, session.name)
         if cancellation is not None:
             raise cancellation

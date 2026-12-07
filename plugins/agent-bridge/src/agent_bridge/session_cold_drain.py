@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Any
 from zdd import diagnostics, process_exit
 
 from . import cold_outages
-from .models import SessionStatus
+from .session_launch_lock import deadline_scope
+from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
@@ -45,7 +46,9 @@ async def _lifecycle(session: Session, deadline: float) -> AsyncIterator[None]:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("cold drain lifecycle budget expired")
-    await asyncio.wait_for(session._lifecycle_lock.acquire(), timeout=remaining)
+    # Acquired in this task's context, so its nested steps see the hold.
+    async with deadline_scope(asyncio.get_running_loop().time() + remaining):
+        await session._lifecycle_lock.acquire()
     try:
         yield
     finally:
@@ -117,7 +120,14 @@ async def _terminate(
             raise RuntimeError("owned host exit was not confirmed")
 
 
-async def _settle(manager: SessionManager, session: Session) -> None:
+async def _settle(manager: SessionManager, session: Session, record: Any) -> None:
+    """Settle the drained launch ``record`` under the session's launch lock.
+
+    The lock keeps any replacement launch out until this returns, so the one
+    durable commit -- retiring ``record`` together with the session's client,
+    status and interrupted turns -- is a compare-and-set against ``record``
+    alone. A refused commit raises pending recovery and changes nothing.
+    """
     task = session._prompt_task
     if task is not None and not task.done():
         task.cancel()
@@ -128,23 +138,32 @@ async def _settle(manager: SessionManager, session: Session) -> None:
             await task
         except asyncio.CancelledError:
             pass
-    if session.client is not None:
-        session.client.mark_host_child_exited(-1)
-        await session.client.shutdown()
-        session.client = None
-    session.status = SessionStatus.STOPPED
-    now = time.time()
-    manager.db.update_session_status(session.session_id, SessionStatus.STOPPED.value, now)
     outage = cold_outages.latest(manager.db, session.session_id)
-    for index in json.loads(outage["interrupted_turns_json"]):
-        manager.db.update_turn(
-            session.session_id,
-            index,
-            stop_reason="interrupted",
-            completed_at=now,
-        )
-    manager._host_index.remove(session.session_id)
-    from .session_host.osutil import reap_zombie
+    if outage is None:
+        raise RuntimeError("cold outage record is missing")
+    client = session.client
+
+    def commit() -> None:
+        if session.client is client:
+            session.client = None
+        session.status = SessionStatus.STOPPED
+        now = time.time()
+        manager.db.update_session_status(session.session_id, SessionStatus.STOPPED.value, now)
+        for index in json.loads(outage["interrupted_turns_json"]):
+            manager.db.update_turn(
+                session.session_id,
+                index,
+                stop_reason="interrupted",
+                completed_at=now,
+            )
+
+    manager._fence_launch(
+        session.session_id, record, retire=True, allow_absent=True, apply=commit,
+    )
+    if client is not None:
+        client.mark_host_child_exited(-1)
+        await client.shutdown()
+    from agent_remote_driver.session_host.osutil import reap_zombie
 
     identities = json.loads(outage["execution_json"])
     await asyncio.to_thread(reap_zombie, identities["host"]["pid"])
@@ -186,7 +205,7 @@ async def retire_exited_child_host(
         )
         if result.get("exit_confirmed") is not True and not reference.wait(0):
             raise RuntimeError("partial owned host exit was not confirmed")
-    from .session_host.osutil import reap_zombie
+    from agent_remote_driver.session_host.osutil import reap_zombie
 
     await asyncio.to_thread(reap_zombie, host["pid"])
 
@@ -255,7 +274,7 @@ async def cold_drain(
                             await _terminate(
                                 manager, session, identities, deadline - time.monotonic()
                             )
-                            await _settle(manager, session)
+                            await _settle(manager, session, record)
                             state = "interrupted" if session.acp_session_id else "nonresumable"
                             cold_outages.finish(manager.db, outage, state)
                             (interrupted if session.acp_session_id else nonresumable).append(

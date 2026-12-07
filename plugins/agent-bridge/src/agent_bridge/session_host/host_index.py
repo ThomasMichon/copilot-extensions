@@ -20,21 +20,50 @@ tell whether this frontend can still speak its wire (see ``version_mux``).
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from zdd.claims import ClaimConflict, decide_acquire
 
-from .host_inventory import HostInventory, HostInventoryError
+from .host_inventory import (
+    MAX_PID,
+    HostInventory,
+    HostInventoryError,
+    strict_index_hosts,
+)
 
-__all__ = ["ClaimConflict", "HostIndex", "HostRecord"]
+__all__ = ["ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "launch_identity"]
+
+_LAUNCH_FIELDS = ("session_id", "nonce", "host_pid", "child_pid", "created_at", "boundary")
+
+
+def launch_identity(record: object) -> tuple[object, ...] | None:
+    """The fields that tell one Host launch of a session from another (``None``: no record)."""
+    if record is None:
+        return None
+    return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
+
+
+class HostIndexFenceError(RuntimeError):
+    """A launch-fenced index mutation was not admitted; nothing was changed.
+
+    ``reason`` is one of ``lock`` (the cross-process lock timed out),
+    ``read`` (fresh durable state could not be read), ``superseded`` (the
+    expected launch is no longer indexed) or ``flush`` (the durable write
+    failed). The message is value-free.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Session Host index fence not admitted ({reason})")
+        self.reason = reason
 
 
 @dataclass
@@ -104,6 +133,75 @@ class HostRecord:
         )
 
 
+# The JSON types each supplied field must carry (``bool`` is never an ``int``
+# here). An absent field takes its legacy default; a field this build does
+# not know makes the row undecodable.
+_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    "session_id": (str,), "port": (int,), "host_pid": (int,), "child_pid": (int,),
+    "host_version": (str,), "protocol_version": (int,), "state_file": (str,),
+    "created_at": (int, float), "resume_on_reattach": (bool,), "nonce": (str,),
+    "boundary": (str,), "endpoint": (dict,), "extra": (dict,),
+    "owner_generation": (str,), "owner_pid": (int,),
+}
+_REQUIRED_FIELDS = ("session_id", "port", "host_pid", "child_pid")
+# ``extra`` entries a launch fence or reap acts on: process identities, how
+# to signal them and the committed reap decision.
+_EXTRA_TYPES: dict[str, tuple[type, ...]] = {
+    "host_process_start": (str, type(None)),
+    "child_process_start": (str, type(None)),
+    "retiring": (bool,),
+    "host_group_leader": (bool,),
+    "elevated": (bool,),
+}
+_PID_FIELDS = ("host_pid", "child_pid", "owner_pid")
+# What a read of the index file raises when it is unreadable: a JSON integer
+# literal past the interpreter's digit limit is a plain ``ValueError`` (not a
+# ``JSONDecodeError``) and a non-mapping envelope an ``AttributeError``.
+_READ_ERRORS = (OSError, ValueError, AttributeError, TypeError)
+
+
+def _decode_record(sid: str, rec: object) -> HostRecord | None:
+    """``rec`` as the launch filed under ``sid``, or ``None`` when it is not one.
+
+    Every supplied field must carry its annotated JSON type (a ``bool`` is
+    not an ``int``), pids and ports must be in range (a zero port is a
+    supported placeholder), ``created_at`` finite, and the fenced ``extra``
+    entries well typed; the embedded ``session_id`` must name ``sid``.
+    Dataclass construction checks none of this, and a row that decodes
+    with a wrong type only fails later, at a reattach that then looks like
+    an ordinary failed attach. Total: a check that raises (an integer too
+    large for a float, say) leaves the row undecodable instead of escaping
+    the index read.
+    """
+    try:
+        return _checked_record(sid, rec)
+    except Exception:  # noqa: BLE001 -- any failed check is an undecodable row
+        return None
+
+
+def _checked_record(sid: str, rec: object) -> HostRecord | None:
+    if type(rec) is not dict or not all(key in rec for key in _REQUIRED_FIELDS):
+        return None
+    for key, value in rec.items():
+        types = _FIELD_TYPES.get(key)
+        if types is None or type(value) not in types:
+            return None
+        if type(value) is int and value < 0:
+            return None
+    extra = rec.get("extra", {})
+    if any(
+        key in extra and type(extra[key]) not in types for key, types in _EXTRA_TYPES.items()
+    ):
+        return None
+    if (
+        rec["session_id"] != sid or rec["port"] > 65535
+        or any(rec.get(key, 0) > MAX_PID for key in _PID_FIELDS)
+        or not math.isfinite(rec.get("created_at", 0.0))
+    ):
+        return None
+    return HostRecord(**rec)
+
+
 class HostIndex:
     """Atomic, JSON-backed ``session_id -> HostRecord`` map.
 
@@ -134,6 +232,9 @@ class HostIndex:
     def __init__(self, path: str | os.PathLike[str], *, load: bool = True) -> None:
         self._path = Path(path)
         self._records: dict[str, HostRecord] = {}
+        # Rows the last lenient read could not decode, kept verbatim: they
+        # are written back on every flush and fail every launch fence closed.
+        self._undecodable: dict[str, Any] = {}
         if load:
             self._load()
 
@@ -172,36 +273,64 @@ class HostIndex:
         """
         try:
             self._load_or_raise()
-        except (json.JSONDecodeError, OSError):
+        except _READ_ERRORS:
             pass
 
-    def _load_or_raise(self) -> None:
+    def _load_or_raise(self, *, require_file: bool = False) -> None:
         """Like :meth:`_load`, but raises on a read failure of an existing
-        file instead of silently keeping stale in-memory state."""
+        file instead of silently keeping stale in-memory state.
+
+        Every read -- lenient load, read-modify-write and launch fence alike
+        -- parses the file with the strict reader :func:`strict_index_hosts`
+        shares with the inventory: a duplicate key at any depth, a non-finite
+        number or anything but an exact version-1 envelope makes the whole
+        file unknown storage, so a fence fails closed and no flush rewrites
+        it. ``require_file`` (launch fences) treats a missing file as unknown
+        storage too, never as an empty index: only explicit provisioning
+        (:meth:`provision_root`, a first :meth:`register`) may create one.
+        """
         if not self._path.exists():
-            self._records = {}
+            if require_file:
+                raise FileNotFoundError("Session Host index is missing")
+            self._records, self._undecodable = {}, {}
             return
-        raw = json.loads(self._path.read_text())
+        hosts = strict_index_hosts(self._path.read_bytes())
         records: dict[str, HostRecord] = {}
-        for sid, rec in raw.get("hosts", {}).items():
-            try:
-                records[sid] = HostRecord(**rec)
-            except TypeError:
+        undecodable: dict[str, Any] = {}
+        for sid, rec in hosts.items():
+            record = _decode_record(sid, rec)
+            if record is None:
+                # Not a launch this build can read, or one filed under another
+                # session's key -- never "absent" and never re-keyed by its
+                # embedded id: the raw row survives flushes and holds its
+                # session's fence closed.
+                undecodable[sid] = rec
                 continue
-        self._records = records
-        self._records = records
+            records[sid] = record
+        self._records, self._undecodable = records, undecodable
+
+    def _unreadable(self, session_id: str) -> bool:
+        """Whether an undecodable row is filed under, or names, ``session_id``."""
+        return session_id in self._undecodable or any(
+            isinstance(row, dict) and row.get("session_id") == session_id
+            for row in self._undecodable.values()
+        )
 
     def _flush(self, records: dict[str, HostRecord] | None = None) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if records is None:
             records = self._records
-        payload = {"version": 1,
-                   "hosts": {sid: asdict(r) for sid, r in records.items()}}
+        hosts: dict[str, Any] = {
+            sid: row for sid, row in self._undecodable.items() if sid not in records
+        }
+        hosts.update((sid, asdict(r)) for sid, r in records.items())
+        payload = {"version": 1, "hosts": hosts}
         # Atomic replace so a crashed write never corrupts the index.
         fd, tmp = tempfile.mkstemp(dir=str(self._path.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh)
+                # Never write what the strict reader would refuse to read back.
+                json.dump(payload, fh, allow_nan=False)
             os.replace(tmp, self._path)
         finally:
             if os.path.exists(tmp):
@@ -236,7 +365,15 @@ class HostIndex:
 
     @contextmanager
     def _locked_records(self, *, strict: bool = False) -> Iterator[None]:
-        """Reload under the existing mutex; the caller flushes only a committed change."""
+        """Reload under the existing mutex; the caller flushes only a committed change.
+
+        A strict read never creates storage: an absent root (the mutex lives
+        in it) has no records, so the caller sees an empty map unlocked.
+        """
+        if strict and not self._path.parent.exists():
+            self._records, self._undecodable = {}, {}
+            yield
+            return
         with self._locked_index():
             if strict:
                 # Do not silently fill absent owner fields or drop unknown records on flush.
@@ -244,6 +381,7 @@ class HostIndex:
 
                 inventory = read_inventory(self._path.absolute(), storage_only=True)
                 self._records = {record.session_id: record for record in inventory.records}
+                self._undecodable = {}
             else:
                 self._load_or_raise()
             yield
@@ -314,18 +452,118 @@ class HostIndex:
             existed = self._records.pop(session_id, None) is not None
         return existed
 
-    @contextmanager
-    def retiring_current(self, expected: HostRecord) -> Iterator[bool]:
-        """Fence synchronous settlement and removal against other generations.
+    def fenced_launch(
+        self,
+        session_id: str,
+        expected: HostRecord | None,
+        *,
+        retire: bool = False,
+        replacement: HostRecord | None = None,
+        allow_absent: bool = False,
+        apply: Callable[[], object] | None = None,
+        owner: str | None = None,
+    ) -> None:
+        """The single commit-time compare-and-set for one launch-bound operation.
 
-        The admitted body must not await or re-enter this index's mutation API.
+        Under the cross-process lock, re-read the durable records (never this
+        process's cache) and admit the mutation only while the session's
+        launch identity equals ``expected``'s (``None``: still no record) and
+        its owner generation is still ``expected``'s or the caller's
+        ``owner`` -- a generation that adopted the launch from a proven-dead
+        owner fences out the stale one. With ``allow_absent`` an
+        already-retired launch is admitted too. An admitted ``retire`` or
+        ``replacement`` (which keeps the current record's ownership and
+        resume flag) is flushed first; only then does ``apply`` run, still
+        under the lock, so it must not await or re-enter this index. Every
+        failure raises :class:`HostIndexFenceError` with nothing changed and
+        ``apply`` not run. A missing index in an existing root, an unexpected
+        envelope or a row for the session that cannot be decoded (including
+        one filed under, or naming, another session's key) is a ``read``
+        failure, never an absent launch -- except when provisioning a
+        session's first launch (``expected`` None with a ``replacement``),
+        which may create the file. An absent root proves no launch: a fence
+        expecting none seeds it as its creator (:meth:`provision_root`, root
+        and empty index together) before taking the lock; any other fence on
+        an absent root is a ``read`` failure that creates nothing.
         """
-        with self._locked_reload():
-            if self._records.get(expected.session_id) != expected:
-                yield False
-                return
-            yield True
-            del self._records[expected.session_id]
+        if replacement is not None and replacement.session_id != session_id:
+            raise ValueError("replacement record is for a different session")
+        with ExitStack() as stack:
+            if not self._path.parent.exists():
+                if expected is not None:
+                    raise HostIndexFenceError("read")
+                try:
+                    type(self).provision_root(self._path.parent)
+                except (AlreadyRunningError, OSError, ValueError):
+                    raise HostIndexFenceError("flush") from None
+            try:
+                stack.enter_context(self._locked_index())
+            except (AlreadyRunningError, OSError):
+                raise HostIndexFenceError("lock") from None
+            self._fenced_apply(
+                session_id, expected, retire=retire, replacement=replacement,
+                allow_absent=allow_absent, apply=apply, owner=owner,
+            )
+
+    def _fenced_apply(
+        self,
+        session_id: str,
+        expected: HostRecord | None,
+        *,
+        retire: bool,
+        replacement: HostRecord | None,
+        allow_absent: bool,
+        apply: Callable[[], object] | None,
+        owner: str | None,
+    ) -> None:
+        provisioning = expected is None and replacement is not None and not retire
+        try:
+            if provisioning and not self._path.exists():
+                # Explicit provisioning of a first launch creates the index.
+                self._records, self._undecodable = {}, {}
+            else:
+                self._load_or_raise(require_file=True)
+        except _READ_ERRORS:
+            raise HostIndexFenceError("read") from None
+        if self._unreadable(session_id):
+            raise HostIndexFenceError("read")
+        current = self._records.get(session_id)
+        same = launch_identity(current) == launch_identity(expected)
+        if not same and not (allow_absent and current is None):
+            raise HostIndexFenceError("superseded")
+        adopter = current.owner_generation if current is not None else ""
+        if adopter and adopter not in {getattr(expected, "owner_generation", ""), owner}:
+            # Adopted by another generation since ``expected`` was read.
+            raise HostIndexFenceError("superseded")
+        remaining: dict[str, HostRecord] | None = None
+        # A retired launch is never resurrected; only a first (or still
+        # indexed) launch is written.
+        if replacement is not None and (current is not None or expected is None):
+            stored = replacement
+            if current is not None:
+                stored = replace(
+                    replacement,
+                    owner_generation=current.owner_generation,
+                    owner_pid=current.owner_pid,
+                    resume_on_reattach=current.resume_on_reattach,
+                )
+            remaining = {**self._records, session_id: stored}
+        elif retire and current is not None:
+            remaining = {sid: r for sid, r in self._records.items() if sid != session_id}
+        if remaining is not None:
+            try:
+                self._flush(remaining)
+            except (OSError, TypeError, ValueError):
+                raise HostIndexFenceError("flush") from None
+            if replacement is not None and remaining.get(session_id) is not None:
+                # Committed: the caller's record now carries the same ownership.
+                replacement.owner_generation = stored.owner_generation
+                replacement.owner_pid = stored.owner_pid
+                replacement.resume_on_reattach = stored.resume_on_reattach
+                remaining[session_id] = replacement
+            self._records = remaining
+        if apply is not None:
+            apply()
 
     def retire_matching(self, session_id: str, matches: Callable[[HostRecord], bool]) -> bool | None:
         """Remove ``session_id``'s record only while it is still the one ``matches`` chose.
@@ -334,8 +572,9 @@ class HostIndex:
         under the cross-process mutex: an unreadable index raises rather than
         reading as absent, and a record another generation registered between
         the match and the removal is kept. ``matches`` runs outside the mutex.
-        Returns ``None`` without a record, ``False`` when it does not match or
-        was replaced, ``True`` once removed. Blocking: run it off the event loop.
+        Neither creates storage: an absent root has no record. Returns
+        ``None`` without a record, ``False`` when it does not match or was
+        replaced, ``True`` once removed. Blocking: run it off the event loop.
         """
         with self._locked_records(strict=True):
             current = self._records.get(session_id)
@@ -515,6 +754,39 @@ class HostIndex:
             r for r in self._records.values()
             if not r.owner_generation or not r.owner_pid or not pid_alive(r.owner_pid)
         ]
+
+    def admit(self, session_id: str) -> HostRecord | None:
+        """Strictly read one session's launch before a relaunch is admitted.
+
+        Under the cross-process lock, re-read the durable records and return
+        the session's indexed launch (``None``: provably none). A missing
+        index in an existing root, an unexpected envelope or an undecodable
+        row for the session (including a key/ID mismatch naming it or a
+        field of the wrong type, see :func:`_decode_record`) raises
+        :class:`HostIndexFenceError` (``read``) instead of looking absent, so
+        a relaunch never spawns beside -- and later overwrites -- a launch
+        this build cannot read. An absent root
+        proves no launch (every writer creates the root and its index
+        together) and is read without creating anything, unless this process
+        still holds the session's launch: that storage was lost, so it is a
+        ``read`` failure too. Refreshes the cache :meth:`get` reads.
+        """
+        if not self._path.parent.exists():
+            if session_id in self._records or self._unreadable(session_id):
+                raise HostIndexFenceError("read")
+            return None
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._locked_index())
+            except (AlreadyRunningError, OSError):
+                raise HostIndexFenceError("lock") from None
+            try:
+                self._load_or_raise(require_file=True)
+            except _READ_ERRORS:
+                raise HostIndexFenceError("read") from None
+            if self._unreadable(session_id):
+                raise HostIndexFenceError("read")
+            return self._records.get(session_id)
 
     # -- query -------------------------------------------------------------
     def get(self, session_id: str) -> HostRecord | None:

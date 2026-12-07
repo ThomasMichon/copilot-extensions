@@ -6,8 +6,8 @@ import asyncio
 import contextlib
 import os
 import time
-from dataclasses import is_dataclass
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from dataclasses import is_dataclass, replace as replace_record
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict, cast
 
 from agent_remote_driver.session_preferences import client_preferences
 from .acp_call_log import launch_stall_details
@@ -15,6 +15,7 @@ from .acp_diagnostics import capture_acp_parse_errors, describe_truncated_child
 from .connect import ConnectError, ConnectStage
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
 from .session_host_launch_custody import _SessionHostLaunchCustodyMixin
+from .session_host_launch_fence import LaunchFencePendingError, _SessionHostLaunchFenceMixin
 from .session_host_reattach import _SessionHostReattachMixin
 
 if TYPE_CHECKING:
@@ -25,6 +26,14 @@ if TYPE_CHECKING:
     from .session_manager import SessionManager
 from .transport import SpawnTarget
 from .startup_progress import step
+
+
+class _RetiredLaunch(NamedTuple):
+    """What a background far-side reap admits its target release against."""
+
+    session: Any
+    epoch: int | None
+    launch_pending: bool
 
 
 class _HostLaunchOptions(TypedDict, total=False):
@@ -38,7 +47,9 @@ def _core() -> Any:
     return core
 
 
-class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostReattachMixin):
+class _SessionHostConnectionMixin(
+    _SessionHostLaunchCustodyMixin, _SessionHostLaunchFenceMixin, _SessionHostReattachMixin,
+):
     """Session Host connection, relay, and reap helpers."""
 
     async def _connect_via_session_host(
@@ -454,51 +465,84 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             return
         from .session_host.endpoints import forward_from_endpoint
 
-        existing = self._forwards.get(rec.session_id)
+        sid = rec.session_id
+        existing = self._forwards.get(sid)
         try:
             if existing is not None:
+                # The caller holds the session's launch lock, but ``rec`` may
+                # have been read before it: admit the launch before refreshing
+                # (killing) the published handle, so a replacement's forward is
+                # never refreshed for it. A new forward is admitted at publish.
+                self._fence_launch(sid, rec)
+                fwd = existing
                 local_port = await existing.refresh()
             else:
                 fwd = forward_from_endpoint(endpoint)
                 try:
                     local_port = await fwd.establish()
-                except asyncio.CancelledError:
+                except BaseException:
                     with contextlib.suppress(Exception):
                         await fwd.cancel()
                     raise
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        await fwd.cancel()
-                    raise
-                self._forwards[rec.session_id] = fwd
-            if (
-                getattr(rec, "port", None) != local_port
-                or endpoint.get("local_port") != local_port
-            ):
-                rec.port = local_port
-                endpoint["local_port"] = local_port
-                rec.endpoint = endpoint
-                if self._host_index is not None and is_dataclass(rec):
-                    self._host_index.register(rec)
+            await self._commit_forward(rec, endpoint, fwd, local_port, new=existing is None)
             if refresh_relays:
                 await self._replace_relays_from_endpoint(
-                    rec.session_id,
-                    endpoint,
+                    sid,
+                    rec.endpoint,
                     require_ready=require_relay_ready,
                 )
             else:
-                await self._ensure_relays_from_endpoint(
-                    rec.session_id,
-                    endpoint,
-                )
+                await self._ensure_relays_from_endpoint(sid, rec.endpoint)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.warning(
-                "Failed to (re-)establish forward for session %s (boundary=%s)",
-                rec.session_id, boundary, exc_info=True,
+                "Failed to (re-)establish Session Host forward for %s",
+                sid, exc_info=True,
             )
             raise
+
+    async def _commit_forward(
+        self, rec: Any, endpoint: dict[str, Any], fwd: Any, local_port: int, *, new: bool,
+    ) -> None:
+        """Publish ``fwd`` under one fenced commit (recording a moved local port).
+
+        The caller holds the session's launch lock, so no replacement can be
+        indexed in this process meanwhile; the compare-and-set admits the
+        inspected launch -- and fences out another bridge -- even when the port
+        is unchanged. On refusal a newly established forward is cancelled
+        unpublished and :class:`LaunchFencePendingError` propagates.
+        """
+        self = cast("SessionManager", self)
+        sid = rec.session_id
+
+        def publish() -> None:
+            self._forwards[sid] = fwd
+
+        unchanged = (
+            getattr(rec, "port", None) == local_port and endpoint.get("local_port") == local_port
+        )
+        updated = {**endpoint, "local_port": local_port}
+        if is_dataclass(rec) and not isinstance(rec, type):
+            try:
+                self._fence_launch(
+                    sid, rec, apply=publish,
+                    replacement=(
+                        None if unchanged
+                        else replace_record(rec, port=local_port, endpoint=updated)
+                    ),
+                )
+            except LaunchFencePendingError:
+                if new:
+                    with contextlib.suppress(Exception):
+                        await fwd.cancel()
+                raise
+        else:
+            publish()
+        if unchanged:
+            return
+        rec.port = local_port
+        rec.endpoint = updated
 
     async def _ensure_relays_from_endpoint(self, session_id: str, endpoint: dict[str, Any]) -> None:
         """Start endpoint-declared relay supervisors if this daemon owns none.
@@ -625,6 +669,38 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         self._release_container_lock(session_id)
         self._release_unprotected_codespace_lock(session_id)
 
+    async def _stop_launch_handles(
+        self, session_id: str, fwd: Any, relays: tuple[Any, ...],
+    ) -> None:
+        """Stop exactly these captured handles; forget a session entry only if still them."""
+        self = cast("SessionManager", self)
+        self._detach_launch_handles(session_id, fwd, relays)
+        for relay in relays:
+            with contextlib.suppress(Exception):
+                await relay.stop()
+        if fwd is not None:
+            with contextlib.suppress(Exception):
+                await fwd.cancel()
+
+    def _detach_launch_handles(
+        self, session_id: str, fwd: Any, relays: tuple[Any, ...],
+    ) -> None:
+        """Forget a session's handle entries only while they are these captured ones.
+
+        Synchronous and index-free, so a launch fence can detach them under
+        the index lock before the captured handles are stopped.
+        """
+        self = cast("SessionManager", self)
+        if self._forwards.get(session_id) is fwd and fwd is not None:
+            self._forwards.pop(session_id, None)
+        current = self._relays.get(session_id)
+        if current is not None and relays:
+            kept = [relay for relay in current if all(relay is not old for old in relays)]
+            if kept:
+                self._relays[session_id] = kept
+            else:
+                self._relays.pop(session_id, None)
+
     def _release_unprotected_codespace_lock(self, session_id: str) -> None:
         self = cast("SessionManager", self)
         from .session_manager import _codespace_claim_key
@@ -636,52 +712,6 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         ):
             self._release_codespace_lock(session_id)
 
-    def _reap_host_record(self, rec: Any, reason: str, *, remove_index: bool = True) -> None:
-        """Reap a Session Host + its child and drop the durable index record.
-
-        Kills the **child first** -- a POSIX SIGTERM to the host does not run its
-        cleanup, so the child could otherwise orphan -- then the host, then
-        removes the record. Cross-platform via ``osutil.kill_pid`` (on Windows
-        ``taskkill /T`` collects the process tree, and the host's kill-on-close
-        job also takes the child). Used for both the explicit-terminate reap
-        (#1786) and the version-mux stranded/forced reap.
-        """
-        self = cast("SessionManager", self)
-        from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
-
-        log.info(
-            "Reaping Session Host for session %s (host pid=%s, child pid=%s): %s",
-            rec.session_id, rec.host_pid, rec.child_pid, reason,
-        )
-        boundary = getattr(rec, "boundary", "local")
-        if boundary == "local":
-            kill_pid(rec.child_pid, force=True)
-            kill_pid(rec.host_pid, force=True)
-            # Clear the zombie a host we parented leaves behind (no-op for a
-            # reattached host that init reaps, or on Windows).
-            reap_zombie(rec.child_pid)
-            reap_zombie(rec.host_pid)
-        else:
-            # Remote (CodeSpace / mesh) boundary: host_pid/child_pid live on the
-            # FAR side -- killing those pid numbers locally would hit unrelated
-            # local processes. Tear down the local forward and best-effort kill
-            # the remote host (its PR_SET_PDEATHSIG takes the child with it).
-            self._kill_forward_sync(
-                rec.session_id,
-                release_container_lock=False,
-            )
-            self._schedule_remote_reap(rec, reason)
-        if remove_index:
-            with contextlib.suppress(Exception):
-                self._host_index.remove(rec.session_id)
-        # #4272 bridge-lock: best-effort clear the lattice lock at teardown.
-        # Fire-and-forget (this reap path is sync); a lingering lock is already
-        # ignored by the picker's reader once the child pid dies.
-        with contextlib.suppress(Exception):
-            from . import bridge_lock
-            bridge_lock.remove_sync(rec.session_id)
-        self._disconnected_reattach_failures.pop(rec.session_id, None)
-
     def _kill_forward_sync(
         self,
         session_id: str,
@@ -690,27 +720,30 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
     ) -> None:
         """Best-effort synchronous teardown of session forward processes."""
         self = cast("SessionManager", self)
-        self._kill_relays_sync(session_id)
+        relays = tuple(self._relays.pop(session_id, ()))
         fwd = self._forwards.pop(session_id, None)
-        if fwd is not None:
-            proc = getattr(fwd, "_proc", None)
-            if proc is not None and getattr(proc, "returncode", 0) is None:
-                with contextlib.suppress(Exception):
-                    proc.kill()
+        self._kill_launch_handles_sync(fwd, relays)
         if release_container_lock:
             self._release_container_lock(session_id)
             self._release_unprotected_codespace_lock(session_id)
 
     def _kill_relays_sync(self, session_id: str) -> None:
-        """Best-effort synchronous teardown of relay supervisors.
+        """Best-effort synchronous teardown of a session's relay supervisors."""
+        self = cast("SessionManager", self)
+        self._kill_launch_handles_sync(None, tuple(self._relays.pop(session_id, ())))
 
-        Stops each supervisor's reconnect monitor and kills its whole SSH
+    @staticmethod
+    def _kill_launch_handles_sync(fwd: Any, relays: tuple[Any, ...]) -> None:
+        """Best-effort synchronous teardown of exactly these detached handles.
+
+        Stops each relay supervisor's reconnect monitor and kills its whole SSH
         process tree (including a ``gh codespace ssh`` ProxyCommand child), so
         an ended or failed session's relay can never reconnect and re-wake a
-        stopped CodeSpace. Other sessions' relays are untouched.
+        stopped CodeSpace, then kills the forward. This scans and signals
+        processes, so it never runs under the index lock: callers detach the
+        handles under the launch fence and kill them afterwards.
         """
-        self = cast("SessionManager", self)
-        for relay in self._relays.pop(session_id, []):
+        for relay in relays:
             stop_nowait = getattr(relay, "stop_nowait", None)
             if callable(stop_nowait):
                 with contextlib.suppress(Exception):
@@ -724,15 +757,23 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             if proc is not None and getattr(proc, "returncode", 0) is None:
                 with contextlib.suppress(Exception):
                     proc.kill()
+        if fwd is not None:
+            proc = getattr(fwd, "_proc", None)
+            if proc is not None and getattr(proc, "returncode", 0) is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
 
     def _schedule_remote_reap(self, rec: Any, reason: str) -> None:
-        """Fire-and-forget a Host-owned stop of a detached far-side Host.
+        """Stop a retired far-side Host in the background, then settle its targets.
 
         Uses the durable endpoint's SSH config (no live Spawner needed) to run
-        :meth:`_remote_reap` over the tunnel. Best-effort: if there is no
-        running loop, the exec fails or the far side cannot prove the launch
-        gone, the detached Host lingers until the CodeSpace stops -- never
-        fatal, and never touches a local process.
+        :meth:`_remote_reap`, a Host-owned stop, over the tunnel. Best-effort:
+        if there is no running loop, the exec fails or the far side cannot
+        prove the launch gone, the detached Host lingers until the CodeSpace
+        stops and its targets stay held -- never fatal, and never touches a
+        local process. The task runs outside the caller's session-lock hold;
+        it captures the session object, its launch-lock epoch and its
+        launch-pending marker here, at retirement (:meth:`_settle_remote_reap`).
         """
         self = cast("SessionManager", self)
         endpoint = getattr(rec, "endpoint", None) or {}
@@ -742,12 +783,70 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(self._remote_reap(rec, endpoint))
+        from .session_launch_lock import detached_context, launch_lock_epoch
+
+        session = self._sessions.get(rec.session_id)
+        retired = _RetiredLaunch(
+            session, launch_lock_epoch(session), self._launch_pending(rec.session_id),
+        )
+        settle = self._settle_remote_reap(rec, endpoint, retired)
+        task = detached_context().run(loop.create_task, settle)
         self._remote_reap_tasks.add(task)
         task.add_done_callback(self._remote_reap_tasks.discard)
 
-    async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
+    def _launch_pending(self, session_id: str) -> bool:
         self = cast("SessionManager", self)
+        session = self._sessions.get(session_id)
+        container = getattr(getattr(session, "target", None), "container", None)
+        return isinstance(container, dict) and container.get("launch_pending_session_id") == session_id
+
+    async def _settle_remote_reap(
+        self, rec: Any, endpoint: dict[str, Any], retired: _RetiredLaunch,
+    ) -> None:
+        """Release a retired launch's targets once the far side confirms exit.
+
+        Runs under the session lock with one fenced commit, admitted only while
+        nothing could have taken the targets since the retirement: the same
+        session object, no other operation has held its launch lock (the epoch
+        advanced by exactly this settle's own hold), no launch-pending marker
+        set since, and -- the compare-and-set -- still no launch indexed.
+        Otherwise the targets stay held for the session's stop or end, so a
+        replacement's ownership is never released.
+        """
+        self = cast("SessionManager", self)
+        from .session_launch_lock import launch_lock_scope
+
+        sid = rec.session_id
+        if not await self._remote_reap_far_side(rec, endpoint):
+            return
+        session = retired.session
+        async with launch_lock_scope(session) if session is not None else contextlib.nullcontext():
+            lock = getattr(session, "_lifecycle_lock", None)
+            if (
+                self._sessions.get(sid) is not session
+                or (session is not None and (
+                    retired.epoch is None or getattr(lock, "generation", None) != retired.epoch + 1
+                ))
+                or (self._launch_pending(sid) and not retired.launch_pending)
+            ):
+                log.info("Session %s launch state changed since its retirement; "
+                         "leaving its targets held", sid)
+                return
+            try:
+                self._fence_launch(sid, None, apply=lambda: self._release_launch_targets(sid))
+            except LaunchFencePendingError as exc:
+                log.warning("Session %s targets stay held after its far-side reap: %s", sid, exc)
+
+    async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
+        """Ask the far-side Host to stop (Host-owned); whether its exit was confirmed.
+
+        Awaited only by an operation holding the session's launch lock. It
+        releases nothing: the caller's admitted retirement settles the
+        launch's targets (:meth:`_retire_reaped_record`).
+        """
+        return await self._remote_reap_far_side(rec, endpoint)
+
+    async def _remote_reap_far_side(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         from ssh_manager import ConnectionManager, SSHConfig
 
         from .session_host.endpoints import ssh_config_from_endpoint
@@ -814,9 +913,4 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             if mgr is not None:
                 with contextlib.suppress(Exception):
                     await mgr.disconnect(host)
-            if confirmed_dead:
-                self._set_container_launch_pending(rec.session_id, False)
-                self._release_container_lock(rec.session_id)
-                # Admission/teardown still owns the claim after the host dies.
-                self._release_unprotected_codespace_lock(rec.session_id)
         return confirmed_dead

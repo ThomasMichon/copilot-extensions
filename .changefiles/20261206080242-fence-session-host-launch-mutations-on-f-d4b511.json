@@ -1,0 +1,9 @@
+{
+  "comment": "Serialize Session Host launch-bound operations behind one per-session launch lock and commit each with a single fail-closed compare-and-set on the durable index; bind process signals to the captured launch identity and prove every signalled pid gone, retain the session-keyed bridge lock instead of removing it, run background reaping on the event loop, skipping any session whose launch lock is held, wait for a launch-bound reap's exit in a worker thread, record a durable retiring intent before signalling, admit the stored launch strictly on every resume path before it may respawn (a row filed under another session's key or with a mistyped or out-of-range field, or an index JSON cannot parse, is unreadable), drop a recovery outcome another launch-bound operation overtook, and clear a retired local launch's recovery holds",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

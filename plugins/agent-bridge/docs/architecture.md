@@ -1269,6 +1269,113 @@ ignores the group `SIGTERM` can outlive the Host's stop, because the frontend
 confirms only the pinned Host and child; on macOS the token recheck and signal
 are not atomic.
 
+### Session Host launch fence
+
+A Session Host launch owns more than its `HostIndex` record: target and
+lattice locks, the launch-pending marker, the forward and relay supervisors and
+the recovery holds are all keyed by session id. A decision taken about an old
+launch must therefore never land on a replacement. Rather than re-checking after
+every await, `session_host_launch_fence.py` makes that interleaving impossible
+with five rules:
+
+1. **Per-session serialization.** Every launch-bound operation -- stop and end
+   (including CodeSpace claim release), cold drain and its settlement, forward
+   ensure/refresh, reattach, liveness reap, recovery outcomes and relaunch --
+   holds the session's `SessionLaunchLock` (`session_launch_lock.py`,
+   `session._lifecycle_lock`) for its whole duration, awaits included. Every
+   path that indexes a launch for the session holds it too, so in one bridge no
+   replacement can be indexed during another operation's await. Nested calls
+   reuse the caller's hold (`launch_lock_scope`). Lock order: turn start,
+   session launch lock, CodeSpace ownership, then the index mutation lock. The
+   index lock is synchronous and is never held across an await. Background
+   passes that reap (the stranded-Host sweep, the startup reattach pass) run on
+   the event loop and skip a session whose lock is busy, so the operation
+   holding it decides; each busy check and its synchronous reap have no await
+   between them, so no operation of this bridge can start in between. A
+   recovery outcome re-checks, under the lock, that its session is still
+   current and not ended, and that no other operation has held the lock since
+   its inspection began (the lock's `generation` epoch), before it registers or
+   releases anything; a stale outcome is dropped whole.
+2. **One commit-time compare-and-set.** Another bridge replaces a launch only by
+   adopting its claim from a proven-dead owner generation. Each operation
+   commits its durable mutation once, through `_fence_launch`
+   (`HostIndex.fenced_launch`): under the index's cross-process lock it re-reads
+   the file (never the cached `HostIndex.get()`) and compares launch identity
+   (session id, nonce, PIDs, creation time, boundary) and owner generation with
+   the record the operation captured before its first await.
+3. **Fail closed on absence.** A missing index file in an existing host root,
+   an unexpected envelope or an undecodable row for the session is unknown,
+   never "no launch". A row whose embedded session id differs from its key is
+   undecodable for both sessions: it is never re-keyed or trusted by either.
+   So is a row with a field of the wrong type (a boolean is not an integer), a
+   negative or out-of-range pid or port, a non-finite creation time (or one
+   too large for a float) or a mistyped process-identity, signalling or
+   `retiring` entry in `extra`; absent fields keep their legacy defaults and a
+   zero port stays valid. Row decoding is total, and an index JSON cannot parse
+   (an oversized integer literal, too-deep nesting) is unreadable, not a crash.
+   Only provisioning a first launch may create the index.
+   An absent root is the one proof of "no launch", because every writer
+   creates the root and its index together: a strict read reports it empty
+   without creating anything, and a fence expecting no launch seeds it as its
+   creator (`HostIndex.provision_root`) before taking the lock. A flush writes
+   undecodable rows back unchanged. Every resume, on every path, first reads
+   its session's row strictly from the file (`HostIndex.admit`), before it may
+   reattach or respawn, so an unreadable row reports pending instead of
+   reading as "no launch".
+4. **Side effects bound to captured identity.** A reap never removes the
+   lattice bridge lock: it is keyed by session id alone and its file can be
+   replaced between any check and an unlink, so removal could delete a
+   replacement's lock. A retained stale lock is harmless, because every reader
+   proves liveness (pid alive and still carrying the recorded start-time
+   token). A local process
+   is signalled only while its pid still carries the recorded start-time token,
+   and counts as exited only when that is proven: the pid is gone, reaped as a
+   zombie, or now carries a different token. A record without a token (a
+   legacy launch) is signalled by pid and must then be proven gone by pid
+   liveness; it never drops out of the exit check. A process whose identity
+   cannot be observed (no start-time source, a refused signal) is alive, never
+   exited. The signal and exit wait (up to 0.5 s) of a launch-bound operation
+   (end, idle stop, resume, a dead child's settle) run in a worker thread while
+   the operation keeps the session lock, so they block only that session; a
+   cancelled operation keeps the lock until the worker finishes. The worker is
+   a bare executor future, not a Task, so a shutdown that cancels every Task
+   (`asyncio.run`) cannot make it look finished while its thread still runs.
+   A background pass's reap waits on the event loop instead (at most 0.5 s,
+   typically one 20 ms poll), so its busy check stays atomic with the reap.
+   A launch's target locks and launch-pending marker are released only inside
+   its own admitted retirement, never before the compare-and-set and never by
+   session id alone. A background far-side reap settles them after confirmed
+   exit under the session lock and a fresh fence. It is admitted only while
+   nothing can have taken them since the retirement: the same session object,
+   no other operation has held the session lock (the lock counts acquisitions,
+   and the settle's own hold must be the only one since), no launch-pending
+   marker set since, and no launch indexed. Otherwise the targets stay held
+   until the session's stop or end, so a replacement keeps them.
+5. **Durable intent before irreversible effects.** A local reap first commits a
+   `retiring` marker on the record, then signals, and retires the record only
+   once exit is confirmed. A record already marked `retiring` (a retry) is
+   re-admitted against fresh durable state before any signal. The stranded-Host
+   sweep and startup recovery finish an interrupted retirement before anything
+   else; resume (with or without an ACP session id, recreation included)
+   never reattaches to or respawns beside a `retiring` record, and stays
+   pending while its exit is unproven. The admitted retirement of a local
+   launch also clears its session's recovery holds, which no remote recovery
+   could ever clear, and a retired local launch is never held afresh. A
+   failure before signalling changes nothing; a failure after it, or an exit
+   that cannot be proven, is reported as signalled, and the marked record
+   keeps the cleanup obligation for the next recovery pass.
+
+A lock timeout, an unreadable index, a failed flush or a different launch raises
+`LaunchFencePendingError` (a `RemoteHostRecoveryPendingError`). The session, its
+record, its handles and its target ownership are left as they are, and the
+launch indexed now is never adopted. A refusal is never an ordinary failed
+attach: reattach re-raises it, so resume fails instead of starting another
+child beside the retained record, startup recovery holds the record, and the
+liveness pass leaves it pending without counting it toward dormancy. Under the
+fence, handles are only detached
+(a pure in-memory swap); process and relay teardown, including relay cleanup's
+`/proc` scans, runs after the index lock is released.
+
 ### CodeSpace launch gate
 
 Before a Session Host spawns on a CodeSpace (a fresh start, or a respawn on
