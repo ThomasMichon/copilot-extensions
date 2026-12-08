@@ -94,11 +94,10 @@ def _user_copilot_settings() -> dict[str, object]:
 
 
 def _flag_already_present(passthrough: list[str], flag: str) -> bool:
-    """True if ``passthrough`` already carries ``flag`` (bare or ``=``-form)."""
-    for arg in passthrough:
-        if arg == flag or arg.startswith(flag + "="):
-            return True
-    return False
+    """True if ``passthrough`` already carries ``flag`` as an option (operand-aware)."""
+    from . import session_model_state
+
+    return session_model_state.flag_present(passthrough, flag)
 
 
 def resolve_launch_pref_flags(

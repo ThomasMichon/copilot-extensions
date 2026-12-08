@@ -69,16 +69,49 @@ def _is_fusion_model(model: str | None) -> bool:
     return lowered == "auto" or lowered.startswith("fusion") or lowered.startswith("hydrafusion")
 
 
+def _iter_native_flags(args: Sequence[str]) -> list[tuple[str, str | None]]:
+    """Parse native Copilot options operand-aware, skipping values of other options."""
+    from agent_remote_driver.native_arguments import VALUE_OPTIONS
+
+    value_flags = VALUE_OPTIONS | {"-C", "--resume", "-r"}
+    parsed: list[tuple[str, str | None]] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        if token == "--":
+            break
+        if not token.startswith("-"):
+            idx += 1
+            continue
+        flag, sep, rest = token.partition("=")
+        if sep:
+            parsed.append((flag, _clean(rest)))
+            idx += 1
+            continue
+        if flag in value_flags:
+            val = _clean(args[idx + 1]) if idx + 1 < len(args) else None
+            parsed.append((flag, val))
+            idx += 2 if idx + 1 < len(args) else 1
+            continue
+        parsed.append((flag, None))
+        idx += 1
+    return parsed
+
+
+def flag_present(passthrough: Sequence[str], flag: str) -> bool:
+    """True when *flag* appears as an actual option (not as another option's value)."""
+    return any(name == flag for name, _ in _iter_native_flags(passthrough))
+
+
 def _flag_value(passthrough: Sequence[str], flag: str) -> tuple[bool, str | None]:
-    """Return ``(present, value)`` for ``flag`` in ``passthrough`` (bare or ``=`` form)."""
-    prefix = flag + "="
-    for idx, arg in enumerate(passthrough):
-        if arg == flag:
-            val = _clean(passthrough[idx + 1]) if idx + 1 < len(passthrough) else None
-            return True, val
-        if arg.startswith(prefix):
-            return True, _clean(arg[len(prefix):])
-    return False, None
+    """Return ``(present, value)`` for *flag* in *passthrough* (operand-aware)."""
+    found = False
+    latest: str | None = None
+    for name, val in _iter_native_flags(passthrough):
+        if name == flag:
+            found = True
+            latest = val
+    return found, latest
 
 
 @dataclass(frozen=True)
@@ -181,27 +214,10 @@ def selection_from_cli_args(args: Sequence[str]) -> SessionModelSelection | None
         "fusion_tier": None,
         "context_tier": None,
     }
-    idx = 0
-    while idx < len(args):
-        token = args[idx]
-        if token == "--":
-            break
-        flag, sep, rest = token.partition("=")
+    for flag, val in _iter_native_flags(args):
         field_name = _CLI_FLAG_TO_FIELD.get(flag)
-        if field_name is not None:
-            if sep:
-                val = _clean(rest)
-                idx += 1
-            elif idx + 1 < len(args):
-                val = _clean(args[idx + 1])
-                idx += 2
-            else:
-                idx += 1
-                continue
-            if val is not None:
-                values[field_name] = val
-            continue
-        idx += 1
+        if field_name is not None and val is not None:
+            values[field_name] = val
     selection = SessionModelSelection(
         model=values["model"],
         reasoning_effort=values["reasoning_effort"],
@@ -294,17 +310,9 @@ def extract_resume_session_id(passthrough: Sequence[str]) -> str | None:
     """Extract a valid session ID from ``--resume`` / ``-r`` in ``passthrough`` if present."""
     from . import sessions
 
-    for idx, token in enumerate(passthrough):
-        if token == "--":
-            break
-        if token in ("--resume", "-r"):
-            if idx + 1 < len(passthrough):
-                return sessions.validate_session_id(passthrough[idx + 1])
-            return None
-        if token.startswith("--resume="):
-            return sessions.validate_session_id(token[len("--resume="):])
-        if token.startswith("-r="):
-            return sessions.validate_session_id(token[len("-r="):])
+    for flag, val in _iter_native_flags(passthrough):
+        if flag in ("--resume", "-r") and val is not None:
+            return sessions.validate_session_id(val)
     return None
 
 
@@ -392,10 +400,15 @@ def _scan_stream_range(
     remaining = end - start
     cursor = start
     if align_start and start > 0:
-        discard = fh.readline(min(remaining, _CHUNK_BYTES))
-        remaining -= len(discard)
-        cursor += len(discard)
-        if remaining <= 0 or not discard.endswith(b"\n"):
+        while remaining > 0:
+            discard = fh.readline(min(remaining, _CHUNK_BYTES))
+            if not discard:
+                return cursor, False
+            remaining -= len(discard)
+            cursor += len(discard)
+            if discard.endswith(b"\n"):
+                break
+        else:
             return cursor, False
 
     checkpoint = cursor

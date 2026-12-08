@@ -560,8 +560,17 @@ def _create_worktree_core(
             options["receiving_allocation"] = receiving_allocation
         if copilot_args:
             options["copilot_args"] = list(copilot_args)
+        seed_facts = (
+            session_model_state.yaml_fields(
+                session_model_state.selection_from_cli_args(copilot_args)
+            )
+            if copilot_args else {}
+        )
+        facts = creation_requests.allocation_facts(config, **options)
+        if seed_facts:
+            facts = {**facts, "model_selection": seed_facts}
         return creation_requests.create(
-            config, creation_key, creation_requests.allocation_facts(config, **options),
+            config, creation_key, facts,
             lambda reserve: _create_worktree_core(config, **options, creation_intent=reserve),
             validate_record=lambda record: require_record_mutation(record, config),
             validate_replay=lambda record, receipt: creation_replay.require_completed_record(

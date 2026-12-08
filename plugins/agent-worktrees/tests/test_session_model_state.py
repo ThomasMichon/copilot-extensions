@@ -475,3 +475,110 @@ def test_stale_save_does_not_overwrite_model_captured_by_deregister(
         model="gpt-6.2-astra", reasoning_effort="high",
     )
 
+
+def test_operand_aware_parsing_ignores_flag_shaped_prompt_values(
+    _isolated_copilot_home: Path,
+) -> None:
+    _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "model_picker",
+                    "newModel": "gpt-6.2-astra",
+                    "reasoningEffort": "high",
+                    "contextTier": "long_context",
+                },
+            }
+        ],
+    )
+    # Prompt text resembling a model flag must neither seed nor suppress Resume.
+    parsed = sms.selection_from_cli_args(
+        ["--prompt", "--model=fake", "--reasoning-effort", "low"]
+    )
+    assert parsed == sms.SessionModelSelection(reasoning_effort="low")
+    flags = prefs.resolve_launch_pref_flags(
+        ["--prompt", "--model=fake", "-p", "--reasoning-effort=low"],
+        resuming=True,
+        resume_session=_SESSION_ID,
+    )
+    assert flags == [
+        "--model", "gpt-6.2-astra",
+        "--reasoning-effort", "high",
+        "--context", "long_context",
+    ]
+
+
+def test_bounded_tail_alignment_skips_oversized_partial_line_and_finds_later_model_change(
+    _isolated_copilot_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sms, "_CHUNK_BYTES", 64)
+    monkeypatch.setattr(sms, "_MAX_FULL_SCAN_BYTES", 200)
+    monkeypatch.setattr(sms, "_TAIL_SCAN_BYTES", 500)
+    _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {"type": "session.start", "data": {"selectedModel": "old-model"}},
+            # Large line (> _CHUNK_BYTES) that the tail window lands inside of.
+            {"type": "tool.execution_complete", "data": {"result": "a" * 350}},
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "model_picker",
+                    "newModel": "gpt-6.2-astra",
+                    "reasoningEffort": "high",
+                },
+            },
+        ],
+    )
+    obs = sms.read_session_model_observation(_SESSION_ID)
+    assert obs.uncertain is False
+    assert obs.selection == sms.SessionModelSelection(
+        model="gpt-6.2-astra", reasoning_effort="high",
+    )
+
+
+def test_creation_replay_facts_distinguish_conflicting_model_seeds(
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import config as cfg
+    from agent_worktrees import creation_requests
+
+    anchor = tmp_path / "anchor"
+    wt_root = tmp_path / "worktrees"
+    anchor.mkdir()
+    wt_root.mkdir()
+    repo = cfg.RepoConfig(
+        anchor=str(anchor), worktree_root=str(wt_root), remote="origin", default_branch="dev",
+    )
+    config = cfg.Config(
+        machine="host",
+        platform="linux",
+        srcroot=str(tmp_path),
+        repo_name="demo",
+        repos={"demo": repo},
+    )
+    base_facts = creation_requests.allocation_facts(
+        config,
+        kind="session",
+        owner=None,
+        owner_ref=None,
+        interface=None,
+        origin=None,
+        name=None,
+        bound_agent=None,
+        no_pair=True,
+        pending_seed=None,
+        pending_seed_id=None,
+        allocation=None,
+        admitted_allocation=None,
+        dispatch_attempt=None,
+    )
+    seed_a = sms.yaml_fields(sms.selection_from_cli_args(["--model", "gpt-6.2-astra"]))
+    seed_b = sms.yaml_fields(sms.selection_from_cli_args(["--model", "gemini-4-neon"]))
+    assert {**base_facts, "model_selection": seed_a} != {**base_facts, "model_selection": seed_b}
+
+
