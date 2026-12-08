@@ -12,10 +12,9 @@ if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
 
 
-class PassthroughOptions(TypedDict, total=False):
+class _EngineOptions(TypedDict, total=False):
     environment: dict[str, str]
     engine_command: list[str]
-    headless: bool
 
 
 def preflight_runtime_source(run: UpdateRun | None = None, *, suite: bool = False) -> bool:
@@ -50,10 +49,7 @@ def extract_project(rest: list[str]) -> tuple[str | None, list[str]]:
     return project, out
 
 
-def execute_update(
-    rest: list[str], steps: Callable[..., int], *, trigger: str = "manual",
-    automatic_trigger: str | None = None,
-) -> int:
+def execute_update(rest: list[str], steps: Callable[..., int]) -> int:
     """Admit a Manager update and preserve its targeted or suite transaction."""
     from .maintenance_policy import admit_update
 
@@ -62,7 +58,7 @@ def execute_update(
     if any(arg == "--target" or arg.startswith("--target=") for arg in rest):
         from .installation_updates import run_targeted_update
 
-        return run_targeted_update(rest, trigger=trigger, automatic_trigger=automatic_trigger)
+        return run_targeted_update(rest)
     from .runtime_source import SourceAcquisitionError
     from .runtime_source_update import repair_selection
     from .update_bootstrap import prepare_update
@@ -79,7 +75,7 @@ def execute_update(
             prepared = prepare_update(rest, **source_arguments)
             if prepared.exit_code:
                 return prepared.exit_code
-            run = UpdateRun(trigger=trigger, automatic_trigger=automatic_trigger)
+            run = UpdateRun()
             rc = steps(
                 prepared.arguments, run, fresh_manager=prepared.fresh_manager,
                 environment=prepared.environment, **source_arguments,
@@ -152,7 +148,7 @@ def run_update_steps(
 
     manager_update_check.invalidate()
     run.say("Updating harness plugins + runtimes via agent-worktrees")
-    options: PassthroughOptions = {}
+    options: _EngineOptions = {}
     if environment is not None:
         options["environment"] = environment
     if prepared.engine_command is not None:

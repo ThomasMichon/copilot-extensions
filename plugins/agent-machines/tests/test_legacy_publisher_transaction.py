@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -11,9 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from . import test_legacy_runtime_uninstall as native
-
 PLUGIN = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location(
+    "legacy_publisher_native_fixture", PLUGIN / "tests/test_legacy_runtime_uninstall.py",
+)
+native = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(native)
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Real Windows native publisher proof")
 
 
@@ -68,7 +72,6 @@ def test_actual_stamp_retains_transaction_inside_stamp_helper(tmp_path: Path) ->
     )
     publisher = None
     try:
-        assert holder.stdout is not None
         assert holder.stdout.readline().strip() == "held"
         publisher = _start(host, root, env, "stamp")
         _observe_owned_transaction(root, publisher)

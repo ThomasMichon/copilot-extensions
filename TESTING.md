@@ -73,7 +73,6 @@ Former `TESTING.md#...` fragments remain as anchors beside their links.
   - <a id="complete-local-application-preparation-and-reuse"></a>[Complete local application preparation and reuse](docs/testing/public-toolchain-metadata-deadlines.md#complete-local-application-preparation-and-reuse)
   - <a id="prepared-manager-footprint-explicit-windows-lifetime"></a>[Prepared Manager footprint: explicit Windows lifetime](docs/testing/public-toolchain-metadata-deadlines.md#prepared-manager-footprint-explicit-windows-lifetime)
 - <a id="unit-only-promotion-packet"></a>[Unit-only promotion packet](docs/testing/unit-only-promotion-packet.md)
-- [Automatic-update policy and maintenance controls](docs/testing/automatic-update-policy.md)
 - <a id="tracking-write-source-guard"></a>[Tracking-write source guard](docs/testing/tracking-write-source-guard.md)
 - <a id="copilot-code-review-setup-staging"></a>[Copilot Code Review setup staging](docs/testing/copilot-code-review-setup-staging.md)
 - <a id="trusted-metadata-event-partition"></a>[Trusted metadata event partition](docs/testing/trusted-metadata-event-partition.md)

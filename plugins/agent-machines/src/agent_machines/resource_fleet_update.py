@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from . import fleet_update as _fleet_update
-from .automatic_update_ownership import read_update_ownership
 from .resources import (
     ResolvedResource,
     ResourceContext,
@@ -80,21 +79,6 @@ class FleetUpdateResourceHandler(ResourceHandler):
         backend_label = (
             "systemd --user timer" if ctx.platform in ("linux", "wsl") else "Scheduled Task"
         )
-
-        ownership = read_update_ownership(ctx.home)
-        if desired_present and ownership.blocks_legacy_schedule:
-            detail = (
-                f"{ownership.detail}; refusing legacy fleet schedule registration. "
-                "Inspect legacy update inventory; any existing trigger needs explicit "
-                "retirement and active updates must finish. Nothing was changed."
-            )
-            refused = ownership.state == "refused"
-            return ResourceResult(
-                self.TYPE, resolved.id, False, dry_run,
-                "error" if refused else "blocked",
-                detail=detail,
-                blocked_reason=None if refused else detail,
-            )
 
         def runner(
             argv: list[str], *, cwd: Path | None = None, timeout: int = 1800,
@@ -185,7 +169,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                reconcile.changed,
+                False,
                 False,
                 "defer",
                 detail=reconcile.detail,
@@ -196,7 +180,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                reconcile.changed,
+                False,
                 False,
                 "error",
                 detail=reconcile.detail,

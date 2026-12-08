@@ -62,10 +62,7 @@ $fixture = ConvertFrom-Json {tasks._ps_literal(json.dumps(payload))}
 $scenario = '{case}'
 function Get-ScheduledTask {{
   [CmdletBinding()]
-  param([string]$TaskName, [string]$TaskPath)
-  if ($PSBoundParameters.ContainsKey('TaskPath') -and $TaskPath -cne '\\') {{
-    throw 'unexpected task folder'
-  }}
+  param([string]$TaskName)
   [Console]::Error.WriteLine('queried=' + $TaskName)
   if ($scenario -in @('absent', 'denied', 'unrelated_not_found')) {{
     $id = 'CmdletizationQuery_NotFound_TaskName'
@@ -130,42 +127,3 @@ function Get-ScheduledTask {{
   return $task
 }}
 """
-
-
-def unit_properties(
-    unit: str,
-    directory: Path,
-    *,
-    active: str | None = None,
-    load: str = "loaded",
-    job: int = 0,
-    pid: int = 0,
-    drop_ins: str = "",
-    sub: str | None = None,
-) -> str:
-    timer = unit.endswith(".timer")
-    state = active or ("active" if timer else "inactive")
-    if load == "not-found":
-        state = active or "inactive"
-    properties = {
-        "LoadState": load,
-        "ActiveState": state,
-        "SubState": sub or ("waiting" if timer and state == "active" else "dead"),
-        "Job": str(job),
-        "FragmentPath": str(directory / unit) if load == "loaded" else "",
-        "DropInPaths": drop_ins,
-        "NeedDaemonReload": "no",
-    }
-    if not timer:
-        properties["MainPID"] = str(pid)
-        properties["ControlPID"] = "0"
-        properties["ControlGroup"] = ""
-    return "\n".join(f"{key}={value}" for key, value in properties.items()) + "\n"
-
-
-def fixture_unit_properties(unit: str, directory: Path) -> str:
-    return unit_properties(
-        unit,
-        directory,
-        load="loaded" if (directory / unit).is_file() else "not-found",
-    )

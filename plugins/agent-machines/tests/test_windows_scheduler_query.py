@@ -39,7 +39,7 @@ def run_query(
     script = windows_task_query_script(task_name, ambiguity_error=ambiguity_error)
     return subprocess.run(
         [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", provider + script],
-        capture_output=True, encoding="utf-8", timeout=10, **no_window_kwargs(),
+        capture_output=True, text=True, timeout=10, **no_window_kwargs(),
     )
 
 

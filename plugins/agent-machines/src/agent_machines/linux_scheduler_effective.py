@@ -26,10 +26,8 @@ def _execution(
     candidates = [parts]
     if kind == "fleet":
         candidates.extend(
-            tuple(historical_manager_parts(
-                tasks, home=home, marked=marked, automatic=automatic,
-            ))
-            for marked, automatic in ((False, False), (True, False), (False, True))
+            tuple(historical_manager_parts(tasks, home=home, marked=marked))
+            for marked in (False, True)
         )
     commands = [line for line in body.splitlines() if line.startswith("ExecStart=")]
     selected = [

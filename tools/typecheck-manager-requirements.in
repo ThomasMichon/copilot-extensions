@@ -1,3 +1,2 @@
 -r typecheck-build-requirements.txt
 rich==14.2.0
-textual==8.2.8

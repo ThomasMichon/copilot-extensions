@@ -7,8 +7,6 @@ from __future__ import annotations
 
 from base64 import b64encode
 
-_UTF8_OUTPUT = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)"
-
 
 _DEFINITION_FIELDS = {
     "present": "$true",
@@ -44,18 +42,15 @@ def _ps_literal(value: str) -> str:
     return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"
 
 
-def windows_task_lookup_script(
-    task_name: str, *, ambiguity_error: str, root_only: bool = False,
-) -> str:
+def windows_task_lookup_script(task_name: str, *, ambiguity_error: str) -> str:
     if not task_name or any(character in task_name for character in "*?[]`"):
         raise ValueError("Scheduled Task name must be a nonempty literal without wildcard syntax")
-    scope = " -TaskPath '\\'" if root_only else ""
     return f"""
 if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{
   throw 'ScheduledTasks cmdlets are unavailable'
 }}
 try {{
-  $matches = @(Get-ScheduledTask -TaskName {_ps_literal(task_name)}{scope} -ErrorAction Stop)
+  $matches = @(Get-ScheduledTask -TaskName {_ps_literal(task_name)} -ErrorAction Stop)
 }} catch {{
   if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound -or
       $_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_TaskName,Get-ScheduledTask') {{
@@ -76,7 +71,7 @@ if ($matches.Count -eq 1) {{
 
 
 def windows_root_task_presence_script(task_name: str) -> str:
-    """Compile a local COM presence query for one literal root task."""
+    """Compile an unwired, local COM presence query for one literal root task."""
     if (
         not task_name or task_name != task_name.strip() or task_name.endswith(".")
         or any(ord(character) < 32 or character in '<>:"/\\|*?[]`' for character in task_name)
@@ -85,7 +80,6 @@ def windows_root_task_presence_script(task_name: str) -> str:
     task_path = "\\" + task_name
     return f"""
 $ErrorActionPreference = 'Stop'
-{_UTF8_OUTPUT}
 $scheduler = New-Object -ErrorAction Stop -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $root = $scheduler.GetFolder('\\')
@@ -209,7 +203,6 @@ if ($null -ne $endProperty) {
 
 def _windows_task_definition_script(
     task_name: str, *, ambiguity_error: str, require_boolean_enabled: bool = False,
-    root_only: bool = False,
 ) -> str:
     fields = "\n".join(f"  {name} = {expression}" for name, expression in _DEFINITION_FIELDS.items())
     enabled_guard = """
@@ -219,7 +212,7 @@ if ($null -eq $task.Settings.PSObject.Properties['Enabled'] -or
 }
 """ if require_boolean_enabled else ""
     return f"""
-{windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error, root_only=root_only)}
+{windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
 if ($matches.Count -eq 0) {{
   throw 'Scheduled Task absence cannot be verified by this lookup'
 }}
@@ -265,41 +258,7 @@ $queriedTaskName = {_ps_literal(task_name)}
 
 def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
     return f"""
-{_UTF8_OUTPUT}
 & {{
 {_windows_task_definition_script(task_name, ambiguity_error=ambiguity_error)}
 }} | ConvertTo-Json -Compress
-""".strip()
-
-
-def windows_scheduler_observation_script(task_name: str) -> str:
-    """Observe root-task presence, complete definition and the calling principal."""
-    presence = windows_root_task_presence_script(task_name)
-    definition = _windows_task_definition_script(
-        task_name, ambiguity_error="multiple same-name tasks; ownership is ambiguous",
-        require_boolean_enabled=True, root_only=True,
-    )
-    return f"""
-$ErrorActionPreference = 'Stop'
-{_UTF8_OUTPUT}
-$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-if ([string]::IsNullOrWhiteSpace($currentUser)) {{
-  throw 'Current scheduler principal cannot be verified'
-}}
-$presence = & {{
-{presence}
-}} | ConvertFrom-Json
-if ($presence.present) {{
-  $observation = & {{
-{definition}
-  }}
-}} else {{
-  $observation = [ordered]@{{
-    present = $false
-    task_name = {_ps_literal(task_name)}
-    task_path = '\\'
-  }}
-}}
-$observation['observed_user'] = $currentUser
-$observation | ConvertTo-Json -Compress
 """.strip()

@@ -1,0 +1,58 @@
+# Automatic-update provider primitives
+
+Parent: [Worktree Manager](../README.md).
+
+The `automatic_updates_*` modules are a default-off implementation library.
+The public Manager command dispatcher, setup flow, update executor and existing
+schedulers do not call them yet. Their presence does not enroll maintenance,
+change an existing controller or make `worktree-manager automatic-updates` an
+available command. End-to-end command wiring and native lifetime qualification
+remain separate integration work.
+
+## Boundaries
+
+| Module | Responsibility |
+|---|---|
+| `automatic_updates_policy` | Installation-local consent, strict version-1 policy validation and serialized owner transitions. Missing policy means disabled; malformed policy is an error. |
+| `automatic_updates_legacy` | Read-only observation of the existing fleet/self update paths before enrollment. Incomplete or unavailable evidence refuses handover. |
+| `automatic_updates_cli` | Callable enrollment/admission adapter for later dispatcher integration. Previews and ownership reads do not write state; mutations require explicit apply intent. |
+| `automatic_updates_startup` | Standard-library bootstrap that selects a completed installed Manager slot without importing its mutable source checkout. |
+| `automatic_updates_autostart` | Explicit current-user Windows Run or Linux/WSL user-unit registration and observation. Registration is not worker readiness; active-unit removal is refused. |
+| `automatic_updates_process` | Selected-generation commands, unattended child environment and challenge/response worker liveness. |
+| `automatic_updates_runtime` | Exclusive scheduling lease, bounded cycle observation, draining of active updates and successor handover. It invokes the canonical update command rather than installing components itself. |
+
+The policy contract is `copilot-extensions.automatic-updates`, version 1.
+Its owners are disabled, Manager or a named external controller. Explicit local
+disable takes precedence over a trusted setup recommendation. Owner changes
+require disabling the prior owner; no repository discovery grants consent.
+An automatic trigger requires its corresponding owner, while explicit manual
+updates remain independent of automatic consent. The admission adapter serializes
+both under the installation's update transaction.
+
+No automatic-update flag is added to ordinary callers in this provider layer.
+The existing update event adapter accepts optional trigger/origin arguments while
+retaining its manual defaults. Integration must establish receiver capability
+before routing scheduler invocations to the new adapter; see the
+[contract-evolution pattern](../../docs/patterns/service-contract-evolution.md).
+
+Startup APIs have real effects when explicitly called by an authorized consumer.
+They are not safe diagnostics to run against an arbitrary installed root.
+Windows startup is scoped to the current user's logged-in session, not a
+logged-out or pre-logon service. Linux/WSL startup requires a running user manager
+and distribution; no linger setting is configured. A worker preserves an active
+update that exceeds its observation budget rather than killing an installer.
+
+## Validation scope
+
+The focused Manager packet is `test_automatic_updates.py`,
+`test_automatic_updates_autostart.py`, `test_automatic_updates_enrollment.py`,
+`test_automatic_updates_legacy.py` and `test_automatic_updates_lifecycle.py`.
+Run it with the [repository test runner](../../docs/testing/the-turn-key-runner.md).
+It exercises actual policy files, lock contention, private liveness sockets and
+startup/handover control flow. Native service, registry and launcher effects use
+inert fixtures. Windows-shaped fixtures on Linux are not Windows qualification.
+
+Installed dispatcher execution, real startup after caller exit, installation
+replacement and unchanged/advancing maintenance cycles require their separate
+native integration controls. Passing this packet does not enable enrollment or
+qualify those effects, and it does not enlarge required unit-only CI.

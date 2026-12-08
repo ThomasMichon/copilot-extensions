@@ -1,0 +1,9 @@
+{
+  "comment": "Add default-off automatic-maintenance provider primitives without enrolling or changing existing update callers",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

@@ -21,6 +21,10 @@ plugins. It is the one piece that must work *before* the plugins do.
 
 ## Bare entry and first-run diagnostics
 
+The [automatic-update provider primitives](docs/automatic-update-provider.md)
+are default-off library code for later integration; the public dispatcher and
+existing setup/update paths do not enroll or invoke them.
+
 For organization-neutral package-index and acquisition-mirror defaults before
 Python/uv exists, see [adopter toolchain configuration](docs/toolchain-configuration.md).
 The standard bootstrap owns its application; adopters supply only data.
@@ -1529,13 +1533,6 @@ Startup attempts share a 20-second completion-based
 backoff across sessions. A reachable peer is never restarted because it rejects
 the discovery request.
 No installation, global mux configuration or extra service is required.
-
-## Automatic updates
-
-Optional [automatic updates](docs/automatic-updates.md) are **off by default**.
-An explicit user choice or trusted setup can enroll Manager-owned maintenance;
-it uses current-user startup and the canonical update path, independently of
-the Picker. Startup registration alone is not proof of a running updater.
 
 ## Launch preparation
 

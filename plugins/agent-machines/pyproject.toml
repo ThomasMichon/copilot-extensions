@@ -67,7 +67,6 @@ agent-machine-transport = { path = "../../libs/machine-transport", editable = tr
 [project.optional-dependencies]
 dev = [
     "pytest>=9.1.1",
-    "typing-extensions>=4.12",
 ]
 
 [project.scripts]

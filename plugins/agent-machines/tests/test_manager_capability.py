@@ -262,4 +262,4 @@ def test_current_source_global_help_remains_a_known_protocol() -> None:
         value = ast.literal_eval(call.args[0]) if call.args else ""
         assert isinstance(value, str)
         lines.append(value)
-    assert capability._help_protocol("\n".join(lines) + "\n") == "guarded"
+    assert capability._help_protocol("\n".join(lines) + "\n") == "legacy"

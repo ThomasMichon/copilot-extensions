@@ -9,8 +9,7 @@ import pytest
 import yaml
 from configuration_layers import ConfigurationError
 
-from agent_machines import __main__ as cli, configuration, discover, reconcile
-from agent_machines import layout as _layout
+from agent_machines import __main__ as cli, _layout, configuration, discover, reconcile
 from agent_machines.manifest import ManifestError, RequirementPackage
 from agent_machines.surfaces import apply_surfaces
 from agent_machines.surfaces._common import SurfaceResult

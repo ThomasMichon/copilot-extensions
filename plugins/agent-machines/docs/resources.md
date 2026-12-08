@@ -572,10 +572,12 @@ independent of and in parallel with any `self-update` tiers. Declaring the
 resource controls both `agent-machines fleet-update run` and the machine-local
 scheduler presence reconciled by `agent-machines fleet-update install` (Windows
 Scheduled Tasks; Linux/WSL `systemd --user` timers). The registered command
-targets the stable `agent-machines` binstub and runs
-`fleet-update run --tier sweep`. This wrapper rechecks opt-in, local ownership
-and the installed Manager's capability on each firing. Manager remains the
-installer/update orchestrator; the wrapper introduces no resident or new owner:
+targets the stable `worktree-manager` binstub (`~/.local/bin/worktree-manager`
+on POSIX, `worktree-manager.cmd` on Windows) -- not the `agent-machines`
+binstub self-update uses -- so the fleet-wide plugin install/update
+orchestration the Worktree Manager already owns runs asynchronously on a
+schedule, rather than only inline during an interactive `worktree-manager
+update` invocation:
 
 - `run` resolves the selected tier first and is a clean no-op when it is
   opted out.
@@ -589,11 +591,6 @@ manager-wide rebuilds.
 
 The created Windows tasks run only when the user is logged on, matching the
 interactive credential/token needs of the dtssh watchdog and restore sweep.
-Both tiers use the [Windows lifecycle boundary](architecture.md#windows-legacy-scheduler-lifecycle):
-complete definition/principal and inactivity checks precede mutation, and
-failures retain possible partial effects rather than claiming no change.
-
-Automatic policy, installed-Manager compatibility and explicit legacy handover follow the [ownership contract](automatic-update-ownership.md). These do not change incoming runtime installation success.
 
 ### `copilot-cli-update`
 

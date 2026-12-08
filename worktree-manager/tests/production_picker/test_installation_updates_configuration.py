@@ -1,28 +1,17 @@
 """Real Configuration navigation, contextual consent, durable receipt and refresh."""
 
-from __future__ import annotations
-
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
 import dataclasses
 import json
 import sys
 import threading
-import subprocess
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
-from types import SimpleNamespace
-from typing import Any, NoReturn, Protocol, cast
 
 import pytest
-from rich.text import Text
-from agent_procutil.owned_process import run_caller_owned
-from test_config_actions import _wait as shared_wait
-from test_picker_tui import (
-    _fixture_source as shared_source, _wait_for_initial_setup as shared_initial_setup,
-)
-from textual.pilot import Pilot
+from test_config_actions import _wait
+from test_picker_tui import _fixture_source, _wait_for_initial_setup
 from textual.widgets import Static
 
 from worktree_manager import installation_updates as ui
@@ -32,52 +21,6 @@ from worktree_manager.production_picker.picker_tui.engine_action_confirm import 
 from worktree_manager.production_picker.picker_tui.engine_dialogs import TaskMenuScreen
 from worktree_manager.production_picker.picker_tui.engine_focus import FocusGroup
 from worktree_manager.production_picker.picker_tui.configuration_form import ConfigurationResultScreen
-from worktree_manager.production_picker.picker_tui.command_transport import child_process_env
-from worktree_manager.production_picker.picker_tui.engine_helpers import VRow
-from worktree_manager.production_picker.picker_tui.pivots import RegisteredPivot
-
-
-class ConfigurationScreen(Protocol):
-    """The exercised interface of the still-untyped production picker mixins."""
-
-    pivots: list[dict[str, Any]]
-    htab: int
-    sel: tuple[str, int]
-
-    def refresh(self) -> object: ...
-    def _open_cfgmenu(self) -> None: ...
-    def _rotate_config_section(self, delta: int) -> None: ...
-    def _reg_pivot(self) -> RegisteredPivot | None: ...
-    def _pivot_runtime(self, reg: RegisteredPivot) -> tasks.RegisteredPivotRuntime: ...
-    def _task_rows(self) -> Sequence[object]: ...
-    def _selected_task(self) -> object | None: ...
-    def _pivot_scope_key(self) -> str: ...
-    def _open_task_menu(self) -> None: ...
-    def _in_configuration(self) -> bool: ...
-    def build_body(self, width: int) -> list[VRow]: ...
-    def tab_bar(self, width: int, focused: bool) -> Text: ...
-
-
-class PickerFactory(Protocol):
-    def __call__(self, source: SimpleNamespace, *, live: bool) -> PickerApp: ...
-
-
-_wait = cast(Callable[[Pilot[Any], Callable[[], bool]], Awaitable[None]], shared_wait)
-_fixture_source = cast(Callable[[], SimpleNamespace], shared_source)
-_wait_for_initial_setup = cast(
-    Callable[[Pilot[Any], ConfigurationScreen], Awaitable[None]], shared_initial_setup,
-)
-picker_app = cast(PickerFactory, PickerApp)
-
-
-def close_result(app: PickerApp) -> None:
-    assert isinstance(app.screen, ConfigurationResultScreen)
-    cast(Callable[[], None], app.screen.action_close)()
-
-
-def dismiss_menu(app: PickerApp, choice: int) -> None:
-    assert isinstance(app.screen, TaskMenuScreen)
-    app.screen.dismiss(choice)
 
 pytestmark = pytest.mark.contract("worktree_manager.configuration_backstage")
 
@@ -120,20 +63,15 @@ def test_production_automatic_control_cancel_save_and_refresh(
     calls = []
     controller = maintenance_policy if kind == "maintenance" else bootstrap_policy
 
-    def read(
-        runtime: tasks.RegisteredPivotRuntime, ctx: dict[str, str],
-    ) -> tuple[str, list[dict[str, Any]], str, dict[str, Any]]:
+    def read(runtime, ctx):
         assert threading.current_thread() is not threading.main_thread()
         return "ready", [controller.configuration_row()], "", {}
 
-    def execute(
-        runtime: tasks.RegisteredPivotRuntime, argv: list[str], **kwargs: Any,
-    ) -> tuple[bool, str]:
+    def execute(runtime, argv, **kwargs):
         calls.append(list(argv))
         captured = StringIO()
         start = argv.index("worktree_manager.installation_updates") + 1
         with redirect_stdout(captured), redirect_stderr(captured):
-            code: int | str | None
             try:
                 code = ui.main(list(argv[start:]))
             except SystemExit as error:
@@ -143,10 +81,10 @@ def test_production_automatic_control_cancel_save_and_refresh(
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "_exec_list", read)
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "run_resolved", execute)
 
-    async def run() -> None:
-        app = picker_app(_fixture_source(), live=False)
+    async def run():
+        app = PickerApp(_fixture_source(), live=False)
         async with app.run_test(size=(118, 40)) as pilot:
-            scr = cast(ConfigurationScreen, app.query_one(PickerScreen))
+            scr = app.query_one(PickerScreen)
             await _wait_for_initial_setup(pilot, scr)
             scr._open_cfgmenu()
             await pilot.pause()
@@ -161,7 +99,6 @@ def test_production_automatic_control_cancel_save_and_refresh(
                 await pilot.pause()
             assert scr.htab == index, "Installation & Updates section was not reachable"
             reg = scr._reg_pivot()
-            assert reg is not None
             runtime = scr._pivot_runtime(reg)
             runtime.ensure("")
             await _wait(pilot, lambda: runtime.get("")[0] == "ready")
@@ -175,9 +112,8 @@ def test_production_automatic_control_cancel_save_and_refresh(
             )
             scr._open_task_menu()
             await _wait(pilot, lambda: isinstance(app.screen, TaskMenuScreen))
-            dismiss_menu(app, 1)
+            app.screen.dismiss(1)
             await _wait(pilot, lambda: isinstance(app.screen, ActionConfirmScreen))
-            assert isinstance(app.screen, ActionConfirmScreen)
             assert ("Enable launch-time" if kind == "maintenance" else "Allow automatic") in app.screen._label
             if kind == "bootstrap":
                 assert str(switch) in app.screen._label
@@ -190,7 +126,7 @@ def test_production_automatic_control_cancel_save_and_refresh(
             await pilot.pause()
             scr._open_task_menu()
             await _wait(pilot, lambda: isinstance(app.screen, TaskMenuScreen))
-            dismiss_menu(app, 1)
+            app.screen.dismiss(1)
             await _wait(pilot, lambda: isinstance(app.screen, ActionConfirmScreen))
             await _wait(pilot, lambda: app.screen.query_one("#action-confirm-buttons", FocusGroup).has_focus)
             await pilot.press("left", "enter")
@@ -199,7 +135,7 @@ def test_production_automatic_control_cancel_save_and_refresh(
             )
             rendered = str(app.screen.query_one("#config-result", Static).render())
             assert "No update or recurring worker was started" in rendered
-            close_result(app)
+            app.screen.action_close()
             await _wait(pilot, lambda: runtime.get("")[1][0]["enabled"] == "ON")
             assert len(calls) == 1
             assert controller.inspect_policy().enabled is True
@@ -210,9 +146,7 @@ def test_production_automatic_control_cancel_save_and_refresh(
     asyncio.run(run())
 
 
-def test_production_configuration_navigation_target_consent_and_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_production_configuration_navigation_target_consent_and_refresh(tmp_path, monkeypatch):
     root = tmp_path / "pivots"
     root.mkdir()
     monkeypatch.setenv("AGENT_WORKTREES_PIVOTS_DIR", str(root))
@@ -226,9 +160,7 @@ def test_production_configuration_navigation_target_consent_and_refresh(
         "card": {"title": "Fixture guide", "body": "Synthetic source and limitations"},
     }
 
-    def read(
-        runtime: tasks.RegisteredPivotRuntime, ctx: dict[str, str],
-    ) -> tuple[str, list[dict[str, Any]], str, dict[str, Any]]:
+    def read(runtime, ctx):
         assert threading.current_thread() is not threading.main_thread()
         assert runtime.pivot.name == ui.PIVOT_NAME
         return "ready", [dict(row)], "", {}
@@ -237,9 +169,7 @@ def test_production_configuration_navigation_target_consent_and_refresh(
     # replace only its external owner process with an isolated synthetic peer.
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "_exec_list", read)
 
-    def execute(
-        runtime: tasks.RegisteredPivotRuntime, argv: list[str], **kwargs: Any,
-    ) -> tuple[bool, str]:
+    def execute(runtime, argv, **kwargs):
         calls.append(list(argv))
         assert argv[-2:] == ["update", "guide"]
         row.update(payload="2", activity="queued")
@@ -247,10 +177,10 @@ def test_production_configuration_navigation_target_consent_and_refresh(
 
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "run_resolved", execute)
 
-    async def run() -> None:
-        app = picker_app(_fixture_source(), live=False)
+    async def run():
+        app = PickerApp(_fixture_source(), live=False)
         async with app.run_test(size=(118, 40)) as pilot:
-            scr = cast(ConfigurationScreen, app.query_one(PickerScreen))
+            scr = app.query_one(PickerScreen)
             await _wait_for_initial_setup(pilot, scr)
             scr._open_cfgmenu()
             await pilot.pause()
@@ -259,7 +189,6 @@ def test_production_configuration_navigation_target_consent_and_refresh(
                 scr._rotate_config_section(1)
                 await pilot.pause()
             reg = scr._reg_pivot()
-            assert reg is not None
             runtime = scr._pivot_runtime(reg)
             runtime.ensure("")
             await _wait(pilot, lambda: runtime.get("")[0] == "ready")
@@ -271,9 +200,8 @@ def test_production_configuration_navigation_target_consent_and_refresh(
             assert "Fixture guide" in body and "Installation & Updates" in scr.tab_bar(118, True).plain
             scr._open_task_menu()
             await _wait(pilot, lambda: isinstance(app.screen, TaskMenuScreen))
-            dismiss_menu(app, 1)
+            app.screen.dismiss(1)
             await _wait(pilot, lambda: isinstance(app.screen, ActionConfirmScreen))
-            assert isinstance(app.screen, ActionConfirmScreen)
             assert "Fixture guide" in app.screen._label
             assert "this machine only" in app.screen._label
             app.screen.action_cancel()
@@ -281,7 +209,7 @@ def test_production_configuration_navigation_target_consent_and_refresh(
             assert calls == []
             scr._open_task_menu()
             await _wait(pilot, lambda: isinstance(app.screen, TaskMenuScreen))
-            dismiss_menu(app, 1)
+            app.screen.dismiss(1)
             await _wait(pilot, lambda: isinstance(app.screen, ActionConfirmScreen))
             group = app.screen.query_one("#action-confirm-buttons", FocusGroup)
             await _wait(pilot, lambda: group.has_focus)
@@ -289,7 +217,7 @@ def test_production_configuration_navigation_target_consent_and_refresh(
             await _wait(pilot, lambda: isinstance(app.screen, ConfigurationResultScreen) and not app.screen.pending)
             text = str(app.screen.query_one("#config-result", Static).render())
             assert "Request accepted" in text and "not yet complete" in text
-            close_result(app)
+            app.screen.action_close()
             await _wait(pilot, lambda: runtime.get("")[1][0]["payload"] == "2")
             assert len(calls) == 1
             assert row["activity"] == "queued"  # Dismissing observation is not cancellation.
@@ -298,7 +226,7 @@ def test_production_configuration_navigation_target_consent_and_refresh(
     asyncio.run(run())
 
 
-def test_native_pivot_uses_existing_contract_and_exact_row_target() -> None:
+def test_native_pivot_uses_existing_contract_and_exact_row_target():
     reg = ui.configuration_pivot()
     assert reg.placement == "config" and reg.account_scoped
     update = next(action for action in reg.actions if action.key == "update")
@@ -308,9 +236,7 @@ def test_native_pivot_uses_existing_contract_and_exact_row_target() -> None:
 
 
 @pytest.mark.parametrize("ok", [True, False])
-def test_production_diagnostic_is_explicit_read_only_and_preserves_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ok: bool,
-) -> None:
+def test_production_diagnostic_is_explicit_read_only_and_preserves_outcome(tmp_path, monkeypatch, ok):
     from worktree_manager import doctor_cli
 
     monkeypatch.setattr(tasks, "ACTION_TIMEOUT", 2)
@@ -326,19 +252,15 @@ def test_production_diagnostic_is_explicit_read_only_and_preserves_outcome(
         "card": {"title": "Manager", "body": "Installed versions are not live-health proof."},
     }
 
-    def read(
-        runtime: tasks.RegisteredPivotRuntime, ctx: dict[str, str],
-    ) -> tuple[str, list[dict[str, Any]], str, dict[str, Any]]:
+    def read(runtime, ctx):
         return "ready", [dict(row)], "", {}
 
-    def doctor(rest: list[str]) -> int:
+    def doctor(rest):
         assert rest == [] and threading.current_thread() is not threading.main_thread()
         print("Native diagnostic report: " + ("checks passed" if ok else "required prerequisite MISSING"))
         return 0 if ok else 1
 
-    def execute(
-        runtime: tasks.RegisteredPivotRuntime, argv: list[str], **kwargs: Any,
-    ) -> tuple[bool, str]:
+    def execute(runtime, argv, **kwargs):
         calls.append(list(argv))
         started.set()
         assert release.wait(5), "Diagnostic result was never released"
@@ -354,11 +276,11 @@ def test_production_diagnostic_is_explicit_read_only_and_preserves_outcome(
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "_exec_list", read)
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "run_resolved", execute)
 
-    async def run() -> None:
-        app = picker_app(_fixture_source(), live=False)
+    async def run():
+        app = PickerApp(_fixture_source(), live=False)
         try:
             async with app.run_test(size=(118, 40)) as pilot:
-                scr = cast(ConfigurationScreen, app.query_one(PickerScreen))
+                scr = app.query_one(PickerScreen)
                 await _wait_for_initial_setup(pilot, scr)
                 scr._open_cfgmenu()
                 await pilot.pause()
@@ -373,7 +295,6 @@ def test_production_diagnostic_is_explicit_read_only_and_preserves_outcome(
                     await pilot.pause()
                 assert scr.htab == index
                 reg = scr._reg_pivot()
-                assert reg is not None
                 runtime = scr._pivot_runtime(reg)
                 runtime.ensure("")
                 await _wait(pilot, lambda: runtime.get("")[0] == "ready" and bool(scr._task_rows()))
@@ -386,24 +307,21 @@ def test_production_diagnostic_is_explicit_read_only_and_preserves_outcome(
                 scr._open_task_menu()
                 await _wait(pilot, lambda: isinstance(app.screen, TaskMenuScreen))
                 assert not calls
-                dismiss_menu(app, chosen)
+                app.screen.dismiss(chosen)
                 await _wait(
                     pilot, lambda: isinstance(app.screen, ConfigurationResultScreen) and started.is_set(),
                 )
-                assert isinstance(app.screen, ConfigurationResultScreen)
                 pending = str(app.screen.query_one("#config-result", Static).render())
                 assert "read-only" in pending.lower() and "Applying configuration" not in pending
                 assert app.screen.pending
                 release.set()
-                await _wait(
-                    pilot, lambda: isinstance(app.screen, ConfigurationResultScreen) and not app.screen.pending,
-                )
+                await _wait(pilot, lambda: not app.screen.pending)
                 rendered = str(app.screen.query_one("#config-result", Static).render())
                 assert "Native diagnostic report" in rendered
                 assert ("Diagnostics completed" if ok else "Diagnostics failed or are incomplete") in rendered
                 assert "configuration saved" not in rendered.lower()
                 assert original.read_bytes() == before and len(calls) == 1
-                close_result(app)
+                app.screen.action_close()
                 await _wait(pilot, lambda: not isinstance(app.screen, ConfigurationResultScreen))
                 assert app.query_one(PickerScreen) is scr and scr.htab == index
         finally:
@@ -413,9 +331,7 @@ def test_production_diagnostic_is_explicit_read_only_and_preserves_outcome(
 
 
 @pytest.mark.parametrize("ready", [True, False])
-def test_diagnostic_runs_native_report_through_actual_child_transport(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ready: bool,
-) -> None:
+def test_diagnostic_runs_native_report_through_actual_child_transport(tmp_path, monkeypatch, ready):
     home = tmp_path / "home"
     home.mkdir()
     sentinel = home / "config.toml"
@@ -457,9 +373,7 @@ def test_diagnostic_runs_native_report_through_actual_child_transport(
     assert before == {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
 
 
-def test_unresponsive_engine_preserves_manager_rows_through_production_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_unresponsive_engine_preserves_manager_rows_through_production_list(tmp_path, monkeypatch):
     import time
 
     engine = tmp_path / "slow_engine.py"
@@ -489,10 +403,7 @@ def test_unresponsive_engine_preserves_manager_rows_through_production_list(
 
 
 @pytest.mark.parametrize("operation", ["update", "doctor"])
-def test_selected_cell_context_survives_actual_configuration_transport(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
-) -> None:
-    import update_driver
+def test_selected_cell_context_survives_actual_configuration_transport(tmp_path, monkeypatch, operation):
     from _installation_context_fixtures import namespaced_fixture, write_json
     from worktree_manager import engine_client
     from worktree_manager.production_picker.picker_tui import pivot_list_command
@@ -509,7 +420,6 @@ def test_selected_cell_context_survives_actual_configuration_transport(
     write_json(legacy, {"version": "legacy", "enabled": "inactive"})
     write_json(cell, {"version": "cell", "enabled": "active"})
     engine = tmp_path / "engine.py"
-    observation = tmp_path / "engine-observation.json"
     engine.write_text(
         "import json,os,pathlib,sys\n"
         "pointer=os.environ.get('COPILOT_EXTENSIONS_CONTEXT')\n"
@@ -522,11 +432,11 @@ def test_selected_cell_context_survives_actual_configuration_transport(
         "'source':str(root),'updatable':True,'limitation':''}]}))\n"
         "else:\n"
         " assert '--target' in sys.argv and pointer\n"
-        f" pathlib.Path({str(observation)!r}).write_text(json.dumps({{'context':pointer,'arguments':sys.argv[1:],'has_custody':bool(os.environ.get('UPDATE_DRIVER_WITNESS'))}}))\n"
+        " print(json.dumps({'request_id':'cell-request','state':'pending','exit_code':None,'context':pointer}))\n"
     )
     wrapper = tmp_path / "inventory.py"
     wrapper.write_text(
-        "import json,os,sys,update_driver\n"
+        "import json,os\n"
         "from pathlib import Path\n"
         "from worktree_manager import agent_plugin_runtime as apr,doctor_cli,installation_updates as ui\n"
         f"apr._canonical_os_profile=lambda environment:Path({str(home)!r})\n"
@@ -540,14 +450,6 @@ def test_selected_cell_context_survives_actual_configuration_transport(
         " print(json.dumps({'context':os.environ.get('COPILOT_EXTENSIONS_CONTEXT')}))\n"
         " return 0\n"
         "doctor_cli.cmd_doctor=diagnostic\n"
-        "original=update_driver.runtime_command\n"
-        "def command(module,args=()):\n"
-        " if module=='worktree_manager': return (sys.executable,str(Path(__file__).resolve()),'execute',*args),{}\n"
-        " return original(module,args)\n"
-        "update_driver.runtime_command=command\n"
-        "if sys.argv[1:2]==['execute']:\n"
-        " from worktree_manager import __main__ as manager\n"
-        " raise SystemExit(manager.main(sys.argv[2:]))\n"
         "raise SystemExit(ui.main())\n"
     )
     monkeypatch.setenv("HOME", str(home))
@@ -556,13 +458,13 @@ def test_selected_cell_context_survives_actual_configuration_transport(
     monkeypatch.setattr(engine_client, "_INHERITED_ENGINE_COMMAND", [sys.executable, str(engine)])
     reg = ui.configuration_pivot()
     assert "--engine-context" in reg.list_cmd
-    assert "COPILOT_EXTENSIONS_CONTEXT" not in child_process_env()
+    assert "COPILOT_EXTENSIONS_CONTEXT" not in tasks._child_process_env()
     reg = dataclasses.replace(reg, list_cmd=(sys.executable, "-B", str(wrapper), *reg.list_cmd[4:]))
     runtime = tasks.RegisteredPivotRuntime(reg)
     observed = {}
-    original_run = run_caller_owned
+    original_run = pivot_list_command.run_caller_owned
 
-    def observe(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def observe(*args, **kwargs):
         result = original_run(*args, **kwargs)
         observed["stderr"] = result.stderr
         return result
@@ -581,39 +483,29 @@ def test_selected_cell_context_survives_actual_configuration_transport(
     argv = [sys.executable, "-B", str(wrapper), *argv[4:]]
     ok, message = runtime.run_resolved(argv, preserve_output=True)
     assert ok, message
-    if operation == "doctor":
-        assert json.loads(message) == {"context": str(install)}
-        assert before == {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
-        return
-    # Manual component updates delegate observation to the selected engine;
-    # this synthetic peer records transport, not an engine-owned queue receipt.
-    assert message == ""
-    assert not update_driver.status(root=home / ".copilot-extensions/update-driver")
-    seen = json.loads(observation.read_text())
-    assert seen["context"] == str(install) and seen["has_custody"] is False
-    assert seen["arguments"] == ["update", "--no-manager", "--target", "guide", "--detach", "--json"]
-    assert all(path.read_bytes() == body for path, body in before.items())
+    expected = {"context": str(install)}
+    if operation == "update":
+        expected.update(request_id="cell-request", state="pending", exit_code=None)
+    assert json.loads(message) == expected
+    assert before == {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
 
 
-def test_catalog_failure_uses_production_warning_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_catalog_failure_uses_production_warning_banner(monkeypatch):
     from plugin_resolve import inventory as plugin_inventory
     from worktree_manager.production_picker.picker_tui.engine_views import TasksView
 
-    def fail(*args: Any, **kwargs: Any) -> NoReturn:
+    def fail(*args, **kwargs):
         raise ValueError("catalog metadata is unavailable")
 
     monkeypatch.setattr(plugin_inventory, "installed_item", fail)
     monkeypatch.setattr(ui.engine_client, "run_json", lambda *a, **k: {"contract": 1, "entries": []})
     monkeypatch.setattr(ui, "_operations", lambda **kwargs: {})
     summary = ui.inventory()["summary"]
-    banner_line = cast(Callable[[dict[str, Any], int], Text | None], TasksView(None)._banner_line)
-    banner = banner_line(summary, 118)
+    banner = TasksView(None)._banner_line(summary, 118)
     assert banner is not None and "Known catalog unavailable" in banner.plain
 
 
-def test_read_only_candidate_never_launches_native_inventory_or_update(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_read_only_candidate_never_launches_native_inventory_or_update(tmp_path, monkeypatch):
     import update_driver
     from worktree_manager import picker_review
 
