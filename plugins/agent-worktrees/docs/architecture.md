@@ -45,6 +45,18 @@ the wire protocol or runtime replacement authority. The native Git/Copilot
 mapping model remains the governing intent; registration-policy work retains
 its separate contributor and acceptance gates.
 
+### Session event-log rotation default
+
+Copilot keeps a session's `events.jsonl` unbounded unless
+`COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES` is set. Copilot launches planned by
+agent-worktrees set it to 104857600 (100 MiB) when the launching environment
+does not define it. An inherited value, including an empty string or `0`, is
+carried into the launch plan unchanged so an existing tmux server receives it
+instead of its own older value. Repository session environment and profile
+environment entries override either value. agent-bridge applies the same
+default to non-project local launches, which do not use this launch planner.
+Sessions that are already running keep the threshold they started with.
+
 ## Required-application New admission
 
 An opted-in repository's `require_application_readiness` extends the existing
