@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import numpy as np
@@ -191,6 +193,50 @@ def test_strict_multi_vector_reads_source_aware_store_without_fts(
     assert {hit.chunk_id for hit in result.hits} == {chunk.chunk_id for chunk in chunks}
     assert result.score_type == "rrf_normalized"
     assert store._source_domain.receipt() == before
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_detailed_embedding_releases_and_rechecks_source_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: bool,
+) -> None:
+    monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT)
+    profile = ModelProfile("first", "fixture", table_name="vectors_first", dim=2)
+    config = IndexConfig(data_dir=tmp_path / "data", model_profiles={"first": profile})
+    store = initialize_source_store(config)
+    vector = np.array([1.0, 0.0], dtype=np.float32)
+    chunk = _chunk("first")
+    store.upsert("first", [chunk], np.array([vector]))
+    entered, release = Event(), Event()
+
+    def embed_query(self: EngineClient, query: str) -> np.ndarray[Any, Any]:
+        entered.set()
+        if not release.wait(10):
+            raise RuntimeError("embedding was not released")
+        return vector
+
+    monkeypatch.setattr(EngineClient, "embed_query", embed_query)
+    engine = SearchEngine(
+        {"first": EngineClient(base_url="http://fixture.invalid", model_id="first")},
+        store,
+    )
+    domain = store._source_domain
+    assert domain is not None
+    receipt = domain.receipt
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(engine.search_detailed, "searchable", mode="vector")
+        try:
+            assert entered.wait(10)
+            assert [hit.chunk_id for hit in store.search("first", vector)] == [chunk.chunk_id]
+            if drift:
+                monkeypatch.setattr(domain, "receipt", lambda: {**receipt(), "state": "dirty"})
+        finally:
+            release.set()
+        if drift:
+            with pytest.raises(SourceLayoutError):
+                future.result(timeout=10)
+        else:
+            assert [hit.chunk_id for hit in future.result(timeout=10).hits] == [chunk.chunk_id]
 
 
 def test_detailed_fts_preserves_backend_errors_but_legacy_remains_compatible(
