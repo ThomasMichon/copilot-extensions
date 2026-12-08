@@ -24,6 +24,7 @@ import agent_bridge.session_lifecycle as lifecycle
 import agent_bridge.session_manager as sm
 from agent_bridge.db import Database
 from agent_bridge.pending_stop import StopUnconfirmedError, is_pending, retry_pending_stops
+from agent_bridge.session_host_launch_fence import LaunchFencePendingError
 from agent_bridge.session_manager import Session, SessionManager
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
@@ -107,7 +108,7 @@ class _Restarted:
             return self.host
 
         monkeypatch.setattr(SessionHostClient, "connect", connect)
-        streams = SimpleNamespace(
+        self.streams = streams = SimpleNamespace(
             reader=object(), writer=object(), child_exit_code=None, aclose=AsyncMock(),
         )
         monkeypatch.setattr(
@@ -439,9 +440,14 @@ async def test_a_cancel_that_cannot_be_sent_keeps_the_owed_stop_for_the_next_rea
         raise ConnectionResetError("transport lost")
 
     restarted.host.cancelled = lost  # type: ignore[method-assign]
-    assert await restarted.mgr._reattach_one(
-        restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE, send_resume=True,
-    )
+    with pytest.raises(LaunchFencePendingError, match=r"\(stop\)"):
+        await restarted.mgr._reattach_one(
+            restarted.indexed(), restarted.session,
+            new_status=SessionStatus.IDLE, send_resume=True,
+        )
+    # Nothing published: no prompt can reach the launch ahead of the cancel.
+    assert restarted.session.client is None
+    assert restarted.session.status is SessionStatus.STOPPED
     assert is_pending(restarted.indexed()) and restarted.host.turn is True
     submitted.assert_not_awaited()
 
@@ -452,6 +458,124 @@ async def test_a_cancel_that_cannot_be_sent_keeps_the_owed_stop_for_the_next_rea
     assert restarted.order == ["attach", "attach", "cancel"]
     assert not is_pending(restarted.indexed()) and restarted.host.turn is False
     submitted.assert_not_awaited()
+
+
+@pytest.fixture
+def admitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from repository_policy import require_agent_hosting
+
+    guest = tmp_path / "policy-checkout"
+    (guest / ".git").mkdir(parents=True)
+
+    async def query(_target: SpawnTarget, *, operation: str) -> dict[str, Any]:
+        return {**require_agent_hosting(guest, operation=operation).to_dict(), "allowed": True}
+
+    monkeypatch.setattr("agent_bridge.provider_hosting.query_provider_policy", query)
+
+
+async def _owed_after_its_turn_ended(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """An owed stop whose turn already ended; the reattach's cancel write is held."""
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    restarted.reachable = True
+    restarted.host.turn = False  # nothing in flight: only the owed cancel guards it
+    entered, release = asyncio.Event(), asyncio.Event()
+    write = restarted.host.cancelled
+
+    async def held(*, force: bool = False) -> None:
+        entered.set()
+        await release.wait()
+        write(force=force)
+
+    restarted.host.cancelled = held  # type: ignore[assignment,method-assign]
+
+    async def send_prompt(_client: Any, prompt: str) -> dict[str, str]:
+        restarted.order.append(f"prompt:{prompt}")
+        return {"response_text": "", "stop_reason": "end_turn"}
+
+    monkeypatch.setattr("agent_bridge.acp_client.AcpClient.send_prompt", send_prompt)
+    return entered, release
+
+
+async def _settled(session: Session) -> None:
+    for _ in range(200):
+        task = session._prompt_task
+        if task is None or task.done():
+            return
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submit", ["direct", "queued"])
+async def test_no_prompt_reaches_a_resumed_launch_before_its_owed_cancel(
+    restarted: _Restarted, admitted: None, monkeypatch: pytest.MonkeyPatch, submit: str,
+) -> None:
+    entered, release = await _owed_after_its_turn_ended(restarted, monkeypatch)
+    mgr, session = restarted.mgr, restarted.session
+    if submit == "queued":
+        mgr._db.enqueue_prompt("s1", "earlier", time.time())
+
+    async def resumed() -> Any:
+        return await mgr.resume_session("s1", drain=False)
+
+    async def submitted() -> Any:
+        if submit == "direct":
+            return await mgr.submit_prompt("s1", "raced")
+        return await mgr.submit_or_queue_prompt("s1", "raced")
+
+    resume = asyncio.create_task(resumed())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    raced = asyncio.create_task(submitted())
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+    # The cancel is owed and unwritten: no client, no IDLE, nothing sent.
+    assert restarted.order == ["attach"]
+    assert session.client is None and session.status is SessionStatus.STOPPED
+    release.set()
+    await asyncio.wait_for(resume, timeout=5)
+    await asyncio.wait_for(raced, timeout=5)
+    await _settled(session)
+    if submit == "queued":
+        await mgr._drain_pending_prompts(session)  # the heartbeat's held-queue kick
+        await _settled(session)
+        await mgr._drain_pending_prompts(session)
+        await _settled(session)
+
+    expected = ["prompt:raced"] if submit == "direct" else ["prompt:earlier", "prompt:raced"]
+    sent = [step for step in restarted.order if not step.startswith("status:")]
+    assert sent == ["attach", "cancel", *expected]
+    assert not is_pending(restarted.indexed())
+
+
+@pytest.mark.asyncio
+async def test_an_agent_that_exits_before_the_owed_cancel_settles_the_launch(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    restarted.reachable = True
+    restarted.session.background_recovery_enabled = True
+    reap = AsyncMock()
+    monkeypatch.setattr(restarted.mgr, "_reap_launch", reap)
+
+    def exited(*, force: bool = False) -> None:
+        restarted.streams.child_exit_code = 0
+        raise ConnectionResetError("agent exited")
+
+    restarted.host.cancelled = exited  # type: ignore[method-assign]
+
+    assert not await restarted.mgr._reattach_one(
+        restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE,
+    )
+    # The owed turn ended with its agent: the launch is settled, not left owed.
+    reap.assert_awaited_once()
+    assert restarted.session.client is None
+    assert restarted.session.status is SessionStatus.STOPPED
 
 
 @pytest.mark.asyncio

@@ -29,7 +29,10 @@ class _SessionHostReattachMixin:
         The adopted client keeps the launch's permission posture: a resuming
         caller's ``permission_callback`` resolves requests, and a launch
         recorded as manual (``manual_permissions``) never auto-approves after
-        a restart that has no callback to supply.
+        a restart that has no callback to supply. A launch that owes a stop
+        (``pending_stop``) gets its cancel before the client is published; a
+        cancel that cannot be written publishes nothing and raises pending
+        with the stop still owed.
         """
         self = cast("SessionManager", self)
         from . import session_manager as core
@@ -63,6 +66,7 @@ class _SessionHostReattachMixin:
         sock = None
         streams = None
         client = None
+        owed = None
 
         async def _close_partial_reattach() -> None:
             if client is not None:
@@ -153,6 +157,13 @@ class _SessionHostReattachMixin:
             from .privileged_plugins import restore_host_launch
 
             restore_host_launch(session, rec, client)
+            from .pending_stop import cancel_owed, owed_on_reattach
+
+            owed = owed_on_reattach(self, session, rec) if retained_check is None else None
+            if owed is not None:
+                # Before publishing: admission cannot reach this transport, so
+                # no prompt is written to the launch ahead of the owed cancel.
+                await cancel_owed(self, session, client, owed)
             session.client = client
             session.status = new_status
             self._db.update_session_status(
@@ -171,6 +182,10 @@ class _SessionHostReattachMixin:
 
             child_exit_code = streams.child_exit_code if streams is not None else None
             await _close_partial_reattach()
+            if owed is not None and child_exit_code is not None:
+                # The owed turn ended with its child: settle it, nothing is owed.
+                await _settle_dead_child(child_exit_code, client)
+                return False
             if isinstance(exc, (
                 CredentialRelayReadinessError, PrivilegedLaunchRefused, LaunchFencePendingError,
             )):
@@ -191,9 +206,7 @@ class _SessionHostReattachMixin:
                 await self._prune_failed_reattach(rec)
             return False
 
-        from .pending_stop import honor_on_reattach
-
-        if retained_check is None and await honor_on_reattach(self, session, rec):
+        if owed is not None:
             # The turn an unconfirmed stop was owed is cancelled, never resumed.
             if send_resume and self._host_index is not None:
                 with contextlib.suppress(Exception):

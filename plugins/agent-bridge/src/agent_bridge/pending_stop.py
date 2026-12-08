@@ -11,7 +11,9 @@ committed. The stop owed is recorded on the launch's index record
 :func:`retry_pending_stops` from the startup pass and the heartbeat, which
 reach every owed launch at once under one pass budget (:mod:`owned_passes`).
 A resume of the session reattaches the launch and cancels the turn the stop
-was owed (:func:`honor_on_reattach`) instead of resuming it.
+was owed instead of resuming it: the cancel is written on the reattached
+client before that client is published (:func:`owed_on_reattach`,
+:func:`cancel_owed`), so no admitted prompt can reach the launch ahead of it.
 """
 
 from __future__ import annotations
@@ -191,14 +193,12 @@ def still_due(session: Session, rec: Any) -> bool:
     )
 
 
-async def honor_on_reattach(manager: SessionManager, session: Session, rec: Any) -> bool:
-    """On a recovery or resume reattach, cancel the turn an unconfirmed stop was owed.
+def owed_on_reattach(manager: SessionManager, session: Session, rec: Any) -> Any | None:
+    """The current record of ``rec``'s launch when a reattach owes it a stop.
 
     Only a session whose background recovery was re-enabled (a resume) gets
     here with the mark standing; a dormant session's reattach belongs to the
-    stop itself. Returns True when a pending stop was owed: the turn is then
-    never resumed, and a cancel that could not be sent keeps the mark for the
-    next reattach.
+    stop itself, which holds the admission fence while it cancels.
     """
     index = manager._host_index
     current = index.get(session.session_id) if index is not None else None
@@ -206,15 +206,30 @@ async def honor_on_reattach(manager: SessionManager, session: Session, rec: Any)
         not session.background_recovery_enabled or not is_pending(current)
         or launch_identity(current) != launch_identity(rec)
     ):
-        return False
+        return None
+    return current
+
+
+async def cancel_owed(
+    manager: SessionManager, session: Session, client: Any, current: Any,
+) -> None:
+    """Write the cancel an unconfirmed stop owed on a reattached, unpublished client.
+
+    The caller publishes ``client`` only after this returns, so no admitted
+    prompt can be written to the launch ahead of the cancel, and the turn the
+    stop was owed is never resumed. A cancel that cannot be written keeps the
+    mark and raises :class:`LaunchFencePendingError` (``stop``): the reattach
+    publishes nothing, and nothing prunes or relaunches beside the owed turn
+    until a later reattach writes the cancel or the launch is found gone.
+    """
+    from .session_host_launch_fence import LaunchFencePendingError
+
     try:
-        if session.client is not None:
-            await session.client.cancel_prompt(force=True)
-    except Exception:
-        # Keep the mark: the dead client's recovery reattaches and honors it again.
-        log.warning("Could not cancel the turn of session %s that an unconfirmed stop was owed",
-                    session.session_id, exc_info=True)
-        return True
+        await client.cancel_prompt(force=True)
+    except Exception as exc:
+        log.warning("Could not cancel the turn session %s owes a stop (%s); the stop "
+                    "stays owed", session.session_id, type(exc).__name__)
+        raise LaunchFencePendingError(session.session_id, "stop", standing=current) from exc
     try:
         mark(manager, session.session_id, current, False)
     except Exception:
@@ -222,7 +237,6 @@ async def honor_on_reattach(manager: SessionManager, session: Session, rec: Any)
                     session.session_id, exc_info=True)
     log.info("Cancelled the turn of session %s that an unconfirmed stop was owed",
              session.session_id)
-    return True
 
 
 async def _retry(manager: SessionManager, sid: str) -> None:

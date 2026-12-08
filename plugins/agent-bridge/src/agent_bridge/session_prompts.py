@@ -179,29 +179,38 @@ class _SessionPromptMixin:
 
             await require_session_hosting(self, session, operation="implicit resume")
             require_admissible(session, epoch)
-            log.info(
-                "Session %s (%s) process is dead -- auto-%s",
-                session_id,
-                session.name,
-                (
-                    "resuming"
-                    if session.acp_session_id
-                    else "creating a fresh ACP session"
-                ),
-            )
-            # Mark as STOPPED so resume_session accepts it
-            session.status = SessionStatus.STOPPED
-            # A `send`/prompt must land a working session, so opt into the
-            # end+create last resort: if the stop->resume ladder is exhausted,
-            # recreate a fresh ACP session in place rather than failing the send
-            # (#1468).
-            with resume_epoch(session, epoch):  # a stop that lands first keeps it stopped
-                await self.resume_session(
-                    session_id, drain=False, allow_recreate=session.target.type != "remote-acp"
+            # Re-checked after the await: a concurrent resume may have attached it.
+            if not self._client_running(session):
+                log.info(
+                    "Session %s (%s) process is dead -- auto-%s",
+                    session_id,
+                    session.name,
+                    (
+                        "resuming"
+                        if session.acp_session_id
+                        else "creating a fresh ACP session"
+                    ),
                 )
-            require_admissible(session, epoch)
-            # resume_session sets status to IDLE and attaches a new client --
-            # possibly a reattached Host still running the turn it had.
+                # Mark as STOPPED so resume_session accepts it
+                session.status = SessionStatus.STOPPED
+                # A `send`/prompt must land a working session, so opt into the
+                # end+create last resort: if the stop->resume ladder is exhausted,
+                # recreate a fresh ACP session in place rather than failing the send
+                # (#1468).
+                with resume_epoch(session, epoch):  # a stop that lands first keeps it stopped
+                    try:
+                        await self.resume_session(
+                            session_id, drain=False,
+                            allow_recreate=session.target.type != "remote-acp",
+                        )
+                    except ValueError:
+                        # A concurrent resume attached it first: take that client.
+                        attached = self._client_running(session)
+                        if session.status != SessionStatus.IDLE or not attached:
+                            raise
+                require_admissible(session, epoch)
+            # A resume (ours or a concurrent one) sets IDLE and attaches a new
+            # client -- possibly a reattached Host still running the turn it had.
             if await self._hosted_turn_live(session):
                 raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
             require_admissible(session, epoch)
