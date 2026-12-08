@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncio
+import contextlib
 import os
 import time
 
@@ -162,6 +164,59 @@ def hosted_acp_open() -> Callable[[Any, dict[str, Any]], Awaitable[tuple[Any, st
         return client, await client.new_session(cwd=cwd, mcp_servers=mcp_servers)
 
     return open_session
+
+
+class IndexLockHolder:
+    """Holds a HostIndex's own cross-process lock until the event loop serves another coroutine.
+
+    The lock is released only after an unrelated coroutine has ticked
+    ``ticks`` times. An index transaction that waits for the lock in a worker
+    thread commits right after; one that waits on the event loop starves that
+    coroutine, so the lock is never released and its wait times out.
+    """
+
+    def __init__(self, index: Any, ticks: int) -> None:
+        self.ticks = 0
+        self._target = ticks
+        self._held = index._locked_index()
+        self._task: asyncio.Task[None] | None = None
+
+    async def __aenter__(self) -> IndexLockHolder:
+        self._held.__enter__()
+        self._task = asyncio.create_task(self._release_after_ticks())
+        return self
+
+    async def _release_after_ticks(self) -> None:
+        try:
+            while self.ticks < self._target:
+                await asyncio.sleep(0.02)
+                self.ticks += 1
+        finally:
+            self._held.__exit__(None, None, None)
+
+    @property
+    def released(self) -> bool:
+        return self._task is not None and self._task.done()
+
+    async def __aexit__(self, *_exc: object) -> None:
+        assert self._task is not None
+        self._task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._task
+
+
+@pytest.fixture
+def contended_host_index(monkeypatch: pytest.MonkeyPatch) -> Callable[..., IndexLockHolder]:
+    """``hold(index, ticks=5)``: hold ``index``'s lock until the loop has run ``ticks`` times."""
+    from agent_bridge.session_host.host_index import HostIndex
+
+    # An on-loop wait fails in two seconds instead of the production five.
+    monkeypatch.setattr(HostIndex, "_LOCK_TIMEOUT_S", 2.0)
+
+    def hold(index: Any, ticks: int = 5) -> IndexLockHolder:
+        return IndexLockHolder(index, ticks)
+
+    return hold
 
 
 @pytest.fixture

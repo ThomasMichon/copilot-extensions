@@ -476,12 +476,12 @@ async def test_a_stop_mark_that_cannot_be_cleared_publishes_nothing_until_it_is(
     restarted.session.background_recovery_enabled = True
     real_mark = pending_stop.mark
 
-    def unclearable(manager: Any, session_id: str, rec: Any, value: bool) -> Any:
+    async def unclearable(manager: Any, session_id: str, rec: Any, value: bool) -> Any:
         if value is False:
             if failure == "refused":
                 raise LaunchFencePendingError(session_id, "flush", standing=rec)
             raise OSError("index write failed")
-        return real_mark(manager, session_id, rec, value)
+        return await real_mark(manager, session_id, rec, value)
 
     monkeypatch.setattr(pending_stop, "mark", unclearable)
     with pytest.raises(LaunchFencePendingError):
@@ -635,6 +635,31 @@ async def test_an_agent_that_exits_before_the_owed_cancel_settles_the_launch(
 
 
 @pytest.mark.asyncio
+async def test_owing_and_settling_a_stop_never_stall_the_loop_on_a_contended_index(
+    restarted: _Restarted, contended_host_index: Any,
+) -> None:
+    index = restarted.mgr._host_index
+    restarted.reachable = False
+    async with contended_host_index(index) as held:
+        with pytest.raises(StopUnconfirmedError):
+            await asyncio.wait_for(restarted.mgr.stop_session("s1"), timeout=10)
+        assert held.released  # the owed mark waited for the lock off the loop
+    assert is_pending(restarted.indexed())
+
+    restarted.reachable = True
+    restarted.session.background_recovery_enabled = True
+    async with contended_host_index(index) as held:
+        assert await asyncio.wait_for(restarted.mgr._reattach_one(
+            restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE,
+        ), timeout=10)
+        assert held.released  # and so did clearing it before the publish
+
+    assert restarted.order == ["attach", "cancel"]
+    assert not is_pending(restarted.indexed())
+    assert restarted.session.status is SessionStatus.IDLE
+
+
+@pytest.mark.asyncio
 async def test_a_retry_that_loses_the_race_with_a_resume_leaves_it_to_the_resume(
     restarted: _Restarted,
 ) -> None:
@@ -742,7 +767,7 @@ async def test_a_wedged_session_owed_a_stop_is_never_resynced(
 ) -> None:
     from agent_bridge.pending_stop import mark
 
-    mark(restarted.mgr, "s1", restarted.rec, True)
+    await mark(restarted.mgr, "s1", restarted.rec, True)
     restarted.session.status = SessionStatus.RUNNING
     resync = AsyncMock()
     monkeypatch.setattr(restarted.mgr, "resync_session", resync)

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 import contextlib
 import dataclasses
+import functools
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -18,14 +19,15 @@ if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
 
 
-def _hold_manual_posture(manager: SessionManager, session: Session, rec: Any) -> None:
+async def _hold_manual_posture(manager: SessionManager, session: Session, rec: Any) -> None:
     """Persist a manual permission posture on ``rec``'s launch before its client is published.
 
     A client's posture lives on its launch record, so a later reattach with no
     callback to supply (a restart) keeps it manual. Posture only tightens: an
     automatic launch resumed with a callback becomes manual for good. A write
     that cannot be committed raises :class:`LaunchFencePendingError` and the
-    caller publishes nothing.
+    caller publishes nothing. The index transaction runs off the event loop
+    (:meth:`_fence_launch_off_loop`) and is awaited before the publish.
     """
     index = manager._host_index
     if index is None:
@@ -35,9 +37,11 @@ def _hold_manual_posture(manager: SessionManager, session: Session, rec: Any) ->
         current = rec  # no longer indexed: the fence below refuses it
     if (getattr(current, "extra", {}) or {}).get("manual_permissions") is True:
         return
-    manager._fence_launch(session.session_id, current, replacement=dataclasses.replace(
-        current, extra={**current.extra, "manual_permissions": True},
-    ))
+    await manager._fence_launch_off_loop(
+        session.session_id, current, replacement=dataclasses.replace(
+            current, extra={**current.extra, "manual_permissions": True},
+        ),
+    )
 
 
 class _SessionHostReattachMixin:
@@ -188,7 +192,7 @@ class _SessionHostReattachMixin:
             if manual and retained_check is None:
                 # Retained completion keeps its record unchanged; it was
                 # registered manual.
-                _hold_manual_posture(self, session, rec)
+                await _hold_manual_posture(self, session, rec)
             from .pending_stop import cancel_owed, owed_on_reattach
 
             owed = owed_on_reattach(self, session, rec) if retained_check is None else None
@@ -242,10 +246,10 @@ class _SessionHostReattachMixin:
             # The turn an unconfirmed stop was owed is cancelled, never resumed.
             if send_resume and self._host_index is not None:
                 with contextlib.suppress(Exception):
-                    self._host_index.set_resume_flag(rec.session_id, False)
+                    await self._clear_resume_flag(rec.session_id)
             return True
         if send_resume and self._host_index is not None:
-            self._host_index.set_resume_flag(rec.session_id, False)
+            await self._clear_resume_flag(rec.session_id)
             try:
                 await self.submit_prompt(rec.session_id, "Resume")
                 log.info(
@@ -255,6 +259,18 @@ class _SessionHostReattachMixin:
             except Exception:
                 log.warning("Failed to send 'Resume' to reattached session %s", rec.session_id, exc_info=True)
         return True
+
+    async def _clear_resume_flag(self, session_id: str) -> None:
+        """Clear a launch's 'Resume' nudge mark, its index transaction off the loop."""
+        self = cast("SessionManager", self)
+        from .session_host_launch_fence import run_off_loop
+
+        index = self._host_index
+        if index is not None:
+            await run_off_loop(
+                functools.partial(index.set_resume_flag, session_id, False),
+                f"Session Host resume mark for {session_id}",
+            )
 
     async def _prune_failed_reattach(self, rec: Any) -> None:
         """Prune the record of a failed reattach only while it is still that launch.
@@ -293,7 +309,7 @@ class _SessionHostReattachMixin:
             self._detach_launch_handles(sid, fwd, relays)
 
         try:
-            retired = self._retire_index_launch(rec, apply=release_targets)
+            retired = await self._retire_index_launch_off_loop(rec, apply=release_targets)
         except Exception as exc:
             log.warning("Could not prune Session Host record for %s (%s)", sid, type(exc).__name__)
             return

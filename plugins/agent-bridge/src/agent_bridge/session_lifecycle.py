@@ -584,7 +584,7 @@ class _SessionLifecycleMixin:
 
                     self._retire_reaped_record(rec, free_connection)
             else:
-                self._fence_launch(
+                await self._fence_launch_off_loop(
                     session_id, rec, allow_absent=True, apply=commit_stopped,
                     replacement=pending_stop.cleared(self, session_id, rec),
                 )

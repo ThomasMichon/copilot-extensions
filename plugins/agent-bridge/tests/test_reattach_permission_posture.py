@@ -343,10 +343,10 @@ async def test_a_posture_that_cannot_be_recorded_publishes_nothing(
     manager._host_index.register(rec)
     _live_host(manager, monkeypatch)
 
-    def refuse(session_id: str, expected: Any, **_kwargs: Any) -> None:
+    async def refuse(session_id: str, expected: Any, **_kwargs: Any) -> None:
         raise LaunchFencePendingError(session_id, "flush", standing=expected)
 
-    monkeypatch.setattr(manager, "_fence_launch", refuse)
+    monkeypatch.setattr(manager, "_fence_launch_off_loop", refuse)
     with pytest.raises(LaunchFencePendingError):
         await manager._reattach_one(
             rec, session, new_status=SessionStatus.IDLE, permission_callback=AsyncMock(),
@@ -355,6 +355,41 @@ async def test_a_posture_that_cannot_be_recorded_publishes_nothing(
     assert session.client is None and session.status is SessionStatus.STOPPED
     indexed = manager._host_index.get(session.session_id)
     assert indexed is not None and "manual_permissions" not in indexed.extra
+
+
+@pytest.mark.asyncio
+async def test_a_posture_write_waits_for_a_contended_index_off_the_loop(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    contended_host_index: Any,
+) -> None:
+    from agent_bridge.session_host.host_index import HostIndex
+
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    target = _target("command", tmp_path)
+    session = _stopped(manager, tmp_db, target)
+    index = manager._host_index
+    assert index is not None
+    rec = _record(session.session_id, target)
+    index.register(rec)
+    clients = _live_host(manager, monkeypatch)
+    published_at_commit: list[bool] = []
+    real = index.fenced_launch
+
+    def fenced(*args: Any, **kwargs: Any) -> None:
+        published_at_commit.append(session.client is not None)
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(index, "fenced_launch", fenced)
+    async with contended_host_index(index) as held:
+        assert await asyncio.wait_for(manager._reattach_one(
+            rec, session, new_status=SessionStatus.IDLE, permission_callback=AsyncMock(),
+        ), timeout=10)
+        assert held.released
+
+    assert published_at_commit == [False]  # committed before the client was published
+    assert session.client is clients[-1] and clients[-1].auto_approve is False
+    durable = HostIndex(index._path).get(session.session_id)
+    assert durable is not None and durable.extra.get("manual_permissions") is True
 
 
 def test_the_index_never_loosens_a_manual_launch(tmp_path: Path) -> None:

@@ -474,10 +474,12 @@ class _SessionHostConnectionMixin(
                         raise ConnectionError(f"{exc}\n{tail}") from exc
                     raise
 
-        record = (
-            acquisition_launch._host_record if acquisition_launch is not None
-            else recovery_operation.host_record if recovery_operation is not None
-            else self._register_host_launch(
+        if acquisition_launch is not None:
+            record = acquisition_launch._host_record
+        elif recovery_operation is not None:
+            record = recovery_operation.host_record
+        else:
+            record = await self._register_host_launch_off_loop(
                 spawned, session_id,
                 {
                     **({
@@ -488,7 +490,6 @@ class _SessionHostConnectionMixin(
                     **({"manual_permissions": True} if manual_permissions else {}),
                 },
             )
-        )
         if hosted_launch is not None:
             # A transport child is not a local copilot: no local privileged
             # launch evidence or worktree bridge lock describes it.

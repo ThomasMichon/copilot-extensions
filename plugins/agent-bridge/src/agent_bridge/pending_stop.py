@@ -82,10 +82,10 @@ def unattached_launch(manager: SessionManager, session: Session) -> Any | None:
     return rec if session.background_recovery_enabled or is_pending(rec) else None
 
 
-def mark(manager: SessionManager, session_id: str, rec: Any, value: bool) -> Any:
-    """Commit ``pending_stop`` on ``rec``'s launch; return the indexed record."""
+async def mark(manager: SessionManager, session_id: str, rec: Any, value: bool) -> Any:
+    """Commit ``pending_stop`` on ``rec``'s launch (off the loop); return the indexed record."""
     replacement = dataclasses.replace(rec, extra={**rec.extra, _KEY: value})
-    manager._fence_launch(session_id, rec, replacement=replacement)
+    await manager._fence_launch_off_loop(session_id, rec, replacement=replacement)
     return manager._host_index.get(session_id) if manager._host_index is not None else rec
 
 
@@ -140,7 +140,7 @@ async def reach(manager: SessionManager, session: Session, rec: Any) -> Any:
     local = getattr(rec, "boundary", "local") == "local"
     if local and not manager._rec_child_alive(rec):
         return rec  # its agent has exited: no turn is left to cancel
-    rec = mark(manager, sid, rec, True)
+    rec = await mark(manager, sid, rec, True)
     if session_association(manager, session) is not None:
         # A retained acquisition's original owner holds its transport.
         raise StopUnconfirmedError(sid, "its admitted acquisition owner holds its Session Host")
@@ -235,7 +235,7 @@ async def cancel_owed(
                     "stays owed", session.session_id, type(exc).__name__)
         raise LaunchFencePendingError(session.session_id, "stop", standing=current) from exc
     try:
-        mark(manager, session.session_id, current, False)
+        await mark(manager, session.session_id, current, False)
     except Exception as exc:
         log.warning("Could not clear the pending stop of session %s (%s); the stop "
                     "stays owed", session.session_id, type(exc).__name__)

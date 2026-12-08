@@ -498,7 +498,9 @@ class HostIndex:
         record already exists; a genuinely new record keeps its own
         caller-stamped ownership (the initial-spawn path stamps its own
         generation at registration time). Re-registering the same launch
-        keeps its launch posture (:func:`_launch_posture_kept`).
+        keeps its launch posture (:func:`_launch_posture_kept`). The map is
+        replaced, never mutated, so a registration from a worker thread never
+        disturbs a reader iterating the cached records.
         """
         with self._locked_reload():
             existing = self._records.get(record.session_id)
@@ -506,7 +508,7 @@ class HostIndex:
                 record.owner_generation = existing.owner_generation
                 record.owner_pid = existing.owner_pid
                 record.extra = _launch_posture_kept(existing, record)
-            self._records[record.session_id] = record
+            self._records = {**self._records, record.session_id: record}
 
     def remove(self, session_id: str) -> bool:
         """Remove ``session_id``'s record; ``False`` when none was removed.

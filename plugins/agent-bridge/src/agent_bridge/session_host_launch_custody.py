@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -49,6 +50,21 @@ class _SessionHostLaunchCustodyMixin:
             self._host_index.register(record)
             return record
         return None
+
+    async def _register_host_launch_off_loop(
+        self, spawned: Any, session_id: str, extra: dict[str, Any] | None = None,
+    ) -> Any:
+        """:meth:`_register_host_launch` with its index transaction in a worker thread.
+
+        A cancellation is held until the launch is indexed and then re-raised,
+        so a spawned Host is never left running unindexed by this bridge.
+        """
+        from .session_host_launch_fence import run_off_loop
+
+        return await run_off_loop(
+            functools.partial(self._register_host_launch, spawned, session_id, extra),
+            f"Session Host registration for {session_id}",
+        )
 
     async def _rollback_failed_host_launch(
         self,

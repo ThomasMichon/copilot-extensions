@@ -16,12 +16,17 @@ makes that interleaving impossible:
    process no replacement can be indexed during another operation's await.
    Lock order: turn start, session launch lock, CodeSpace ownership, then the
    index mutation lock. The index lock is synchronous and never held across
-   an await.
+   an await. Its wait (up to the index lock timeout), fresh read and flush
+   block, so an async operation runs that transaction in a worker thread
+   (:meth:`_fence_launch_off_loop`, :func:`run_off_loop`) while its launch
+   lock stays held, and settles it on the loop right after with no await
+   between.
 2. **One commit-time compare-and-set.** Another bridge replaces a launch only
    by adopting its claim from a proven-dead owner generation. Each operation
-   commits its durable mutation once, through :meth:`_fence_launch`: under
-   the index lock it re-reads the file and compares launch identity and owner
-   generation with the record the operation captured. A fresh start indexes
+   commits its durable mutation once, through :meth:`_fence_launch` (or its
+   off-loop form): under the index lock it re-reads the file and compares
+   launch identity and owner generation with the record the operation
+   captured. A fresh start indexes
    its first launch before it can hold the launch lock, so an operation that
    captured "no launch" is refused by that same compare-and-set.
 3. **Fail closed on absence.** A missing index in an existing root, an
@@ -98,9 +103,9 @@ import contextvars
 import functools
 import time
 from collections.abc import Callable
-from dataclasses import is_dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
 from .session_host.host_index import is_retiring
@@ -110,9 +115,56 @@ from .session_manager import RemoteHostRecoveryPendingError, log
 if TYPE_CHECKING:
     from .session_manager import SessionManager
 
-__all__ = ["LaunchFencePendingError", "is_retiring"]
+__all__ = ["LaunchFencePendingError", "is_retiring", "run_off_loop"]
 
 Apply = Callable[[], object]
+_T = TypeVar("_T")
+
+
+async def _await_worker(fn: Callable[[], _T]) -> tuple[asyncio.Future[_T], bool]:
+    """Run blocking ``fn`` in a worker thread and wait for it even when cancelled.
+
+    Returns the finished future and whether a cancellation arrived meanwhile;
+    the caller settles the outcome, then re-raises it. A bare executor future,
+    never a Task: shutdown cancels every Task, and a cancelled wrapper reads
+    as done while its thread can still signal and commit. Nothing cancels
+    this future; it completes only when the thread returns.
+    """
+    loop = asyncio.get_running_loop()
+    work = loop.run_in_executor(None, functools.partial(contextvars.copy_context().run, fn))
+    interrupted = False
+    while not work.done():
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError:
+            interrupted = True
+    return work, interrupted
+
+
+async def run_off_loop(fn: Callable[[], _T], what: str) -> _T:
+    """``fn()`` in a worker thread, for an index transaction or reap an async caller awaits.
+
+    The event loop keeps serving other sessions while it blocks. A
+    cancellation is held until ``fn`` returns, so a caller's launch lock is
+    never released while it may still commit, and is re-raised then (a
+    failure meanwhile is logged as ``what``).
+    """
+    work, interrupted = await _await_worker(fn)
+    if interrupted:
+        if not work.cancelled() and work.exception() is not None:
+            log.warning("%s failed after cancellation: %s", what, work.exception())
+        raise asyncio.CancelledError
+    return work.result()
+
+
+@dataclass(frozen=True)
+class _OpenFence:
+    """A fence ready to commit: the index's compare-and-set and the effective ``apply``."""
+
+    index: Any
+    fenced: Callable[..., None]
+    apply: Apply | None
+    reserved: bool
 
 
 class LaunchFencePendingError(RemoteHostRecoveryPendingError):
@@ -257,42 +309,126 @@ class _SessionHostLaunchFenceMixin:
         with nothing else changed when the fence cannot be completed.
         """
         self = cast("SessionManager", self)
+        fence = self._open_fence(
+            session_id, expected, retire=retire, replacement=replacement, apply=apply,
+        )
+        if fence is None:
+            return
+        from .session_host.host_index import HostIndexFenceError
+
+        try:
+            fence.fenced(
+                session_id, expected, retire=retire, replacement=replacement,
+                allow_absent=allow_absent, apply=fence.apply,
+                owner=getattr(self, "_generation_id", "") or None,
+                confirmed_stop=confirmed_stop,
+            )
+        except HostIndexFenceError as exc:
+            raise self._fence_refused(session_id, fence, exc) from None
+        self._fence_settled(session_id, fence)
+
+    async def _fence_launch_off_loop(
+        self,
+        session_id: str,
+        expected: Any,
+        *,
+        retire: bool = False,
+        replacement: Any = None,
+        allow_absent: bool = False,
+        apply: Apply | None = None,
+        confirmed_stop: bool = False,
+    ) -> None:
+        """:meth:`_fence_launch` for an async operation holding the session's launch lock.
+
+        Only the index transaction -- its cross-process lock wait, fresh read,
+        compare-and-set and flush -- runs in a worker thread
+        (:func:`_await_worker`), so a contended index never stalls the event
+        loop. The rest stays on the loop: the venue reservation before the
+        commit, and ``apply`` with the refusal or settlement bookkeeping right
+        after it, with no await between. ``apply`` thus runs just after the
+        index lock is released rather than under it; the caller's launch lock
+        still excludes every other operation on the session's launch (module
+        rule 1). A cancellation is held until the transaction finishes, its
+        outcome is settled exactly as without one (``apply`` runs if it
+        committed), and only then is the cancellation re-raised.
+        """
+        self = cast("SessionManager", self)
+        fence = self._open_fence(
+            session_id, expected, retire=retire, replacement=replacement, apply=apply,
+        )
+        if fence is None:
+            return
+        from .session_host.host_index import HostIndexFenceError
+
+        work, interrupted = await _await_worker(functools.partial(
+            fence.fenced, session_id, expected, retire=retire, replacement=replacement,
+            allow_absent=allow_absent, apply=None,
+            owner=getattr(self, "_generation_id", "") or None,
+            confirmed_stop=confirmed_stop,
+        ))
+        failure = work.exception()
+        try:
+            if isinstance(failure, HostIndexFenceError):
+                raise self._fence_refused(session_id, fence, failure) from None
+            if failure is not None:
+                raise failure
+            if fence.apply is not None:
+                fence.apply()
+            self._fence_settled(session_id, fence)
+        except Exception as exc:
+            if not interrupted:
+                raise
+            log.warning("Session Host index commit for %s failed after cancellation: %s",
+                        session_id, exc)
+        if interrupted:
+            raise asyncio.CancelledError
+
+    def _open_fence(
+        self, session_id: str, expected: Any, *, retire: bool, replacement: Any,
+        apply: Apply | None,
+    ) -> _OpenFence | None:
+        """Prepare one fenced commit; ``None`` when there is no index (``apply`` ran).
+
+        Takes the venue reservation a ``retiring`` commit needs (module rule 5).
+        """
+        self = cast("SessionManager", self)
         if retire and expected is not None and getattr(expected, "boundary", "local") == "local":
             apply = self._clearing_local_holds(session_id, apply)
         index = self._host_index
         if index is None:
             if apply is not None:
                 apply()
-            return
+            return None
         fenced = getattr(index, "fenced_launch", None)
         if not callable(fenced):
             raise LaunchFencePendingError(session_id, "read")
-        from .session_host.host_index import HostIndexFenceError
-
         # A row committed (or re-admitted) as ``retiring`` keeps its venue
         # reserved until its stop is confirmed, so the reservation is taken
         # before the marker can stand. TargetLock acquisition never blocks.
         marking = replacement if replacement is not None else expected
-        reserved = None
+        reserved = False
         if not retire and is_retiring(marking):
             had = self._holds_venue_lock(session_id)
-            reserved = reserve_retiring_target(self, marking) and not had
-        try:
-            fenced(
-                session_id, expected, retire=retire, replacement=replacement,
-                allow_absent=allow_absent, apply=apply,
-                owner=getattr(self, "_generation_id", "") or None,
-                confirmed_stop=confirmed_stop,
-            )
-        except HostIndexFenceError as exc:
-            standing = getattr(exc, "current", None)
-            if is_retiring(standing):
-                # The refusing row's stop is unconfirmed: it keeps the venue.
-                reserve_retiring_target(self, standing)
-            elif reserved and exc.reason == "superseded":
-                self._release_venue_lock(session_id)  # a different launch stands
-            raise LaunchFencePendingError(session_id, exc.reason, standing=standing) from None
-        if reserved and not is_retiring(index.get(session_id)):
+            reserved = bool(reserve_retiring_target(self, marking)) and not had
+        return _OpenFence(index=index, fenced=fenced, apply=apply, reserved=reserved)
+
+    def _fence_refused(
+        self, session_id: str, fence: _OpenFence, exc: Any,
+    ) -> LaunchFencePendingError:
+        """Settle a refused commit's venue reservation; the error to raise."""
+        self = cast("SessionManager", self)
+        standing = getattr(exc, "current", None)
+        if is_retiring(standing):
+            # The refusing row's stop is unconfirmed: it keeps the venue.
+            reserve_retiring_target(self, standing)
+        elif fence.reserved and exc.reason == "superseded":
+            self._release_venue_lock(session_id)  # a different launch stands
+        return LaunchFencePendingError(session_id, exc.reason, standing=standing)
+
+    def _fence_settled(self, session_id: str, fence: _OpenFence) -> None:
+        """Release a reservation the committed row no longer needs."""
+        self = cast("SessionManager", self)
+        if fence.reserved and not is_retiring(fence.index.get(session_id)):
             self._release_venue_lock(session_id)  # admitted as already retired
 
     def _holds_venue_lock(self, session_id: str) -> bool:
@@ -390,6 +526,28 @@ class _SessionHostLaunchFenceMixin:
                 return False
             raise
         return True
+
+    async def _retire_index_launch_off_loop(
+        self, rec: Any, *, apply: Apply | None = None, confirmed_stop: bool = False,
+    ) -> bool:
+        """:meth:`_retire_index_launch` with its index transaction off the event loop."""
+        try:
+            await self._fence_launch_off_loop(
+                rec.session_id, rec, retire=True, allow_absent=True, apply=apply,
+                confirmed_stop=confirmed_stop,
+            )
+        except LaunchFencePendingError as exc:
+            if exc.superseded:
+                return False
+            raise
+        return True
+
+    async def _admitted_record_off_loop(self, session_id: str) -> Any:
+        """:meth:`_admitted_record`, its strict read (and lock wait) in a worker thread."""
+        return await run_off_loop(
+            functools.partial(self._admitted_record, session_id),
+            f"Session Host launch read for {session_id}",
+        )
 
     def _retire_reaped_record(self, rec: Any, also: Apply | None = None) -> None:
         """Retire exactly a confirmed-reaped record, then settle its launch state.
@@ -512,26 +670,10 @@ class _SessionHostLaunchFenceMixin:
         if getattr(rec, "boundary", "local") != "local":
             self._reap_host_record(rec, reason)
             return
-        # A bare executor future, never a Task: shutdown cancels every Task,
-        # and a cancelled wrapper reads as done while its thread can still
-        # signal and commit. Nothing cancels this future; it completes only
-        # when the thread returns.
-        loop = asyncio.get_running_loop()
-        work = loop.run_in_executor(None, functools.partial(
-            contextvars.copy_context().run, self._reap_host_record, rec, reason,
-        ))
-        interrupted = False
-        while not work.done():
-            try:
-                await asyncio.wait({work})
-            except asyncio.CancelledError:
-                interrupted = True
-        if interrupted:
-            if not work.cancelled() and work.exception() is not None:
-                log.warning("Session Host reap for %s failed after cancellation: %s",
-                            rec.session_id, work.exception())
-            raise asyncio.CancelledError
-        work.result()
+        await run_off_loop(
+            functools.partial(self._reap_host_record, rec, reason),
+            f"Session Host reap for {rec.session_id}",
+        )
 
     def _admitted_record(self, session_id: str) -> Any:
         """The session's indexed launch from a strict fresh read (``None``: none).
@@ -571,7 +713,7 @@ class _SessionHostLaunchFenceMixin:
         await self._await_hosted_reap(
             session.session_id, getattr(session, "_lifecycle_lock", None),
         )
-        rec = self._admitted_record(session.session_id)
+        rec = await self._admitted_record_off_loop(session.session_id)
         if rec is not None and is_retiring(rec):
             await self._finish_retirement(rec, "finishing an interrupted retirement before relaunch")
             return None
@@ -630,11 +772,13 @@ class _SessionHostLaunchFenceMixin:
                 self._detach_launch_handles(sid, *handles)
                 self._release_launch_targets(sid)
 
-            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=retire)
+            await self._fence_launch_off_loop(
+                sid, rec, retire=True, allow_absent=True, apply=retire,
+            )
             self._kill_launch_handles_sync(*handles)
             return
         marked = _marked_retiring(rec)
-        self._fence_launch(
+        await self._fence_launch_off_loop(
             sid, rec, replacement=None if marked is rec else marked, allow_absent=True,
             apply=lambda: self._detach_launch_handles(sid, *handles),
         )
@@ -686,7 +830,7 @@ class _SessionHostLaunchFenceMixin:
         handles = capture_launch_handles(self, sid)
         endpoint = getattr(rec, "endpoint", None) or {}
         marked = _marked_retiring(rec) if endpoint else rec
-        self._fence_launch(
+        await self._fence_launch_off_loop(
             sid, rec, replacement=None if marked is rec else marked, allow_absent=True,
             apply=lambda: self._detach_launch_handles(sid, *handles),
         )
@@ -710,7 +854,7 @@ class _SessionHostLaunchFenceMixin:
         if not confirmed:
             # This attempt counts: the heartbeat retries it with backoff.
             self._retirement_book().settle(marked, done=False, now=time.monotonic())
-            self._fence_launch(
+            await self._fence_launch_off_loop(
                 sid, marked, allow_absent=True,
                 apply=lambda: self._mark_session_failed(
                     session, trigger="remote_reap_inconclusive", stop_relays=False,
