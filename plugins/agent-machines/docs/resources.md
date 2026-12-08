@@ -572,7 +572,9 @@ suite update. A runtime-phase deferral makes restore incomplete: its JSON has
 Independent resource/module failures retain exit `2` and take precedence over a
 deferral. The sweep propagates exit `5` as deferred without advancing its
 last-success timestamp, including contention arising after a successful suite
-update. Ordinary restore without `--maintenance-safe` is unchanged.
+update. A hard error in either suite or restore takes precedence over deferral,
+retaining both phase diagnostics. Ordinary restore without `--maintenance-safe`
+is unchanged.
 This neither enrolls an automatic owner nor changes scheduling, manual-update
 admission or incoming installation readiness.
 

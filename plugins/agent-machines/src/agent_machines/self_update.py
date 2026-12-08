@@ -588,31 +588,35 @@ def run_tier(
             if machine:
                 restore_cmd.extend(["--machine", machine])
             restore_result = runner(restore_cmd, timeout=7200)
+            restore_status = (
+                "ok" if restore_result.returncode == 0 else
+                "deferred" if restore_result.returncode == 5 else "error"
+            )
+            restore_detail = restore_result.output or (
+                "restored machine state" if restore_status == "ok" else
+                "runtime repair deferred" if restore_status == "deferred" else
+                "agent-machines restore failed"
+            )
             steps.append(
                 StepResult(
                     "restore",
-                    "changed" if restore_result.returncode == 0 else
-                    "deferred" if restore_result.returncode == 5 else "error",
-                    restore_result.output or "restored machine state",
+                    "changed" if restore_status == "ok" else restore_status,
+                    restore_detail,
                     command=restore_result.argv,
                 )
             )
-            if restore_result.returncode != 0:
+            phases = ((suite.status, suite.detail), (restore_status, restore_detail))
+            states = {state for state, _ in phases}
+            combined_status = (
+                "error" if "error" in states else
+                "deferred" if "deferred" in states else suite.status
+            )
+            if combined_status != "ok":
                 return RunResult(
                     tier=tier,
-                    status="deferred" if restore_result.returncode == 5 else "error",
+                    status=combined_status,
                     opted_in=True,
-                    detail=restore_result.output or "agent-machines restore failed",
-                    lock_reclaimed=lock.reclaimed,
-                    attempted_at=attempted_at,
-                    steps=steps,
-                )
-            if suite.status != "ok":
-                return RunResult(
-                    tier=tier,
-                    status=suite.status,
-                    opted_in=True,
-                    detail=suite.detail,
+                    detail="; ".join(detail for state, detail in phases if state != "ok"),
                     lock_reclaimed=lock.reclaimed,
                     attempted_at=attempted_at,
                     steps=steps,
