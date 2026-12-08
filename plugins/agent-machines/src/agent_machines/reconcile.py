@@ -21,14 +21,16 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from agent_procutil import no_window_kwargs
+from agent_procutil.owned_process import run_caller_owned
 
 from . import fleet_update as _fleet_update
 from . import fleet_update_state as _fleet_update_state
 from . import modules as _modules
 from . import resources as _resources
+from . import runtime_repair as _runtime_repair
 from . import self_update as _self_update
 from . import self_update_state as _self_update_state
 from . import validator as _validator
@@ -112,7 +114,16 @@ def _clean_runtime_environment() -> dict[str, str]:
     return env
 
 
-def _runtime_command_runner(argv: list[str], *, timeout: int) -> _resources.RunOutcome:
+def _runtime_command_runner(
+    argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
+) -> _resources.RunOutcome:
+    if environment is not None:
+        result = run_caller_owned(
+            argv, env=environment, timeout=timeout,
+            max_stdout_bytes=_runtime_repair.INVENTORY_LIMIT,
+            max_stderr_bytes=_runtime_repair.INVENTORY_LIMIT,
+        )
+        return _resources.RunOutcome(result.returncode, result.stdout or "", result.stderr or "")
     # Same PATHEXT-resolution fix as self_update.default_command_runner: a
     # bare plugin binstub name (e.g. "agent-machines") is really a `.cmd`
     # shim on Windows, and CreateProcess (shell=False) does not search
@@ -134,24 +145,6 @@ def _runtime_command_runner(argv: list[str], *, timeout: int) -> _resources.RunO
     return _resources.RunOutcome(proc.returncode, proc.stdout or "", proc.stderr or "")
 
 
-def _repair_runtime_command(payload_root: Path, plat: str) -> list[str] | None:
-    scripts = payload_root / "scripts"
-    if plat == "windows":
-        shell = shutil.which("pwsh") or shutil.which("powershell")
-        if not shell:
-            return None
-        for name, has_update in (("install.ps1", True), ("init.ps1", False)):
-            script = scripts / name
-            if script.is_file():
-                return [shell, "-File", str(script)] + (["update"] if has_update else [])
-        return None
-    for name, has_update in (("install.sh", True), ("init.sh", False)):
-        script = scripts / name
-        if script.is_file():
-            return ["bash", str(script)] + (["update"] if has_update else [])
-    return None
-
-
 def _runtime_check_command(name: str, payload: dict[str, Any]) -> list[str]:
     return [name, "installer-readiness"] if payload.get("installerReadiness") else [name, "version"]
 
@@ -164,16 +157,12 @@ def _runtime_detail(outcome: _resources.RunOutcome | None, error: Exception | No
     return (outcome.stderr or outcome.stdout).strip()[:200]
 
 
-class _RuntimeCommandRunner(Protocol):
-    def __call__(self, argv: list[str], *, timeout: int) -> _resources.RunOutcome: ...
-
-
 def runtime_spot_check_results(
     *,
     home: Path,
     plat: str,
     dry_run: bool,
-    runner: _RuntimeCommandRunner = _runtime_command_runner,
+    runner: _runtime_repair.CommandRunner = _runtime_command_runner,
 ) -> list[_resources.ResourceResult]:
     """Spot-check installed runtime plugins during maintenance-safe restores.
 
@@ -181,7 +170,7 @@ def runtime_spot_check_results(
     runtime plugin's own `installer-readiness` CLI (falling back to `version` only when
     the manifest exposes no readiness contract) instead of importing the broader
     installation-cell planner here. The maintenance-safe restore path stays self-contained,
-    while still deferring every repair to the owning plugin's existing install/init script.
+    while routing repairs through the selected Engine's existing automatic executor.
     """
     payload_root = _runtime_payload_root(home)
     if not payload_root.is_dir():
@@ -201,7 +190,6 @@ def runtime_spot_check_results(
         ):
             continue
         check_cmd = _runtime_check_command(name, payload)
-        repair_cmd = _repair_runtime_command(plugin_dir, plat)
         try:
             check = runner(check_cmd, timeout=_RUNTIME_CHECK_TIMEOUT)
             healthy = check.returncode == 0
@@ -223,7 +211,10 @@ def runtime_spot_check_results(
                 )
             )
             continue
-        if repair_cmd is None:
+        try:
+            selection = _runtime_repair.select_engine(home)
+            repair_cmd = _runtime_repair.repair_command(selection, name, runner=runner)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             detail = _runtime_detail(check, check_error)
             results.append(
                 _resources.ResourceResult(
@@ -233,7 +224,7 @@ def runtime_spot_check_results(
                     dry_run,
                     "error",
                     detail=(
-                        "runtime readiness failed and no install/init script was found"
+                        f"runtime readiness failed; automatic repair refused: {exc}"
                         + (f": {detail}" if detail else "")
                     ),
                     commands=[check_cmd],
@@ -257,7 +248,18 @@ def runtime_spot_check_results(
                 )
             )
             continue
-        repair = runner(repair_cmd, timeout=_resources.DEFAULT_TIMEOUT)
+        try:
+            repair = runner(
+                repair_cmd, timeout=_resources.DEFAULT_TIMEOUT,
+                environment=selection.environment,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            results.append(_resources.ResourceResult(
+                "runtime-spot-check", name, True, False, "error",
+                detail=f"automatic runtime repair outcome unconfirmed: {exc}",
+                commands=[check_cmd, repair_cmd],
+            ))
+            continue
         if repair.returncode != 0:
             results.append(
                 _resources.ResourceResult(
