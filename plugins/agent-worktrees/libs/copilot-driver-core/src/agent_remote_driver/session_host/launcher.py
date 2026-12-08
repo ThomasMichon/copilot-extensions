@@ -86,6 +86,11 @@ _ACP_STDIO_LIMIT_BYTES = 64 * 1024 * 1024
 # copilot child is spawned so the child never inherits it.
 _NONCE_ENV = "AGENT_BRIDGE_SESSION_HOST_NONCE"
 _ACQUISITION_ENV = "AGENT_BRIDGE_ORIGINAL_ACQUISITION"
+# Far-side v2 registration subcommands (host_registration.COMMANDS), named
+# here so a Windows host never imports that POSIX-only module.
+_REGISTRATION_COMMANDS = frozenset({
+    "--prepare-launch", "--list-registrations", "--fence-launch", "--identity",
+})
 
 # How much of the host process's combined stdout/stderr (up through
 # readiness) to retain for surfacing in an "exited early" RuntimeError. A
@@ -878,6 +883,13 @@ def main(
         from ..mux_creation import private_main
 
         return private_main()
+    if (
+        sys.platform != "win32" and not legacy
+        and argv[:1] and argv[0] in _REGISTRATION_COMMANDS
+    ):
+        from .host_registration import main as registration_main
+
+        raise SystemExit(registration_main(argv))
     if argv[:2] == ["--preference-exec", "--"]:
         from ..preference_exec import main as preference_exec_main
 

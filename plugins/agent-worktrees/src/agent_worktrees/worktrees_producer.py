@@ -144,10 +144,31 @@ def publish_active_project(
                 on_progress=on_progress,
                 admitted=content_admitted, before_observation=content_recheck,
             )
-        return count
     except Exception as exc:
         runtime.publication_failed(project, exc)
         raise
+
+    # Best-effort freelist compaction runs off runtime and state locks after publication.
+    maintain = getattr(runtime.store, "maintain_storage", None)
+    if callable(maintain):
+        elected_check = getattr(runtime, "_elected", None)
+
+        def _maintenance_elected() -> bool:
+            if callable(elected_check) and not elected_check():
+                return False
+            if publication_recheck is None:
+                return True
+            try:
+                publication_recheck()
+            except Exception:
+                return False
+            return True
+
+        def _maintenance_yield() -> bool:
+            return not bool(getattr(runtime, "_admitting", True))
+
+        maintain(authority_check=_maintenance_elected, should_yield=_maintenance_yield)
+    return count
 
 
 def _safe_local_claim_target(

@@ -432,19 +432,20 @@ def _classify_git_state(
     # never masquerade as confirmed refreshed evidence for cleanup.
     fetch_failed = False
     if fetch:
-        fetch_key = (str(path), remote, default_branch)
-        if git_classification_memo.fetch_backoff_active() and git_classification_memo.fetch_backed_off(fetch_key):
+        fetch_key = git_classification_memo.fetch_scope_key(path, remote, default_branch)
+        in_backoff_scope = git_classification_memo.fetch_backoff_active()
+        if in_backoff_scope and git_classification_memo.fetch_backed_off(fetch_key):
             fetch_failed = True
-        else:
+        elif not (in_backoff_scope and git_classification_memo.fetch_satisfied_in_scope(fetch_key)):
             try:
-                fetch_r = _g("fetch", remote, default_branch, "--quiet")
+                fetch_r = _g("fetch", "--no-tags", remote, default_branch, "--quiet")
             except subprocess.TimeoutExpired:
-                if fetch_started and git_classification_memo.fetch_backoff_active():
+                if fetch_started and in_backoff_scope:
                     git_classification_memo.note_fetch_timeout(fetch_key)
                 raise
             fetch_failed = fetch_r.returncode != 0
             if not fetch_failed:
-                git_classification_memo.clear_fetch_backoff(str(path))
+                git_classification_memo.note_fetch_succeeded(fetch_key, worktree_path=str(path))
 
     # Dirty check
     result = _g("status", "--porcelain")
