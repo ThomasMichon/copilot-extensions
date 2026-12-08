@@ -9,7 +9,7 @@ before emitting its automatic origin; scheduled direct invocations do not yet
 use that consumer boundary. Setup and schedulers do not enroll the
 worker. The public `worktree-manager automatic-updates`
 command retains read-only capability and ownership observations, and on Windows
-exposes guarded startup and explicit enrollment receivers. Setup callers,
+exposes native read-only status, guarded startup and explicit enrollment receivers. Setup callers,
 scheduler migration and native lifetime qualification remain separate integration.
 
 ## Boundaries
@@ -23,7 +23,7 @@ scheduler migration and native lifetime qualification remain separate integratio
 | `automatic_updates_enrollment_cli` | Strict public Windows enable/enroll/disable routing with versioned finite results; no implicit setup migration. |
 | `automatic_updates_support` | Bounded observation of the actual selected Manager's startup receiver before Windows Manager consent. |
 | `automatic_updates_observation_cli` | Strict public parser; capability and policy observations remain effect-free. |
-| `automatic_updates_worker_cli` | Windows-only public startup receivers with account-root and policy admission before worker effects. |
+| `automatic_updates_worker_cli` | Windows-only public status and startup receivers with account-root admission; status never acquires lifecycle locks. |
 | `automatic_updates_startup` | Standard-library bootstrap that selects a completed installed Manager slot without importing its mutable source checkout. |
 | `automatic_updates_autostart` | Explicit current-user Windows Run or Linux/WSL user-unit registration and observation. Registration is not worker readiness; active-unit removal is refused. |
 | `automatic_updates_process` | Selected-generation commands, unattended child environment and challenge/response worker liveness. |
@@ -75,8 +75,8 @@ These declare the installed update receiver's syntax and admission behavior,
 not policy consent, worker readiness, enrollment, fresh-bootstrap support or
 native lifetime qualification. Observations do not acquire locks, register
 startup, start workers, submit updates or change policy. Mutation and lifecycle
-verb `external` and native `status` remain private. Windows worker startup
-and explicit enrollment receivers are the separate expansions below.
+verb `external` and non-Windows native `status` remain private. Windows status,
+worker startup and explicit enrollment receivers are the separate expansions below.
 
 `queued-automatic-ownership/v1` projects the executing Manager's shared update
 driver support: raw automatic engine work rechecks ownership under the queue
@@ -93,6 +93,41 @@ capability explicitly. A missing command, malformed declaration or unsupported
 version is unknown support: keep a documented equivalent legacy baseline or
 refuse before effects. This provider-only expansion changes no existing caller,
 removes no legacy form and introduces no effectful probe/fallback retry.
+
+## Public Windows status
+
+The executing Windows runtime separately advertises
+`windows-automatic-status-receiver-v1`:
+
+```text
+worktree-manager automatic-updates status [--root PATH] [--json]
+```
+
+The finite response declares `copilot-extensions.automatic-update-status`,
+version 1, with `root`, the complete `policy`, authenticated `worker` liveness
+and native `startup` observation. It uses the same standard operating-system
+account-root binding as startup receivers, before policy or native reads.
+Unlike startup admission, status observes residual workers and registration
+even when policy is missing, disabled or external. It acquires no locks,
+creates no files, registers no startup entry and starts no child or worker.
+Windows startup observation reads HKCU and owned files; it does not load a
+service. Worker observation uses the existing bounded local challenge/response.
+These independent reads are not an atomic snapshot or enrollment authority.
+
+Exit 0 means the observation completed, **not** that maintenance is ready.
+A stopped/draining worker, missing installation or blocked/unknown startup
+observation remains visible in its component fields. Malformed/unreadable
+policy or worker status, invalid account-root binding and unsupported platforms
+return exit 1 with `state: blocked` and a reason. Unknown options return syntax
+exit 2. Without `--json`, the same object is formatted for reading.
+
+Non-Windows runtimes neither advertise nor dispatch native status; Linux's
+private service-observation path is not qualified by this expansion. Consumers
+must require the status capability from the actual immutable executing Manager.
+Older providers and supported rollback retain capability/ownership observation
+and manual updates, but cannot receive this new form. No old form is retired.
+This read-only expansion does not establish native worker lifetime or migrate
+setup callers.
 
 ## Public Windows worker receivers
 

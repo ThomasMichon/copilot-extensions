@@ -1,0 +1,9 @@
+{
+  "comment": "Expose read-only Windows automatic-maintenance status with independent capability discovery.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
