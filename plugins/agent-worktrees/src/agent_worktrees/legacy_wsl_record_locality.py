@@ -50,16 +50,29 @@ def clear_warning_throttle() -> None:
 
 def _warn_throttled(kind: str, target_key: str, message: str, exc: BaseException) -> None:
     now = time.monotonic()
-    cache_key = (kind, target_key, str(exc))
+    err_text = str(exc)
+    cache_key = (kind, target_key, err_text)
     with _warning_lock:
         last = _warning_timestamps.get(cache_key)
         if last is not None and now - last < _WARNING_COOLDOWN_SECONDS:
             _warning_timestamps.move_to_end(cache_key)
             return
+        if cache_key not in _warning_timestamps and len(_warning_timestamps) >= _WARNING_MAX_ENTRIES:
+            expired = [
+                k for k, ts in _warning_timestamps.items()
+                if now - ts >= _WARNING_COOLDOWN_SECONDS
+            ]
+            for k in expired:
+                _warning_timestamps.pop(k, None)
+            if len(_warning_timestamps) >= _WARNING_MAX_ENTRIES:
+                # Aggregate active overflow under a single per-kind key so memory stays
+                # strictly bounded and >256 targets never thrash the cooldown.
+                cache_key = (kind, "__overflow__", "")
+                overflow_last = _warning_timestamps.get(cache_key)
+                if overflow_last is not None and now - overflow_last < _WARNING_COOLDOWN_SECONDS:
+                    return
         _warning_timestamps[cache_key] = now
         _warning_timestamps.move_to_end(cache_key)
-        while len(_warning_timestamps) > _WARNING_MAX_ENTRIES:
-            _warning_timestamps.popitem(last=False)
     _LOG.warning(message, exc)
 
 

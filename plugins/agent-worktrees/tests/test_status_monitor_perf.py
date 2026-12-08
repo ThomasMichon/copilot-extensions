@@ -448,5 +448,24 @@ def test_legacy_wsl_locality_warning_throttle_suppresses_identical_repeats(
         locality._warn_throttled("record-locality", "proj/wt-1/host", "Cannot establish legacy WSL record locality: %s", err)
         recs = [r for r in caplog.records if r.name == locality.__name__]
         assert len(recs) == 3
+
+        # >256 recurring targets in stable order must NOT thrash the cooldown across sweeps.
+        locality.clear_warning_throttle()
+        caplog.clear()
+        for idx in range(300):
+            locality._warn_throttled(
+                "record-locality", f"proj/wt-{idx}/host",
+                "Cannot establish legacy WSL record locality: %s", err,
+            )
+        first_sweep = len([r for r in caplog.records if r.name == locality.__name__])
+        assert first_sweep <= locality._WARNING_MAX_ENTRIES + 1
+        # Second sweep within cooldown logs zero additional warnings.
+        for idx in range(300):
+            locality._warn_throttled(
+                "record-locality", f"proj/wt-{idx}/host",
+                "Cannot establish legacy WSL record locality: %s", err,
+            )
+        second_sweep = len([r for r in caplog.records if r.name == locality.__name__])
+        assert second_sweep == first_sweep
     finally:
         locality.clear_warning_throttle()
