@@ -304,7 +304,10 @@ async def probe_host(
       ``ConnectionError`` (whose message can hold the login user, host or
       raw ``ssh`` output), ``OSError``, ``TimeoutError``, ``RuntimeError``,
       ... -- except the transport's own value-free
-      :class:`SshDestinationError`, which passes through unchanged;
+      :class:`SshDestinationError`, which keeps its type and message but,
+      like every other failure, loses the chain it picked up on the way
+      (retrieving it from the bounded wait inside the caller's ``except``
+      attaches the caller's exception);
     * a transport that outlives ``timeout``: one deadline covers the whole
       probe, even a transport that ignores its own ``timeout`` or shields
       its cancellation cleanup -- that cleanup continues, tracked by
@@ -318,9 +321,7 @@ async def probe_host(
     """
     try:
         return await _probe_host(transport, path, pids, timeout=timeout, cleanup=cleanup)
-    except SshDestinationError:
-        raise
-    except ConnectionError as error:
+    except ConnectionError as error:  # SshDestinationError included, same object
         failure = error
     raise_unchained(failure)
 

@@ -20,7 +20,11 @@ from typing import Any
 import pytest
 
 from agent_bridge.session_host import codespace_transport, container_transport
+from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 from agent_bridge.session_host.host_inventory import HostInventoryError, strict_index_hosts
+from agent_bridge.session_host.ssh_destination import SshDestinationError, SshTransportError
+from agent_bridge.session_host.ssh_probe import probe_host
+from agent_bridge.session_host.ssh_transport import MeshSshTransport, SshRemoteError
 from agent_bridge.session_host.strict_json import StrictJsonError, strict_loads
 from agent_bridge.session_host.unchained import raise_unchained
 
@@ -193,6 +197,63 @@ async def test_codespace_availability_errors_carry_no_chain(
     assert _REPLY not in "".join(traceback.format_exception(error))
 
 
+_STATE = "/home/u/.agent-bridge/session-hosts/host-s1.json"
+
+
+class _RaisingTransport:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def run(self, command: str, *, timeout: float = 0.0) -> tuple[int, str, str]:
+        del command, timeout
+        raise self.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handling", [False, True], ids=["plain", "in-handler"])
+async def test_probe_host_passes_the_transport_destination_error_without_a_chain(
+    handling: bool,
+) -> None:
+    given = SshDestinationError("the mesh SSH far side was not verified")
+
+    error = await _araised(
+        lambda: probe_host(_RaisingTransport(given), _STATE, timeout=5),
+        handling=handling,
+    )
+
+    assert error is given
+    assert type(error) is SshDestinationError
+    _assert_unchained(error)
+
+
+async def _remote_error(_deadline: float) -> object:
+    raise SshRemoteError("mesh Session Host bundle check reply is malformed")
+
+
+async def _backend_error(_deadline: float) -> object:
+    raise RuntimeError(_REPLY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handling", [False, True], ids=["plain", "in-handler"])
+@pytest.mark.parametrize(("body", "expected"), [
+    (_remote_error, SshRemoteError),
+    (_backend_error, SshTransportError),
+], ids=["own-error", "normalized"])
+async def test_mesh_transport_bounded_errors_carry_no_chain(
+    body: Callable[[float], Awaitable[object]], expected: type[Exception], handling: bool,
+) -> None:
+    bounded_self: Any = type("Bounded", (), {"_cleanup": DeferredCleanup()})()
+
+    error = await _araised(
+        lambda: MeshSshTransport._bounded(bounded_self, "command", 5, body),
+        handling=handling,
+    )
+
+    assert type(error) is expected
+    _assert_unchained(error)
+
+
 # Every remaining exception chain in ``session_host``, by module, function and
 # the chained name. Each links a diagnostic wrapper to an error the bridge
 # deliberately surfaces (a cancellation, a launch or transport failure, a
@@ -223,37 +284,86 @@ _SAME_HOST_SUPPRESSED = {
 }
 
 
-def _raises_in_handlers() -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]]]:
+# A bare ``raise`` in a handler that can catch an ``Exception`` passes that
+# error on as it is. An error retrieved from a task or an awaited call inside
+# the caller's own ``except`` has picked up the caller's exception as
+# ``__context__``, so a boundary that promises value-free errors with no chain
+# re-raises through :func:`raise_unchained` instead. Each remaining pass-through
+# is either not such a boundary or feeds one.
+_BARE_RERAISES = {
+    # The provider's own failure, surfaced as itself (see its deliberate chain).
+    ("codespace_transport.py", "codespace_provider_call", "Exception"),
+    # Already chained deliberately to the failure that left cleanup pending.
+    ("codespace_transport.py", "codespace_launch_ownership", "RemoteSpawnCleanupPendingError"),
+    # Re-raises only the cancellation; a timeout becomes a deliberate chain.
+    ("container_transport.py", "_run_provider",
+     "(TimeoutError, asyncio.TimeoutError, asyncio.CancelledError)"),
+    # A fail-closed probe surfaces its transport failure for the deliberate
+    # ``last_error`` chain in ``wait_for_relay_serving``.
+    ("endpoints.py", "probe", "Exception"),
+    # Local filesystem and lock errors, never a far-side reply.
+    ("host_index.py", "provision_root", "FileExistsError"),
+    ("host_index.py", "_locked_index", "AlreadyRunningError"),
+    # Same-host private IPC refusal (see ``_SAME_HOST_SUPPRESSED``).
+    ("private_receipt.py", "decode_host_receipt", "PrivateIPCError"),
+    # Kept from normalization only; ``probe_host``, its one caller, unchains it.
+    ("ssh_probe.py", "_probe_host", "SshDestinationError"),
+    # The unchaining re-raise itself.
+    ("unchained.py", "raise_unchained", "Exception"),
+}
+_RERAISES_ONLY_BASE = {"BaseException", "asyncio.CancelledError"}
+
+
+def _raises_in_handlers() -> tuple[
+    set[tuple[str, str, str]], set[tuple[str, str, str]], set[tuple[str, str, str]],
+]:
     chains: set[tuple[str, str, str]] = set()
     implicit: set[tuple[str, str, str]] = set()
+    bare: set[tuple[str, str, str]] = set()
     for path in sorted(_SESSION_HOST.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
-        def visit(node: ast.AST, function: str, in_handler: bool, name: str = path.name) -> None:
+        def visit(
+            node: ast.AST, function: str, handler: str | None, name: str = path.name,
+        ) -> None:
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    visit(child, child.name, False)
+                    visit(child, child.name, None)
                     continue
                 if isinstance(child, ast.Lambda):
-                    visit(child, function, False)
+                    visit(child, function, None)
                     continue
-                if isinstance(child, ast.Raise) and child.exc is not None:
+                if isinstance(child, ast.Raise) and child.exc is None:
+                    if handler is not None and handler not in _RERAISES_ONLY_BASE:
+                        bare.add((name, function, handler))
+                elif isinstance(child, ast.Raise) and child.exc is not None:
                     if child.cause is not None:
                         chains.add((name, function, ast.unparse(child.cause)))
-                    elif in_handler:
+                    elif handler is not None:
                         target = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
                         implicit.add((name, function, ast.unparse(target)))
-                visit(child, function, in_handler or isinstance(child, ast.ExceptHandler))
+                if isinstance(child, ast.ExceptHandler):
+                    caught = ast.unparse(child.type) if child.type is not None else "BaseException"
+                    visit(child, function, caught)
+                else:
+                    visit(child, function, handler)
 
-        visit(tree, "<module>", False)
-    return chains, implicit
+        visit(tree, "<module>", None)
+    return chains, implicit, bare
 
 
 def test_session_host_raises_no_new_exception_chains() -> None:
     """``from None`` keeps the handled error on ``__context__``, and any other
     chain or ``raise`` in a handler attaches one: each needs a reason here."""
-    chains, implicit = _raises_in_handlers()
+    chains, implicit, _bare = _raises_in_handlers()
 
     assert {chain for chain in chains if chain[2] == "None"} == _SAME_HOST_SUPPRESSED
     assert chains - _SAME_HOST_SUPPRESSED == _DELIBERATE_CHAINS
     assert implicit == _IMPLICIT_CONTEXTS
+
+
+def test_session_host_passes_no_new_errors_through_bare() -> None:
+    """A bare re-raise keeps whatever chain the error picked up on retrieval."""
+    _chains, _implicit, bare = _raises_in_handlers()
+
+    assert bare == _BARE_RERAISES

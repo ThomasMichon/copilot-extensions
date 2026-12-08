@@ -116,6 +116,7 @@ from .ssh_remote_scripts import (
     sh_command,
     verify_script,
 )
+from .unchained import raise_unchained
 
 if TYPE_CHECKING:
     from ..spawn_target import SpawnTarget
@@ -555,31 +556,37 @@ class MeshSshTransport:
     ) -> _T:
         """Run ``body(deadline)`` under one ``timeout``; normalize every failure.
 
-        This module's own errors pass through unchanged; any other exception --
-        ssh-manager ``ConnectionError``/``RuntimeError``, ``OSError``, an
-        encoding error, a timeout, an ``ssh`` failure returned as a result --
-        becomes a value-free :class:`SshTransportError` raised outside the
-        handler, so neither ``__cause__`` nor ``__context__`` carries the
-        original (whose message can hold the login user, host or raw ``ssh``
-        output). The caller gets control back at the deadline even while
+        This module's own errors keep their type and message; any other
+        exception -- ssh-manager ``ConnectionError``/``RuntimeError``,
+        ``OSError``, an encoding error, a timeout, an ``ssh`` failure returned
+        as a result -- becomes a value-free :class:`SshTransportError`. Either
+        is raised with no ``__cause__`` or ``__context__``, even inside the
+        caller's ``except`` (retrieving an error from the bounded wait there
+        attaches the caller's exception), so no chain carries the original
+        (whose message can hold the login user, host or raw ``ssh`` output).
+        The caller gets control back at the deadline even while
         ssh-manager is still reaping a cancelled ``ssh`` process; that cleanup
         is tracked for :meth:`aclose`. ``CancelledError`` is a
         ``BaseException`` and always propagates.
         """
         budget = max(timeout, 0.0)
         outcome = "failed"
+        own: Exception | None = None
         try:
             deadline = asyncio.get_running_loop().time() + budget
             return await self._cleanup.within(body(deadline), budget)
-        except _OWN_ERRORS:
-            raise
+        except _OWN_ERRORS as error:
+            own = error
         except _ConnectionLost:
             outcome = "lost its SSH connection"
         except (TimeoutError, asyncio.TimeoutError):
             outcome = "timed out"
         except Exception:  # noqa: BLE001 -- normalized below, never chained
             pass
-        raise SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
+        raise_unchained(
+            own if own is not None
+            else SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
+        )
 
 
 def _remaining(deadline: float) -> float:

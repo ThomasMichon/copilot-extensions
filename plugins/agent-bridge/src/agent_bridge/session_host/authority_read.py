@@ -16,7 +16,12 @@ about what "absent" means:
   cannot be opened or read, or when the parent cannot be opened for any other
   reason -- a dangling symlink on the way to it, a component that is not a
   directory, a permission error. The open never blocks, so a FIFO cannot stall
-  the reader;
+  the reader. Any answer read from the opened directory is also unreadable
+  unless the parent path, resolved again afterwards the way the launch
+  resolves it (following symlinks), still names that same directory (device
+  and inode): a directory replaced, or a linked home redirected, between the
+  two lookups would otherwise report the old directory's missing or stale
+  entry while the current path holds a live record;
 * **malformed** when it is larger than :data:`MAX_AUTHORITY_BYTES`, not UTF-8,
   not strict JSON (a repeated object name, a non-finite number, nesting deep
   enough to exhaust the parser) or not a JSON object;
@@ -100,10 +105,20 @@ def _never_existed(path):
     return False
 
 
+def _names_directory(path, fd):
+    try:
+        opened = os.fstat(fd)
+        current = os.stat(path)
+    except OSError:
+        return False
+    return (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
+
+
 def load(name):
     parent, _sep, leaf = name.rpartition("/")
+    parent = parent or "/"
     try:
-        parent_fd = os.open(parent or "/", os.O_RDONLY | os.O_DIRECTORY)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     except FileNotFoundError:
         if _never_existed(parent):
             return None, "authority absent", ""
@@ -111,14 +126,22 @@ def load(name):
     except OSError:
         return None, "authority unreadable", ""
     try:
+        record, problem, text = _load_entry(parent_fd, leaf)
+        if problem != "authority unreadable" and not _names_directory(parent, parent_fd):
+            return None, "authority unreadable", ""
+    finally:
+        os.close(parent_fd)
+    return record, problem, text
+
+
+def _load_entry(parent_fd, leaf):
+    try:
         fd = os.open(
             leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
     except FileNotFoundError:
         return None, "authority absent", ""
     except OSError:
         return None, "authority unreadable", ""
-    finally:
-        os.close(parent_fd)
     try:
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):

@@ -5,7 +5,9 @@ probe classify the authority file the same way: only a well-formed absent
 reply is absent. A symlink (even a dangling one), a FIFO or any other
 non-regular entry is unreadable, and so is a parent directory that cannot be
 reached -- a dangling link on the way is not a missing file -- so recovery
-keeps ownership instead of reading it as a completed stop. A repeated name or
+keeps ownership instead of reading it as a completed stop. An answer read from
+a directory that the parent path no longer names -- replaced, or a linked home
+redirected, between the two lookups -- is unreadable too. A repeated name or
 a non-finite number makes a record or reply unusable. The far side runs for
 real where it can.
 """
@@ -16,7 +18,9 @@ import asyncio
 import json
 import os
 import shlex
+import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,6 +30,7 @@ from test_session_host_abort_evidence import _LocalFarSide, _spawner
 
 from agent_bridge.session_host import spawner as sp
 from agent_bridge.session_host.authority_read import (
+    LOAD_SNIPPET,
     MAX_AUTHORITY_BYTES,
     READ_MARKER,
     AuthorityRead,
@@ -242,6 +247,102 @@ async def test_recovery_keeps_ownership_when_the_parent_is_unreachable(
 
     assert transport.reads == 1
     assert transport.retire_requests == []
+
+
+class _SwapBetweenLookups:
+    """``os`` for the far-side snippet: runs ``swap`` just before the entry's
+    own lookup, after the parent directory was opened."""
+
+    def __init__(self, swap: Callable[[], None]) -> None:
+        self._swap: Callable[[], None] | None = swap
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
+
+    def open(self, path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if dir_fd is not None and self._swap is not None:
+            swap, self._swap = self._swap, None
+            swap()
+        return os.open(path, flags, mode, dir_fd=dir_fd)
+
+
+def _load_across_swap(name: Path, swap: Callable[[], None]) -> tuple[object, str, str]:
+    namespace: dict[str, Any] = {"json": json, "stat": stat, "os": _SwapBetweenLookups(swap)}
+    exec(LOAD_SNIPPET, namespace)
+    return cast("tuple[object, str, str]", namespace["load"](str(name)))
+
+
+def _swapped_parent(root: Path, kind: str) -> tuple[Path, Callable[[], None]]:
+    """An authority path and a change to its parent between the two lookups."""
+    live = json.dumps({"session_id": "s1", "nonce": NONCE})
+    hosts = root / "hosts"
+
+    def replace_directory() -> None:
+        hosts.rename(root / "hosts-old")
+        hosts.mkdir()
+        (hosts / "host-s1.json").write_text(live)
+
+    if kind == "replaced-empty":
+        hosts.mkdir()
+        return hosts / "host-s1.json", replace_directory
+    if kind == "replaced-stale":
+        hosts.mkdir()
+        (hosts / "host-s1.json").write_text(json.dumps({"session_id": "s1", "nonce": "old"}))
+        return hosts / "host-s1.json", replace_directory
+    if kind == "removed":
+        hosts.mkdir()
+
+        def remove_directory() -> None:
+            hosts.rename(root / "hosts-old")
+
+        return hosts / "host-s1.json", remove_directory
+    # A linked home redirected to another directory holding the live record.
+    (root / "real-a").mkdir()
+    (root / "real-b").mkdir()
+    (root / "real-b" / "host-s1.json").write_text(live)
+    hosts.symlink_to(root / "real-a")
+
+    def redirect() -> None:
+        (root / "hosts-next").symlink_to(root / "real-b")
+        (root / "hosts-next").replace(hosts)
+
+    return hosts / "host-s1.json", redirect
+
+
+@linux_only
+@pytest.mark.parametrize(
+    "kind", ["replaced-empty", "replaced-stale", "removed", "redirected-link"],
+)
+def test_an_answer_from_a_directory_the_path_no_longer_names_is_unreadable(
+    tmp_path: Path, kind: str,
+) -> None:
+    name, swap = _swapped_parent(tmp_path, kind)
+
+    record, problem, _text = _load_across_swap(name, swap)
+
+    assert (record, problem) == (None, "authority unreadable")
+
+
+@linux_only
+@pytest.mark.parametrize(("record", "linked", "expected"), [
+    (False, False, "authority absent"),
+    (True, False, ""),
+    (False, True, "authority absent"),
+    (True, True, ""),
+], ids=["absent", "present", "linked-absent", "linked-present"])
+def test_an_unchanged_parent_keeps_its_answer(
+    tmp_path: Path, record: bool, linked: bool, expected: str,
+) -> None:
+    real = tmp_path / ("real" if linked else "hosts")
+    real.mkdir()
+    if linked:
+        (tmp_path / "hosts").symlink_to(real)
+    if record:
+        (real / "host-s1.json").write_text(json.dumps({"session_id": "s1", "nonce": NONCE}))
+
+    _record, problem, _text = _load_across_swap(tmp_path / "hosts" / "host-s1.json", lambda: None)
+
+    assert problem == expected
 
 
 @linux_only
