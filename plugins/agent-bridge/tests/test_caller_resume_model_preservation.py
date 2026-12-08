@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from acp.schema import ConfigOptionUpdate
 from agent_remote_driver.session_preferences import client_preferences
 
 from agent_bridge.acp_client import AcpClient
@@ -154,3 +155,67 @@ def test_client_preferences_loads_confirmed_selection_for_caller_settings() -> N
         "preference_source": "caller-settings",
         "confirmed_preferences": {"model": "gpt-6.2-astra", "reasoning_effort": "high"},
     }
+
+
+def test_caller_settings_live_config_update_persists_and_survives_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.acp_client.resolve_acp_model_config",
+        lambda: {"model": "gpt-6.1-sol", "reasoning_effort": "medium"},
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    state = _options(model="gpt-6.1-sol", effort="medium", context="long_context")
+    client, _ = _make_client(state, events)
+
+    # Initial launch confirms gpt-6.1-sol / medium.
+    _run(client._apply_model_config(copy.deepcopy(state), resuming=False))
+    assert client.confirmed_preferences["model"] == "gpt-6.1-sol"
+
+    # Mid-session live ConfigOptionUpdate switches to gpt-6.2-astra / high.
+    updated_opts = _options(model="gpt-6.2-astra", effort="high", context="long_context")
+    client._handle_session_update(
+        ConfigOptionUpdate.model_validate({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {
+                    "id": opt["id"],
+                    "name": opt["id"],
+                    "type": "select",
+                    "currentValue": opt["currentValue"],
+                    "options": [
+                        {"value": ch["value"], "name": ch["value"]}
+                        for ch in opt["options"]
+                    ],
+                }
+                for opt in updated_opts
+            ],
+        })
+    )
+    assert client.confirmed_preferences == {
+        "model": "gpt-6.2-astra",
+        "reasoning_effort": "high",
+        "context": "long_context",
+    }
+    latest_selected = [data for kind, data in events if kind == "preference_selected"][-1]
+    assert latest_selected == client.confirmed_preferences
+
+    # Subsequent Resume restores the live-updated model, not the initial gpt-6.1-sol snapshot.
+    resumed_events: list[tuple[str, dict[str, Any]]] = []
+    resumed_state = _options(model="gpt-6.1-sol", effort="medium", context="default")
+    resumed, resumed_conn = _make_client(
+        resumed_state,
+        resumed_events,
+        confirmed_preferences=latest_selected,
+    )
+    _run(resumed._apply_model_config(copy.deepcopy(resumed_state), resuming=True))
+    resumed_calls = {
+        c.kwargs["config_id"]: c.kwargs["value"]
+        for c in resumed_conn.set_config_option.call_args_list
+    }
+    assert resumed_calls == {
+        "model": "gpt-6.2-astra",
+        "reasoning_effort": "high",
+        "context": "long_context",
+    }
+

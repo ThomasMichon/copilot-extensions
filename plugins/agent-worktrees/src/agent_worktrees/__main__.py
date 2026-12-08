@@ -2377,9 +2377,10 @@ def _build_launch_cmd(
         resuming = bool(resume_session) or any(
             flag in native_options for flag in ("--resume", "-r", "--continue")
         )
+        from .session_model_state import native_option_args
         generated.extend(resolve_launch_pref_flags(
-            native_options, resuming=resuming, resume_session=resume_session,
-            persisted_selection=session_model,
+            native_option_args(cmd, passthrough_start=passthrough_start),
+            resuming=resuming, resume_session=resume_session, persisted_selection=session_model,
         ))
         cmd = bind_execution_directory(cmd, work_dir, LaunchPreflightError,
             passthrough_start=passthrough_start, native_suffix=generated)

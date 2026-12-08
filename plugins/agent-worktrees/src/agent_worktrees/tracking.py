@@ -2355,6 +2355,7 @@ def _save_record_contents_unlocked(
             record.head_transitions = current.head_transitions
             record.handoff_counter = current.handoff_counter
             record.handoffs = current.handoffs
+            record.model_selection = current.model_selection
         current_backend = current.session_backend
         record_backend = record.session_backend
         if current.session_backend_opaque:

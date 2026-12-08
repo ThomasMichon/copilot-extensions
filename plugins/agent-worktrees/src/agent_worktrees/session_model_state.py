@@ -246,6 +246,50 @@ def cli_args_from_namespace(args: argparse.Namespace) -> list[str]:
     return out
 
 
+def native_option_args(command: Sequence[str], *, passthrough_start: int) -> list[str]:
+    """Return boundary-aware native Copilot args (with values), excluding setup/shell slots."""
+    from pathlib import PureWindowsPath
+    from typing import cast
+
+    from agent_remote_driver.native_arguments import VALUE_OPTIONS
+
+    from . import native_arguments as _na
+    from . import process_launcher as _pl
+
+    normalized: int | None = cast(Any, _pl)._normalized_setup_index(command)
+    if normalized is not None:
+        index = normalized + 1
+    elif command and PureWindowsPath(command[0]).stem.casefold() == "bash" and (
+        script := cast(Any, _na).bash_command_index(command, limit=passthrough_start)
+    ) is not None:
+        index = int(script) + 2 if passthrough_start > int(script) + 1 else int(script) + 1
+    else:
+        index = next(
+            (
+                i + 1 for i, arg in enumerate(command[:passthrough_start])
+                if PureWindowsPath(arg).stem.casefold() == "copilot"
+            ),
+            1,
+        )
+    result: list[str] = []
+    while index < len(command) and command[index] != "--":
+        arg = command[index]
+        if normalized is not None and (
+            arg.casefold() in _na.SETUP_VALUE_OPTIONS or arg.casefold() == "-executiondirectory"
+        ):
+            index += 2
+            continue
+        if arg in VALUE_OPTIONS or arg == "-C":
+            result.append(arg)
+            if index + 1 < len(command):
+                result.append(command[index + 1])
+            index += 2
+        else:
+            result.append(arg)
+            index += 1
+    return result
+
+
 def extract_resume_session_id(passthrough: Sequence[str]) -> str | None:
     """Extract a valid session ID from ``--resume`` / ``-r`` in ``passthrough`` if present."""
     from . import sessions
@@ -264,14 +308,25 @@ def extract_resume_session_id(passthrough: Sequence[str]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class SessionModelObservation:
+    """Observed session model state plus whether a skipped gap made it uncertain."""
+
+    selection: SessionModelSelection = SessionModelSelection()
+    uncertain: bool = False
+
+
 @dataclass
 class _MutableState:
     model: str | None = None
     reasoning_effort: str | None = None
     fusion_tier: str | None = None
     context_tier: str | None = None
+    uncertain: bool = False
 
     def freeze(self) -> SessionModelSelection:
+        if self.uncertain:
+            return SessionModelSelection()
         fusion = self.fusion_tier if _is_fusion_model(self.model) else None
         return SessionModelSelection(
             model=self.model,
@@ -281,27 +336,28 @@ class _MutableState:
         )
 
 
-def _apply_event(state: _MutableState, ev: Mapping[str, object]) -> None:
-    """Fold one Copilot CLI event into *state*, skipping subagent model events."""
+def _apply_event(state: _MutableState, ev: Mapping[str, object]) -> bool:
+    """Fold one Copilot CLI event into *state*; return True when a main model event applied."""
     typ = ev.get("type")
     if typ not in ("session.start", "session.resume", "session.model_change"):
-        return
+        return False
     if _clean(ev.get("agentId")) is not None:
-        return
+        return False
     raw_data = ev.get("data")
     if not isinstance(raw_data, Mapping):
-        return
+        return False
     if typ == "session.model_change" and _clean(raw_data.get("source")) == "agent":
-        return
+        return False
 
     model_key = "newModel" if typ == "session.model_change" else "selectedModel"
     new_model = _clean(raw_data.get(model_key))
     effort = _clean(raw_data.get("reasoningEffort"))
     fusion = _clean(raw_data.get("fusionTier"))
     context = _clean(raw_data.get("contextTier"))
+    saw_model = new_model is not None
 
     if new_model is not None:
-        if state.model is not None and new_model != state.model:
+        if state.uncertain or (state.model is not None and new_model != state.model):
             state.reasoning_effort = effort
             state.fusion_tier = fusion if _is_fusion_model(new_model) else None
         else:
@@ -310,6 +366,7 @@ def _apply_event(state: _MutableState, ev: Mapping[str, object]) -> None:
             if fusion is not None and _is_fusion_model(new_model):
                 state.fusion_tier = fusion
         state.model = new_model
+        state.uncertain = False
     else:
         if effort is not None:
             state.reasoning_effort = effort
@@ -318,22 +375,31 @@ def _apply_event(state: _MutableState, ev: Mapping[str, object]) -> None:
 
     if context is not None:
         state.context_tier = context
+    return saw_model
 
 
 def _scan_stream_range(
     fh: Any, start: int, end: int, state: _MutableState, *, align_start: bool = False,
-) -> None:
-    """Scan ``[start, end)`` of an open binary ``events.jsonl`` file into *state*."""
+) -> tuple[int, bool]:
+    """Scan ``[start, end)`` into *state*; return ``(checkpoint_offset, saw_model_event)``.
+
+    Never checkpoints past a partial (unterminated/unparseable) trailing line so
+    a split write is re-parsed cleanly on the next observation.
+    """
     if end <= start:
-        return
+        return start, False
     fh.seek(start)
     remaining = end - start
+    cursor = start
     if align_start and start > 0:
         discard = fh.readline(min(remaining, _CHUNK_BYTES))
         remaining -= len(discard)
-        if remaining <= 0:
-            return
+        cursor += len(discard)
+        if remaining <= 0 or not discard.endswith(b"\n"):
+            return cursor, False
 
+    checkpoint = cursor
+    saw_model = False
     leftover = b""
     while remaining > 0:
         chunk = fh.read(min(_CHUNK_BYTES, remaining))
@@ -344,21 +410,26 @@ def _scan_stream_range(
         lines = buf.split(b"\n")
         leftover = lines.pop()
         for raw_line in lines:
+            checkpoint += len(raw_line) + 1
             if not raw_line or not any(marker in raw_line for marker in _EVENT_MARKERS):
                 continue
             try:
                 ev = json.loads(raw_line.decode("utf-8", errors="replace"))
             except ValueError:
                 continue
-            if isinstance(ev, dict):
-                _apply_event(state, ev)
-    if leftover and any(marker in leftover for marker in _EVENT_MARKERS):
+            if isinstance(ev, dict) and _apply_event(state, ev):
+                saw_model = True
+    if leftover:
         try:
             ev = json.loads(leftover.decode("utf-8", errors="replace"))
         except ValueError:
-            return
+            # Partial trailing record mid-write: leave checkpoint at last '\n'.
+            return checkpoint, saw_model
         if isinstance(ev, dict):
-            _apply_event(state, ev)
+            if any(marker in leftover for marker in _EVENT_MARKERS) and _apply_event(state, ev):
+                saw_model = True
+            checkpoint += len(leftover)
+    return checkpoint, saw_model
 
 
 def _read_sidecar(path: Path) -> tuple[int, _MutableState] | None:
@@ -376,17 +447,20 @@ def _read_sidecar(path: Path) -> tuple[int, _MutableState] | None:
         reasoning_effort=_clean(raw.get("reasoning_effort")),
         fusion_tier=_clean(raw.get("fusion_tier")),
         context_tier=_clean(raw.get("context_tier")),
+        uncertain=bool(raw.get("uncertain", False)),
     )
 
 
-def _write_sidecar(path: Path, offset: int, selection: SessionModelSelection) -> None:
+def _write_sidecar(path: Path, offset: int, state: _MutableState) -> None:
+    frozen = state.freeze()
     payload = {
         "v": _SIDECAR_VERSION,
         "offset": offset,
-        "model": selection.model,
-        "reasoning_effort": selection.reasoning_effort,
-        "fusion_tier": selection.fusion_tier,
-        "context_tier": selection.context_tier,
+        "model": frozen.model,
+        "reasoning_effort": frozen.reasoning_effort,
+        "fusion_tier": frozen.fusion_tier,
+        "context_tier": frozen.context_tier,
+        "uncertain": state.uncertain,
     }
     try:
         tmp = path.with_suffix(".json.tmp")
@@ -396,58 +470,70 @@ def _write_sidecar(path: Path, offset: int, selection: SessionModelSelection) ->
         return
 
 
-def read_session_model_selection(session_id: str | None) -> SessionModelSelection:
-    """Return the latest main-session model selection from ``events.jsonl`` (bounded/cached)."""
+def read_session_model_observation(session_id: str | None) -> SessionModelObservation:
+    """Observe main-session model state from ``events.jsonl``, distinguishing skipped gaps."""
     from . import sessions
 
     valid_id = sessions.validate_session_id(session_id)
     if valid_id is None:
-        return SessionModelSelection()
+        return SessionModelObservation()
     session_dir = sessions._session_state_dir() / valid_id
     events_file = session_dir / "events.jsonl"
     try:
         size = events_file.stat().st_size
     except OSError:
-        return SessionModelSelection()
+        return SessionModelObservation()
     if size <= 0:
-        return SessionModelSelection()
+        return SessionModelObservation()
 
     sidecar = session_dir / _MODEL_SIDECAR
     cached = _read_sidecar(sidecar)
     if cached is not None:
         cached_offset, state = cached
         if cached_offset == size:
-            return state.freeze()
+            return SessionModelObservation(state.freeze(), uncertain=state.uncertain)
         if 0 < cached_offset < size:
             try:
                 with events_file.open("rb") as fh:
                     delta = size - cached_offset
                     if delta <= _MAX_FULL_SCAN_BYTES:
-                        _scan_stream_range(fh, cached_offset, size, state)
+                        checkpoint, _saw = _scan_stream_range(fh, cached_offset, size, state)
                     else:
-                        _scan_stream_range(
-                            fh, max(cached_offset, size - _TAIL_SCAN_BYTES), size, state,
-                            align_start=True,
+                        tail_state = _MutableState(uncertain=True)
+                        tail_start = max(cached_offset, size - _TAIL_SCAN_BYTES)
+                        checkpoint, saw = _scan_stream_range(
+                            fh, tail_start, size, tail_state, align_start=True,
                         )
+                        if saw:
+                            state = tail_state
+                        else:
+                            state = _MutableState(uncertain=True)
             except OSError:
-                return state.freeze()
-            frozen = state.freeze()
-            _write_sidecar(sidecar, size, frozen)
-            return frozen
+                return SessionModelObservation(state.freeze(), uncertain=state.uncertain)
+            _write_sidecar(sidecar, checkpoint, state)
+            return SessionModelObservation(state.freeze(), uncertain=state.uncertain)
 
     state = _MutableState()
     try:
         with events_file.open("rb") as fh:
             if size <= _MAX_FULL_SCAN_BYTES:
-                _scan_stream_range(fh, 0, size, state)
+                checkpoint, _saw = _scan_stream_range(fh, 0, size, state)
             else:
-                _scan_stream_range(fh, 0, _HEAD_SCAN_BYTES, state)
-                _scan_stream_range(fh, size - _TAIL_SCAN_BYTES, size, state, align_start=True)
+                state.uncertain = True
+                checkpoint, saw = _scan_stream_range(
+                    fh, size - _TAIL_SCAN_BYTES, size, state, align_start=True,
+                )
+                if not saw:
+                    state = _MutableState(uncertain=True)
     except OSError:
-        return SessionModelSelection()
-    frozen = state.freeze()
-    _write_sidecar(sidecar, size, frozen)
-    return frozen
+        return SessionModelObservation()
+    _write_sidecar(sidecar, checkpoint, state)
+    return SessionModelObservation(state.freeze(), uncertain=state.uncertain)
+
+
+def read_session_model_selection(session_id: str | None) -> SessionModelSelection:
+    """Return the latest main-session model selection from ``events.jsonl`` (bounded/cached)."""
+    return read_session_model_observation(session_id).selection
 
 
 def record_selection(
@@ -477,11 +563,30 @@ def resolve_resume_selection(
     *,
     persisted: SessionModelSelection | None = None,
 ) -> SessionModelSelection:
-    """Combine live ``events.jsonl`` observation with persisted record selection."""
-    observed = (
-        read_session_model_selection(resume_session)
-        if resume_session else SessionModelSelection()
+    """Combine live ``events.jsonl`` observation with persisted record selection.
+
+    - When a bounded scan skipped history without finding a newer tail model
+      event (``uncertain=True``), refuse to emit a possibly stale override.
+    - When ``events.jsonl`` observed an authoritative model, keep its observed
+      effort and Fusion tier (even if cleared to ``None`` by a switch away and
+      back); only backfill ``context_tier`` from *persisted*.
+    - When ``events.jsonl`` has no model event (e.g. seeded before first turn),
+      fall back to *persisted*.
+    """
+    observation = (
+        read_session_model_observation(resume_session)
+        if resume_session else SessionModelObservation()
     )
+    if observation.uncertain:
+        return SessionModelSelection()
+    observed = observation.selection
+    if observed.model is not None:
+        return SessionModelSelection(
+            model=observed.model,
+            reasoning_effort=observed.reasoning_effort,
+            fusion_tier=observed.fusion_tier,
+            context_tier=observed.context_tier or (persisted.context_tier if persisted else None),
+        )
     return observed.merge_fallback(persisted)
 
 

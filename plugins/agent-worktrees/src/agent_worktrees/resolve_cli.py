@@ -869,14 +869,13 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
     except profile_assignment.ProfileAssignmentError as exc:
         return output._json_error(str(exc), exit_code=3)
     _reflect_assignment(record, selection)
+    from . import session_model_state
     with step("Building launch command", worktree_id=worktree_id):
+        effective_resume = native_resume or last_session
         launch_cmd = _build_launch_cmd(
-            config,
-            state.args,
-            record.worktree_path,
-            profile=selection.profile,
-            preflight=launch_preflight,
-            resume_session=native_resume or last_session,
+            config, state.args, record.worktree_path, profile=selection.profile,
+            preflight=launch_preflight, resume_session=effective_resume,
+            session_model=session_model_state.record_selection(record, effective_resume),
         )
     with step("Preparing launch environment", worktree_id=worktree_id):
         env = _apply_assignment_env(
