@@ -429,3 +429,71 @@ def test_retry_after_a_failed_copy_refuses_foreign_state_at_an_unwritten_target(
     assert foreign[0]["paths"] == [str(planned)]
     assert steps.calls == ["preflight"]
     assert planned.read_text(encoding="utf-8") == "foreign\n"
+
+def test_state_appearing_at_a_planned_target_during_quiesce_is_not_overwritten(
+    home: Path,
+) -> None:
+    legacy_profile(home)
+    planned = _apps(home) / "agent-dispatch" / "config.yaml"
+
+    result = run(migration.apply, home, _RegistersDuringQuiesce(
+        home, lambda: write(planned, "foreign\n"),
+    ))
+
+    assert result["outcome"] == "failed", result
+    assert "no journal accounts for" in result["error"]
+    assert planned.read_text(encoding="utf-8") == "foreign\n"
+
+
+def test_quarantine_moves_a_database_with_its_uncheckpointed_log(home: Path) -> None:
+    legacy_profile(home)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    new = _apps(home) / "agent-dispatch" / "tasks.sqlite3"
+    crash_leave_wal(new, "soak")
+    assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"
+    legacy = home / ".agent-dispatch" / "tasks.sqlite3"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{legacy}{suffix}").unlink(missing_ok=True)
+
+    again = run(migration.apply, home, FakeSteps(home))
+
+    assert again["outcome"] == "applied", again
+    assert not Path(f"{new}-wal").exists()
+    moved = [e for e in journal(again)["quarantined"] if e["path"] == str(new)]
+    assert [Path(s["movedTo"]).name for s in moved[0]["sidecars"]][:1] == [f"{new.name}-wal"]
+    assert rows(Path(moved[0]["movedTo"])) == ["first", "soak"]
+
+
+def test_rollback_retry_replaces_its_own_earlier_write_after_the_soak_reverted_it(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    config = _apps(home) / "agent-dispatch" / "config.yaml"
+    write(config, "mode: soak\n")
+    write(_apps(home) / "agent-dispatch" / "extra.json", "{}\n")
+    real = copying.copy_file
+    copies: list[Path] = []
+
+    def failing_after_one(source: Path, target: Path, **options: Any) -> dict[str, Any]:
+        if copies:
+            raise OSError(5, "Input/output error", str(source))
+        copies.append(target)
+        return real(source, target, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(states, "copy_file", failing_after_one)
+        failed = run(migration.rollback, home, FakeSteps(home))
+
+    assert failed["outcome"] == "failed", failed
+    legacy = home / ".agent-dispatch"
+    assert (legacy / "config.yaml").read_text(encoding="utf-8") == "mode: soak\n"
+    write(config, "mode: queue\n")
+    edited = write(home / ".demo" / "worktrees" / "abc.json", '{"id": "edited"}\n')
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert (legacy / "config.yaml").read_text(encoding="utf-8") == "mode: queue\n"
+    assert edited.read_text(encoding="utf-8") == '{"id": "edited"}\n'
+    assert (legacy / "extra.json").read_text(encoding="utf-8") == "{}\n"

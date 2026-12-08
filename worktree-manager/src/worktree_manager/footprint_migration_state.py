@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import (
-    classify, copy_file, first_indirect, indirect, move_aside, sha256, write_json_private,
+    SQLITE_SIDECARS, classify, copy_file, first_indirect, indirect, move_aside, sha256,
+    write_json_private,
 )
 
 SUITE_NAME = ".copilot-extensions"
@@ -447,13 +448,13 @@ def _known(home: Path) -> set[str]:
 _PROGRESS = "progress.jsonl"
 
 
-def _completed(folder: Path) -> set[str]:
-    """Targets the copy loop recorded as written; a torn final line is an unfinished record."""
+def _progress(folder: Path) -> list[dict[str, Any]]:
+    """Copies the loop recorded as written; a torn final line is an unfinished record."""
     try:
         lines = (folder / _PROGRESS).read_text(encoding="utf-8").split("\n")
     except FileNotFoundError:
-        return set()
-    done: set[str] = set()
+        return []
+    records: list[dict[str, Any]] = []
     for number, line in enumerate(lines):
         if not line:
             continue
@@ -466,8 +467,37 @@ def _completed(folder: Path) -> set[str]:
                 f"unreadable footprint migration progress: {folder / _PROGRESS}"
             ) from None
         if isinstance(value, dict) and isinstance(value.get("target"), str):
-            done.add(_key(value["target"]))
-    return done
+            records.append(value)
+    return records
+
+
+def _completed(folder: Path) -> set[str]:
+    return {_key(record["target"]) for record in _progress(folder)}
+
+
+def _rollback_writes(
+    home: Path, applied: dict[str, Any], current_id: str,
+) -> dict[str, set[str]]:
+    """Content earlier rollbacks of ``applied`` wrote to legacy, by path.
+
+    A failed rollback can leave a legacy file holding new-side content the soak
+    has since reverted; a retry recognizes that as its own write, not a legacy edit.
+    """
+    writes: dict[str, set[str]] = {}
+    for journal in read_journals(home):
+        migration_id = journal.get("migrationId")
+        if (
+            journal.get("direction") != "new-to-legacy"
+            or journal.get("revertsMigrationId") != applied.get("migrationId")
+            or not isinstance(migration_id, str) or migration_id == current_id
+        ):
+            continue
+        records = [entry for entry in journal.get("entries", []) if isinstance(entry, dict)]
+        for record in records + _progress(migration_dir(home, migration_id)):
+            target, digest = record.get("target"), record.get("sha256After")
+            if isinstance(target, str) and isinstance(digest, str):
+                writes.setdefault(_key(target), set()).add(digest)
+    return writes
 
 
 def _record_copied(folder: Path, index: int, entry: dict[str, Any]) -> None:
@@ -515,11 +545,14 @@ def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[s
     pairs = forward_pairs(state, skipped)
     _refuse_indirect_targets([(root.new, target) for root, _source, target in pairs])
     targets = {_key(target) for _root, _source, target in pairs}
-    stale = [path for _root, _rel, path in _new_side(state, skipped) if _key(path) not in targets]
+    existing = [path for _root, _rel, path in _new_side(state, skipped)]
+    # Checked again here, after quiesce: a file that appeared at any new-side path
+    # since preflight, a planned target included, is never overwritten or moved.
     known = _known(home)
-    unknown = [str(path) for path in stale if _key(path) not in known]
+    unknown = [str(path) for path in existing if _key(path) not in known]
     if unknown:
         raise RuntimeError(f"new side holds state no journal accounts for: {unknown[:20]}")
+    stale = [path for path in existing if _key(path) not in targets]
     journal["entries"] = [
         {"app": root.app, "rootKind": root.kind, "source": str(source), "target": str(target),
          "sourceRoot": str(root.legacy), "targetRoot": str(root.new)}
@@ -535,6 +568,14 @@ def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[s
     write_journal(home, journal)
     for record, path in zip(journal["quarantined"], stale):
         record.update(move_aside(path, Path(record["movedTo"])))
+        # A database's uncheckpointed log moves with it; left behind, it would be
+        # replayed into whatever later lands at this path.
+        for suffix in SQLITE_SIDECARS:
+            sidecar = path.with_name(path.name + suffix)
+            if sidecar.is_file():
+                record.setdefault("sidecars", []).append(
+                    move_aside(sidecar, Path(record["movedTo"]).parent / sidecar.name)
+                )
     for index, (entry, (root, source, target)) in enumerate(zip(journal["entries"], pairs)):
         entry.update(copy_file(
             source, target, source_root=root.legacy, target_root=root.new,
@@ -572,6 +613,7 @@ def copy_back(
     """Copy back new-side edits and new files; legacy was never modified by apply."""
     folder = migration_dir(home, str(journal["migrationId"]))
     recorded = {_key(entry["target"]) for entry in applied.get("entries", [])}
+    earlier = _rollback_writes(home, applied, str(journal["migrationId"]))
     pairs: list[tuple[str, Path, Path, Path, Path, bool]] = []
     deleted: list[str] = []
     skipped: list[str] = []
@@ -582,13 +624,19 @@ def copy_back(
         link = first_indirect(_root_of(entry, "target").parent, target)
         if link is not None:
             skipped.append(str(link))
-        elif not target.is_file():
+            continue
+        if not target.is_file():
             deleted.append(str(target))
-        elif _changed(entry):
+            continue
+        changed, mine = _changed(entry), earlier.get(_key(legacy), set())
+        current = sha256(legacy) if (changed or mine) and legacy.is_file() else None
+        # Legacy still holding a failed rollback's write is refreshed even when the
+        # new side has since returned to its applied content.
+        if changed or (current is not None and current in mine):
             # A legacy file changed since apply is kept in the journal, not overwritten.
             # A commit still in a legacy database's log leaves the main file's hash unchanged.
-            moved = legacy.is_file() and (
-                sha256(legacy) != entry.get("sha256Before")
+            moved = current is not None and (
+                current != entry.get("sha256Before")
                 or (entry.get("kind") == "sqlite" and _pending_log(legacy))
             )
             pairs.append((
