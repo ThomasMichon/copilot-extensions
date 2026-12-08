@@ -1402,6 +1402,16 @@ class TestSpawnDispatchCommand:
 
 
 
+def _pid_birth(pid: int) -> float | None:
+    """Creation time of ``pid`` (an identity check against PID reuse)."""
+    import psutil
+
+    try:
+        return psutil.Process(pid).create_time()
+    except psutil.Error:
+        return None
+
+
 def _pid_alive(pid: int) -> bool:
     if sys.platform == "win32":
         import ctypes
@@ -1548,17 +1558,17 @@ class TestLocalResolveBridgeFallback:
         out = await asyncio.wait_for(_resolve_worktree(target, dict(os.environ)), 60)
         assert out["launch"]["worktree_id"] == "wt-1"
         descendant = int(pid_file.read_text())
+        born = _pid_birth(descendant)
         try:
             await asyncio.sleep(0.5)
-            assert _pid_alive(descendant)
+            assert born is not None and _pid_alive(descendant)
         finally:
-            with contextlib.suppress(OSError):
-                if sys.platform == "win32":
-                    import subprocess
+            # Only kill the exact process this test started (never a reused PID).
+            if born is not None and _pid_alive(descendant) and _pid_birth(descendant) == born:
+                import psutil
 
-                    subprocess.run(["taskkill", "/PID", str(descendant), "/F"], capture_output=True)
-                else:
-                    os.kill(descendant, 9)
+                with contextlib.suppress(psutil.Error):
+                    psutil.Process(descendant).kill()
 
     @pytest.mark.asyncio
     async def test_cancel_after_resolver_exit_kills_surviving_descendant(
