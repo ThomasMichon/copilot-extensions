@@ -7,11 +7,12 @@ reads are explicitly advisory, including after restart.
 
 from __future__ import annotations
 
-import json
 import copy
+import json
 import math
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, closing, nullcontext
@@ -286,6 +287,8 @@ class WorktreesProjection:
         self._writer_id = uuid.uuid4().hex
         self._activated = False
         self._schema_ensured = False
+        self._incremental_vacuum = False
+        self._storage_maintenance_pending = False
 
     def _claim(self, conn: sqlite3.Connection, expected_generation: str | None) -> None:
         owner = conn.execute(
@@ -327,15 +330,104 @@ class WorktreesProjection:
             if self._closed:
                 raise ProjectionUnavailable("projection publisher is closed")
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
-                conn.execute("BEGIN IMMEDIATE")
-                if authority_check is not None and not authority_check():
-                    raise ProjectionUnavailable("projection publisher is no longer elected")
-                self._claim(conn, expected_generation)
+            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn:
+                with conn:
+                    page_row = conn.execute("PRAGMA page_count").fetchone()
+                    if page_row and page_row[0] == 0:
+                        # Brand-new empty DB enables INCREMENTAL in O(1) with no VACUUM.
+                        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
+                    conn.execute("BEGIN IMMEDIATE")
+                    if authority_check is not None and not authority_check():
+                        raise ProjectionUnavailable("projection publisher is no longer elected")
+                    self._claim(conn, expected_generation)
+                mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+                self._incremental_vacuum = bool(mode_row and mode_row[0] == 2)
+                self._storage_maintenance_pending = True
             self._activated = True
             self._schema_ensured = True
+
+    def maintain_storage(
+        self,
+        *,
+        authority_check: Callable[[], bool] | None = None,
+        should_yield: Callable[[], bool] | None = None,
+        vacuum_pages: int = 256,
+        max_duration_s: float = 0.1,
+    ) -> bool:
+        """Bounded, cancellable incremental freelist reclamation off critical locks.
+
+        Runs ``PRAGMA incremental_vacuum(1)`` inside an atomic ``BEGIN IMMEDIATE``
+        transaction after verifying ownership via :meth:`_claim`, so a superseded
+        publisher can never compact a successor's database and no unbounded full
+        ``VACUUM`` ever blocks activation or graceful drain. Full authority
+        validation runs only at batch entry and before commit; inner-loop
+        cancellation uses the cheap ``should_yield`` signal and deadline.
+        """
+        if not self._storage_maintenance_pending:
+            return False
+        if should_yield is not None and should_yield():
+            return False
+        if not self._writer_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._publication_lock:
+                if self._closed:
+                    return False
+            if not self._activated or not self.db_path.exists():
+                return False
+            if authority_check is not None and not authority_check():
+                return False
+            with closing(sqlite3.connect(
+                self.db_path, timeout=0.05, isolation_level=None,
+            )) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if (should_yield is not None and should_yield()) or (
+                        authority_check is not None and not authority_check()
+                    ):
+                        conn.execute("ROLLBACK")
+                        return False
+                    self._claim(conn, None)
+                    mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+                    auto_vacuum = mode_row[0] if mode_row else 0
+                    self._incremental_vacuum = auto_vacuum == 2
+                    free_row = conn.execute("PRAGMA freelist_count").fetchone()
+                    freelist_count = free_row[0] if free_row else 0
+                    if auto_vacuum != 2 or freelist_count <= 0:
+                        conn.execute("ROLLBACK")
+                        self._storage_maintenance_pending = False
+                        return False
+                    target = min(freelist_count, max(1, int(vacuum_pages)))
+                    deadline = time.monotonic() + max(0.0, float(max_duration_s))
+                    reclaimed = 0
+                    for step in range(target):
+                        if step > 0 and (
+                            time.monotonic() >= deadline
+                            or (should_yield is not None and should_yield())
+                        ):
+                            break
+                        conn.execute("PRAGMA incremental_vacuum(1)")
+                        reclaimed += 1
+                    if (
+                        reclaimed == 0
+                        or (should_yield is not None and should_yield())
+                        or (authority_check is not None and not authority_check())
+                    ):
+                        conn.execute("ROLLBACK")
+                        return False
+                    conn.execute("COMMIT")
+                    self._storage_maintenance_pending = (freelist_count - reclaimed) >= 64
+                    return True
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+        except (sqlite3.OperationalError, ProjectionUnavailable):
+            return False
+        finally:
+            self._writer_lock.release()
 
     def publish(
         self, project: str, rows: Iterable[dict[str, Any]], *, observed_at: float,
@@ -472,12 +564,14 @@ class WorktreesProjection:
                 and self.db_path.stat().st_size > 0
             )
             with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
-                self._commit(
+                reclaim_pages = self._commit(
                     conn, prepared.project, prepared.previous, publication.rows,
                     prepared.changed, prepared.observation_rows, publication.index,
                     prepared.reuse_index, publication.revision, publication.observed_at,
                     authority_check, ensure_schema=ensure_schema,
                 )
+            if reclaim_pages:
+                self._storage_maintenance_pending = True
             self._activated = True
             self._schema_ensured = True
             with self._publication_lock:
@@ -489,7 +583,7 @@ class WorktreesProjection:
         observation_rows: list[tuple[str, str, str]], index: SelectionIndex, reuse_index: bool,
         revision: int, observed_at: float, authority_check: Callable[[], bool] | None,
         *, ensure_schema: bool = True,
-    ) -> None:
+    ) -> bool:
         if ensure_schema:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
@@ -533,6 +627,7 @@ class WorktreesProjection:
         )
         if not reuse_index:
             index.persist(conn, project)
+        return bool(removed or not reuse_index)
 
     def read(
         self, project: str, *, worktree_id: str | None = None, codename: str | None = None,

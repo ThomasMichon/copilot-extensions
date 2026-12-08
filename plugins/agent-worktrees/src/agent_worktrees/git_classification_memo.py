@@ -98,21 +98,46 @@ _VERDICT: contextvars.ContextVar[Verdict | None] = contextvars.ContextVar(
 _FETCH_BACKOFF_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fetch_backoff_active", default=False,
 )
+_SWEEP_FETCHED: contextvars.ContextVar[set[FetchKey] | None] = contextvars.ContextVar(
+    "sweep_fetched_keys", default=None,
+)
 
 
 @contextlib.contextmanager
 def fetch_backoff_scope() -> Iterator[None]:
-    """Allow timed-out ``git fetch`` probes to back off inside background sweeps."""
+    """Allow timed-out ``git fetch`` probes to back off and deduplicate sibling
+    linked-worktree fetches sharing a repository common dir inside background sweeps."""
     token = _FETCH_BACKOFF_ACTIVE.set(True)
+    fetched = _SWEEP_FETCHED.get()
+    fetched_token = _SWEEP_FETCHED.set(set()) if fetched is None else None
     try:
         yield
     finally:
+        if fetched_token is not None:
+            _SWEEP_FETCHED.reset(fetched_token)
         _FETCH_BACKOFF_ACTIVE.reset(token)
 
 
 def fetch_backoff_active() -> bool:
     """Whether the current execution scope admits ``git fetch`` timeout backoff."""
     return _FETCH_BACKOFF_ACTIVE.get()
+
+
+def fetch_scope_key(path: Path, remote: str, default_branch: str) -> FetchKey:
+    """Key ``git fetch`` backoff and sweep deduplication by shared git common dir
+    when per-worktree ``config.worktree`` cannot override remote configuration."""
+    dirs = _git_dirs(path) if _inherited_config() is not None else None
+    scope_path: Path = path
+    if dirs is not None:
+        git_dir, common = dirs
+        try:
+            has_worktree_config = (git_dir / "config.worktree").exists()
+        except OSError:
+            has_worktree_config = True
+        if not has_worktree_config:
+            scope_path = common
+    scope = os.path.normcase(os.path.normpath(str(scope_path)))
+    return (scope, remote, default_branch)
 
 
 def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
@@ -289,13 +314,60 @@ def fetch_backed_off(fetch_key: FetchKey | None) -> bool:
         return True
 
 
+def fetch_satisfied_in_scope(fetch_key: FetchKey | None) -> bool:
+    """Whether ``fetch_key`` already succeeded during the active sweep scope."""
+    if fetch_key is None:
+        return False
+    fetched = _SWEEP_FETCHED.get()
+    return fetched is not None and fetch_key in fetched
+
+
+def note_fetch_succeeded(
+    fetch_key: FetchKey | None, *, worktree_path: str | None = None,
+) -> None:
+    """Record a successful fetch for this sweep and clear any prior backoff."""
+    if fetch_key is not None:
+        fetched = _SWEEP_FETCHED.get()
+        if fetched is not None:
+            fetched.add(fetch_key)
+    with _lock:
+        if fetch_key is not None:
+            _fetch_backoff.pop(fetch_key, None)
+        need_scan = worktree_path is not None and bool(_fetch_backoff)
+    if not need_scan or worktree_path is None:
+        return
+    targets = _backoff_targets(worktree_path)
+    with _lock:
+        for key_entry in [entry for entry in _fetch_backoff if entry and entry[0] in targets]:
+            _fetch_backoff.pop(key_entry, None)
+
+
+def _backoff_targets(worktree_path: str) -> set[str]:
+    targets = {worktree_path, os.path.normcase(os.path.normpath(worktree_path))}
+    dirs = _git_dirs(Path(worktree_path)) if _inherited_config() is not None else None
+    if dirs is not None:
+        git_dir, common = dirs
+        try:
+            has_worktree_config = (git_dir / "config.worktree").exists()
+        except OSError:
+            has_worktree_config = True
+        if not has_worktree_config:
+            targets.add(os.path.normcase(os.path.normpath(str(common))))
+    return targets
+
+
 def clear_fetch_backoff(worktree_path: str | None = None) -> None:
     """Forget fetch timeout backoff globally or for one explicitly refreshed checkout."""
-    with _lock:
-        if worktree_path is None:
+    if worktree_path is None:
+        with _lock:
             _fetch_backoff.clear()
+        return
+    with _lock:
+        if not _fetch_backoff:
             return
-        for key_entry in [entry for entry in _fetch_backoff if entry and entry[0] == worktree_path]:
+    targets = _backoff_targets(worktree_path)
+    with _lock:
+        for key_entry in [entry for entry in _fetch_backoff if entry and entry[0] in targets]:
             _fetch_backoff.pop(key_entry, None)
 
 

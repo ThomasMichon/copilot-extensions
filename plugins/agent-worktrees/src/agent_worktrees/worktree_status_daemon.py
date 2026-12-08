@@ -164,12 +164,23 @@ def build_cached_compute(
         if not project or not worktree_id:
             raise ValueError("worktree_status request missing project/worktree_id")
         force = bool(payload.get("force"))
-        bundle = cache.get_or_refresh(
-            project,
-            worktree_id,
-            force=force,
-            compute=lambda: assemble(project, worktree_id),
-        )
+        if force:
+            bundle = cache.get_or_refresh(
+                project,
+                worktree_id,
+                force=True,
+                compute=lambda: assemble(project, worktree_id),
+            )
+        else:
+            from . import git_classification_memo
+
+            with git_classification_memo.fetch_backoff_scope():
+                bundle = cache.get_or_refresh(
+                    project,
+                    worktree_id,
+                    force=False,
+                    compute=lambda: assemble(project, worktree_id),
+                )
         if force:
             from .worktree_status_compute import refresh_unconfirmed_liveness
 
