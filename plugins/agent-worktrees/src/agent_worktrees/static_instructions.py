@@ -6,8 +6,9 @@ now deliver that policy as plugin rules, so this module only cleans up what the
 retired publisher left behind. It removes untracked regular files inside the
 namespace, prunes the directories it empties and removes the exact exclude rule
 once no worktree of the repository still has the namespace. Tracked files,
-links and everything outside the namespace are left untouched. Cleanup is
-best-effort: it reports problems in its result and never raises them.
+the contents of submodules and other nested repositories, links and
+everything outside the namespace are left untouched. Cleanup is best-effort:
+it reports problems in its result and never raises them.
 """
 
 from __future__ import annotations
@@ -37,9 +38,21 @@ _RETIRED_METADATA = ("owners.json", "publication.json", "pair-pending")
 
 @dataclass
 class CleanupResult:
+    """Outcome of one cleanup.
+
+    ``failures`` lists operations that went wrong. ``skipped`` lists what
+    cleanup left alone on purpose because changing it could reach data that is
+    not a retired copy. Callers report both as warnings.
+    """
+
     removed: int = 0
     exclude_removed: bool = False
     failures: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+
+class _UnsafeExclude(Exception):
+    """The shared exclude file would be reached through a link."""
 
 
 def _remaining(deadline: float | None, ceiling: float | None = None) -> float | None:
@@ -64,6 +77,45 @@ def _is_link(info: os.stat_result) -> bool:
 
 def _folded(relative: str) -> str:
     return unicodedata.normalize("NFC", relative).casefold()
+
+
+def _relative(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+def _protected(relative: str, tracked: set[str]) -> bool:
+    """Return whether Git tracks *relative* or one of its parent directories.
+
+    The index lists a submodule only as one gitlink entry for its directory, so
+    the files inside a submodule are protected through that parent entry.
+    """
+    parts = _folded(relative).split("/")
+    return any("/".join(parts[:end]) in tracked for end in range(len(parts), 0, -1))
+
+
+def _nested_repository(directory: Path) -> bool:
+    """Return whether *directory* has a ``.git`` file or directory.
+
+    An entry that cannot be inspected counts as a repository, so cleanup never
+    guesses that a directory is safe to change.
+    """
+    try:
+        (directory / ".git").lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _nested_at_or_above(directory: Path, root: Path) -> bool:
+    """Return whether *directory* or a parent below *root* is a nested repository."""
+    for current in (directory, *directory.parents):
+        if current == root:
+            return False
+        if _nested_repository(current):
+            return True
+    return False
 
 
 def _git(root: Path, *args: str, deadline: float | None) -> bytes:
@@ -173,14 +225,16 @@ def _collect(
 ) -> None:
     """List regular files and directories below *directory* without changing them.
 
-    Links are skipped, so the walk never leaves the namespace. Directories are
+    Links are skipped, so the walk never leaves the namespace. A directory with
+    its own ``.git`` entry belongs to another repository, such as a submodule,
+    so the walk records it as skipped and does not enter it. Directories are
     listed after their contents, which is the order in which they can be pruned.
     """
     try:
         with os.scandir(directory) as iterator:
             entries = list(iterator)
     except OSError as exc:
-        result.failures.append(f"cannot list {directory.relative_to(root).as_posix()}: {exc.strerror or exc}")
+        result.failures.append(f"cannot list {_relative(directory, root)}: {exc.strerror or exc}")
         return
     for entry in entries:
         _remaining(deadline)
@@ -190,11 +244,16 @@ def _collect(
         except FileNotFoundError:
             continue
         except OSError as exc:
-            result.failures.append(f"cannot inspect {path.relative_to(root).as_posix()}: {exc.strerror or exc}")
+            result.failures.append(f"cannot inspect {_relative(path, root)}: {exc.strerror or exc}")
             continue
         if _is_link(info):
             continue
         if stat.S_ISDIR(info.st_mode):
+            if _nested_repository(path):
+                result.skipped.append(
+                    f"left {_relative(path, root)} unchanged because it contains a nested Git repository"
+                )
+                continue
             _collect(path, root, files, directories, result, deadline=deadline)
             directories.append(path)
         elif stat.S_ISREG(info.st_mode):
@@ -204,19 +263,21 @@ def _collect(
 def _remove_untracked(
     root: Path, git_dir: Path, candidates: list[Path], result: CleanupResult,
     *, deadline: float | None,
-) -> None:
-    """Delete the candidates that Git does not track.
+) -> set[str] | None:
+    """Delete the candidates that Git does not track; return the tracked paths.
 
     The candidate list is fixed before Git is asked which files it tracks, so a
-    file created later is never deleted. If the index changes during the lookup
-    or the deletions, the remaining candidates are checked again with a new
-    lookup. Each lookup can only remove candidates from the list.
+    file created later is never deleted. A candidate is kept when Git tracks it
+    or one of its parent directories, which covers submodule contents. If the
+    index changes during the lookup or the deletions, the remaining candidates
+    are checked again with a new lookup. Each lookup can only remove candidates
+    from the list. Returns None when the index did not stay still long enough.
     """
     pending = candidates
     for _attempt in range(_EVIDENCE_ATTEMPTS):
         before = _index_signature(git_dir)
         tracked = _tracked(root, deadline=deadline)
-        pending = [path for path in pending if _folded(path.relative_to(root).as_posix()) not in tracked]
+        pending = [path for path in pending if not _protected(_relative(path, root), tracked)]
         if _index_signature(git_dir) != before:
             continue
         for position, path in enumerate(pending):
@@ -227,19 +288,26 @@ def _remove_untracked(
             info = _lstat(path)
             if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
                 continue
+            # A repository can appear after the walk, for example a submodule update.
+            if _nested_at_or_above(path.parent, root):
+                result.skipped.append(
+                    f"left {_relative(path, root)} unchanged because it is inside a nested Git repository"
+                )
+                continue
             try:
                 path.unlink()
                 result.removed += 1
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                result.failures.append(f"cannot remove {path.relative_to(root).as_posix()}: {exc.strerror or exc}")
+                result.failures.append(f"cannot remove {_relative(path, root)}: {exc.strerror or exc}")
         else:
-            return
+            return tracked
     result.failures.append(
         f"the Git index kept changing; left {len(pending)} retired instruction "
         "copies for a later cleanup"
     )
+    return None
 
 
 def _prune(directories: list[Path]) -> None:
@@ -272,6 +340,32 @@ def _read_exclude(exclude: Path) -> bytes | None:
     return None if len(content) > _MAX_EXCLUDE_BYTES else content
 
 
+def _contained_exclude(common_dir: Path) -> Path | None:
+    """Return the shared exclude file when it lies inside the Git directory.
+
+    Returns None when the Git directory has no ``info`` directory. Raises
+    ``_UnsafeExclude`` when ``info`` is a link or junction, or when the exclude
+    path resolves outside the Git directory, so cleanup never reads or rewrites
+    a file elsewhere.
+    """
+    directory = common_dir / "info"
+    info = _lstat(directory)
+    if info is None:
+        return None
+    if _is_link(info):
+        raise _UnsafeExclude("left info/exclude unchanged because the Git info directory is a link")
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    exclude = directory / "exclude"
+    try:
+        relative = exclude.resolve().relative_to(common_dir.resolve())
+    except (OSError, RuntimeError, ValueError):
+        relative = None
+    if relative is None or tuple(_folded(part) for part in relative.parts) != ("info", "exclude"):
+        raise _UnsafeExclude("left info/exclude unchanged because it resolves outside the Git directory")
+    return exclude
+
+
 def _other_worktree_has_namespace(root: Path, *, deadline: float | None) -> bool:
     """Keep the shared exclude rule while another worktree still has copies."""
     try:
@@ -291,7 +385,10 @@ def _other_worktree_has_namespace(root: Path, *, deadline: float | None) -> bool
     return False
 
 
-def _remove_exclude_rule(exclude: Path) -> bool:
+def _remove_exclude_rule(common_dir: Path) -> bool:
+    exclude = _contained_exclude(common_dir)
+    if exclude is None:
+        return False
     content = _read_exclude(exclude)
     if content is None:
         return False
@@ -299,10 +396,13 @@ def _remove_exclude_rule(exclude: Path) -> bool:
     if updated == content:
         return False
     temporary = exclude.with_name(f".{exclude.name}.{os.getpid()}.cleanup")
+    # Check the location again before each write in case info became a link.
+    if _contained_exclude(common_dir) != exclude:
+        return False
     try:
         temporary.write_bytes(updated)
         # Leave a concurrently edited file alone rather than lose that edit.
-        if _read_exclude(exclude) != content:
+        if _contained_exclude(common_dir) != exclude or _read_exclude(exclude) != content:
             return False
         os.replace(temporary, exclude)
     finally:
@@ -338,21 +438,34 @@ def cleanup(root: str | Path, *, deadline: float | None = None) -> CleanupResult
             return result
         if state == "directory":
             namespace = root / NAMESPACE
+            if _nested_at_or_above(namespace, root):
+                result.skipped.append(
+                    f"left {NAMESPACE} unchanged because it is inside a nested Git repository"
+                )
+                return result
             files: list[Path] = []
             folders: list[Path] = []
             _collect(namespace, root, files, folders, result, deadline=deadline)
-            if files:
-                _remove_untracked(root, git_dir, files, result, deadline=deadline)
-            _prune([*folders, namespace])
+            tracked = _remove_untracked(root, git_dir, files, result, deadline=deadline)
+            if tracked is not None:
+                # Keep a directory Git tracks, such as an uninitialized submodule.
+                _prune([
+                    folder for folder in (*folders, namespace)
+                    if not _protected(_relative(folder, root), tracked)
+                ])
             if _namespace_state(root) != "absent":
                 return result
-        exclude = common_dir / "info" / "exclude"
+        exclude = _contained_exclude(common_dir)
+        if exclude is None:
+            return result
         content = _read_exclude(exclude)
         if content is None or _without_rule(content) == content:
             return result
         if _other_worktree_has_namespace(root, deadline=deadline):
             return result
-        result.exclude_removed = _remove_exclude_rule(exclude)
+        result.exclude_removed = _remove_exclude_rule(common_dir)
+    except _UnsafeExclude as exc:
+        result.skipped.append(str(exc))
     except Exception as exc:  # noqa: BLE001 -- cleanup must stay non-fatal
         result.failures.append(f"{type(exc).__name__}: {exc}")
     return result

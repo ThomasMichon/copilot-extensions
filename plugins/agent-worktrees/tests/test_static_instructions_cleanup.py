@@ -312,13 +312,140 @@ def test_removes_only_retired_publisher_metadata(tmp_path: Path) -> None:
     assert sorted(path.name for path in metadata.iterdir()) == ["request.json"]
 
 
+def test_preserves_checked_out_submodule_contents(tmp_path: Path) -> None:
+    source = _repo(tmp_path / "source", commit=True)
+    root = _repo(tmp_path / "repo", commit=True)
+    namespace = root / si.NAMESPACE
+    retired = _write(namespace / "copy.md")
+    submodule = namespace / "vendor"
+    try:
+        _git(
+            root, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+            str(source), submodule.relative_to(root).as_posix(),
+        )
+    except subprocess.CalledProcessError as exc:
+        pytest.skip(f"git submodule add is unavailable: {exc.stderr.strip()}")
+    edited = submodule / "README.md"
+    edited.write_text("local edit\n", encoding="utf-8")
+    untracked_inside = _write(submodule / "notes.md")
+    rule = f"{si.EXCLUDE_RULE}\n".encode("utf-8")
+    _exclude(root).write_bytes(rule)
+
+    result = si.cleanup(root)
+
+    assert (result.removed, result.failures) == (1, [])
+    assert not retired.exists()
+    assert (submodule / ".git").is_file()
+    assert edited.read_text(encoding="utf-8") == "local edit\n"
+    assert untracked_inside.is_file()
+    assert any("nested Git repository" in message for message in result.skipped)
+    assert _exclude(root).read_bytes() == rule
+
+
+@pytest.mark.parametrize("staged_deletion", [False, True])
+def test_preserves_paths_below_a_gitlink_without_a_checkout(tmp_path: Path, staged_deletion: bool) -> None:
+    root = _repo(tmp_path / "repo", commit=True)
+    namespace = root / si.NAMESPACE
+    populated = f"{si.NAMESPACE}/vendor"
+    empty = f"{si.NAMESPACE}/empty"
+    head = _git(root, "rev-parse", "HEAD").strip()
+    for gitlink in (populated, empty):
+        _git(root, "update-index", "--add", "--cacheinfo", f"160000,{head},{gitlink}")
+    if staged_deletion:
+        _git(root, "commit", "-q", "-m", "gitlinks")
+        _git(root, "rm", "-q", "--cached", "--", populated, empty)
+    kept = _write(root / populated / "inner" / "module.md")
+    (root / empty).mkdir()
+    retired = _write(namespace / "copy.md")
+
+    result = si.cleanup(root)
+
+    assert (result.removed, result.failures) == (1, [])
+    assert not retired.exists()
+    assert kept.is_file()
+    assert (root / empty).is_dir()
+
+
+def test_skips_a_namespace_inside_a_nested_repository(tmp_path: Path) -> None:
+    root = _repo(tmp_path / "repo")
+    copy = _write(root / si.NAMESPACE / "copy.md")
+    _write(root / ".github" / "instructions" / ".git", "gitdir: elsewhere\n")
+    rule = f"{si.EXCLUDE_RULE}\n".encode("utf-8")
+    _exclude(root).write_bytes(rule)
+
+    result = si.cleanup(root)
+
+    assert (result.removed, result.exclude_removed, result.failures) == (0, False, [])
+    assert copy.is_file() and _exclude(root).read_bytes() == rule
+    assert len(result.skipped) == 1 and "nested Git repository" in result.skipped[0]
+
+
+def test_keeps_files_in_a_repository_that_appears_during_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _repo(tmp_path / "repo")
+    vendor = root / si.NAMESPACE / "vendor"
+    module = _write(vendor / "module.md")
+    original = si._tracked
+
+    def tracked(root_path: Path, *, deadline: float | None) -> set[str]:
+        result = original(root_path, deadline=deadline)
+        # A submodule checkout finishes after the walk but before deletion.
+        _write(vendor / ".git", "gitdir: elsewhere\n")
+        return result
+
+    monkeypatch.setattr(si, "_tracked", tracked)
+
+    result = si.cleanup(root)
+
+    assert (result.removed, result.failures) == (0, [])
+    assert module.is_file()
+    assert any("nested Git repository" in message for message in result.skipped)
+
+
+def test_never_rewrites_an_exclude_file_through_a_linked_info_directory(tmp_path: Path) -> None:
+    root = _repo(tmp_path / "repo")
+    info = root / ".git" / "info"
+    external = tmp_path / "external-info"
+    info.rename(external)
+    _link_directory(info, external)
+    rule = f"{si.EXCLUDE_RULE}\n".encode("utf-8")
+    (external / "exclude").write_bytes(rule)
+    copy = _write(root / si.NAMESPACE / "copy.md")
+
+    result = si.cleanup(root)
+
+    assert (result.removed, result.exclude_removed, result.failures) == (1, False, [])
+    assert not copy.exists()
+    assert (external / "exclude").read_bytes() == rule
+    assert len(result.skipped) == 1 and "info directory is a link" in result.skipped[0]
+
+
+def test_never_rewrites_an_exclude_file_that_resolves_outside_the_git_directory(tmp_path: Path) -> None:
+    root = _repo(tmp_path / "repo")
+    external = _write(tmp_path / "external-exclude", f"{si.EXCLUDE_RULE}\n")
+    _exclude(root).unlink()
+    try:
+        os.symlink(external, _exclude(root))
+    except (OSError, NotImplementedError):
+        pytest.skip("file links are unavailable")
+
+    result = si.cleanup(root)
+
+    assert (result.exclude_removed, result.failures) == (False, [])
+    assert external.read_text(encoding="utf-8") == f"{si.EXCLUDE_RULE}\n"
+    assert len(result.skipped) == 1 and "outside the Git directory" in result.skipped[0]
+
+
 def test_refresh_reports_cleanup_failures_as_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     root = _repo(tmp_path / "repo")
-    monkeypatch.setattr(si, "cleanup", lambda *a, **k: si.CleanupResult(2, failures=["fixture refused"]))
+    monkeypatch.setattr(si, "cleanup", lambda *a, **k: si.CleanupResult(
+        2, failures=["fixture refused"], skipped=["fixture skipped"],
+    ))
 
     result = lcr.refresh_local_cache(root)
 
-    assert (result.status, result.removed, result.warnings, result.blocking) == ("ready", 2, 1, 0)
-    assert result.detail == "fixture refused" and result.restart_required is False
+    assert (result.status, result.removed, result.warnings, result.blocking) == ("ready", 2, 2, 0)
+    assert result.detail == "fixture refused; fixture skipped" and result.restart_required is False

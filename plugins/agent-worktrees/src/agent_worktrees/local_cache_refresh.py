@@ -152,13 +152,14 @@ def refresh_local_cache(
     deadline = time.monotonic() + timeout if timeout is not None else None
     with step("Removing retired instruction copies", enabled=timeout is None):
         cleaned = cleanup(_checkout_root(repo_root).resolve(), deadline=deadline)
-    # Cleanup is best-effort: a failure is a warning, never a launch blocker.
+    # Cleanup is best-effort: a failure or a skipped path is a warning, never a launch blocker.
+    warnings = [*cleaned.failures, *cleaned.skipped]
     result = RefreshResult(
-        "ready", removed=cleaned.removed, warnings=len(cleaned.failures),
-        detail="; ".join(cleaned.failures), restart_required=False,
+        "ready", removed=cleaned.removed, warnings=len(warnings),
+        detail="; ".join(warnings), restart_required=False,
         elapsed_ns=time.monotonic_ns() - started,
     )
-    if timeout is None and (cleaned.removed or cleaned.failures):
+    if timeout is None and (cleaned.removed or warnings):
         print(result.diagnostic, file=sys.stderr, flush=True)
     return _report(result)
 
