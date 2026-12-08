@@ -19,7 +19,10 @@ it. The profile's install-footprint selector decides which footprint serves:
 * an unselected footprint's resident daemon retires itself once the selected
   footprint's daemon is confirmed serving, so a daemon whose footprint was
   deselected without an activation still converges on one daemon. The
-  selected footprint's resident never drains or stops its peer.
+  selected footprint's resident never drains or stops its peer. A resident's
+  check runs on one background thread, never on the daemon's work loop, and
+  backs off while a routed peer stays alive without answering, so a stalled
+  replacement cannot stall the surviving daemon's own resident work.
 
 Both footprints serialize on one lock in the legacy root's routing directory,
 beside a durable record of the drain in progress. The record is written before
@@ -34,7 +37,9 @@ that reports itself passive or draining does not count. A custom
 ``WORKTREE_MANAGER_ROOT`` outside both footprints is never touched. The daemon
 is a request server, not the PTY host, so hosted sessions survive; the
 force-stop fallback verifies the mux-daemon command line, its ``--root`` and
-its process start time, so session hosts are never targets.
+its process start time, so session hosts are never targets. Its kill is bound
+to that start time through a pidfd or process handle, and on macOS, which has
+no pidfd, through a kqueue exit watch registered between native birth checks.
 """
 
 from __future__ import annotations
@@ -42,7 +47,10 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import signal
 import subprocess
+import sys
+import threading
 import time
 import weakref
 from contextlib import contextmanager
@@ -52,7 +60,9 @@ from typing import Any, Iterator
 
 from agent_procutil import no_window_kwargs
 from zdd import routing
+from zdd.darwin_identity import native_identity
 from zdd.diagnostics import process_start_time, terminate_pid_if_identity
+from zdd.process_exit import open_process
 
 from . import mux_daemon_cutover
 from .mux_file_lock import _try_lock_file_once, _unlock_file
@@ -62,6 +72,8 @@ LEGACY = "legacy"
 NEW = "new"
 #: Seconds between handoff checks; the first check runs immediately.
 CHECK_INTERVAL_S = 5.0
+#: Ceiling of the backoff while a routed peer is alive but does not answer.
+MAX_CHECK_INTERVAL_S = 60.0
 #: Consecutive serving observations of the selected daemon before self-retirement.
 CONFIRMATIONS = 2
 LOCK_NAME = "footprint-handoff.lock"
@@ -84,6 +96,9 @@ class _State:
     next_check: float = 0.0
     confirms: int = 0
     self_retiring: bool = False
+    #: Consecutive checks whose routed peer was alive but did not answer.
+    unanswered: int = 0
+    worker: threading.Thread | None = None
 
 
 _STATES: weakref.WeakKeyDictionary[Any, _State] = weakref.WeakKeyDictionary()
@@ -299,7 +314,9 @@ def _restore(
     return outcome
 
 
-def _reconcile(runtime: Any, footprint: str, other_root: Path, record: dict[str, Any]) -> str | None:
+def _reconcile(
+    runtime: Any, state: _State, footprint: str, other_root: Path, record: dict[str, Any],
+) -> str | None:
     """Finish or undo a recorded drain; ``None`` once it no longer constrains this check."""
     owner, target = record["owner"], record["target"]
     if not _is_me(owner) and _alive(owner):
@@ -319,9 +336,11 @@ def _reconcile(runtime: Any, footprint: str, other_root: Path, record: dict[str,
     status = _health(target, other_root)
     if status is None:
         if _alive(target):
+            state.unanswered += 1
             return "retire-pending"
         _clear_record()
         return None
+    state.unanswered = 0
     if status.get("status") != "draining":
         # The recorded drain never took effect: nothing to restore, and undrain would clear other intent.
         _clear_record()
@@ -345,14 +364,18 @@ def _converge(runtime: Any, state: _State, footprint: str, other_root: Path) -> 
     selected = selected_footprint()
     if selected is None or selected == footprint:
         # The selected footprint's activation owner retires its peer; the resident never does.
-        state.confirms = 0
+        state.confirms = state.unanswered = 0
         return "not-applicable" if selected is None else "selected"
     endpoint = _routed_endpoint(other_root)
     target = None if endpoint is None else {
         "footprint": LEGACY if footprint == NEW else NEW,
         "pid": endpoint.pid, "birth": None, "host": endpoint.client_host, "port": endpoint.port,
     }
-    if target is None or not _serving(_health(target, other_root)):
+    status = None if target is None else _health(target, other_root)
+    # Back off only from a live peer that stops answering; a stale route fails fast.
+    silent = status is None and target is not None and type(target["pid"]) is int and _alive(target)
+    state.unanswered = state.unanswered + 1 if silent else 0
+    if target is None or not _serving(status):
         state.confirms = 0
         return "no-other"
     state.confirms += 1
@@ -369,8 +392,41 @@ def _converge(runtime: Any, state: _State, footprint: str, other_root: Path) -> 
     return "retiring-self"
 
 
-def sync(runtime: Any, *, resident: bool, now: float | None = None) -> str:
-    """One throttled handoff check for ``runtime``; returns the action taken."""
+def _interval(state: _State) -> float:
+    return min(CHECK_INTERVAL_S * 2.0 ** min(state.unanswered, 6), MAX_CHECK_INTERVAL_S)
+
+
+def sync(runtime: Any, *, resident: bool) -> str:
+    """Start one throttled handoff check for ``runtime`` off its work loop; returns what it did.
+
+    Peer probes can block for a request timeout, so the check runs on one
+    background thread per runtime and the caller's loop never waits on a peer.
+    """
+    if not resident or runtime.passive or runtime.shutdown_requested:
+        return "inactive"
+    state = _STATES.setdefault(runtime, _State())
+    if state.worker is not None and state.worker.is_alive():
+        return "checking"
+    if classify(Path(runtime.root)) is None:
+        return "not-applicable"
+    if time.monotonic() < state.next_check:
+        return "throttled"
+    state.worker = threading.Thread(
+        target=_check_quietly, args=(runtime,), name="mux-footprint-handoff", daemon=True,
+    )
+    state.worker.start()
+    return "started"
+
+
+def _check_quietly(runtime: Any) -> None:
+    try:
+        check(runtime, resident=True)
+    except Exception:  # noqa: BLE001 - a failed check is retried on the next interval.
+        pass
+
+
+def check(runtime: Any, *, resident: bool, now: float | None = None) -> str:
+    """One throttled handoff check for ``runtime``, run synchronously; returns the action taken."""
     if not resident or runtime.passive or runtime.shutdown_requested:
         return "inactive"
     state = _STATES.setdefault(runtime, _State())
@@ -378,6 +434,13 @@ def sync(runtime: Any, *, resident: bool, now: float | None = None) -> str:
     if current < state.next_check:
         return "throttled"
     state.next_check = current + CHECK_INTERVAL_S
+    try:
+        return _check(runtime, state)
+    finally:
+        state.next_check = current + _interval(state)
+
+
+def _check(runtime: Any, state: _State) -> str:
     mine = classify(Path(runtime.root))
     if mine is None:
         state.confirms = 0
@@ -397,7 +460,7 @@ def sync(runtime: Any, *, resident: bool, now: float | None = None) -> str:
         if not held:
             return "busy"
         record = _read_record()
-        action = None if record is None else _reconcile(runtime, footprint, other_root, record)
+        action = None if record is None else _reconcile(runtime, state, footprint, other_root, record)
         if action is not None:
             return action
         if state.self_retiring:
@@ -484,12 +547,55 @@ def _force_stop(target: dict[str, Any], root: Path, footprint: str, deadline: fl
     if not identified or budget < _MIN_BUDGET_S:
         return "unproven" if _alive(target) else "stopped"
     try:
-        result = terminate_pid_if_identity(target["pid"], target["birth"], exit_timeout=budget)
+        result = _terminate(target["pid"], target["birth"], exit_timeout=budget)
     except (OSError, ValueError):
         result = {}
     if all(result.get(key) is True for key in ("killed", "identity_verified", "exit_confirmed")):
         return "stopped"
     return "unproven" if _alive(target) else "stopped"
+
+
+def _terminate(pid: int, birth: str | None, *, exit_timeout: float) -> dict[str, Any]:
+    """Signal exactly the process ``pid`` born at ``birth``; macOS has no pidfd for zdd's binding."""
+    if sys.platform == "darwin":
+        return _terminate_darwin(pid, birth, exit_timeout=exit_timeout)
+    return terminate_pid_if_identity(pid, birth, exit_timeout=exit_timeout)
+
+
+def _terminate_darwin(pid: int, birth: str | None, *, exit_timeout: float) -> dict[str, Any]:
+    """SIGTERM ``pid`` only while it is still the process born at ``birth``.
+
+    ``open_process`` registers a kqueue NOTE_EXIT watch between two native
+    birth checks, so the watch belongs to the recorded process; birth is checked
+    once more right before the signal. Without a pidfd that one syscall is the
+    narrowest reuse window Darwin allows. Exit is confirmed through the watch,
+    never by looking the pid up again.
+    """
+    method = "darwin-kqueue"
+    if birth is None:
+        return {"killed": False, "identity_verified": False, "method": method}
+    try:
+        reference = open_process(pid, birth)
+    except (OSError, ValueError, NotImplementedError):  # ProcessLookupError is an OSError.
+        return {"killed": False, "identity_verified": False, "method": method}
+    timeout = min(max(exit_timeout, 0.0), 30.0)
+    killed = False
+    try:
+        if reference.wait(0):
+            return {"killed": False, "identity_verified": True, "exit_confirmed": True, "method": method}
+        if native_identity(pid)[0] != birth:
+            return {"killed": False, "identity_verified": False, "method": method}
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed = True
+        except ProcessLookupError:
+            pass  # Exited after the birth check; the watch still proves it was this process.
+        return {"killed": killed, "identity_verified": True, "exit_confirmed": reference.wait(timeout),
+                "method": method}
+    except (OSError, ValueError, NotImplementedError, TimeoutError, RuntimeError):
+        return {"killed": killed, "identity_verified": killed, "method": method}
+    finally:
+        reference.close()
 
 
 def _wait_exit(target: dict[str, Any], deadline: float) -> bool:

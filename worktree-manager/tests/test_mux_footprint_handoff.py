@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -165,13 +166,21 @@ def _untouched(peer: _Peer) -> bool:
     return peer.alive and not peer.draining and not peer.shutdown_requested
 
 
+def _settle(runtime: mux_daemon.MuxDaemonRuntime) -> None:
+    """Wait for the resident check that ``sync`` started off the work loop."""
+    worker = handoff._STATES[runtime].worker
+    assert worker is not None
+    worker.join(5.0)
+    assert not worker.is_alive()
+
+
 def test_the_selected_resident_never_retires_its_peer(profile: Roots, serving: _Serving) -> None:
     _select("new")
     legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
     runtime = _runtime(profile[handoff.NEW])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "selected"
-    assert handoff.sync(runtime, resident=True, now=10.0) == "selected"
+    assert handoff.check(runtime, resident=True, now=0.0) == "selected"
+    assert handoff.check(runtime, resident=True, now=10.0) == "selected"
     time.sleep(0.1)
     assert _untouched(legacy) and _record() is None
     assert not runtime.retire_requested and runtime.accepting_requests()
@@ -377,8 +386,8 @@ def test_a_passive_peer_is_neither_retired_nor_trusted_as_serving(
     _select("legacy")
     runtime = _runtime(profile[handoff.NEW])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "no-other"
-    assert handoff.sync(runtime, resident=True, now=10.0) == "no-other"
+    assert handoff.check(runtime, resident=True, now=0.0) == "no-other"
+    assert handoff.check(runtime, resident=True, now=10.0) == "no-other"
     assert _untouched(legacy) and force.calls == [] and _record() is None
     assert not runtime.retire_requested and runtime.accepting_requests()
 
@@ -394,7 +403,7 @@ def test_checks_from_both_footprints_are_serialized(
         assert _try_lock_file_once(held)  # Another check is in progress.
         try:
             assert handoff.retire_outgoing(profile[handoff.NEW], deadline_s=0.6)["outcome"] == "busy"
-            assert handoff.sync(runtime, resident=True, now=0.0) == "busy"
+            assert handoff.check(runtime, resident=True, now=0.0) == "busy"
         finally:
             _unlock_file(held)
     assert _untouched(legacy) and _record() is None
@@ -410,7 +419,7 @@ def test_a_drain_orphaned_by_a_vanished_owner_is_restored_by_a_resident(
     _write_record(_dead_owner(), legacy, handoff.LEGACY)
     runtime = _runtime(profile[handoff.NEW])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "restored-other"
+    assert handoff.check(runtime, resident=True, now=0.0) == "restored-other"
     assert _untouched(legacy) and _record() is None
 
 
@@ -430,7 +439,7 @@ def test_a_failed_restore_stays_recorded_until_a_resident_restores_it(
     _write_record(_dead_owner(), legacy, record["target"]["footprint"])  # The activation owner exits.
     runtime = _runtime(profile[handoff.NEW])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "restored-other"
+    assert handoff.check(runtime, resident=True, now=0.0) == "restored-other"
     assert _untouched(legacy) and force.calls == [] and _record() is None
 
 
@@ -446,7 +455,7 @@ def test_a_daemon_drained_by_a_vanished_owner_restores_itself(
         json.dumps({"owner": _dead_owner(), "target": target}), encoding="utf-8",
     )
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "restored-self"
+    assert handoff.check(runtime, resident=True, now=0.0) == "restored-self"
     assert not runtime.draining and runtime.accepting_requests()
     assert _record() is None
 
@@ -461,8 +470,10 @@ def test_an_unselected_new_daemon_retires_itself_after_confirmation(
     monkeypatch.setattr(handoff, "CHECK_INTERVAL_S", 0.0)
 
     runtime.sync_self_retire(resident=True)
+    _settle(runtime)
     assert not runtime.retire_requested
     runtime.sync_self_retire(resident=True)
+    _settle(runtime)
     assert runtime.retire_requested and runtime.draining
     assert _untouched(legacy)
 
@@ -474,8 +485,8 @@ def test_an_unselected_legacy_daemon_retires_itself_for_the_new_footprint(
     serving(profile[handoff.NEW], NEW_PID)
     runtime = _runtime(profile[handoff.LEGACY])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "confirming"
-    assert handoff.sync(runtime, resident=True, now=10.0) == "retiring-self"
+    assert handoff.check(runtime, resident=True, now=0.0) == "confirming"
+    assert handoff.check(runtime, resident=True, now=10.0) == "retiring-self"
     assert runtime.retire_requested
 
 
@@ -487,9 +498,9 @@ def test_an_unselected_daemon_keeps_serving_without_a_serving_selected_daemon(
     legacy.draining = True
     runtime = _runtime(profile[handoff.NEW])
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "no-other"
+    assert handoff.check(runtime, resident=True, now=0.0) == "no-other"
     legacy.force_terminate()
-    assert handoff.sync(runtime, resident=True, now=10.0) == "no-other"
+    assert handoff.check(runtime, resident=True, now=10.0) == "no-other"
     assert not runtime.retire_requested
 
 
@@ -507,7 +518,7 @@ def test_resident_handoff_is_inert_outside_its_scope(
     if case == "passive":
         runtime.passive = True
 
-    action = handoff.sync(runtime, resident=case != "not-resident", now=0.0)
+    action = handoff.check(runtime, resident=case != "not-resident", now=0.0)
 
     assert action == ("inactive" if case in {"not-resident", "passive"} else "not-applicable")
     time.sleep(0.1)
@@ -523,13 +534,13 @@ def test_a_selector_reversal_during_confirmation_cancels_self_retirement(
     runtime = _runtime(profile[handoff.LEGACY])
     health = mdc.health_kind()
 
-    assert handoff.sync(runtime, resident=True, now=0.0) == "confirming"
+    assert handoff.check(runtime, resident=True, now=0.0) == "confirming"
     if during == "first-health":
         new.hooks[health] = lambda: _select("legacy")
     else:
         # The selector is read only after the final health response, so this reversal still cancels.
         new.hooks[health] = lambda: new.hooks.__setitem__(health, lambda: _select("legacy"))
-    assert handoff.sync(runtime, resident=True, now=10.0) == "selection-changed"
+    assert handoff.check(runtime, resident=True, now=10.0) == "selection-changed"
     assert not runtime.retire_requested and not runtime.draining
 
 
@@ -541,10 +552,161 @@ def test_a_selector_reversal_while_retiring_cancels_the_owned_retirement(
     root = profile[handoff.LEGACY]
     mdc.publish_route(mdc.pick_free_port(), root=root, pid=os.getpid(), version="1.0.0")
     runtime = _runtime(root)
-    assert handoff.sync(runtime, resident=True, now=0.0) == "confirming"
-    assert handoff.sync(runtime, resident=True, now=10.0) == "retiring-self"
+    assert handoff.check(runtime, resident=True, now=0.0) == "confirming"
+    assert handoff.check(runtime, resident=True, now=10.0) == "retiring-self"
     assert runtime.retire_requested
 
     _select("legacy")
-    assert handoff.sync(runtime, resident=True, now=20.0) == "self-retire-cancelled"
+    assert handoff.check(runtime, resident=True, now=20.0) == "self-retire-cancelled"
     assert not runtime.retire_requested and runtime.accepting_requests()
+
+
+def test_a_slow_peer_never_stalls_the_resident_work_loop(
+    profile: Roots, serving: _Serving, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A replacement that accepts connections but stops answering must not stall the survivor's loop.
+    _select("legacy")
+    serving(profile[handoff.LEGACY], LEGACY_PID)
+    runtime = _runtime(profile[handoff.NEW])
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled(target: dict[str, Any], root: Path, *, timeout: float = 3.0) -> dict[str, Any] | None:
+        entered.set()
+        release.wait(10.0)
+        return None
+
+    monkeypatch.setattr(handoff, "_health", stalled)
+    try:
+        started = time.monotonic()
+        runtime.sync_self_retire(resident=True)
+        assert time.monotonic() - started < 0.5
+        assert entered.wait(5.0)
+        started = time.monotonic()
+        assert handoff.sync(runtime, resident=True) == "checking"
+        assert time.monotonic() - started < 0.5
+    finally:
+        release.set()
+    _settle(runtime)
+    assert handoff.sync(runtime, resident=True) == "throttled"
+    assert not runtime.retire_requested and runtime.accepting_requests()
+
+
+def test_checks_back_off_while_a_live_peer_does_not_answer(
+    profile: Roots, serving: _Serving, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _select("legacy")
+    serving(profile[handoff.LEGACY], LEGACY_PID)
+    runtime = _runtime(profile[handoff.NEW])
+    answering = threading.Event()
+    health = handoff._health
+
+    def maybe(target: dict[str, Any], root: Path, *, timeout: float = 3.0) -> dict[str, Any] | None:
+        return health(target, root, timeout=timeout) if answering.is_set() else None
+
+    monkeypatch.setattr(handoff, "_health", maybe)
+
+    assert handoff.check(runtime, resident=True, now=0.0) == "no-other"
+    assert handoff.check(runtime, resident=True, now=5.0) == "throttled"
+    assert handoff.check(runtime, resident=True, now=10.0) == "no-other"
+    assert handoff.check(runtime, resident=True, now=29.0) == "throttled"
+    assert handoff.check(runtime, resident=True, now=30.0) == "no-other"
+    answering.set()
+    assert handoff.check(runtime, resident=True, now=69.0) == "throttled"
+    assert handoff.check(runtime, resident=True, now=70.0) == "confirming"
+    # An answer resets the backoff to the normal interval.
+    assert handoff.check(runtime, resident=True, now=75.0) == "retiring-self"
+
+
+class _Watch:
+    """A fake kqueue exit watch; signaling the watched process makes it exit."""
+
+    def __init__(self) -> None:
+        self.exited = False
+        self.waits: list[float] = []
+        self.closed = False
+
+    def wait(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        return self.exited
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def darwin(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Force-stop as on macOS, with native identity, the exit watch and the signal faked."""
+    state = SimpleNamespace(
+        watch=_Watch(), birth="100:1", reborn=None, open_error=None, opened=[], signals=[], on_kill=None,
+    )
+    real_kill = os.kill
+
+    def open_process(pid: int, birth: str) -> _Watch:
+        state.opened.append((pid, birth))
+        if state.open_error is not None:
+            raise state.open_error
+        if birth != state.birth:
+            raise ProcessLookupError("process identity does not match captured reference")
+        return state.watch
+
+    def kill(pid: int, sig: int) -> None:
+        if pid not in (LEGACY_PID, NEW_PID):
+            real_kill(pid, sig)
+            return
+        state.signals.append((pid, sig))
+        state.watch.exited = True
+        if state.on_kill is not None:
+            state.on_kill()
+
+    monkeypatch.setattr(handoff, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(handoff, "open_process", open_process)
+    monkeypatch.setattr(handoff, "native_identity", lambda pid: (state.reborn or state.birth, False))
+    monkeypatch.setattr(handoff.os, "kill", kill)
+    return state
+
+
+def test_the_darwin_cutoff_signals_only_the_watched_process(darwin: SimpleNamespace) -> None:
+    result = handoff._terminate(LEGACY_PID, "100:1", exit_timeout=99.0)
+
+    assert result == {"killed": True, "identity_verified": True, "exit_confirmed": True, "method": "darwin-kqueue"}
+    assert darwin.opened == [(LEGACY_PID, "100:1")]
+    assert darwin.signals == [(LEGACY_PID, signal.SIGTERM)]
+    assert darwin.watch.waits == [0, 30.0] and darwin.watch.closed
+
+
+@pytest.mark.parametrize("case", ["reused", "exited", "unwatchable", "unknown-birth"])
+def test_the_darwin_cutoff_never_signals_an_unproven_process(case: str, darwin: SimpleNamespace) -> None:
+    birth: str | None = "100:1"
+    if case == "reused":
+        darwin.reborn = "200:2"  # The pid was reused after the watch was registered.
+    elif case == "exited":
+        darwin.watch.exited = True
+    elif case == "unwatchable":
+        darwin.open_error = ProcessLookupError("process identity does not match captured reference")
+    else:
+        birth = None
+
+    result = handoff._terminate(LEGACY_PID, birth, exit_timeout=5.0)
+
+    assert darwin.signals == [] and result["killed"] is False
+    assert result.get("exit_confirmed", False) is (case == "exited")
+    assert darwin.watch.closed is (case in {"reused", "exited"})
+    assert darwin.opened == ([] if case == "unknown-birth" else [(LEGACY_PID, "100:1")])
+
+
+def test_a_darwin_outgoing_daemon_that_does_not_exit_is_stopped_through_its_exit_watch(
+    profile: Roots, serving: _Serving, force: SimpleNamespace, darwin: SimpleNamespace,
+) -> None:
+    # Without a pidfd, zdd's identity-bound kill cannot stop an older daemon that lacks self-retirement.
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
+    legacy.busy.set()
+    darwin.birth = f"birth-{LEGACY_PID}"
+    darwin.on_kill = legacy.force_terminate
+
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)
+
+    assert result["outcome"] == "force-stopped"
+    assert darwin.signals == [(LEGACY_PID, signal.SIGTERM)] and force.calls == []
+    assert not legacy.alive and _record() is None
