@@ -837,9 +837,8 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             return
 
         if isinstance(update, ConfigOptionUpdate):
-            if (
-                self.preference_source == "target-settings" and self._preferences_ready
-                and not self._loading_session
+            if not self._loading_session and (
+                self.preference_source != "target-settings" or self._preferences_ready
             ):
                 self._remember_preferences(getattr(update, "config_options", None))
 

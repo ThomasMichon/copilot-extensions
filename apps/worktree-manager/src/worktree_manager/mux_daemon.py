@@ -26,7 +26,7 @@ from work_coalescing_singleton import CoalescingServer
 from zdd import routing
 from zdd.diagnostics import process_start_time
 
-from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery
+from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery, mux_footprint_handoff
 from .mux_child_process import run as run_mux_child
 from .mux_attached_clients import AttachedClientObserver
 from .mux_mapping_registry import (
@@ -761,7 +761,8 @@ class MuxDaemonRuntime:
         self.shutdown_requested = True
         return {"shutdown": True}
 
-    def sync_self_retire(self) -> None:
+    def sync_self_retire(self, *, resident: bool = False) -> None:
+        mux_footprint_handoff.sync(self, resident=resident)  # legacy <-> new footprint (#15681)
         if self._self_retire_generation is None:
             generation = mux_daemon_cutover.active_generation_for_pid(os.getpid(), root=self.root)
             if generation is not None:
@@ -908,7 +909,7 @@ def run_daemon_foreground(
                                 runtime.activate_restart_recovery()
                 if lease is not None:
                     lock_refresher.refresh(runtime.lock_extra())
-                runtime.sync_self_retire()
+                runtime.sync_self_retire(resident=lease is not None)
                 if lease is not None:
                     runtime.picker_sessions.pump()
                 if lease is not None and runtime.republish_enabled:

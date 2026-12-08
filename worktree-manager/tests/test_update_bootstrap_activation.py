@@ -237,6 +237,47 @@ def test_activation_preserves_daemon_owner_outcome(
     assert bootstrap_activation.main(["--root", str(state.root)]) == code
 
 
+@pytest.mark.parametrize(("result", "code", "retires"), [
+    ({"action": "cutover", "result": {"ok": True}}, 0, True),
+    ({"action": "legacy-cutover", "result": {"ok": True}}, 0, True),
+    ({"action": "noop", "reason": "already-active-version"}, 0, True),
+    ({"action": "noop"}, 0, False),
+    ({"action": "cutover", "result": {"ok": False}}, 1, False),
+    ({"action": "error"}, 1, False),
+])
+@pytest.mark.parametrize("fails", [False, True])
+def test_activation_reports_outgoing_footprint_retirement_without_a_veto(
+    constructed_update: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], result: dict[str, Any], code: int, retires: bool, fails: bool,
+) -> None:
+    from worktree_manager import bootstrap_activation, mux_daemon_cutover, mux_footprint_handoff
+
+    state = constructed_update
+    monkeypatch.setattr(sys, "prefix", str(state.slot / ".venv"))
+    monkeypatch.setattr(mux_daemon_cutover, "activate_after_update", lambda **kwargs: result)
+    calls: list[Path] = []
+
+    def retire(root: Path) -> dict[str, Any]:
+        calls.append(root)
+        if fails:
+            raise OSError("peer unreachable")
+        return {"outcome": "force-stopped", "pid": 4242, "footprint": "legacy"}
+
+    monkeypatch.setattr(mux_footprint_handoff, "retire_outgoing", retire)
+    exit_code = bootstrap_activation.main(["--root", str(state.root)])
+
+    printed = json.loads(capsys.readouterr().out)
+    assert exit_code == code
+    assert len(calls) == int(retires)
+    if not retires:
+        assert "footprint_handoff" not in printed
+    elif fails:
+        assert printed["footprint_handoff"] == {"outcome": "error", "reason": "OSError: peer unreachable"}
+    else:
+        assert printed["footprint_handoff"]["outcome"] == "force-stopped"
+        assert calls[0].samefile(state.root)
+
+
 def test_activation_refuses_a_base_interpreter(constructed_update: SimpleNamespace) -> None:
     from worktree_manager import bootstrap_activation
 

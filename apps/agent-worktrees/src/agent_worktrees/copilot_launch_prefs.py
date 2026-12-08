@@ -27,6 +27,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path as Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .session_model_state import SessionModelSelection
 
 # Maps each persisted settings.json key to the CLI flag that carries the
 # same value explicitly. Order matters: this is also the order flags are
@@ -90,14 +94,19 @@ def _user_copilot_settings() -> dict[str, object]:
 
 
 def _flag_already_present(passthrough: list[str], flag: str) -> bool:
-    """True if ``passthrough`` already carries ``flag`` (bare or ``=``-form)."""
-    for arg in passthrough:
-        if arg == flag or arg.startswith(flag + "="):
-            return True
-    return False
+    """True if ``passthrough`` already carries ``flag`` as an option (operand-aware)."""
+    from . import session_model_state
+
+    return session_model_state.flag_present(passthrough, flag)
 
 
-def resolve_launch_pref_flags(passthrough: list[str], *, resuming: bool = False) -> list[str]:
+def resolve_launch_pref_flags(
+    passthrough: list[str],
+    *,
+    resuming: bool = False,
+    resume_session: str | None = None,
+    persisted_selection: SessionModelSelection | None = None,
+) -> list[str]:
     """Return the CLI flags needed to carry the persisted model/effort/
     Fusion/context preference through to this launch.
 
@@ -105,25 +114,53 @@ def resolve_launch_pref_flags(passthrough: list[str], *, resuming: bool = False)
     far (a configured ``launch`` template plus operator ``copilot_args`` plus
     any profile ``copilot_args``) -- an explicit ``--model``/
     ``--reasoning-effort``/``--fusion-tier``/``--context`` already present anywhere in it
-    always wins over the ambient settings.json default, so this never
+    always wins over any session or settings.json default, so this never
     duplicates or overrides one of those, however it was supplied.
 
-    On Resume, do not turn ambient model, reasoning or Fusion defaults into
-    explicit overrides of the conversation. Context remains an independent launch
-    preference. Explicit caller options remain untouched.
+    On Resume, re-express the resumed conversation's last-known model,
+    reasoning effort, Fusion tier, and context tier (from ``events.jsonl``
+    and/or the persisted worktree/session record) so Copilot CLI does not
+    reset a mid-session model switch back to a facility default. When no
+    session selection is recorded, leave model/effort/Fusion to Copilot and
+    keep context as an independent launch preference.
+
+    On a fresh launch, an explicit persisted seed on the worktree (e.g.
+    ``create --model ...``) precedes ambient ``settings.json`` defaults.
     """
+    from . import session_model_state
+
     settings = _user_copilot_settings()
     flags: list[str] = []
+    if resuming:
+        target_session = (
+            resume_session or session_model_state.extract_resume_session_id(passthrough)
+        )
+        selection = session_model_state.resolve_resume_selection(
+            target_session, persisted=persisted_selection,
+        )
+        if not selection.is_empty():
+            flags.extend(selection.to_cli_flags(passthrough))
+        context_val = settings.get("contextTier")
+        if (
+            isinstance(context_val, str)
+            and context_val.strip()
+            and not _flag_already_present(passthrough, "--context")
+            and not _flag_already_present(flags, "--context")
+        ):
+            flags.extend(["--context", context_val.strip()])
+        return flags
+
+    if persisted_selection is not None and not persisted_selection.is_empty():
+        flags.extend(persisted_selection.to_cli_flags(passthrough))
+    combined = [*passthrough, *flags]
     for key, flag in _LAUNCH_PREF_FLAGS.items():
-        if resuming and key in {"model", "effortLevel", "fusionTier"}:
-            continue
         value = settings.get(key)
         if not isinstance(value, str):
             continue
         value = value.strip()
         if not value:
             continue
-        if _flag_already_present(passthrough, flag):
+        if _flag_already_present(combined, flag):
             continue
         flags.extend([flag, value])
     return flags

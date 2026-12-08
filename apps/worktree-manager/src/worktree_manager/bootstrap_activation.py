@@ -51,6 +51,16 @@ def started_outcome(stdout: str, generation: str) -> dict[str, Any] | None:
     return None
 
 
+def _retire_outgoing_footprint(root: Path) -> dict[str, Any]:
+    """Retire the other install footprint's daemon; reported, never a veto on this activation."""
+    try:
+        from . import mux_footprint_handoff
+
+        return mux_footprint_handoff.retire_outgoing(root)
+    except Exception as error:  # noqa: BLE001 - activation success never depends on peer cleanup.
+        return {"outcome": "error", "reason": f"{type(error).__name__}: {error}"}
+
+
 def main(argv: list[str] | None = None) -> int:
     from . import mux_daemon, mux_daemon_cutover
     from . import _installation_context
@@ -84,6 +94,14 @@ def main(argv: list[str] | None = None) -> int:
             break
         if attempt or not mux_daemon.ensure_daemon_running(root):
             raise RuntimeError("Constructed Manager daemon startup did not become ready")
+    serving = (
+        result["action"] in ("cutover", "legacy-cutover")
+        and isinstance(outcome, dict) and outcome.get("ok") is True
+        or result["action"] == "noop" and result.get("reason") == "already-active-version"
+    )
+    if serving:
+        # Only once this footprint's daemon serves, so the profile is never left without one.
+        result = {**result, "footprint_handoff": _retire_outgoing_footprint(root)}
     print(json.dumps({**result, "runtime_generation": slot.name}), flush=True)
     return int(
         result["action"] in ("error", "refused")

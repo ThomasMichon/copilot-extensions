@@ -748,9 +748,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
         profile = _resolve_profile(config, state.args)
         try:
             result = _create_worktree_core(
-                config,
-                profile=profile,
-                no_mux=True,
+                config, profile=profile, no_mux=True,
                 kind="bridge" if getattr(state.args, "bridge", False) else "session",
                 parent_session=getattr(state.args, "parent_session", None),
                 caller_worktree=getattr(state.args, "caller_worktree", None),
@@ -759,6 +757,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
                 pending_seed=getattr(state.args, "seed", None),
                 defer_projections=getattr(state.args, "defer_projections", False),
                 identity_mode="tuple-v1",
+                copilot_args=getattr(state.args, "copilot_args", None) or None,
             )
         except getattr(_core(), "CoordinationReadinessFailure") as exc:
             return cast(int, _core()._emit_coordination_rejection(exc.readiness, json_out=True))
@@ -869,14 +868,13 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
     except profile_assignment.ProfileAssignmentError as exc:
         return output._json_error(str(exc), exit_code=3)
     _reflect_assignment(record, selection)
+    from . import session_model_state
     with step("Building launch command", worktree_id=worktree_id):
+        effective_resume = native_resume or last_session
         launch_cmd = _build_launch_cmd(
-            config,
-            state.args,
-            record.worktree_path,
-            profile=selection.profile,
-            preflight=launch_preflight,
-            resume_session=native_resume or last_session,
+            config, state.args, record.worktree_path, profile=selection.profile,
+            preflight=launch_preflight, resume_session=effective_resume,
+            session_model=session_model_state.record_selection(record, effective_resume),
         )
     with step("Preparing launch environment", worktree_id=worktree_id):
         env = _apply_assignment_env(

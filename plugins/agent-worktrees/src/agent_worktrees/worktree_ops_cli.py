@@ -28,6 +28,7 @@ from . import (
     output,
     project_state,
     reap_cli,
+    session_model_state,
     sessions,
     tracking,
     worktree_identity,
@@ -225,6 +226,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "first attach -- an arbitrary direct tmux/psmux attach, or a "
         "launch that bypasses embody, will not deliver it.",
     )
+    session_model_state.add_model_args(p)
     p.add_argument("--json", action="store_true", help="JSON output mode (stdout is JSON only)")
 
     p = sub.add_parser(
@@ -493,6 +495,7 @@ def cmd_create(args: argparse.Namespace) -> int:
                     bound_agent=getattr(args, "bound_agent", None),
                     no_pair=getattr(args, "no_pair", False),
                     pending_seed=getattr(args, "seed", None),
+                    **({"copilot_args": _seed_args} if (_seed_args := session_model_state.cli_args_from_namespace(args)) else {}),
                     creation_key=getattr(args, "creation_key", None),
                     build_launch_plan=False,
                     identity_mode="tuple-v1",
