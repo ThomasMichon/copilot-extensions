@@ -84,7 +84,7 @@ class _SessionHandoffMixin:
         (`submit_or_queue_prompt`) bypasses this and hands off directly, because
         the sender is explicitly asking for the next turn."""
         self = cast("SessionManager", self)
-        if not session._handoff_pending:
+        if not session._handoff_pending or session._stop_settling:
             return
         if session._stop_requested:  # a cooperative stop's notice settled: the stop comes next
             session._handoff_pending = False

@@ -145,8 +145,10 @@ async def test_stop_session_detach_only(tmp_path, monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_stop_session_explicit_default_cancels(tmp_path, monkeypatch) -> None:
+    import agent_bridge.session_lifecycle as lifecycle
     import agent_bridge.session_manager as sm
     monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
+    monkeypatch.setattr(lifecycle, "_STOP_SETTLE_SECONDS", 0.01)  # the turn never settles
     mgr = _mgr(tmp_path)
     monkeypatch.setattr(mgr, "_detach_host", AsyncMock())
     s = _running_session(mgr, "s1")

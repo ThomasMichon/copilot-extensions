@@ -128,10 +128,9 @@ class _SessionPromptMixin:
         if prompt_fenced(self, session_id):
             raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
         assert_prompt_allowed(self._db, session_id, delivery_id)
-        if session.status not in (SessionStatus.IDLE, SessionStatus.STOPPED):
-            raise ValueError(
-                f"Session {session_id} is {session.status.value}, not idle"
-            )
+        if session.status not in (SessionStatus.IDLE, SessionStatus.STOPPED) or session._stop_settling:
+            state = "stopping" if session._stop_settling else session.status.value
+            raise ValueError(f"Session {session_id} is {state}, not idle")
         if no_resume and session.status == SessionStatus.STOPPED:
             raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
         native_owner = session._native_turn_transport
@@ -366,7 +365,7 @@ class _SessionPromptMixin:
         if no_resume:  # a stop is under way: the notice must not leave a successor behind
             session._stop_requested, session._handoff_pending = True, False
             session._stop_notices += 1
-        if (not no_resume
+        if (not no_resume and not session._stop_settling
                 and session.status in (SessionStatus.IDLE, SessionStatus.STOPPED)
                 and self._is_over_critical(session)
                 and self._auto_handoff_eligible(session)):
@@ -381,8 +380,8 @@ class _SessionPromptMixin:
             # goes on to act on "its" session (a cooperative stop) follows it.
             return ({**delivered, "session_id": delivered.get("session_id") or successor.session_id}, None)
 
-        turn_live = (
-            session.status == SessionStatus.RUNNING
+        turn_live = (  # a settling stop's turn counts: queue it, kick nothing
+            session.status == SessionStatus.RUNNING or session._stop_settling
             or (session._prompt_task is not None
                 and not session._prompt_task.done())
         )
@@ -495,7 +494,7 @@ class _SessionPromptMixin:
         self = cast("SessionManager", self)
         from .managed_stop_state import prompt_fenced
 
-        if prompt_fenced(self, session.session_id):
+        if prompt_fenced(self, session.session_id) or session._stop_settling:
             return
         if session.status != SessionStatus.IDLE:
             return

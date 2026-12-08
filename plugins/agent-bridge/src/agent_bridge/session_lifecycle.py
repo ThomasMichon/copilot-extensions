@@ -32,6 +32,11 @@ def _core() -> Any:
     return core
 
 
+# How long an explicit stop lets a hosted turn settle after its cancel before
+# detaching anyway (non-reapable: the turn did not confirm it ended).
+_STOP_SETTLE_SECONDS = 10.0
+
+
 class _SessionLifecycleMixin:
     """Session teardown, interruption, and end-of-life helpers."""
 
@@ -66,9 +71,12 @@ class _SessionLifecycleMixin:
                     raise SessionBusyError(session.session_id, session.active_background_tasks)
 
         require_exact_client()
-        # A recoverable frontend detach must retain even an idle Host.
-        # Explicit stops still send the current reapable state before cancel.
+        # A recoverable frontend detach must retain even an idle Host. An
+        # explicit stop first cancels a hosted turn through the still-attached
+        # relay and lets it settle, then detaches with the settled state.
         if expected_native_session_id is None:
+            if cancel_turn and session._stop_settling:
+                await self._settle_stopped_turn(session)
             await self._detach_host(session, preserve_host=preserve_host)
         require_exact_client()
         task = session._prompt_task
@@ -245,6 +253,29 @@ class _SessionLifecycleMixin:
         await assert_admission(self, session)
         return session.client.resolve_permission(request_id, option_id)
 
+    async def _settle_stopped_turn(self, session: Session) -> None:
+        """Cancel a hosted in-flight turn and wait (bounded) for it to settle.
+
+        A DETACH sent first would leave the child running its tools after the
+        session reads STOPPED, since a Host keeps its child across a detach.
+        The cancel is written before the DETACH, so the child receives it.
+        """
+        self = cast("SessionManager", self)
+        task = session._prompt_task
+        if task is None or task.done() or self._session_host_client(session) is None:
+            return
+        with contextlib.suppress(Exception):
+            await session.client.cancel_prompt()
+        await asyncio.wait([task], timeout=_STOP_SETTLE_SECONDS)
+        if not task.done():
+            log.warning(
+                "Session %s turn did not settle %.0fs after its stop cancel",
+                session.session_id, _STOP_SETTLE_SECONDS,
+            )
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
     async def stop_session(
         self, session_id: str, *, force: bool = False, reap_host: bool = False,
         cancel_turn: bool = True,
@@ -389,6 +420,11 @@ class _SessionLifecycleMixin:
                         expected_native_session_id=expected_native_session_id,
                     ))
                 else:
+                    if cancel_turn and not allow_background_recovery:
+                        # Fenced until the stop commits: the settled turn must
+                        # not start, drain or hand off another (#15752).
+                        session._stop_settling = True
+                        locks.callback(setattr, session, "_stop_settling", False)
                     await self._quiesce_session(
                         session, cancel_turn=cancel_turn,
                         preserve_host=allow_background_recovery and not reap_host,
