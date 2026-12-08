@@ -349,8 +349,16 @@ The same value selects GitHub's `per_page` and Gitea's `limit`. An oversized
 page or a server exceeding the requested count remains a failed read; earlier
 accepted pages remain partial.
 Page, pull and deadline limits are unchanged: smaller pages do not grant more
-requests, and a short nonempty page still needs a later empty page to prove a
-complete inventory. Exhausting the original page/pull budget remains partial.
+requests. A short nonempty page alone never proves a complete inventory.
+Legacy GitHub and Gitea reads need a later empty page. GitHub `direct-v1`
+inventory also accepts terminal pagination evidence from the final HTTP
+response: no `Link` header, or valid same-endpoint pagination links without
+`rel="next"`. Missing framing, malformed/duplicate links and unrelated
+destinations provide no terminal proof. Links are never followed; subsequent
+reads still construct the next numbered page through the same credential owner.
+Headers and body share the unchanged capture bound. A terminal page can complete
+within the original page budget; exhausting that budget without proof, or
+reaching the original pull limit, remains partial.
 There is no automatic retry or page-size fallback.
 
 Passive `inventory --contract --json` additively advertises

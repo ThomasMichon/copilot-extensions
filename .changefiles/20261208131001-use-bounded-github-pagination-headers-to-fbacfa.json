@@ -1,0 +1,9 @@
+{
+  "comment": "Use bounded GitHub pagination headers to complete direct inventory without an extra request",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
