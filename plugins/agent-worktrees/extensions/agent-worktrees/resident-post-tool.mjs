@@ -289,6 +289,9 @@ export function createResidentPostToolHook({
   localFallback = process.platform === "win32" || !scriptsRoot ?
     null : createLocalPostFallback({ scriptsRoot, environment }),
   report = reason => console.error(`agent-worktrees postToolUse: ${reason}`),
+  // Records completed deliveries so the command entry can yield; see
+  // resident-handover.mjs.
+  handover = null,
 }) {
   const reported = new Set();
   const once = reason => {
@@ -306,11 +309,14 @@ export function createResidentPostToolHook({
     }
     if (!RESIDENT_POST_TOOLS.has(input.toolName)) return {};
     try {
-      return await residentPost({ input, environment, connect, discoveryHome: resolveDiscoveryHome(environment) });
+      const result = await residentPost({ input, environment, connect, discoveryHome: resolveDiscoveryHome(environment) });
+      handover?.confirm("post", input.sessionId);
+      return result;
     } catch (error) {
       // A timed-out request may have been delivered; Windows never replays it.
       const reason = error instanceof Unavailable ? error.message : "resident-failed";
       if (localFallback === null) {
+        handover?.withdraw("post");
         once(`${UNAVAILABLE} (${reason})`);
         return {};
       }
@@ -321,8 +327,11 @@ export function createResidentPostToolHook({
       const remaining = deadlineAt - CLEANUP_RESERVE_MS - Date.now();
       try {
         if (remaining <= 0) throw new Error("local-fallback-timeout");
-        return await withinDeadline(localFallback(payload, { timeoutMs: remaining }), deadlineAt);
+        const result = await withinDeadline(localFallback(payload, { timeoutMs: remaining }), deadlineAt);
+        handover?.confirm("post", input.sessionId);
+        return result;
       } catch (fallbackError) {
+        handover?.withdraw("post");
         once(`resident unavailable (${reason}) and local fallback failed (${fallbackError.message}); ` +
           "advisory/accounting completion is unconfirmed");
         return {};

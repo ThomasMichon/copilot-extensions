@@ -4048,8 +4048,9 @@ implementation and registers no SDK callback. Setting only
 An invalid selection retains command mode and reports a bounded diagnostic.
 
 Exact `resident` selects the SDK implementation. Both platform command wrappers,
-the direct native entry and cached Python command entry return before input,
-policy, discovery or IPC work. The internal strict Python policy entry remains
+the direct native entry and cached Python command entry yield only with the
+live-process handover proof described below. Otherwise they evaluate the event
+normally. The internal strict Python policy entry remains
 available to the selected resident implementation; it is not a second hook.
 The same mode must be inherited by the host and its extension/command children.
 Changing one child environment or hot-editing a running session is unsupported.
@@ -4069,10 +4070,32 @@ interpreter resolution reads files only, so the launch-time selection carries
 no version-scoped path.
 If policy construction fails, the selected SDK hook returns recovery context
 without a permission decision; a failed diagnostic reporter is retained in that
-context. It never enables the command policy as a second implementation. Selection uses
-no discovery RPC, helper process, timer, file marker or second runtime selector.
+context. No handover proof is published, so the command entry stays active.
+Selection uses no discovery RPC, helper process, timer or second runtime selector.
 Native hook discovery is configuration inventory, not proof of live dispatch,
 and is deliberately not used to arbitrate implementations.
+
+`resident-handover.mjs` publishes `agent-worktrees-resident.json` in the existing
+session-state directory under absolute `COPILOT_HOME` (or `~/.copilot`). After a
+valid evaluated pre-tool result, or successful post-tool delivery/fallback, it
+atomically publishes that event kind's flag, session ID, extension PID and
+process-start identity. Failed evaluation withdraws that kind; orderly process
+exit removes its own proof. Missing session directories are not created.
+The PowerShell, Bash and Python readers accept only a bounded, known-schema,
+same-session proof naming a live process with the same start identity. A stale
+PID, missing/invalid proof or unsupported platform retains normal evaluation.
+PowerShell supports Windows and Linux; Bash/Python prove Linux processes.
+Their fast prefix path requires the CLI's compact, first-key `sessionId`; other
+serializations evaluate normally. Internal strict and local-fallback entries
+never yield to the proof.
+
+This is process-lifetime fallback, not an atomic per-event ownership transfer.
+The first event may reach both paths before proof publication; there is no
+exactly-once post-tool accounting claim during that transition. A callback
+failure withdraws proof for subsequent events, not retroactively for a command
+entry that already yielded. A disconnected SDK transport in a still-live
+extension process cannot be detected from this proof. Host lifecycle
+qualification remains required before enabling the pilot.
 
 The callback retains its verified read-policy generation in memory and checks
 source metadata before reuse. Partial upgrades, malformed policy and changed
@@ -4186,9 +4209,9 @@ native entry, read contract and native runner. An already-current runtime must
 therefore repair missing or changed bin companions rather than skipping them.
 
 SDK hooks are awaited decisions, not passive event listeners. The host must
-approve registration before a resident-mode session may perform work. A callback
-connection's disappearance does not restore command mode: automatic hot handback
-is not supplied by an environment variable. Use command mode until the host's
+approve registration before a resident-mode session may perform work. Process
+exit or missing proof restores command evaluation, but a callback connection's
+disappearance while its extension remains live does not. Use command mode until the host's
 registration/failure/unload lifecycle is separately qualified; never select
 resident in a retained session as a workaround for missing handback support.
 The selector does not claim atomic reconfiguration or measured speedups. Transition
@@ -4210,8 +4233,8 @@ the extension and the post-tool command entries share. Unset, empty or `command`
 registers no SDK post-tool callback. An invalid value keeps the command hook and
 reports a bounded diagnostic. Exact `resident` registers `onPostToolUse` only
 when `COPILOT_EXTENSIONS_CONTEXT` is empty. The command wrappers, the cached
-`post-tool-hook.ps1` entry and `hook_client.py postToolUse` apply the same test
-and return before reading input, discovery or IPC. `hook_client.py postToolUse
+`post-tool-hook.ps1` entry and `hook_client.py postToolUse` additionally require
+the same-session live-process handover proof before yielding. `hook_client.py postToolUse
 --local-fallback` is the explicit local advisory entry and never skips.
 
 SDK post-tool callbacks fire for every successful tool, so the callback filters
@@ -4246,13 +4269,14 @@ returns only after the child's exit is observed (or, if exit cannot be confirmed
 within the reserve, reports it as unreaped). The overrun is reported once and
 returns no context, whereas the command
 client's fallback can run until the host's hook timeout. If the callback cannot be constructed, it is registered as a
-no-op and the failure is reported, because the command entries are already
-deselected for this launch.
+no-op and the failure is reported. It publishes no proof, so the command entries
+continue serving this launch.
 
 The callback runs in the extension process: it starts no shell, interpreter or
-helper process, and selection uses no discovery RPC, timer or file marker. The
+helper process on successful native delivery. Handover uses the session file
+above, not a discovery RPC or timer. The
 host still starts the matched command entry's shell, because a hook file has no
-conditional skip, and that entry exits before loading its script or Python. So
+conditional skip, and a proven entry exits before loading its policy script or Python. So
 the shell start remains per matched call, while the post-tool script,
 interpreter and IPC client work move into the extension. It is not the default for the same reasons as resident pre-tool.
 Command skipping depends on the extension loading, ACP and other hosts have no

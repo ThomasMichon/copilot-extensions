@@ -28,6 +28,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createPythonPolicy, createResidentPreToolHook, selectResidentPreToolHooks } from "./resident-pre-tool.mjs";
 import { createManagedSessionAdmission } from "./managed-session.mjs";
+import { createHandover } from "./resident-handover.mjs";
 import { createResidentPostToolHook, selectResidentPostToolHooks } from "./resident-post-tool.mjs";
 import { resolveResidentPython } from "./runtime-python.mjs";
 import { notifyWorktreeChanged } from "./worktree-changed.mjs";
@@ -246,9 +247,11 @@ const sessionInput = () => ({
   workingDirectory: process.env.COPILOT_PROJECT_DIR || process.cwd(),
 });
 let pythonPolicy;
+// One proof file per session, shared by both resident hooks.
+const handover = createHandover();
 const residentPreHooks = selectResidentPreToolHooks({
   createHook: () => createResidentPreToolHook({
-    scriptsRoot, admit: admitSession, python: residentPython,
+    scriptsRoot, admit: admitSession, python: residentPython, handover,
     invokePolicy: payload => {
       pythonPolicy ??= createPythonPolicy({ scriptsRoot, python: residentPython() });
       return pythonPolicy(payload);
@@ -256,7 +259,7 @@ const residentPreHooks = selectResidentPreToolHooks({
   }),
 });
 const residentPostHooks = selectResidentPostToolHooks({
-  createHook: () => createResidentPostToolHook({ scriptsRoot }),
+  createHook: () => createResidentPostToolHook({ scriptsRoot, handover }),
 });
 const residentHooks = residentPreHooks || residentPostHooks
   ? { ...residentPreHooks, ...residentPostHooks } : undefined;

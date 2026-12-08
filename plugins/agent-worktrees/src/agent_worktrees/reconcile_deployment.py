@@ -254,6 +254,7 @@ HOOK_SHIM_FILES = (
     "registry_root.py",
     "hook_client.py", "managed_session.py", "tool_call_forms.py", "managed-session.ps1", "managed-session.sh", "execution_platform.py", "managed_project_identity.py", "remote_identity.py", "hook_pre_policy.py", "hook_policy_process.py",
     "pre-tool-hook.ps1", "hook-read-policy.json", "versioned_runtime_native.ps1",
+    "resident-handover.ps1", "resident-handover.sh",
 )
 
 

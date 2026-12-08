@@ -1,5 +1,8 @@
 # Native event entry; uncertain input is evaluated only by the selected resident.
-if ($env:AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION -ceq 'resident') { exit 0 }
+# The hooks.json entry passes -Raw after it has already checked the resident
+# handover proof; a direct invocation reads the event and checks it here.
+param([string]$Raw)
+$script:rawBound = $PSBoundParameters.ContainsKey('Raw')
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 [Console]::OutputEncoding = $utf8
@@ -494,8 +497,18 @@ try {
 try { [IO.Directory]::SetCurrentDirectory($ExecutionContext.SessionState.Path.CurrentLocation.Path) } catch {}
 
 try {
-    $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8, $false)
-    try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    if (-not $script:rawBound) {
+        $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8, $false)
+        try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        # The resident hook answers only while it proves it is serving this session.
+        $handover = [IO.Path]::Combine($PSScriptRoot, 'resident-handover.ps1')
+        if ($env:AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION -ceq 'resident' -and [IO.File]::Exists($handover)) {
+            try {
+                . $handover
+                if (Test-ResidentHandover -Kind pre -Raw $raw) { exit 0 }
+            } catch {}
+        }
+    }
     $admission = [IO.Path]::Combine($PSScriptRoot, 'managed-session.ps1')
     if (-not [IO.File]::Exists($admission)) { throw 'Native admission reader is unavailable' }
     . $admission

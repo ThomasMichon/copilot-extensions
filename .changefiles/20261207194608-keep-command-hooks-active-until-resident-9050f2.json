@@ -1,0 +1,9 @@
+{
+  "comment": "Keep command hooks active until resident handover is proven",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

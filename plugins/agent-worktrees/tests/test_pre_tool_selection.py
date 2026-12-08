@@ -1,4 +1,4 @@
-"""One launch-time mode selects SDK or command policy, never both."""
+"""Command policy yields only to a selected, serving resident."""
 from __future__ import annotations
 
 import importlib.util
@@ -20,8 +20,10 @@ MODES = [None, "", "command", "resident", "RESIDENT", "both"]
 
 
 @pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("proven", [False, True])
 def test_cached_command_entry_selects_only_command_policy(
-    mode: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    mode: str | None, proven: bool,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     spec = importlib.util.spec_from_file_location("selection_client", PLUGIN / "scripts" / "hook_client.py")
     assert spec is not None and spec.loader is not None
@@ -38,12 +40,14 @@ def test_cached_command_entry_selects_only_command_policy(
         return {}
 
     monkeypatch.setattr(client, "_managed_session_admitted", lambda payload: True)
+    monkeypatch.setattr(client, "_resident_handover_proven", lambda kind, raw: proven)
     monkeypatch.setattr(client, "_load_sibling", lambda name: SimpleNamespace(is_active=lambda: False))
     monkeypatch.setattr(client, "decide", decide)
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
     assert client.main(["preToolUse"]) == 0
-    assert len(calls) == (0 if mode == "resident" else 1)
+    assert len(calls) == (0 if mode == "resident" and proven else 1)
     if mode == "resident":
+        calls.clear()
         monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
         assert client.main(["preToolUseStrict"]) == 0
         assert len(calls) == 1
@@ -256,9 +260,11 @@ assert.deepEqual(await hooks.onPreToolUse({
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
-def test_powershell_wrapper_runs_only_selected_command(
+def test_powershell_wrapper_keeps_command_without_handover(
     mode: str | None, shell_name: str, tmp_path: Path, native_powershell: str,
 ) -> None:
+    if shell_name == "powershell.exe" and os.name != "nt":
+        pytest.skip("Windows PowerShell requires a native Windows process")
     shell = shutil.which(shell_name)
     if shell is None:
         pytest.skip(f"{shell_name} is unavailable")
@@ -282,33 +288,42 @@ def test_powershell_wrapper_runs_only_selected_command(
         **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert marker.exists() == (mode != "resident")
+    assert marker.exists(), "selection alone cannot suppress command policy"
 
 
-def test_direct_native_and_cached_python_resident_entries_do_no_work(
+def test_direct_entries_handle_malformed_input_without_admitting_policy(
     tmp_path: Path, native_powershell: str,
 ) -> None:
     env = os.environ.copy()
     env["AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION"] = "resident"
-    env["USERPROFILE"] = str(tmp_path / "absent-home")
-    for command in (
+    home = tmp_path / "absent-home"
+    env.update(HOME=str(home), USERPROFILE=str(home), COPILOT_HOME=str(home / ".copilot"))
+    for index, command in enumerate((
         [native_powershell, "-NoProfile", "-NonInteractive", "-File", str(PLUGIN / "scripts" / "pre-tool-hook.ps1")],
         [sys.executable, "-B", str(PLUGIN / "scripts" / "hook_client.py"), "preToolUse"],
-    ):
+    )):
         result = subprocess.run(command, input="not-json", capture_output=True, text=True,
                                 env=env, timeout=15, **no_window_kwargs())
         assert result.returncode == 0, result.stderr
-        assert result.stdout == "" and result.stderr == ""
-    for name in (".agent-worktrees", ".copilot-extensions"):
-        assert not (tmp_path / "absent-home" / name).exists()
+        if index == 0:
+            assert result.stderr == "agent-worktrees preToolUse: event JSON unavailable\n"
+            response = json.loads(result.stdout)
+            assert "Boundary: event JSON" in response["additionalContext"]
+            assert "permissionDecision" not in response
+        else:
+            assert result.stdout == "" and result.stderr == ""
+    for name in (".agent-worktrees", ".copilot-extensions", ".copilot"):
+        assert not (home / name).exists()
 
 
-def test_posix_wrapper_skips_before_command_resolution(tmp_path: Path, native_bash: str) -> None:
+def test_posix_wrapper_reports_missing_command_without_handover(tmp_path: Path, native_bash: str) -> None:
     entry = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"]["preToolUse"][0]
     env = os.environ.copy()
-    env.update(AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION="resident", HOME=str(tmp_path / "absent-home"))
+    env.update(AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION="resident",
+               HOME=str(tmp_path / "absent-home"), COPILOT_PLUGIN_ROOT=str(tmp_path / "absent-plugin"))
     result = subprocess.run([native_bash, "-c", entry["bash"]], input="not-json",
                             capture_output=True, text=True, env=env, timeout=15,
                             **no_window_kwargs())
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "" and result.stderr == ""
+    assert "command entry unavailable" in json.loads(result.stdout)["additionalContext"]
+    assert result.stderr == ""

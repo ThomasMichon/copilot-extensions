@@ -285,6 +285,9 @@ export function createResidentPreToolHook({
   connect = netConnect,
   discoveryHome = resolveDiscoveryHome(environment, platform),
   probeElevation = createElevationProbe({ python, platform }),
+  // Records that this hook returned a valid evaluated result, so the command
+  // entry can yield; see resident-handover.mjs.
+  handover = null,
 }) {
   let generation = null;
   let readPolicyMatches = false;
@@ -345,14 +348,19 @@ export function createResidentPreToolHook({
       }
       if (platform === "win32" && stop === false && RESIDENT_PRE_TOOLS.has(input.toolName) &&
           !requiresCallerPolicy(input, environment)) {
-        try { return await nativePolicy(input); }
-        catch { /* The Python policy below is the complete local evaluation. */ }
+        try {
+          const result = await nativePolicy(input);
+          handover?.confirm("pre", input.sessionId);
+          return result;
+        } catch { /* The Python policy below is the complete local evaluation. */ }
       }
       // SDK uses workingDirectory; the existing command guard contract uses cwd.
       const result = await invokePolicy({ ...input, cwd: input.workingDirectory });
       if (!validResult(result)) throw new Error("policy-response-invalid");
+      handover?.confirm("pre", input.sessionId);
       return result;
     } catch (error) {
+      handover?.withdraw("pre");
       const diagnostic = error?.message;
       let reason = ["invalid-sdk-input", "policy-process-failed", "policy-process-timeout", "policy-lifetime-unavailable", "policy-response-empty",
         "policy-response-invalid", "unsafe-policy-file", "policy-file-changed"].includes(diagnostic) ?
