@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -1079,6 +1081,31 @@ class TestValidateConfig:
             error.startswith("fleet: ") and target in error
             for error in resolver.topology_errors
         )
+
+    @pytest.mark.parametrize("windows", [False, True], ids=["posix", "powershell"])
+    def test_readopt_command_keeps_each_value_one_argument(
+        self, tmp_path: Path, windows: bool,
+    ) -> None:
+        from agent_bridge.topology import retired_machines_yaml_hint
+
+        repo = tmp_path / "team repo's"
+        hint = retired_machines_yaml_hint(
+            repo / ".github" / "machines.yaml", "multi-machine system", windows=windows,
+        )
+        command = hint.split("`")[1]
+        words = _powershell_words(command) if windows else shlex.split(command)
+        assert words == [
+            "agent-bridge", "config", "adopt",
+            "--repo", repo.as_posix(), "--profile", "multi-machine system",
+        ]
+
+
+def _powershell_words(command: str) -> list[str]:
+    """Split bare words and PowerShell single-quoted strings ('' is one quote)."""
+    return [
+        bare or quoted.replace("''", "'")
+        for quoted, bare in re.findall(r"'((?:[^']|'')*)'|([^\s']+)", command)
+    ]
 
 
 class TestInRepoBridgeConfig:

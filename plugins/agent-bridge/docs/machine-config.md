@@ -509,7 +509,8 @@ profile's `machines_yaml` in the agent-bridge `config.yaml`. Re-adoption
 replaces the whole profile, so re-apply any `default_copilot_args`,
 `default_env` or `agents_config` that it set. Until you update the profile,
 `config validate` and the agent roster report the missing file with the new
-location and the re-adopt command.
+location and the re-adopt command. That command quotes the repository path and
+profile name for the local shell: PowerShell on Windows, a POSIX shell elsewhere.
 
 ---
 
