@@ -548,3 +548,73 @@ def test_maintain_storage_reclaims_freelist_atomically_and_stops_on_supersession
     assert legacy.maintain_storage(authority_check=lambda: True) is False
     with sqlite3.connect(legacy_path) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+
+def test_differential_index_persist_matches_full_rebuild_across_add_move_and_remove(
+    tmp_path: Path,
+) -> None:
+    diff_path = tmp_path / "diff.sqlite3"
+    full_path = tmp_path / "full.sqlite3"
+    diff_store = projection.WorktreesProjection(diff_path, wire_platform="windows")
+    diff_store.activate()
+
+    base_rows = [
+        _row(id=f"wt-shared-suffix-{i:02d}", codename=f"code-{i:02d}", status="active",
+             platform="windows", checkout_present=True)
+        for i in range(6)
+    ]
+    diff_store.publish("project", base_rows, observed_at=1)
+
+    # Step 1: move one row active->finalized, checkout_present True->False, add a new archived row,
+    # remove one row, and change a codename (exercises every diff branch).
+    mutated_rows = [
+        {**base_rows[0], "status": "finalized", "checkout_present": False},
+        {**base_rows[1], "codename": "renamed-code"},
+        *base_rows[2:5],
+        _row(id="wt-shared-suffix-99", codename="code-99", status="archived",
+             platform="windows", checkout_present=False),
+    ]
+    prepared = diff_store.prepare("project", mutated_rows, observed_at=2)
+    assert prepared.index_diff is not None
+    diff_store.publish_prepared(prepared)
+
+    # Compare every durable index table against a fresh full-replace publication of mutated_rows.
+    full_store = projection.WorktreesProjection(full_path, wire_platform="windows")
+    full_store.activate()
+    full_store.publish("project", mutated_rows, observed_at=2)
+
+    with sqlite3.connect(diff_path) as dconn, sqlite3.connect(full_path) as fconn:
+        for table, order in (
+            ("worktrees_projection_scope", "project, scope"),
+            ("worktrees_projection_member", "project, scope, worktree_id"),
+            ("worktrees_projection_selector", "project, scope, selector"),
+        ):
+            assert dconn.execute(f"SELECT * FROM {table} ORDER BY {order}").fetchall() == (
+                fconn.execute(f"SELECT * FROM {table} ORDER BY {order}").fetchall()
+            )
+
+    # Verify unchanged-row fast path preserves exact v1/v2 observations and semantic revisions.
+    rev_before = diff_store.read("project", worktree_id="wt-shared-suffix-02", contract_version=2)
+    diff_store.publish("project", mutated_rows, observed_at=3)
+    rev_after = diff_store.read("project", worktree_id="wt-shared-suffix-02", contract_version=2)
+    assert rev_after["worktrees"] == rev_before["worktrees"]
+    assert rev_after["observations"] == rev_before["observations"]
+
+    # Three-step closure sequence: without computed_at -> with computed_at -> without computed_at
+    # must NOT reuse stale computed_at in live or durable results.
+    closure_store = projection.WorktreesProjection(tmp_path / "closure.sqlite3", wire_platform="windows")
+    closure_store.activate()
+    no_ts = _row(id="wt-closure", closure={"state": "ready"})
+    with_ts = _row(id="wt-closure", closure={"state": "ready", "computed_at": "2026-12-08T00:00:00Z"})
+    closure_store.publish("project", [no_ts], observed_at=1)
+    closure_store.publish("project", [with_ts], observed_at=2)
+    live_with = closure_store.read("project", worktree_id="wt-closure", contract_version=2)
+    assert live_with["observations"][0]["derivations"]["closure"]["computed_at"] == "2026-12-08T00:00:00Z"
+    closure_store.publish("project", [no_ts], observed_at=3)
+    live_removed = closure_store.read("project", worktree_id="wt-closure", contract_version=2)
+    durable_removed = projection.read_advisory(
+        tmp_path / "closure.sqlite3", "project", worktree_id="wt-closure", contract_version=2,
+    )
+    assert "derivations" not in live_removed["observations"][0]
+    assert "derivations" not in durable_removed["observations"][0]
+    assert "computed_at" not in closure_store.read("project", worktree_id="wt-closure")["worktrees"][0]["closure"]
