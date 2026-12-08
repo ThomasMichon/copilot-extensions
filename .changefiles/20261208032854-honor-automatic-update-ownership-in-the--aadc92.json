@@ -1,0 +1,9 @@
+{
+  "comment": "Honor automatic-update ownership in the self-sweep suite phase while preserving repository sync, maintenance restore and watchdog independence.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

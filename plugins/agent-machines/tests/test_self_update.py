@@ -1218,8 +1218,8 @@ def test_held_self_update_skips_restore_without_recording_success(tmp_path: Path
 
 
 def test_sweep_continues_despite_unrelated_live_session_and_uses_repo_update_and_binstub_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
+    for module in (self_update, self_update_lock, self_update_state):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     repo = SimpleNamespace(path=tmp_path / "repo")
@@ -1257,7 +1257,7 @@ def test_sweep_continues_despite_unrelated_live_session_and_uses_repo_update_and
         ],
         home=tmp_path,
     )
-    assert result.status == "ok"
+    assert result.status == "ok", result.detail
     assert result.steps[0].name == "git-pull"
     assert result.steps[0].status == "skipped"
     assert "dirty" in result.steps[0].detail

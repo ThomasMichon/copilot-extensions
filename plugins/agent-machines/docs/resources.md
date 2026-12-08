@@ -551,6 +551,19 @@ runs on either platform, retaining its existing optional-peer/no-mesh skips
 and unreachable-peer failures. A successful watchdog run is not proof of
 local SSH service health on Linux/WSL.
 
+The sweep's suite-update phase observes the optional Manager automatic-update
+policy under the same installation transaction used by Manager updates and
+enrollment. An absent policy preserves the existing per-project
+`update --auto --no-manager` commands. A declared Manager/external owner or disable
+skips only that phase; repository synchronization, maintenance-safe restore and
+the independent watchdog remain enabled. Invalid policy or unavailable/contended
+transaction evidence reports an error/defer while still permitting unrelated
+maintenance; it does not record a successful sweep. An actually attempted suite
+update that fails or reports automatic-update inhibition still prevents restore,
+preserving the existing no-follow-on-work behavior. The transaction is released
+before restore. This neither enrolls an automatic owner nor changes scheduling,
+manual-update admission or incoming installation readiness.
+
 ### `fleet-update`
 
 Declare machine-local opt-in for the unattended `agent-machines fleet-update`
