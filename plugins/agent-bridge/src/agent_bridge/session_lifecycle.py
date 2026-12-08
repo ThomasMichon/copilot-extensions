@@ -181,7 +181,9 @@ class _SessionLifecycleMixin:
         written, so a prompt admitted meanwhile is never sent after it: an
         admission overlapping the interrupt is refused, or its prompt stays
         queued. For an adopted Host turn the fence starts before the Host is
-        asked whether a turn is live, so it applies even when none is.
+        asked whether a turn is live, so it applies even when none is; with no
+        turn at all it still refuses an admission under way (one resuming a
+        stopped session has no client yet).
         """
         self = cast("SessionManager", self)
         session_id = self._resolve_ref(session_id) or session_id
@@ -199,6 +201,8 @@ class _SessionLifecycleMixin:
                     operation="interrupt",
                 )
             if not is_adopted(session.client):
+                with teardown_fence(session):
+                    drop_unsent_turn(session)
                 return session
             with teardown_fence(session, defer_send=True) as fence:
                 if not await self._hosted_turn_live(session) or (client := session.client) is None:

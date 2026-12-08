@@ -644,6 +644,117 @@ class TestBridgeAgentColdRecreate:
 
 
 # ---------------------------------------------------------------------------
+# Cancellation while a prompt implicitly resumes a stopped session
+# ---------------------------------------------------------------------------
+
+
+class TestCancelDuringImplicitResume:
+    """A cancel landing while a prompt's implicit resume awaits reattachment
+    (``session.client`` still ``None``) must refuse that prompt, not skip the
+    fence and let it be sent after the resume."""
+
+    def _resuming(
+        self, sm: SessionManager, monkeypatch: pytest.MonkeyPatch,
+    ) -> tuple[Session, asyncio.Event, asyncio.Event, list[str]]:
+        target = SpawnTarget(type="local", cwd="/tmp")
+        session = Session("s1", "test", target)
+        session.status = SessionStatus.STOPPED
+        session.acp_session_id = "native-1"
+        session.event_log = EventLog()
+        sm._sessions["s1"] = session
+        sm._db.create_session("s1", "test", None, "/tmp", "local", "stopped", time.time())
+        entered, release, sent = asyncio.Event(), asyncio.Event(), []
+
+        async def send_prompt(text: str) -> dict[str, Any]:
+            sent.append(text)
+            assert session.event_log is not None
+            session.event_log.append("turn_complete", {"stop_reason": "end_turn"})
+            return {"response_text": "", "stop_reason": "end_turn"}
+
+        async def resume_session(session_id: str, **_kw: Any) -> Session:
+            entered.set()
+            await release.wait()  # reattaching: no client yet
+            client = AsyncMock()
+            client.is_running = True
+            client.adopted_hosted_turn = False
+            client.send_prompt = send_prompt
+            session.client, session.status = client, SessionStatus.IDLE
+            return session
+
+        monkeypatch.setattr(sm, "resume_session", resume_session)
+        return session, entered, release, sent
+
+    @pytest.mark.asyncio
+    async def test_an_acp_cancel_during_the_resume_answers_the_prompt_cancelled(
+        self, bridge_agent: BridgeAgent, sm: SessionManager, mock_conn: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        bridge_agent.on_connect(mock_conn)
+        session, entered, release, sent = self._resuming(sm, monkeypatch)
+        blocks: list[_PromptBlock] = [TextContentBlock(type="text", text="Hi")]
+
+        prompt = asyncio.ensure_future(bridge_agent.prompt("s1", blocks))
+        await entered.wait()
+        assert session.client is None
+        await bridge_agent.cancel("s1")
+        release.set()
+
+        assert (await prompt).stop_reason == "cancelled"
+        assert sent == [] and session._prompt_task is None
+        # Refused before it was committed: the resumed session takes the next prompt.
+        assert session.status is SessionStatus.IDLE
+        assert (await bridge_agent.prompt("s1", blocks)).stop_reason == "end_turn"
+        assert sent == ["Hi"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
+    async def test_an_interrupt_during_the_resume_refuses_the_prompt(
+        self, sm: SessionManager, monkeypatch: pytest.MonkeyPatch, queued: bool,
+    ) -> None:
+        from agent_bridge.turn_admission import TeardownRacedError
+
+        session, entered, release, sent = self._resuming(sm, monkeypatch)
+
+        admission = asyncio.ensure_future(
+            sm.submit_or_queue_prompt("s1", "Hi") if queued else sm.submit_prompt("s1", "Hi")
+        )
+        await entered.wait()
+        assert await sm.interrupt_turn("s1") is session
+        release.set()
+
+        if queued:  # kept as a follow-up, not sent into the interrupted turn
+            outcome = await admission
+            assert isinstance(outcome, dict) and outcome["queued"] is True
+            assert sm._db.count_pending_prompts("s1") == 1
+        else:
+            with pytest.raises(TeardownRacedError):
+                await admission
+        assert sent == [] and session._prompt_task is None
+        assert session.status is SessionStatus.IDLE
+
+    @pytest.mark.asyncio
+    async def test_another_teardown_racing_the_prompt_still_raises(
+        self, bridge_agent: BridgeAgent, sm: SessionManager, mock_conn: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_bridge.turn_admission import TeardownRacedError, teardown_fence
+
+        bridge_agent.on_connect(mock_conn)
+        session, entered, release, sent = self._resuming(sm, monkeypatch)
+        blocks: list[_PromptBlock] = [TextContentBlock(type="text", text="Hi")]
+
+        prompt = asyncio.ensure_future(bridge_agent.prompt("s1", blocks))
+        await entered.wait()
+        with teardown_fence(session):  # not this connection's cancel
+            pass
+        release.set()
+
+        with pytest.raises(TeardownRacedError):
+            await prompt
+        assert sent == []
+
+
+# ---------------------------------------------------------------------------
 # Cleanup
 # ---------------------------------------------------------------------------
 

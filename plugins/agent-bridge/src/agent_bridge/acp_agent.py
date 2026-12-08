@@ -230,6 +230,9 @@ class BridgeAgent(Agent):
         self._conn: AgentSideConnection | None = None
         self._owned_sessions: set[str] = set()
         self._adopted_sessions: set[str] = set()
+        # Per session, the cancels this connection sent: a prompt whose
+        # admission one of them refused reports ``cancelled``.
+        self._cancels: dict[str, int] = {}
 
     def on_connect(self, conn: Any) -> None:
         """Called by the SDK when the upstream connection is established."""
@@ -323,7 +326,17 @@ class BridgeAgent(Agent):
         cursor = session.event_log.latest_id if session.event_log else 0
 
         # Submit prompt (returns immediately, runs in background)
-        await self._sm.submit_prompt(session_id, text)
+        from .turn_admission import TeardownRacedError
+
+        cancels = self._cancels.get(session_id, 0)
+        try:
+            await self._sm.submit_prompt(session_id, text)
+        except TeardownRacedError:
+            if self._cancels.get(session_id, 0) == cancels:
+                raise
+            # This connection cancelled the turn while it was being admitted
+            # (an implicit resume, say): ACP answers that prompt ``cancelled``.
+            return PromptResponse(stop_reason="cancelled")
 
         # Stream events until turn completes
         stop_reason = await self._forward_events(session, session_id, cursor)
@@ -332,13 +345,18 @@ class BridgeAgent(Agent):
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         session = self._sm.get_session(session_id)
-        if session and session.client:
+        if session:
             from .turn_admission import drop_unsent_turn, teardown_fence
 
-            # Fenced until written, so a turn admitted meanwhile is not cancelled.
+            # Fenced for every session, so an admission still awaiting (an
+            # implicit resume with no client yet) is refused; only the cancel
+            # RPC needs a client. Fenced until written, so a turn admitted
+            # meanwhile is not cancelled.
+            self._cancels[session_id] = self._cancels.get(session_id, 0) + 1
             with teardown_fence(session):
                 drop_unsent_turn(session)
-                await session.client.cancel_prompt(force=True)
+                if (client := session.client) is not None:
+                    await client.cancel_prompt(force=True)
 
     async def list_sessions(
         self,
