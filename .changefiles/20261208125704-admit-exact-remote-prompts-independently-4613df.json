@@ -1,0 +1,9 @@
+{
+  "comment": "Admit exact remote prompts independently of result observation and route qualified sends past an unread caller owner cache.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

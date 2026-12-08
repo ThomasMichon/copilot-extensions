@@ -14,14 +14,18 @@ from agent_bridge.client import BridgeClientError
 
 
 @pytest.mark.parametrize("selection", [[], ["--legacy-selector"]])
+@pytest.mark.parametrize("cold_caller", [False, True])
 def test_qualified_reply_uses_the_peer_owner_from_the_real_parser(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], selection: list[str],
+    cold_caller: bool,
 ) -> None:
     target = "live:host-b:worker-project:workspace-a"
     calls: list[tuple[str, Any]] = []
 
     def resolve(handle: str) -> None:
         calls.append(("lookup", handle))
+        if cold_caller:
+            raise BridgeClientError(503, "owner_source_unavailable")
 
     def send(host: str, handle: str, **options: Any) -> dict[str, Any]:
         calls.append(("submit", (host, handle, options)))
@@ -54,6 +58,23 @@ def test_qualified_reply_uses_the_peer_owner_from_the_real_parser(
     ]
     assert payload["session_id"] == "remote-native" and payload["message_id"] == 41
     assert payload["receipt"]["stage"] == "admitted" and payload["delivered"] is False
+
+
+@pytest.mark.parametrize("status,detail", [(409, "ambiguous_bridge_selector"), (503, "draining")])
+def test_qualified_reply_preserves_other_local_refusals(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: int, detail: str,
+) -> None:
+    def resolve(_handle: str) -> None:
+        raise BridgeClientError(status, detail)
+
+    monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: SimpleNamespace(
+        resolve_live_session=resolve,
+        send_remote_live_message=lambda *_args, **_kwargs: pytest.fail("refusal was bypassed"),
+    ))
+    with pytest.raises(SystemExit) as error:
+        cli.main(["send", "live:host-b:worker-project:workspace-a", "reply"])
+    assert error.value.code != 0
+    assert detail in capsys.readouterr().err
 
 
 def test_explicit_bridge_does_not_silently_select_a_qualified_peer_owner(
@@ -174,7 +195,6 @@ def test_text_send_waits_for_selected_completed_turn_without_printing_previous_t
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     calls = wire(monkeypatch, payloads=[
-        snapshot(2, "previous preflight"),
         snapshot(2, "previous completed turn"),
         snapshot(3, "selected result"),
     ])
@@ -182,16 +202,17 @@ def test_text_send_waits_for_selected_completed_turn_without_printing_previous_t
     output = capsys.readouterr()
     assert "selected result" in output.out and "previous" not in output.out
     assert output.err == ""
-    assert [name for name, _value in calls] == ["resolve", "read", "submit", "read", "read"]
+    assert [name for name, _value in calls] == ["resolve", "submit", "read", "read"]
     reads = [value for name, value in calls if name == "read"]
     assert all(host == "host-b" and value["session_id"] == "managed-a"
                and value["native_session_id"] == "native-a" and value["represented"] is False
                for host, value in reads)
-    assert [value["max_text_chars"] for _host, value in reads] == [256, 6000, 6000]
+    assert [value["max_text_chars"] for _host, value in reads] == [6000, 6000]
 
 
 @pytest.mark.parametrize("fault", [
-    "later-turn", "identity", "connection", "timeout", "partial", "origin", "interrupted",
+    "later-turn", "identity", "connection", "unsupported-provider", "timeout", "partial", "origin",
+    "interrupted",
 ])
 def test_post_admission_observation_never_replays_or_becomes_unknown_admission(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: str,
@@ -202,6 +223,8 @@ def test_post_admission_observation_never_replays_or_becomes_unknown_admission(
         after["identity"]["current_session_id"] = "successor"
     elif fault == "connection":
         after = BridgeClientError(503, "observation unavailable")
+    elif fault == "unsupported-provider":
+        after = BridgeClientError(426, "prior result provider")
     elif fault == "interrupted":
         after = KeyboardInterrupt()
     elif fault == "timeout":
@@ -219,28 +242,16 @@ def test_post_admission_observation_never_replays_or_becomes_unknown_admission(
         after = snapshot(3, "foreign result")
         after["latest_result"] = {"availability": "unsupported_for_target"}
         after["state"] = {"session_status": "idle", "at_rest": True}
-    calls = wire(monkeypatch, payloads=[snapshot(2, "preflight"), after])
+    calls = wire(monkeypatch, payloads=[after])
     cli.main(["send", "workspace-a", "work", "--bridge", "--host", "host-b"])
     output = capsys.readouterr()
     assert "foreign result" not in output.out and "UNKNOWN" not in output.err
-    assert len([item for item in calls if item[0] == "submit"]) == 1
+    assert [name for name, _value in calls] == ["resolve", "submit", "read"]
     if fault == "partial":
         assert "bounded result" in output.out
         assert "partial" in output.err and "truncated" in output.err
     else:
         assert "remains accepted" in output.err and "do not resend" in output.err
-
-
-def test_text_result_preflight_refuses_before_prompt_when_provider_is_unavailable(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    calls = wire(monkeypatch, payloads=[BridgeClientError(426, "prior result provider")])
-    with pytest.raises(SystemExit) as error:
-        cli.main(["send", "workspace-a", "work", "--bridge", "--host", "host-b"])
-    assert error.value.code == 69
-    assert "prior result provider" in capsys.readouterr().err
-    assert [name for name, _value in calls] == ["resolve", "read"]
-
 
 def test_remote_feed_expansion_cannot_be_silently_ignored(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
