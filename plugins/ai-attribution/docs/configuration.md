@@ -76,7 +76,8 @@ The hook starts with safe plugin defaults, then reads:
 4. `<session-start-repo>/.copilot-extensions/ai-attribution/config.conf`, with
    only repo-delegable keys. When that file is absent, the legacy
    `<session-start-repo>/.github/ai-attribution.conf` is read instead and a
-   deprecation diagnostic names the new path. Any entry at the new path,
+   deprecation diagnostic names the new path. The session writer also adds
+   that diagnostic to the session guidance file. Any entry at the new path,
    including a rejected symlink, takes precedence over the legacy file.
 
 Operator values are additive/tightening: accounts and internal hosts

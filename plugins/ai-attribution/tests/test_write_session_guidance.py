@@ -258,6 +258,200 @@ def test_writer_subprocesses_do_not_allocate_windows_consoles(monkeypatch: pytes
     assert [call["creationflags"] for call in calls] == [expected, expected]
 
 
+_LEGACY_CONF_NOTICE = (
+    "deprecated .github/ai-attribution.conf; "
+    "move it to .copilot-extensions/ai-attribution/config.conf"
+)
+_CANONICAL_PROFILE = Path(".copilot-extensions") / "ai-attribution" / "config.json"
+_LEGACY_PROFILE = Path(".github") / "ai-attribution.json"
+
+
+def _isolate_profiles(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
+    monkeypatch.setenv("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", "")
+    monkeypatch.delenv("AI_ATTRIBUTION_FORCE_REFRESH", raising=False)
+    monkeypatch.setattr(sys.modules[writer.load_profile.__module__], "_REPORTED_NOTICES", set())
+
+
+def _write_repo_profile(path: Path, header: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "rules": [{"header": header}]}), encoding="utf-8")
+
+
+def _cache_file(home: Path, repo: Path) -> Path:
+    return cast(Path, writer._cache_dir(home)) / f"{writer._repo_cache_key(str(repo))}.json"
+
+
+def test_only_allowlisted_producer_notices_are_forwarded() -> None:
+    stderr = (
+        f"[ai-attribution] {_LEGACY_CONF_NOTICE}\n"
+        "[ai-attribution] could not safely read config\n"
+        f"[ai-attribution] {_LEGACY_CONF_NOTICE}\n"
+        f"{_LEGACY_CONF_NOTICE}\n"
+    ).encode("utf-8")
+    assert writer._forwarded_notices(stderr) == [_LEGACY_CONF_NOTICE]
+    assert writer._forwarded_notices(None) == []
+
+
+def test_version_three_cache_is_recomputed_after_upgrade(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A version-3 entry watched only the legacy profile, so it must not replay."""
+    calls: list[int] = []
+    monkeypatch.setattr(
+        writer, "_run_contributor", lambda *args: cast(Callable[[int], object], calls.append)(1) or "current policy"
+    )
+    _isolate_profiles(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_repo_profile(repo / _CANONICAL_PROFILE, "AI canonical")
+    cache = _cache_file(tmp_path, repo)
+    cache.parent.mkdir(parents=True)
+    cache.write_text(json.dumps({
+        "version": 3, "computed_at": time_module.time(), "guidance": "stale policy",
+        "profile_guidance": "stale policy\n\nAI legacy", "profile_header": writer._GUIDANCE_HEADER,
+        "profile_probes": [{"path": str(repo / _LEGACY_PROFILE), "sha256": None}],
+    }), encoding="utf-8")
+    assert writer.write_session_guidance({"sessionId": "session-1", "cwd": str(repo)}, home=tmp_path)
+    actual = _target(tmp_path).read_text(encoding="utf-8")
+    assert calls == [1]
+    assert "stale policy" not in actual and "AI legacy" not in actual
+    assert "current policy" in actual and "AI canonical" in actual
+    refreshed = json.loads(cache.read_text(encoding="utf-8"))
+    assert refreshed["version"] == writer._CACHE_FORMAT_VERSION == 4
+    assert "AI canonical" in refreshed["profile_guidance"]
+
+
+def test_native_wrapper_never_replays_version_three_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    if os.name == "nt":
+        shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+        git = shutil.which("git")
+        if not shell or not git:
+            pytest.skip("native shell unavailable")
+        native_path = os.pathsep.join((
+            str(Path(git).parent), str(Path(shell).parent),
+            str(Path(os.environ["SystemRoot"]) / "System32"),
+        ))
+        command = [shell, "-NoProfile", "-File", str(_PLUGIN / "scripts" / "write-session-guidance.ps1")]
+    else:
+        shell, jq, sha = _bash_prereqs()
+        if not (shell and jq and sha):
+            pytest.skip("native shell unavailable")
+        tools = tmp_path / "native-tools"
+        tools.mkdir()
+        for name in ("git", "jq", "sha256sum", "shasum", "cat", "cut", "date",
+                     "awk", "dirname", "wc", "mkdir", "mv", "rm"):
+            executable = shutil.which(name)
+            if executable:
+                (tools / name).symlink_to(executable)
+        native_path = str(tools)
+        command = [shell, str(_PLUGIN / "scripts" / "write-session-guidance.sh")]
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.chdir(repo)
+    _isolate_profiles(monkeypatch, home)
+    monkeypatch.setattr(writer, "_run_contributor", lambda *args: "Required disclosure.")
+    _write_repo_profile(repo / _CANONICAL_PROFILE, "AI canonical")
+    assert writer.write_session_guidance({"sessionId": "seed", "cwd": str(repo)}, home=home)
+    cache = _cache_file(home, repo)
+    seeded = json.loads(cache.read_text(encoding="utf-8"))
+    seeded["profile_guidance"] = "stale legacy signature"
+    env = {**os.environ, "PATH": native_path, "COPILOT_PLUGIN_ROOT": str(_PLUGIN)}
+    results: dict[int, str | None] = {}
+    for version in (4, 3):
+        cache.write_text(json.dumps({**seeded, "version": version}), encoding="utf-8")
+        session = f"version-{version}"
+        result = subprocess.run(
+            command, input=json.dumps({"sessionId": session, "cwd": str(repo)}),
+            text=True, capture_output=True, env=env, check=True, timeout=60,
+        )
+        assert result.stdout == "{}"
+        target = _target(home).parents[3] / session / "instructions" / "ai-attribution" / _target(home).name
+        results[version] = target.read_text(encoding="utf-8") if target.exists() else None
+    # Version 4 proves the fast path serves this cache; version 3 must fall
+    # through to the Python writer, which is unavailable on this PATH.
+    assert "stale legacy signature" in (results[4] or "")
+    assert "stale legacy signature" not in (results[3] or "")
+
+
+@pytest.mark.parametrize("shell_name", ["powershell", "bash"])
+def test_legacy_repo_config_notice_reaches_session_guidance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    shell_name: str,
+) -> None:
+    if shell_name == "bash":
+        shell = shutil.which("bash") if os.name != "nt" else None
+        argv = [str(shell), str(_PLUGIN / "scripts" / "emit-policy.sh")]
+    else:
+        shell = (shutil.which("pwsh") or shutil.which("powershell.exe")) if os.name == "nt" else shutil.which("pwsh")
+        argv = [str(shell), "-NoLogo", "-NoProfile", "-File", str(_PLUGIN / "scripts" / "emit-policy.ps1")]
+    if not shell:
+        pytest.skip("native policy shell unavailable")
+    monkeypatch.setattr(writer, "_contributor_argv", lambda root: argv)
+    home = tmp_path / "home"
+    home.mkdir()
+    _isolate_profiles(monkeypatch, home)
+    monkeypatch.setenv("APPDATA", str(home / "AppData"))
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.chdir(repo)
+    (repo / "docs").mkdir()
+    (repo / "docs" / "CONTRIBUTING.md").write_text("# Contribution guide\n", encoding="utf-8")
+    legacy = repo / ".github" / "ai-attribution.conf"
+    legacy.parent.mkdir()
+    legacy.write_text("contribution_guide=docs/CONTRIBUTING.md\n", encoding="utf-8")
+    line = f"Configuration notice: {_LEGACY_CONF_NOTICE}."
+
+    assert writer.write_session_guidance({"sessionId": "session-1", "cwd": str(repo)}, home=home)
+    actual = _target(home).read_text(encoding="utf-8")
+    assert "`docs/CONTRIBUTING.md`" in actual
+    assert actual.count(line) == 1
+    assert capsys.readouterr().err.splitlines().count(f"[ai-attribution] {_LEGACY_CONF_NOTICE}") == 1
+
+    canonical = repo / ".copilot-extensions" / "ai-attribution" / "config.conf"
+    canonical.parent.mkdir(parents=True)
+    legacy.replace(canonical)
+    monkeypatch.setenv("AI_ATTRIBUTION_FORCE_REFRESH", "1")
+    assert writer.write_session_guidance({"sessionId": "session-2", "cwd": str(repo)}, home=home)
+    moved = (_target(home).parents[3] / "session-2" / "instructions" / "ai-attribution"
+             / _target(home).name).read_text(encoding="utf-8")
+    assert "`docs/CONTRIBUTING.md`" in moved
+    assert "Configuration notice" not in moved
+    assert "deprecated" not in capsys.readouterr().err
+
+
+def test_legacy_repo_profile_notice_is_delivered_and_cached(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(writer, "_run_contributor", lambda *args: "Required disclosure.")
+    _isolate_profiles(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    legacy = repo / _LEGACY_PROFILE
+    _write_repo_profile(legacy, "AI legacy")
+    line = f"Configuration notice: {writer.LEGACY_REPO_PROFILE_NOTICE}."
+
+    assert writer.write_session_guidance({"sessionId": "session-1", "cwd": str(repo)}, home=tmp_path)
+    actual = _target(tmp_path).read_text(encoding="utf-8")
+    assert "AI legacy" in actual and actual.count(line) == 1
+    assert line in json.loads(_cache_file(tmp_path, repo).read_text(encoding="utf-8"))["profile_guidance"]
+    assert capsys.readouterr().err.count("deprecated .github/ai-attribution.json") == 1
+
+    legacy.unlink()
+    _write_repo_profile(repo / _CANONICAL_PROFILE, "AI canonical")
+    assert writer.write_session_guidance({"sessionId": "session-2", "cwd": str(repo)}, home=tmp_path)
+    moved = (_target(tmp_path).parents[3] / "session-2" / "instructions" / "ai-attribution"
+             / _target(tmp_path).name).read_text(encoding="utf-8")
+    assert "AI canonical" in moved and "Configuration notice" not in moved
+
+
 def test_over_budget_content_writes_explicit_status(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(writer, "_run_contributor", lambda *args: "x" * 5000)
     assert writer.write_session_guidance({"sessionId": "session-1"}, home=tmp_path)

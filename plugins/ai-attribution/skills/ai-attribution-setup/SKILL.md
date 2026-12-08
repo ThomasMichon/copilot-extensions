@@ -65,7 +65,7 @@ contribution_guide=CONTRIBUTING.md
 at `.copilot-extensions/ai-attribution/config.conf`. If the repository still
 has the legacy `.github/ai-attribution.conf`, move it to that path; the legacy
 file is read only when the new one is absent and produces a deprecation
-diagnostic.
+notice in the session guidance file.
 
 ## 3. Validate both delivery paths
 

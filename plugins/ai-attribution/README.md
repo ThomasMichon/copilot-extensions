@@ -67,8 +67,9 @@ inference is treated as proof, and uncertainty uses the third-party policy.
 3. Optionally add the target repo's additive
    `.copilot-extensions/ai-attribution/config.conf`, following
    [`examples/repository.ai-attribution.conf`](examples/repository.ai-attribution.conf).
-   The legacy `.github/ai-attribution.conf` location is still read, with a
-   deprecation diagnostic, when the new file is absent.
+   The legacy `.github/ai-attribution.conf` location is still read when the new
+   file is absent. A deprecation notice then appears on stderr and in the
+   session guidance file.
 4. Launch Copilot in a git repository. The pointer loads the exact-session file
    written by the hook; invoke **`ai-attribution`** for the detailed workflow
    before publication.

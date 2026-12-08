@@ -160,6 +160,9 @@ def validate(value: object) -> Profile:
 
 REPO_PROFILE = Path(".copilot-extensions") / "ai-attribution" / "config.json"
 LEGACY_REPO_PROFILE = Path(".github") / "ai-attribution.json"
+LEGACY_REPO_PROFILE_NOTICE = (
+    f"deprecated {LEGACY_REPO_PROFILE.as_posix()}; move it to {REPO_PROFILE.as_posix()}"
+)
 _REPORTED_NOTICES: set[str] = set()
 
 
@@ -207,10 +210,7 @@ def profile_paths(
         if watched is not None and alternate is not None:
             watched.append(alternate)
         if legacy and notices is not None:
-            notices.append(
-                f"deprecated {LEGACY_REPO_PROFILE.as_posix()}; "
-                f"move it to {REPO_PROFILE.as_posix()}"
-            )
+            notices.append(LEGACY_REPO_PROFILE_NOTICE)
     for raw in directories:
         if not raw.strip():
             continue
