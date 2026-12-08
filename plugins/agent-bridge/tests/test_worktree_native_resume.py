@@ -1292,7 +1292,8 @@ def _dead_local_host(
         is_running=connected, pid=123, mark_host_child_exited=Mock(),
     )
     session.client = cast(Any, client)
-    record = SimpleNamespace(boundary="local")
+    # A Host record always names its session; the reap logs it.
+    record = SimpleNamespace(boundary="local", session_id=session.session_id)
     boundary.manager._host_index = SimpleNamespace(get=lambda _sid: record, admit=lambda _sid: record)
     monkeypatch.setattr(boundary.manager, "_rec_host_alive", lambda _rec: True)
     monkeypatch.setattr(boundary.manager, "_rec_child_alive", lambda _rec: False)

@@ -52,7 +52,10 @@ def req(**changes: Any) -> AcquisitionRequest:
 
 
 @pytest.fixture
-def rig(tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
+def rig(
+    tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, hosted_acp_open: Any,
+) -> SimpleNamespace:
     monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
     owner_command = acquisition_authority.worktree_command
     head: dict[str, str | None] = {"id": None}
@@ -131,7 +134,7 @@ def rig(tmp_db: Any, session_manager: Any, mock_acp_client: Any, monkeypatch: py
     monkeypatch.setattr(acquisition_runtime, "local_pid_alive", lambda _pid: False)
 
     async def host_connect(self: Any, target: Any, **kwargs: Any) -> Any:
-        return mock_acp_client, mock_acp_client.acp_session_id
+        return await hosted_acp_open(mock_acp_client, kwargs)
 
     monkeypatch.setattr(SessionManager, "_connect_via_session_host", host_connect)
     monkeypatch.setattr(core, "AcpClient", lambda **kw: mock_acp_client)
@@ -506,7 +509,7 @@ async def test_required_handoff_retries_registration_on_original_native(
         monkeypatch.setattr(recovered, "start_session", start)
         monkeypatch.setattr(recovered, "submit_prompt", seed)
 
-    async def reattach_host(session: Any) -> Any:
+    async def reattach_host(session: Any, **_kwargs: Any) -> Any:
         session.client = rig.client
         session.status = SessionStatus.IDLE
         return True
@@ -568,7 +571,7 @@ async def test_required_registration_failure_detaches_before_normal_send(
         await rig.manager.stop_session(session.session_id, force=True)
         detach.reset_mock()
 
-        async def reattach_host(holder: Any) -> Any:
+        async def reattach_host(holder: Any, **_kwargs: Any) -> Any:
             holder.client = rig.client
             holder.status = SessionStatus.IDLE
             return True
@@ -721,6 +724,39 @@ async def test_required_handoff_retains_unknown_effect_without_replacement(
             await rig.manager.handoff_session(predecessor.session_id, **options)
     assert start.await_count == 1 and seed.await_count == 1
     assert len(rig.manager.list_sessions()) == 2
+
+
+@pytest.mark.asyncio
+async def test_required_handoff_keeps_an_unconfirmed_predecessor_stop_pending(
+    writer_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import worktree_lineage
+    from agent_bridge.pending_stop import StopUnconfirmedError
+
+    rig, request = writer_rig.rig, writer_rig.request
+    first = await rig.runtime.acquire(request)
+    predecessor = rig.manager.get_session(first.session_id)
+    predecessor.status = SessionStatus.IDLE
+    rig.client.acp_session_id = "native-successor"
+    reachable = [False]
+
+    async def stop(session_id: Any, **_kwargs: Any) -> None:
+        if not reachable[0]:
+            raise StopUnconfirmedError(session_id, "its Session Host did not answer")
+        rig.manager.get_session(session_id).status = SessionStatus.STOPPED
+
+    monkeypatch.setattr(rig.manager, "submit_prompt", AsyncMock(return_value=0))
+    monkeypatch.setattr(rig.manager, "stop_session", AsyncMock(side_effect=stop))
+    for name in ("link_succession", "note_handoff", "session_role", "history_digest"):
+        monkeypatch.setattr(worktree_lineage, name, lambda *a, **k: None)
+    options = {"reason": "fixture", "seed_text": "Original continuation"}
+    with pytest.raises(AcquisitionRefused, match="retirement is unconfirmed") as refused:
+        await rig.manager.handoff_session(predecessor.session_id, **options)
+    assert refused.value.code == "handoff_pending"
+    reachable[0] = True
+    successor = await rig.manager.handoff_session(predecessor.session_id, **options)
+    assert successor.acp_session_id == "native-successor"
+    assert predecessor.status == SessionStatus.STOPPED
 
 
 @pytest.mark.asyncio

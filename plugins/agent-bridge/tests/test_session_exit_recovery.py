@@ -48,7 +48,7 @@ async def test_keyed_send_waits_for_old_client_exit_settlement(
         assert captured == rec
         assert session.client is old
 
-    async def reattach(retained: Any) -> bool:
+    async def reattach(retained: Any, **_kwargs: Any) -> bool:
         assert retained is session
         assert old.shutdown.await_count == 1
         assert retained.client is None

@@ -892,3 +892,20 @@ def test_cli_status_request_scoped_form_has_token_without_empty_tool_flag(
     output = capsys.readouterr().out
     assert "--request-id live-one`" in output and "--request-id live-two`" in output
     assert "--tool-call-id" not in output
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_after_a_pinned_remote_resume_decision_keeps_it_stopped(
+    remote_manager: RemoteRig,
+) -> None:
+    from agent_bridge.turn_admission import TeardownRacedError, admission_epoch, resume_epoch
+
+    manager, calls = remote_manager
+    session = await connect_remote_session(manager, "example", cwd="/remote/workspace")
+    await manager.stop_session(session.session_id)
+    decided = admission_epoch(session)  # a background resume decides here...
+    # ...and a detach lands before it takes the lifecycle lock
+    await manager.stop_session(session.session_id, allow_background_recovery=True)
+    with resume_epoch(session, decided), pytest.raises(TeardownRacedError):
+        await manager.resume_session(session.session_id)
+    assert calls == ["connect", "new"] and session.status == SessionStatus.STOPPED

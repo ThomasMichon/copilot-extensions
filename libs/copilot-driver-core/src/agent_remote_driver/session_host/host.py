@@ -187,6 +187,16 @@ class SessionHost:
         # or drops them, and any unparseable/unknown frame leaves the state
         # unchanged (fail-safe: uncertainty biases toward "in a turn" -> hold).
         self._inflight_prompt_ids: set[object] = set()
+        # Per-direction NDJSON carry: the bridge relays client->agent bytes in
+        # bounded chunks that can split one JSON-RPC line, so a partial tail is
+        # held until its newline (mirroring the child's own line framing).
+        self._observe_carry: dict[bool, list[bytes]] = {True: [], False: []}
+        self._observe_carry_bytes: dict[bool, int] = {True: 0, False: 0}
+        self._observe_discarding: dict[bool, bool] = {True: False, False: False}
+        # Latched False once a line could not be classified because it exceeded
+        # the framing bound; a prompt may then be unaccounted for, so the turn
+        # is held as in flight and inspections report idle evidence unreliable.
+        self._turn_tracking_reliable = True
         self._self_reap_task: asyncio.Task[None] | None = None
 
     # -- introspection (tests / diagnostics) -------------------------------
@@ -394,6 +404,7 @@ class SessionHost:
             "host_pid": os.getpid(), "host_generation": self._inspection_generation,
             "child_pid": self._child.pid or 0, "child_alive": self.child_alive,
             "turn_in_flight": self._turn_in_flight,
+            "turn_tracking_reliable": self._turn_tracking_reliable,
             "max_seq": self._max_seq, "frontend_ack": self._ack_cursor,
             "last_child_frame_age_s": (
                 max(0.0, time.monotonic() - self._last_child_frame_at)
@@ -555,47 +566,94 @@ class SessionHost:
 
     @property
     def _turn_in_flight(self) -> bool:
-        """True while at least one ``session/prompt`` request is unanswered."""
-        return bool(self._inflight_prompt_ids)
+        """True while a ``session/prompt`` request is unanswered, or while turn
+        tracking is unreliable (fail-safe: an unaccounted prompt holds)."""
+        return bool(self._inflight_prompt_ids) or not self._turn_tracking_reliable
 
     def _observe_frame(self, raw: bytes, *, to_child: bool) -> bool:
-        """Best-effort, tolerant peek at one relayed ACP frame to track whether a
-        ``session/prompt`` turn is in flight. Returns True iff this frame closed
+        """Best-effort, tolerant peek at relayed ACP bytes to track whether a
+        ``session/prompt`` turn is in flight. Returns True iff these bytes closed
         the last outstanding turn (a boundary was just reached).
+
+        Bytes are reassembled into newline-delimited lines per direction, so a
+        frame split across relay chunks is classified once complete. A line
+        longer than the framing bound cannot be classified; tracking is then
+        latched unreliable and the turn held (never inferred idle).
 
         Future-compatible by construction: it keys only off JSON-RPC structural
         invariants (a request carries ``method`` + ``id``; a response carries
         ``id`` + ``result``/``error`` and no ``method``) plus the stable
-        ``session/prompt`` method name, and silently ignores anything it cannot
-        classify -- notifications, unknown methods, batch arrays, partial or
-        non-JSON bytes. It never raises and never mutates the frame; the caller
-        relays the bytes verbatim regardless.
+        ``session/prompt`` method name, and silently ignores complete lines it
+        cannot classify -- notifications, unknown methods, batch arrays or
+        non-JSON. It never raises and never mutates the frame; the caller relays
+        the bytes verbatim regardless.
         """
-        was_in_turn = bool(self._inflight_prompt_ids)
-        for chunk in raw.split(b"\n"):
-            chunk = chunk.strip()
-            if not chunk:
+        was_in_turn = self._turn_in_flight
+        carry = self._observe_carry[to_child]
+        start = 0
+        while True:
+            end = raw.find(b"\n", start)
+            if end < 0:
+                break
+            piece = raw[start:end]
+            start = end + 1
+            if self._observe_discarding[to_child]:
+                self._observe_discarding[to_child] = False
                 continue
+            size = self._observe_carry_bytes[to_child] + len(piece)
+            if carry:
+                carry.append(piece)
+                piece = b"".join(carry) if size <= proto.MAX_MESSAGE_BYTES else b""
+                carry.clear()
+                self._observe_carry_bytes[to_child] = 0
+            if size > proto.MAX_MESSAGE_BYTES:
+                self._lose_turn_tracking()
+                continue
+            self._observe_line(piece, to_child=to_child)
+        tail = raw[start:]
+        if tail and not self._observe_discarding[to_child]:
+            size = self._observe_carry_bytes[to_child] + len(tail)
+            if size > proto.MAX_MESSAGE_BYTES:
+                carry.clear()
+                self._observe_carry_bytes[to_child] = 0
+                self._observe_discarding[to_child] = True
+                self._lose_turn_tracking()
+            else:
+                carry.append(tail)
+                self._observe_carry_bytes[to_child] = size
+        return was_in_turn and not self._turn_in_flight
+
+    def _lose_turn_tracking(self) -> None:
+        if self._turn_tracking_reliable:
+            log.warning("ACP line exceeds the turn-tracking bound; holding turn state")
+        self._turn_tracking_reliable = False
+
+    def _observe_line(self, line: bytes, *, to_child: bool) -> None:
+        line = line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except (ValueError, TypeError, RecursionError):
+            return
+        if not isinstance(msg, dict):
+            return
+        mid = msg.get("id")
+        if mid is None:
+            return
+        if to_child:
+            # client -> agent: a prompt REQUEST opens a turn.
+            if msg.get("method") == self._PROMPT_METHOD:
+                try:
+                    self._inflight_prompt_ids.add(mid)
+                except TypeError:
+                    pass  # unhashable id -- ignore (fail-safe)
+        elif "method" not in msg and ("result" in msg or "error" in msg):
+            # agent -> client: a RESPONSE to a tracked prompt closes it.
             try:
-                msg = json.loads(chunk)
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(msg, dict):
-                continue
-            mid = msg.get("id")
-            if mid is None:
-                continue
-            if to_child:
-                # client -> agent: a prompt REQUEST opens a turn.
-                if msg.get("method") == self._PROMPT_METHOD:
-                    try:
-                        self._inflight_prompt_ids.add(mid)
-                    except TypeError:
-                        pass  # unhashable id -- ignore (fail-safe)
-            elif "method" not in msg and ("result" in msg or "error" in msg):
-                # agent -> client: a RESPONSE to a tracked prompt closes it.
                 self._inflight_prompt_ids.discard(mid)
-        return was_in_turn and not self._inflight_prompt_ids
+            except TypeError:
+                pass
 
     async def _terminate_child(self) -> None:
         """Explicit, sanctioned reap (goal 1's only allowed termination path)."""

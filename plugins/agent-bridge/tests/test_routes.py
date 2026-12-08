@@ -644,6 +644,18 @@ class TestSessionRoutes:
         assert resp.json()["status"] == "idle"
         mock_client.cancel_prompt.assert_not_called()
 
+    def test_interrupt_of_an_unattached_host_turn_is_a_conflict(
+        self, client: Any, app: Any,
+    ) -> None:
+        from agent_bridge.pending_stop import StopUnconfirmedError
+
+        refused = StopUnconfirmedError("s1", "not attached", operation="interrupt")
+        mgr = app.state.session_manager
+        with patch.object(mgr, "interrupt_turn", AsyncMock(side_effect=refused)):
+            resp = client.post("/api/v1/sessions/s1/interrupt")
+        assert resp.status_code == 409
+        assert resp.json()["detail"].startswith("interrupt_unconfirmed: s1: ")
+
     def test_ask_user_nonexistent(self, client: Any) -> None:
         resp = client.post(
             "/api/v1/sessions/nonexistent/ask-user",

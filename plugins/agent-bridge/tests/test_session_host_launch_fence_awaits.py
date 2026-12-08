@@ -541,7 +541,7 @@ class _SweepWork:
         )
         monkeypatch.setattr(
             "agent_bridge.session_host_launch_fence._kill_pinned",
-            counted("kill", lambda _pins: True),
+            counted("kill", lambda _pins, _group=None: True),
         )
         monkeypatch.setattr(index, "fenced_launch", counted("fence", index.fenced_launch))
         monkeypatch.setattr(index, "_load_or_raise", counted("read", index._load_or_raise))
@@ -1373,7 +1373,7 @@ async def test_a_reap_retains_the_session_keyed_bridge_lock(
     old = replace(_record(boundary="local"), extra={"child_process_start": "tok-11"})
     session_manager._host_index.register(old)
 
-    def kill_pinned(_pins: object) -> bool:
+    def kill_pinned(_pins: object, _group: object = None) -> bool:
         if lock_during_kill is not None:
             lock.write_text(json.dumps(lock_during_kill))
         return True
@@ -1416,7 +1416,8 @@ async def test_only_an_identity_proven_exit_retires_the_launch(
     A refused kill (a failed ``taskkill``, ``EPERM``) leaves the pinned
     process alive with its token; a process whose identity cannot be read is
     not signalled. Neither is assumed gone where procfs is absent, so the
-    retiring record stays as the cleanup obligation.
+    retiring record stays as the cleanup obligation. The Host leads the
+    group both run in (4845486989), which is signalled by the same pin.
     """
     session, old, _fire, calls = _setup(
         session_manager, monkeypatch, "superseded", "local", target=_local(),
@@ -1430,7 +1431,21 @@ async def test_only_an_identity_proven_exit_retires_the_launch(
         if kill_works:
             alive[pid] = False
 
+    def killpg(pgid: int, sig: int) -> None:
+        assert pgid == 10
+        if sig == 0:
+            if not any(alive.values()):
+                raise ProcessLookupError
+            return
+        calls.calls.append("killpg")
+        if kill_works:
+            alive.update(dict.fromkeys(alive, False))
+
     monkeypatch.setattr("agent_remote_driver.session_host.osutil.kill_pid", kill_pid)
+    monkeypatch.setattr(os, "killpg", killpg, raising=False)
+    monkeypatch.setattr(
+        "agent_bridge.hosted_transport_launch._reap_original_host", lambda *_a: None,
+    )
     monkeypatch.setattr("zdd.diagnostics._pid_alive", lambda pid: alive.get(pid, False))
     monkeypatch.setattr(
         "zdd.diagnostics.process_start_time",
@@ -1450,7 +1465,7 @@ async def test_only_an_identity_proven_exit_retires_the_launch(
                 await session_manager._reap_launch(pinned, "test")
             assert (raised.value.reason, raised.value.signalled) == ("exit", True)
     stored = HostIndex(session_manager._host_index._path).get("s1")
-    assert ("kill_pid" in calls.calls) is observable
+    assert ({"kill_pid", "killpg"} & set(calls.calls) != set()) is observable
     if retired:
         assert stored is None
     else:
@@ -1501,7 +1516,7 @@ async def test_the_exit_wait_leaves_the_event_loop_free(
     loop_ran = threading.Event()
     held: list[bool] = []
 
-    def kill_pinned(_pins: object) -> bool:
+    def kill_pinned(_pins: object, _group: object = None) -> bool:
         held.append(session._lifecycle_lock.locked())
         return loop_ran.wait(timeout=2)
 
@@ -1532,7 +1547,7 @@ async def test_a_cancelled_reap_holds_the_launch_lock_until_its_worker_finishes(
     )
     entered, proceed = threading.Event(), threading.Event()
 
-    def kill_pinned(_pins: object) -> bool:
+    def kill_pinned(_pins: object, _group: object = None) -> bool:
         entered.set()
         return proceed.wait(timeout=5)
 
@@ -1568,7 +1583,7 @@ async def test_a_shutdown_cancelling_every_task_still_waits_for_the_reap_worker(
     )
     entered, proceed = threading.Event(), threading.Event()
 
-    def kill_pinned(_pins: object) -> bool:
+    def kill_pinned(_pins: object, _group: object = None) -> bool:
         entered.set()
         return proceed.wait(timeout=5)
 
@@ -1690,7 +1705,7 @@ async def test_unconfirmed_exit_keeps_the_retiring_record(
         session_manager, monkeypatch, "superseded", "local", target=_local(),
     )
     monkeypatch.setattr(
-        "agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins: False,
+        "agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins, _group=None: False,
     )
     with pytest.raises(LaunchFencePendingError) as raised:
         async with launch_lock_scope(session):
@@ -1720,7 +1735,7 @@ async def test_resume_finishes_a_retirement_instead_of_reattaching(
     monkeypatch.setattr(manager, "_reattach_one", reattach)
     if not exits:
         monkeypatch.setattr(
-            "agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins: False,
+            "agent_bridge.session_host_launch_fence._kill_pinned", lambda *_a: False,
         )
     async with launch_lock_scope(session):
         if exits:
@@ -1899,7 +1914,7 @@ async def test_resume_admits_the_stored_launch_before_any_respawn(
     else:
         manager._host_index.register(replace(old, extra={**old.extra, "retiring": True}))
         monkeypatch.setattr(
-            "agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins: False,
+            "agent_bridge.session_host_launch_fence._kill_pinned", lambda *_a: False,
         )
     if path == "no-acp":
         session.acp_session_id = None
@@ -1979,7 +1994,7 @@ async def test_a_local_recovery_hold_clears_with_its_successful_retirement(
     assert "s1" in manager._remote_recovery_inconclusive
     session = manager._sessions["s1"]
     session.target = target  # the startup merge refreshed the stored placeholder cwd
-    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", lambda _pins: True)
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._kill_pinned", lambda *_a: True)
     async with launch_lock_scope(session):
         await manager._reap_launch(manager._host_index.get("s1"), "retry")
     assert HostIndex(manager._host_index._path).get("s1") is None

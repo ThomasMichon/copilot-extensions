@@ -1,0 +1,9 @@
+{
+  "comment": "Start unelevated local provider command sessions under a local Session Host, so a bridge restart, drain or cutover detaches and reattaches them; refuse command targets that run an SSH client (ssh/scp/sftp, gh codespace ssh, agent-codespaces ssh outside a recognized CodeSpace launch) and admin elevation of CodeSpace agents.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

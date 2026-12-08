@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncio
+import contextlib
 import os
 import time
 
@@ -62,6 +65,25 @@ def _isolate_runtime_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     runtime = tmp_path / "agent-bridge-runtime"
     runtime.mkdir(exist_ok=True)
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(runtime))
+
+
+@pytest.fixture
+def real_process_table() -> None:
+    """Opt a test out of :func:`_no_real_process_tree`."""
+
+
+@pytest.fixture(autouse=True)
+def _no_real_process_tree(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep pinned-group teardown off the real process table.
+
+    Tests fake the group's leader identity with arbitrary pids, which can
+    name real processes here; scanning their real descendants would signal
+    them. Tests that spawn their own tree request ``real_process_table``.
+    """
+    if "real_process_table" not in request.fixturenames:
+        monkeypatch.setattr("agent_bridge.procgroup._process_table", lambda: {})
 
 
 @pytest.fixture
@@ -132,6 +154,88 @@ def mock_acp_client() -> MagicMock:
     client.has_active_background_tasks = False
     client.active_background_tasks = []
     return client
+
+
+@pytest.fixture
+def hosted_acp_open() -> Callable[[Any, dict[str, Any]], Awaitable[tuple[Any, str]]]:
+    """Emulate the native session open a real Session Host connect performs.
+
+    An owned launch (``_connect_owned_host``: a same-machine command start)
+    runs under a Session Host whose connect loads or creates the native
+    session itself. A test that replaces
+    ``_connect_via_session_host`` with a fake returning ``(client, sid)`` calls
+    this so the mock client still sees that load or new. A direct local start
+    connect (no ``suppress_replay`` option) keeps the fake's plain result.
+    """
+
+    async def open_session(client: Any, kwargs: dict[str, Any]) -> tuple[Any, str]:
+        if "suppress_replay" not in kwargs:
+            return client, client.acp_session_id
+        cwd = kwargs.get("session_cwd")
+        mcp_servers = kwargs.get("mcp_servers")
+        load_id = kwargs.get("load_session_id")
+        if load_id:
+            replay = {} if kwargs.get("suppress_replay", True) else {"suppress_replay": False}
+            await client.load_session(
+                cwd=cwd, session_id=load_id, mcp_servers=mcp_servers, **replay,
+            )
+            return client, load_id
+        return client, await client.new_session(cwd=cwd, mcp_servers=mcp_servers)
+
+    return open_session
+
+
+class IndexLockHolder:
+    """Holds a HostIndex's own cross-process lock until the event loop serves another coroutine.
+
+    The lock is released only after an unrelated coroutine has ticked
+    ``ticks`` times. An index transaction that waits for the lock in a worker
+    thread commits right after; one that waits on the event loop starves that
+    coroutine, so the lock is never released and its wait times out.
+    """
+
+    def __init__(self, index: Any, ticks: int) -> None:
+        self.ticks = 0
+        self._target = ticks
+        self._held = index._locked_index()
+        self._task: asyncio.Task[None] | None = None
+
+    async def __aenter__(self) -> IndexLockHolder:
+        self._held.__enter__()
+        self._task = asyncio.create_task(self._release_after_ticks())
+        return self
+
+    async def _release_after_ticks(self) -> None:
+        try:
+            while self.ticks < self._target:
+                await asyncio.sleep(0.02)
+                self.ticks += 1
+        finally:
+            self._held.__exit__(None, None, None)
+
+    @property
+    def released(self) -> bool:
+        return self._task is not None and self._task.done()
+
+    async def __aexit__(self, *_exc: object) -> None:
+        assert self._task is not None
+        self._task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._task
+
+
+@pytest.fixture
+def contended_host_index(monkeypatch: pytest.MonkeyPatch) -> Callable[..., IndexLockHolder]:
+    """``hold(index, ticks=5)``: hold ``index``'s lock until the loop has run ``ticks`` times."""
+    from agent_bridge.session_host.host_index import HostIndex
+
+    # An on-loop wait fails in two seconds instead of the production five.
+    monkeypatch.setattr(HostIndex, "_LOCK_TIMEOUT_S", 2.0)
+
+    def hold(index: Any, ticks: int = 5) -> IndexLockHolder:
+        return IndexLockHolder(index, ticks)
+
+    return hold
 
 
 @pytest.fixture

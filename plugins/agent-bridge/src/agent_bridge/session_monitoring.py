@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from .pending_stop import is_pending, retry_pending_stops
 from .session_host_launch_fence import LaunchFencePendingError
 from .session_manager import SessionBusyError, log
 from .session_status import SessionStatus
@@ -102,6 +103,7 @@ class _SessionMonitoringMixin:
                 recovered += 1
         if recovered:
             log.info("Recovered %d disconnected host-backed session(s)", recovered)
+        await retry_pending_stops(self)
         return recovered
 
     async def reconcile_wedged_running(self, now: float | None = None) -> int:
@@ -147,6 +149,8 @@ class _SessionMonitoringMixin:
         for sid, session in list(self._sessions.items()):
             if session.status != SessionStatus.RUNNING:
                 continue
+            if self._host_index is not None and is_pending(self._host_index.get(sid)):
+                continue  # an unconfirmed stop owns it; never resync over it
             liveness = session.liveness_state(now)
             if liveness not in ("stalled", "disconnected"):
                 continue

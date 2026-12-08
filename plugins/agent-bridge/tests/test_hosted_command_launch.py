@@ -1,8 +1,10 @@
-"""Command transports prepared for, and connected through, a local Session Host.
+"""Same-machine command agents prepared for, and connected through, a local Session Host.
 
-A command target's prepared process becomes a local Session Host's child, so a
-bridge restart detaches it like any hosted session. Start and resume do not
-route here yet; these tests drive the hosted connector directly.
+An unelevated local provider command's prepared process becomes a local
+Session Host's child, so a bridge restart detaches it like any hosted session.
+Every other shape (SSH, an SSH client command, a far-side venue, an
+agent-containers member, an elevated agent) is refused here. Routing at
+session start is covered in ``test_hosted_session_routing``.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from agent_bridge import hosted_transport_prepare
 from agent_bridge.hosted_transport_prepare import (
     HostedLaunch,
     child_exit_handler,
+    hostable_locally,
     prepare_hosted_launch,
 )
 from agent_bridge.transport import SpawnTarget
@@ -55,20 +58,18 @@ def _split_unset(env: dict[str, str] | None) -> tuple[dict[str, str], list[str]]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("elevated", "boundary"), [(False, "command"), (True, "elevated")])
 async def test_command_target_prepares_its_spawn_command_child(
-    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, elevated: bool, boundary: str,
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    argv = ["sudo", "-A", "copilot", "--acp"] if elevated else ["provider", "exec", "--stdio"]
-    env = {"SUDO_ASKPASS": "/askpass"} if elevated else {"PROVIDER": "1"}
+    argv, env = ["provider", "exec", "--stdio"], {"PROVIDER": "1"}
     prepared = AsyncMock(return_value=(argv, env))
     monkeypatch.setattr("agent_bridge.transport.prepare_command_launch", prepared)
     monkeypatch.setattr("agent_bridge.transport.spawn_raw", AsyncMock(side_effect=AssertionError))
-    target = SpawnTarget(type="command", spawn_command=list(argv), elevated=elevated)
+    target = SpawnTarget(type="command", spawn_command=list(argv))
 
     launch = await prepare_hosted_launch(target)
 
-    assert (launch.argv, launch.boundary, launch.policy_checked) == (argv, boundary, True)
+    assert (launch.argv, launch.boundary, launch.policy_checked) == (argv, "command", True)
     # The prepared environment is complete: every other ambient name is unset.
     assert _split_unset(launch.env) == (env, sorted(n for n in os.environ if n not in env))
     # The child starts where a directly owned child did: the bridge's directory.
@@ -93,28 +94,71 @@ async def test_command_launch_unsets_the_bridge_virtualenv_in_the_child(
     assert admitted == [target]
 
 
+_RELAY_COMMAND = [sys.executable, "-m", "agent_bridge", "acp-connect",
+                  "ws://127.0.0.1:50000/acp/worker", "--stdio"]
+
+
 @pytest.mark.asyncio
-async def test_elevated_relay_token_stays_off_the_hosted_command_line(
-    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("argv", [["sudo", "-A", "copilot", "--acp"], _RELAY_COMMAND],
+                         ids=["sudo-wrapped", "elevated-relay"])
+async def test_elevated_agent_is_never_hosted_under_an_unelevated_host(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
 ) -> None:
-    from agent_bridge import elevated
-    from agent_bridge.acp_connect import ACP_CONNECT_TOKEN_ENV
+    """An unelevated Host cannot own or stop a root child tree."""
+    prepared = AsyncMock(side_effect=AssertionError)
+    monkeypatch.setattr("agent_bridge.transport.prepare_command_launch", prepared)
+    target = SpawnTarget(type="command", spawn_command=list(argv), elevated=True)
 
-    secret = "relay-secret-7f3a"
-    monkeypatch.setattr(elevated, "is_process_elevated", lambda: False)
-    monkeypatch.setattr(elevated, "ensure_running", lambda **_: secret)
-    monkeypatch.setattr(elevated, "discovered_port", lambda **_: 59051)
-    persisted = [sys.executable, "-m", "agent_bridge", "acp-connect",
-                 "ws://127.0.0.1:50000/acp/worker", "--token", "stale-token", "--stdio"]
-    target = SpawnTarget(type="command", spawn_command=persisted, elevated=True)
+    assert not hostable_locally(target)
+    with pytest.raises(RuntimeError, match="elevated Session Host"):
+        await prepare_hosted_launch(target)
+    prepared.assert_not_awaited()
+    assert admitted == []
 
-    with caplog.at_level(logging.DEBUG, logger="agent-bridge"):
-        launch = await prepare_hosted_launch(target)
 
-    assert launch.argv[-3:] == ["acp-connect", "ws://127.0.0.1:59051/acp/worker", "--stdio"]
-    assert not any(secret in arg or "stale-token" in arg for arg in launch.argv)
-    assert launch.env[ACP_CONNECT_TOKEN_ENV] == secret
-    assert secret not in caplog.text
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv", [
+    ["sudo", "-A", "provider", "--acp"],
+    ["env", "X=1", "doas", "provider"],
+    [r"C:\Tools\gsudo.exe", "provider"],
+    ["runas", "/user:Administrator", "provider"],
+    ["env", "-P", "/usr/bin", "sudo", "-A", "provider"],
+], ids=["sudo", "env-doas", "gsudo", "runas", "env-P-sudo"])
+async def test_an_elevation_wrapper_command_is_never_hosted_unelevated(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
+) -> None:
+    """A static ``sudo -A`` command is elevated even when the target is not marked so."""
+    prepared = AsyncMock(side_effect=AssertionError)
+    monkeypatch.setattr("agent_bridge.transport.prepare_command_launch", prepared)
+    target = SpawnTarget(type="command", spawn_command=list(argv))
+
+    assert not target.elevated
+    assert not hostable_locally(target)
+    with pytest.raises(RuntimeError, match="elevation wrapper"):
+        await prepare_hosted_launch(target)
+    prepared.assert_not_awaited()
+    assert admitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv", [
+    ["env", "-S", "ssh mesh-host"],
+    ["env", "--split-string=sudo -A provider"],
+    ["env", "-Z", "sudo", "-A", "provider"],
+    ["sudo", "--frobnicate", "provider"],
+], ids=["short", "long", "unknown-env-option", "unknown-sudo-option"])
+async def test_an_uninspectable_command_fails_loud(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.transport.prepare_command_launch", AsyncMock(side_effect=AssertionError),
+    )
+    target = SpawnTarget(type="command", spawn_command=list(argv))
+    # Routed to the hosted path so that the refusal is loud, not a bridge-owned child.
+    assert hostable_locally(target)
+    with pytest.raises(RuntimeError, match="cannot be inspected"):
+        await prepare_hosted_launch(target)
+    assert admitted == []
 
 
 @pytest.mark.asyncio
@@ -127,7 +171,7 @@ async def test_unknown_target_shape_fails_loud(admitted: list[SpawnTarget]) -> N
 
 
 @pytest.mark.asyncio
-async def test_ssh_target_is_refused_until_its_hosted_plan_lands(
+async def test_ssh_target_is_refused_under_a_local_host(
     admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_bridge.connect import ConnectError, ConnectStage, ConnectTracker
@@ -141,7 +185,7 @@ async def test_ssh_target_is_refused_until_its_hosted_plan_lands(
         await prepare_hosted_launch(SpawnTarget(type="ssh", host="mesh-host"), tracker=tracker)
 
     assert ei.value.stage is ConnectStage.SSH_TO_TARGET and ei.value.retryable is False
-    assert "mesh-host" in str(ei.value)
+    assert "mesh-host" in str(ei.value) and "target machine" in str(ei.value)
     assert any(d["status"] == "failed" and d["retryable"] is False for d in events)
     assert admitted == []
 
@@ -161,9 +205,91 @@ async def test_far_side_venue_transport_is_never_hosted_locally(
     monkeypatch.setattr(
         "agent_bridge.transport.prepare_command_launch", AsyncMock(side_effect=AssertionError),
     )
+    assert not hostable_locally(target)
     with pytest.raises(RuntimeError, match="far-side Session Host"):
         await prepare_hosted_launch(target)
     assert admitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [
+    SpawnTarget(type="command", spawn_command=["member", "exec"], container={}),
+    SpawnTarget(type="command", spawn_command=["member", "exec"],
+                venue={"kind": "container", "provider": "agent-containers"}),
+], ids=["container-metadata", "venue-provider"])
+async def test_agent_containers_member_is_never_hosted_locally(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, target: SpawnTarget,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.transport.prepare_command_launch", AsyncMock(side_effect=AssertionError),
+    )
+    assert not hostable_locally(target)
+    with pytest.raises(RuntimeError, match="agent-containers member"):
+        await prepare_hosted_launch(target)
+    assert admitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv", [
+    ["ssh", "mesh-host", "copilot", "--acp"],
+    ["env", "A=1", "sudo", "-A", "/usr/bin/ssh", "mesh-host"],
+    ["gh", "codespace", "ssh", "-c", "unregistered"],
+])
+async def test_ssh_client_command_is_refused_under_a_local_host(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
+) -> None:
+    """A persisted command target that runs an SSH client fails loud, never hosted."""
+    monkeypatch.setattr(
+        "agent_bridge.transport.prepare_command_launch", AsyncMock(side_effect=AssertionError),
+    )
+    target = SpawnTarget(type="command", spawn_command=list(argv))
+    # Routed to the hosted path so that the refusal is loud, not a bridge-owned child.
+    assert hostable_locally(target)
+    with pytest.raises(RuntimeError, match="runs an SSH client"):
+        await prepare_hosted_launch(target)
+    assert admitted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv", [
+    ["agent-codespaces", "--verbose", "ssh", "--stdio", "cs-1", "--remote-cmd=copilot --acp"],
+    ["agent-codespaces", "-v", "ssh", "cs-1"],
+    ["agent-codespaces", "--config=x", "ssh", "cs-1"],
+    ["env", "X=1", "agent-codespaces", "--verbose", "ssh", "cs-1"],
+    ["sudo", "-A", "gh", "cs", "ssh", "-c", "cs-1"],
+    ["gh", "--repo", "owner/repo", "codespace", "ssh", "-c", "cs-1"],
+    ["agent-codespaces", "list"],
+    ["python", "-m", "agent_codespaces", "-v", "exec", "cs-1"],
+])
+async def test_codespace_client_command_is_never_hosted_locally(
+    admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
+) -> None:
+    """A CodeSpace client always reaches a CodeSpace, whatever its options."""
+    monkeypatch.setattr(
+        "agent_bridge.transport.prepare_command_launch", AsyncMock(side_effect=AssertionError),
+    )
+    target = SpawnTarget(type="command", spawn_command=list(argv))
+    assert hostable_locally(target)
+    with pytest.raises(RuntimeError, match="runs an? (SSH|CodeSpace) client"):
+        await prepare_hosted_launch(target)
+    assert admitted == []
+
+
+@pytest.mark.parametrize(("target", "hosted"), [
+    (SpawnTarget(type="command", spawn_command=["provider", "exec"]), True),
+    (SpawnTarget(type="command", spawn_command=["provider"], venue={"kind": "container"}), True),
+    (SpawnTarget(type="local"), False),
+    (SpawnTarget(type="ssh", host="mesh-host"), False),
+    (SpawnTarget(type="remote-acp"), False),
+    (SpawnTarget(type="mystery"), False),
+    (SpawnTarget(type="command", spawn_command=["provider"], elevated=True), False),
+    (SpawnTarget(type="command", spawn_command=["sudo", "-A", "provider"]), False),
+], ids=["provider", "plain-container-kind", "local", "ssh", "remote-acp", "unknown", "elevated",
+        "sudo-wrapped"])
+def test_hostable_locally_selects_only_unelevated_same_machine_commands(
+    target: SpawnTarget, hosted: bool,
+) -> None:
+    assert hostable_locally(target) is hosted
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +510,8 @@ async def test_command_transport_runs_as_a_reattachable_host_child(
             extra = rec.extra or {}
             assert extra["hosted_transport"] == "command"
             assert extra["host_process_start"] and extra["child_process_start"]
+            # An auto-approving launch is not recorded as manual.
+            assert "manual_permissions" not in extra
             assert Path(extra["stderr_log"]).is_file()
             # No local copilot evidence or worktree lock describes a transport.
             hosted.lock_writes.assert_not_called()
@@ -629,6 +757,10 @@ async def test_keep_auto_approve_never_overrides_a_durable_permission_hold(
         try:
             # The override spares only the supplied callback, never a hold.
             assert client.auto_approve is (not held)
+            # A held launch is recorded as manual, so a reattach keeps it so.
+            rec = hosted.manager._host_index.get("sid-serve")
+            assert rec is not None
+            assert (rec.extra or {}).get("manual_permissions", False) is held
         finally:
             with contextlib.suppress(Exception):
                 await client.shutdown()

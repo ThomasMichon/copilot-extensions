@@ -147,7 +147,11 @@ def _venue(target: SpawnTarget) -> dict[str, Any]:
 async def test_failed_process_launch_reaps_wrapper_tree(
     session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stage-7 failure must not leave a provider/SSH holder alive."""
+    """A stage-7 failure must not leave a provider/SSH holder alive.
+
+    An agent-containers member still runs as a bridge-owned process until its
+    own Session Host lands; an unelevated local command is hosted instead.
+    """
 
     class FakeAgentProcess:
         def __init__(self) -> None:
@@ -185,6 +189,7 @@ async def test_failed_process_launch_reaps_wrapper_tree(
             spawn_command=["provider", "exec", "--stdio"],
             venue={
                 "kind": "container",
+                "provider": "agent-containers",
                 "workspace_folder": "/workspaces/repo",
             },
         ),
@@ -609,16 +614,17 @@ class TestLocalCacheRefreshWiring:
 
 
 @pytest.mark.usefixtures("provider_admission")
+@pytest.mark.usefixtures("provider_admission")
 class TestConcurrencyGuard:
     """Single-session-per-CodeSpace concurrency guard."""
 
     @staticmethod
     def _command_target() -> SpawnTarget:
-        """A command-type (CodeSpace/provider) target."""
+        """A command-type (CodeSpace/provider) target, hosted on this machine."""
         return SpawnTarget(
             type="command",
             cwd="/workspaces/repo",
-            spawn_command=["gh", "codespace", "ssh", "-c", "cs-name"],
+            spawn_command=["provider", "acp", "--stdio"],
         )
 
     @pytest.mark.asyncio
@@ -3012,7 +3018,7 @@ async def test_explicit_stop_stays_dormant_until_explicit_resume(
 
     resumed_session = restarted.get_session(session.session_id)
 
-    async def reattach_live(session_arg: Session) -> bool:
+    async def reattach_live(session_arg: Session, **_kwargs: Any) -> bool:
         assert session_arg.background_recovery_enabled is True
         session_arg.status = SessionStatus.IDLE
         return True
@@ -3193,6 +3199,8 @@ def test_background_recovery_backoff_caps() -> None:
         _background_recovery_backoff_seconds(n)
         for n in range(1, 7)
     ] == [30.0, 60.0, 120.0, 240.0, 300.0, 300.0]
+    # A float power overflows past 2**1023: a long failure run stays at the cap.
+    assert _background_recovery_backoff_seconds(5_000) == 300.0
 
 
 @pytest.mark.asyncio
@@ -3730,7 +3738,7 @@ async def test_stopped_container_resume_reattaches_without_refresh(
 
     manager.set_resolver(Resolver())
 
-    async def reattach(session_arg: Session) -> bool:
+    async def reattach(session_arg: Session, **_kwargs: Any) -> bool:
         assert (
             cast("dict[str, Any]", session_arg.target.container)["ssh"]["host_alias"]
             == "persisted-generation"
@@ -3789,7 +3797,7 @@ async def test_stopped_legacy_container_resume_reattaches_despite_missing_overri
 
     manager.set_resolver(Resolver())
 
-    async def reattach(session_arg: Session) -> bool:
+    async def reattach(session_arg: Session, **_kwargs: Any) -> bool:
         session_arg.status = SessionStatus.IDLE
         return True
 
@@ -4482,7 +4490,7 @@ class TestResumeSession:
         await session_manager.stop_session(session.session_id)
         assert session.status == SessionStatus.STOPPED
 
-        async def _fake_reattach(sess: Session) -> bool:
+        async def _fake_reattach(sess: Session, **_kwargs: object) -> bool:
             sess.client = mock_acp_client
             sess.status = SessionStatus.IDLE
             return True
@@ -4623,7 +4631,7 @@ class TestResumeSession:
         resolver.resolve_async = AsyncMock()
         session_manager.set_resolver(resolver)
 
-        async def _fake_reattach(sess: Session) -> bool:
+        async def _fake_reattach(sess: Session, **_kwargs: object) -> bool:
             sess.client = mock_acp_client
             sess.status = SessionStatus.IDLE
             return True
@@ -5116,7 +5124,7 @@ class TestReconcileWedged:
                 "stop_reason": "cancelled", "error": None,
             }
 
-        async def _cancel() -> None:
+        async def _cancel(*, force: bool = False) -> None:
             cancelled.set()
 
         cast(Any, session.client).send_prompt = AsyncMock(side_effect=_blocking_prompt)
@@ -5188,7 +5196,7 @@ class TestReconcileWedged:
 
         cast(Any, session.client).send_prompt = AsyncMock(side_effect=_blocking_prompt)
         cast(Any, session.client).cancel_prompt = AsyncMock(
-            side_effect=lambda: cancelled.set()
+            side_effect=lambda **_kw: cancelled.set()
         )
 
         # A completed prior turn left the stall clock ancient; then a long idle
@@ -5242,7 +5250,7 @@ class TestInterruptTurn:
                 "stop_reason": "cancelled", "error": None,
             }
 
-        async def _cancel() -> None:
+        async def _cancel(*, force: bool = False) -> None:
             cancelled.set()
 
         cast(Any, session.client).send_prompt = AsyncMock(side_effect=_blocking_prompt)

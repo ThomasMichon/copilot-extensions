@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -30,6 +32,7 @@ from agent_bridge.session_launch_lock import launch_lock_scope
 from agent_bridge.spawn_target import SpawnTarget
 
 _HOST, _CHILD = 999_970, 999_971
+_SIGKILL = int(getattr(signal, "SIGKILL", 9))
 
 
 class _World:
@@ -40,6 +43,8 @@ class _World:
         self.host_stops = True
         self.signals: list[tuple[int, str]] = []
         self.kills: list[int] = []
+        self.group_kills: list[int] = []
+        monkeypatch.setattr(os, "killpg", self.killpg, raising=False)
         monkeypatch.setattr(hosted_cleanup_pending, "_directory", lambda: ledger)
         monkeypatch.setattr(hosted_cleanup_pending, "exited", lambda pid, _start: pid in self.gone)
         monkeypatch.setattr(
@@ -54,6 +59,11 @@ class _World:
         monkeypatch.setattr("agent_remote_driver.session_host.osutil.reap_zombie", lambda *_a: None)
         monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 0.1)
         monkeypatch.setattr(hosted_transport_launch, "ELEVATED_EXIT_GRACE_S", 0.1)
+
+    def killpg(self, pgid: int, sig: int) -> None:
+        if sig == _SIGKILL:
+            self.group_kills.append(pgid)
+            self.gone |= {_HOST, _CHILD}
 
     def terminate(self, pid: int, start: str) -> dict[str, Any]:
         self.signals.append((pid, start))
@@ -160,6 +170,8 @@ async def test_a_non_hosted_local_record_is_still_killed_by_its_pins(
         session_manager._reap_host_record(rec, "session ended")
     assert world.kills == [_CHILD, _HOST]
     assert world.signals == []
+    # The Host leads the group its child's tools run in (4845486989).
+    assert world.group_kills == ([] if sys.platform == "win32" else [_HOST])
     assert _stored(session_manager) is None
 
 

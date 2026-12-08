@@ -28,6 +28,7 @@ from .hosting_policy import (
 from .provider_sources import ProviderManifest
 from .remote_acp_catalog import RemoteAcpCatalog, reconcile_remote_rows
 from .remote_acp_config import is_remote_address
+from .ssh_command_guard import refuse_unless_codespace
 from .topology import MachineConfig, SshEnvironment
 from .transport import PluginRef, SpawnTarget
 
@@ -677,6 +678,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
             )
 
         if config.spawn_command:
+            refuse_unless_codespace(config.spawn_command, config.codespace, agent=agent_name)
             return SpawnTarget(
                 type="command",
                 spawn_command=config.spawn_command,

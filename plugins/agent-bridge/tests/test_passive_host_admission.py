@@ -31,7 +31,7 @@ def test_stopped_row_admits_metadata_but_retires_only_original_host(
     row = tmp_db.get_session(sid)
     assert row is not None
     with monkeypatch.context() as once:
-        def fail_flush(records: dict[str, HostRecord]) -> None:
+        def fail_flush(records: dict[str, HostRecord], **_kwargs: object) -> None:
             assert sid not in records and index.get(sid) == record
             raise OSError("index write failed")
 

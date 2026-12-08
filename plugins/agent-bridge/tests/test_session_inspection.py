@@ -89,6 +89,7 @@ async def test_round_trip_is_fixed_size_and_never_touches_front_or_lifetime() ->
         assert snap == {
             "host_pid": os.getpid(), "host_generation": host._inspection_generation,
             "child_pid": child.pid, "child_alive": True, "turn_in_flight": True,
+            "turn_tracking_reliable": True,
             "max_seq": 1, "frontend_ack": 0, "buffer_depth": 1,
             "last_child_frame_age_s": snap["last_child_frame_age_s"],
         }
@@ -219,6 +220,7 @@ async def test_dead_child_reconnect_and_turn_silence_are_distinct() -> None:
 @pytest.mark.parametrize("fault", [
     "blackhole", "legacy", "bad-nonce", "partial", "oversized", "deep-json",
     "bad-child", "bad-generation", "bad-age", "overflow-age", "bad-version", "boolean-pid", "additive",
+    "bad-reliability",
 ])
 async def test_unknown_legacy_and_invalid_observers_do_not_attach_or_retry(fault: str) -> None:
     requests: list[tuple[proto.MsgType | None, bytes]] = []
@@ -265,6 +267,7 @@ async def test_unknown_legacy_and_invalid_observers_do_not_attach_or_retry(fault
                         "bad-version": {"version": 2},
                         "boolean-pid": {"host_pid": True},
                         "additive": {"future": "safe additive field"},
+                        "bad-reliability": {"turn_tracking_reliable": "yes"},
                     }
                     body.update(changes.get(fault, {}))
                 await proto.write_message(writer, proto.MsgType.PONG, json.dumps(body).encode())
@@ -282,6 +285,10 @@ async def test_unknown_legacy_and_invalid_observers_do_not_attach_or_retry(fault
             "bad-version": "unsupported", "additive": "responsive",
         }.get(fault, "invalid")
         assert "future" not in json.dumps(result)
+        if fault == "additive":
+            # An older Host omits the flag: its idle evidence is never trusted.
+            assert result["snapshot"]["turn_in_flight"] is False
+            assert result["snapshot"]["turn_tracking_reliable"] is False
         assert len(requests) == 1 and requests[0][0] == proto.MsgType.PING
     finally:
         release.set()

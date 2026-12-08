@@ -188,6 +188,44 @@ class TestAgentResolver:
              "args": ["bridge", "--config", "agents/gitea.mcp.yaml"]},
         ]
 
+    @pytest.mark.parametrize("spawn_command", [
+        ["ssh", "server-a", "copilot", "--acp"],
+        ["env", "A=1", "sftp", "server-a"],
+        ["gh", "codespace", "ssh", "-c", "unregistered"],
+        ["gh", "--repo", "owner/repo", "codespace", "ssh", "-c", "unregistered"],
+        ["gh", "-R", "owner/repo", "cs", "ssh", "-c", "unregistered"],
+    ])
+    def test_static_spawn_command_refuses_an_ssh_client(self, spawn_command: list[str]) -> None:
+        """An SSH agent names a profile alias and runs under a Host on its machine."""
+        resolver = AgentResolver(
+            {"wrapped": AgentConfig(name="wrapped", spawn_command=spawn_command)}, {},
+        )
+        with pytest.raises(ValueError, match="runs an SSH client"):
+            resolver.resolve("wrapped")
+
+    @pytest.mark.parametrize("spawn_command", [
+        ["gh", "--repo=owner/repo", "codespace", "ports"],
+        ["agent-codespaces", "--verbose", "exec", "cs-one"],
+    ])
+    def test_static_spawn_command_refuses_a_codespace_client(self, spawn_command: list[str]) -> None:
+        """Any other CodeSpace client reaches a CodeSpace, so it is no local command."""
+        resolver = AgentResolver(
+            {"wrapped": AgentConfig(name="wrapped", spawn_command=spawn_command)}, {},
+        )
+        with pytest.raises(ValueError, match="runs a CodeSpace client"):
+            resolver.resolve("wrapped")
+
+    def test_static_codespace_spawn_command_is_exempt(self) -> None:
+        command = ["agent-codespaces", "ssh", "--stdio", "cs-one", "--remote-cmd", "copilot --acp"]
+        resolver = AgentResolver({"cs": AgentConfig(name="cs", spawn_command=command)}, {})
+        assert resolver.resolve("cs").spawn_command == command
+
+    def test_static_malformed_codespace_command_is_refused(self) -> None:
+        command = ["agent-codespaces", "ssh", "cs-one", "--stdio"]  # no --remote-cmd
+        resolver = AgentResolver({"cs": AgentConfig(name="cs", spawn_command=command)}, {})
+        with pytest.raises(ValueError, match="runs an SSH client"):
+            resolver.resolve("cs")
+
     def test_resolve_ssh_agent(self) -> None:
         target = self.resolver.resolve("remote-agent")
         assert target.type == "ssh"
@@ -1124,6 +1162,81 @@ class TestAdminResolver:
         with pytest.raises(ValueError, match="Cannot elevate SSH"):
             await admin.resolve("ssh-agent")
 
+    @pytest.mark.parametrize("spawn_command, codespace", [
+        (["agent-codespaces", "ssh", "--stdio", "cs-one", "--remote-cmd", "copilot --acp"], None),
+        (["provider", "acp"], {"name": "cs-one"}),
+    ], ids=["detected-command", "codespace-metadata"])
+    @pytest.mark.asyncio
+    async def test_resolve_codespace_agent_raises(
+        self, spawn_command: list[str], codespace: dict[str, Any] | None,
+    ) -> None:
+        """A sudo wrap would hide the CodeSpace and run its command unelevated elsewhere."""
+        from agent_bridge.admin_resolver import AdminResolver
+
+        agents = {"cs-agent": AgentConfig(
+            name="cs-agent", spawn_command=spawn_command, codespace=codespace,
+        )}
+        admin = AdminResolver(AgentResolver(agents, {}))
+        admin._platform = "linux"
+        with pytest.raises(ValueError, match="Cannot elevate CodeSpace"):
+            await admin.resolve("cs-agent")
+
+    @pytest.mark.parametrize("route", ["relay", "already-elevated", "sudo"])
+    @pytest.mark.parametrize("spawn_command", [
+        ["gh", "--repo", "owner/repo", "codespace", "ssh", "-c", "cs-one"],
+        ["gh", "-R", "owner/repo", "cs", "ssh", "-c", "cs-one"],
+        ["gh", "--repo=owner/repo", "codespace", "ports"],
+        ["agent-codespaces", "--verbose", "exec", "cs-one"],
+    ])
+    @pytest.mark.asyncio
+    async def test_resolve_never_elevates_a_remote_client(
+        self, monkeypatch: pytest.MonkeyPatch, spawn_command: list[str], route: str,
+    ) -> None:
+        """Leading ``gh`` options cannot carry a remote client into any elevation route."""
+        from agent_bridge import elevated
+        from agent_bridge.admin_resolver import AdminResolver
+
+        def _boom() -> None:
+            raise AssertionError("the elevated relay must not start")
+
+        monkeypatch.setattr(elevated, "relay_applicable", lambda req: route == "relay")
+        monkeypatch.setattr(elevated, "ensure_running", _boom)
+        admin = AdminResolver(AgentResolver(
+            {"cs": AgentConfig(name="cs", spawn_command=spawn_command)}, {},
+        ))
+        admin._platform = "linux" if route == "sudo" else "windows"
+        with pytest.raises(ValueError, match="runs an? (SSH|CodeSpace) client"):
+            await admin.resolve("cs")
+
+    @pytest.mark.asyncio
+    async def test_resolve_checks_the_resolved_command_before_elevating(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Admin classifies the command itself, not only through registration."""
+        from agent_bridge.admin_resolver import AdminResolver
+
+        resolver = AgentResolver({}, {})
+        monkeypatch.setattr(resolver, "_resolve_static", lambda name: SpawnTarget(
+            type="command", spawn_command=["gh", "-R", "owner/repo", "cs", "ssh"],
+        ))
+        admin = AdminResolver(resolver)
+        admin._platform = "windows"
+        with pytest.raises(ValueError, match="Admin agent 'cs' runs an SSH client"):
+            await admin.resolve("cs")
+
+    @pytest.mark.parametrize(("command", "client"), [
+        (["ssh", "host"], "SSH"),
+        (["/usr/bin/scp", "a", "b"], "SSH"),
+        (["gh", "-R", "owner/repo", "cs", "ssh"], "SSH"),
+        (["agent-codespaces", "exec", "cs-one"], "CodeSpace"),
+    ])
+    def test_posix_wrap_refuses_a_remote_client(self, command: list[str], client: str) -> None:
+        from agent_bridge.admin_resolver import _wrap_elevated_posix
+
+        with pytest.raises(ValueError, match=f"runs an? {client} client"):
+            _wrap_elevated_posix(command)
+        assert _wrap_elevated_posix(["provider", "acp"]) == ["sudo", "-A", "provider", "acp"]
+
     @pytest.mark.asyncio
     async def test_resolve_unknown_agent_raises(self) -> None:
         from agent_bridge.admin_resolver import AdminResolver
@@ -1249,6 +1362,27 @@ class TestElevatedRelayRouting:
 
         assert target.type == "local"
         assert target.project == "SPO.Core"
+
+    @pytest.mark.parametrize("relay", [True, False], ids=["relay", "already-elevated"])
+    @pytest.mark.asyncio
+    async def test_bare_elevated_remote_client_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, relay: bool,
+    ) -> None:
+        """A requires_admin CodeSpace client never reaches the relay or local elevation."""
+        from agent_bridge import elevated
+
+        def _boom() -> None:
+            raise AssertionError("the elevated relay must not start")
+
+        monkeypatch.setattr(elevated, "relay_applicable", lambda req: relay and bool(req))
+        monkeypatch.setattr(elevated, "is_process_elevated", lambda: True)
+        monkeypatch.setattr(elevated, "ensure_running", _boom)
+        resolver = AgentResolver({"cs": AgentConfig(
+            name="cs", requires_admin=True,
+            spawn_command=["gh", "--repo", "owner/repo", "codespace", "ssh", "-c", "cs-one"],
+        )}, {})
+        with pytest.raises(ValueError, match="runs an SSH client"):
+            await resolver.resolve_async("cs")
 
     @pytest.mark.asyncio
     async def test_bare_elevated_agent_marks_inherited_elevation(self, monkeypatch: pytest.MonkeyPatch) -> None:
