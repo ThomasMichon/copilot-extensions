@@ -133,6 +133,15 @@ and `complete`. It requires the caller's project, explicit `--project REPO`, or
 explicit `--all-projects`. `--machine`, `--namespace`, `--status` and `--live`
 filter the same projection. It does not ensure the Bridge service.
 
+Start with the unfiltered `list --json` to find a CLI or ACP conversation.
+Use `show ID --json` to inspect an exact identity from that projection. When
+you know the registered project name, use it for both commands:
+
+```text
+agent-bridge --project example list --json
+agent-bridge --project example show SESSION_ID --json
+```
+
 For active conversations across declared sources, use:
 
 ```text

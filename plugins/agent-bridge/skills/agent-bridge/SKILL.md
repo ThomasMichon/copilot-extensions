@@ -50,9 +50,51 @@ description: >
 The session-start catalog is intentionally a **static breadcrumb**, not a
 topology snapshot. It maps the logical command to its owning payload and may
 eventually name stable machine/repository pivots, but it never enumerates
-worktrees, sessions, or other fast-changing state. Use
-`<agent-bridge catalog argv[0]> list --active --fleet --json` to find active
-conversations at the point of use.
+worktrees, sessions, or other fast-changing state.
+
+## Find and inspect a conversation
+
+Start with `list` for both CLI and ACP conversations. Use `show` with an exact
+workspace handle or native session ID from that list. Keep the same scope:
+
+```bash
+<agent-bridge catalog argv[0]> --project example list --json
+<agent-bridge catalog argv[0]> --project example show SESSION_ID --json
+```
+
+By default, the current directory selects the project. If you do not know the
+registered project name, run `list --all-projects --json` and read the row's
+`project`, `machine` and `namespace` (venue kind). Set `--project REPO` for the
+next lookup. `list`, `show` and `potential-targets` accept `--project REPO` (`-p`)
+before or after the verb. Repeat `--host HOST` with `list` or `show` to select
+configured remote Bridge hosts; `--fleet` is `list`-only.
+
+Use the filter or view that matches the question:
+
+| To find | Command |
+|---|---|
+| Conversations with confirmed process activity across declared sources | `list --active --fleet --json` |
+| Cached placements, including sessionless workspaces | `potential-targets --json` |
+| Retained history outside the ordinary roster | `list --archived --json` |
+
+Do not use `--active` to decide if a conversation exists. It omits unknown
+activity, and a surviving extension process does not prove activity. Check
+`complete`, `activity_complete` when present, and `sources` before reporting
+absence. `show` refuses conflicting matches with `ambiguous_bridge_selector`
+(409). If you know the intended project or host, inspect that scope; if the
+conflict remains, report it rather than selecting a row by recency or liveness.
+`bridge_inventory_incomplete` (503) means the current evidence could not rule
+out a match. Inspect the sources in `list --json` with the same scope.
+
+These are passive reads. They do not start a service, allocate a placement, or
+resume a conversation. They do not establish permission to use a listed route.
+For `potential-targets`, check the selected CLI's `agent-bridge.potential-targets`
+version 1 declaration in `version --contracts-json`. Do not substitute `targets`
+or other active discovery if the passive read is unsupported. Unknown assignment
+does not mean a placement is free; the placement owner still admits creation or resume.
+See the [inventory contract](../../docs/target-inventory.md#conversation-inventory)
+and [potential placements](../../docs/target-inventory.md#potential-placements)
+for capability requirements and older-peer behavior.
 
 ## Unexpected behavior is a troubleshooting event, not repair authorization
 
@@ -128,21 +170,6 @@ For topology/profile/venue matching and its existing implicit startup,
 use `send <agent-name> "prompt" --legacy-selector`. Never use the
 Task tool for live cross-boundary communication -- it cannot
 reach those bridge venues.
-
-When the selected CLI's `version --contracts-json` declares
-`agent-bridge.potential-targets` version 1, use
-`<agent-bridge catalog argv[0]> potential-targets --json` for cached potential
-placements in the current project, or add explicit `--all-projects`,
-`--machine` and `--namespace` filters. This read does not ensure a daemon,
-refresh providers, check credentials or allocate a conversation. Missing or
-stale sources remain incomplete; unknown assignment never means free.
-Every placement still needs its existing owner's current creation or resume
-admission. Older daemons refuse this additive read without an active-discovery
-fallback. If the CLI declaration is absent, this optional passive read is
-unavailable; do not substitute active discovery.
-See [potential placements](../../docs/target-inventory.md#potential-placements).
-Use `list` or `show` for actual conversations. The existing `targets` command
-keeps its mixed inventory and cold-discovery behavior.
 
 Run `<agent-bridge catalog argv[0]> agents` to see the existing provider-discovery inventory. If
 your deployment includes a deployment-specific adapter skill (e.g.
@@ -294,34 +321,9 @@ identity and custody; never replace a session to apply a changed preference.
 
 ## CLI Commands
 
-Use `list --json` for project-scoped conversation discovery and `show ID --json`
-to inspect one exact workspace/native/managed identity from that projection.
-`list`, `show` and `potential-targets` accept `--project REPO` (`-p`) before or
-after the verb. To discover project names, run `list --all-projects --json` and
-read each row's `project`, `machine` and `namespace` (the venue kind); text
-output adds `project=` in cross-project views. An empty project-scoped `list`
-prints a hint to drop `--project` and retry with `--all-projects` or `--fleet`
-(`--fleet` is `list`-only).
-Use `list --active --fleet --json` for active conversations across the declared
-fleet. It requires the serving daemon's `bridge_activity: 1` and `bridge_fleet: 1`
-capabilities. An explicit `--project` retains project scope; otherwise `--fleet`
-spans projects. Keep required exclusions with `--exclude-host NAME`: excluded,
-unreachable and unsupported venue sources remain explicit, never zero.
-`active: null` is unknown, and an extension PID alone is not activity proof.
-The new flags refuse unsupported peers rather than using legacy liveness.
-Dormant anchors and removed-worktree history stay out of `list`; use
-`list --archived --json` (local coordinator only, requires `bridge_archive: 1`)
-to read finalized and archived owner records and their session metadata explicitly. Rows
-carry `archived: true|false`; unknown liveness remains `live: null` and is not
-classified as archived. Failed owner reads remain incomplete source evidence.
-Both preserve source failures and never ensure the daemon, hydrate metadata or
-start/resume a conversation. Use `--all-projects` deliberately for cross-project
-lookup, and repeat `--host HOST` for selected remote Bridge hosts. Multiple
-matches refuse rather than guess. Inspection is not lifecycle admission; plain
-stop/end commands retain their existing selectors during this transition. `show` requires
-`bridge_inventory: 2`; version 1 still supports `list` but cannot confirm that a
-managed alias is absent. See the
-[inventory contract](../../docs/target-inventory.md#exact-conversation-inspection).
+For `list`, `show` and `potential-targets`, see
+[Find and inspect a conversation](#find-and-inspect-a-conversation).
+Plain `stop` and `end` retain their existing selectors during this transition.
 
 Use `resume ID` to select a workspace conversation through that same
 project scope and pin its native identity during resume. The serving daemon
@@ -469,23 +471,13 @@ configuration, see `plugins/agent-bridge/docs/machine-config.md`.
 
 ### Checking What's Running
 
-Use `list` for the caller's project bridges, including dormant worktree
-conversations, or `list --active --fleet --json` for active fleet discovery.
-Select particular remote Bridges with repeatable `--host` instead of `--fleet`.
+Use the active view in [Find and inspect a conversation](#find-and-inspect-a-conversation).
+An explicit `--project` retains that scope; otherwise `--fleet` spans projects.
+Keep required exclusions with `--exclude-host NAME`. Excluded, unreachable and
+unsupported sources remain explicit.
 `live-sessions` listing is deprecated. Its registered-only JSON and control
 operations remain compatible during the supported transition; the old
-`--all-sources` adapter still uses the common projection. Do not count
-registered rows or surviving extension processes as active Copilot sessions.
-Check `complete`, `activity_complete` and per-host source evidence; a listed
-conversation may have unavailable control or unknown activity.
-These new reads never ensure a service. See
-[conversation inventory](../../docs/target-inventory.md#conversation-inventory)
-for the versioned envelope and supported rollback.
-
-```bash
-# See active conversations across declared sources
-<agent-bridge catalog argv[0]> list --active --fleet --json
-```
+`--all-sources` adapter still uses the common projection.
 
 ### Reading liveness -- `stalled` is usually deep thinking, NOT a wedge
 
