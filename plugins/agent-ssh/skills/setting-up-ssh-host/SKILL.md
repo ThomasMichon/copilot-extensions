@@ -195,7 +195,7 @@ so pipe SSH through it and let `nc` inside WSL make the local connection:
 ```
 Host <host>-wsl
     User <linux-user>
-    ProxyCommand wsl.exe -d <distro> -u <linux-user> exec nc 127.0.0.1 2200
+    ProxyCommand wsl.exe -d <distro> -u <linux-user> exec nc -N 127.0.0.1 2200
     IdentityFile <existing-local-private-key>
     StrictHostKeyChecking accept-new
 ```
