@@ -1,0 +1,228 @@
+"""Provider-first inventory over inert manager observations and owned files."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock
+
+import pytest
+
+from agent_machines import automatic_update_ownership as ownership
+from agent_machines import cli_fleet_update, fleet_update_state, fleet_update_tasks
+from agent_machines import legacy_update_inventory as inventory
+from agent_machines import linux_scheduler_preflight as preflight
+from agent_machines import scheduler_retirement as retirement
+from agent_machines import self_update_tasks
+from agent_machines.legacy_fleet_definitions import historical_linux_bodies
+from agent_machines.systemd_manager_reader import (
+    LoadedUnit, ManagerObservation, ManagerReadError, UnloadedUnit,
+)
+
+
+@pytest.fixture
+def reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    for module in (inventory, preflight, fleet_update_tasks, self_update_tasks):
+        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(preflight, "os", SimpleNamespace(getuid=lambda: 1234))
+
+    async def read(
+        names: tuple[str, ...], *, bus_path: Path, account_uid: int, timeout: float,
+    ) -> ManagerObservation:
+        return ManagerObservation(
+            bus_path, account_uid, "a" * 32, ":1.42", 4567,
+            (str(tmp_path / ".config/systemd/user"),),
+            tuple(UnloadedUnit(name) for name in names),
+        )
+
+    result = AsyncMock(side_effect=read)
+    monkeypatch.setattr(preflight, "read_manager_units", result)
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("inventory must not resolve packages or run scheduler commands")
+
+    monkeypatch.setattr(cli_fleet_update, "_resolve_fleet_update_resources", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(
+        cli_fleet_update, "read_update_ownership",
+        lambda: ownership.read_update_ownership(tmp_path),
+    )
+    monkeypatch.setattr(
+        cli_fleet_update, "inventory_legacy_updates",
+        lambda: inventory.inventory_legacy_updates(home=tmp_path),
+    )
+    return result
+
+
+def command(*argv: str) -> int:
+    parser = argparse.ArgumentParser()
+    cli_fleet_update.register_parser(parser.add_subparsers())
+    args = parser.parse_args(["fleet-update", "inventory", *argv])
+    return cast(Callable[[argparse.Namespace], int], args.func)(args)
+
+
+def put_units(home: Path, kind: str, body: str | None = None) -> tuple[Path, Path]:
+    tasks = fleet_update_tasks if kind == "fleet" else self_update_tasks
+    directory = home / ".config/systemd/user"
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = tasks.TIER_SPECS["sweep"].task_name
+    service, timer = (directory / (stem + suffix) for suffix in (".service", ".timer"))
+    service.write_bytes(
+        (body if body is not None else tasks.render_linux_service_unit("sweep", home=home)).encode()
+    )
+    timer.write_bytes(tasks.render_linux_timer_unit("sweep").encode())
+    return service, timer
+
+
+def test_real_parser_serializes_absence_without_package_readiness_or_writes(
+    tmp_path: Path, reader: AsyncMock, capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert command("--json") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and result["adoption_ready"]
+    assert result["schema"] == "copilot-extensions.legacy-update-inventory"
+    assert result["version"] == 1
+    assert {item["kind"] for item in result["legacy_artifacts"]} == {"fleet", "self"}
+    assert all(
+        item["present"] is False and item["in_flight"] is False
+        and item["inspection_complete"] and not item["blocks_adoption"]
+        for item in result["legacy_artifacts"]
+    )
+    assert reader.await_count == 2 and list(tmp_path.iterdir()) == []
+    assert reader.await_args is not None
+    assert reader.await_args.kwargs["bus_path"] == Path("/run/user/1234/bus")
+
+
+@pytest.mark.parametrize("kind,action", [
+    ("self", "wrapper"), ("fleet", "wrapper"), ("fleet", "preflag"),
+    ("fleet", "marked"), ("fleet", "auto"),
+])
+def test_owned_definitions_are_preserved_and_only_fleet_requires_retirement(
+    tmp_path: Path, reader: AsyncMock, kind: str, action: str,
+) -> None:
+    body = None
+    if action != "wrapper":
+        needle = {
+            "preflag": " update\n", "marked": " --automatic-trigger ", "auto": " --auto\n",
+        }[action]
+        body = next(
+            text for text in historical_linux_bodies(fleet_update_tasks, home=tmp_path)
+            if needle in text
+        )
+    paths = put_units(tmp_path, kind, body)
+    before = {path: path.read_bytes() for path in paths}
+    item = inventory.inventory_legacy_updates(home=tmp_path)[0 if kind == "fleet" else 1]
+    assert item.inspection_complete and item.present and item.in_flight is False
+    assert item.retirement_required is (kind == "fleet")
+    assert item.blocks_adoption is (kind == "fleet")
+    if kind == "fleet":
+        assert item.trigger_kind == ("am-wrapper" if action == "wrapper" else "direct-manager-" + action)
+        assert item.preflag_trigger is (action == "preflag")
+    assert {path: path.read_bytes() for path in paths} == before
+
+
+@pytest.mark.parametrize("shape", ["loaded", "orphan-link", "foreign", "unavailable"])
+def test_unproved_scheduler_is_unknown_not_absent(
+    tmp_path: Path, reader: AsyncMock, shape: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    if shape == "loaded":
+        original = cast(Callable[..., Awaitable[ManagerObservation]], reader.side_effect)
+
+        async def loaded(*args: Any, **kwargs: Any) -> ManagerObservation:
+            result = await original(*args, **kwargs)
+            return replace(result, units=(
+                LoadedUnit(result.units[0].name, "/org/freedesktop/systemd1/unit/example"),
+                result.units[1],
+            ))
+
+        reader.side_effect = loaded
+    elif shape == "orphan-link":
+        directory = tmp_path / ".config/systemd/user/timers.target.wants"
+        directory.mkdir(parents=True)
+        stem = fleet_update_state.TIER_SPECS["sweep"].task_name
+        (directory / (stem + ".timer")).symlink_to("../" + stem + ".timer")
+    elif shape == "foreign":
+        paths = put_units(tmp_path, "fleet")
+        paths[0].write_bytes(b"foreign definition")
+    else:
+        reader.side_effect = ManagerReadError("transport-error")
+    assert command("--json") == 2
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"] and not result["adoption_ready"]
+    item = result["legacy_artifacts"][0]
+    assert not item["inspection_complete"] and item["blocks_adoption"]
+    assert item["present"] is not False and item["in_flight"] is None
+    if shape == "foreign":
+        assert paths[0].read_bytes() == b"foreign definition"
+
+
+def test_complete_fleet_inventory_is_not_permission_to_adopt(
+    tmp_path: Path, reader: AsyncMock, capsys: pytest.CaptureFixture[str],
+) -> None:
+    put_units(tmp_path, "fleet")
+    assert command("--json") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and not result["adoption_ready"]
+    item = result["legacy_artifacts"][0]
+    assert item["inspection_complete"] and item["retirement_required"]
+
+
+@pytest.mark.parametrize("record", ['{"pid":123}', '{"pid":true}', '{"pid":123,"pid":456}'])
+def test_lock_evidence_is_independent_of_missing_scheduler_files(
+    tmp_path: Path, reader: AsyncMock, monkeypatch: pytest.MonkeyPatch, record: str,
+) -> None:
+    path = fleet_update_state.lock_path("sweep", tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(record, encoding="utf-8")
+    monkeypatch.setattr(retirement, "_recorded_pid_alive", lambda pid: pid == 123)
+    item = inventory.inventory_legacy_updates(home=tmp_path)[0]
+    assert item.blocks_adoption and path.read_text(encoding="utf-8") == record
+    if record == '{"pid":123}':
+        assert item.in_flight and item.lock_owner_pid == 123 and item.present is False
+    else:
+        assert not item.inspection_complete and item.in_flight is None
+
+
+def test_invalid_policy_blocks_readiness_without_suppressing_scheduler_inventory(
+    tmp_path: Path, reader: AsyncMock, capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "manager/automatic-updates.json"
+    path.parent.mkdir()
+    path.write_bytes(b"{}")
+    assert command("--json") == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["ownership"]["state"] == "refused" and not result["adoption_ready"]
+    assert reader.await_count == 2 and path.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_unqualified_platform_never_uses_ambient_scheduler_or_lock_probes(
+    tmp_path: Path, reader: AsyncMock, monkeypatch: pytest.MonkeyPatch,
+    platform: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(inventory, "sys", SimpleNamespace(platform=platform))
+    assert command("--json") == 2
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"] and not result["adoption_ready"]
+    assert all(
+        item["present"] is None and item["in_flight"] is None
+        and not item["inspection_complete"] and item["blocks_adoption"]
+        for item in result["legacy_artifacts"]
+    )
+    reader.assert_not_awaited()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_inventory_rejects_unknown_syntax(reader: AsyncMock) -> None:
+    with pytest.raises(SystemExit) as caught:
+        command("--inventroy")
+    assert caught.value.code == 2
+    reader.assert_not_awaited()
