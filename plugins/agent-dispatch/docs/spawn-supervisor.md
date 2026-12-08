@@ -471,9 +471,41 @@ Conclusion calls include `claimant_machine` only when explicitly supplied.
 An unbound legacy claim remains a bodyless POST; a host-bound supervisor sends
 its resolved identity through claim, validation, and outcome publication.
 
-The retired routing-assignment endpoints (`/spawn-reservations/{key}/routing-assignment`
-and `/routing-assignments/...`) are no longer served. Existing databases may
-still contain their tables; the coordinator ignores them.
+### Retired routing-assignment provenance (deprecated)
+
+The routing-assignment contract (`routing-assignment-provenance/v1`) is
+retired. It was deprecated on 2026-12-08. Its sunset date is 2027-03-08.
+Until then, the coordinator keeps these routes as compatibility no-ops for
+older installed clients:
+
+```text
+POST /spawn-reservations/{key}/routing-assignment -> {created: false, assignment: null, retired: true, deprecation}
+POST /routing-assignments/{id}/transition         -> {changed: false, assignment: null, retired: true, deprecation}
+POST /routing-assignments/{id}/billing-ref        -> {created: false, assignment_id, retired: true, deprecation}
+GET  /routing-assignments?task_id=<id>&limit=<n>  -> []
+GET  /routing-assignments/{id}/events             -> []
+GET  /routing-assignments/{id}                    -> {assignment_id, retired: true, deprecation}
+```
+
+- Each response is a 200 with `Deprecation` (RFC 9745) and `Sunset`
+  (RFC 8594) headers. The `deprecation` object names the contract, the dates
+  and the migration.
+- The routes still validate the earlier request bodies. Unknown or missing
+  fields return 422.
+- The routes store nothing and publish no `routing.*` events. List and event
+  reads return empty lists. A single-assignment read returns only the retired
+  marker. No response claims that a record exists.
+- `DispatchClient` no longer has the routing-assignment methods. A current
+  client never calls these routes, so it also works with an earlier
+  coordinator.
+- Fresh databases do not get the routing tables. An upgraded database keeps
+  its existing tables and rows unchanged. A rolled-back coordinator creates
+  any missing tables and reads its earlier rows again.
+
+**Consumer migration:** stop calling these routes. There is no replacement.
+Remove the compatibility routes (`coordinator_routing_retired.py`) only after
+the sunset date and after the supported rollback window closes. That removal is
+a breaking contract change and needs its own changefile.
 
 ### How `create --spawn` uses it (the bug fix)
 

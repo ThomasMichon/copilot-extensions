@@ -13,6 +13,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, FiniteFloat, Field
 
 from .control_authority import ControlTokenLike
+from .coordinator_routing_retired import register_retired_routing_routes
 from .events import EventBus
 from .queue import TaskQueue
 from .queue_placement_audit import record_placement_decision as _record_placement
@@ -437,6 +438,8 @@ def register_spawn_routes(
         if reserved:
             bus.publish({"type": "spawn.reserved", "reservation": result})
         return {"reserved": reserved, "reservation": result}
+
+    register_retired_routing_routes(app)
 
     @app.post("/spawn-reservations/{key}/spawned")
     def record_spawn(key: str, body: RecordSpawnBody) -> Json:

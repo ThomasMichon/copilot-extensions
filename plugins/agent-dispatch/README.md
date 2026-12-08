@@ -3288,6 +3288,11 @@ downgraded. CLI and fleet backends retain their existing transport; no mode is
 silently switched. The headless `--no-pair` allocation override is refused
 because ordinary Bridge create does not expose it.
 
+Routing-assignment provenance is retired. Until its sunset date, the
+coordinator answers the earlier routing-assignment routes as deprecated no-ops
+for older clients. See
+[Retired routing-assignment provenance](docs/spawn-supervisor.md#retired-routing-assignment-provenance-deprecated).
+
 ### Supervising a lane (`agent-dispatch supervise`)
 
 The supervisor turns **queued** tasks into host embody autopilots — **exactly
