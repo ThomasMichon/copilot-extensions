@@ -662,9 +662,7 @@ def numbered_candidate(
     )
 
 
-def dev_candidate(
-    root: Path, *, owner: str, **kwargs: Any,
-) -> AbstractContextManager[ReadyCandidate]:
+def dev_candidate(root: Path, *, owner: str, **kwargs: Any) -> AbstractContextManager[ReadyCandidate]:
     """Construct or reuse immutable source content under its explicit dev claim."""
     return _candidate(root, runtime.DEV_VERSION, dev_owner=owner, **kwargs)
 

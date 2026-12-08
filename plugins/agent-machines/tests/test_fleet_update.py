@@ -51,13 +51,7 @@ def _real_transaction_lock_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
-def _pkg(
-    tmp_path: Path,
-    name: str,
-    resources: list[dict[str, Any]],
-    *,
-    authority: int | None = None,
-) -> RequirementPackage:
+def _pkg(tmp_path: Path, name: str, resources: list[dict[str, Any]], *, authority: int | None=None) -> RequirementPackage:
     data = base_package(
         name=name,
         schema_version=4,
@@ -71,7 +65,7 @@ def _pkg(
     return load_package(path, source_repo=name.split("/")[0])
 
 
-def _ctx(tmp_path: Path, runner: Runner, plat: str="windows") -> ResourceContext:
+def _ctx(tmp_path: Path, runner: Runner, plat: str='windows') -> ResourceContext:
     return ResourceContext(
         home=tmp_path, repo_paths={"acme": tmp_path}, platform=plat, runner=runner
     )
@@ -141,9 +135,7 @@ def test_manifest_accepts_fleet_update_resource_and_rejects_bad_tier(tmp_path: P
         )
 
 
-def test_fleet_update_resource_selects_highest_authority_and_equal_highest_conflicts(
-    tmp_path: Path,
-) -> None:
+def test_fleet_update_resource_selects_highest_authority_and_equal_highest_conflicts(tmp_path: Path) -> None:
     disabled = _pkg(
         tmp_path,
         "acme/disabled",
@@ -267,9 +259,7 @@ def test_held_fleet_update_preserves_no_work_without_recording_success(
     assert status.last_success == previous
 
 
-def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Mirrors self_update.run_tier's own safety-net test: an unexpected
     exception from the runner must come back as a normal error `RunResult`
     (lock released, `last_attempt` recorded) instead of propagating past
@@ -585,9 +575,7 @@ def test_task_definition_matches_its_own_generated_arguments(monkeypatch: pytest
     assert fleet_update_tasks.task_definition_matches(path_case, "sweep", home=home)
 
 
-def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -680,9 +668,7 @@ def test_cli_fleet_update_run_emits_json(monkeypatch: pytest.MonkeyPatch, capsys
     assert payload["status"] == "noop"
 
 
-def test_cli_fleet_update_install_skips_non_opted_in_tier_without_registration(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_fleet_update_install_skips_non_opted_in_tier_without_registration(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(
         cli_fleet_update,
         "_resolve_machine_identity",
@@ -810,7 +796,7 @@ def test_linux_systemd_user_available_false_without_binary() -> None:
     )
 
 
-def _fake_command_result(argv: list[str], returncode: int, stdout: str="") -> fleet_update.CommandResult:
+def _fake_command_result(argv: list[str], returncode: int, stdout: str='') -> fleet_update.CommandResult:
     return fleet_update.CommandResult(argv, returncode, stdout, "")
 
 

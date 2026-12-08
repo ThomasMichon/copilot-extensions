@@ -39,13 +39,7 @@ def _default_legacy_unit_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
-def _pkg(
-    tmp_path: Path,
-    name: str,
-    resources: list[dict[str, Any]],
-    *,
-    authority: int | None = None,
-) -> RequirementPackage:
+def _pkg(tmp_path: Path, name: str, resources: list[dict[str, Any]], *, authority: int | None=None) -> RequirementPackage:
     data = base_package(
         name=name,
         schema_version=4,
@@ -121,9 +115,7 @@ def test_manifest_accepts_self_update_resource_and_rejects_bad_tier(tmp_path: Pa
         )
 
 
-def test_self_update_resource_selects_highest_authority_and_equal_highest_conflicts(
-    tmp_path: Path,
-) -> None:
+def test_self_update_resource_selects_highest_authority_and_equal_highest_conflicts(tmp_path: Path) -> None:
     disabled = _pkg(
         tmp_path,
         "acme/disabled",
@@ -827,9 +819,7 @@ def test_run_tier_watchdog_appends_host_health_step_before_mesh_refresh(monkeypa
     ]
 
 
-def test_run_tier_watchdog_fails_when_host_health_errors_and_skips_mesh_refresh(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_run_tier_watchdog_fails_when_host_health_errors_and_skips_mesh_refresh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -946,9 +936,7 @@ def test_run_tier_watchdog_fails_when_mesh_refresh_errors(monkeypatch: pytest.Mo
     assert result.steps[-1].status == "error"
 
 
-def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Safety net: every *anticipated* failure path already returns its own
     error `RunResult`. This covers everything else -- a bug in a step, an
     unexpected `OSError`, ... -- which previously propagated straight out of
