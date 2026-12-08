@@ -15,6 +15,7 @@ from _automatic_updates_autostart_fixtures import (
 )
 from worktree_manager import automatic_updates_autostart as autostart
 from worktree_manager import automatic_updates_startup as startup
+from worktree_manager.automatic_updates_policy import PolicyError
 
 
 @pytest.fixture
@@ -964,3 +965,74 @@ def test_short_windows_command_fits_where_duplicated_root_exceeds_budget() -> No
     with pytest.raises(ValueError, match="maximum is 260"):
         autostart._validate_run_entry(legacy)
     assert short.count(str(root)) == 1
+
+
+def test_poll_selection_reuses_validation_and_keeps_launch_validation_fresh(
+    installation: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+    from worktree_manager import automatic_updates_process as process
+    from worktree_manager import automatic_updates_runtime as runtime
+
+    slot = startup.completed_slot(installation).resolve()
+    worker = runtime.Worker(installation)
+    worker.snapshot["runtime"] = str(slot)
+    validate = process.selected_slot
+    calls: list[int] = []
+    owner_thread = threading.get_ident()
+
+    def observed(root: Path) -> Path:
+        calls.append(threading.get_ident())
+        return validate(root)
+
+    monkeypatch.setattr(process, "selected_slot", observed)
+
+    async def exercise() -> None:
+        for _ in range(3):
+            assert not await worker.replace_if_stale()
+        assert len(calls) == 1
+        assert owner_thread not in calls
+        marker = installation / "current-version"
+        replacement = installation / "next-version"
+        replacement.write_bytes(marker.read_bytes())
+        replacement.replace(marker)
+        assert not await worker.replace_if_stale()
+        assert len(calls) == 2
+        (slot / ".install-complete.json").write_text("{", encoding="utf-8")
+        with pytest.raises(PolicyError, match="unavailable"):
+            process.selected_command(installation, ["automatic-updates", "run"])
+
+    asyncio.run(exercise())
+
+
+def test_poll_selection_change_during_validation_cannot_reuse_old_evidence(
+    installation: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from worktree_manager import automatic_updates_process as process
+    from worktree_manager import automatic_updates_runtime as runtime
+
+    slot = startup.completed_slot(installation).resolve()
+    worker = runtime.Worker(installation)
+    worker.snapshot["runtime"] = str(slot)
+    marker = installation / "current-version"
+    original = marker.read_bytes()
+    calls = []
+
+    def racing(root: Path) -> Path:
+        calls.append(root)
+        if len(calls) == 1:
+            marker.write_text("0.2.0\n", encoding="utf-8")
+        return slot
+
+    monkeypatch.setattr(process, "selected_slot", racing)
+
+    async def exercise() -> None:
+        with pytest.raises(PolicyError, match="selection changed"):
+            await worker.replace_if_stale()
+        marker.write_bytes(original)
+        assert not await worker.replace_if_stale()
+        assert len(calls) == 2
+
+    asyncio.run(exercise())

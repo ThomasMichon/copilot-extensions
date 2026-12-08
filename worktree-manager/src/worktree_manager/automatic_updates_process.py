@@ -172,8 +172,9 @@ def ensure_worker(root: Path, *, timeout: float = 15.0) -> dict[str, Any]:
     from .automatic_updates_autostart import activate_autostart, inspect_autostart
     from .automatic_updates_policy import load_policy
 
-    if load_policy(root).owner != "manager":
-        raise PolicyError("Manager automatic maintenance is not enabled")
+    owner = load_policy(root).owner
+    if owner != "manager":
+        return {"running": False, "state": owner}
     registration = inspect_autostart(root)
     status = worker_status(root)
     if registration.get("activation") == "blocked":

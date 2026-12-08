@@ -28,6 +28,8 @@ require disabling the prior owner; no repository discovery grants consent.
 An automatic trigger requires its corresponding owner, while explicit manual
 updates remain independent of automatic consent. The admission adapter serializes
 both under the installation's update transaction.
+Startup and ensure return successfully without starting a worker for a valid
+disabled or external-owner policy; malformed policy remains an error.
 
 No automatic-update flag is added to ordinary callers in this provider layer.
 The existing update event adapter accepts optional trigger/origin arguments while
@@ -41,6 +43,11 @@ Windows startup is scoped to the current user's logged-in session, not a
 logged-out or pre-logon service. Linux/WSL startup requires a running user manager
 and distribution; no linger setting is configured. A worker preserves an active
 update that exceeds its observation budget rather than killing an installer.
+
+Healthy worker polling reuses immutable-slot validation while the selector's
+file identity and metadata are unchanged. Selection observation runs off the
+health-server event loop; selector changes invalidate the cache. Actual command
+launch and handover still perform full selected-slot validation independently.
 
 ## Validation scope
 

@@ -46,6 +46,7 @@ class Worker:
         self.restart_after = 0.0
         self.stop_requested = asyncio.Event()
         self._native_candidate: subprocess.Popen[bytes] | WindowsDaemonProcess | None = None
+        self._selection: tuple[tuple[int, ...], str] | None = None
 
     def request_stop(self) -> None:
         self.snapshot["stop_requested"] = True
@@ -146,12 +147,31 @@ class Worker:
         )
         self.publish()
 
+    def _selector_generation(self) -> tuple[int, ...]:
+        info = (self.root / "current-version").lstat()
+        return (
+            info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns,
+        )
+
+    def _selected_runtime(self) -> str:
+        """Cache immutable-slot validation only for polling, never for a launch."""
+        generation = self._selector_generation()
+        if self._selection is not None and self._selection[0] == generation:
+            return self._selection[1]
+        self._selection = None
+        selected = str(process.selected_slot(self.root).resolve())
+        if self._selector_generation() != generation:
+            raise PolicyError("Manager selection changed during observation")
+        self._selection = (generation, selected)
+        return selected
+
     async def replace_if_stale(self) -> bool:
         if not self.snapshot["self_cycle_enabled"]:
             return False
         if time.time() < self.restart_after:
             return False
-        if str(process.selected_slot(self.root).resolve()) == self.snapshot["runtime"]:
+        if await asyncio.to_thread(self._selected_runtime) == self.snapshot["runtime"]:
             return False
         from .automatic_updates_autostart import native_supervisor_state
 
@@ -259,7 +279,7 @@ class Worker:
 
     async def _run(self) -> int:
         if load_policy(self.root).owner != "manager":
-            raise PolicyError("Manager automatic maintenance is not enabled")
+            return 0
         server = await asyncio.start_server(self.health, "127.0.0.1", 0, limit=16384)
         self.snapshot["port"] = server.sockets[0].getsockname()[1]
         candidate_path = None

@@ -293,6 +293,10 @@ def main(argv: list[str]) -> int:
         return 1
     if isinstance(worker, dict) and worker.get("activation") == "blocked":
         return 1
+    if args.action == "ensure" and isinstance(worker, dict) and worker.get("state") in {
+        "disabled", "external",
+    }:
+        return 0
     return 1 if isinstance(worker, dict) and worker.get("running") is False and args.action in (
         "enable", "enroll", "ensure",
     ) else 0

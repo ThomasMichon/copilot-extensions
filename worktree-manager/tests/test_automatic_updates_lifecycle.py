@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator, Literal
 
 import pytest
 from agent_procutil import DaemonSpawnError
@@ -22,6 +24,76 @@ from worktree_manager import automatic_updates_runtime as runtime
 
 def _enabled(root: Path) -> None:
     policy.configure(root, owner="manager", provenance="user", project="example")
+    (root / "current-version").write_text("0.1.0\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("owner", ["disabled", "external"])
+@pytest.mark.parametrize("entry", ["run", "_run"])
+def test_startup_non_manager_policy_exits_without_starting_a_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    owner: Literal["disabled", "external"], entry: str,
+) -> None:
+    policy.configure(
+        tmp_path, owner=owner, provenance="user",
+        external_controller="example-controller" if owner == "external" else None,
+    )
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("inactive startup opened a server")
+
+    admissions = []
+
+    @contextmanager
+    def admission(*args: object, **kwargs: object) -> Iterator[None]:
+        admissions.append("entered")
+        try:
+            yield
+        finally:
+            admissions.append("closed")
+
+    monkeypatch.setattr(runtime, "admit_daemon_instance", admission)
+    monkeypatch.setattr(asyncio, "start_server", forbidden)
+    worker = runtime.Worker(tmp_path)
+    assert asyncio.run(getattr(worker, entry)()) == 0
+    assert not worker.lease.held
+    assert not (policy.state_dir(tmp_path) / process.STATUS_NAME).exists()
+    assert admissions == (["entered", "closed"] if entry == "run" else [])
+
+
+@pytest.mark.parametrize("owner", ["disabled", "external"])
+def test_ensure_non_manager_policy_is_successful_and_effect_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    owner: Literal["disabled", "external"],
+) -> None:
+    from worktree_manager import automatic_updates_cli as cli
+
+    policy.configure(
+        tmp_path, owner=owner, provenance="user",
+        external_controller="example-controller" if owner == "external" else None,
+    )
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("inactive ensure reached startup or worker observation")
+
+    monkeypatch.setattr(autostart, "inspect_autostart", forbidden)
+    monkeypatch.setattr(process, "worker_status", forbidden)
+    assert process.ensure_worker(tmp_path)["state"] == owner
+    assert cli.main(["ensure", "--root", str(tmp_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["worker"]["state"] == owner
+
+
+@pytest.mark.parametrize("entry", ["run", "_run"])
+def test_invalid_startup_policy_still_fails_without_starting_a_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    (tmp_path / policy.POLICY_NAME).write_text("{", encoding="utf-8")
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("invalid startup opened a server")
+
+    monkeypatch.setattr(asyncio, "start_server", forbidden)
+    with pytest.raises(policy.PolicyError, match="invalid automatic update policy"):
+        asyncio.run(getattr(runtime.Worker(tmp_path), entry)())
 
 
 def test_worker_stays_responsive_and_drains_overdue_update_before_disable(
