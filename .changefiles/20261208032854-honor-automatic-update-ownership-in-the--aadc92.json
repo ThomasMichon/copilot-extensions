@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve incomplete maintenance restore outcomes and sweep success history without changing update execution or enabling ownership.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
