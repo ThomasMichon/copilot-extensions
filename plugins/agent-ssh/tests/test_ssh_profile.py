@@ -323,7 +323,7 @@ def test_wsl_transport_interop_proxycommand() -> None:
     fragment = ssh_profile.render_fragment(cfg, wsl)
     assert "Host devbox-wsl" in fragment
     assert (
-        "ProxyCommand wsl.exe -d Ubuntu -u agent exec nc 127.0.0.1 2200" in fragment
+        "ProxyCommand wsl.exe -d Ubuntu -u agent exec nc -N 127.0.0.1 2200" in fragment
     )
     assert "User agent" in fragment
     assert "IdentityFile ~/.ssh/id_ed25519" in fragment
@@ -417,7 +417,7 @@ def test_wsl_emit_registry_from_machines_yaml() -> None:
     # Round-trip: the emitted registry renders the interop ProxyCommand.
     wsl = _load_transport("wsl")
     fragment = ssh_profile.render_fragment(reg, wsl)
-    assert "ProxyCommand wsl.exe -d Ubuntu -u agent exec nc 127.0.0.1 2200" in fragment
+    assert "ProxyCommand wsl.exe -d Ubuntu -u agent exec nc -N 127.0.0.1 2200" in fragment
 
 
 @pytest.mark.parametrize("selector", ["guest-custom", "guest-profile", "desktop", "os-host"])
@@ -453,7 +453,7 @@ def test_wsl_emit_registry_independent_logical_profile(tmp_path: Path, selector:
     assert registry["machines"][0]["port"] == 2207
     fragment = ssh_profile.render_fragment(registry, _load_transport("wsl"))
     assert "Host guest-profile" in fragment
-    assert "ProxyCommand wsl.exe -d Ubuntu -u developer exec nc 127.0.0.1 2207" in fragment
+    assert "ProxyCommand wsl.exe -d Ubuntu -u developer exec nc -N 127.0.0.1 2207" in fragment
 
 
 @pytest.mark.parametrize("environments", [
