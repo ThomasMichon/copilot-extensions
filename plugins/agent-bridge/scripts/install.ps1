@@ -3396,14 +3396,15 @@ function Invoke-Uninstall {
         $owned = @()
         foreach ($candidateId in @($candidateIds | Select-Object -Unique)) {
             $row = @($rows | Where-Object { [int]$_.ProcessId -eq $candidateId }) | Select-Object -First 1
-            # Optional interpreter flags precede -m; start options (--port N --passive ...) trail it.
-            if (-not $row -or [string]$row.CommandLine -notmatch '(?i)(?:^|\s)-m\s+agent_bridge\s+(?:start|service\s+start\s+--direct)(?:\s+--[\w-]+(?:\s+[^\s-]\S*)?)*\s*$') {
+            # Optional interpreter flags precede -m; start options trail it as --flag, --opt value
+            # or --opt=value, where a value may be double-quoted (e.g. a worktree path with spaces).
+            if (-not $row -or [string]$row.CommandLine -notmatch '(?i)(?:^|\s)-m\s+agent_bridge\s+(?:start|service\s+start\s+--direct)(?:\s+--[\w-]+(?:=(?:"[^"]*"|[^\s"]+)|\s+(?:"[^"]*"|[^\s"-][^\s"]*))?)*\s*$') {
                 throw "Runtime still in use by an unclassified process (pid=$candidateId)"
             }
             if (-not (& $isCurrentUser $row)) { throw 'Bridge daemon user ownership cannot be validated' }
             if ($candidateId -notin $inRootIds) {
                 $entries = $activeEntries
-                if ([string]$row.CommandLine -match '(?i)\s--serving-launch-id[\s=]([0-9a-f]{32})(?=\s|$)') {
+                if ([string]$row.CommandLine -match '(?i)\s--serving-launch-id[\s=]"?([0-9a-f]{32})"?(?=\s|$)') {
                     $launchId = $Matches[1]
                     $record = & $readReceipt "serving-launch-$launchId.json"
                     if ([string](& $field $record 'launch_id') -eq $launchId) { $entries += $record }

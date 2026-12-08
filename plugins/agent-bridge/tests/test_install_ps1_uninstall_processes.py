@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -78,8 +79,8 @@ def _listener(pid: int) -> dict[str, object]:
 
 
 def _classify(tmp_path: Path, rows: list[dict[str, object]], *, receipt: int | None = None,
-              listeners: list[dict[str, object]] | None = None, active: dict[str, object] | None = None,
-              launch: dict[str, object] | None = None) -> str:
+              listeners: list[dict[str, object]] | None = None, active: Mapping[str, object] | None = None,
+              launch: Mapping[str, object] | None = None) -> str:
     install_dir = tmp_path / "agent-bridge"
     install_dir.mkdir()
     pid_file = install_dir / "agent-bridge.pid"
@@ -108,10 +109,11 @@ def _classify(tmp_path: Path, rows: list[dict[str, object]], *, receipt: int | N
     return lines[0]
 
 
-_ROOT_PROOFS = {
-    "active": {"active": {"active": _proof(4100)}},
-    "previous": {"active": {"active": _proof(4999), "previous": _proof(4100)}},
-    "serving-launch": {"launch": {"launch_id": _LAUNCH, **_proof(4100)}},
+# (active.json, serving-launch receipt) that names the daemon as this root's.
+_ROOT_PROOFS: dict[str, tuple[Mapping[str, object] | None, Mapping[str, object] | None]] = {
+    "active": ({"active": _proof(4100)}, None),
+    "previous": ({"active": _proof(4999), "previous": _proof(4100)}, None),
+    "serving-launch": (None, {"launch_id": _LAUNCH, **_proof(4100)}),
 }
 
 
@@ -119,31 +121,44 @@ _ROOT_PROOFS = {
 @pytest.mark.parametrize("source", ["pid-receipt", "endpoint-listener"])
 def test_uv_store_daemon_named_by_a_root_receipt_is_admitted(tmp_path: Path, source: str, proof: str) -> None:
     rows = [_row(4100, 1, "python.exe", _UV_PYTHON, _DAEMON)]
+    active, launch = _ROOT_PROOFS[proof]
     outcome = _classify(
         tmp_path, rows,
         receipt=4100 if source == "pid-receipt" else None,
         listeners=[_listener(4100)] if source == "endpoint-listener" else None,
-        **_ROOT_PROOFS[proof],
+        active=active, launch=launch,
     )
     assert outcome == "OWNED:4100"
 
 
+@pytest.mark.parametrize("options", [
+    r'--source-worktree "C:\repos\source tree" --serving-launch-id ' + _LAUNCH,
+    r'--source-worktree="C:\repos\source tree" --serving-launch-id ' + _LAUNCH,
+    f"--port={_ACTIVE_PORT} --serving-launch-id={_LAUNCH}",
+    f'--passive --serving-launch-id "{_LAUNCH}"',
+], ids=["quoted-value", "quoted-equals-value", "equals-values", "quoted-launch-id"])
+def test_quoted_and_equals_daemon_options_are_admitted(tmp_path: Path, options: str) -> None:
+    rows = [_row(4100, 1, "python.exe", _UV_PYTHON, f'"{_UV_PYTHON}" -m agent_bridge start {options}')]
+    launch = {"launch_id": _LAUNCH, **_proof(4100)}
+    assert _classify(tmp_path, rows, receipt=4100, launch=launch) == "OWNED:4100"
+
+
 @pytest.mark.parametrize("source", ["pid-receipt", "endpoint-listener"])
-@pytest.mark.parametrize("proof", [
-    {"active": {}},
-    {"active": {"active": _proof(4999)}},
-    {"active": {"active": _proof(4100, start=_born(4100) + 11)}},
-    {"launch": {"launch_id": _LAUNCH, **_proof(4100, start=_born(4100) + 11)}},
+@pytest.mark.parametrize("active, launch", [
+    ({}, None),
+    ({"active": _proof(4999)}, None),
+    ({"active": _proof(4100, start=_born(4100) + 11)}, None),
+    (None, {"launch_id": _LAUNCH, **_proof(4100, start=_born(4100) + 11)}),
 ], ids=["no-receipt", "other-root-daemon", "recycled-pid", "stale-launch-receipt"])
 def test_same_user_daemon_of_another_install_root_blocks_uninstall(
-    tmp_path: Path, source: str, proof: dict[str, dict[str, object]],
+    tmp_path: Path, source: str, active: Mapping[str, object] | None, launch: Mapping[str, object] | None,
 ) -> None:
     rows = [_row(4100, 1, "python.exe", _UV_PYTHON, _DAEMON)]
     outcome = _classify(
         tmp_path, rows,
         receipt=4100 if source == "pid-receipt" else None,
         listeners=[_listener(4100)] if source == "endpoint-listener" else None,
-        **proof,
+        active=active, launch=launch,
     )
     assert outcome == "THROW:Bridge process does not belong to this install root (pid=4100)"
 
@@ -192,6 +207,8 @@ def test_any_other_child_of_the_daemon_still_blocks_uninstall(tmp_path: Path, na
     (_DAEMON, "S-1-5-21-222", "user ownership cannot be validated"),
     ("notepad.exe", "SELF", "unclassified process (pid=5000)"),
     (f'python.exe -m agent_bridge status --port {_ACTIVE_PORT}', "SELF", "unclassified process (pid=5000)"),
+    ("python.exe -m agent_bridge start extra-arg", "SELF", "unclassified process (pid=5000)"),
+    (r'python.exe -m agent_bridge start --source-worktree "C:\repos\unclosed', "SELF", "unclassified process (pid=5000)"),
 ])
 def test_foreign_or_non_daemon_process_on_the_bridge_identity_blocks_uninstall(
     tmp_path: Path, source: str, command: str, sid: str, message: str,
