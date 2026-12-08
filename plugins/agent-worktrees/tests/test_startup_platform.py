@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import platform
 import subprocess
@@ -155,3 +156,42 @@ def test_front_door_git_probe_forwards_shared_headless_kwargs(tmp_path, monkeypa
     monkeypatch.setattr(git_ops, "resolve_to_anchor", lambda path: path)
     assert front_door_cli._git_toplevel(tmp_path) == tmp_path.resolve()
     assert seen["creationflags"] == marker["creationflags"]
+
+
+@pytest.mark.parametrize("event", ["sessionStart", "preToolUse", "postToolUse"])
+def test_hook_client_never_queries_platform(tmp_path, event):
+    # platform.system() runs a WMI query on Windows (~95 ms per hook event).
+    home = tmp_path / "home"
+    home.mkdir()
+    plugin = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    for name in ("AGENT_HOME", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_WORKTREES_PAYLOAD_ROOT",
+                 "AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION",
+                 "AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION"):
+        env.pop(name, None)
+    env.update(HOME=str(home), USERPROFILE=str(home), COPILOT_PLUGIN_ROOT=str(plugin))
+    script = """
+import platform, runpy, sys
+class UnexpectedDiscovery(BaseException):
+    pass
+def forbidden(*_args, **_kwargs):
+    raise UnexpectedDiscovery("hook queried platform/uname/WMI")
+platform.system = forbidden
+platform.uname = forbidden
+sys.argv = [sys.argv[1], sys.argv[2]]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except SystemExit:
+    pass
+"""
+    payload = json.dumps({
+        "sessionId": "fixture", "timestamp": 1, "cwd": str(tmp_path), "source": "new",
+        "toolName": "bash", "toolArgs": json.dumps({"command": "echo fixture"}),
+    })
+    completed = subprocess.run(
+        [sys.executable, "-S", "-c", script, str(plugin / "scripts" / "hook_client.py"), event],
+        input=payload, cwd=tmp_path, env=env, capture_output=True, text=True,
+        timeout=20, **no_window_kwargs(),
+    )
+    assert "UnexpectedDiscovery" not in completed.stderr, completed.stderr
+    assert completed.returncode == 0, completed.stderr

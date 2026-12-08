@@ -6,7 +6,7 @@ establish ownership. This module must remain importable with isolated Python.
 
 from __future__ import annotations
 
-import platform
+import sys
 from pathlib import Path
 
 
@@ -26,9 +26,10 @@ def process_start_time(pid: int) -> str | None:
     """
     if pid <= 0:
         return None
-    if platform.system() == "Windows":
+    # sys.platform avoids platform.system(), which queries WMI on Windows.
+    if sys.platform == "win32":
         return _start_time_windows(pid)
-    if platform.system() == "Darwin":
+    if sys.platform == "darwin":
         return _start_time_darwin(pid)
     return _start_time_posix(pid)
 
@@ -70,7 +71,7 @@ def process_is_alive(pid: int, birth: str) -> bool:
     """Require the original birth and native live state, not a retained dead PID."""
     if not isinstance(birth, str) or not birth:
         return False
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         return _start_time_windows(pid, require_live=True) == birth
     return process_start_time(pid) == birth
 

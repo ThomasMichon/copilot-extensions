@@ -7,7 +7,6 @@ import importlib.util
 import hashlib
 import json
 import os
-import platform
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -25,7 +24,8 @@ def _legacy_home(environment: Mapping[str, str]) -> Path:
     override = environment.get("AGENT_HOME", "").strip()
     if override:
         return Path(override)
-    if platform.system() == "Windows":
+    # sys.platform avoids platform.system(), which queries WMI on Windows.
+    if sys.platform == "win32":
         return Path(environment.get("USERPROFILE") or Path.home())
     return Path(environment.get("HOME") or Path.home())
 
