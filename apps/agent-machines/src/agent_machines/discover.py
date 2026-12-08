@@ -41,7 +41,9 @@ LEGACY_MACHINE_STATE_ROOT = ".agent-machines"  # marketplace-isolation: allow le
 MACHINE_STATE_ROOT = str(CANONICAL_MACHINE_STATE_ROOT)
 ALL_PACKAGES_DIR = "all"
 MACHINES_PACKAGES_DIR = "machines"
-LEGACY_MACHINE_STATE_DIR = ".github/machine-state"
+#: Retired flat package directory. Discovery never reads it; ``doctor``
+#: reports it and ``migrate`` moves its packages to the canonical root.
+RETIRED_MACHINE_STATE_DIR = ".github/machine-state"
 MARKETPLACE_OVERLAYS_DIR = CANONICAL_MACHINE_STATE_ROOT / "marketplaces"
 PROJECT_CONFIG_FILE = "config.yaml"
 _AWT = ".agent-worktrees"  # marketplace-isolation: allow registry
@@ -105,7 +107,9 @@ class RepoCandidate:
         return bool(self.required_by)
 
 
-def resolve_repo_path(name: str, entry: dict, srcroot: dict, plat: str) -> Path | None:
+def resolve_repo_path(
+    name: str, entry: dict[str, Any], srcroot: dict[str, Any], plat: str,
+) -> Path | None:
     """Resolve a repo's checkout path on ``plat`` from its registry entry.
 
     Paths in ``repos.yaml`` may be written with a ``~`` home shorthand (e.g. a
@@ -122,7 +126,7 @@ def resolve_repo_path(name: str, entry: dict, srcroot: dict, plat: str) -> Path 
     return None
 
 
-def read_registry(path: Path | None = None) -> dict:
+def read_registry(path: Path | None = None) -> dict[str, Any]:
     """Read ``repos.yaml`` (graceful): return ``{}`` when it is missing/unreadable."""
     path = path or registry_path()
     if not path.exists():
@@ -133,7 +137,7 @@ def read_registry(path: Path | None = None) -> dict:
         return {}
 
 
-def read_projects(path: Path | None = None) -> dict:
+def read_projects(path: Path | None = None) -> dict[str, Any]:
     """Read ``projects.yaml`` (graceful): return ``{}`` when missing/unreadable."""
     path = path or projects_path()
     if not path.exists():
@@ -144,7 +148,7 @@ def read_projects(path: Path | None = None) -> dict:
         return {}
 
 
-def read_global_config(path: Path | None = None) -> dict:
+def read_global_config(path: Path | None = None) -> dict[str, Any]:
     """Read the machine-wide agent-worktrees config, gracefully when absent."""
     path = path or global_config_path()
     if not path.is_file():
@@ -156,7 +160,7 @@ def read_global_config(path: Path | None = None) -> dict:
     return config if isinstance(config, dict) else {}
 
 
-def _project_config(project: Any) -> dict:
+def _project_config(project: Any) -> dict[str, Any]:
     """Read one adopted project's machine-local config without requiring agent-worktrees."""
     if not isinstance(project, dict) or not project.get("config_dir"):
         return {}
@@ -170,7 +174,9 @@ def _project_config(project: Any) -> dict:
     return config if isinstance(config, dict) else {}
 
 
-def _registered_repo_entry(repos: dict, name: str) -> tuple[str, dict] | None:
+def _registered_repo_entry(
+    repos: dict[str, Any], name: str,
+) -> tuple[str, dict[str, Any]] | None:
     """Return a canonical registry entry, matching repository names case-insensitively."""
     folded = name.casefold()
     for registered_name, entry in repos.items():
@@ -199,8 +205,8 @@ def _repo_requires_external_state(repo_path: Path) -> bool:
 
 
 def adopted_project_repos(
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> list[RepoCandidate]:
     """Resolve adopted project roots without evaluating supplemental bindings."""
     proj = projects if projects is not None else read_projects()
@@ -237,9 +243,9 @@ def _bound_supplement(
     project: Any,
     project_path: Path,
     *,
-    repos: dict,
-    srcroot: dict,
-    global_config: dict,
+    repos: dict[str, Any],
+    srcroot: dict[str, Any],
+    global_config: dict[str, Any],
     platform_name: str,
 ) -> RepoCandidate | None:
     """Resolve one project's active direct supplemental repository."""
@@ -287,7 +293,7 @@ def _bound_supplement(
 
 def resolve_registered_repo(
     name: str,
-    registry: dict | None = None,
+    registry: dict[str, Any] | None = None,
 ) -> tuple[str, Path] | None:
     """Resolve one canonical repos.yaml entry without requiring project adoption."""
     reg = registry if registry is not None else read_registry()
@@ -307,7 +313,7 @@ def resolve_registered_repo(
     return (canonical_name, path) if path is not None else None
 
 
-def registered_repos(registry: dict | None = None) -> list[RepoCandidate]:
+def registered_repos(registry: dict[str, Any] | None = None) -> list[RepoCandidate]:
     """Resolve every canonical repos.yaml entry without relationship evaluation."""
     reg = registry if registry is not None else read_registry()
     if not isinstance(reg, dict):
@@ -330,8 +336,8 @@ def registered_repos(registry: dict | None = None) -> list[RepoCandidate]:
 
 
 def candidate_repos(
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> list[RepoCandidate]:
     """Resolve adopted projects plus their declared supplemental package repositories.
 
@@ -395,9 +401,9 @@ def project_scope_repos(
     project_name: str,
     project_path: Path,
     project_anchor: Path | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
-    global_config: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
+    global_config: dict[str, Any] | None = None,
 ) -> list[RepoCandidate] | None:
     """Resolve one adopted project plus its direct required supplement.
 
@@ -537,15 +543,12 @@ def _validate_canonical_root(root: Path) -> None:
         )
 
 
-def _selected_repo_package_root(repo_path: Path) -> tuple[Path | None, str]:
+def _selected_repo_package_root(repo_path: Path) -> Path | None:
     canonical = repo_path / MACHINE_STATE_ROOT
     if canonical.exists():
-        return canonical, "structured"
+        return canonical
     legacy = repo_path / LEGACY_MACHINE_STATE_ROOT
-    if legacy.exists():
-        return legacy, "structured"
-    fallback = repo_path / LEGACY_MACHINE_STATE_DIR
-    return (fallback, "flat-legacy") if fallback.exists() else (None, "flat-legacy")
+    return legacy if legacy.exists() else None
 
 
 def _marketplace_overlay_root(repo_path: Path) -> Path | None:
@@ -575,14 +578,11 @@ def _package_file_layers_in_repo(
     accepted_machines: tuple[str, ...] | None = None,
 ) -> list[tuple[str, list[Path]]]:
     layers: list[tuple[str, list[Path]]] = []
-    root, layout_kind = _selected_repo_package_root(repo_path)
+    root = _selected_repo_package_root(repo_path)
     if root is not None:
-        files = (
-            _structured_package_files(root, machine, accepted_machines)
-            if layout_kind == "structured"
-            else _yaml_files(root)
+        layers.append(
+            ("structured", _structured_package_files(root, machine, accepted_machines))
         )
-        layers.append((layout_kind, files))
     overlay = _marketplace_overlay_root(repo_path)
     if overlay is not None:
         layers.append(("structured", _structured_package_files(overlay, machine, accepted_machines)))
@@ -620,9 +620,9 @@ def package_files_in_repo(
     """Resolve effective package files with bounded legacy fallback.
 
     ``.copilot-extensions/agent-machines/`` is authoritative whenever it
-    exists. Legacy ``.agent-machines/`` remains readable, and the older
-    ``.github/machine-state/`` directory is consulted only when neither newer
-    root exists. An explicit marketplace overlay under
+    exists. Legacy ``.agent-machines/`` remains readable only when the
+    canonical root is absent. The retired ``.github/machine-state/``
+    directory is never read. An explicit marketplace overlay under
     ``.copilot-extensions/agent-machines/marketplaces/<marketplace-id>/`` may
     add or replace packages on top of the selected base layer.
     """
@@ -740,8 +740,8 @@ def user_scoped_packages(
 
 def discover(
     machine: str | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
     require_enable: bool = False,
     accepted_machines: tuple[str, ...] | None = None,
 ) -> list[DiscoveredRepo]:
@@ -754,10 +754,10 @@ def discover(
     ``.copilot-extensions/agent-machines/machines/<machine>/`` packages that
     (b) gate to ``machine``. Plugin-enable status is annotated; set
     ``require_enable`` to also require the project to enable
-    ``agent-machines``. Legacy ``.agent-machines/`` and
-    ``.github/machine-state/`` locations are used only when the canonical root
-    is absent. A home-relative :func:`user_package_root` (no adopted repo
-    required) is always additionally scanned -- see its docstring.
+    ``agent-machines``. The legacy ``.agent-machines/`` location is used only
+    when the canonical root is absent. A home-relative
+    :func:`user_package_root` (no adopted repo required) is always
+    additionally scanned -- see its docstring.
     """
     candidates = candidate_repos(registry, projects)
     if not machine:

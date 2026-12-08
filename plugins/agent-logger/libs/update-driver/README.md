@@ -347,6 +347,36 @@ expose the existing switches, not a new policy store or recurring-controller
 enrollment. A retained old worker must be upgraded before claiming enforcement
 of a newly supported Manager-policy veto.
 
+### Queued automatic ownership
+
+`QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY = "queued-automatic-ownership/v1"`
+identifies executing-driver support for the optional version-1
+`automatic-updates.json` ownership policy. Raw automatic `engine` and
+software-enabled `engine-launch-update` requests re-read it before becoming
+running, under the queue's existing execution lock. An absent policy preserves
+standalone behavior; an enrolled Manager/external owner, explicit disable or
+invalid/unreadable policy yields a durable exit `3` without a product runner.
+Explicit/manual updates and independent cells retain their existing scope.
+Manager requests retain their origin-specific admission and nested handoff;
+an engine participating in that same request does not submit another request.
+
+The shared `update_driver.automatic_updates` module owns this policy's strict
+reader and model. Manager policy publication uses its `enrollment_custody()`
+barrier: the same canonical queue `execution.lock`, not a lock held by the
+submitting/waiting CLI. A live worker therefore excludes ownership changes even
+after that CLI exits. Enrollment refuses a busy execution owner without changing
+policy; it neither drains pending work nor creates a queue database. Existing
+Manager foreground/policy locks remain in place, without another executor,
+participant protocol or installation journal.
+
+Qualify the actual selected driver and enrollment writer before relying on
+this boundary: older workers do not enforce it, and older enrollment writers
+do not take the queue lock. Updating a payload alone upgrades neither one.
+Caller migration, legacy scheduler retirement, enrollment and native
+Windows caller-Job survival remain separate qualification gates. The fixture
+process regression covers waiter exit and retained worker custody, not host
+enrollment or production Windows Job escape.
+
 ## Execution and borrowed custody
 
 The default executor reads each persisted trusted runner over a subprocess

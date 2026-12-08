@@ -24,7 +24,14 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from attribution_profile import Profile, ProfileError, guidance as profile_guidance, load_profile
+from attribution_profile import (
+    LEGACY_REPO_PROFILE_NOTICE,
+    Profile,
+    ProfileError,
+    guidance as profile_guidance,
+    load_profile,
+    repo_profile_path,
+)
 
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
 _MAX_INPUT_BYTES = 64 * 1024
@@ -33,6 +40,16 @@ _SUBPROCESS_TIMEOUT_S = 10.0
 _GIT_SUBPROCESS_TIMEOUT_S = 5.0
 _GUIDANCE_HEADER = "# AI attribution session guidance\n\n"
 _CONSERVATIVE_HEADER = "Disclose AI for ALL contributions.\n\n"
+_DIAGNOSTIC_PREFIX = "[ai-attribution] "
+_MAX_DIAGNOSTIC_BYTES = 64 * 1024
+LEGACY_REPO_CONFIG_NOTICE = (
+    "deprecated .github/ai-attribution.conf; "
+    "move it to .copilot-extensions/ai-attribution/config.conf"
+)
+#: Policy-producer diagnostics delivered to the session. Hook stderr is not
+#: shown to the agent, so these exact lines are carried into the guidance;
+#: any other producer stderr is never copied.
+_FORWARDED_NOTICES = frozenset({LEGACY_REPO_CONFIG_NOTICE})
 
 #: The full policy computation (spawn a fresh shell interpreter to run
 #: emit-policy.*, which itself shells out to git and reads config files) costs
@@ -43,8 +60,9 @@ _CONSERVATIVE_HEADER = "Disclose AI for ALL contributions.\n\n"
 #: resolution here (which would risk drifting out of sync with it). A cache
 #: read/write failure of any kind always falls through to a full recompute; a
 #: stale-but-unexpired cache is the only risk this introduces, bounded by the
-#: TTL below.
-_CACHE_FORMAT_VERSION = 3
+#: TTL below. Version 4 caches watch both repository profile locations and
+#: carry forwarded configuration notices; older entries are recomputed.
+_CACHE_FORMAT_VERSION = 4
 _CACHE_TTL_SECONDS = int(os.environ.get("AI_ATTRIBUTION_CACHE_TTL_SECONDS", "3600"))
 #: Escape hatch for an operator (or a future setup/refresh skill step) who
 #: knows policy/config changed and does not want to wait out the TTL.
@@ -87,6 +105,34 @@ def _contributor_argv(root: Path) -> list[str] | None:
     return [shell, str(script)]
 
 
+def _forwarded_notices(stderr: bytes | None) -> list[str]:
+    if not stderr:
+        return []
+    text = stderr[:_MAX_DIAGNOSTIC_BYTES].decode("utf-8", "replace")
+    notices: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith(_DIAGNOSTIC_PREFIX):
+            continue
+        notice = line[len(_DIAGNOSTIC_PREFIX):]
+        if notice in _FORWARDED_NOTICES and notice not in notices:
+            notices.append(notice)
+    return notices
+
+
+def _with_notices(guidance: str, notices: list[str]) -> str:
+    """Append each notice to guidance while the bounded session file still fits."""
+    reserve = max(len(_GUIDANCE_HEADER.encode("utf-8")), len(_CONSERVATIVE_HEADER.encode("utf-8")))
+    for notice in notices:
+        line = f"Configuration notice: {notice}."
+        if line in guidance:
+            continue
+        candidate = guidance + "\n\n" + line
+        if reserve + len((candidate + "\n").encode("utf-8")) <= _GUIDANCE_MAX_BYTES:
+            guidance = candidate
+    return guidance
+
+
 def _run_contributor(root: Path, payload: bytes) -> str:
     argv = _contributor_argv(root)
     if argv is None:
@@ -105,7 +151,13 @@ def _run_contributor(root: Path, payload: bytes) -> str:
         return ""
     if completed.returncode != 0:
         return ""
-    return _additional_context(completed.stdout)
+    guidance = _additional_context(completed.stdout)
+    if not guidance:
+        return ""
+    notices = _forwarded_notices(getattr(completed, "stderr", None))
+    for notice in notices:
+        print(_DIAGNOSTIC_PREFIX + notice, file=sys.stderr)
+    return _with_notices(guidance, notices)
 
 
 def _repo_root(cwd: str) -> str:
@@ -320,6 +372,13 @@ def write_session_guidance(payload: Mapping[str, object], *, home: Path | None =
                 )
                 if len((header + guidance + notice + "\n").encode("utf-8")) <= _GUIDANCE_MAX_BYTES:
                     guidance += notice
+        if repo_root:
+            try:
+                legacy_profile = repo_profile_path(Path(repo_root))[2]
+            except OSError:
+                legacy_profile = False
+            if legacy_profile:
+                guidance = _with_notices(guidance, [LEGACY_REPO_PROFILE_NOTICE])
         if cwd and not errors:
             _cache_profile(
                 home, _repo_cache_key(cwd, root=repo_root), profile, guidance, repo_root, header

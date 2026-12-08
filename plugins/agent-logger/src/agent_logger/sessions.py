@@ -44,12 +44,19 @@ import tempfile
 import zipfile
 import zlib
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, TextIO
 
+from agent_logger.journal_chain import (
+    HEAD_SEGMENT,
+    OpenSegment,
+    iter_history_lines,
+    live_segment_opener,
+    segment_number,
+)
 from agent_logger.session_codecs import (
     ArchiveMemberDigest,
     _validate_member_name,
@@ -656,7 +663,8 @@ def archive_session(session_dir: Path, store: Path, *, codec: str = "targz") -> 
     """
     from agent_logger.sync.worktree_state_namespace import ordinary_publication
     from agent_logger.sync.worktree_state_preservation import (
-        WorktreeStatePreservationError, require_disposable_tree,
+        WorktreeStatePreservationError,
+        require_disposable_tree,
     )
 
     require_disposable_tree(session_dir)
@@ -761,14 +769,8 @@ def open_member_stream(ref: SessionRef, member: str) -> Iterator[BinaryIO | None
 
 
 @contextmanager
-def open_events_stream(ref: SessionRef) -> Iterator[TextIO | None]:
-    """Yield ``events.jsonl`` as lazily-decoded UTF-8 text, or ``None``.
-
-    Decoding is incremental (``errors="replace"``, lines split on ``\\n``
-    only), matching a whole-file decode while keeping memory bounded for
-    multi-gigabyte transcripts. Iterate the yielded stream line by line.
-    """
-    with open_member_stream(ref, EVENTS_MEMBER) as raw:
+def _open_text_member(ref: SessionRef, member: str) -> Iterator[TextIO | None]:
+    with open_member_stream(ref, member) as raw:
         if raw is None:
             yield None
         else:
@@ -778,3 +780,50 @@ def open_events_stream(ref: SessionRef) -> Iterator[TextIO | None]:
             finally:
                 # The owning context closes ``raw``; don't let the wrapper do it twice.
                 text.detach()
+
+
+@contextmanager
+def open_events_stream(ref: SessionRef) -> Iterator[Iterator[str] | None]:
+    """Yield the session's event history as lazily-decoded UTF-8 lines, or ``None``.
+
+    Decoding is incremental (``errors="replace"``, lines split on ``\\n``
+    only), matching a whole-file decode while keeping memory bounded for
+    multi-gigabyte transcripts. Rotated ``events.<n>.jsonl`` segments are
+    read oldest first without the head's link and checkpoint prefix, so the
+    lines are the session's original history. ``None`` means the session has
+    no ``events.jsonl``.
+    """
+    with ExitStack() as stack:
+        head = stack.enter_context(_open_text_member(ref, EVENTS_MEMBER))
+        if head is None:
+            yield None
+            return
+        segments: list[OpenSegment] = []
+
+        def segment_opener() -> OpenSegment:
+            if not segments:
+                if ref.kind == "live":
+                    segments.append(live_segment_opener(ref.path))
+                else:
+                    # Extract every rotated segment in one archive pass rather
+                    # than re-decompressing the archive for each segment.
+                    tmp = Path(stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="agent-logger-segments-")
+                    ))
+                    _codec_for_archive(ref.path).extract_members(
+                        ref.path, tmp, lambda name: segment_number(name) is not None,
+                    )
+                    segments.append(live_segment_opener(tmp))
+            return segments[0]
+
+        def opener(name: str) -> AbstractContextManager[Iterable[str] | None]:
+            if name == HEAD_SEGMENT:
+                return nullcontext(head)
+            return segment_opener()(name)
+
+        lines = iter_history_lines(opener)
+        try:
+            yield lines
+        finally:
+            # Release any open segment before the extraction directory is removed.
+            lines.close()

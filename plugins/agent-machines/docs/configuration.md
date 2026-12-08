@@ -28,7 +28,8 @@ It does not add a requirement package or change ordinary source-tier selection.
 | Repository `.copilot-extensions/agent-machines/machines/<logical-id>/*.yaml` | Packages for the admitted execution identity/topology aliases. |
 | Repository `marketplaces/<marketplace-id>/all` and `machines/<logical-id>` beneath the same namespace | Explicit installation-marketplace package source, not another marketplace's authority. |
 | User `~/.agent-machines/config/all` and `config/machines/<logical-id>` | Independently authored machine-local packages. |
-| Legacy repository `.agent-machines` and `.github/machine-state` | Native compatibility fallback; canonical source selection wins rather than mixing duplicate filenames. |
+| Legacy repository `.agent-machines` | Native compatibility fallback; canonical source selection wins rather than mixing duplicate filenames. |
+| Retired repository `.github/machine-state` | Never read. `doctor` reports it as an error; `migrate` moves its files to `all/`. |
 
 `candidate_repos`, `_bound_supplement`, `resolve_registered_repo` and
 `project_scope_repos` resolve adopted projects plus required registered

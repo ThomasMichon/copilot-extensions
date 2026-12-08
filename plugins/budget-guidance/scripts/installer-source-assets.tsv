@@ -369,6 +369,7 @@ copy	libs/update-driver/src/update_driver/_invocation.py	libs/update-driver/src/
 copy	libs/update-driver/src/update_driver/_runner.py	libs/update-driver/src/update_driver/_runner.py
 copy	libs/update-driver/src/update_driver/_self_wait.py	libs/update-driver/src/update_driver/_self_wait.py
 copy	libs/update-driver/src/update_driver/authority.py	libs/update-driver/src/update_driver/authority.py
+copy	libs/update-driver/src/update_driver/automatic_updates.py	libs/update-driver/src/update_driver/automatic_updates.py
 copy	libs/update-driver/src/update_driver/boot.py	libs/update-driver/src/update_driver/boot.py
 copy	libs/update-driver/src/update_driver/core.py	libs/update-driver/src/update_driver/core.py
 copy	libs/update-driver/src/update_driver/directory.ps1	libs/update-driver/src/update_driver/directory.ps1
@@ -405,6 +406,8 @@ copy	libs/update-driver/tests/fixtures/dispatch-systemctl.sh	libs/update-driver/
 copy	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1
 copy	libs/update-driver/tests/test_authority.py	libs/update-driver/tests/test_authority.py
 copy	libs/update-driver/tests/test_authority_initialization.py	libs/update-driver/tests/test_authority_initialization.py
+copy	libs/update-driver/tests/test_automatic_ownership.py	libs/update-driver/tests/test_automatic_ownership.py
+copy	libs/update-driver/tests/test_automatic_ownership_process.py	libs/update-driver/tests/test_automatic_ownership_process.py
 copy	libs/update-driver/tests/test_core.py	libs/update-driver/tests/test_core.py
 copy	libs/update-driver/tests/test_directory.py	libs/update-driver/tests/test_directory.py
 copy	libs/update-driver/tests/test_dispatch_prerequisites.py	libs/update-driver/tests/test_dispatch_prerequisites.py

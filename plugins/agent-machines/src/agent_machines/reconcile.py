@@ -602,7 +602,19 @@ class RestoreResult:
 
     @property
     def ok(self) -> bool:
-        return all(r.ok for r in self.resource_results) and all(r.ok for r in self.module_results)
+        return all(
+            r.ok and not (r.type == "runtime-spot-check" and r.status == "deferred")
+            for r in self.resource_results
+        ) and all(r.ok for r in self.module_results)
+
+    @property
+    def deferred(self) -> bool:
+        return (
+            any(r.type == "runtime-spot-check" and r.status == "deferred"
+                for r in self.resource_results)
+            and all(r.ok for r in self.resource_results)
+            and all(r.ok for r in self.module_results)
+        )
 
 
 class RestoreValidationError(RuntimeError):
@@ -737,4 +749,5 @@ def restore_result_to_dict(result: RestoreResult) -> dict[str, Any]:
         "modules": [dataclasses.asdict(m) for m in result.module_results],
         "authority_decisions": result.plan.authority_decisions,
         "ok": result.ok,
+        "deferred": result.deferred,
     }

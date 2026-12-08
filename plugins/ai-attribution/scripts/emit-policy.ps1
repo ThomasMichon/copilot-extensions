@@ -540,6 +540,33 @@ function Read-OperatorConfig(
     Read-PolicyConfig (Join-Path $ResolvedDirectory $RelativePath) 'operator'
 }
 
+# Leaf-only presence: a file, or a link (even a dangling one) at the path.
+function Test-ConfigPresent([string] $Path) {
+    if (Test-Path -LiteralPath $Path) { return $true }
+    try {
+        $Attributes = [int](New-Object IO.FileInfo $Path).Attributes
+        if ($Attributes -eq -1) { return $false }
+        return ($Attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0
+    } catch {
+        return $false
+    }
+}
+
+# The repository config lives under .copilot-extensions/; the retired
+# .github/ location is still read, with a deprecation diagnostic, only when the
+# canonical file is absent. A present but unsafe canonical file never falls
+# back to the legacy one.
+function Read-RepoConfig {
+    $Canonical = Join-Path $script:RepoRoot '.copilot-extensions/ai-attribution/config.conf'
+    $Legacy = Join-Path $script:RepoRoot '.github/ai-attribution.conf'
+    if (Test-ConfigPresent $Canonical) {
+        Read-PolicyConfig $Canonical 'repo'
+    } elseif (Test-ConfigPresent $Legacy) {
+        Write-Diagnostic 'deprecated .github/ai-attribution.conf; move it to .copilot-extensions/ai-attribution/config.conf'
+        Read-PolicyConfig $Legacy 'repo'
+    }
+}
+
 function Invoke-Policy {
     try {
         if ($PSScriptRoot) {
@@ -617,7 +644,7 @@ function Invoke-Policy {
         Read-CustomInstructionConfigs
     }
 
-    Read-PolicyConfig (Join-Path $script:RepoRoot '.github/ai-attribution.conf') 'repo'
+    Read-RepoConfig
 
     $Kernel = "[owner: ai-attribution@$script:PluginVersion] Before publishing, determine the audience of this specific contribution and the repository's host. "
 

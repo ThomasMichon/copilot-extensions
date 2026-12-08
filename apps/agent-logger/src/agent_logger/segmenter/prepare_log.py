@@ -25,6 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from agent_logger.config import RepositoryConfigError, load_config
+from agent_logger.journal_chain import iter_session_history
 from agent_logger.segmenter.platform import detect_machine, sanitize_path_component
 
 
@@ -40,13 +41,12 @@ def _parse_machine(raw: str) -> tuple[str, bool]:
 
 
 def _read_start_time(session_dir: Path) -> str | None:
-    """Try to extract the timestamp from the first event in events.jsonl."""
+    """Try to extract the timestamp from the first event in the session history."""
     events_file = session_dir / "events.jsonl"
     if not events_file.exists():
         return None
     try:
-        with events_file.open("r", encoding="utf-8", errors="replace") as fh:
-            first_line = fh.readline().strip()
+        first_line = next(iter_session_history(session_dir), "").strip()
         if not first_line:
             return None
         obj = json.loads(first_line)

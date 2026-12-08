@@ -18,7 +18,7 @@ script="$root/scripts/write_session_guidance.py"
 
 MAX_INPUT_BYTES=65536
 GUIDANCE_MAX_BYTES=4096
-CACHE_FORMAT_VERSION=3
+CACHE_FORMAT_VERSION=4
 GUIDANCE_HEADER=$'# AI attribution session guidance\n\n'
 SESSION_ID_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 

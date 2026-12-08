@@ -141,7 +141,7 @@ mcp-servers:
   my-upstream:
     type: stdio
     command: agent-mcp # marketplace-isolation: allow mcp-server-startup
-    args: ['bridge', '--config', '.github/agents/my-upstream.mcp.yaml']
+    args: ['bridge', '--config', '.copilot-extensions/agent-mcp/agents/my-upstream.mcp.yaml']
     tools: ['*']
 ```
 
@@ -544,12 +544,19 @@ lookup differs):
 
 | Form | Reference | Lives in | Use for |
 |------|-----------|----------|---------|
-| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.github/agents/<name>.mcp.yaml`) | **repo-scoped agents** — version-controlled, travels with the repo, no deploy |
+| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml`) | **repo-scoped agents** — version-controlled, travels with the repo, no deploy |
 | **Named bridge** | `bridge <name>` | `~/.agent-mcp/bridges/<name>.{yaml,yml,json}` | **personal / cross-repo** MCPs not tied to one checkout |
 | **Plugin-shipped** | `bridge <name>` | `<plugin>/agents/<name>.mcp.yaml` (live directory marketplace or copied under `~/.copilot/installed-plugins/*/*/`) | **a plugin that ships its own sub-agent + MCP** — no user-space copy needed |
 
 Prefer the in-repo `--config` form for any agent that ships inside a repo;
 reserve named bridges for MCPs you use across many repos.
+
+In-repo bridge configs live under `.copilot-extensions/agent-mcp/agents/`. The
+former location, `.github/agents/<name>.mcp.yaml`, is deprecated because
+GitHub Copilot owns `.github/`. When an in-repo `--config` names either
+location, agent-mcp reads the new file first. If only the legacy file exists,
+agent-mcp reads it and prints a one-line deprecation notice to stderr. Move the
+file and update the agent's `--config` argument to migrate.
 
 **Plugin-shipped bridges (no install step).** A Copilot CLI plugin can ship its
 bridge config *inside the plugin* at `agents/<name>.mcp.yaml` (or `mcp/…`) and its
@@ -642,7 +649,7 @@ bridge) is not yet performed — set `server.protocol` to match the client inste
 ## Config file
 
 ```yaml
-# .github/agents/ado.mcp.yaml   (in-repo)  ->  agent-mcp bridge --config <path>
+# .copilot-extensions/agent-mcp/agents/ado.mcp.yaml   (in-repo)  ->  agent-mcp bridge --config <path>
 # ~/.agent-mcp/bridges/ado.yaml (named)     ->  agent-mcp bridge ado
 server:                                  # original launch info (lift from .mcp.json)
   type: http
@@ -756,7 +763,7 @@ appended). This applies to every config field, not just the URL.
 Example — the committed config holds the honest gateway default:
 
 ```yaml
-# .github/agents/vei.mcp.yaml   (committed, shared across machines)
+# .copilot-extensions/agent-mcp/agents/vei.mcp.yaml   (committed, shared across machines)
 server:
   type: http
   url: https://gateway.example:1958/vei-search/mcp/
@@ -1174,7 +1181,7 @@ mcp-servers:
   ado-remote-mcp:
     type: stdio
     command: agent-mcp            # marketplace-isolation: allow mcp-server-startup
-    args: ['bridge', '--config', '.github/agents/ado.mcp.yaml']
+    args: ['bridge', '--config', '.copilot-extensions/agent-mcp/agents/ado.mcp.yaml']
     tools: ['*']
 ```
 
@@ -1202,11 +1209,11 @@ path `call`/`bridge` use, one layer at a time, and reports exactly which layer
 failed instead of one opaque top-level error:
 
 ```sh
-agent-mcp diagnose .github/agents/ado.mcp.yaml
+agent-mcp diagnose .copilot-extensions/agent-mcp/agents/ado.mcp.yaml
 ```
 
 ```text
-[1/5] config: OK -- .github/agents/ado.mcp.yaml -> http https://dev.azure.com/...
+[1/5] config: OK -- .copilot-extensions/agent-mcp/agents/ado.mcp.yaml -> http https://dev.azure.com/...
 [2/5] auth: OK
 [3/5] transport-connect: OK
 [4/5] handshake: FAILED -- initialize: HTTP error: <urlopen error [Errno 111] Connection refused>
@@ -1243,8 +1250,8 @@ covers the staged connectivity check; for a lower-level look at the exact
 bridge process the agent will spawn:
 
 ```sh
-agent-mcp validate .github/agents/ado.mcp.yaml
-agent-mcp --log-level debug call .github/agents/ado.mcp.yaml some_tool '{"x":1}'
+agent-mcp validate .copilot-extensions/agent-mcp/agents/ado.mcp.yaml
+agent-mcp --log-level debug call .copilot-extensions/agent-mcp/agents/ado.mcp.yaml some_tool '{"x":1}'
 ```
 
 - **Config/load failures are fail-fast.** `validate` loads the same config path,
