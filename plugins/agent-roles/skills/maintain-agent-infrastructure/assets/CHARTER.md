@@ -60,8 +60,10 @@ stricter owner gate; a charter entry alone is not consent.
     both the current machine and the machine fleet in general, claim owner>`.
   - Sweep handling: `<drain queued local tasks via
     performing-machine-maintenance; diagnose current-machine and fleet-wide
-    infrastructure/connectivity bugs read-only; apply approved repair or route
-    blockers while preserving all confirmation gates and active claims>`.
+    infrastructure/connectivity bugs read-only; keep findings in the private
+    report/charter under read-only default and require a recorded tracker-write
+    grant before commenting, closing or publishing escalations; preserve all
+    confirmation gates and active claims>`.
 - Rollout concurrency: `<one environment at a time unless bounded otherwise>`.
 - Regular dependency-update cadence (core duty): `<full repository update
   command, e.g. <repo> update --auto for unattended runs and retries;
