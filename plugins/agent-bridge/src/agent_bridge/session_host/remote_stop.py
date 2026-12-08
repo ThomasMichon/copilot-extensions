@@ -60,6 +60,7 @@ import shlex
 from dataclasses import dataclass
 
 from .authority_read import LOAD_SNIPPET, final_verdict
+from .far_side_fields import BOUNDS_SNIPPET, record_pid
 from .ssh_destination import checked_remote_path
 from .strict_json import StrictJsonError, strict_loads
 
@@ -67,8 +68,6 @@ STOP_MARKER = "__AGENT_BRIDGE_SESSION_HOST_STOP__"
 
 #: Upper bound on how long the far side waits for the Host to exit.
 MAX_WAIT_SECONDS = 60.0
-#: Linux ``PID_MAX_LIMIT`` (64-bit): no process id is larger.
-_MAX_PID = 4_194_304
 
 #: Every reason the far-side script or the parser can report. Reasons are a
 #: closed vocabulary so a verdict can be logged without echoing far-side output.
@@ -313,7 +312,7 @@ def observe(pid):
     return (state, fields[3], (fields[19], plain[21] if len(plain) > 21 else ""))
 """
 
-_SCRIPT = """
+_SCRIPT = BOUNDS_SNIPPET + """
 import hashlib
 import hmac
 import json
@@ -357,7 +356,7 @@ def names_launch(record):
 
 def pid_field(record, key):
     value = record.get(key)
-    if type(value) is int and 1 < value <= 4194304:
+    if type(value) is int and 1 < value <= MAX_PID:
         return value
     return 0
 
@@ -420,7 +419,7 @@ child_ticks = ticks_field(record, "child_start_ticks")
 boot_id = record.get("boot_id")
 if (
     not host_pid or not child_pid or not host_ticks or not child_ticks
-    or type(port) is not int or not 0 < port < 65536
+    or type(port) is not int or not 0 < port <= MAX_PORT
     or not isinstance(boot_id, str) or not boot_id
 ):
     finish("pending", "authority lacks process identity")
@@ -562,7 +561,7 @@ def remote_stop_command(
     """
     if not isinstance(session_id, str) or not session_id:
         raise ValueError("a far-side stop requires the session id")
-    if not all(type(pid) is int and 1 < pid <= _MAX_PID for pid in pids):
+    if not all(record_pid(pid) is not None for pid in pids):
         raise ValueError("far-side stop pids must be integers in 2..PID_MAX_LIMIT")
     if state_path == "" and nonce == "":
         if not pids:

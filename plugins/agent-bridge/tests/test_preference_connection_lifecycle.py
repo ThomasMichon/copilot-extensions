@@ -1,6 +1,8 @@
 """An attested refusal uses the actual guarded connection rollback."""
 
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -8,17 +10,20 @@ import pytest
 from agent_bridge.connect import ConnectError, ConnectTracker
 from agent_bridge.db import Database
 from agent_bridge.transport import SpawnTarget
-from agent_bridge.preference_attestation import LAUNCH_TOKEN, target_digest
+from agent_remote_driver.preference_attestation import LAUNCH_TOKEN, target_digest
 from agent_bridge.container_preference_launch import container_child_argv
 from agent_bridge.session_manager import SessionManager
-from agent_bridge.session_preferences import SOURCE_ENV
+from agent_remote_driver.session_preferences import SOURCE_ENV
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["missing", "target", "purpose"])
 async def test_attested_refusal_rolls_back_before_session_creation(
-    monkeypatch, tmp_path, failure, permitted_provider_hosting,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: str,
+    permitted_provider_hosting: AsyncMock,
+) -> None:
     db = Database(tmp_path / "sessions.db")
     manager = SessionManager(db, session_host_state_dir=str(tmp_path / "hosts"))
     target = SpawnTarget(
@@ -33,19 +38,17 @@ async def test_attested_refusal_rolls_back_before_session_creation(
             "acp_command": f"{LAUNCH_TOKEN} copilot --acp --stdio",
         }, [],
     )
-    receipt = {
-        "version": 2,
-        "authority": {
-            "mode": "defaults",
-            "target": target_digest({"user": "runner", "instance": "instance"}),
-        },
+    authority: dict[str, Any] = {
+        "mode": "defaults",
+        "target": target_digest({"user": "runner", "instance": "instance"}),
     }
+    receipt: dict[str, Any] | None = {"version": 2, "authority": authority}
     if failure == "missing":
         receipt = None
     elif failure == "target":
-        receipt["authority"]["target"] = "0" * 64
+        authority["target"] = "0" * 64
     else:
-        receipt["authority"]["mode"] = "selection"
+        authority["mode"] = "selection"
     sock = SimpleNamespace(
         attach=AsyncMock(return_value=SimpleNamespace(preference_receipt=receipt)),
         terminate=AsyncMock(), close=AsyncMock(),
@@ -75,7 +78,7 @@ async def test_attested_refusal_rolls_back_before_session_creation(
         AsyncMock(return_value=streams),
     )
     monkeypatch.setattr("agent_bridge.session_manager.AcpClient", MagicMock(return_value=acp_client))
-    result = {}
+    result: dict[str, Any] = {}
     try:
         with pytest.raises(ConnectError):
             await manager._connect_via_session_host(
@@ -93,6 +96,7 @@ async def test_attested_refusal_rolls_back_before_session_creation(
         spawner.abort_spawned.assert_awaited_once_with(spawned, "new")
         spawned.aclose.assert_awaited_once()
         assert "new" not in manager._forwards and "new" not in manager._relays
-        assert result["host_process_removed"] and result["remote_authority_removed"]
+        assert result["host_process_removed"]
+        assert result["remote_authority_removed"] is False
     finally:
         db.close()

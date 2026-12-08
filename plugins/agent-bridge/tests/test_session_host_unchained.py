@@ -14,6 +14,7 @@ import ast
 import asyncio
 import subprocess
 import traceback
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -289,30 +290,33 @@ async def test_mesh_transport_bounded_errors_carry_no_chain(
 # the chained name. Each links a diagnostic wrapper to an error the bridge
 # deliberately surfaces (a cancellation, a launch or transport failure, a
 # local timeout), never to a decoder or parser error holding a far-side value.
-_DELIBERATE_CHAINS = {
-    ("codespace_transport.py", "codespace_provider_call", "failure"),
-    ("codespace_transport.py", "codespace_launch_ownership", "failure"),
-    ("container_transport.py", "_run_provider", "exc"),
-    ("endpoints.py", "wait_for_relay_serving", "last_error"),
-    ("spawner.py", "_spawn", "exc"),
-    ("spawner.py", "_require_remote_cleanup", "failure"),
-}
+_DELIBERATE_CHAINS = Counter({
+    ("codespace_transport.py", "codespace_provider_call", "failure"): 1,
+    ("codespace_transport.py", "codespace_launch_ownership", "failure"): 1,
+    ("container_transport.py", "_run_provider", "exc"): 1,
+    ("endpoints.py", "wait_for_relay_serving", "last_error"): 1,
+    # The relay readiness probe's failure and the relay start failure, each
+    # wrapped as a credential relay readiness error.
+    ("spawner.py", "_spawn", "exc"): 2,
+    ("spawner.py", "_require_remote_cleanup", "failure"): 1,
+})
 # A ``raise`` inside a handler that keeps the handled exception as context:
 # here a local signal caught by the enclosing ``except Exception`` at once.
-_IMPLICIT_CONTEXTS = {
-    ("codespace_transport.py", "codespace_launch_ownership", "RuntimeError"),
-}
+_IMPLICIT_CONTEXTS = Counter({
+    ("codespace_transport.py", "codespace_launch_ownership", "RuntimeError"): 1,
+})
 # ``from None`` kept only on the same-host private IPC channel, which never
 # decodes a far-side reply: a missing event loop, a local listener or routing
 # failure, a local handshake frame and a native peer's receipt.
-_SAME_HOST_SUPPRESSED = {
-    ("private_attachment.py", "__init__", "None"),
-    ("private_attachment.py", "_check_owner", "None"),
-    ("private_attachment.py", "_check", "None"),
-    ("private_attachment.py", "execute", "None"),
-    ("private_attachment.py", "read_ticket", "None"),
-    ("private_receipt.py", "decode_host_receipt", "None"),
-}
+_SAME_HOST_SUPPRESSED = Counter({
+    ("private_attachment.py", "__init__", "None"): 1,
+    ("private_attachment.py", "_check_owner", "None"): 1,
+    ("private_attachment.py", "_check", "None"): 1,
+    # A routing lock timeout and a local authority failure.
+    ("private_attachment.py", "execute", "None"): 2,
+    ("private_attachment.py", "read_ticket", "None"): 1,
+    ("private_receipt.py", "decode_host_receipt", "None"): 1,
+})
 
 
 # A bare ``raise`` in a handler that can catch an ``Exception`` passes that
@@ -321,31 +325,33 @@ _SAME_HOST_SUPPRESSED = {
 # ``__context__``, so a boundary that promises value-free errors with no chain
 # re-raises through :func:`raise_unchained` instead. Each remaining pass-through
 # is either not such a boundary or feeds one.
-_BARE_RERAISES = {
+_BARE_RERAISES = Counter({
     # The provider's own failure, surfaced as itself (see its deliberate chain).
-    ("codespace_transport.py", "codespace_provider_call", "Exception"),
+    ("codespace_transport.py", "codespace_provider_call", "Exception"): 1,
     # Already chained deliberately to the failure that left cleanup pending.
-    ("codespace_transport.py", "codespace_launch_ownership", "RemoteSpawnCleanupPendingError"),
+    ("codespace_transport.py", "codespace_launch_ownership", "RemoteSpawnCleanupPendingError"): 1,
     # Re-raises only the cancellation; a timeout becomes a deliberate chain.
     ("container_transport.py", "_run_provider",
-     "(TimeoutError, asyncio.TimeoutError, asyncio.CancelledError)"),
+     "(TimeoutError, asyncio.TimeoutError, asyncio.CancelledError)"): 1,
     # A fail-closed probe surfaces its transport failure for the deliberate
     # ``last_error`` chain in ``wait_for_relay_serving``.
-    ("endpoints.py", "probe", "Exception"),
+    ("endpoints.py", "probe", "Exception"): 1,
     # Local filesystem and lock errors, never a far-side reply.
-    ("host_index.py", "provision_root", "FileExistsError"),
-    ("host_index.py", "_locked_index", "AlreadyRunningError"),
+    ("host_index.py", "provision_root", "FileExistsError"): 1,
+    ("host_index.py", "_locked_index", "AlreadyRunningError"): 1,
     # Same-host private IPC refusal (see ``_SAME_HOST_SUPPRESSED``).
-    ("private_receipt.py", "decode_host_receipt", "PrivateIPCError"),
+    ("private_receipt.py", "decode_host_receipt", "PrivateIPCError"): 1,
     # Kept from normalization only; ``probe_host``, its one caller, unchains it.
-    ("ssh_probe.py", "_probe_host", "SshDestinationError"),
+    ("ssh_probe.py", "_probe_host", "SshDestinationError"): 1,
     # The unchaining re-raise itself.
-    ("unchained.py", "raise_unchained", "Exception"),
-}
+    ("unchained.py", "raise_unchained", "Exception"): 1,
+})
 _RERAISES_ONLY_BASE = {"BaseException", "asyncio.CancelledError"}
 
 
-_Found = set[tuple[str, str, str]]
+# Occurrences per (module, function, chained name): two sites sharing a key
+# count twice, so a new ``raise`` beside an allowed one changes the result.
+_Found = Counter[tuple[str, str, str]]
 # ``ast.TryStar`` (``except*``) exists from Python 3.11.
 _TRY_NODES: tuple[type[ast.AST], ...] = tuple(
     getattr(ast, kind) for kind in ("Try", "TryStar") if hasattr(ast, kind)
@@ -359,9 +365,9 @@ def _caught(clause: ast.ExceptHandler) -> str:
 def _scan(tree: ast.AST, name: str) -> tuple[_Found, _Found, _Found]:
     """Every ``raise`` in ``tree`` while an error is being handled: explicit
     chains, implicit contexts and bare re-raises, by function."""
-    chains: _Found = set()
-    implicit: _Found = set()
-    bare: _Found = set()
+    chains: _Found = Counter()
+    implicit: _Found = Counter()
+    bare: _Found = Counter()
 
     def visit(node: ast.AST, function: str, handler: str | None) -> None:
         for child in ast.iter_child_nodes(node):
@@ -373,13 +379,13 @@ def _scan(tree: ast.AST, name: str) -> tuple[_Found, _Found, _Found]:
                 continue
             if isinstance(child, ast.Raise) and child.exc is None:
                 if handler is not None and handler not in _RERAISES_ONLY_BASE:
-                    bare.add((name, function, handler))
+                    bare[name, function, handler] += 1
             elif isinstance(child, ast.Raise) and child.exc is not None:
                 if child.cause is not None:
-                    chains.add((name, function, ast.unparse(child.cause)))
+                    chains[name, function, ast.unparse(child.cause)] += 1
                 elif handler is not None:
                     target = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
-                    implicit.add((name, function, ast.unparse(target)))
+                    implicit[name, function, ast.unparse(target)] += 1
             if isinstance(child, ast.ExceptHandler):
                 visit(child, function, _caught(child))
             elif isinstance(child, _TRY_NODES):
@@ -402,15 +408,15 @@ def _scan(tree: ast.AST, name: str) -> tuple[_Found, _Found, _Found]:
 
 
 def _raises_in_handlers() -> tuple[_Found, _Found, _Found]:
-    chains: _Found = set()
-    implicit: _Found = set()
-    bare: _Found = set()
+    chains: _Found = Counter()
+    implicit: _Found = Counter()
+    bare: _Found = Counter()
     for path in sorted(_SESSION_HOST.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         found = _scan(tree, path.name)
-        chains |= found[0]
-        implicit |= found[1]
-        bare |= found[2]
+        chains.update(found[0])
+        implicit.update(found[1])
+        bare.update(found[2])
     return chains, implicit, bare
 
 
@@ -467,20 +473,49 @@ def deferred():
     except Exception:
         def later():
             raise IndexError("later")
+
+
+def twice(exc):
+    try:
+        pass
+    except OSError:
+        raise ValueError("first") from exc
+    try:
+        pass
+    except OSError:
+        raise ValueError("second") from exc
+    try:
+        pass
+    except Exception:
+        raise
+    try:
+        pass
+    except Exception:
+        raise
+    try:
+        pass
+    except Exception:
+        raise RuntimeError("a")
+    try:
+        pass
+    except Exception:
+        raise RuntimeError("b")
 """
 
 
 def test_the_guard_sees_every_raise_while_an_error_is_handled() -> None:
     chains, implicit, bare = _scan(ast.parse(_GUARD_PROBE), "probe")
 
-    assert implicit == {
-        ("probe", "in_handler", "ValueError"),
-        ("probe", "in_finally", "TypeError"),
-        ("probe", "in_a_try_inside_a_handler", "LookupError"),
-        ("probe", "in_a_try_inside_a_handler", "KeyError"),
-    }
-    assert chains == {("probe", "suppressed", "None")}
-    assert bare == {("probe", "rethrown", "Exception")}
+    assert implicit == Counter({
+        ("probe", "in_handler", "ValueError"): 1,
+        ("probe", "in_finally", "TypeError"): 1,
+        ("probe", "in_a_try_inside_a_handler", "LookupError"): 1,
+        ("probe", "in_a_try_inside_a_handler", "KeyError"): 1,
+        # Two sites with one key count twice, so a second is never hidden.
+        ("probe", "twice", "RuntimeError"): 2,
+    })
+    assert chains == Counter({("probe", "suppressed", "None"): 1, ("probe", "twice", "exc"): 2})
+    assert bare == Counter({("probe", "rethrown", "Exception"): 1, ("probe", "twice", "Exception"): 2})
 
 
 def test_session_host_raises_no_new_exception_chains() -> None:
@@ -488,8 +523,7 @@ def test_session_host_raises_no_new_exception_chains() -> None:
     chain or ``raise`` in a handler attaches one: each needs a reason here."""
     chains, implicit, _bare = _raises_in_handlers()
 
-    assert {chain for chain in chains if chain[2] == "None"} == _SAME_HOST_SUPPRESSED
-    assert chains - _SAME_HOST_SUPPRESSED == _DELIBERATE_CHAINS
+    assert chains == _SAME_HOST_SUPPRESSED + _DELIBERATE_CHAINS
     assert implicit == _IMPLICIT_CONTEXTS
 
 

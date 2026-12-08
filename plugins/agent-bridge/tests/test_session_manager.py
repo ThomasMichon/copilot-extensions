@@ -1072,6 +1072,89 @@ async def test_container_cleanup_exception_does_not_fail_successful_start(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("provider_admission")
+@pytest.mark.parametrize("exited", [True, False])
+async def test_container_failed_handshake_lock_follows_process_exit(
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    exited: bool,
+) -> None:
+    # The far-side authority record stays after the Host exits, so the
+    # target lock is released on the confirmed process exit alone.
+    released: list[str] = []
+    connected: list[bool] = []
+
+    async def fake_connect(
+        self: SessionManager, target: SpawnTarget, **kwargs: Any
+    ) -> tuple[MagicMock, str]:
+        connected.append(True)
+        kwargs["parity_fault_result"].update({
+            "host_process_removed": exited,
+            "child_process_removed": exited,
+            "remote_authority_removed": False,
+        })
+        raise RuntimeError("handshake rejected")
+
+    monkeypatch.setattr(
+        "agent_bridge.session_host.container_transport."
+        "prepare_container_session_host",
+        AsyncMock(return_value={
+            "name": "example-1",
+            "workspace_folder": "/workspaces/example",
+            "ssh": {"host_alias": "agent-container-example-1"},
+            "acp_command": "copilot --acp --stdio",
+            "state_command": ["agent-containers", "session-host-state", "example-1"],
+        }),
+    )
+    monkeypatch.setattr(
+        "agent_bridge.session_host.container_transport.ensure_container_ready",
+        AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "agent_bridge.session_host.container_transport."
+        "cleanup_container_session_host",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "agent_bridge.session_host.container_transport.build_container_spawner",
+        lambda *args, **kwargs: SimpleNamespace(transport=object()),
+    )
+    monkeypatch.setattr(
+        SessionManager, "_connect_via_session_host", fake_connect,
+    )
+    monkeypatch.setattr(
+        SessionManager, "_acquire_container_lock", lambda *args: None,
+    )
+    monkeypatch.setattr(
+        SessionManager,
+        "_release_container_lock",
+        lambda self, session_id: released.append(session_id),
+    )
+    monkeypatch.setattr(
+        "agent_bridge.relay_state.get_live_relay_port", lambda: 61234,
+    )
+    target = SpawnTarget(
+        type="command",
+        container={
+            "name": "example-1",
+            "workspace_folder": "/workspaces/example",
+            "provider_command": ["agent-containers"],
+            "acp_command": "copilot --acp --stdio",
+        },
+    )
+
+    with contextlib.suppress(Exception):
+        await SessionManager(tmp_db).start_session(
+            target,
+            agent_name="container:example-1",
+            parity_fault=FAILED_ACP_HANDSHAKE_FAULT,
+        )
+
+    assert connected == [True]
+    assert bool(released) is exited
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("provider_admission")
 async def test_codespace_handshake_failure_releases_claim(
     tmp_db: Database,
     monkeypatch: pytest.MonkeyPatch,
@@ -1390,7 +1473,7 @@ async def test_failed_handshake_rollback_removes_remote_holders(
     assert result == {
         "host_process_removed": True,
         "child_process_removed": True,
-        "remote_authority_removed": True,
+        "remote_authority_removed": False,
         "forward_removed": True,
         "relay_removed": True,
     }
@@ -1422,7 +1505,7 @@ async def test_finalize_failed_handshake_removes_session_and_target_lock(
     session.parity_fault_result = {
         "host_process_removed": True,
         "child_process_removed": True,
-        "remote_authority_removed": True,
+        "remote_authority_removed": False,
         "provider_cleanup": True,
         "forward_removed": True,
         "relay_removed": True,
@@ -1481,7 +1564,7 @@ async def test_failed_handshake_provider_cleanup_retains_container_lock(
     session.parity_fault_result = {
         "host_process_removed": True,
         "child_process_removed": True,
-        "remote_authority_removed": True,
+        "remote_authority_removed": False,
         "provider_cleanup": False,
         "forward_removed": True,
         "relay_removed": True,
@@ -1565,7 +1648,7 @@ async def test_failed_handshake_claim_release_settles_receipt_before_session_rem
     session.parity_fault_result = {
         "host_process_removed": True,
         "child_process_removed": True,
-        "remote_authority_removed": True,
+        "remote_authority_removed": False,
         "provider_cleanup": True,
         "forward_removed": True,
         "relay_removed": True,

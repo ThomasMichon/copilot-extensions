@@ -609,11 +609,13 @@ class _SessionStartMixin:
                             session.parity_fault_result[
                                 "provider_cleanup"
                             ] = cleaned
-                            if (
-                                cleaned
-                                and session.parity_fault_result.get(
-                                    "remote_authority_removed"
-                                ) is True
+                            receipt = session.parity_fault_result
+                            if cleaned and all(
+                                receipt.get(name) is True
+                                for name in (
+                                    "host_process_removed",
+                                    "child_process_removed",
+                                )
                             ):
                                 self._release_container_lock(session_id)
             elif cs_target is not None:

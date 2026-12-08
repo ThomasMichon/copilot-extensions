@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -13,11 +15,17 @@ from agent_bridge.protocol import (
     FAILED_ACP_HANDSHAKE_FAULT,
 )
 from agent_bridge.session_host.host_index import HostIndex, HostRecord
+from agent_bridge.venue_cli import _fault_frontend_restart_hostindex_loss
 
 
 class FakeClient:
-    def __init__(self, *, cwd="/workspaces/example", capabilities=None):
-        self.session = {
+    def __init__(
+        self,
+        *,
+        cwd: str = "/workspaces/example",
+        capabilities: list[str] | None = None,
+    ) -> None:
+        self.session: dict[str, Any] = {
             "session_id": "session-1",
             "status": "idle",
             "acp_session_id": "acp-1",
@@ -26,9 +34,9 @@ class FakeClient:
         }
         self.cwd = cwd
         self.capabilities = capabilities or ["example-local-skill"]
-        self.events = []
+        self.events: list[dict[str, Any]] = []
         self.ended = False
-        self.prompts = []
+        self.prompts: list[str] = []
         self.stop_calls = 0
         self.resume_calls = 0
         self.refresh_calls = 0
@@ -37,9 +45,9 @@ class FakeClient:
         self.start_calls = 0
         self.normal_started = False
         self.container_recreate_calls = 0
-        self.other_sessions = []
+        self.other_sessions: list[dict[str, Any]] = []
 
-    def start_session(self, **kwargs):
+    def start_session(self, **kwargs: Any) -> dict[str, Any]:
         self.start_calls += 1
         if kwargs.get("parity_fault") == FAILED_ACP_HANDSHAKE_FAULT:
             self.handshake_fault_calls += 1
@@ -50,7 +58,7 @@ class FakeClient:
                 "parity_fault_result": {
                     "host_process_removed": True,
                     "child_process_removed": True,
-                    "remote_authority_removed": True,
+                    "remote_authority_removed": False,
                     "provider_cleanup": True,
                     "session_row_removed": True,
                     "session_memory_removed": True,
@@ -66,13 +74,17 @@ class FakeClient:
         self.normal_started = True
         return {"session_id": "session-1", "name": "parity"}
 
-    def get_session(self, session_id):
+    def get_session(self, session_id: str) -> dict[str, Any]:
         return dict(self.session)
 
-    def read_range(self, session_id, *, start=0, end=None):
+    def read_range(
+        self, session_id: str, *, start: int = 0, end: int | None = None,
+    ) -> list[dict[str, Any]]:
         return [event for event in self.events if event["id"] >= start]
 
-    def submit_prompt(self, session_id, prompt, **kwargs):
+    def submit_prompt(
+        self, session_id: str, prompt: str, **kwargs: Any,
+    ) -> dict[str, Any]:
         self.prompts.append(prompt)
         if "VENUE_PARITY_JSON" in prompt:
             payload = {
@@ -123,20 +135,24 @@ class FakeClient:
         self.session["status"] = "idle"
         return {"queued": False}
 
-    def stop_session(self, session_id):
+    def stop_session(self, session_id: str) -> None:
         self.stop_calls += 1
         self.session["status"] = "stopped"
 
-    def resume_session(self, session_id, *, request_timeout=None):
+    def resume_session(
+        self, session_id: str, *, request_timeout: float | None = None,
+    ) -> dict[str, Any]:
         self.resume_calls += 1
         self.session["status"] = "idle"
         return dict(self.session)
 
-    def refresh_endpoint(self):
+    def refresh_endpoint(self) -> bool:
         self.refresh_calls += 1
         return True
 
-    def interrupt_relays_for_parity(self, session_id, *, timeout=90):
+    def interrupt_relays_for_parity(
+        self, session_id: str, *, timeout: float = 90,
+    ) -> dict[str, Any]:
         self.relay_fault_calls += 1
         return {
             "owner_count_before": 1,
@@ -147,7 +163,9 @@ class FakeClient:
             "processes_replaced": True,
         }
 
-    def recreate_container_for_parity(self, session_id, *, timeout=600):
+    def recreate_container_for_parity(
+        self, session_id: str, *, timeout: float = 600,
+    ) -> dict[str, Any]:
         self.container_recreate_calls += 1
         assert session_id == "session-1"
         self.events = []
@@ -177,10 +195,10 @@ class FakeClient:
             "target_lock_transferred": True,
         }
 
-    def end_session(self, session_id, *, force=False):
+    def end_session(self, session_id: str, *, force: bool = False) -> None:
         self.ended = True
 
-    def list_sessions(self):
+    def list_sessions(self) -> list[dict[str, Any]]:
         sessions = (
             [dict(self.session)]
             if self.normal_started or self.session.get("caller_id")
@@ -189,7 +207,7 @@ class FakeClient:
         return [*sessions, *self.other_sessions]
 
 
-def test_parity_run_emits_redacted_evidence_and_reattaches_same_child():
+def test_parity_run_emits_redacted_evidence_and_reattaches_same_child() -> None:
     client = FakeClient()
 
     result = parity.run(
@@ -215,7 +233,7 @@ def test_parity_run_emits_redacted_evidence_and_reattaches_same_child():
     assert all("password=" not in prompt for prompt in client.prompts)
 
 
-def test_parity_run_fails_wrong_workspace_and_still_ends_session():
+def test_parity_run_fails_wrong_workspace_and_still_ends_session() -> None:
     client = FakeClient(cwd="/home/example")
 
     with pytest.raises(parity.ParityFailure, match="workspace"):
@@ -230,19 +248,19 @@ def test_parity_run_fails_wrong_workspace_and_still_ends_session():
     assert client.ended is True
 
 
-def test_parse_result_rejects_malformed_json():
+def test_parse_result_rejects_malformed_json() -> None:
     with pytest.raises(parity.ParityFailure, match="not valid JSON"):
         parity._parse_result(f"{parity._RESULT_MARKER}not-json")
 
 
-def test_redaction_guard_rejects_credential_shape():
+def test_redaction_guard_rejects_credential_shape() -> None:
     with pytest.raises(parity.ParityFailure, match="credential-shaped"):
         parity._assert_redacted(["password=should-not-be-here"])
 
 
-def test_start_timeout_cleans_unique_caller_session():
+def test_start_timeout_cleans_unique_caller_session() -> None:
     class StartFailureClient(FakeClient):
-        def start_session(self, **kwargs):
+        def start_session(self, **kwargs: Any) -> dict[str, Any]:
             self.session["caller_id"] = kwargs["caller_id"]
             raise TimeoutError("response lost")
 
@@ -259,10 +277,10 @@ def test_start_timeout_cleans_unique_caller_session():
     assert client.ended is True
 
 
-def test_frontend_restart_fault_gates_same_host_and_child():
+def test_frontend_restart_fault_gates_same_host_and_child() -> None:
     client = FakeClient()
 
-    def fault_handler(session_id, timeout):
+    def fault_handler(session_id: str, timeout: float) -> dict[str, Any]:
         assert session_id == "session-1"
         assert timeout == 1
         return {
@@ -298,7 +316,7 @@ def test_frontend_restart_fault_gates_same_host_and_child():
     assert client.refresh_calls == 1
 
 
-def test_frontend_restart_fault_refuses_other_active_session():
+def test_frontend_restart_fault_refuses_other_active_session() -> None:
     client = FakeClient()
     client.other_sessions = [{"session_id": "other", "status": "idle"}]
 
@@ -319,10 +337,10 @@ def test_frontend_restart_fault_refuses_other_active_session():
 
 
 def test_frontend_restart_fault_removes_only_target_and_recovers_from_authority(
-    tmp_path,
-    monkeypatch,
-    capsys,
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     index_path = tmp_path / "hosts" / "index.json"
     initial = HostRecord(
         session_id="session-1",
@@ -344,13 +362,13 @@ def test_frontend_restart_fault_removes_only_target_and_recovers_from_authority(
     index.register(initial)
     index.register(other)
 
-    state = {"running": True, "pid": 100}
+    state: dict[str, Any] = {"running": True, "pid": 100}
 
-    def stop():
+    def stop() -> None:
         print("stopping frontend")
         state["running"] = False
 
-    def start():
+    def start() -> None:
         print("starting frontend")
         state["running"] = True
         state["pid"] = 200
@@ -372,7 +390,7 @@ def test_frontend_restart_fault_removes_only_target_and_recovers_from_authority(
     monkeypatch.setattr(cli, "_service_is_running", lambda: state["running"])
     monkeypatch.setattr(cli, "_read_pid_file", lambda: state["pid"])
 
-    result = cli._fault_frontend_restart_hostindex_loss("session-1", 1)
+    result = _fault_frontend_restart_hostindex_loss("session-1", 1)
 
     assert result["frontend_pid_before"] == 100
     assert result["frontend_pid_after"] == 200
@@ -384,9 +402,9 @@ def test_frontend_restart_fault_removes_only_target_and_recovers_from_authority(
 
 
 def test_frontend_restart_fault_restores_frontend_when_mutation_fails(
-    tmp_path,
-    monkeypatch,
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     index_path = tmp_path / "hosts" / "index.json"
     HostIndex(index_path).register(HostRecord(
         session_id="session-1",
@@ -396,16 +414,16 @@ def test_frontend_restart_fault_restores_frontend_when_mutation_fails(
         boundary="container",
         extra={"remote_authority_v2": True},
     ))
-    state = {"running": True, "starts": 0}
+    state: dict[str, Any] = {"running": True, "starts": 0}
 
-    def stop():
+    def stop() -> None:
         state["running"] = False
 
-    def start():
+    def start() -> None:
         state["running"] = True
         state["starts"] += 1
 
-    def fail_remove(_self, _session_id):
+    def fail_remove(_self: HostIndex, _session_id: str) -> None:
         raise OSError("write failed")
 
     monkeypatch.setattr("agent_bridge.config.config_dir", lambda: tmp_path)
@@ -416,12 +434,12 @@ def test_frontend_restart_fault_restores_frontend_when_mutation_fails(
     monkeypatch.setattr(HostIndex, "remove", fail_remove)
 
     with pytest.raises(OSError, match="write failed"):
-        cli._fault_frontend_restart_hostindex_loss("session-1", 1)
+        _fault_frontend_restart_hostindex_loss("session-1", 1)
 
     assert state == {"running": True, "starts": 1}
 
 
-def test_relay_interruption_fault_reprobes_credentials_without_duplication():
+def test_relay_interruption_fault_reprobes_credentials_without_duplication() -> None:
     client = FakeClient()
 
     result = parity.run(
@@ -452,7 +470,7 @@ def test_relay_interruption_fault_reprobes_credentials_without_duplication():
     assert len(client.prompts) == 3
 
 
-def test_failed_handshake_fault_rolls_back_then_acquires_same_target():
+def test_failed_handshake_fault_rolls_back_then_acquires_same_target() -> None:
     client = FakeClient()
 
     result = parity.run(
@@ -465,18 +483,19 @@ def test_failed_handshake_fault_rolls_back_then_acquires_same_target():
 
     assert result.ok is True
     assert result.checks["failed_start_cleanup_confirmed"] is True
-    assert result.checks["remote_authority_removed"] is True
+    assert "remote_authority_removed" not in result.checks
+    assert result.checks["host_process_removed"] is True
     assert result.checks["target_lock_removed"] is True
     assert result.checks["fresh_same_target_acquisition"] is True
     assert result.observed["failed_start_cleanup"][
         "remote_authority_removed"
-    ] is True
+    ] is False
     assert client.handshake_fault_calls == 1
     assert client.start_calls == 2
     assert client.ended is True
 
 
-def test_container_recreate_fault_uses_fresh_identity_and_reprobes():
+def test_container_recreate_fault_uses_fresh_identity_and_reprobes() -> None:
     client = FakeClient()
 
     result = parity.run(
@@ -506,7 +525,7 @@ def test_container_recreate_fault_uses_fresh_identity_and_reprobes():
     assert client.ended is True
 
 
-def test_quality_prompt_rejects_credentialed_ado_url():
+def test_quality_prompt_rejects_credentialed_ado_url() -> None:
     with pytest.raises(parity.ParityFailure, match="embedded credentials"):
         parity._quality_prompt(
             auth=True,

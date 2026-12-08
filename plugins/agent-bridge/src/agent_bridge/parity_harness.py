@@ -7,7 +7,7 @@ import re
 import shlex
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -74,7 +74,9 @@ class ParityEvidence:
         }
 
 
-def _wait_for_status(client, session_id: str, wanted: set[str], timeout: float) -> dict:
+def _wait_for_status(
+    client: Any, session_id: str, wanted: set[str], timeout: float,
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
     while time.monotonic() < deadline:
@@ -105,7 +107,7 @@ def _agent_text(events: list[dict[str, Any]]) -> str:
     return "".join(chunks)
 
 
-def _strings(value: Any):
+def _strings(value: Any) -> Iterator[str]:
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
@@ -137,7 +139,7 @@ def _extract_marker_json(text: str, marker: str) -> dict[str, Any]:
 
 
 def _wait_for_turn(
-    client,
+    client: Any,
     session_id: str,
     *,
     after_event_id: int,
@@ -246,7 +248,7 @@ print("{_PROBE_MARKER}" + json.dumps(out, separators=(",", ":")))
     )
 
 
-def _active_other_session_ids(client, session_id: str) -> list[str]:
+def _active_other_session_ids(client: Any, session_id: str) -> list[str]:
     return [
         str(item.get("session_id") or "")
         for item in client.list_sessions()
@@ -256,7 +258,7 @@ def _active_other_session_ids(client, session_id: str) -> list[str]:
 
 
 def run(
-    client,
+    client: Any,
     target: str,
     *,
     expected_workspace: str | None = None,
@@ -324,10 +326,11 @@ def run(
                     "ownership_retained",
                 )
             }
+            # The far-side authority record stays after the Host exits, so
+            # cleanup rests on the identity-checked process-exit fields.
             for name in (
                 "host_process_removed",
                 "child_process_removed",
-                "remote_authority_removed",
                 "provider_cleanup",
                 "session_row_removed",
                 "session_memory_removed",
@@ -691,7 +694,7 @@ def run(
                 "target_lock_transferred",
             ):
                 evidence.checks[name] = fault_result.get(name) is True
-            evidence.checks["fresh_acp_session"] = (
+            evidence.checks["fresh_acp_session"] = bool(
                 evidence.resumed_acp_session_id
                 and evidence.resumed_acp_session_id
                 != evidence.initial_acp_session_id

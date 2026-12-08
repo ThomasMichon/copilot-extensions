@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
-from .models import SessionStatus
+from .session_status import SessionStatus
 from .session_host.codespace_transport import codespace_session_operation
 from .transport import SpawnTarget
+
+if TYPE_CHECKING:
+    from .session_manager import Session, SessionManager
 
 
 class _SessionParityMixin:
     """Parity-only relay interruption and container replacement helpers."""
 
     @codespace_session_operation
-    async def finalize_parity_fault_start(self, session, fault: str) -> dict[str, Any]:
+    async def finalize_parity_fault_start(self, session: Session, fault: str) -> dict[str, Any]:
         """Remove a confirmed failed-start transaction and report booleans."""
+        self = cast("SessionManager", self)
         from .session_manager import (
             RemoteHostRecoveryPendingError, _codespace_claim_key, _container_claim_key,
         )
@@ -31,7 +35,7 @@ class _SessionParityMixin:
                 "failed ACP handshake parity injection unexpectedly started a usable session"
             )
         cleanup_confirmed = all(result.get(name) is True for name in (
-            "host_process_removed", "child_process_removed", "remote_authority_removed",
+            "host_process_removed", "child_process_removed",
             "forward_removed", "relay_removed", "provider_cleanup",
         ))
         if not cleanup_confirmed:
@@ -71,7 +75,7 @@ class _SessionParityMixin:
             "ownership_retained": False,
         })
         result["cleanup_confirmed"] = all(result.get(name) is True for name in (
-            "host_process_removed", "child_process_removed", "remote_authority_removed",
+            "host_process_removed", "child_process_removed",
             "provider_cleanup", "session_row_removed", "session_memory_removed",
             "host_index_removed", "forward_removed", "relay_removed", "target_lock_removed",
             "codespace_claim_removed",
@@ -85,6 +89,7 @@ class _SessionParityMixin:
         timeout: float = 90.0,
     ) -> dict[str, Any]:
         """Interrupt one parity session's relay processes and await recovery."""
+        self = cast("SessionManager", self)
         session = self.get_session(session_id)
         if session is None:
             raise KeyError(session_id)
@@ -117,7 +122,7 @@ class _SessionParityMixin:
         if not relays:
             raise RuntimeError("session has no supervised credential relay")
         handles_before = tuple(id(relay) for relay in relays)
-        processes_before = [getattr(relay, "_proc", None) for relay in relays]
+        processes_before: list[Any] = [getattr(relay, "_proc", None) for relay in relays]
         pids_before = [
             int(getattr(process, "pid", 0) or 0)
             for process in processes_before
@@ -185,6 +190,7 @@ class _SessionParityMixin:
         timeout: float = 600.0,
     ) -> dict[str, Any]:
         """Recreate one parity container and replace its bridge session."""
+        self = cast("SessionManager", self)
         session = self.get_session(session_id)
         if session is None:
             raise KeyError(session_id)
@@ -369,6 +375,7 @@ class _SessionParityMixin:
         }
 
     def _acquire_container_lock(self, session_id: str, name: str) -> None:
+        self = cast("SessionManager", self)
         if session_id in self._container_lock_sessions:
             return
         existing = self._container_locks.get(name)
@@ -391,6 +398,7 @@ class _SessionParityMixin:
         name: str,
     ) -> None:
         """Move one held container target lock without an unlocked window."""
+        self = cast("SessionManager", self)
         entry = self._container_locks.get(name)
         if (
             self._container_lock_sessions.get(old_session_id) != name
@@ -407,6 +415,7 @@ class _SessionParityMixin:
         self._container_locks[name] = (lock, new_session_id)
 
     def _release_container_lock(self, session_id: str) -> None:
+        self = cast("SessionManager", self)
         name = self._container_lock_sessions.pop(session_id, None)
         if name is None:
             return
@@ -430,6 +439,7 @@ class _SessionParityMixin:
         local CLI invocation and this daemon's own Session-Host dispatch
         contend for the SAME lock.
         """
+        self = cast("SessionManager", self)
         if session_id in self._codespace_lock_sessions:
             return
         existing = self._codespace_locks.get(name)
@@ -452,6 +462,7 @@ class _SessionParityMixin:
         name: str,
     ) -> None:
         """Move one held CodeSpace target lock without an unlocked window."""
+        self = cast("SessionManager", self)
         entry = self._codespace_locks.get(name)
         if (
             self._codespace_lock_sessions.get(old_session_id) != name
@@ -468,6 +479,7 @@ class _SessionParityMixin:
         self._codespace_locks[name] = (lock, new_session_id)
 
     def _release_codespace_lock(self, session_id: str) -> None:
+        self = cast("SessionManager", self)
         name = self._codespace_lock_sessions.pop(session_id, None)
         if name is None:
             return
@@ -487,6 +499,7 @@ class _SessionParityMixin:
         pending: bool,
     ) -> None:
         """Persist whether a partially launched container Host needs reaping."""
+        self = cast("SessionManager", self)
         session = self._sessions.get(session_id)
         if session is None or not isinstance(session.target.container, dict):
             return

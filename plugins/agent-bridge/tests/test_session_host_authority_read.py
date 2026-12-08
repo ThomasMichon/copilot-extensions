@@ -36,6 +36,7 @@ from agent_bridge.session_host.authority_read import (
     authority_read_command,
     parse_authority_read,
 )
+from agent_bridge.session_host.far_side_fields import MAX_PID, MAX_PORT
 from agent_bridge.session_host.remote_stop import STOP_MARKER
 from agent_bridge.session_host.ssh_probe import probe_host
 
@@ -470,32 +471,61 @@ async def test_a_record_naming_the_marker_is_read_and_ready(tmp_path: Path) -> N
     assert ready == record
 
 
+class _ReadyReader:
+    """Answers every authority read with one present record."""
+
+    boundary = "container"
+
+    def __init__(self, ready: dict[str, Any]) -> None:
+        self.ready = ready
+        self.reads = 0
+
+    async def run(self, command: str, **_kwargs: object) -> tuple[int, str, str]:
+        if READ_MARKER not in command:
+            return 0, "", ""
+        self.reads += 1
+        record = {"session_id": "s1", "nonce": NONCE, **self.ready}
+        return 0, _reply("present", json.dumps(record)), ""
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ready", [
     {"port": True, "pid": 7, "child_pid": 8},
     {"port": 51000, "pid": "7", "child_pid": 8},
     {"port": 51000, "pid": 7, "child_pid": 0},
     {"port": 51000, "pid": 7, "child_pid": 8, "protocol_version": "1"},
+    # The same bounds the verified stop and recovery accept: a port the
+    # forward cannot reach or a PID the stop would refuse is never ready.
+    {"port": 0, "pid": 7, "child_pid": 8},
+    {"port": MAX_PORT + 1, "pid": 7, "child_pid": 8},
+    {"port": 51000, "pid": 1, "child_pid": 8},
+    {"port": 51000, "pid": 7, "child_pid": 1},
+    {"port": 51000, "pid": MAX_PID + 1, "child_pid": 8},
+    {"port": 51000, "pid": 7, "child_pid": MAX_PID + 1},
 ])
 async def test_the_ready_poll_needs_positive_integer_fields(ready: dict[str, Any]) -> None:
-    class Reader:
-        boundary = "container"
-        reads = 0
-
-        async def run(self, command: str, **_kwargs: object) -> tuple[int, str, str]:
-            if READ_MARKER not in command:
-                return 0, "", ""
-            Reader.reads += 1
-            record = {"session_id": "s1", "nonce": NONCE, **ready}
-            return 0, _reply("present", json.dumps(record)), ""
-
+    reader = _ReadyReader(ready)
     spawner = sp.CodeSpaceSpawner(
-        cast(sp.RemoteTransport, Reader()), remote_dir="/srv/agent", ready_timeout=1.0,
+        cast(sp.RemoteTransport, reader), remote_dir="/srv/agent", ready_timeout=1.0,
     )
     with pytest.raises(TimeoutError):
         await spawner._poll_state("/srv/agent/hosts/host-s1.json", "/srv/agent/host.log",
                                   session_id="s1", nonce=NONCE)
-    assert Reader.reads >= 2
+    assert reader.reads >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [
+    {"port": 1, "pid": 2, "child_pid": 2},
+    {"port": MAX_PORT, "pid": MAX_PID, "child_pid": MAX_PID},
+])
+async def test_the_ready_poll_accepts_the_bounds(ready: dict[str, Any]) -> None:
+    spawner = sp.CodeSpaceSpawner(
+        cast(sp.RemoteTransport, _ReadyReader(ready)), remote_dir="/srv/agent", ready_timeout=5.0,
+    )
+    data = await spawner._poll_state("/srv/agent/hosts/host-s1.json", "/srv/agent/host.log",
+                                     session_id="s1", nonce=NONCE)
+    assert data == {"session_id": "s1", "nonce": NONCE, **ready}
 
 
 class _Verdicts:

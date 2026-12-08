@@ -105,11 +105,11 @@ class _SessionHostLaunchCustodyMixin:
             result.update({
                 "host_process_removed": confirmed,
                 "child_process_removed": confirmed,
-                # True when no remote launch still holds the target: the far
-                # side proved this launch gone. Its authority file can remain,
-                # as after any Host exit, and recovery settles a record whose
-                # launch is gone as dead instead of adopting it.
-                "remote_authority_removed": confirmed,
+                # No step removes a far-side authority file: it stays after
+                # any Host exit, and recovery settles a record whose launch
+                # is gone as dead. Removal is reported only where no remote
+                # record exists; the process fields above confirm the exit.
+                "remote_authority_removed": not remote,
                 "forward_removed": session_id not in self._forwards,
                 "relay_removed": session_id not in self._relays,
             })

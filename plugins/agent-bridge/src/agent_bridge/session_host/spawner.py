@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import secrets
 import shlex
@@ -39,6 +40,7 @@ from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
 from .authority_read import AuthorityRead, authority_read_command, parse_authority_read
+from .far_side_fields import record_pid, record_port
 from .launch_stage import LAUNCH_BOUNDARIES
 from .launch_stage import RemoteLaunchUnsupportedError as RemoteLaunchUnsupportedError
 from .launch_stage import raise_launch_unsupported
@@ -65,6 +67,31 @@ class RemoteSpawnCleanupPendingError(RuntimeError):
 
 def _positive_int(value: object) -> bool:
     return type(value) is int and value > 0
+
+
+def _adoption_metadata(state: dict[str, Any]) -> tuple[int, float, list[str]] | None:
+    """The record's adoption-only fields, checked by type, or ``None``.
+
+    Nothing is coerced: the index stores only an ``int`` protocol version and
+    a finite ``created_at``, so a value it would refuse (``"NaN"``,
+    ``"1e999"``, an integer too large for a float, a ``bool``) makes the
+    record unadoptable instead of adoptable but unpersistable. A missing
+    field takes the launcher's default; empty forward specs are skipped.
+    """
+    version = state.get("protocol_version", 1)
+    created = state.get("created_at")
+    forwards = state.get("reverse_forwards")
+    if not _positive_int(version) or type(created) not in (int, float, type(None)):
+        return None
+    try:
+        stamp = float(created or 0.0)
+    except OverflowError:
+        return None
+    if not math.isfinite(stamp) or forwards is not None and (
+        type(forwards) is not list or not all(type(spec) is str for spec in forwards)
+    ):
+        return None
+    return version, stamp, [spec for spec in forwards or [] if spec]
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -675,7 +702,7 @@ class CodeSpaceSpawner:
         """Stop one launched remote Host; see :meth:`_abort_remote_launch`."""
         pids = tuple(
             pid for pid in (spawned.host_pid, spawned.child_pid)
-            if isinstance(pid, int) and pid > 1
+            if record_pid(pid) is not None
         )
         return await self._abort_remote_launch(
             spawned.state_file,
@@ -742,24 +769,18 @@ class CodeSpaceSpawner:
                 f"(authority {read.status})"
             )
         state = read.record
-        try:
-            recorded_session = str(state["session_id"])
-            host_pid = int(state.get("host_pid", state["pid"]))
-            child_pid = int(state["child_pid"])
-            remote_port = int(state["port"])
-            version = int(state.get("version", 0))
-        except (KeyError, TypeError, ValueError, OverflowError):
-            raise_unchained(ConnectionError(
+        # Checked by type with the readiness poll's bounds, never coerced: a
+        # string or float pid could name a different process.
+        host_pid = record_pid(state.get("host_pid", state.get("pid")))
+        child_pid = record_pid(state.get("child_pid"))
+        remote_port = record_port(state.get("port"))
+        if host_pid is None or child_pid is None or remote_port is None:
+            raise ConnectionError(
                 f"Remote Session Host authority record is invalid for {session_id}"
-            ))
+            )
         state_name = str(state.get("state") or "")
-        if (
-            version != 2
-            or recorded_session != session_id
-            or host_pid <= 1
-            or child_pid <= 1
-            or remote_port <= 0
-        ):
+        version = state.get("version")
+        if type(version) is not int or version != 2 or state.get("session_id") != session_id:
             # Value-free: the record's own fields never reach the message.
             raise ConnectionError(f"Remote Session Host authority mismatch for {session_id}")
         if state_name not in {"running", "stopped", "child_exited"}:
@@ -858,14 +879,12 @@ class CodeSpaceSpawner:
 
         # Adoption-only metadata is read after the verified-stop branch, so a
         # malformed field never keeps a provably dead launch pending.
-        try:
-            protocol_version = int(state.get("protocol_version", 1))
-            created_at = float(state.get("created_at") or 0.0)
-            reverse = [str(spec) for spec in (state.get("reverse_forwards") or []) if spec]
-        except (KeyError, TypeError, ValueError, OverflowError):
-            raise_unchained(ConnectionError(
+        metadata = _adoption_metadata(state)
+        if metadata is None:
+            raise ConnectionError(
                 f"Remote Session Host authority record is invalid for {session_id}"
-            ))
+            )
+        protocol_version, created_at, reverse = metadata
         config = self._transport.ssh_config()
         extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
@@ -938,9 +957,9 @@ class CodeSpaceSpawner:
             data = (await self._read_authority(state_remote, timeout=15.0)).record
             if (
                 data is not None
-                and _positive_int(data.get("port"))
-                and _positive_int(data.get("pid"))
-                and _positive_int(data.get("child_pid"))
+                and record_port(data.get("port")) is not None
+                and record_pid(data.get("pid")) is not None
+                and record_pid(data.get("child_pid")) is not None
                 and _positive_int(data.get("protocol_version", 1))
                 and data.get("session_id") == session_id
                 and data.get("nonce") == nonce

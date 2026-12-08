@@ -26,6 +26,8 @@ from typing import Any, Literal, Protocol
 
 from .authority_read import LOAD_SNIPPET
 from .deferred_cleanup import DeferredCleanup
+from .far_side_fields import MAX_PID as MAX_PID
+from .far_side_fields import record_pid, record_port
 
 # Re-exported: callers validate far-side paths and report failures the same way.
 from .ssh_destination import SshDestinationError, safe_token
@@ -46,10 +48,6 @@ _STATES = frozenset({"running", "stopped", "child_exited"})
 _PROC_STATUSES = frozenset({"absent", "unreadable", "zombie", "present"})
 _AUTHORITY_STATES = frozenset({"skipped", "absent", "unreadable", "present", "malformed"})
 _PID_DIGITS = 10
-#: Linux ``PID_MAX_LIMIT`` (64-bit): no process id is larger.
-MAX_PID = 4_194_304
-#: The highest TCP port an authority record can name.
-_MAX_PORT = 65535
 #: Fields every probe emits; ``marker`` is checked separately.
 _PROBE_FIELDS = ("authority", "record", "boot_id", "procs")
 #: Tracks the cleanup of probes abandoned at their deadline when the caller
@@ -413,9 +411,9 @@ def parse_authority(record: dict[str, Any], session_id: str) -> HostAuthority:
         name for name, bad in (
             ("version", version != 2),
             ("session_id", recorded_session != session_id),
-            ("pid", pid != host_pid or host_pid <= 1 or host_pid > MAX_PID),
-            ("child_pid", child_pid <= 1 or child_pid > MAX_PID),
-            ("port", not 0 < port <= _MAX_PORT),
+            ("pid", pid != host_pid or record_pid(host_pid) is None),
+            ("child_pid", record_pid(child_pid) is None),
+            ("port", record_port(port) is None),
             ("state", state not in _STATES),
             ("nonce", not nonce),
             ("boot_id", not _boot_token(boot_id)),

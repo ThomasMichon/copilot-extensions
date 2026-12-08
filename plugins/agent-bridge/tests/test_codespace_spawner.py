@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -967,7 +968,7 @@ async def test_remote_authority_read_failure_is_inconclusive(monkeypatch: pytest
 @pytest.mark.asyncio
 async def test_codespace_spawner_skips_ship_on_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state, exists=True)
     await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
         ["copilot"], session_id="s",
@@ -978,7 +979,7 @@ async def test_codespace_spawner_skips_ship_on_cache_hit(monkeypatch: pytest.Mon
 @pytest.mark.asyncio
 async def test_codespace_spawner_fails_fast_on_bundle_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(
         state,
         preflight_result=(1, "", "ModuleNotFoundError: missing_dependency"),
@@ -1075,7 +1076,7 @@ async def test_remote_preflight_executes_relocated_current_core(monkeypatch: pyt
 @pytest.mark.asyncio
 async def test_codespace_spawner_refresh_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state)
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
         ["copilot"], session_id="s",
@@ -1088,7 +1089,7 @@ async def test_codespace_spawner_refresh_endpoint(monkeypatch: pytest.MonkeyPatc
 async def test_codespace_spawner_splits_relay_from_local_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state, reverse_forwards=["9857:127.0.0.1:9857"])
 
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
@@ -1110,7 +1111,7 @@ async def test_codespace_spawner_gates_relay_reconnect_on_transport(monkeypatch:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
     t = _FakeTransport(
-        {"pid": 1, "child_pid": 2, "port": 51000},
+        {"pid": 11, "child_pid": 12, "port": 51000},
         reverse_forwards=["9857:127.0.0.1:9857"],
     )
 
@@ -1128,7 +1129,7 @@ async def test_codespace_spawner_gates_relay_reconnect_on_transport(monkeypatch:
 async def test_codespace_spawner_no_relay_when_no_reverse_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state)
 
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
@@ -1143,7 +1144,7 @@ async def test_codespace_spawner_no_relay_when_no_reverse_forward(monkeypatch: p
 async def test_codespace_spawner_refresh_does_not_touch_relay(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state, reverse_forwards=["9857:127.0.0.1:9857"])
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
         ["copilot"], session_id="s",
@@ -1160,7 +1161,7 @@ async def test_codespace_spawner_refresh_does_not_touch_relay(monkeypatch: pytes
 async def test_spawned_host_aclose_stops_relay_and_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state, reverse_forwards=["9857:127.0.0.1:9857"])
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
         ["copilot"], session_id="s",
@@ -1177,7 +1178,7 @@ async def test_relay_start_failure_does_not_break_spawn(monkeypatch: pytest.Monk
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
     _FakeRelay.start_error = RuntimeError("bind failed")
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state, reverse_forwards=["9857:127.0.0.1:9857"])
 
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
@@ -1200,7 +1201,7 @@ async def test_required_relay_failure_aborts_before_acp_ready(
     if failure == "start":
         _FakeRelay.start_error = RuntimeError("reverse-forward failed")
 
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     transport = _FakeTransport(
         state,
         reverse_forwards=["9857:127.0.0.1:61234"],
@@ -1231,7 +1232,7 @@ async def test_required_relay_failure_aborts_before_acp_ready(
 async def test_required_relay_disabled_path_remains_auth_light(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     transport = _FakeTransport(state)
 
     spawned = await sp.CodeSpaceSpawner(
@@ -1249,7 +1250,7 @@ async def test_required_relay_disabled_path_remains_auth_light(monkeypatch: pyte
 async def test_relay_serving_probe_checks_far_side_port(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(
         state,
         reverse_forwards=["9857:127.0.0.1:9857"],
@@ -1272,7 +1273,7 @@ async def test_relay_serving_probe_checks_far_side_port(monkeypatch: pytest.Monk
 async def test_relay_serving_probe_false_on_unserved_port(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(state, reverse_forwards=["9857:127.0.0.1:9857"])
     await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
         ["copilot"], session_id="s",
@@ -1285,7 +1286,7 @@ async def test_relay_serving_probe_false_on_unserved_port(monkeypatch: pytest.Mo
 async def test_relay_serving_probe_transport_error_is_healthy(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_common(monkeypatch)
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", _FakeRelay)
-    state = {"pid": 1, "child_pid": 2, "port": 51000}
+    state = {"pid": 11, "child_pid": 12, "port": 51000}
     t = _FakeTransport(
         state,
         reverse_forwards=["9857:127.0.0.1:9857"],
@@ -1311,7 +1312,7 @@ async def test_codespace_spawner_launch_failure_raises(monkeypatch: pytest.Monke
                 return (1, "", "python3: not found")
             return (0, "", "")
 
-    t = _FailTransport({"pid": 1, "child_pid": 2, "port": 1})
+    t = _FailTransport({"pid": 11, "child_pid": 12, "port": 1})
     with pytest.raises(RuntimeError, match="launch failed"):
         await sp.CodeSpaceSpawner(t, ready_timeout=2).spawn(
             ["copilot"], session_id="s",
@@ -1333,7 +1334,7 @@ async def test_a_blank_line_after_a_partial_launchs_stop_verdict_is_unconfirmed(
                 raise ConnectionError("ssh: connection reset while reading output")
             return await super().run(command, timeout=timeout, raw_stdout=raw_stdout)
 
-    t = _StartedThenFails({"pid": 1, "child_pid": 2, "port": 1}, stop_tail="\n\n")
+    t = _StartedThenFails({"pid": 11, "child_pid": 12, "port": 1}, stop_tail="\n\n")
     with pytest.raises(sp.RemoteSpawnCleanupPendingError):
         await sp.CodeSpaceSpawner(t, ready_timeout=2).spawn(["copilot"], session_id="s")
     assert len(t.stops) == 1
@@ -1367,7 +1368,7 @@ async def test_a_launch_over_an_unsupported_boundary_touches_nothing(
     (mesh SSH included) is refused before a file is shipped or a command run,
     carrying no context from an exception the caller is handling."""
     _patch_common(monkeypatch)
-    t = _FakeTransport({"pid": 1, "child_pid": 2, "port": 51000})
+    t = _FakeTransport({"pid": 11, "child_pid": 12, "port": 51000})
     t.boundary = boundary
     spawner = sp.CodeSpaceSpawner(t, ready_timeout=5)
     try:
@@ -1416,7 +1417,7 @@ _RECOVERY_BRANCHES: dict[str, tuple[dict[str, Any], dict[str, Any], type[Excepti
     "read-transport": ({}, {"read": (255, "", _RECORD_SENTINEL)}, ConnectionError, "read failed"),
     "read-raises": ({}, {"read": ConnectionError("transport dropped")},
                     ConnectionError, "transport dropped"),
-    # ``int()`` and ``float()`` name the far-side value they reject.
+    # A refused field never names its far-side value.
     "invalid-port": ({"port": f"51000{_RECORD_SENTINEL}"}, {}, ConnectionError,
                      "authority record is invalid"),
     "invalid-child": ({"child_pid": [_RECORD_SENTINEL]}, {}, ConnectionError,
@@ -1427,6 +1428,27 @@ _RECOVERY_BRANCHES: dict[str, tuple[dict[str, Any], dict[str, Any], type[Excepti
                         "authority record is invalid"),
     "invalid-forwards": ({"reverse_forwards": 7}, {}, ConnectionError,
                          "authority record is invalid"),
+    # Process and port fields are checked by type with the readiness poll's
+    # bounds, never coerced: a text or float PID is not this launch's.
+    "text-pid": ({"pid": "111"}, {}, ConnectionError, "authority record is invalid"),
+    "float-child": ({"child_pid": 222.0}, {}, ConnectionError, "authority record is invalid"),
+    "pid-one": ({"child_pid": 1}, {}, ConnectionError, "authority record is invalid"),
+    "pid-past-limit": ({"pid": 2**40}, {"liveness": "0:0"}, ConnectionError,
+                       "authority record is invalid"),
+    "port-past-limit": ({"port": 65536}, {}, ConnectionError, "authority record is invalid"),
+    # Adoption metadata the index could not persist is never adopted.
+    "nan-created": ({"created_at": "NaN"}, {}, ConnectionError, "authority record is invalid"),
+    "infinite-created": ({"created_at": "1e999"}, {}, ConnectionError,
+                         "authority record is invalid"),
+    "overflowing-created": ({"created_at": 10**400}, {}, ConnectionError,
+                            "authority record is invalid"),
+    "bool-created": ({"created_at": True}, {}, ConnectionError, "authority record is invalid"),
+    "text-protocol": ({"protocol_version": "2"}, {}, ConnectionError,
+                      "authority record is invalid"),
+    "bool-protocol": ({"protocol_version": True}, {}, ConnectionError,
+                      "authority record is invalid"),
+    "text-forward": ({"reverse_forwards": [7]}, {}, ConnectionError,
+                     "authority record is invalid"),
     # The record's own fields never reach a refusal.
     "mismatch": ({"session_id": _RECORD_SENTINEL}, {}, ConnectionError, "authority mismatch"),
     "unknown-state": ({"state": _RECORD_SENTINEL}, {}, ConnectionError, "state is unknown"),
@@ -1438,13 +1460,12 @@ _RECOVERY_BRANCHES: dict[str, tuple[dict[str, Any], dict[str, Any], type[Excepti
                               sp.RemoteHostDeadError, "is dead"),
     "dead-invalid-created": ({"created_at": _RECORD_SENTINEL}, {"liveness": "0:0"},
                              sp.RemoteHostDeadError, "is dead"),
+    "dead-nan-created": ({"created_at": "NaN"}, {"liveness": "0:0"},
+                         sp.RemoteHostDeadError, "is dead"),
     "dead-invalid-forwards": ({"reverse_forwards": 7}, {"liveness": "1:0"},
                               sp.RemoteHostDeadError, "is dead"),
     "no-nonce-survivor": ({"nonce": "", "state": "stopped"}, {"liveness": "1:0"},
                           ConnectionError, "has no launch nonce"),
-    # A recorded PID no stop command accepts.
-    "unstoppable-pid": ({"pid": 2**40}, {"liveness": "0:0"}, ConnectionError,
-                        "cannot be verified through its Host"),
     "cleanup-pending": ({}, {"liveness": "1:0", "stop_state": "pending"}, ConnectionError,
                         "could not verify death"),
     "dead": ({}, {"liveness": "0:0"}, sp.RemoteHostDeadError, "is dead"),
@@ -1474,6 +1495,15 @@ async def test_every_recovery_failure_is_unchained_inside_a_callers_handler(
             await sp.CodeSpaceSpawner(t).recover_record("sess1")
     assert type(caught.value) is expected
     _assert_unchained(caught.value)
+
+
+@pytest.mark.parametrize("stamp", [math.inf, -math.inf, math.nan])
+def test_adoption_refuses_a_non_finite_created_at_without_the_decoder(stamp: float) -> None:
+    """The strict decoder already refuses non-finite numbers; adoption keeps
+    the index's finite ``created_at`` contract without relying on that."""
+    assert sp._adoption_metadata({"created_at": stamp}) is None
+    assert sp._adoption_metadata({"created_at": 1.5, "reverse_forwards": ["", "9:h:9"]}) == (
+        1, 1.5, ["9:h:9"])
 
 
 @pytest.mark.asyncio
@@ -1756,7 +1786,7 @@ async def test_codespace_dispatch_redeploys_auth_helpers(monkeypatch: pytest.Mon
     agent isn't left on a reboot-stale VS Code helper (#733 T2)."""
     _patch_common(monkeypatch)
     _install_fake_provision_binstub(monkeypatch)
-    state = {"pid": 1, "child_pid": 2, "port": 51000,
+    state = {"pid": 11, "child_pid": 12, "port": 51000,
              "protocol_version": proto.PROTOCOL_VERSION}
     t = _FakeTransport(state)
     await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
@@ -1792,7 +1822,7 @@ async def test_codespace_dispatch_sends_large_provision_script_over_stdin(monkey
         return _real_run(argv, *a, **k)
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    state = {"pid": 1, "child_pid": 2, "port": 51000,
+    state = {"pid": 11, "child_pid": 12, "port": 51000,
              "protocol_version": proto.PROTOCOL_VERSION}
     t = _FakeTransport(state)
     setattr(t, "codespace_name", "cs-foo")
@@ -1822,7 +1852,7 @@ async def test_non_codespace_boundary_skips_helper_redeploy(monkeypatch: pytest.
     _patch_common(monkeypatch)
     calls: list[int] = []
     _install_fake_provision_binstub(monkeypatch, recorder=calls)
-    state = {"pid": 1, "child_pid": 2, "port": 51000,
+    state = {"pid": 11, "child_pid": 12, "port": 51000,
              "protocol_version": proto.PROTOCOL_VERSION}
     t = _FakeTransport(state)
     t.boundary = "container"
@@ -1848,11 +1878,11 @@ async def test_dispatch_helper_redeploy_missing_agent_codespaces_is_noop(monkeyp
             None if name == "agent-codespaces" else _real_which(name, *a, **k)
         ),
     )
-    state = {"pid": 1, "child_pid": 2, "port": 51000,
+    state = {"pid": 11, "child_pid": 12, "port": 51000,
              "protocol_version": proto.PROTOCOL_VERSION}
     t = _FakeTransport(state)
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
         ["copilot", "--acp", "--stdio"], session_id="s3",
     )
     assert any("setsid nohup" in c for c in t.runs)  # launch still happened
-    assert spawned.host_pid == 1
+    assert spawned.host_pid == 11
