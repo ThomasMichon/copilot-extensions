@@ -14,14 +14,18 @@ from agent_bridge.client import BridgeClientError
 
 
 @pytest.mark.parametrize("selection", [[], ["--legacy-selector"]])
+@pytest.mark.parametrize("cold_caller", [False, True])
 def test_qualified_reply_uses_the_peer_owner_from_the_real_parser(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], selection: list[str],
+    cold_caller: bool,
 ) -> None:
     target = "live:host-b:worker-project:workspace-a"
     calls: list[tuple[str, Any]] = []
 
     def resolve(handle: str) -> None:
         calls.append(("lookup", handle))
+        if cold_caller:
+            raise BridgeClientError(503, "owner_source_unavailable")
 
     def send(host: str, handle: str, **options: Any) -> dict[str, Any]:
         calls.append(("submit", (host, handle, options)))
@@ -54,6 +58,23 @@ def test_qualified_reply_uses_the_peer_owner_from_the_real_parser(
     ]
     assert payload["session_id"] == "remote-native" and payload["message_id"] == 41
     assert payload["receipt"]["stage"] == "admitted" and payload["delivered"] is False
+
+
+@pytest.mark.parametrize("status,detail", [(409, "ambiguous_bridge_selector"), (503, "draining")])
+def test_qualified_reply_preserves_other_local_refusals(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: int, detail: str,
+) -> None:
+    def resolve(_handle: str) -> None:
+        raise BridgeClientError(status, detail)
+
+    monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: SimpleNamespace(
+        resolve_live_session=resolve,
+        send_remote_live_message=lambda *_args, **_kwargs: pytest.fail("refusal was bypassed"),
+    ))
+    with pytest.raises(SystemExit) as error:
+        cli.main(["send", "live:host-b:worker-project:workspace-a", "reply"])
+    assert error.value.code != 0
+    assert detail in capsys.readouterr().err
 
 
 def test_explicit_bridge_does_not_silently_select_a_qualified_peer_owner(

@@ -102,6 +102,9 @@ not just the status number:
 - `bridge_inventory_incomplete`: the selected inventory could not establish
   the target. Check the project scope and the named host. Do not fall back to
   a profile send, which can start a different conversation.
+- `owner_source_unavailable`: the hosting Bridge has not read the worktree
+  data needed for this qualified address. Use the exact conversation ID and
+  `--host` if you know them, or have the owner read its inventory.
 - `carrier_unavailable` or `remote_bridge_unavailable`: follow the
   [transport failure procedure](../../docs/transport-diagnostics.md). Do not
   infer that the host or conversation is down.
