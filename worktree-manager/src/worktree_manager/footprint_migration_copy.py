@@ -232,7 +232,11 @@ def copy_file(
         if kind != "sqlite" and after != before:
             raise RuntimeError(f"staged copy does not match its source: {source}")
         if _POSIX:
-            os.chmod(staged, stat.S_IMODE(source.stat().st_mode))
+            mode = stat.S_IMODE(source.stat().st_mode)
+            if target.is_file():
+                # A replaced file keeps any access it had already been denied.
+                mode &= stat.S_IMODE(target.stat().st_mode) | 0o700
+            os.chmod(staged, mode)
         if displace_target and target.is_file():
             displaced.append(move_aside(target, aside / target.name))
         for suffix in SQLITE_SIDECARS:

@@ -370,12 +370,16 @@ def walk(
 
 
 def read_journals(home: Path) -> list[dict[str, Any]]:
-    """Every journal, oldest first; an unreadable journal raises rather than vanishing."""
+    """Every journal, oldest first; an unreadable journal raises rather than vanishing.
+
+    Names carry a second-resolution time, so order comes from each journal's
+    ``sequence``; the name only breaks ties between journals that predate it.
+    """
     root = journal_root(home)
-    result: list[dict[str, Any]] = []
+    result: list[tuple[int, str, dict[str, Any]]] = []
     if classify(root) != "directory":
-        return result
-    for directory in sorted(root.iterdir()):
+        return []
+    for directory in root.iterdir():
         if classify(directory) != "directory":
             continue
         path = directory / "journal.json"
@@ -386,8 +390,11 @@ def read_journals(home: Path) -> list[dict[str, Any]]:
         value = json.loads(text)
         if not isinstance(value, dict) or value.get("schema") != JOURNAL_SCHEMA:
             raise ValueError(f"unrecognized footprint migration journal: {path}")
-        result.append(value)
-    return result
+        sequence = value.get("sequence", 0)
+        if not isinstance(sequence, int) or isinstance(sequence, bool):
+            raise ValueError(f"unrecognized footprint migration journal: {path}")
+        result.append((sequence, directory.name, value))
+    return [value for _sequence, _name, value in sorted(result, key=lambda item: item[:2])]
 
 
 def write_journal(home: Path, journal: dict[str, Any]) -> Path:
@@ -397,9 +404,11 @@ def write_journal(home: Path, journal: dict[str, Any]) -> Path:
 
 
 def new_journal(home: Path, direction: str, migration_id: str) -> dict[str, Any]:
+    """A journal ordered after every earlier one; maintenance serializes migrations."""
+    sequence = max((journal.get("sequence", 0) for journal in read_journals(home)), default=0)
     return {
         "schema": JOURNAL_SCHEMA, "version": 1, "migrationId": migration_id,
-        "direction": direction, "state": "planned",
+        "sequence": sequence + 1, "direction": direction, "state": "planned",
         "createdAt": utc_now(), "home": str(home), "entries": [],
     }
 

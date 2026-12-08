@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -567,3 +568,53 @@ def test_rollback_carries_back_restrictions_added_during_the_soak(home: Path) ->
     narrowed = {entry["path"] for entry in journal(result)["narrowed"]}
     assert {str(auth), str(home / ".agent-dispatch")} <= narrowed
     assert str(independent) not in narrowed
+
+
+@posix_only
+def test_rollback_replacing_a_file_keeps_a_restriction_legacy_gained_since_apply(
+    home: Path,
+) -> None:
+    legacy_profile(home)
+    auth = write(home / ".agent-bridge" / "auth.yaml", "token: x\n")
+    os.chmod(auth, 0o644)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    os.chmod(auth, 0o600)
+    write(_apps(home) / "agent-bridge" / "auth.yaml", "token: rotated\n")
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert auth.read_text(encoding="utf-8") == "token: rotated\n"
+    assert mode(auth) == 0o600
+
+
+class _Killed(BaseException):
+    """The process dying mid-migration: nothing in the migration can catch it."""
+
+
+def test_rollback_after_a_same_second_retry_uses_the_apply_that_succeeded(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    config = home / ".agent-dispatch" / "config.yaml"
+    # The abandoned attempt's name sorts after the retry's within the same second.
+    suffixes = iter(["ffffffff", "00000000", "77777777"])
+    monkeypatch.setattr(states, "utc_now", lambda: "2026-12-08T10:00:00Z")
+    monkeypatch.setattr(migration, "secrets", SimpleNamespace(token_hex=lambda _n: next(suffixes)))
+
+    def killed(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        raise _Killed
+
+    with monkeypatch.context() as patch, pytest.raises(_Killed):
+        patch.setattr(migration, "_switch_and_verify", killed)
+        run(migration.apply, home, FakeSteps(home))
+    write(config, "mode: retry\n")
+    retried = run(migration.apply, home, FakeSteps(home))
+    assert retried["outcome"] == "applied", retried
+    write(_apps(home) / "agent-dispatch" / "config.yaml", "mode: queue\n")
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert journal(result)["revertsMigrationId"] == retried["migrationId"]
+    assert config.read_text(encoding="utf-8") == "mode: queue\n"
