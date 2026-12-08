@@ -487,7 +487,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
 
     @source_read
     def get_by_ids(
-        self, chunk_ids: list[str], *, bounded: bool = False,
+        self, chunk_ids: list[str], *, bounded: bool = False, strict: bool = False,
     ) -> dict[str, ChunkRecord]:
         """Hydrate IDs; bounded mode requires a prepared participating source store."""
         if not chunk_ids:
@@ -507,7 +507,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
                     .to_list()
                 )
             except Exception:
-                if self._source_domain is not None:
+                if strict or self._source_domain is not None:
                     raise
                 return {}
 

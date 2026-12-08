@@ -35,8 +35,8 @@ which is why richer semantics use a distinct, strictly parsed method.
 `hybrid` modes and returns hits with the executed mode, score type, degradation
 and engine availability. Vector-only fusion uses the existing finite ranked
 window without requiring FTS readiness; FTS and hybrid retain source-aware
-coverage checks. Detailed searches propagate FTS and vector backend errors
-rather than reporting empty matches. The existing list-returning `search()`
+coverage checks. Detailed searches propagate FTS, vector and content-hydration
+backend errors rather than reporting empty matches. The existing list-returning `search()`
 keeps its legacy behavior.
 
 This is an in-process interface: hosted query version 1 does not advertise or
