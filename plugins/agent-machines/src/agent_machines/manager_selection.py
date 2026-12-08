@@ -13,6 +13,7 @@ from importlib import import_module
 from pathlib import Path
 
 from .automatic_update_ownership import _unique_object, ownership_policy_path
+from .manager_application_selection import recognized_launcher, validate_application
 
 VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)+(?:[A-Za-z0-9.+_-]*)")
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -148,7 +149,9 @@ def _stat_identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _regular_bytes(path: Path, *, directory: bool = False) -> tuple[bytes, os.stat_result]:
+def _regular_bytes(
+    path: Path, *, directory: bool = False, limit: int = 2 * 1024 * 1024,
+) -> tuple[bytes, os.stat_result]:
     absolute = path.absolute()
     for part in reversed((absolute, *absolute.parents)):
         info = part.lstat()
@@ -162,12 +165,12 @@ def _regular_bytes(path: Path, *, directory: bool = False) -> tuple[bytes, os.st
         if not stat.S_ISDIR(info.st_mode):
             raise ManagerSelectionRefused(f"Manager selection is not a directory: {absolute}")
         return b"", info
-    if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
         raise ManagerSelectionRefused(f"invalid Manager selection file: {absolute}")
     with absolute.open("rb") as stream:
-        data = stream.read(2 * 1024 * 1024 + 1)
+        data = stream.read(limit + 1)
     after = absolute.stat()
-    if len(data) > 2 * 1024 * 1024 or _stat_identity(info) != _stat_identity(after):
+    if len(data) > limit or _stat_identity(info) != _stat_identity(after):
         raise ManagerGenerationChanged(f"Manager selection changed while reading {absolute}")
     return data, info
 
@@ -230,20 +233,27 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
             / ("worktree-manager.cmd" if os.name == "nt" else "worktree-manager")
         )
         digest = hashlib.sha256()
-        retained = (slot / ".runtime-bootstrap").exists() or (slot / "payload").exists()
-        payload = slot / "payload" if retained else slot
+        application = os.path.lexists(slot / "application.json")
+        retained = application or (slot / ".runtime-bootstrap").exists() or (slot / "payload").exists()
+        payload = slot / "payload" if retained and not application else slot
         files = [
             marker,
             slot / (".install-complete.json" if retained else ".install-complete"),
             payload / "pyproject.toml",
-            payload / "src" / "worktree_manager" / "__init__.py",
-            payload / "src" / "worktree_manager" / "__main__.py",
             command,
         ]
+        if application:
+            files.extend([slot / "application.json", slot / ".venv/pyvenv.cfg"])
+        else:
+            files.extend([
+                payload / "src" / "worktree_manager" / "__init__.py",
+                payload / "src" / "worktree_manager" / "__main__.py",
+            ])
         retained_command: tuple[str, ...] = ()
         if retained:
             files.extend(slot / ".runtime-bootstrap" / name for name in BOOTSTRAP_FILES)
-            python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            environment = slot / ".venv" if application else slot
+            python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             _regular_bytes(python.parent, directory=True)
             # POSIX venv interpreters may be links to the base interpreter. The
             # executable's slot-local parent, bootstrap and payload may not be links.
@@ -264,37 +274,50 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
             )
         contents: dict[Path, bytes] = {}
         for path in files:
-            data, info = _regular_bytes(path)
+            data, info = (
+                _regular_bytes(path, limit=4 << 20) if path == slot / "application.json"
+                else _regular_bytes(path)
+            )
             contents[path] = data
             digest.update(str(path).encode("utf-8"))
             digest.update(repr(_stat_identity(info)).encode())
             digest.update(data)
-        if retained:
-            expected = (
-                RETAINED_WINDOWS_SELECTION_STUB if os.name == "nt" else RETAINED_POSIX_SELECTION_STUB
-            )
-            supported = {
-                hashlib.sha256(expected.encode("utf-8")).hexdigest(),
-                CURRENT_RETAINED_SELECTION_DIGESTS[os.name],
-                _PREVIOUS_RETAINED_SELECTION_DIGESTS[os.name],
-            }
+        if application:
+            known_launcher = recognized_launcher(contents[command], root, platform=os.name)
         else:
-            expected = WINDOWS_SELECTION_STUB if os.name == "nt" else POSIX_SELECTION_STUB
-            supported = {hashlib.sha256(expected.encode("utf-8")).hexdigest()}
-        if hashlib.sha256(contents[command]).hexdigest() not in supported:
+            if retained:
+                expected = (
+                    RETAINED_WINDOWS_SELECTION_STUB if os.name == "nt" else RETAINED_POSIX_SELECTION_STUB
+                )
+                supported = {
+                    hashlib.sha256(expected.encode("utf-8")).hexdigest(),
+                    CURRENT_RETAINED_SELECTION_DIGESTS[os.name],
+                    _PREVIOUS_RETAINED_SELECTION_DIGESTS[os.name],
+                }
+            else:
+                expected = WINDOWS_SELECTION_STUB if os.name == "nt" else POSIX_SELECTION_STUB
+                supported = {hashlib.sha256(expected.encode("utf-8")).hexdigest()}
+            known_launcher = hashlib.sha256(contents[command]).hexdigest() in supported
+        if not known_launcher:
             layout = "retained" if retained else "legacy"
             raise ManagerSelectionRefused(
                 f"Manager binstub does not match the known selection protocol for its {layout} layout"
             )
         if os.name != "nt" and not os.access(command, os.X_OK):
             raise ManagerSelectionRefused("Manager binstub is not executable")
-        init = contents[payload / "src" / "worktree_manager" / "__init__.py"].decode("utf-8")
-        declared = _payload_version(init)
         version = re.sub(r"[+.]repair\.[0-9a-f]{32}$", "", generation)
         version = re.sub(r"\.profile\.[0-9a-f]{16}$", "", version)
         version = re.sub(r"[+.]source\.(?:[0-9a-f]{40}|[0-9a-f]{64})\.[0-9a-f]{16}$", "", version)
-        if declared != version or (not retained and version != generation):
-            raise ManagerSelectionRefused("Manager payload version disagrees with its selector")
+        application_hash = None
+        if application:
+            try:
+                application_hash = validate_application(contents[slot / "application.json"], generation)
+            except ValueError as exc:
+                raise ManagerSelectionRefused(f"Manager application selection refused: {exc}") from exc
+        else:
+            init = contents[payload / "src" / "worktree_manager" / "__init__.py"].decode("utf-8")
+            if _payload_version(init) != version or (not retained and version != generation):
+                raise ManagerSelectionRefused("Manager payload version disagrees with its selector")
         try:
             metadata: object = import_module("tomllib").loads(
                 contents[payload / "pyproject.toml"].decode("utf-8"),
@@ -317,6 +340,7 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
                     or not isinstance(complete["completed_at"], str)
                     or type(complete["pid"]) is not int or complete["pid"] < 0
                     or not isinstance(complete["payload_hash"], str) or not complete["payload_hash"]
+                    or application and complete["payload_hash"] != application_hash
                 ):
                     raise ValueError("invalid attributable completion marker")
             except ValueError as exc:

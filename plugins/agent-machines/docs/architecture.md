@@ -645,7 +645,7 @@ separate prerequisites before Linux handover is enabled.
 update, scheduler or restore entrypoint calls this reader yet. It creates no
 state and is not a Manager runtime dependency.
 
-The reader requires a regular selector, complete payload with matching declared
+Legacy source and flat retained layouts require a regular selector, complete payload with matching declared
 versions from a top-level literal payload assignment (parsed, never executed)
 and TOML `[project].version`, and a known
 installer-owned binstub protocol. Selector line endings follow the recognized
@@ -661,6 +661,18 @@ The literal launcher root must be absolute and agree with the policy root:
 an override containing unexpanded `~` is refused. Without an override, the
 launcher uses `HOME` on POSIX and `USERPROFILE` on Windows; a conflicting
 policy/supplied home is not evidence that the launcher selects that installation.
+
+Current application slots instead use their root `pyproject.toml`,
+`application.json` and nested `.venv` interpreter/configuration, without requiring
+the old payload source tree. The declaration must identify Manager, its root
+binding and the selected construction; its payload hash must match completion.
+The reader recognizes the root-bound global selector's known POSIX/Windows
+renderings without importing a selected renderer or running the selector.
+Only the literal installation-root binding is normalized for recognition.
+Application declarations retain the install owner's four-MiB byte bound.
+Missing or malformed application metadata never falls back to another layout.
+This remains limited to the standard user-local root; it does not select or
+enroll a new footprint, publish launchers or change installation policy.
 
 `require_same_selection()` re-reads the observation and refuses changed or
 unavailable input using its content/metadata fingerprint. This is stale-input
