@@ -269,11 +269,13 @@ def _kill_pinned(
     check, never trusted.
 
     ``group`` -- the process group a pinned Host leads, as its pid and start
-    token -- is force-killed first, while its leader still proves it
-    (:func:`~agent_bridge.procgroup.kill_pinned_group`), and must then be seen
-    empty too: the child's tool and MCP descendants run there, and only Linux
-    finds them by parentage (Windows kills them with the Host's kill-on-close
-    job). Elsewhere a launch without a group is never confirmed gone.
+    token -- is force-killed first, while its leader still proves it, with
+    any descendant that left it for its own group
+    (:func:`~agent_bridge.procgroup.kill_pinned_group`); if that cannot be
+    done, nothing is killed. The group must then be seen empty too: the
+    child's tool and MCP descendants run there, and only Linux finds them by
+    parentage (Windows kills them with the Host's kill-on-close job).
+    Elsewhere a launch without a group is never confirmed gone.
     """
     from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
     from zdd.diagnostics import process_start_time
@@ -282,8 +284,8 @@ def _kill_pinned(
     from .hosted_transport_launch import _reap_original_host
     from .procgroup import kill_pinned_group
 
-    if group is not None:
-        kill_pinned_group(*group)
+    if group is not None and not kill_pinned_group(*group):
+        return False
     watched: list[tuple[int, str | None]] = []
     for pid, token in pins:
         if not pid:

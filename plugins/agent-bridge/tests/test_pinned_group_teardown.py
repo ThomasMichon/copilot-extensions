@@ -28,22 +28,31 @@ pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX process groups; Windows uses the Host's job",
 )
 
-_HOST, _CHILD, _TOOL = 4242, 4243, 4244
+_HOST, _CHILD, _TOOL, _ESCAPEE = 4242, 4243, 4244, 4245
 _SIGKILL = int(getattr(signal, "SIGKILL", 9))
+_SIGSTOP = int(getattr(signal, "SIGSTOP", 19))
+_SIGCONT = int(getattr(signal, "SIGCONT", 18))
 
 
 class _Group:
     """The Host's group: Host, child and a tool the child started.
 
-    ``kill_pid`` reaches its pid alone, as on macOS. A ``stubborn`` member
-    (one running as another user) survives the group signal.
+    ``kill_pid`` reaches its pid alone, as on macOS. A ``stubborn`` process
+    (one running as another user) ignores every signal. :meth:`escape` adds a
+    tool the child started in a session of its own.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
         self.alive = {_HOST: True, _CHILD: True, _TOOL: True}
+        self.parent = {_HOST: 1, _CHILD: _HOST, _TOOL: _CHILD}
+        self.group = {_HOST: _HOST, _CHILD: _HOST, _TOOL: _HOST}
         self.stubborn: set[int] = set()
+        self.stopped: set[int] = set()
         self.group_kills: list[tuple[int, int]] = []
+        self.signals: list[tuple[int, int]] = []
         self.pid_kills: list[int] = []
+        monkeypatch.setattr(procgroup, "_process_table", self.table)
+        monkeypatch.setattr(os, "kill", self.kill)
         monkeypatch.setattr(fence, "sys", SimpleNamespace(platform=platform))
         monkeypatch.setattr(procgroup, "sys", SimpleNamespace(platform=platform))
         monkeypatch.setattr(os, "killpg", self.killpg)
@@ -63,16 +72,42 @@ class _Group:
         self.pid_kills.append(pid)
         self.alive[pid] = False
 
+    def escape(self) -> None:
+        self.alive[_ESCAPEE] = True
+        self.parent[_ESCAPEE] = _CHILD
+        self.group[_ESCAPEE] = _ESCAPEE
+
+    def table(self) -> dict[int, tuple[int, int, str]] | None:
+        return {
+            pid: (self.parent[pid], self.group[pid], "T" if pid in self.stopped else "S")
+            for pid, alive in self.alive.items() if alive
+        }
+
+    def kill(self, pid: int, sig: int) -> None:
+        self.signals.append((pid, sig))
+        if not self.alive.get(pid):
+            raise ProcessLookupError
+        if pid in self.stubborn:
+            raise PermissionError
+        if sig == _SIGKILL:
+            self.alive[pid] = False
+        elif sig == _SIGSTOP:
+            self.stopped.add(pid)
+        elif sig == _SIGCONT:
+            self.stopped.discard(pid)
+
     def killpg(self, pgid: int, sig: int) -> None:
         assert pgid == _HOST
+        members = [pid for pid, alive in self.alive.items() if alive and self.group[pid] == pgid]
         if sig == 0:
-            if not any(self.alive.values()):
+            if not members:
                 raise ProcessLookupError
             return
-        self.group_kills.append((pgid, sig))
-        for pid in self.alive:
+        if sig == _SIGKILL:
+            self.group_kills.append((pgid, sig))
+        for pid in members:
             if pid not in self.stubborn:
-                self.alive[pid] = False
+                self.kill(pid, sig)
 
 
 @pytest.fixture
@@ -152,3 +187,58 @@ def test_a_local_registration_records_whether_the_host_leads_its_group(
     session_manager._host_index = SimpleNamespace(register=lambda _rec: None)
     rec = session_manager._register_host_launch(_spawned(leader=leader), "s1")
     assert rec.extra["host_group_leader"] is leader
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_a_tool_that_left_the_group_is_killed_before_the_launch_is_gone(
+    monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    """4846499455: a descendant in a group of its own is pinned, killed and seen gone."""
+    world = _Group(monkeypatch, platform)
+    world.escape()
+    assert fence._stop_local_launch(_record(host_group_leader=True)) is True
+    assert not world.alive[_ESCAPEE]
+    assert world.group_kills == [(_HOST, _SIGKILL)]
+    escapee_kill = world.signals.index((_ESCAPEE, _SIGKILL))
+    assert all(pid != _ESCAPEE for pid, _sig in world.signals[escapee_kill + 1:])
+
+
+@pytest.mark.asyncio
+async def test_a_surviving_escapee_leaves_the_tree_running_and_unconfirmed(
+    darwin: _Group,
+) -> None:
+    """4846499455: nothing is killed, and the tree is resumed so a retry still finds it."""
+    darwin.escape()
+    darwin.stubborn.add(_ESCAPEE)
+    gone, _ = await _reap_unindexed_local_launch(_spawned(leader=True))
+    assert gone is False
+    assert darwin.group_kills == [] and darwin.pid_kills == []
+    assert all(darwin.alive.values())
+    assert darwin.stopped == set()
+
+
+def test_an_unreadable_process_table_signals_nothing(
+    darwin: _Group, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(procgroup, "_process_table", lambda: None)
+    darwin.escape()
+    assert fence._stop_local_launch(_record(host_group_leader=True)) is False
+    assert darwin.group_kills == [] and darwin.pid_kills == [] and darwin.signals == []
+    assert all(darwin.alive.values())
+
+
+def test_a_tool_forked_while_the_tree_is_frozen_is_found_on_the_rescan(
+    darwin: _Group, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A process created before the group stopped shows up on the next scan."""
+    killpg = darwin.killpg
+
+    def fork_then_stop(pgid: int, sig: int) -> None:
+        if sig == _SIGSTOP and _ESCAPEE not in darwin.alive:
+            darwin.escape()
+        killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", fork_then_stop)
+    assert fence._stop_local_launch(_record(host_group_leader=True)) is True
+    assert not darwin.alive[_ESCAPEE]
+    assert (_ESCAPEE, _SIGSTOP) in darwin.signals

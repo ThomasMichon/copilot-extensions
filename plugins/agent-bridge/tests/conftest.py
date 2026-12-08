@@ -68,6 +68,25 @@ def _isolate_runtime_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.fixture
+def real_process_table() -> None:
+    """Opt a test out of :func:`_no_real_process_tree`."""
+
+
+@pytest.fixture(autouse=True)
+def _no_real_process_tree(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep pinned-group teardown off the real process table.
+
+    Tests fake the group's leader identity with arbitrary pids, which can
+    name real processes here; scanning their real descendants would signal
+    them. Tests that spawn their own tree request ``real_process_table``.
+    """
+    if "real_process_table" not in request.fixturenames:
+        monkeypatch.setattr("agent_bridge.procgroup._process_table", lambda: {})
+
+
+@pytest.fixture
 def tmp_db(tmp_path: Path) -> Iterator[Database]:
     """Create a temporary SQLite database."""
     db = Database(tmp_path / "test.db")
