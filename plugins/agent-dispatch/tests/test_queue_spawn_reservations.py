@@ -2,9 +2,8 @@
 
 Every method here is already thoroughly exercised through
 ``agent_dispatch.queue.TaskQueue`` (``test_spawn_reservation.py``,
-``test_spawn_consistency_sweep.py``, and the routing/supervisor
-integration coverage in ``test_routing_provenance.py`` /
-``test_supervisor.py``) -- this file only guards that
+``test_spawn_consistency_sweep.py``, and the supervisor integration
+coverage in ``test_supervisor.py``) -- this file only guards that
 ``agent_dispatch.queue_spawn_reservations`` remains directly importable
 with its own stable public surface, is actually composed into
 ``TaskQueue``, and that its record-type annotations resolve cleanly to

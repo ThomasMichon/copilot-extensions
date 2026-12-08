@@ -2,11 +2,10 @@
 
 Every method here is already thoroughly exercised through
 ``agent_dispatch.queue.TaskQueue`` (``test_spawn_reservation.py`` and the
-routing/supervisor integration coverage in ``test_routing_provenance.py`` /
-``test_supervisor.py``) -- this file only guards that
-``agent_dispatch.queue_spawn_conclusion`` remains directly importable with
-its own stable public surface, is actually composed into ``TaskQueue``,
-and that its record-type annotations resolve cleanly to
+supervisor integration coverage in ``test_supervisor.py``) -- this file only
+guards that ``agent_dispatch.queue_spawn_conclusion`` remains directly
+importable with its own stable public surface, is actually composed into
+``TaskQueue``, and that its record-type annotations resolve cleanly to
 ``typing.get_type_hints()`` (the same ``queue_schedule_registry.py``
 lesson ``test_queue_spawn_reservations.py`` already applies).
 """

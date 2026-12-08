@@ -1,0 +1,9 @@
+{
+  "comment": "Retire routing-assignment provenance endpoints, client methods and fresh-database tables; existing tables are left inert.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-"""Current, attributable budget posture for model-routing consumers."""
+"""Current, attributable budget posture for budget-aware consumers."""
 
 from __future__ import annotations
 

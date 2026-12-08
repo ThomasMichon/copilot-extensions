@@ -13,7 +13,7 @@ Deliberately its **own small SQLite file**, not a new table folded into
 largest by a wide margin (grandfathered in `tools/module-size-baseline.json`
 at its current size) -- growing it further to host an unrelated concern
 (PR-target observation caching has no owner/generation/claim semantics in
-common with task/spawn-reservation/routing-assignment rows) is exactly the
+common with task/spawn-reservation rows) is exactly the
 unbounded-growth failure the module-size guard now exists to catch. A
 self-contained store, one small module, is the componentized alternative:
 ``queue.py`` does not need to know this concern exists at all.

@@ -237,51 +237,14 @@ only a separately approved RunAs invocation can qualify administrator execution.
 Cancellation, missing completion and nonzero command results remain failures,
 not successful setup. See the skill for bounded waiting, resumption and cleanup.
 
-## Optional model-routing configuration
+## Retired model routing
 
-The complete [configuration reference](docs/configuration.md) links every
-field to its schema and documents trusted knowledge grafting, operator and
-repository+machine precedence without weakening demonstrated-model eligibility.
-
-The inert model resolver is an optional mechanical API, not a delegation
-strategy or an ambient prerequisite. It ships no real preferred models.
-A trusted repository may provide
-`.github/copilot/model-routing.json`; the operator may provide
-`~/.copilot/model-routing.json`. The operator layer overrides the same
-purpose/model entry.
-
-Use the bundled stdlib-only resolver when Python is available:
-
-```text
-python <plugin-root>/scripts/resolve-model-routing.py --repo <repository-root>
-```
-
-The resolver validates both layers as inert JSON, ignores malformed or
-unsupported layers with bounded diagnostics, and emits one deterministic merged
-registry. Repository configuration is ignored unless that exact repository is
-listed in Copilot's `trustedFolders`. If an operator config exists but is
-invalid, lower-precedence repository choices are suppressed so an intended
-operator hold cannot disappear because of a typo.
-
-Pass `--purpose`, `--surface`, repeated `--available-model` values, and optional
-context/reasoning/constraint facts to receive a deterministic `decision`. An
-ordinary selection can return only a demonstrated eligible model. Selecting a
-candidate requires both its exact `--trial-model` and a non-empty `--trial-id`.
-An explicit `--operator-model` selects that exact demonstrated eligible model
-instead of the lowest-cost default. It does not qualify a held, failed,
-unavailable, expired, or candidate entry; candidate admission still requires the
-separate trial pair. The operator and trial flags are mutually exclusive.
-
-Start from [`examples/model-routing.json`](examples/model-routing.json) and
-validate against
-[`schemas/model-routing.schema.json`](schemas/model-routing.schema.json). The
-example model IDs are intentionally synthetic.
-
-Budget composition is retired: `--budget-posture`, `--budget-at`, and
-`decision.budgetAdvice` are no longer supported. The resolver rejects retired
-flags rather than silently ignoring them. Use budget-guidance's independent
-usage/quota status and optional monthly economy information instead; no budget
-lookup or model resolver invocation is required to honor a request.
+The optional model-routing resolver, schema and example are retired. Static
+model preferences became stale quickly, and the host selects models. The
+plugin no longer reads `.github/copilot/model-routing.json` or
+`~/.copilot/model-routing.json`. An existing file is ignored and causes no
+error; you can delete it. The [configuration reference](docs/configuration.md)
+lists the remaining payload configuration and operational state.
 
 ## What this plugin provides - and what it doesn't
 
@@ -299,9 +262,7 @@ lookup or model resolver invocation is required to honor a request.
   process at all, and a verification checklist (real parent shape, multiple
   cycles, forced timeout);
 - explicitly requested bounded assignment prompt/contract authoring, non-recursion,
-  edit ownership, integration and result verification; an optional inert
-  purpose-to-model configuration API with deterministic ordinary, fallback,
-  explicit-trial and no-route decisions;
+  edit ownership, integration and result verification;
 - (scratch-space module) a portable scratch-root resolution order (explicit
   override, operator-configured default, falling back to the operating
   system's own preferred temporary-folder system), owner-stamped dated task
@@ -335,10 +296,10 @@ lookup or model resolver invocation is required to honor a request.
   already in scope; this plugin's skill explicitly defers to them;
 - process supervision, restart policy, or orphaned-tree reaping;
 - a sub-agent runtime, task queue, cross-machine transport, or MCP server;
-- named domain agents, real preferred models, or environment-specific
-  defaults; a general direct-versus-delegated work policy, model/delegate
-  hierarchy or automatic delegation enforcement; custom-agent authoring or
-  validation guidance.
+- named domain agents, model selection or preferred models, or
+  environment-specific defaults; a general direct-versus-delegated work policy,
+  model/delegate hierarchy or automatic delegation enforcement; custom-agent
+  authoring or validation guidance.
 
 **Assumes**
 
@@ -358,8 +319,6 @@ lookup or model resolver invocation is required to honor a request.
 ## Dependencies & assumptions
 
 The plugin has no runtime, service, network, or authentication dependency.
-Model-routing configuration is optional; the stdlib-only resolver uses Python
-when invoked, while the plugin rules remain independent of it.
 The optional Windows elevation helper requires PowerShell 7.2+, Task Scheduler,
 an active same-user desktop and genuine operator UAC approval. It does not
 provision these prerequisites or override policy when consent is unavailable.
@@ -386,10 +345,8 @@ agent, MCP, bridge, or dispatch plugins separately when a task needs them.
 | [`rules/process-hygiene-fallback.mdc`](rules/process-hygiene-fallback.mdc) | The always-applied rule for the process-hygiene module |
 | [`rules/scratch-space-fallback.mdc`](rules/scratch-space-fallback.mdc) | The always-applied rule for the scratch-space module |
 | [`rules/blocker-review-fallback.mdc`](rules/blocker-review-fallback.mdc) | The always-applied rule for the blocker-review module |
-| [`scripts/resolve-model-routing.py`](scripts/resolve-model-routing.py) | Optional strict inert repository/operator registry resolver |
-| [`schemas/model-routing.schema.json`](schemas/model-routing.schema.json) | Versioned purpose-to-model configuration contract |
-| [`examples/model-routing.json`](examples/model-routing.json) | Synthetic configuration example |
-| [`tests/`](tests/) | Scoped policy, rule/discovery and optional model API contracts; these do not certify model behavior or runtime authorization |
+| [`docs/configuration.md`](docs/configuration.md) | Payload configuration, operational state and the retired model-routing note |
+| [`tests/`](tests/) | Scoped policy and rule/discovery contracts; these do not certify model behavior or runtime authorization |
 
 For modules with a paired skill, that skill owns the detailed task-time
 procedure. Rule-only modules retain their complete bounded policy in the
@@ -411,9 +368,8 @@ always-applied plugin rule.
   already-adopted one.
 - **A requested sub-agent is unavailable:** report that boundary; the plugin
   does not install agent types or authorize an alternate execution surface.
-- **Repository routing config is ignored:** confirm the exact repository root
-  is listed in Copilot `trustedFolders` and the config matches the bundled
-  schema.
+- **A `model-routing.json` file has no effect:** this is expected. Model
+  routing is retired and the plugin no longer reads the file. Delete it.
 
 Contributions follow the repository's PR-required workflow in
 [`CONTRIBUTING.md`](../../CONTRIBUTING.md). File issues in the

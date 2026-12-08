@@ -1,4 +1,4 @@
-"""Current monthly economy advice without execution or model routing."""
+"""Current monthly economy advice without execution or model selection."""
 
 from __future__ import annotations
 

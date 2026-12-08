@@ -1,6 +1,5 @@
 """Small, dependency-free record types shared by :mod:`agent_dispatch.queue`
-and its extracted mixin modules (:mod:`agent_dispatch.queue_schedule_registry`,
-:mod:`agent_dispatch.queue_routing_assignments`).
+and its extracted mixin modules (:mod:`agent_dispatch.queue_schedule_registry`).
 
 Extracted to its own module (Phase 10 componentization,
 ``efforts/active/review-automation-reliability`` #2423) specifically to

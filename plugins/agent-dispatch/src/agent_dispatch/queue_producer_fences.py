@@ -10,8 +10,8 @@ multi-tenant producer identity and generation fencing over the
 ``producer_claim_rejections`` tables -- from the task-claim and spawn-
 reservation lifecycles that surround it in ``queue.py``. None of these
 methods is monkeypatched by name anywhere in the test suite, so, like
-``ScheduleRegistrationMixin`` and ``RoutingAssignmentMixin``, this is a plain
-mixin, not a proxy-forwarding split.
+``ScheduleRegistrationMixin``, this is a plain mixin, not a proxy-forwarding
+split.
 
 ``ProducerScopeValidationError``/``ProducerFenceError`` (raised across this
 cluster) and ``ProducerScopeState``/``ProducerScopeTransition`` (returned by
