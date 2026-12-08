@@ -286,6 +286,7 @@ class WorktreesProjection:
         self._writer_id = uuid.uuid4().hex
         self._activated = False
         self._schema_ensured = False
+        self._incremental_vacuum = False
 
     def _claim(self, conn: sqlite3.Connection, expected_generation: str | None) -> None:
         owner = conn.execute(
@@ -327,15 +328,46 @@ class WorktreesProjection:
             if self._closed:
                 raise ProjectionUnavailable("projection publisher is closed")
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
-                conn.execute("BEGIN IMMEDIATE")
-                if authority_check is not None and not authority_check():
-                    raise ProjectionUnavailable("projection publisher is no longer elected")
-                self._claim(conn, expected_generation)
+            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn:
+                with conn:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
+                    conn.execute("BEGIN IMMEDIATE")
+                    if authority_check is not None and not authority_check():
+                        raise ProjectionUnavailable("projection publisher is no longer elected")
+                    self._claim(conn, expected_generation)
+                self._maintain_storage_on_activate(conn, authority_check)
             self._activated = True
             self._schema_ensured = True
+
+    def _maintain_storage_on_activate(
+        self, conn: sqlite3.Connection, authority_check: Callable[[], bool] | None,
+    ) -> None:
+        """Enable incremental auto-vacuum and reclaim dead freelist pages after election."""
+        try:
+            mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+            auto_vacuum = mode_row[0] if mode_row else 0
+            page_row = conn.execute("PRAGMA page_count").fetchone()
+            free_row = conn.execute("PRAGMA freelist_count").fetchone()
+            page_count = page_row[0] if page_row else 0
+            freelist_count = free_row[0] if free_row else 0
+            if auto_vacuum == 0:
+                needs_upgrade = (
+                    page_count <= 32
+                    or freelist_count >= 1024
+                    or (page_count >= 512 and freelist_count * 4 >= page_count)
+                )
+                if needs_upgrade and (authority_check is None or authority_check()):
+                    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                    conn.execute("VACUUM")
+                    rechecked = conn.execute("PRAGMA auto_vacuum").fetchone()
+                    auto_vacuum = rechecked[0] if rechecked else 0
+            elif auto_vacuum == 2 and freelist_count >= 256:
+                if authority_check is None or authority_check():
+                    conn.execute("PRAGMA incremental_vacuum(2048)")
+            self._incremental_vacuum = auto_vacuum == 2
+        except sqlite3.OperationalError:
+            pass
 
     def publish(
         self, project: str, rows: Iterable[dict[str, Any]], *, observed_at: float,
@@ -471,17 +503,32 @@ class WorktreesProjection:
                 and self.db_path.exists()
                 and self.db_path.stat().st_size > 0
             )
-            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
-                self._commit(
-                    conn, prepared.project, prepared.previous, publication.rows,
-                    prepared.changed, prepared.observation_rows, publication.index,
-                    prepared.reuse_index, publication.revision, publication.observed_at,
-                    authority_check, ensure_schema=ensure_schema,
-                )
+            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn:
+                with conn:
+                    reclaim_pages = self._commit(
+                        conn, prepared.project, prepared.previous, publication.rows,
+                        prepared.changed, prepared.observation_rows, publication.index,
+                        prepared.reuse_index, publication.revision, publication.observed_at,
+                        authority_check, ensure_schema=ensure_schema,
+                    )
+                if reclaim_pages:
+                    self._reclaim_freelist_pages(conn, check_mode=ensure_schema)
             self._activated = True
             self._schema_ensured = True
             with self._publication_lock:
                 self._projects[prepared.project] = publication
+
+    def _reclaim_freelist_pages(
+        self, conn: sqlite3.Connection, *, check_mode: bool = False,
+    ) -> None:
+        try:
+            if not self._incremental_vacuum and check_mode:
+                mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+                self._incremental_vacuum = bool(mode_row and mode_row[0] == 2)
+            if self._incremental_vacuum:
+                conn.execute("PRAGMA incremental_vacuum(512)")
+        except sqlite3.OperationalError:
+            pass
 
     def _commit(
         self, conn: sqlite3.Connection, project: str, previous: _Publication | None,
@@ -489,7 +536,7 @@ class WorktreesProjection:
         observation_rows: list[tuple[str, str, str]], index: SelectionIndex, reuse_index: bool,
         revision: int, observed_at: float, authority_check: Callable[[], bool] | None,
         *, ensure_schema: bool = True,
-    ) -> None:
+    ) -> bool:
         if ensure_schema:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
@@ -533,6 +580,7 @@ class WorktreesProjection:
         )
         if not reuse_index:
             index.persist(conn, project)
+        return bool(removed or not reuse_index)
 
     def read(
         self, project: str, *, worktree_id: str | None = None, codename: str | None = None,

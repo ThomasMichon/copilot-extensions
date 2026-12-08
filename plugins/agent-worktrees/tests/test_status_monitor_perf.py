@@ -262,3 +262,145 @@ def test_observation_only_update_still_enforces_v1_wire_platform_byte_bound(tmp_
     grown["fact_provenance"]["session"]["observed_at"] = 1000000000.0
     with pytest.raises(ProjectionError, match="byte bound"):
         store.publish("project", [grown], observed_at=2.0)
+
+
+def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import git_classification_memo, git_ops as go
+    from agent_worktrees import worktree_status_cache as status_cache
+    from agent_worktrees import worktree_status_daemon as status_daemon
+    from agent_worktrees.git_state_types import WorktreeState
+
+    common = tmp_path / "repo" / ".git"
+    wt_a_git = common / "worktrees" / "wt-a"
+    wt_b_git = common / "worktrees" / "wt-b"
+    wt_a_git.mkdir(parents=True)
+    wt_b_git.mkdir(parents=True)
+    (wt_a_git / "commondir").write_text("../..\n", encoding="utf-8")
+    (wt_b_git / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_a = tmp_path / "wt-a"
+    wt_b = tmp_path / "wt-b"
+    wt_a.mkdir()
+    wt_b.mkdir()
+    (wt_a / ".git").write_text(f"gitdir: {wt_a_git}\n", encoding="utf-8")
+    (wt_b / ".git").write_text(f"gitdir: {wt_b_git}\n", encoding="utf-8")
+
+    monkeypatch.setattr(go, "_windows_observation", lambda: True)
+    monkeypatch.setattr(go, "_get_current_branch_safe", lambda *_a, **_k: "worktree/x")
+
+    fetch_args: list[tuple[str, ...]] = []
+    mode = "timeout"
+
+    def fake_git(*args: str, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "fetch":
+            fetch_args.append(args)
+            if mode == "timeout":
+                err = subprocess.TimeoutExpired(["git", *args], 9.8)
+                setattr(err, "observation_started", True)
+                raise err
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if args and args[0] == "rev-list":
+            return subprocess.CompletedProcess(["git", *args], 0, "0\t0\n", "")
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    git_classification_memo.clear()
+    try:
+        # 1. Timeout on sibling A immediately backs off sibling B sharing the same git common dir.
+        with git_classification_memo.fetch_backoff_scope():
+            first = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert first.state == WorktreeState.UNKNOWN and first.fetch_failed
+            assert len(fetch_args) == 1 and "--no-tags" in fetch_args[0]
+
+            sibling = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert sibling.fetch_requested and sibling.fetch_failed and len(fetch_args) == 1
+
+        # 2. Non-forced cached daemon reads honor the shared backoff; force=True runs a real fetch
+        # and clears the shared backoff for both siblings.
+        cache = status_cache.WorktreeStatusCache(tmp_path / "shared-status.sqlite3")
+        try:
+            compute_fn = status_daemon.build_cached_compute(
+                cache,
+                lambda _proj, wid: {
+                    "ok": True,
+                    "fetch_failed": go.classify_worktree(
+                        str(wt_b if wid == "b" else wt_a), "worktree/x",
+                        fetch=True, remote="origin", default_branch="dev", active_paths=set(),
+                    ).fetch_failed,
+                },
+            )
+            cached = compute_fn("worktree_status", {"project": "p", "worktree_id": "b", "force": False})
+            assert cached["fetch_failed"] is True and len(fetch_args) == 1
+
+            mode = "ok"
+            forced = compute_fn("worktree_status", {"project": "p", "worktree_id": "a", "force": True})
+            assert forced["fetch_failed"] is False and len(fetch_args) == 2
+            assert not git_classification_memo.fetch_backed_off(
+                git_classification_memo.fetch_scope_key(wt_b, "origin", "dev"),
+            )
+        finally:
+            cache.close()
+
+        # 3. Within one background sweep scope, a successful fetch on sibling A satisfies sibling B
+        # without spawning a redundant git fetch; a subsequent sweep fetches again.
+        with git_classification_memo.fetch_backoff_scope():
+            res_a = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            res_b = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert res_a.fetch_requested and not res_a.fetch_failed
+            assert res_b.fetch_requested and not res_b.fetch_failed
+            assert len(fetch_args) == 3
+
+        with git_classification_memo.fetch_backoff_scope():
+            res_next = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_next.fetch_failed and len(fetch_args) == 4
+    finally:
+        git_classification_memo.clear()
+
+
+def test_oversized_record_cache_omission_logs_concise_warning_without_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agent_worktrees import record_cache, tracking
+    from agent_worktrees import tracking_save_capture as capture
+
+    record_cache.clear()
+    try:
+        record = tracking.create_new_record(
+            "capture-perf",
+            "worktree/capture-perf",
+            str(tmp_path / "checkout"),
+            "test-chamber",
+            "capture-machine",
+            "windows",
+            tmp_path,
+        )
+        path = tmp_path / "capture-perf.yaml"
+        tracking.save_record(record, path)
+        assert str(path) in record_cache._cache
+        caplog.clear()
+        record.summary = "x" * (capture.MAX_CONTENT_BYTES + 1)
+        tracking.save_record(record, path)
+        assert str(path) not in record_cache._cache
+        cache_logs = [rec for rec in caplog.records if rec.name == record_cache.__name__]
+        assert cache_logs
+        assert all(rec.exc_info is None for rec in cache_logs)
+        assert any("omitted" in rec.getMessage() for rec in cache_logs)
+        assert not any("Record cache warming failed" in rec.getMessage() for rec in cache_logs)
+    finally:
+        record_cache.clear()

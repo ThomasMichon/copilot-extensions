@@ -468,3 +468,51 @@ def test_advisory_read_never_claims_publication_ownership(tmp_path: Path) -> Non
     projection.read_advisory(path, "project", worktree_id="one")
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT * FROM worktrees_projection_owner").fetchall() == before
+
+
+def test_activate_upgrades_bloated_legacy_db_to_incremental_vacuum_and_reclaims_freelist(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "bloated.sqlite3"
+    # Seed a legacy auto_vacuum=NONE database with significant freelist bloat (>25% free pages).
+    seed = projection.WorktreesProjection(path)
+    big_rows = [
+        _row(id=f"wt-bloated-worktree-identifier-{i:04d}", summary="x" * 2048)
+        for i in range(600)
+    ]
+    seed.publish("project", big_rows, observed_at=1)
+    seed.publish("project", [_row(id="wt-keep-0001")], observed_at=2)
+    with sqlite3.connect(path) as conn:
+        before_mode = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+        before_pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        before_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert before_mode == 0 and before_free > 200
+
+    # An unelected replacement must refuse without mutating storage.
+    unelected = projection.WorktreesProjection(path)
+    with pytest.raises(ProjectionUnavailable, match="no longer elected"):
+        unelected.activate(expected_generation=seed.generation, authority_check=lambda: False)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+    # Elected activation upgrades auto_vacuum to INCREMENTAL and compacts the dead freelist.
+    elected = projection.WorktreesProjection(path)
+    elected.activate(expected_generation=seed.generation, authority_check=lambda: True)
+    with sqlite3.connect(path) as conn:
+        after_mode = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+        after_pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        after_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert after_mode == 2
+    assert after_free == 0
+    assert after_pages < before_pages
+
+    # Subsequent churn reclaims freed pages incrementally without growing unbounded.
+    elected.publish("project", big_rows[:200], observed_at=3)
+    with sqlite3.connect(path) as conn:
+        peak_pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    elected.publish("project", [_row(id="wt-keep-0001")], observed_at=4)
+    with sqlite3.connect(path) as conn:
+        post_churn_pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        post_churn_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert post_churn_pages < peak_pages
+    assert post_churn_free < (peak_pages - after_pages)
