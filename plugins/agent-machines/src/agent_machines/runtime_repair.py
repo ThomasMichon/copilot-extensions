@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
+from agent_procutil.owned_budget import OwnedExecutionBudget
 from configuration_context.runtime import deployed_runtime_python
 
 from . import _peer_launch, resources
@@ -126,9 +127,15 @@ def run_command(
     """Run the retained receiver with explicit routing and bounded custody."""
     if environment is None:
         raise ValueError("selected Engine execution requires its explicit environment")
+    response_margin = min(1.0, timeout / 10)
+    budget = OwnedExecutionBudget(
+        deadline=time.monotonic() + timeout - response_margin,
+        cleanup_reserve=min(5.0, (timeout - response_margin) / 4),
+    )
     result = run_caller_owned(
         argv, env=environment, cwd=cwd, timeout=timeout,
         max_stdout_bytes=INVENTORY_LIMIT, max_stderr_bytes=INVENTORY_LIMIT,
+        budget=budget,
     )
     return resources.RunOutcome(result.returncode, result.stdout or "", result.stderr or "")
 

@@ -575,7 +575,9 @@ Pre-dispatch qualification failures still permit independent restore but cannot
 advance last-success. An attempted failed or unconfirmed update blocks restore;
 its original exit/output and completed project steps remain visible.
 Timeout results retain captured request IDs, log paths and progress streams
-alongside the uncertainty diagnostic. Selection
+alongside the uncertainty diagnostic. The selected transport uses the existing
+native execution budget with cleanup and response-framing reserves, including
+the POSIX completion supervisor. Selection
 and qualification consume the existing execution allowance rather than restarting
 it for dispatch. Unsettled transport cleanup propagates without another cleanup
 retry at each orchestration layer. Explicit/manual transport, watchdog behavior

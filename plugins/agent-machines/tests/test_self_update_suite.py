@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -368,3 +370,28 @@ def test_dispatch_timeout_retains_request_and_log_diagnostics(
     assert result.stdout == "request-42 accepted\n"
     assert "progress: fixture.log" in result.stderr and "outcome unconfirmed" in result.stderr
     assert len(calls) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX supervisor timeout-stream regression")
+def test_real_posix_dispatch_timeout_preserves_inner_process_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = runtime_repair.EngineSelection([], tmp_path / "engine", {})
+    script = (
+        "import sys, time\n"
+        "if '--inventory' in sys.argv:\n"
+        f"    print({_inventory(selected)!r}, flush=True)\n"
+        "else:\n"
+        "    print('request-42 accepted', flush=True)\n"
+        "    print('progress: fixture.log', file=sys.stderr, flush=True)\n"
+        "    time.sleep(60)\n"
+    )
+    selected.prefix.extend([sys.executable, "-I", "-u", "-c", script])
+    monkeypatch.setattr(runtime_repair, "select_engine", lambda home: selected)
+    result = self_update_types.default_command_runner(
+        ["agent-worktrees", "-p", "example", "update", "--auto"], timeout=6,
+    )
+    assert result.returncode == 124 and result.dispatch_attempted is True
+    assert result.stdout == "request-42 accepted\n"
+    assert "progress: fixture.log" in result.stderr
+    assert "outcome unconfirmed" in result.stderr
