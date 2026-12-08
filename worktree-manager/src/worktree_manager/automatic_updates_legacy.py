@@ -15,6 +15,64 @@ from .automatic_updates_policy import PolicyError
 
 LEGACY_NAME = "agent-machines-fleet-update-sweep"
 SELF_NAME = "agent-machines-self-update-sweep"
+_MACHINES_CAPABILITIES = {
+    "self-sweep-automatic-ownership/v1",
+    "runtime-repair-automatic-ownership/v1",
+    "fleet-registration-automatic-ownership/v1",
+}
+_ENGINE_CAPABILITIES = {
+    "queued-automatic-ownership/v1",
+    "borrowed-engine-automatic-ownership/v1",
+}
+
+
+def _supports(value: object, required: set[str]) -> bool:
+    return (
+        isinstance(value, list) and all(isinstance(item, str) for item in value)
+        and required.issubset(value)
+    )
+
+
+def require_engine_admission(project: str) -> None:
+    """Qualify the selected installed receiver, not newer payload metadata."""
+    from . import agent_plugin_runtime, engine_client
+    from .automatic_updates_process import update_environment
+    from .self_install import default_root
+
+    environment = update_environment(default_root())
+    selected = agent_plugin_runtime.resolve_installed_plugin_invocation(
+        "agent-worktrees", environment=environment,
+    )
+    if selected is None:
+        raise PolicyError(
+            "automatic Manager enrollment requires an installed Engine with guarded "
+            "automatic execution; prepare it through the canonical installer"
+        )
+    command, root = selected
+    try:
+        result = engine_client.run_json(
+            project, ["update", "--inventory", "--json"], timeout=60,
+            environment=environment, engine_command=command, max_bytes=1024 * 1024,
+        )
+    except engine_client.EngineCleanupError:
+        raise
+    except (engine_client.EngineError, OSError, ValueError) as exc:
+        raise PolicyError(f"selected Engine automatic-admission observation failed: {exc}") from exc
+    if agent_plugin_runtime.resolve_installed_plugin_invocation(
+        "agent-worktrees", environment=environment,
+    ) != selected:
+        raise PolicyError("selected Engine changed during automatic-enrollment observation")
+    source = result.get("execution_source")
+    if (
+        type(result.get("contract")) is not int or result["contract"] != 1
+        or not isinstance(source, str) or not Path(source).is_absolute()
+        or Path(source).resolve() != root.resolve()
+        or not _supports(result.get("automatic_update_capabilities"), _ENGINE_CAPABILITIES)
+    ):
+        raise PolicyError(
+            "selected installed Engine lacks guarded queued/borrowed automatic execution; "
+            "update it through the canonical installer before Manager enrollment"
+        )
 
 
 def installed_inventory() -> dict[str, Any] | None:
@@ -60,10 +118,16 @@ def installed_inventory() -> dict[str, Any] | None:
         or {item.get("kind") for item in artifacts} != {"fleet", "self"}
     ):
         raise PolicyError("Agent Machines legacy inventory omitted a required update path")
+    if not _supports(result.get("automatic_update_capabilities"), _MACHINES_CAPABILITIES):
+        raise PolicyError(
+            "installed Agent Machines lacks guarded self-sweep, runtime repair or fleet "
+            "registration support; update it through the canonical installer before enrollment"
+        )
     if (
         result["ok"] is not True or result["adoption_ready"] is not True
         or any(
             item.get("blocks_adoption") is not False
+            or item.get("inspection_complete") is not True
             or item.get("in_flight") is not False
             or item.get("retirement_required") is not False
             or type(item.get("present")) is not bool

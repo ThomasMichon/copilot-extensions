@@ -90,6 +90,11 @@ def test_real_parser_serializes_absence_without_package_readiness_or_writes(
     assert result["ok"] and result["adoption_ready"]
     assert result["schema"] == "copilot-extensions.legacy-update-inventory"
     assert result["version"] == 1
+    assert {
+        "self-sweep-automatic-ownership/v1",
+        "runtime-repair-automatic-ownership/v1",
+        "fleet-registration-automatic-ownership/v1",
+    }.issubset(result["automatic_update_capabilities"])
     assert {item["kind"] for item in result["legacy_artifacts"]} == {"fleet", "self"}
     assert all(
         item["present"] is False and item["in_flight"] is False

@@ -206,6 +206,10 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
         if owner != "disabled":
             from .automatic_updates_legacy import require_legacy_retired
 
+            if owner == "manager":
+                from .automatic_updates_legacy import require_engine_admission
+
+                require_engine_admission(args.project)
             require_legacy_retired()
         policy = configure(
             root, owner=owner, provenance=str(planned["provenance"]),
