@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -527,6 +528,8 @@ def resolve_launch_plan(
     target_environment: str | None = None,
     target_no_mux: bool = False,
     seed: str | None = None,
+    model_slot: str | None = None,
+    copilot_args: Sequence[str] | None = None,
     launch_attempt_id: str | None = None,
     defer_new_seed: bool | None = None,
     defer_projections: bool = False,
@@ -568,7 +571,16 @@ def resolve_launch_plan(
         raise EngineError(
             "resolve requires exactly one of worktree_id, new=True, or base=True"
         )
+    from . import model_slots
     from .seed_launch import require_launch_capabilities, require_attempt_plan, require_attempt_target
+    try:
+        resolved_copilot_args = model_slots.validate_passthrough_args(copilot_args)
+        if not resolved_copilot_args and model_slot:
+            slot = model_slots.resolve_slot(model_slot)
+            if slot is not None:
+                resolved_copilot_args = slot.copilot_args()
+    except ValueError as exc:
+        raise EngineError(str(exc)) from exc
     require_attempt_target(launch_attempt_id, target_machine=target_machine, seed=seed)
     if target_machine:
         from .remote_terminal_launch import plan
@@ -578,6 +590,7 @@ def resolve_launch_plan(
                 project, target_machine, target_environment,
                 worktree_id=worktree_id, new=new, base=base, bare_resume=bare_resume,
                 no_mux=target_no_mux, seed=seed,
+                **({"copilot_args": resolved_copilot_args} if resolved_copilot_args else {}),
             ))
         except (OSError, ValueError) as exc:
             raise EngineError(str(exc)) from exc
@@ -609,6 +622,8 @@ def resolve_launch_plan(
         args += ["--seed", seed]
     if launch_attempt_id is not None:
         args += ["--require-launch-attempt", "--launch-attempt-id", launch_attempt_id]
+    if resolved_copilot_args:
+        args += ["--", *resolved_copilot_args]
 
     try:
         obj = run_json(

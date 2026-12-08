@@ -27,6 +27,7 @@ def plan(
     project: str, machine: str, environment: str | None, *,
     worktree_id: str | None, new: bool, base: bool, bare_resume: bool,
     no_mux: bool, seed: str | None,
+    copilot_args: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", project):
         raise ValueError("Invalid source project")
@@ -46,6 +47,8 @@ def plan(
         args.append("--no-mux")
     if seed:
         args += ["--stage-launch-seed", "--seed=" + seed]
+    if copilot_args:
+        args += ["--", *copilot_args]
     return {
         "action": "remote", "ssh_alias": alias,
         "remote_command": shell_command(shell, [project, *args]),

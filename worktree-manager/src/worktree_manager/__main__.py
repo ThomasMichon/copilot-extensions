@@ -37,7 +37,9 @@ import json
 import math
 import os
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any, cast
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -76,7 +78,7 @@ def _print_intro() -> None:
     print_startup_status()
 
 
-def _fmt_prereq(pr) -> str:
+def _fmt_prereq(pr: Any) -> str:
     bits = [pr.name]
     if pr.min:
         bits.append(f">={pr.min}")
@@ -258,8 +260,8 @@ def _cmd_projects(rest: list[str]) -> int:
             print("usage: worktree-manager projects --json", file=sys.stderr)
             return 2
         try:
-            projects = build_project_ownership()
-            print(json.dumps({"version": 1, "projects": [asdict(p) for p in projects]}))
+            ownership = build_project_ownership()
+            print(json.dumps({"version": 1, "projects": [asdict(p) for p in ownership]}))
         except (OSError, ValueError, TypeError, AttributeError) as error:
             print(json.dumps({"version": 1, "state": "unavailable", "error": str(error)}))
             return 1
@@ -341,7 +343,9 @@ def _cmd_repos(rest: list[str]) -> int:
     return 0
 
 
-def _parse_flagged_args(rest: list[str], *, flags_with_value: set[str], flags_bool: set[str]):
+def _parse_flagged_args(
+    rest: list[str], *, flags_with_value: set[str], flags_bool: set[str],
+) -> tuple[list[str], dict[str, Any]]:
     """Minimal flag parser shared by ``terminal-fragment``/``profiles``.
 
     Returns ``(positionals, values)`` where ``values`` maps each
@@ -457,7 +461,7 @@ def _cmd_terminal_fragment(rest: list[str]) -> int:
     return 0
 
 
-def _terminal_fragment_doctor(tf, machine: str, project: str | None) -> int:
+def _terminal_fragment_doctor(tf: Any, machine: str, project: str | None) -> int:
     """Read-only report of Windows Terminal state drift vs. the fragment.
 
     Ported from agent-worktrees' own ``_terminal_fragment_doctor``. Never
@@ -517,7 +521,7 @@ def _terminal_fragment_doctor(tf, machine: str, project: str | None) -> int:
     return 0
 
 
-def _terminal_fragment_deploy(tf, machine: str, project: str | None, *, live: bool) -> int:
+def _terminal_fragment_deploy(tf: Any, machine: str, project: str | None, *, live: bool) -> int:
     """``terminal-fragment <project> --deploy [--live]`` -- print the deploy
     plan; only ``--live`` actually writes anything.
 
@@ -674,7 +678,7 @@ def _cmd_profiles(rest: list[str]) -> int:
     return 0
 
 
-def _worktree_row(w) -> str:
+def _worktree_row(w: Any) -> str:
     """One rendered worktree line: id4 · machine · repo · STATE sync · title."""
     state = (w.state or "-").upper()
     dirty = " DIRTY" if w.dirty and "DIRTY" not in state else ""
@@ -1009,14 +1013,16 @@ def _cmd_picker(rest: list[str]) -> int:
     return 0
 
 
-def _remote_machine_env(decision: dict) -> tuple[str | None, str | None]:
+def _remote_machine_env(decision: Mapping[str, Any]) -> tuple[str | None, str | None]:
     """(machine, environment) for a remote decision, else (None, None) for local."""
     if decision.get("is_local", True):
         return None, None
     return decision.get("machine") or None, decision.get("env") or None
 
 
-def _run_production_picker(project: str, *, initial_decision=None, front_door=False) -> int:
+def _run_production_picker(
+    project: str, *, initial_decision: Mapping[str, Any] | None = None, front_door: bool = False,
+) -> int:
     """Run the transplanted production UX and act on its launch decision.
 
     ``"refresh"``/``"manager-update"`` apply an update and loop back to
@@ -1036,12 +1042,12 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
         # spawns the actual workload (shell, Copilot session) as a CHILD of
         # this process, which would otherwise silently inherit the boost.
         if initial_decision is not None:
-            decision = initial_decision
+            decision: Mapping[str, Any] | None = initial_decision
             initial_decision = None
         else:
             raise_current_process_priority()
             try:
-                decision = runner.run(project, **({"front_door": True} if front_door else {}))
+                decision = runner.run(project, front_door=front_door)
             except runner.ProjectSelectionError as error:
                 print(f"error: {error}")
                 return 2
@@ -1053,7 +1059,8 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
         if not decision:
             return 0
         if not project:
-            project = str(decision.get("project") or runner.context.project())
+            from .production_picker import context as _picker_context
+            project = str(decision.get("project") or _picker_context.project())
         action = str(decision.get("action") or "")
         options = decision.get("options")
         opts = dict(options) if isinstance(options, dict) else {}
@@ -1137,6 +1144,11 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
                 print("error: AHP is supported only for same-machine launches.")
                 return 1
             machine, environment = _remote_machine_env(decision)
+            raw_copilot_args = opts.get("copilot_args")
+            copilot_args = (
+                tuple(str(arg) for arg in raw_copilot_args)
+                if isinstance(raw_copilot_args, (list, tuple)) else ()
+            )
             return _run_launch(picker_app.LaunchRequest(
                 project=str(decision.get("project") or project),
                 worktree_id=None,
@@ -1147,6 +1159,8 @@ def _run_production_picker(project: str, *, initial_decision=None, front_door=Fa
                 environment=environment,
                 seed_prompt=str(opts.get("seed_prompt") or "") or None,
                 attempt_id=decision.get("attempt_id"),
+                model_slot=str(opts.get("model_slot") or "") or None,
+                copilot_args=copilot_args,
             ))
         if action in ("refresh", "manager-update"):
             # Apply the update, then loop back to reopen the Picker rather
@@ -1205,7 +1219,7 @@ def _restore_production_picker_session(
                     "a machine and environment."
                 )
                 return launch_observations.refuse(attempt_id)
-            argv = data_ssh.remote_op_argv(
+            argv = cast(Any, data_ssh).remote_op_argv(
                 machine,
                 environment,
                 "remux",
@@ -1258,7 +1272,7 @@ def _restore_production_picker_session(
     return _run_launch(request)
 
 
-def _resolve_for(req, *, defer_projections: bool = False) -> "tuple[object | None, int]":
+def _resolve_for(req: Any, *, defer_projections: bool = False) -> tuple[Any, int]:
     """Resolve through the engine process boundary and retain Manager evidence."""
     from .launch_observations import resolve_for
     return resolve_for(req, defer_projections=defer_projections)
@@ -1269,12 +1283,12 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
-def _run_launch(req) -> int:
+def _run_launch(req: Any) -> int:
     from .launch_observations import run_attempt
     return run_attempt(getattr(req, "attempt_id", None), lambda: _execute_launch(req))
 
 
-def _execute_launch(req) -> int:
+def _execute_launch(req: Any) -> int:
     """Resolve + execute the operator's launch/resume (real engine)."""
     _terminal_launch.validate()
     from . import engine_client, launch_observations, launcher
@@ -1287,7 +1301,7 @@ def _execute_launch(req) -> int:
 
     use_ahp = bool(getattr(req, "ahp", False))
     script = (
-        _relocated_launch_script()
+        cast(Any, _relocated_launch_script)()
         if getattr(req, "machine", None) is None and not use_ahp else None
     )
     backend_checked = script is not None
@@ -1306,7 +1320,7 @@ def _execute_launch(req) -> int:
         return code
     if plan.action == "none":
         launch_observations.observe(attempt_id, "refused", exit_code=plan.exit_code)
-        return plan.exit_code
+        return int(plan.exit_code)
     new_window = bool(getattr(req, "new_window", False))
     if plan.action == "remote":
         if new_window:
@@ -1506,7 +1520,7 @@ def _cmd_update(rest: list[str]) -> int:
 
 
 def _cmd_update_steps(
-    rest: list[str], run, *, fresh_manager: bool = False,
+    rest: list[str], run: Any, *, fresh_manager: bool = False,
     environment: dict[str, str] | None = None,
     runtime_source: ResolvedSource | None = None,
 ) -> int:
