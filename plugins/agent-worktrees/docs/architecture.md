@@ -4059,8 +4059,14 @@ helper support this mode contract. Older helpers ignore the ENV selection and
 can still evaluate policy; keep command mode throughout mixed-version upgrades
 and rollback. Payload availability alone does not prove cached helper currency.
 
-Resident mode needs `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` to name an absolute
-existing interpreter from the owning installation's already-resolved runtime.
+Resident mode uses the owning installation's slot interpreter. An explicit
+absolute `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` wins; otherwise the
+extension reads the installation runtime's existing `current-version`, then
+`last-known-good`, selector and accepts only a slot with a valid completion
+marker and an unlinked environment. It never guesses the newest slot, and an
+unresolved runtime keeps the policy construction boundary below. This
+interpreter resolution reads files only, so the launch-time selection carries
+no version-scoped path.
 If policy construction fails, the selected SDK hook returns recovery context
 without a permission decision; a failed diagnostic reporter is retained in that
 context. It never enables the command policy as a second implementation. Selection uses

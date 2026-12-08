@@ -193,8 +193,9 @@ export function createElevationProbe({ python, platform = process.platform }) {
   return () => {
     if (known !== null) return Promise.resolve(known);
     if (pending) return pending;
-    if (platform !== "win32" || typeof python !== "string" || !isAbsolute(python) ||
-        attempts >= ELEVATION_ATTEMPTS) return Promise.resolve(null);
+    if (platform !== "win32" || attempts >= ELEVATION_ATTEMPTS) return Promise.resolve(null);
+    const selected = typeof python === "function" ? python() : python;
+    if (typeof selected !== "string" || !isAbsolute(selected)) return Promise.resolve(null);
     attempts++;
     pending = new Promise(resolvePromise => {
       const settle = value => {
@@ -203,7 +204,7 @@ export function createElevationProbe({ python, platform = process.platform }) {
         resolvePromise(value);
       };
       try {
-        execFile(python, [
+        execFile(selected, [
           "-I", "-S", "-B", "-c",
           "import ctypes;print(int(bool(ctypes.windll.shell32.IsUserAnAdmin())))",
         ], {
