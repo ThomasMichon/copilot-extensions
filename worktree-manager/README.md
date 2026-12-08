@@ -21,6 +21,10 @@ plugins. It is the one piece that must work *before* the plugins do.
 
 ## Bare entry and first-run diagnostics
 
+The [automatic-update provider primitives](docs/automatic-update-provider.md)
+are default-off library code for later integration; the public dispatcher and
+existing setup/update paths do not enroll or invoke them.
+
 For organization-neutral package-index and acquisition-mirror defaults before
 Python/uv exists, see [adopter toolchain configuration](docs/toolchain-configuration.md).
 The standard bootstrap owns its application; adopters supply only data.

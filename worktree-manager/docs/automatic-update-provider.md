@@ -1,0 +1,117 @@
+# Automatic-update provider primitives
+
+Parent: [Worktree Manager](../README.md).
+
+The `automatic_updates_*` modules are a default-off implementation library.
+The public Manager command dispatcher, setup flow, update executor and existing
+schedulers do not call them yet. Their presence does not enroll maintenance,
+change an existing controller or make `worktree-manager automatic-updates` an
+available command. End-to-end command wiring and native lifetime qualification
+remain separate integration work.
+
+## Boundaries
+
+| Module | Responsibility |
+|---|---|
+| `automatic_updates_policy` | Installation-local consent, strict version-1 policy validation and serialized owner transitions. Missing policy means disabled; malformed policy is an error. |
+| `automatic_updates_legacy` | Read-only observation of the existing fleet/self update paths before enrollment. Incomplete or unavailable evidence refuses handover. |
+| `automatic_updates_cli` | Callable enrollment/admission adapter for later dispatcher integration. Previews and ownership reads do not write state; mutations require explicit apply intent. |
+| `automatic_updates_startup` | Standard-library bootstrap that selects a completed installed Manager slot without importing its mutable source checkout. |
+| `automatic_updates_autostart` | Explicit current-user Windows Run or Linux/WSL user-unit registration and observation. Registration is not worker readiness; active-unit removal is refused. |
+| `automatic_updates_process` | Selected-generation commands, unattended child environment and challenge/response worker liveness. |
+| `automatic_updates_runtime` | Exclusive scheduling lease, bounded cycle observation, draining of active updates and successor handover. It invokes the canonical update command rather than installing components itself. |
+
+The policy contract is `copilot-extensions.automatic-updates`, version 1.
+Its owners are disabled, Manager or a named external controller. Explicit local
+disable takes precedence over a trusted setup recommendation. Owner changes
+require disabling the prior owner; no repository discovery grants consent.
+An automatic trigger requires its corresponding owner, while explicit manual
+updates remain independent of automatic consent. The admission adapter serializes
+both under the installation's update transaction.
+Startup and ensure return successfully without starting a worker for a valid
+disabled or external-owner policy; malformed policy remains an error.
+Slot inspection accepts the current wheel-installed application layout
+(`application.json` and a nested `.venv`) and the historical direct-slot
+environment with retained payload sources. Current application slots do not
+need `payload/src`. Running identity names the outer immutable generation,
+including when the interpreter prefix is its nested environment.
+
+No automatic-update flag is added to ordinary callers in this provider layer.
+The existing update event adapter accepts optional trigger/origin arguments while
+retaining its manual defaults. Integration must establish receiver capability
+before routing scheduler invocations to the new adapter; see the
+[contract-evolution pattern](../../docs/patterns/service-contract-evolution.md).
+
+Startup APIs have real effects when explicitly called by an authorized consumer.
+They are not safe diagnostics to run against an arbitrary installed root.
+Windows startup is scoped to the current user's logged-in session, not a
+logged-out or pre-logon service. Linux/WSL startup requires a running user manager
+and distribution; no linger setting is configured. A worker preserves an active
+update that exceeds its observation budget rather than killing an installer.
+
+Healthy worker polling reuses immutable-slot validation while the selector's
+file identity and metadata are unchanged. Selection observation runs off the
+health-server event loop; selector changes invalidate the cache. Actual command
+launch and handover still perform full selected-slot validation independently.
+
+An unconfirmed successor-launch failure retains its native process/error custody
+and original instance receipt. Its diagnostic pointer survives worker resumption;
+another replacement is refused until the recorded native identity is gone and
+the existing instance owner confirms settlement. Missing identity remains
+unknown, not permission to guess a PID or retry a launch. The exact-instance
+settlement observation is non-terminating and bounded; this adds no cleanup
+daemon or manual-installer veto.
+
+Initial ensure and successor creation use that same gate in `spawn_worker`.
+Before native creation it writes `launch-custody.json` in the installation's
+automatic-update state directory, with schema
+`worktree-manager.automatic-update-launch-custody`, version 1. A dedicated
+launch-admission lease serializes creation; it does not own the update queue or
+installation transaction. Successful creation remains `pending` until matching,
+authenticated readiness transfers custody, or native exit and exact-instance
+settlement are confirmed. A readiness timeout resumes observation of that same
+launcher on the next ensure, including after the original caller exits.
+Another worker's liveness does not release it. Unconfirmed creation/cleanup retains the
+original process and receipt plus its resumable pointer. If failure metadata
+cannot be completed, the earlier reservation still prevents a second launch.
+Malformed or incomplete custody is not silently discarded and has no expiry.
+An initialized worker can adopt its own initial pending record when preparing
+handover if its ensure parent exited before acknowledging readiness. Candidate
+handover acknowledges the same process identity before promotion. The factory
+owns that durable lifecycle once; worker diagnostics do not replay an already
+consumed settlement as a separate authority.
+Readiness transfer and confirmed cleanup persist an attempt-scoped acknowledgment
+before removing the shared reservation. Other observers, including the original
+caller, reconcile their retained handles against that acknowledgment. A missing
+reservation alone never releases local custody. Acknowledgments remain in
+`launch-acknowledgments/<attempt>.json` so a delayed caller can reconcile even
+after a newer attempt begins; they are not expiry-based launch permission.
+If reservation removal fails, retries require an acknowledgment matching the
+entire retained reservation and finish that removal without repeating consumed
+cleanup. Native child exit alone does not confirm instance settlement, even
+when the launch provider reports its process cleanup complete.
+An ordinary provider error can release its reservation only when it explicitly
+confirms both non-creation and completed cleanup; exception class or error text
+alone is not that evidence.
+
+Shutdown closes admission for new cycles and successor promotion, including
+after awaited observation/preparation. A prepared standby does not infer a
+handover from a released scheduling lease: it also requires the predecessor's
+nonce-, worker- and runtime-matched commit in the existing worker snapshot.
+Aborted/recovered handover clears that commit. Active installer work still drains;
+shutdown does not kill it or rewrite the user's maintenance policy.
+
+## Validation scope
+
+The focused Manager packet is `test_automatic_updates.py`,
+`test_automatic_updates_autostart.py`, `test_automatic_updates_enrollment.py`,
+`test_automatic_updates_legacy.py` and `test_automatic_updates_lifecycle.py`.
+Run it with the [repository test runner](../../docs/testing/the-turn-key-runner.md).
+It exercises actual policy files, lock contention, private liveness sockets and
+startup/handover control flow. Native service, registry and launcher effects use
+inert fixtures. Windows-shaped fixtures on Linux are not Windows qualification.
+
+Installed dispatcher execution, real startup after caller exit, installation
+replacement and unchanged/advancing maintenance cycles require their separate
+native integration controls. Passing this packet does not enable enrollment or
+qualify those effects, and it does not enlarge required unit-only CI.
