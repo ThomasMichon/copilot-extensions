@@ -445,7 +445,8 @@ class MultiModelStore(_ItemRepresentationMixin):
             file_path_glob=file_path_glob, repo=repo, labels=labels,
             camera=camera, voice=voice, repo_matcher=self._repo_matcher,
         )
-        return results[:limit]
+        deduped = _deduplicate_by_content(results)
+        return deduped[:limit]
 
     def _vector_table_for_chunk(
         self, chunk_id: str,
