@@ -307,10 +307,11 @@ class _SessionHostConnectionMixin(
 
             # Recovery and a durable permission hold always require manual
             # resolution; ``keep_auto_approve`` only spares a supplied callback.
-            if (
+            manual_permissions = bool(
                 recovery_operation is not None or permission_held(self._db, target)
                 or (permission_callback and not keep_auto_approve)
-            ):
+            )
+            if manual_permissions:
                 client.auto_approve = False
             with capture_acp_parse_errors() as parse_errors:
                 try:
@@ -481,7 +482,7 @@ class _SessionHostConnectionMixin(
                         **({"stderr_log": stderr_log} if stderr_log else {}),
                     } if hosted_launch is not None else {}),
                     # A later reattach (a restart has no callback) keeps this posture.
-                    **({"manual_permissions": True} if not client.auto_approve else {}),
+                    **({"manual_permissions": True} if manual_permissions else {}),
                 },
             )
         )
