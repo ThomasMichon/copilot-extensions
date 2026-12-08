@@ -4079,8 +4079,10 @@ and is deliberately not used to arbitrate implementations.
 session-state directory under absolute `COPILOT_HOME` (or `~/.copilot`). After a
 valid evaluated pre-tool result, or successful post-tool delivery/fallback, it
 atomically publishes that event kind's flag, session ID, extension PID and
-process-start identity. Failed evaluation withdraws that kind; orderly process
-exit removes its own proof. Missing session directories are not created.
+process-start identity. Lost admission, invalid SDK input, a pre-tool stop, or
+failed/incomplete evaluation withdraws that kind. Boundary/truncation diagnostics
+never establish proof, even when a confirmed deny/ask is preserved in the reply.
+Orderly process exit removes its own proof. Missing session directories are not created.
 The PowerShell, Bash and Python readers accept only a bounded, known-schema,
 same-session proof naming a live process with the same start identity. A stale
 PID, missing/invalid proof or unsupported platform retains normal evaluation.

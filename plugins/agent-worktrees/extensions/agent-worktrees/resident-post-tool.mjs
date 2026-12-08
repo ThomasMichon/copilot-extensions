@@ -304,6 +304,7 @@ export function createResidentPostToolHook({
     if (!object(input) || typeof input.toolName !== "string" ||
         typeof input.workingDirectory !== "string" || !isAbsolute(input.workingDirectory) ||
         typeof input.sessionId !== "string" || !input.sessionId) {
+      handover?.withdraw("post");
       once("invalid-sdk-input; advisory/accounting completion is unconfirmed");
       return {};
     }

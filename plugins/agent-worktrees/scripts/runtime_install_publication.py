@@ -30,7 +30,7 @@ HOOKS = (
     "pretool_killswitch.py", "hook_client.py",
     "session_catalog_consolidator.py", "session_dynamic_guidance.py",
     "managed_session.py", "tool_call_forms.py", "managed-session.ps1", "managed-session.sh", "execution_platform.py",
-    "resident-handover.ps1", "resident-handover.sh",
+    "hook_resident_selection.py", "resident-handover.ps1", "resident-handover.sh",
     "managed_project_identity.py", "remote_identity.py",
     "hook-read-policy.json", "versioned_runtime_native.ps1", "pre-tool-hook.ps1", "post-tool-hook.ps1", "hook-facts.ps1", "terminal_probe.py", "bind-nudge.sh", "bind-nudge.ps1",
 )

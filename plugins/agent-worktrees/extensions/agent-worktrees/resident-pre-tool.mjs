@@ -126,6 +126,11 @@ function validResult(value) {
     (value.additionalContext === undefined || typeof value.additionalContext === "string");
 }
 
+function incompleteResult(result) {
+  return [result.additionalContext, result.permissionDecisionReason].some(text =>
+    text?.includes(BOUNDARY) || text?.includes(TRUNCATED));
+}
+
 function unavailable(boundary) {
   return { additionalContext: `[agent-worktrees pre-tool] Boundary: ${boundary}. Effect: this component could not evaluate policy; missing evidence is not authorization. This hook did not execute the tool; independent policy decisions remain in force. Next: inspect the selected installation pre-tool files and existing repairing-worktrees guidance; use its catalog command read-only doctor only if available. Retry: do not repeat the tool solely for this warning; inspect its result first, and retry evaluation only after this boundary changes.` };
 }
@@ -268,9 +273,7 @@ async function residentPre({ input, environment, connect, endpoint, callerElevat
   // A boundary means the resident could not evaluate some guard (for example its
   // deadline), and truncation may have removed one; the pure guards are re-run
   // locally rather than accepted partially.
-  if (result.permissionDecision !== "deny" &&
-      [result.additionalContext, result.permissionDecisionReason].some(text =>
-        text?.includes(BOUNDARY) || text?.includes(TRUNCATED))) {
+  if (result.permissionDecision !== "deny" && incompleteResult(result)) {
     throw new Unavailable("resident-boundary");
   }
   return result;
@@ -324,9 +327,15 @@ export function createResidentPreToolHook({
           typeof input.sessionId !== "string" || !input.sessionId) {
         throw new Error("invalid-sdk-input");
       }
-      if (!await admit(input)) return {};
+      if (!await admit(input)) {
+        handover?.withdraw("pre");
+        return {};
+      }
       const stop = hotStop(environment);
-      if (stop === true) return {};
+      if (stop === true) {
+        handover?.withdraw("pre");
+        return {};
+      }
       // Every guard returns early for a tool outside the hooks.json matcher, so the
       // read exemption is bound only to the attested guard sources, as before.
       if (stop === false && input.toolName && !("toolCalls" in input) && !("tool_name" in input) &&
@@ -346,18 +355,18 @@ export function createResidentPreToolHook({
           readPolicyMatches = false;
         }
       }
+      let result;
       if (platform === "win32" && stop === false && RESIDENT_PRE_TOOLS.has(input.toolName) &&
           !requiresCallerPolicy(input, environment)) {
         try {
-          const result = await nativePolicy(input);
-          handover?.confirm("pre", input.sessionId);
-          return result;
+          result = await nativePolicy(input);
         } catch { /* The Python policy below is the complete local evaluation. */ }
       }
       // SDK uses workingDirectory; the existing command guard contract uses cwd.
-      const result = await invokePolicy({ ...input, cwd: input.workingDirectory });
+      if (result === undefined) result = await invokePolicy({ ...input, cwd: input.workingDirectory });
       if (!validResult(result)) throw new Error("policy-response-invalid");
-      handover?.confirm("pre", input.sessionId);
+      if (incompleteResult(result)) handover?.withdraw("pre");
+      else handover?.confirm("pre", input.sessionId);
       return result;
     } catch (error) {
       handover?.withdraw("pre");

@@ -5,7 +5,7 @@
 // cannot show that the extension actually registered and is serving, so the
 // command entries yield only while this session-scoped file names a live
 // extension process that has returned a valid result for that event kind.
-// Readers (resident-handover.ps1, resident-handover.sh, hook_client.py) fail
+// Readers (resident-handover.ps1, resident-handover.sh, hook_resident_selection.py) fail
 // closed: a missing, stale, malformed or foreign proof means full evaluation.
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";

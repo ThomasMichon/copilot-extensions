@@ -382,7 +382,8 @@ def test_cached_command_entry_defers_only_to_selected_resident(
         return {}
 
     monkeypatch.setattr(client, "_managed_session_admitted", lambda payload: True)
-    monkeypatch.setattr(client, "_resident_handover_proven", lambda kind, raw: proven)
+    selection = client._load_sibling("hook_resident_selection.py")
+    monkeypatch.setattr(selection, "proven", lambda kind, raw: proven)
     monkeypatch.setattr(client, "decide", lambda kind, payload: record("decide"))
     monkeypatch.setattr(client, "_fallback_post", lambda payload, home: record("local"))
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))

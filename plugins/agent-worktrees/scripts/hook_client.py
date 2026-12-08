@@ -823,46 +823,6 @@ def _fallback_post(payload: Payload, home: Path) -> Payload:
     )
 
 
-_HANDOVER_EVENT = re.compile(r'\{"sessionId":"([A-Za-z0-9][A-Za-z0-9._-]{0,127})"')
-_HANDOVER_PROOF = re.compile(
-    r'\{"schema":"agent-worktrees\.resident-handover","version":1,"sessionId":"([^"]*)",'
-    r'"pid":([1-9][0-9]{0,9}),"start":"([0-9]{1,20})","pre":(true|false),"post":(true|false)\}'
-)
-
-
-def _resident_handover_proven(kind: str, raw: str) -> bool:
-    """Whether the extension's resident hook proves it serves this event kind.
-
-    The proof is written by extensions/agent-worktrees/resident-handover.mjs. Only
-    Linux can confirm the writer's process start here; any doubt means this entry
-    evaluates the event itself.
-    """
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        event = _HANDOVER_EVENT.match(raw)
-        if event is None:
-            return False
-        session = event.group(1)
-        configured = os.environ.get("COPILOT_HOME", "").strip()
-        base = Path(configured) if configured and os.path.isabs(configured) else Path.home() / ".copilot"
-        path = base / "session-state" / session / "agent-worktrees-resident.json"
-        if path.is_symlink() or not path.is_file():
-            return False
-        with path.open("rb") as handle:
-            data = handle.read(1025)
-        proof = _HANDOVER_PROOF.fullmatch(data.decode("utf-8")) if len(data) <= 1024 else None
-        if proof is None or proof.group(1) != session:
-            return False
-        if proof.group(4 if kind == "preToolUse" else 5) != "true" or int(proof.group(2)) > 2**31 - 1:
-            return False
-        stat = Path(f"/proc/{proof.group(2)}/stat").read_bytes()
-        fields = stat[stat.rindex(b") ") + 2:].split(b" ")
-        return len(fields) > 19 and fields[0] not in (b"Z", b"X", b"x") and fields[19] == proof.group(3).encode()
-    except (OSError, ValueError, RuntimeError):
-        return False
-
-
 def _managed_session_admitted(payload: object, home: Path | None = None) -> bool:
     helper = _load_sibling("managed_session.py")
     try:
@@ -925,22 +885,16 @@ def main(argv: list[str] | None = None) -> int:
     if kind not in {"preToolUse", "postToolUse", "sessionStart", "sessionEnd"}:
         return 0
     strict_policy = kind == "preToolUse" and "--require-policy" in argv[1:]
-    # The extension's resident hook owns these events only while it proves it is
-    # serving them; its own post fallback invokes --local-fallback.
-    resident = (
-        (kind == "preToolUse" and not strict_policy
-         and os.environ.get("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION") == "resident")
-        or (kind == "postToolUse" and "--local-fallback" not in argv[1:]
-            and os.environ.get("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION") == "resident"
-            and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT"))
-    )
     journal: ModuleType | None = None
     journal_run: object | None = None
     journal_error: BaseException | None = None
     try:
         raw = sys.stdin.read()
-        if resident and _resident_handover_proven(kind, raw):
-            return 0
+        if (os.environ.get("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION") == "resident"
+                or os.environ.get("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION") == "resident"):
+            selection = _load_sibling("hook_resident_selection.py")
+            if selection is not None and selection.should_yield(kind, argv[1:], raw):
+                return 0
         try:
             payload = json.loads(raw) if raw.strip() else {}
         except ValueError:

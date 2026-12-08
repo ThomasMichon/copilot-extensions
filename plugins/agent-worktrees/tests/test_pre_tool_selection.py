@@ -40,8 +40,11 @@ def test_cached_command_entry_selects_only_command_policy(
         return {}
 
     monkeypatch.setattr(client, "_managed_session_admitted", lambda payload: True)
-    monkeypatch.setattr(client, "_resident_handover_proven", lambda kind, raw: proven)
-    monkeypatch.setattr(client, "_load_sibling", lambda name: SimpleNamespace(is_active=lambda: False))
+    selection = client._load_sibling("hook_resident_selection.py")
+    monkeypatch.setattr(selection, "proven", lambda kind, raw: proven)
+    monkeypatch.setattr(client, "_load_sibling", lambda name:
+                        selection if name == "hook_resident_selection.py"
+                        else SimpleNamespace(is_active=lambda: False))
     monkeypatch.setattr(client, "decide", decide)
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
     assert client.main(["preToolUse"]) == 0

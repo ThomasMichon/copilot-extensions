@@ -44,8 +44,8 @@ def _environment(tmp_path: Path) -> dict[str, str]:
     return env
 
 
-def _client() -> Any:
-    spec = importlib.util.spec_from_file_location("handover_client", SCRIPTS / "hook_client.py")
+def _selection() -> Any:
+    spec = importlib.util.spec_from_file_location("handover_selection", SCRIPTS / "hook_resident_selection.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -101,6 +101,7 @@ def test_command_wrapper_yields_only_until_the_proof_is_stale(
         result = subprocess.run(command, input=payload, capture_output=True, text=True,
                                 encoding="utf-8", env=env, timeout=15, **no_window_kwargs())
         assert result.returncode == 0, result.stderr
+        yields = yields and (sys.platform.startswith("linux") or sys.platform == "win32")
         assert result.stdout == ("" if yields else payload), (proof, result.stdout, result.stderr)
 
 
@@ -112,19 +113,19 @@ def test_python_handover_reader_rejects_unproven_records(
     path = tmp_path / "session-state" / SESSION / "agent-worktrees-resident.json"
     path.parent.mkdir(parents=True)
     raw = json.dumps({"sessionId": SESSION, "toolName": "edit"}, separators=(",", ":"))
-    client = _client()
-    assert not client._resident_handover_proven("preToolUse", raw)
+    selection = _selection()
+    assert not selection.proven("preToolUse", raw)
     for text in ("{}", _proof(start="1"), _proof(sessionId="other"), _proof(pid=2**31),
                  _proof(pre=False), _proof() + "\n", "x" * 1025):
         path.write_text(text, encoding="utf-8")
-        assert not client._resident_handover_proven("preToolUse", raw), text
+        assert not selection.proven("preToolUse", raw), text
     path.write_text(_proof(pre=False), encoding="utf-8")
-    assert client._resident_handover_proven("postToolUse", raw)
-    assert not client._resident_handover_proven("postToolUse", '{"toolName":"edit","sessionId":"fixture-session"}')
+    assert selection.proven("postToolUse", raw)
+    assert not selection.proven("postToolUse", '{"toolName":"edit","sessionId":"fixture-session"}')
     target = tmp_path / "target.json"
     path.rename(target)
     path.symlink_to(target)
-    assert not client._resident_handover_proven("postToolUse", raw)
+    assert not selection.proven("postToolUse", raw)
 
 
 @pytest.mark.parametrize("reader", ["python", "bash", "pwsh"])
@@ -148,7 +149,7 @@ def test_exited_unreaped_process_does_not_prove_a_resident(
         assert fields[0] == "Z"
         path.write_text(_proof(pid=child.pid, start=fields[19]), encoding="utf-8")
         if reader == "python":
-            assert not _client()._resident_handover_proven("preToolUse", payload)
+            assert not _selection().proven("preToolUse", payload)
         else:
             assert shell is not None
             env["HANDOVER_READER"] = str(SCRIPTS / f"resident-handover.{'sh' if reader == 'bash' else 'ps1'}")
@@ -164,6 +165,7 @@ def test_exited_unreaped_process_does_not_prove_a_resident(
             assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(sys.platform not in ("linux", "win32"), reason="proof publication is Linux/Windows-only")
 def test_resident_confirmation_withdrawal_and_cleanup(tmp_path: Path) -> None:
     node = shutil.which("node")
     assert node, "resident handover requires Node"
@@ -242,4 +244,65 @@ assert.equal(startToken({ platform: "darwin" }), "");
     result = subprocess.run([node, "--input-type=module", "-", str(EXTENSION), str(tmp_path)],
                             input=script, capture_output=True, text=True, env=env,
                             timeout=15, **no_window_kwargs())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_callbacks_withdraw_after_incomplete_evaluation(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    assert node, "resident callbacks require Node"
+    script = r"""
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [root, home] = process.argv.slice(2);
+const { createResidentPreToolHook } = await import(pathToFileURL(join(root, "resident-pre-tool.mjs")));
+const { createResidentPostToolHook } = await import(pathToFileURL(join(root, "resident-post-tool.mjs")));
+const serving = new Set();
+const handover = { confirm: kind => serving.add(kind), withdraw: kind => serving.delete(kind) };
+const environment = { PRETOOL_KILLSWITCH_STATE_FILE: join(home, "stop.json") };
+const input = { sessionId: "fixture", workingDirectory: home, toolName: "edit" };
+let admitted = true;
+let result = { permissionDecision: "deny" };
+const pre = createResidentPreToolHook({
+  scriptsRoot: home, environment, handover, platform: "linux", report: () => {},
+  admit: async () => admitted, invokePolicy: async () => result,
+});
+assert.deepEqual(await pre(input), result);
+assert.equal(serving.has("pre"), true);
+admitted = false;
+assert.deepEqual(await pre(input), {});
+assert.equal(serving.has("pre"), false, "lost admission withdraws serving proof");
+admitted = true;
+for (const incomplete of [
+  { additionalContext: "[agent-worktrees pre-tool] Boundary: unavailable." },
+  { permissionDecision: "ask", permissionDecisionReason: "[agent-worktrees pre-tool] Boundary: unavailable." },
+  { permissionDecision: "deny", additionalContext: "[agent-worktrees pre-tool] Boundary: unavailable." },
+  { additionalContext: "[agent-worktrees pre-tool] Text truncated to fit native response." },
+]) {
+  result = {};
+  await pre(input);
+  assert.equal(serving.has("pre"), true, "complete result restores serving proof");
+  result = incomplete;
+  assert.deepEqual(await pre(input), incomplete, "confirmed decisions and diagnostics are preserved");
+  assert.equal(serving.has("pre"), false, "incomplete policy must not suppress command fallback");
+}
+result = {};
+await pre(input);
+writeFileSync(environment.PRETOOL_KILLSWITCH_STATE_FILE, JSON.stringify({ active: true }));
+assert.deepEqual(await pre(input), {});
+assert.equal(serving.has("pre"), false, "an active stop withdraws serving proof");
+const post = createResidentPostToolHook({
+  environment, handover, report: () => {}, localFallback: async () => ({}),
+});
+await post(input);
+assert.equal(serving.has("post"), true);
+await post({ ...input, workingDirectory: undefined });
+assert.equal(serving.has("post"), false, "invalid SDK input withdraws delivery proof");
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-", str(EXTENSION), str(tmp_path)],
+        input=script, capture_output=True, text=True, env=_environment(tmp_path),
+        timeout=15, **no_window_kwargs(),
+    )
     assert result.returncode == 0, result.stdout + result.stderr
