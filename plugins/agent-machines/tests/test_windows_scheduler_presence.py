@@ -99,7 +99,7 @@ def run_presence(
     )
     return subprocess.run(
         [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=10, **no_window_kwargs(),
+        capture_output=True, encoding="utf-8", timeout=10, **no_window_kwargs(),
     )
 
 
