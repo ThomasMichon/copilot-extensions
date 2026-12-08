@@ -444,7 +444,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         if not hits:
             return []
 
-        results = self._hydrate_hits(hits)
+        results = self._hydrate_hits(hits, strict=strict_vector)
         results = _apply_filters(
             results, source=source, language=language,
             file_path_glob=file_path_glob, repo=repo, labels=labels,
@@ -669,7 +669,7 @@ class MultiModelStore(_ItemRepresentationMixin):
                 hits = vt.search(vector, limit=candidate_limit, strict=True)
             else:
                 hits = vt.search(vector, limit=candidate_limit)
-            results = self._hydrate_hits(hits)
+            results = self._hydrate_hits(hits, strict=strict_vector)
             # Post-filter by metadata if requested
             results = _apply_filters(
                 results, source=source, language=language,
@@ -688,9 +688,9 @@ class MultiModelStore(_ItemRepresentationMixin):
                     file_path_glob=file_path_glob, repo=repo,
                 )
             if fts_hits:
-                records = self._content.get_by_ids(
-                    [cid for cid, _ in fts_hits]
-                )
+                ids = [cid for cid, _ in fts_hits]
+                records = (self._content.get_by_ids(ids, strict=True) if strict_vector
+                           else self._content.get_by_ids(ids))
                 # FTS SQL filters don't cover post-filter-only facets
                 # (e.g. labels), so re-apply the full filter set here too.
                 fts_results = _apply_filters(
@@ -743,7 +743,9 @@ class MultiModelStore(_ItemRepresentationMixin):
         )
         if not fts_hits:
             return []
-        records = self._content.get_by_ids([cid for cid, _ in fts_hits])
+        ids = [cid for cid, _ in fts_hits]
+        records = (self._content.get_by_ids(ids, strict=True) if strict
+                   else self._content.get_by_ids(ids))
         results = _fts_to_results(fts_hits, records)
         if labels or camera or voice:
             results = _apply_filters(
@@ -818,32 +820,16 @@ class MultiModelStore(_ItemRepresentationMixin):
         hits: list[VectorHit],
         *,
         limit: int | None = None,
+        strict: bool = False,
     ) -> list[SearchResult]:
         """Join VectorHits with content from ContentStore."""
         if not hits:
             return []
 
         chunk_ids = [h.chunk_id for h in hits]
-        records = self._content.get_by_ids(chunk_ids)
-
-        results = []
-        for h in hits:
-            rec = records.get(h.chunk_id)
-            if rec is None:
-                continue
-            results.append(SearchResult(
-                chunk_id=h.chunk_id,
-                score=h.score,
-                source=rec.source,
-                file_path=rec.file_path,
-                chunk_type=rec.chunk_type,
-                language=rec.language,
-                content=rec.content,
-                content_hash=rec.content_hash,
-                line_start=rec.line_start,
-                line_end=rec.line_end,
-                metadata=rec.metadata,
-            ))
+        records = (self._content.get_by_ids(chunk_ids, strict=True) if strict
+                   else self._content.get_by_ids(chunk_ids))
+        results = _hits_to_results(hits, records)
 
         if limit is not None:
             results = results[:limit]

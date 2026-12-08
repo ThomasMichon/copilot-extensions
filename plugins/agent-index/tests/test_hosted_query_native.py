@@ -211,6 +211,42 @@ def test_detailed_fts_preserves_backend_errors_but_legacy_remains_compatible(
         SearchEngine({}, store).search_detailed("needle", mode="fts")
 
 
+@pytest.mark.parametrize("model_count", [1, 2])
+@pytest.mark.parametrize("mode", ["fts", "vector", "hybrid"])
+def test_detailed_search_preserves_legacy_hydration_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_count: int, mode: str,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    models = ("first", "second")[:model_count]
+    vector = np.array([1.0, 0.0], dtype=np.float32)
+    for model in models:
+        store.register_model(ModelProfile(model, "fixture", table_name=f"vectors_{model}", dim=2))
+        store.upsert(model, [_chunk(model)], np.array([vector], dtype=np.float32))
+    assert store.ensure_fts_index()
+    content = store.content_store
+    table = content._get_or_create_table()
+    assert content.fts_search("searchable")
+
+    class BrokenHydration:
+        def search(self, *args: Any, **kwargs: Any) -> Any:
+            if not args and not kwargs:
+                raise RuntimeError("content hydration failed")
+            return table.search(*args, **kwargs)
+
+    monkeypatch.setattr(content, "_get_or_create_table", lambda: BrokenHydration())
+    assert store.search("first", vector) == []
+    assert store.fts_search("searchable") == []
+    monkeypatch.setattr(EngineClient, "embed_query", lambda self, query: vector)
+    engine = SearchEngine(
+        {model: EngineClient(base_url="http://fixture.invalid", model_id=model)
+         for model in models},
+        store,
+    )
+    with pytest.raises(RuntimeError, match="content hydration failed"):
+        engine.search_detailed("searchable", mode=mode)
+
+
 def test_hybrid_without_fts_reuses_bounded_cross_model_fusion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
