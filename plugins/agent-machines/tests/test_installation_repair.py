@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping, Sequence
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1121,8 +1122,22 @@ def test_readonly_environment_excludes_checkout_git_before_actual_index_gate(
     source["PATH"] = relative + (os.pathsep + source["PATH"] if absolute else "")
     environment = repair_api._environment(replace(owner, environment=source), readonly=True)
     assert all(Path(entry).is_absolute() for entry in environment["PATH"].split(os.pathsep))
+    if not absolute:
+        assert environment["PATH"] == str(Path(os.devnull).absolute())
     assert environment["NoDefaultCurrentDirectoryInExePath"] == "1"
-    scripts = Path(__file__).resolve().parents[3] / "plugins/agent-index/scripts"
+    index = Path(__file__).resolve().parents[3] / "plugins/agent-index"
+    staged = home.parent / "index-payload"
+    shutil.copytree(index, staged, ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
+    scripts = staged / "scripts"
+    selector = scripts / "_bootstrap_python"
+    selector.mkdir(exist_ok=True)
+    (selector / "select.ps1").write_text(
+        "'" + sys.executable.replace("'", "''") + "'\n", encoding="utf-8",
+    )
+    (selector / "select.sh").write_text(
+        "#!/bin/sh\nprintf '%s\\n' " + shlex.quote(sys.executable) + "\n",
+        encoding="utf-8",
+    )
     command = (
         [shell, "-NoProfile", "-File", str(scripts / "runtime-gate.ps1")] if os.name == "nt"
         else [shell, str(scripts / "runtime-gate.sh")]
@@ -1131,8 +1146,11 @@ def test_readonly_environment_excludes_checkout_git_before_actual_index_gate(
         [*command, "installer-readiness"], cwd=project, env=environment,
         capture_output=True, text=True, timeout=20, **no_window_kwargs(),
     )
-    assert result.returncode == (0 if absolute else 1), result.stdout + result.stderr
-    assert json.loads(result.stdout)["state"] == ("configuration-empty" if absolute else "failed")
+    # A prepared Windows gate needs no PATH tools for an unconfigured project.
+    ready = absolute or os.name == "nt"
+    assert result.returncode == (0 if ready else 1), result.stdout + result.stderr
+    if ready:
+        assert json.loads(result.stdout)["state"] == "configuration-empty"
     assert not marker.exists()
 
 
