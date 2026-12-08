@@ -36,6 +36,7 @@ from . import footprint_migration_copy as copying
 from . import footprint_migration_detach as detaching
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
+from . import footprint_migration_sessions as sessions
 from . import footprint_migration_state as states
 from .footprint_guard import SELECTED_FILE
 
@@ -442,6 +443,10 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
 
 def _relaunch(context: Context, steps: Steps, result: dict[str, Any]) -> None:
     """Resume the stopped sessions through the selected footprint, once it is whole."""
+    if context.uncertain is not None:
+        # Neither footprint is known to be selected; the recovery names each resume.
+        result["relaunchSkipped"] = context.uncertain
+        return
     maintenance = result.get("maintenance")
     if not isinstance(maintenance, dict) or maintenance.get("released") is not True:
         # Agent work stays suspended while the maintenance record is held.
@@ -538,13 +543,15 @@ def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
         except Exception:  # noqa: BLE001 - name it even without its start verb
             starts.append(f"'{app}'")
     side = context.recover_to or "legacy"
+    resumes = sessions.manual_resumes(context.steps)
     return (
         f"the footprint selector {selector_path(context.home)} could not be read after it "
-        f"was reverted to '{side}', whose launchers are installed; services stay stopped "
-        f"and maintenance stays held. To recover: write '{side}' to that file, remove "
-        f"{maintenance.marker} and {maintenance.sidecar}, run 'worktree-manager mux-daemon "
-        "ensure', then start "
+        f"was reverted to '{side}', whose launchers are installed; services and hosted "
+        f"sessions stay stopped and maintenance stays held. To recover: write '{side}' to "
+        f"that file, remove {maintenance.marker} and {maintenance.sidecar}, run "
+        "'worktree-manager mux-daemon ensure', then start "
         + (", ".join(starts) if starts else "nothing: no service was stopped")
+        + ("; then resume each stopped session: " + "; ".join(resumes) if resumes else "")
     )
 
 

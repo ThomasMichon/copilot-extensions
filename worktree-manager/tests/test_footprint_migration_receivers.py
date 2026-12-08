@@ -911,6 +911,48 @@ def test_an_unreadable_selector_after_the_revert_holds_maintenance_and_services(
     assert advice == [recovery]
 
 
+def test_an_uncertain_selector_keeps_hosted_sessions_stopped_with_their_resumes(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = hosted_world(home)
+    world.once[("agent-dispatch", "_ensure-coordinator")] = 4
+    write_selector = migration.write_selector
+    path = home / ".copilot-extensions" / "install-footprint"
+
+    def corrupting_revert(target: Path, value: str) -> None:
+        if value != "legacy":
+            write_selector(target, value)
+            return
+        write(path, "garbage\n")
+        raise OSError(5, "directory sync failed")
+
+    monkeypatch.setattr(migration, "write_selector", corrupting_revert)
+
+    result = run(
+        migration.apply, home, world.steps(FakeFootprints(home, {**DISPATCH, **WORKTREES})),
+        enumerator=world.enumerate,
+    )
+
+    assert result["uncertain"] == "selector-uncertain", result
+    # Neither footprint is known to be selected, so no session is launched through either.
+    assert result["relaunchSkipped"] == "selector-uncertain"
+    assert not [arguments for app, arguments, _side in world.verbs
+                if app == "agent-worktrees" and arguments[2] == "embody"]
+    resumes = [
+        "agent-worktrees --project demo embody --worktree-id def --copilot-arg=--resume=other",
+        "agent-worktrees --project demo embody --worktree-id abc --copilot-arg=--resume=session-1",
+    ]
+    recovery = result["recovery"]
+    # After the recovery's service starts, in the order they were stopped.
+    assert recovery.index("agent-dispatch _ensure-coordinator") < recovery.index(resumes[0])
+    assert recovery.index(resumes[0]) < recovery.index(resumes[1])
+    notice = json.loads(Path(result["maintenance"]["sidecar"]).read_text(encoding="utf-8"))
+    assert resumes[1] in notice["summary"]
+    summary = detaching.summarize(result, None)
+    assert summary["advice"] == [recovery]
+    assert summary["sessionsStopped"] == ["def", "abc"]
+
+
 def test_a_failed_state_comparison_after_the_unswitch_keeps_the_incoming_footprint(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -342,6 +342,26 @@ def relaunch(
     return relaunched, failed
 
 
+def manual_resumes(steps: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The resume command for every session a quiesce step recorded, in stop order."""
+    commands: list[str] = []
+    for step in steps:
+        result = step.get("result")
+        hosted = result.get("sessions") if isinstance(result, dict) else None
+        if step.get("step") != "quiesce" or not isinstance(hosted, dict):
+            continue
+        confirmed = {str(worktree) for worktree in hosted.get("stopped", ())}
+        for record in hosted.get("found", ()):
+            if not isinstance(record, dict):
+                continue
+            session = HostedSession.from_record(record)
+            if session.worktree_id not in confirmed:
+                # Its stop was not confirmed: resume the head, which embody refuses while live.
+                session = HostedSession.from_record({**record, "sessionId": None})
+            commands.append(session.manual())
+    return commands
+
+
 def record_path(folder: Path) -> Path:
     return folder / "sessions.json"
 

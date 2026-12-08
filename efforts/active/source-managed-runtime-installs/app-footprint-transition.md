@@ -902,9 +902,12 @@ the Manager's own entry points.
   hand. These calls go through the global
   launcher with the hosting session's pinned roots and session identity
   removed. Sessions stay stopped while maintenance could not be released,
-  when the kept incoming footprint's services did not start, or when handing
+  when the kept incoming footprint's services did not start, when handing
   the Manager daemon back after a reverted switch failed, since the incoming
-  daemon may still run (`relaunchSkipped`); the receipt then gives the exact
+  daemon may still run, or when the selection is uncertain, since neither
+  footprint is known to be selected (`relaunchSkipped`); an uncertain
+  recovery ends with each stopped session's resume command, after the
+  service starts, and the receipt otherwise gives the exact
   `embody` command for each.
 - **Stale-environment guard** _(agent-recommended revision)_. Each completed
   switch, and each kept incoming selection, records the selected footprint in

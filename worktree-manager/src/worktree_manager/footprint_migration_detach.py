@@ -29,7 +29,7 @@ from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
 from .footprint_migration_copy import write_json_private
-from .footprint_migration_sessions import HostedSession
+from .footprint_migration_sessions import manual_resumes
 from .mux_file_lock import _try_lock_file_once, _unlock_file
 
 SCHEMA = "copilot-extensions.footprint-migration-runner"
@@ -528,30 +528,14 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
     }
 
 
-def _manual_resumes(result: dict[str, Any]) -> list[str]:
-    """The resume command for every session quiesce recorded."""
-    commands: list[str] = []
-    for entry in _step_results(result, "quiesce"):
-        hosted = entry.get("sessions")
-        if not isinstance(hosted, dict):
-            continue
-        confirmed = {str(worktree) for worktree in hosted.get("stopped", ())}
-        for record in hosted.get("found", ()):
-            if not isinstance(record, dict):
-                continue
-            session = HostedSession.from_record(record)
-            if session.worktree_id not in confirmed:
-                # Its stop was not confirmed: resume the head, which embody refuses while live.
-                session = HostedSession.from_record({**record, "sessionId": None})
-            commands.append(session.manual())
-    return commands
-
-
 def _relaunch_advice(result: dict[str, Any], failed: list[dict[str, Any]]) -> list[str]:
     """How to resume the hosted sessions the migration stopped and did not relaunch."""
     skipped = result.get("relaunchSkipped")
+    if skipped and result.get("uncertain"):
+        # The recovery already ends with each session's resume command.
+        return []
     if skipped:
-        commands = _manual_resumes(result)
+        commands = manual_resumes(result.get("steps", ()))
         if not commands:
             return []
         why = {
@@ -572,7 +556,7 @@ def _relaunch_advice(result: dict[str, Any], failed: list[dict[str, Any]]) -> li
                                      for project in uncertain))
         return lines
     if result.get("relaunchError"):
-        commands = _manual_resumes(result)
+        commands = manual_resumes(result.get("steps", ()))
         if commands:
             return [f"relaunching sessions failed ({result['relaunchError']}); resume each: "
                     + "; ".join(commands)]

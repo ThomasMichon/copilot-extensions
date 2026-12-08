@@ -355,8 +355,10 @@ leaving it on the footprint it moves away from:
   `uncertain`, because its launch may still complete: check
   `agent-worktrees --project <project> list` before resuming it by hand.
 - Sessions stay stopped when maintenance could not be released, the kept
-  incoming footprint's services did not start, or handing the Manager daemon
-  back after a reverted switch failed (`relaunchSkipped`). The receipt
+  incoming footprint's services did not start, handing the Manager daemon
+  back after a reverted switch failed, or the selection is `uncertain`
+  (`relaunchSkipped`); an `uncertain` recovery ends with each stopped
+  session's resume command, after the service starts. The receipt
   lists `sessionsStopped`, `relaunched` and `relaunchFailed`, with the exact
   `embody` command that resumes each session left stopped.
 
