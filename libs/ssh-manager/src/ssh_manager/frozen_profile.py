@@ -15,9 +15,14 @@ config with that file as its ``-F``. With ``-F``, OpenSSH reads neither
 ones that run: nothing is evaluated again. Command-line ``-o`` options still
 win over the file, so a caller's own control, keepalive and forward options
 keep their meaning; forwards are added on the command line, never by the file.
-Every ``ssh`` process started for a frozen config passes
-:func:`require_frozen_argv` on its final command line, which refuses a proxy,
-``Match``, ``Include``, tunnel device or second ``-F`` added there.
+A frozen config is marked: :func:`freeze_ssh_config` records the store
+directory it wrote the file to (``SSHConfig.frozen_store``), and only a
+marked config is treated as frozen (:func:`is_frozen_config`), never one whose
+``-F`` merely looks like a stored file. Every ``ssh`` process started for a
+marked config passes :func:`require_frozen_argv` on its final command line,
+which refuses a proxy, ``Match``, ``Include``, tunnel device, backgrounding
+(``-f``) or second ``-F`` added there, and a ``-F`` that is no longer the
+stored file. That check reads the recorded store, never the home directory.
 
 The file is written from the parsed ``(keyword, value)`` pairs and must
 resolve back to exactly the same view; anything that does not survive that
@@ -90,21 +95,30 @@ def frozen_dir() -> Path:
 
 
 def is_frozen_config(config: SSHConfig) -> bool:
-    """Whether ``config``'s ``-F`` is named like a frozen profile.
+    """Whether ``config`` is a frozen profile, marked by :func:`freeze_ssh_config`.
 
-    Decided by the file name alone, so a frozen config is still recognized
-    (and :func:`require_frozen_argv` refuses it) if the store is no longer
-    where its file is.
+    Decided by the marker (``SSHConfig.frozen_store``) alone: an ordinary
+    config whose ``-F`` is merely named like a stored file is not one, and a
+    frozen config whose ``-F`` was replaced still is (and
+    :func:`require_frozen_argv` refuses it).
     """
-    if not config.config_file:
-        return False
-    return _STORE_NAME.fullmatch(Path(config.config_file).name) is not None
+    return config.frozen_store is not None
 
 
 def freeze_ssh_config(
-    config: SSHConfig, *, timeout: float | None, ssh_executable: str | None = None,
+    config: SSHConfig,
+    *,
+    timeout: float | None,
+    ssh_executable: str | None = None,
+    resolved: tuple[tuple[str, str], ...] | None = None,
 ) -> SSHConfig:
-    """``config`` resolved once and pinned to a private ``-F`` file.
+    """``config`` resolved once, pinned to a private ``-F`` file and marked frozen.
+
+    ``resolved`` is ``config``'s own ``ssh -G`` view when the caller already
+    has it (``SSHProfileSource`` resolves exactly that command line): it is
+    vetted and stored instead of resolving the profile again, so what the
+    caller read and what runs come from one evaluation. Either way the stored
+    file must resolve back to exactly that view.
 
     Raises :class:`UnsupportedSSHPlatformError` on Windows before running
     anything, :class:`UnsupportedSSHRouteError` for a ``ProxyJump``,
@@ -112,7 +126,7 @@ def freeze_ssh_config(
     device, :class:`SSHProfileForwardingError` when the resolved view opens
     any forward, and :class:`SSHProfileResolutionError` when OpenSSH cannot
     resolve it, the file cannot be stored privately or does not resolve back
-    to the same view. ``timeout`` bounds the whole freeze: both ``ssh -G``
+    to the same view. ``timeout`` bounds the whole freeze: its ``ssh -G``
     runs share it, and running out raises ``subprocess.TimeoutExpired``.
     Messages are value-free except the resolver's own (``ssh -G`` stderr, and
     the command line a timeout carries), which callers redact.
@@ -128,7 +142,8 @@ def freeze_ssh_config(
     if not ssh:
         raise SSHProfileResolutionError("OpenSSH client executable `ssh` is not available")
     env = redirected_ssh_env(config.process_env, windows=False)
-    resolved = resolve_effective_config(_argv(ssh, config), env=env, timeout=timeout)
+    if resolved is None:
+        resolved = resolve_effective_config(_argv(ssh, config), env=env, timeout=timeout)
     _require_frozen_route(resolved)
     text = "".join(_line(key, value) for key, value in resolved)
     try:
@@ -141,7 +156,10 @@ def freeze_ssh_config(
     remaining = None if deadline is None else deadline - time.monotonic()
     if remaining is not None and remaining <= 0:
         raise subprocess.TimeoutExpired("ssh -G", timeout or 0.0)
-    frozen = replace(config, config_file=str(path), effective_config=resolved)
+    frozen = replace(
+        config, config_file=str(path), effective_config=resolved,
+        frozen_store=str(path.parent),
+    )
     if resolve_effective_config(_argv(ssh, frozen), env=env, timeout=remaining) != resolved:
         raise SSHProfileResolutionError("the frozen ssh profile does not resolve the same way")
     return frozen
@@ -150,17 +168,19 @@ def freeze_ssh_config(
 def require_frozen_argv(args: Sequence[str], config: SSHConfig) -> None:
     """Refuse a final ``ssh`` command line that could leave ``config``'s frozen view.
 
-    ``args`` starts with the executable. The command line must name the
-    frozen file as its only ``-F`` and add no ``ProxyJump``/``ProxyCommand``
-    (``-J`` included) other than ``none``, no ``Match`` or ``Include`` and no
-    tunnel device (``-w``, ``Tunnel``); every ``-o`` must be a bare keyword
-    and its value; ``config`` must set no proxy command. Options are read as
-    OpenSSH reads them, after the destination too
-    (:func:`~.config_sources.client_options`). Raises a value-free
+    ``args`` starts with the executable. ``config`` must be marked frozen
+    (:func:`is_frozen_config`) with its ``-F`` still a stored file in the
+    store it was frozen into, and set no proxy command. The command line must
+    name that file as its only ``-F`` and add no ``ProxyJump``/``ProxyCommand``
+    (``-J`` included) other than ``none``, no ``Match`` or ``Include``, no
+    tunnel device (``-w``, ``Tunnel``) and no backgrounding (``-f``,
+    ``ForkAfterAuthentication``); every ``-o`` must be a bare keyword and its
+    value. Options are read as OpenSSH reads them, after the destination too
+    (:func:`~.config_sources.client_options`). Only the recorded store is
+    compared, so this touches no file system. Raises a value-free
     :class:`UnsupportedSSHRouteError`.
     """
-    stored = is_frozen_config(config) and Path(config.config_file or "").parent == frozen_dir()
-    if not stored:
+    if not _stored(config):
         raise UnsupportedSSHRouteError("the ssh command does not run a frozen profile")
     if _selects_proxy(config.proxy_command):
         raise UnsupportedSSHRouteError("the ssh config sets a proxy command")
@@ -170,10 +190,23 @@ def require_frozen_argv(args: Sequence[str], config: SSHConfig) -> None:
             files.append(value)
         elif flag == "w" or (flag == "J" and _selects_proxy(value or "")):
             raise UnsupportedSSHRouteError("the ssh command adds a proxy or tunnel")
+        elif flag == "f":
+            raise UnsupportedSSHRouteError("the ssh command runs in the background")
         elif flag == "o":
             _require_frozen_option(value or "")
     if files != [config.config_file]:
         raise UnsupportedSSHRouteError("the ssh command does not run only its frozen profile")
+
+
+def _stored(config: SSHConfig) -> bool:
+    """Whether ``config`` is marked frozen and its ``-F`` is still a stored file."""
+    if config.frozen_store is None or not config.config_file:
+        return False
+    path = Path(config.config_file)
+    return (
+        path.parent == Path(config.frozen_store)
+        and _STORE_NAME.fullmatch(path.name) is not None
+    )
 
 
 def _require_frozen_option(option: str) -> None:
@@ -187,6 +220,8 @@ def _require_frozen_option(option: str) -> None:
         raise UnsupportedSSHRouteError("the ssh command adds a proxy or tunnel")
     if key == "tunnel" and value.casefold() not in ("no", "false"):
         raise UnsupportedSSHRouteError("the ssh command adds a proxy or tunnel")
+    if key == "forkafterauthentication" and value.casefold() not in ("no", "false"):
+        raise UnsupportedSSHRouteError("the ssh command runs in the background")
 
 
 def _selects_proxy(value: str | None) -> bool:

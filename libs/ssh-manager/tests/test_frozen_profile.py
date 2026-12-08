@@ -402,6 +402,21 @@ def test_one_deadline_bounds_the_whole_freeze(
     assert timeouts == [15, 11.0]
 
 
+def test_a_supplied_view_is_stored_with_only_the_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4837668134: the caller's own resolution is the view that is stored and
+    checked; the freeze runs ``ssh -G`` once more, on the stored copy only."""
+    config, _marker = _config(tmp_path)
+    view = tuple(_resolve(config).items())
+    timeouts = _counted_resolver(monkeypatch)
+
+    frozen = freeze_ssh_config(config, timeout=15, resolved=view)
+
+    assert len(timeouts) == 1
+    assert frozen.effective_config == view
+
+
 def test_a_spent_deadline_stops_the_freeze_before_the_round_trip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -439,11 +454,14 @@ def _argv(frozen: SSHConfig, *before: str, after: Sequence[str] = ()) -> list[st
     (("-o", 'Proxy"Command" nc %h %p'), ()),
     (("-o", "ProxyJump"), ()),
     ((), ("-o",)),
+    (("-f",), ()),
+    (("-fN",), ()),
+    (("-o", "ForkAfterAuthentication=yes"), ()),
 ], ids=[
     "proxy-command", "proxy-jump-attached", "jump-flag", "jump-attached", "match",
     "include", "tunnel-option", "tunnel-device", "second-config", "option-after-destination",
     "config-after-destination", "quoted-keyword", "split-quoted-keyword", "bare-keyword",
-    "dangling-option",
+    "dangling-option", "background-flag", "background-flag-combined", "fork-option",
 ])
 def test_the_final_command_line_cannot_leave_the_frozen_view(
     tmp_path: Path, before: tuple[str, ...], after: tuple[str, ...],
@@ -463,11 +481,12 @@ def test_the_final_command_line_cannot_leave_the_frozen_view(
     (("-oProxyJump none",), ()),
     (("-J", "none"), ()),
     (("-o", "ControlPath=/run/control dir/%C", "-o", "Tunnel=no"), ()),
+    (("-o", "ForkAfterAuthentication=no"), ()),
     (("-N", "-L", "127.0.0.1:4000:127.0.0.1:5000"), ()),
     (("--",), ("-o", "ProxyJump=jumper")),
     ((), ("true", "-o", "ProxyJump=jumper")),
 ], ids=[
-    "proxy-jump-none", "proxy-jump-none-attached", "jump-none", "plain-options",
+    "proxy-jump-none", "proxy-jump-none-attached", "jump-none", "plain-options", "no-fork",
     "local-forward", "after-double-dash", "remote-command-words",
 ])
 def test_the_final_command_line_may_keep_the_frozen_view(
@@ -478,23 +497,63 @@ def test_the_final_command_line_may_keep_the_frozen_view(
     require_frozen_argv(_argv(frozen, *before, after=after), frozen)
 
 
-def test_a_frozen_config_must_stay_in_the_store_and_unproxied(
+def test_a_frozen_config_must_stay_in_the_store_it_was_frozen_into_and_unproxied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """4837667992: the check compares the store recorded at freeze time and
+    resolves nothing again, so a moved or unavailable store does not matter."""
     frozen = _frozen(tmp_path)
-    proxied = replace(frozen, proxy_command="nc %h %p")
     moved = tmp_path / "moved"
     moved.mkdir()
-    _use_store(monkeypatch, moved)
 
-    with pytest.raises(UnsupportedSSHRouteError):
-        require_frozen_argv(_argv(frozen), frozen)
-    _use_store(monkeypatch, Path(str(frozen.config_file)).parent)
-    with pytest.raises(UnsupportedSSHRouteError):
-        require_frozen_argv(["ssh", "peer"], frozen)
-    with pytest.raises(UnsupportedSSHRouteError):
-        require_frozen_argv(_argv(proxied), proxied)
+    def unavailable() -> NoReturn:
+        raise AssertionError("the store was resolved again")
+
+    monkeypatch.setattr(frozen_profile, "frozen_dir", unavailable)
+    require_frozen_argv(_argv(frozen), frozen)
+    elsewhere = replace(frozen, config_file=str(moved / Path(str(frozen.config_file)).name))
+    restamped = replace(frozen, frozen_store=str(moved))
+    proxied = replace(frozen, proxy_command="nc %h %p")
+
+    for config, argv in [
+        (elsewhere, _argv(elsewhere)), (restamped, _argv(frozen)),
+        (frozen, ["ssh", "peer"]), (proxied, _argv(proxied)),
+    ]:
+        with pytest.raises(UnsupportedSSHRouteError):
+            require_frozen_argv(argv, config)
     assert frozen_profile.is_frozen_config(frozen)
+
+
+@pytest.mark.asyncio
+async def test_an_unmarked_config_named_like_a_stored_copy_is_not_frozen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4837667731: only freeze_ssh_config's marker makes a config frozen; an
+    ordinary profile whose file merely has a stored copy's name launches as
+    an ordinary profile, even inside the store."""
+    frozen = _frozen(tmp_path)
+    named = tmp_path / ("a" * 64 + ".conf")
+    named.write_text("Host peer\n", encoding="utf-8")
+    started: list[tuple[str, ...]] = []
+
+    async def spawn(*args: str, **_kwargs: object) -> NoReturn:
+        started.append(args)
+        raise _Started
+
+    monkeypatch.setattr("ssh_manager.proxy.spawn_in_kill_on_close_job", spawn)
+    for ordinary in (
+        replace(frozen, frozen_store=None),
+        SSHConfig(host_alias="peer", config_file=str(named)),
+    ):
+        assert not frozen_profile.is_frozen_config(ordinary)
+        with pytest.raises(UnsupportedSSHRouteError):
+            require_frozen_argv(_argv(ordinary), ordinary)
+        with pytest.raises(_Started):
+            await create_ssh_subprocess(
+                "ssh", "-F", str(ordinary.config_file), "-o", "ProxyJump=jumper", "peer",
+                config=ordinary,
+            )
+    assert len(started) == 2
 
 
 class _Started(Exception):

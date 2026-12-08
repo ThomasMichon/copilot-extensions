@@ -44,6 +44,11 @@ class SSHConfig:
     process_env: Mapping[str, str] | None = field(
         default=None, compare=False, repr=False, hash=False,
     )
+    # Set only by ``frozen_profile.freeze_ssh_config``: the store directory
+    # its ``config_file`` was written to. A config carrying it is a frozen
+    # profile, and every ssh process started for it is checked to run only
+    # that file (``frozen_profile.require_frozen_argv``).
+    frozen_store: str | None = field(default=None, repr=False)
 
     @property
     def ssh_target(self) -> str:

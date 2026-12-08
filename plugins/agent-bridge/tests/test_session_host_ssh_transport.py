@@ -377,6 +377,30 @@ async def test_every_connection_pins_the_destination_resolved_at_launch(
 
 
 @pytest.mark.asyncio
+async def test_the_route_is_frozen_from_the_view_its_destination_was_read_from(
+    profile: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4837668134: one profile resolution feeds both the pins and the frozen
+    copy, so a ``Match exec`` that answers differently later cannot split them."""
+    from agent_bridge.session_host import ssh_destination
+
+    seen: list[Any] = []
+
+    def freeze(config: SSHConfig, **kwargs: Any) -> SSHConfig:
+        seen.append(kwargs.get("resolved"))
+        return replace(config, config_file="/frozen/x.conf")
+
+    monkeypatch.setattr(ssh_destination, "freeze_ssh_config", freeze)
+    transport = _transport(_ScriptedManager({"$HOME": HOME_REPLY}))
+    await transport.home_dir()
+
+    assert seen == [tuple(DESTINATION.items())]
+    assert transport.endpoint_extra()["ssh_destination"] == {
+        **DESTINATION, "machine_id": MACHINE_ID,
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_launch_needs_a_resolvable_destination(profile: dict[str, str]) -> None:
     profile["error"] = "no such host"
     transport = _transport(_ScriptedManager({"$HOME": HOME_REPLY}))
@@ -1795,13 +1819,24 @@ _SPOOFED_OPTIONS = {
     "hostkeyalias": "machine-b.example",
     "user": "intruder",
     "clearallforwardings": "no",
+    "forwardagent": "yes",
+    "FORWARDX11": "yes",
+    "forwardx11trusted": "yes",
+    "permitlocalcommand": "yes",
     "controlpath": "/home/u/shared-master",
     "ControlMaster": "auto",
     "CONTROLPERSIST": "yes",
     "batchmode": "no",
 }
+#: 4837667807: the master's connection opens no agent or X11 channel and runs
+#: no local command either, whatever the profile set.
+_NO_CHANNEL = {
+    "forwardagent": "no", "forwardx11": "no", "forwardx11trusted": "no",
+    "permitlocalcommand": "no",
+}
 _FORCED = {
     "hostname": "machine-a.example", "port": "22", "user": "u", "clearallforwardings": "yes",
+    **_NO_CHANNEL,
 }
 
 
@@ -1842,7 +1877,10 @@ def test_a_forced_option_drops_every_earlier_spelling(spelling: str) -> None:
     for config in (master, exported):
         forced = (
             _FORCED if config is master
-            else {k: v for k, v in _FORCED.items() if k != "clearallforwardings"}
+            else {
+                k: v for k, v in _FORCED.items()
+                if k != "clearallforwardings" and k not in _NO_CHANNEL
+            }
         )
         names = [key.casefold() for key in config.extra_options]
         assert len(names) == len(set(names))

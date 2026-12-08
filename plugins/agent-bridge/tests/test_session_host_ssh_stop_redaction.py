@@ -237,8 +237,11 @@ async def test_a_mesh_stop_keeps_the_real_manager_value_free(
     # The real manager launched ssh with the recorded values...
     master = [args for args in ssh.argv if "ControlMaster=yes" in args]
     assert master and any(SECRET in " ".join(args) for args in master)
-    # 4835659031: the stop's control master opens no forwarding its profile adds.
-    assert all("ClearAllForwardings=yes" in args for args in master)
+    # 4835659031, 4837667807: the stop's control master opens no forwarding,
+    # agent or X11 channel or local command its profile adds.
+    for option in ("ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no",
+                   "ForwardX11Trusted=no", "PermitLocalCommand=no"):
+        assert all(option in args for args in master)
     if case != "master_timeout":
         assert any("ControlMaster=no" in args and SECRET in " ".join(args) for args in ssh.argv)
     _assert_bare_alias(ssh.argv)

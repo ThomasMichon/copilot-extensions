@@ -1811,14 +1811,19 @@ not call it yet; recovery of a launched mesh Host is a later change.
   route the bridge uses for a far-side Session Host (the control master and
   its commands, the `-L` tunnel and the stop) therefore runs one vetted copy.
   ssh-manager's `freeze_ssh_config` resolves the alias's profile with `ssh -G`
-  once, refuses a profile that adds forwarding, and writes the resolved view
+  once (the command route reuses the resolution its destination pins were
+  read from, so both come from one answer), refuses a profile that adds
+  forwarding, and writes the resolved view
   to a private file (`0600` in ssh-manager's fixed per-user `0700` store,
   whose every ancestor is owned by the account or root, not writable by
   others and never a link). It then checks that the file resolves the same
   way, and every ssh process on the route runs with `-F` set to it, so
-  neither the user's nor the system configuration is read again; ssh-manager
-  checks each process's final command line and refuses one that adds a
-  proxy, `Match`, `Include`, tunnel device or second `-F`. A route through a
+  neither the user's nor the system configuration is read again. The
+  returned config is marked with the store it was written to
+  (`SSHConfig.frozen_store`), and only a marked config is held to the frozen
+  rules: ssh-manager checks each such process's final command line and
+  refuses one that adds a proxy, `Match`, `Include`, tunnel device, second
+  `-F`, `-f` or `ForkAfterAuthentication`. A route through a
   `ProxyJump`, `ProxyCommand` or tunnel device is refused before any
   connection: a launch is refused as unsupported, and a stop stays
   unconfirmed. A Windows bridge refuses the route the same way until the
@@ -1828,17 +1833,27 @@ not call it yet; recovery of a launched mesh Host is a later change.
   process. Each attempt runs the frozen copy and first checks that its
   effective configuration (`ssh -G`, ssh-manager's
   `LocalForward(exact_forwards=True)`) has exactly the one `-L` and no other
-  forwarding. The command connection and the stop's connection clear
-  forwarding (`ClearAllForwardings=yes`).
+  forwarding, and that it runs unshared and in the foreground (no
+  `ControlMaster`, shared `ControlPath`, `ControlPersist` or
+  `ForkAfterAuthentication`). The tunnel's profile is frozen and vetted
+  (`prepare_exact_forward`) before the launch is admitted, and the forward
+  to the Host's port reuses that copy. The command connection and the
+  stop's connection clear forwarding (`ClearAllForwardings=yes`). Every
+  connection, the tunnel included, forces `ForwardAgent`, `ForwardX11`,
+  `ForwardX11Trusted` and `PermitLocalCommand` to `no`, so none can open an
+  agent or X11 channel or run a local command.
 - **Inherited stop.** Cleanup of a launch that failed after the Host started
   uses the Host-owned verified stop (`remote_stop.py`); the bridge sends no
   signal of its own. The stop and the `/proc` view check read the command's
   untrimmed output (`exec_command(raw_stdout=True)`) and trust only one
   standalone verdict on its final line, so a verdict followed by a blank line
-  is unusable. When sending the launch command raises, only a durable (mesh)
-  launch is stopped; a CodeSpace or container launch raises without a stop,
-  unless the send was cancelled, since a cancelled send may already have
-  started the Host.
+  is unusable. When sending the launch command raises, a durable (mesh)
+  launch is always stopped. A CodeSpace or container launch skips the stop
+  only when its transport proves the command was never sent
+  (`CommandNotSentError`, raised when the SSH connection never opened);
+  any later failure, including lost output or a cancelled send, may follow
+  a started Host, so the verified stop runs and the reservation stays until
+  it confirms.
 
 ## Ordinary native startup admission receipts
 

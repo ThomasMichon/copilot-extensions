@@ -2,6 +2,8 @@
 
 Bridge-side only: :class:`~.spawner.CodeSpaceSpawner` raises these when a
 bundle preflight, support check or detached launch fails on the far side.
+Transports raise :class:`CommandNotSentError` when a command provably never
+left the bridge.
 """
 
 from __future__ import annotations
@@ -16,6 +18,15 @@ STAGE_TEXT = {
 #: Exit status of a launch that found an earlier launch's authority file
 #: (``build_remote_launch(..., replace_state=False)``); nothing was started.
 STATE_EXISTS_EXIT = 75
+
+
+class CommandNotSentError(ConnectionError):
+    """A transport failed before handing a command to ``ssh``: nothing was sent.
+
+    Raised only for a failure that provably precedes submission (the
+    transport could not connect); any failure after that point may have
+    started the command on the far side and is raised as it is.
+    """
 
 
 class RemoteLaunchStageError(RuntimeError):

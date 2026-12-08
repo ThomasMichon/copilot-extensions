@@ -57,15 +57,21 @@ and its commands, the stop, the ``-L`` forward) is frozen first
 (:func:`frozen_route`, ssh-manager's ``freeze_ssh_config``): the profile's
 ``ssh -G`` view is resolved once, checked and written to a private file, and
 every process on that route runs ``-F <that file>``, so the vetted options are
-the ones that run. That ``-F`` is the only one: it is derived from the
+the ones that run. For the control master and its commands that one
+resolution is also the one the destination and its pins are read from
+(:class:`PinnedProfileSource`); the pins and the no-forwarding options
+(:data:`NO_FORWARDING_OPTIONS`, which also turn off agent and X11 forwarding
+and local commands) are command-line ``-o`` options, which win over the file.
+That ``-F`` is the only one: it is derived from the
 profile's own resolution, never supplied by a caller. A route through a
 ``ProxyJump``, ``ProxyCommand`` or tunnel device, or a profile that adds a
 forward, is refused before any connection, and ssh-manager refuses any final
 command line on that route that adds a proxy, ``Match``, ``Include``, tunnel
-device or second ``-F``. The file lives in ssh-manager's fixed per-user store,
-whose every ancestor is checked. A Windows bridge is refused until that store
-is ACL-checked; a freeze that outlives its deadline is a
-:class:`SshTransportTimeout`, inconclusive like any other.
+device, backgrounding or second ``-F``. The file lives in ssh-manager's fixed
+per-user store, whose every ancestor is checked; the frozen config records
+that store, so later checks never re-read the home directory. A Windows
+bridge is refused until that store is ACL-checked; a freeze that outlives its
+deadline is a :class:`SshTransportTimeout`, inconclusive like any other.
 
 Pinned values are passed back to OpenSSH as ``-o`` options, which it may
 expand (``%`` tokens, and ``${VAR}`` references in newer releases), so a
@@ -111,10 +117,20 @@ _PROFILE_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 #: Characters OpenSSH may expand in a ``-o`` value (``%h``, ``${VAR}``).
 _EXPANDED = ("%", "$")
 _CASELESS_KEYS = frozenset({"hostname", "hostkeyalias"})
+#: ``-o`` options a forward or relay tunnel also forces: no agent or X11
+#: channel and no local command, whatever the profile says.
+NO_CHANNEL_OPTIONS = {
+    "ForwardAgent": "no",
+    "ForwardX11": "no",
+    "ForwardX11Trusted": "no",
+    "PermitLocalCommand": "no",
+}
 #: ``-o`` options for a connection that must carry no forwarding at all.
 #: OpenSSH applies ``ClearAllForwardings`` to command-line ``-L``/``-R`` too,
 #: so it is never set on a config that feeds a forward or relay supervisor.
-NO_FORWARDING_OPTIONS = {"ClearAllForwardings": "yes"}
+#: ``ClearAllForwardings`` leaves agent and X11 forwarding alone, so those are
+#: forced off as well (:data:`NO_CHANNEL_OPTIONS`).
+NO_FORWARDING_OPTIONS = {"ClearAllForwardings": "yes", **NO_CHANNEL_OPTIONS}
 #: Options ssh-manager decides for each connection. It places its own
 #: ``ControlPath``/``ControlMaster``/``ControlPersist`` *after* caller options,
 #: so a caller's spelling would win; none may come from a profile or record.
@@ -129,7 +145,7 @@ ADDITIVE_OPTIONS = frozenset({
 })
 #: Keywords :func:`pinned_config` decides (or deliberately leaves unset).
 PINNED_KEYWORDS = (
-    *(option for _key, option in _PIN_OPTIONS), "ClearAllForwardings", *CONTROL_OPTIONS,
+    *(option for _key, option in _PIN_OPTIONS), *NO_FORWARDING_OPTIONS, *CONTROL_OPTIONS,
 )
 _KEYWORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 
@@ -504,11 +520,14 @@ class PinnedProfileSource:
     It feeds only the transport's own ControlMaster and multiplexed commands,
     so its config also clears every forwarding the SSH profile would add
     (:data:`NO_FORWARDING_OPTIONS`): a profile ``LocalForward``,
-    ``RemoteForward`` or ``DynamicForward`` must not ride the control master.
-    The transport's exported config (:func:`pinned_config`), which the exact
-    ``-L`` forward freezes on its own, does not carry that option. The config
-    it returns is frozen (:func:`frozen_route`): the control master, its
-    multiplexed commands and its ``-O exit`` all run that one vetted view.
+    ``RemoteForward``, ``DynamicForward``, agent or X11 forwarding, or local
+    command must not ride the control master. The transport's exported
+    config (:func:`pinned_config`), which the exact ``-L`` forward freezes on
+    its own, does not carry those options. The config it returns is frozen
+    (:func:`frozen_route`) from the very ``ssh -G`` view its destination is
+    read from: the control master, its multiplexed commands and its
+    ``-O exit`` all run that one vetted view, two ``ssh -G`` runs in all (the
+    profile, and the stored copy's round trip).
 
     ``expected`` is the destination recorded at launch (``None`` while
     launching). ``require_expected`` marks a transport rebuilt from an endpoint:
@@ -600,27 +619,36 @@ class PinnedProfileSource:
                     "the mesh SSH profile no longer resolves to the recorded "
                     f"Session Host machine (changed: {', '.join(changed)})"
                 )
-        # A rebuilt transport's connections derive their pins from the one
-        # recorded destination (equal to the resolved one, see above).
+        # One resolution: the view just checked is the one stored (the stored
+        # copy must resolve back to it), and the pins come from it too. A
+        # rebuilt transport's connections derive their pins from the one
+        # recorded destination (equal to the resolved one, see above). The
+        # pins and the no-forwarding options are command-line ``-o`` options,
+        # which win over the stored file.
         pinned = pinned_config(
             config, self._expected if self._expected is not None else destination,
         )
-        frozen = frozen_route(replace(
-            pinned,
+        frozen = frozen_route(config, resolved=config.effective_config)
+        self.destination = destination
+        return replace(
+            frozen,
             extra_options=forced_options(
                 pinned.extra_options, NO_FORWARDING_OPTIONS, decided=CONTROL_OPTIONS,
             ),
-        ))
-        self.destination = destination
-        return frozen
+        )
 
 
-#: How long freezing a route may take, both of its ``ssh -G`` runs together.
+#: How long freezing a route may take, all of its ``ssh -G`` runs together.
 FREEZE_TIMEOUT = 15.0
 
 
-def frozen_route(config: SSHConfig) -> SSHConfig:
+def frozen_route(
+    config: SSHConfig, *, resolved: tuple[tuple[str, str], ...] | None = None,
+) -> SSHConfig:
     """``config`` frozen to one vetted ``ssh -G`` view (see the module docs).
+
+    ``resolved`` is that view when the caller already resolved exactly
+    ``config``'s command line; it is stored instead of resolving again.
 
     Raises a value-free, unchained :class:`SshDestinationError`: a Windows
     bridge, or a route through a proxy or tunnel device, is reported as
@@ -631,7 +659,7 @@ def frozen_route(config: SSHConfig) -> SSHConfig:
     """
     error: SshDestinationError
     try:
-        return freeze_ssh_config(config, timeout=FREEZE_TIMEOUT)
+        return freeze_ssh_config(config, timeout=FREEZE_TIMEOUT, resolved=resolved)
     except UnsupportedSSHPlatformError:
         error = SshDestinationError(
             "far-side Session Hosts over mesh SSH are unsupported on a Windows "
@@ -656,8 +684,9 @@ def pinned_config(config: SSHConfig, destination: Mapping[str, Any]) -> SSHConfi
 
     The pins replace every spelling of ``HostName``, ``Port``, ``User`` and
     ``HostKeyAlias`` in ``config.extra_options`` (see :func:`forced_options`);
-    ``ClearAllForwardings`` and the ssh-manager control options are dropped,
-    so the config can feed ``-L``/``-R`` supervisors. Its SSH target is the
+    the no-forwarding options (:data:`NO_FORWARDING_OPTIONS`) and the
+    ssh-manager control options are dropped, so the config can feed
+    ``-L``/``-R`` supervisors. Its SSH target is the
     alias alone: OpenSSH keeps the first value it obtains for an option, so
     the command-line ``-o User``/``-o Port`` pins win over the profile without
     composing ``user@alias`` or adding ``-l``/``-p``. A ``config`` that is not

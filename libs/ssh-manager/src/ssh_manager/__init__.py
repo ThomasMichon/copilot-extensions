@@ -39,7 +39,13 @@ from .carrier import (
     validate_hello,
 )
 from .config_sources import ConfigSource, SSHConfig, SSHProfileResolutionError, SSHProfileSource
-from .forward import LocalForward, build_forward_ssh_args, build_remote_exec_args, pick_free_local_port
+from .forward import (
+    LocalForward,
+    build_forward_ssh_args,
+    build_remote_exec_args,
+    pick_free_local_port,
+    prepare_exact_forward,
+)
 from .frozen_profile import (
     SSHProfileForwardingError,
     UnsupportedSSHPlatformError,
@@ -111,6 +117,7 @@ __all__ = [
     "locks_dir",
     "pick_free_local_port",
     "pid_alive",
+    "prepare_exact_forward",
     "read_envelope",
     "require_frozen_argv",
     "validate_hello",

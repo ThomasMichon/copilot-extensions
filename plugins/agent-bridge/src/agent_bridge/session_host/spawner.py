@@ -40,6 +40,7 @@ from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
 from .launch_stage import LAUNCH_STAGES as LAUNCH_STAGES
+from .launch_stage import CommandNotSentError as CommandNotSentError
 from .launch_stage import STAGE_TEXT as _STAGE_TEXT
 from .launch_stage import STATE_EXISTS_EXIT as STATE_EXISTS_EXIT
 from .launch_stage import RemoteLaunchStageError as RemoteLaunchStageError
@@ -411,7 +412,7 @@ class CodeSpaceSpawner:
         self, child_argv: list[str], *, cwd: str | None, env: dict[str, str] | None,
         session_id: str, preparation_relays: list[Any],
     ) -> SpawnedHost:
-        from ssh_manager import LocalForward
+        from ssh_manager import LocalForward, prepare_exact_forward
 
         from .. import __version__
         from agent_remote_driver.session_host import protocol as proto
@@ -485,6 +486,9 @@ class CodeSpaceSpawner:
             reverse += list(get_reverse() or [])
 
         config = self._transport.ssh_config()
+        # The exact tunnel's profile is frozen and vetted before anything is admitted.
+        tunnel = await prepare_exact_forward(config, redact_diagnostics=True) if (
+            self.redact_ssh_diagnostics) else config
         from ..relay_state import get_live_relay_port
         relays = relay_forwards_from_ssh_config(
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
@@ -519,11 +523,10 @@ class CodeSpaceSpawner:
         try:
             rc, out, err = await self._transport.run(launch, timeout=self._launch_timeout)
         except BaseException as exc:
-            # A failed send stops the far side only for a durably admitted
-            # launch: otherwise SSH failing before the command left would hold
-            # the target with nothing to inspect. A cancellation mid-send may
-            # have started the Host, so it is always stopped.
-            if durable or not isinstance(exc, Exception):
+            # Only a transport's proof that nothing was sent skips the stop (and
+            # only without durable admission); any other failure or a cancel may
+            # have started the Host after submission, so it keeps the claim.
+            if durable or not isinstance(exc, CommandNotSentError):
                 await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
             raise
         if rc == STATE_EXISTS_EXIT and not self.replace_launch_state:
@@ -555,11 +558,8 @@ class CodeSpaceSpawner:
 
         # Transport reverse-forwards (the credential relay) get dedicated supervisors so a
         # detached Host keeps a relay; a CodeSpace one never reconnects to a stopped box.
-        forward = (
-            LocalForward(config, remote_port, redact_diagnostics=True, exact_forwards=True)
-            if self.redact_ssh_diagnostics
-            else LocalForward(config, remote_port)
-        )
+        exact = self.redact_ssh_diagnostics
+        forward = LocalForward(tunnel, remote_port, redact_diagnostics=exact, exact_forwards=exact)
         try:
             local_port = await forward.establish()
         except BaseException as exc:

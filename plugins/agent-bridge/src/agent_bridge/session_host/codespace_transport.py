@@ -36,6 +36,8 @@ from urllib.parse import quote
 from agent_procutil import no_window_flags
 from ssh_manager import CodespaceConfigSource, ConnectionManager, SSHConfig
 
+from .launch_stage import CommandNotSentError
+
 if TYPE_CHECKING:
     from .spawner import CodeSpaceSpawner, SpawnedHost
 
@@ -76,10 +78,14 @@ class CodeSpaceTransport:
         return self._name
 
     async def _ensure(self) -> None:
+        """Connect once; a failure here sent nothing (:class:`CommandNotSentError`)."""
         if not self._connected:
-            if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
-                await asyncio.to_thread(self._read_state)
-            await self._manager.ensure_connected(self._name, self._source, [])
+            try:
+                if isinstance(self._source, CodespaceConfigSource) and self._source.gh_env is None:
+                    await asyncio.to_thread(self._read_state)
+                await self._manager.ensure_connected(self._name, self._source, [])
+            except Exception as exc:
+                raise CommandNotSentError(str(exc) or type(exc).__name__) from exc
             self._connected = True
 
     async def run(

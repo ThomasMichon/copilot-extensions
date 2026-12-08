@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 from agent_procutil import no_window_flags
 from ssh_manager import ConnectionManager, SSHConfig
 
+from .launch_stage import CommandNotSentError
+
 if TYPE_CHECKING:
     from .spawner import CodeSpaceSpawner
 
@@ -364,10 +366,14 @@ class ContainerTransport:
         self._container_id_prefix = match.group(1).lower() if match else None
 
     async def _ensure(self) -> None:
+        """Connect once; a failure here sent nothing (:class:`CommandNotSentError`)."""
         if not self._connected:
-            await self._manager.ensure_connected(
-                f"container:{self._name}", self._source, [],
-            )
+            try:
+                await self._manager.ensure_connected(
+                    f"container:{self._name}", self._source, [],
+                )
+            except Exception as exc:
+                raise CommandNotSentError(str(exc) or type(exc).__name__) from exc
             self._connected = True
 
     async def run(

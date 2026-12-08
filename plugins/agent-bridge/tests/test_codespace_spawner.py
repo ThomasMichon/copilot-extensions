@@ -1332,20 +1332,28 @@ async def test_codespace_spawner_launch_failure_raises(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("durable", [False, True])
-async def test_a_failed_send_stops_the_far_side_only_for_a_durable_launch(
-    monkeypatch: pytest.MonkeyPatch, durable: bool,
+@pytest.mark.parametrize(
+    ("error", "durable", "stops"),
+    [
+        (sp.CommandNotSentError("ssh: connect to host failed"), False, 0),
+        (sp.CommandNotSentError("ssh: connect to host failed"), True, 1),
+        (ConnectionError("ssh: connect to host failed"), False, 1),
+        (ConnectionError("ssh: connect to host failed"), True, 1),
+    ],
+)
+async def test_only_a_send_proven_unsent_skips_the_far_side_stop(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, durable: bool, stops: int,
 ) -> None:
-    """SSH failing to send the launch asks the far side to stop only when the
-    launch was durably admitted; a CodeSpace or container target is not held
-    cleanup-pending by a launch that may never have left the bridge."""
+    """A launch failure asks the far side to stop unless the transport proves
+    the command never left the bridge (and nothing was durably admitted): SSH
+    can start the detached Host and then fail collecting its output."""
     _patch_common(monkeypatch)
 
     class _SendFails(_FakeTransport):
         async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
             if "setsid nohup" in command:
                 self.runs.append(command)
-                raise ConnectionError("ssh: connect to host failed")
+                raise error
             return await super().run(command, timeout=timeout, raw_stdout=raw_stdout)
 
     class _Durable(sp.CodeSpaceSpawner):
@@ -1357,7 +1365,91 @@ async def test_a_failed_send_stops_the_far_side_only_for_a_durable_launch(
     with pytest.raises(ConnectionError, match="connect to host failed"):
         await spawner.spawn(["copilot"], session_id="s")
     assert any("setsid nohup" in command for command in t.runs)
-    assert len(t.stops) == int(durable)
+    assert len(t.stops) == stops
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_submission_keeps_the_target_when_the_stop_is_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The launch ran, then collecting its output failed: an unconfirmed stop
+    keeps the target cleanup-pending instead of freeing it for a second Host."""
+    _patch_common(monkeypatch)
+
+    class _StartedThenFails(_FakeTransport):
+        async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
+            if "setsid nohup" in command:
+                self.runs.append(command)
+                raise ConnectionError("ssh: connection reset while reading output")
+            if STOP_MARKER in command:
+                self.stops.append(_stop_arguments(command))
+                return (255, "", "")
+            return await super().run(command, timeout=timeout, raw_stdout=raw_stdout)
+
+    t = _StartedThenFails({"pid": 1, "child_pid": 2, "port": 1})
+    with pytest.raises(sp.RemoteSpawnCleanupPendingError) as caught:
+        await sp.CodeSpaceSpawner(t, ready_timeout=2).spawn(["copilot"], session_id="s")
+    assert isinstance(caught.value.__cause__, ConnectionError)
+    assert not isinstance(caught.value.__cause__, sp.CommandNotSentError)
+    assert len(t.stops) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_exact_tunnel_is_prepared_before_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With redacted diagnostics the exact tunnel's profile is frozen and vetted
+    before the launch is admitted; the forward runs that prepared config while
+    the endpoint keeps the unfrozen one."""
+    _patch_common(monkeypatch)
+    import ssh_manager
+
+    order: list[str] = []
+    prepared: list[SSHConfig] = []
+
+    async def prepare(config: SSHConfig, **kwargs: Any) -> SSHConfig:
+        order.append("prepare")
+        assert kwargs == {"redact_diagnostics": True}
+        prepared.append(replace(config, config_file="prepared.conf"))
+        return prepared[0]
+
+    class _Admitting(sp.CodeSpaceSpawner):
+        redact_ssh_diagnostics = True
+
+        async def _admit_launch(self, session_id: str, nonce: str) -> bool:
+            order.append("admit")
+            return False
+
+    monkeypatch.setattr(ssh_manager, "prepare_exact_forward", prepare)
+    t = _FakeTransport({"pid": 1, "child_pid": 2, "port": 51000})
+    host = await _Admitting(t, ready_timeout=5).spawn(["copilot"], session_id="s")
+    assert order == ["prepare", "admit"]
+    assert _FakeForward.instances[-1].config is prepared[0]
+    assert host.endpoint["ssh"]["config_file"] == t.ssh_config().config_file
+
+
+@pytest.mark.asyncio
+async def test_a_refused_tunnel_profile_admits_and_launches_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_common(monkeypatch)
+    import ssh_manager
+
+    async def refuse(config: SSHConfig, **_: Any) -> SSHConfig:
+        raise ConnectionError("the ssh configuration adds forwarding")
+
+    class _Admitting(sp.CodeSpaceSpawner):
+        redact_ssh_diagnostics = True
+
+        async def _admit_launch(self, session_id: str, nonce: str) -> bool:
+            raise AssertionError("admitted a launch whose tunnel was refused")
+
+    monkeypatch.setattr(ssh_manager, "prepare_exact_forward", refuse)
+    t = _FakeTransport({"pid": 1, "child_pid": 2, "port": 51000})
+    with pytest.raises(ConnectionError, match="adds forwarding"):
+        await _Admitting(t, ready_timeout=5).spawn(["copilot"], session_id="s")
+    assert not any("setsid nohup" in command for command in t.runs)
+    assert not t.stops
 
 
 # -- endpoint descriptor codec (reattach without a live Spawner) ----------

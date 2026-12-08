@@ -19,8 +19,10 @@ from typing import Any
 
 import pytest
 
-from ssh_manager import LocalForward
+from ssh_manager import LocalForward, prepare_exact_forward
+import ssh_manager.config_sources as config_sources
 from ssh_manager.config_sources import SSHConfig
+import ssh_manager.forward as forward_module
 from ssh_manager.forward import forwards_only_one_local
 import ssh_manager.frozen_profile as frozen_profile
 from ssh_manager.redaction import RedactedSSHConnectionError
@@ -79,6 +81,131 @@ async def test_a_plain_profile_spawns_the_forward(
 
     assert await forward.establish() == 49999
     assert len(spawns.calls) == 1
+
+
+_CHANNELS = {
+    "forwardagent": "ForwardAgent", "forwardx11": "ForwardX11",
+    "forwardx11trusted": "ForwardX11Trusted", "permitlocalcommand": "PermitLocalCommand",
+}
+
+
+@pytest.mark.asyncio
+async def test_agent_x11_and_local_commands_are_forced_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4837667807: a profile or caller that turns on agent or X11 forwarding or
+    a local command does not reach the forward, on its command line or in the
+    frozen file it runs."""
+    profile = "".join(f"  {name} yes\n" for name in _CHANNELS.values())
+    forward, spawns = _forward(
+        tmp_path, profile + "  LocalCommand true\n", monkeypatch,
+        extra_options={"forwardagent": "yes", "FORWARDX11": "yes"},
+    )
+
+    assert await forward.establish() == 49999
+
+    argv = [str(arg) for arg in spawns.calls[0]]
+    options = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-o"]
+    stored = Path(argv[argv.index("-F") + 1]).read_text(encoding="utf-8").splitlines()
+    for key, name in _CHANNELS.items():
+        assert [o for o in options if o.casefold().startswith(f"{key}=")] == [f"{name}=no"]
+        assert f"{key} no" in stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", [
+    {"forkafterauthentication": "yes"},
+    {"controlpersist": "600"},
+    {"controlmaster": "auto"},
+    {"controlpath": "/run/shared"},
+    {"forwardagent": "yes"},
+    {"permitlocalcommand": "yes"},
+], ids=["fork", "persist", "master", "shared-path", "agent", "local-command"])
+@pytest.mark.parametrize("redact", [False, True], ids=["plain", "redacted"])
+async def test_a_resolved_view_that_backgrounds_or_shares_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, view: dict[str, str], redact: bool,
+) -> None:
+    """4837667942: whatever ``ssh -G`` reports for the command line it would
+    run, a forward that forks, persists, shares a master or opens another
+    channel never spawns."""
+    forward, spawns = _forward(tmp_path, "", monkeypatch, redact_diagnostics=redact)
+    real = config_sources.resolve_effective_config
+
+    def resolve(*args: Any, **kwargs: Any) -> tuple[tuple[str, str], ...]:
+        resolved = dict(real(*args, **kwargs))
+        return tuple({**resolved, **view}.items())
+
+    monkeypatch.setattr(forward_module, "resolve_effective_config", resolve)
+
+    with pytest.raises(ConnectionError) as caught:
+        await forward.establish()
+
+    assert spawns.calls == []
+    assert "share or background" in str(caught.value)
+    assert isinstance(caught.value, RedactedSSHConnectionError) is redact
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_a_profile_that_forks_after_authentication_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenSSH itself will not resolve a fork without a command, so freezing
+    fails first; either way nothing is spawned."""
+    forward, spawns = _forward(tmp_path, "  ForkAfterAuthentication yes\n", monkeypatch)
+
+    with pytest.raises(ConnectionError):
+        await forward.establish()
+
+    assert spawns.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_prepared_profile_is_vetted_without_a_spawn_and_reused_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4837668046: the profile is frozen and vetted before the remote port is
+    known; the forward to the real port then runs that same file."""
+    forward, spawns = _forward(tmp_path, "", monkeypatch)
+    freezes: list[SSHConfig] = []
+    real = frozen_profile.freeze_ssh_config
+
+    def freeze(config: SSHConfig, **kwargs: Any) -> SSHConfig:
+        freezes.append(config)
+        return real(config, **kwargs)
+
+    monkeypatch.setattr(forward_module, "freeze_ssh_config", freeze)
+    prepared = await prepare_exact_forward(forward._config)
+
+    assert spawns.calls == [] and len(freezes) == 1
+    assert frozen_profile.is_frozen_config(prepared)
+    later = LocalForward(prepared, 51000, local_port=49999, exact_forwards=True)
+    assert await later.establish() == 49999
+    argv = [str(arg) for arg in spawns.calls[0]]
+    assert argv[argv.index("-F") + 1] == prepared.config_file
+    assert len(freezes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redact", [False, True], ids=["plain", "redacted"])
+async def test_preparing_a_forwarding_profile_refuses_without_a_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, redact: bool,
+) -> None:
+    forward, spawns = _forward(tmp_path, "  RemoteForward 5555 127.0.0.1:6666\n", monkeypatch)
+
+    with pytest.raises(ConnectionError) as caught:
+        await prepare_exact_forward(forward._config, redact_diagnostics=redact)
+
+    assert spawns.calls == []
+    assert "beyond the requested local forward" in str(caught.value)
+    assert isinstance(caught.value, RedactedSSHConnectionError) is redact
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_only_an_exact_forward_is_prepared() -> None:
+    with pytest.raises(ValueError):
+        await LocalForward(SSHConfig(host_alias="peer"), 51000).prepare()
 
 
 @pytest.mark.asyncio
