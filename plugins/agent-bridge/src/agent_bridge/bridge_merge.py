@@ -60,7 +60,11 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     merged = dict(primary)
     workspaces = {row["worktree_id"] for row in ordered if row.get("worktree_id")}
     if not merged.get("worktree_id") and len(workspaces) == 1:
-        workspace = next(row for row in ordered if row.get("worktree_id"))
+        # Managed-only projections infer "worktree"; the worktree source is authoritative.
+        workspace = max(
+            (row for row in ordered if row.get("worktree_id")),
+            key=lambda row: "worktrees" in (row.get("sources") or []),
+        )
         merged["worktree_id"] = workspace["worktree_id"]
         if workspace.get("location_kind"):
             merged["location_kind"] = workspace["location_kind"]
@@ -68,10 +72,14 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     managed = [
         row for row in ordered
         if native and not conflict and row.get("session_id") == native
-        and row.get("managed_session_id") and row.get("hosting") not in (None, "unknown")
+        and (row.get("managed_session_id") or row.get("retained_managed_session_id"))
+        and row.get("hosting") not in (None, "unknown")
     ]
     if managed:
-        execution = max(managed, key=lambda row: row.get("live") is True)
+        execution = max(
+            managed,
+            key=lambda row: (bool(row.get("managed_session_id")), row.get("live") is True),
+        )
         for field in ("hosting", "transport", "transport_host"):
             if field in execution:
                 merged[field] = execution[field]

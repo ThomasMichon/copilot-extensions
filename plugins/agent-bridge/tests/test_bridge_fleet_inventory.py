@@ -212,6 +212,54 @@ async def test_mixed_worktree_evidence_reconciles_by_native_identity(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retained", [False, True])
+async def test_workspace_owner_and_retained_managed_evidence_fill_registration_metadata(
+    retained: bool,
+) -> None:
+    async def remote(host: str) -> dict[str, Any]:
+        kind = {"a-managed": "managed", "m-registration": "live", "z-owner": "worktrees"}[host]
+        value = report("execution-host", kind)
+        row = value["bridges"][0]
+        if host == "m-registration":
+            row.update(
+                handle="native-execution-host", worktree_id=None,
+                registered_session_id="native-execution-host",
+                location_kind="anchor", hosting="cli", transport="unknown",
+            )
+        elif host == "a-managed":
+            # Managed-only projection infers a worktree even for an anchor.
+            row.update(location_kind="worktree", hosting="acp", transport="ssh",
+                       transport_host="execution-host")
+            if retained:
+                row.update(retained_managed_session_id="managed-a", live=False,
+                           status="dormant")
+            else:
+                row["managed_session_id"] = "managed-a"
+        else:
+            row.update(location_kind="anchor", hosting="unknown", transport="unknown")
+        return value
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=SimpleNamespace(_local_machine=None),
+                remote_operations=SimpleNamespace(bridge_inventory=remote),
+            )
+        )
+    )
+    hosts = ["a-managed", "m-registration", "z-owner"]
+    for selected in (hosts, list(reversed(hosts))):
+        result = await fleet_inventory(request, selected)
+        (row,) = result["bridges"]
+        assert row["route"]["host"] == "m-registration"
+        assert row["worktree_id"] == "same-worktree"
+        assert row["location_kind"] == "anchor"
+        assert (row["hosting"], row["transport"], row["transport_host"]) == (
+            "acp", "ssh", "execution-host",
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope_key", ["machine", "project", "namespace", "directory", "worktree_id"])
 async def test_native_alias_does_not_override_conflicting_scope(scope_key: str) -> None:
     from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
