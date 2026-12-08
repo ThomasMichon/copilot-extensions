@@ -27,7 +27,10 @@ def _uv(area: Path) -> tuple[Path, Path, Path]:
         "if args[:2]==['python','list'] and 'FIXTURE_UV_LIST' in os.environ:\n"
         "    listing=json.loads(os.environ['FIXTURE_UV_LIST'])\n"
         "    installed=os.environ.get('FIXTURE_INSTALLED_PATCHES','').split(',')\n"
-        "    if '--only-installed' in args: listing=[e for e in listing if e['version'] in installed]\n"
+        "    refused=os.environ.get('FIXTURE_INSTALLED_REFUSAL','') if '--only-installed' in args else ''\n"
+        "    if refused: sys.stderr.write('warning: untrusted mount point. (os error 448)\\n')\n"
+        "    if refused=='exit': sys.exit(2)\n"
+        "    if '--only-installed' in args: listing=[] if refused else [e for e in listing if e['version'] in installed]\n"
         "    sys.stderr.write('warning: fixture diagnostic\\n'); print(json.dumps(listing)); sys.exit(0)\n"
         "if args[:2]==['python','find'] and 'FIXTURE_INSTALLED_PATCHES' in os.environ:\n"
         "    sys.exit(0 if args[-1] in os.environ['FIXTURE_INSTALLED_PATCHES'].split(',') else 2)\n"
@@ -75,6 +78,8 @@ def _assert_construction(result: subprocess.CompletedProcess[str], trace: Path, 
     assert construction[0][construction[0].index("--python") + 1] == "3.11"
     probes = [
         ["python", "list", "3.11", "--managed-python", "--only-installed", "--all-versions",
+         "--output-format", "json"],
+        ["python", "list", "3.11", "--managed-python", "--only-downloads", "--all-versions",
          "--output-format", "json"],
         ["python", "find", "--managed-python", "--no-project", "--system", "--no-python-downloads", "3.11"],
     ]

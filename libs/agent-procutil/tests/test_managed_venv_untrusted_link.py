@@ -44,6 +44,8 @@ if (-not $accepted) {{ exit 1 }}
     assert not any(call[:2] == ["python", "dir"] for call in calls)
     assert ["python", "list", "3.11", "--managed-python", "--only-installed", "--all-versions",
             "--output-format", "json"] in calls
+    # Clean installed discovery is authoritative: the download metadata is never consulted.
+    assert not any("--only-downloads" in call for call in calls)
     # Spawn count: a cold host runs no patch lookup; a warm host validates only the highest installed patch.
     finds = [call for call in calls if call[:2] == ["python", "find"] and call[-1].startswith("3.11.")]
     assert len(finds) == (1 if installed else 0), calls
@@ -54,6 +56,35 @@ if (-not $accepted) {{ exit 1 }}
     else:
         assert result.returncode == 1, result.stdout + result.stderr
         assert requested == ["3.11"]
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("refusal", ["exit", "warning"])
+def test_powershell_constructor_falls_back_to_download_metadata_when_installed_discovery_is_refused(
+    tmp_path: Path, host: str, refusal: str,
+) -> None:
+    # RedirectionGuard on the minor-version junction can fail installed discovery or hide its
+    # patches behind an os error 448 warning; the bundled download metadata still finds them.
+    engine = _materialized_engine(tmp_path)
+    uv, trace, slot = _uv(tmp_path)
+    listing = [_entry("3.11.20"), _entry("3.11.18"), _entry("3.11.7")]
+    result = _powershell(host, tmp_path, f"""
+. {_quote(engine / 'installer-engine.ps1')}
+$env:OS='Windows_NT'
+function Get-InstallerManagedSignedBasePython {{ return $null }}
+function Write-Warn {{ param($Message) }}
+$accepted=New-SignedVenv -VenvDir {_quote(slot)} -VenvPython {_quote(slot / 'Scripts/python.exe')} `
+    -PythonVersion '3.11' -UvCommand {_quote(uv)} -WithoutPip
+if (-not $accepted) {{ exit 1 }}
+""", {**_environment(trace, slot, "untrusted"), "FIXTURE_UV_LIST": json.dumps(listing),
+      "FIXTURE_INSTALLED_PATCHES": "3.11.7,3.11.18", "FIXTURE_INSTALLED_REFUSAL": refusal})
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert not any(call[:2] == ["python", "dir"] for call in calls)
+    assert ["python", "list", "3.11", "--managed-python", "--only-downloads", "--all-versions",
+            "--output-format", "json"] in calls
+    assert [call[-1] for call in calls if call[:2] == ["python", "find"]] == ["3.11.20", "3.11.18"]
+    assert [call[call.index("--python") + 1] for call in calls if call[0] == "venv"] == ["3.11.18"]
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])

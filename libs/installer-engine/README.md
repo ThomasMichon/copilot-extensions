@@ -74,7 +74,10 @@ Windows RedirectionGuard rejects (`os error 448`, for example on Microsoft Dev
 Box or in SSH logon sessions). It lists installed patches with
 `uv python list X.Y --managed-python --only-installed --all-versions` and
 confirms the highest with `uv python find X.Y.Z --managed-python`, neither of
-which reads UV's on-disk layout or the refused link. When no patch is installed
+which reads UV's on-disk layout. Installed listing still probes the refused
+link, so only when it fails or reports an untrusted mount point does the
+constructor list UV's bundled `--only-downloads` metadata, which touches no
+link, and confirm those patches the same way. When no patch is installed
 yet, the list is empty, no lookup runs, the request stays `X.Y` and UV acquires
 it. Reused environments skip patch-version resolution. It
 still requires UV-managed selection and never falls back to another minor.
