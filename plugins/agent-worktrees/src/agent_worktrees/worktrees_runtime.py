@@ -388,6 +388,26 @@ class WorktreesRuntime:
                     stack.append(parent)
         return affected
 
+    def _resolve_project(self, path: str | None) -> str | None:
+        resolver = self._project_resolver
+        if path is None or resolver is None:
+            return None
+        try:
+            candidate = resolver(path)
+        except Exception:
+            return None
+        return candidate if isinstance(candidate, str) and candidate else None
+
+    def _bump_epochs_locked(self, project: str | None) -> set[str]:
+        """Bump the project's (and dependents') epochs, or the global epoch when unknown."""
+        if project is None:
+            self._publication_epoch += 1
+            return set()
+        affected = self._affected_projects_locked(project)
+        for name in affected:
+            self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+        return affected
+
     def _native_write_project(self, payload: _Document) -> str | None:
         verb = payload.get("verb") if isinstance(payload, dict) else None
         if not isinstance(verb, str) or not verb:
@@ -702,11 +722,7 @@ class WorktreesRuntime:
 
     def invalidate_publication(self, project: str | None = None) -> None:
         with self._lock:
-            if isinstance(project, str) and project:
-                for name in self._affected_projects_locked(project):
-                    self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
-            else:
-                self._publication_epoch += 1
+            self._bump_epochs_locked(project if isinstance(project, str) and project else None)
 
     def invalidate_targets(
         self, targets: Iterable[str] | None, *, fallback_cwd: str | None = None,
@@ -718,17 +734,13 @@ class WorktreesRuntime:
         paths = [str(p) for p in targets if p]
         if fallback_cwd:
             paths.append(str(fallback_cwd))
-        resolver = self._project_resolver
-        if not paths or resolver is None:
+        if not paths or self._project_resolver is None:
             self.invalidate_publication()
             return
         projects: set[str] = set()
         for path in paths:
-            try:
-                resolved = resolver(path)
-            except Exception:
-                resolved = None
-            if not isinstance(resolved, str) or not resolved:
+            resolved = self._resolve_project(path)
+            if resolved is None:
                 self.invalidate_publication()
                 return
             projects.add(resolved)
@@ -743,6 +755,7 @@ class WorktreesRuntime:
 
         scope = _RefreshScope(path, threading.get_ident())
         token = self._refresh_scope.set(scope)
+        project = self._resolve_project(path)  # scope invalidation to the record's project
 
         def saved(saved_path: Path, record: WorktreeRecord) -> None:
             if record.worktree_path != path:
@@ -751,7 +764,7 @@ class WorktreesRuntime:
                 if saved_path == record_path and threading.get_ident() == scope.thread_id:
                     scope.own_save = True
                 else:
-                    self._publication_epoch += 1
+                    self._bump_epochs_locked(project)
 
         def incorporated() -> None:
             with self._lock:
@@ -770,7 +783,7 @@ class WorktreesRuntime:
             self._refresh_scope.reset(token)
             with self._lock:
                 if scope.changed and not scope.verified:
-                    self._publication_epoch += 1
+                    self._bump_epochs_locked(project)
 
     @contextmanager
     def publication_current(
@@ -896,15 +909,7 @@ class WorktreesRuntime:
         project this resident publishes".
         """
         key = None if path is None else str(path)
-        resolver = self._project_resolver
-        resolved_project: str | None = None
-        if key is not None and resolver is not None:
-            try:
-                candidate = resolver(key)
-                if isinstance(candidate, str) and candidate:
-                    resolved_project = candidate
-            except Exception:
-                resolved_project = None
+        resolved_project = self._resolve_project(key)
         with self._lock:
             if not self._admitting:
                 return
@@ -916,13 +921,9 @@ class WorktreesRuntime:
             ):
                 scope.own_save = False
                 scope.changed = True
-            elif resolved_project is not None:
-                affected = self._affected_projects_locked(resolved_project)
-                for name in affected:
-                    self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
-                self._changed_projects.update(affected - {resolved_project})
             else:
-                self._publication_epoch += 1
+                affected = self._bump_epochs_locked(resolved_project)
+                self._changed_projects.update(affected - {resolved_project})
             # Only a new distinct path past capacity overflows; duplicates are no-ops.
             if key is None or (
                 key not in self._changed_paths
