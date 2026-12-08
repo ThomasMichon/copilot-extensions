@@ -84,6 +84,75 @@ case "$PWD/" in
         ;;
 esac
 
+_app_route=""
+_app_cr=""
+# Builtin reads keep frequent launches free of helper processes. A marker is one
+# token line ending in LF, CRLF or EOF. Shell reads cannot observe NUL bytes;
+# only a line ending outside the token alphabet spends a subshell to spell CR.
+_app_read() {
+    _app_line=""
+    _app_lf=""
+    _app_more=""
+    {
+        if IFS= read -r _app_line; then _app_lf=1; fi
+        if IFS= read -r _app_more || [ -n "$_app_more" ]; then _app_lf=""; _app_line="?"; fi
+    } 2>/dev/null < "$1" || :
+    case "$_app_line" in
+        *[!0-9A-Za-z._+-])
+            if [ -n "$_app_lf" ]; then
+                [ -n "$_app_cr" ] || _app_cr="$(printf '\r')"
+                _app_line="${_app_line%"$_app_cr"}"
+            fi
+            ;;
+    esac
+    case "$_app_line" in
+        *[!0-9A-Za-z._+-]*) _app_line="" ;;
+    esac
+}
+_app_home="${HOME:-}"
+_app_home="${_app_home%/}"
+_app_agent_home="${AGENT_HOME:-}"
+_app_agent_home="${_app_agent_home%/}"
+_app_suite="$_app_home/.copilot-extensions"
+_app_root="$_app_suite/apps/agent-pull-requests"
+_app_root_env="${AGENT_PULL_REQUESTS_HOME:-}"
+_app_root_env="${_app_root_env%/}"
+_app_selector="$_app_suite/install-footprint"
+if [ -n "$_app_home" ] && [ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ] \
+    && { [ -z "$_app_agent_home" ] || [ "$_app_agent_home" = "$_app_home" ]; } \
+    && { [ -z "$_app_root_env" ] || [ "$_app_root_env" = "$_app_root" ]; } \
+    && [ -d "$_app_suite" ] && [ ! -L "$_app_suite" ] \
+    && [ -f "$_app_selector" ] && [ ! -L "$_app_selector" ] \
+    && [ ! -e "$_app_suite/marketplaces" ] && [ ! -L "$_app_suite/marketplaces" ] \
+    && _app_read "$_app_selector" && [ "$_app_line" = new ]; then
+    _app_read "$_app_root/current-version"
+    _app_version="$_app_line"
+    case "$_app_version" in
+        ""|[!0-9]*|*[!0-9A-Za-z._+-]*) ;;
+        *)
+            _app_candidate="$_app_root/versions/$_app_version/$_command.sh"
+            case "$_payload_root/" in
+                "$_app_suite/apps/"*) ;;
+                *)
+                    if [ -f "$_app_candidate" ] && [ -x "$_app_candidate" ]; then
+                        _app_route="$_app_candidate"
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+fi
+if [ -n "$_app_route" ]; then
+    if [ -n "${COPILOT_EXTENSIONS_BOOT_TRACE:-}" ]; then
+        printf '::boot-trace:: plugin=%s phase=app-route t=%s path=%s\n' \
+            "$_plugin" "$(_boot_trace_ms)" "$_app_route" >&2
+    fi
+    unset AGENT_PULL_REQUESTS_PAYLOAD_ROOT
+    AGENT_PULL_REQUESTS_HOME="$_app_root"
+    export AGENT_PULL_REQUESTS_HOME
+    exec "$_app_route" "$@"
+fi
+
 export COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN="$_plugin"
 export COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS="$_boot_trace_shim_start_ms"
 _boot_trace dispatch

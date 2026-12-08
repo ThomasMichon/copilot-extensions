@@ -99,6 +99,74 @@ if ($_nativeInPayload -and -not $_logicalInPayload -and
     [IO.Directory]::SetCurrentDirectory($_outside)
 }
 
+$_appRoute = ''
+try {
+    $_appTrim = [char[]]@('\', '/')
+    $_appHome = [string]$(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME })
+    $_appHome = $_appHome.TrimEnd($_appTrim)
+    $_appAgentHome = ([string]$env:AGENT_HOME).TrimEnd($_appTrim)
+    if ($_appHome -and -not $env:COPILOT_EXTENSIONS_CONTEXT -and (
+        -not $_appAgentHome -or
+        [StringComparer]::OrdinalIgnoreCase.Equals($_appAgentHome, $_appHome)
+    )) {
+        $_appSuite = Join-Path $_appHome '.copilot-extensions'
+        $_appApps = Join-Path $_appSuite 'apps'
+        $_appRoot = Join-Path $_appApps 'agent-containers'
+        $_appRootEnv = ([string]$env:AGENT_CONTAINERS_HOME).TrimEnd($_appTrim)
+        $_appSuiteInfo = [IO.DirectoryInfo]::new($_appSuite)
+        $_appSelectorInfo = [IO.FileInfo]::new((Join-Path $_appSuite 'install-footprint'))
+        $_appMarketplaces = [IO.DirectoryInfo]::new((Join-Path $_appSuite 'marketplaces'))
+        if (
+            (-not $_appRootEnv -or
+                [StringComparer]::OrdinalIgnoreCase.Equals($_appRootEnv, $_appRoot)) -and
+            $_appSuiteInfo.Exists -and
+            -not ($_appSuiteInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $_appSelectorInfo.Exists -and
+            -not ($_appSelectorInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $_appSelectorInfo.Length -le 5 -and
+            ([int]($_appMarketplaces.Attributes)) -eq -1
+        ) {
+            $_appSelector = [Text.Encoding]::ASCII.GetString(
+                [IO.File]::ReadAllBytes($_appSelectorInfo.FullName)
+            )
+            if ($_appSelector -ceq 'new' -or $_appSelector -ceq "new`n" -or
+                $_appSelector -ceq "new`r`n") {
+                $_appVersion = [IO.File]::ReadAllText(
+                    (Join-Path $_appRoot 'current-version')
+                ).Trim()
+                if ($_appVersion -cmatch '^[0-9][0-9A-Za-z._+-]*$') {
+                    $_appCandidate = Join-Path (Join-Path (Join-Path $_appRoot 'versions') $_appVersion) ($_command + '.ps1')
+                    $_appPayload = $_payloadRoot.TrimEnd($_appTrim) + [IO.Path]::DirectorySeparatorChar
+                    $_appPrefix = $_appApps + [IO.Path]::DirectorySeparatorChar
+                    if ([IO.File]::Exists($_appCandidate) -and
+                        -not $_appPayload.StartsWith($_appPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $_appRoute = $_appCandidate
+                    }
+                }
+            }
+        }
+    }
+} catch {
+    $_appRoute = ''
+}
+if ($_appRoute) {
+    if ($env:COPILOT_EXTENSIONS_BOOT_TRACE) {
+        [Console]::Error.WriteLine(
+            "::boot-trace:: plugin=$_plugin phase=app-route t=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) path=$_appRoute"
+        )
+    }
+    Remove-Item Env:AGENT_CONTAINERS_PAYLOAD_ROOT -ErrorAction SilentlyContinue
+    $ErrorActionPreference = 'Continue'
+    $_appPriorRoot = $env:AGENT_CONTAINERS_HOME
+    $env:AGENT_CONTAINERS_HOME = $_appRoot
+    try {
+        & $_appRoute @args
+    } finally {
+        $env:AGENT_CONTAINERS_HOME = $_appPriorRoot
+    }
+    exit $LASTEXITCODE
+}
+
 $env:COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN = $_plugin
 $env:COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS = $_bootTraceShimStartMs
 Write-BootTrace 'dispatch' | Out-Null

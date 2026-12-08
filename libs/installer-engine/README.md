@@ -66,13 +66,20 @@ reuse behavior. This does not qualify managed Python on policy-enforcing hosts
 or migrate the installers' earlier activation and bootstrap readers.
 The legacy `Get-SignedBasePython` discovery API remains unchanged for
 unmigrated consumers; these constructors use the separate managed owner instead.
-On Windows, when UV refuses a bare `X.Y` request because Windows
-RedirectionGuard rejects its minor-version link (`os error 448`, for example
-on Microsoft Dev Box), the PowerShell constructor retries once with the
-highest exact `X.Y.Z` managed interpreter that UV itself reports: it lists
-candidate patches with `uv python list X.Y --managed-python --all-versions`
-and confirms each with `uv python find X.Y.Z --managed-python`, neither of
-which reads UV's on-disk layout or the refused link. It
+On Windows, before creating a new environment from a bare `X.Y` request, the
+PowerShell constructor resolves it to the highest installed exact `X.Y.Z`
+managed interpreter that UV itself reports and uses that patch for both the
+signed-copy lookup and `uv venv`. This avoids UV's minor-version link, which
+Windows RedirectionGuard rejects (`os error 448`, for example on Microsoft Dev
+Box or in SSH logon sessions). It lists installed patches with
+`uv python list X.Y --managed-python --only-installed --all-versions` and
+confirms the highest with `uv python find X.Y.Z --managed-python`, neither of
+which reads UV's on-disk layout. Installed listing still probes the refused
+link, so only when it fails or reports an untrusted mount point does the
+constructor list UV's bundled `--only-downloads` metadata, which touches no
+link, and confirm those patches the same way. When no patch is installed
+yet, the list is empty, no lookup runs, the request stays `X.Y` and UV acquires
+it. Reused environments skip patch-version resolution. It
 still requires UV-managed selection and never falls back to another minor.
 
 The shell-native `resolve_uv_runtime_python` adapter selects an already-resolved

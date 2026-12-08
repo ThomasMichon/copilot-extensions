@@ -269,8 +269,17 @@ function Invoke-SelectedResidentToolHook {
 
 function Invoke-PostToolHook {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw)
-    # The extension's resident hook owns this event outside prepared contexts.
-    if ($env:AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION -ceq 'resident' -and -not $env:COPILOT_EXTENSIONS_CONTEXT) { return }
+    # Outside prepared contexts the extension's resident hook owns this event while
+    # it proves it is serving this session; otherwise this entry delivers it.
+    if ($env:AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION -ceq 'resident' -and -not $env:COPILOT_EXTENSIONS_CONTEXT) {
+        $handover = [IO.Path]::Combine($PSScriptRoot, 'resident-handover.ps1')
+        if ([IO.File]::Exists($handover)) {
+            try {
+                . $handover
+                if (Test-ResidentHandover -Kind post -Raw $Raw) { return }
+            } catch {}
+        }
+    }
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $OutputEncoding = $utf8
     [Console]::OutputEncoding = $utf8
