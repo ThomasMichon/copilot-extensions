@@ -144,6 +144,29 @@ def test_new_decision_omits_model_fields_on_default_slot() -> None:
     assert "copilot_args" not in dec["options"]
 
 
+def test_manager_new_worktree_dispatch_retains_selected_model_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import __main__ as manager, picker_app
+
+    calls: list[picker_app.LaunchRequest] = []
+
+    def launch(request: picker_app.LaunchRequest) -> int:
+        calls.append(request)
+        return 0
+
+    monkeypatch.setattr(manager, "_run_launch", launch)
+    assert manager._run_production_picker("demo", initial_decision={
+        "action": "new", "project": "demo", "is_local": True,
+        "options": {
+            "model_slot": "fixture-slot", "copilot_args": ["--model", "example-model"],
+        },
+    }) == 0
+    assert len(calls) == 1
+    assert calls[0].model_slot == "fixture-slot"
+    assert calls[0].copilot_args == ("--model", "example-model")
+
+
 def test_resolve_launch_plan_forwards_model_slot_to_engine(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

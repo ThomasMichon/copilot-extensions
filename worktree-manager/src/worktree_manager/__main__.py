@@ -1312,7 +1312,7 @@ def _execute_launch(req: LaunchRequest) -> int:
 
     use_ahp = bool(getattr(req, "ahp", False))
     script = (
-        cast(Callable[[], Path | None], _relocated_launch_script)()
+        _relocated_launch_script()
         if getattr(req, "machine", None) is None and not use_ahp else None
     )
     backend_checked = script is not None
