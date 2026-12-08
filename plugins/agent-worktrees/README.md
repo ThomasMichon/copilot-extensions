@@ -1443,7 +1443,9 @@ not activate it.
 then return before policy work. The host and all extension/command children must
 inherit the same launch-time value. Setting only
 `AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON` does not register a second hook.
-Resident mode also needs that interpreter; unavailable policy construction returns
+Resident mode uses the owning installation's current or last-known-good slot
+interpreter unless that variable names one explicitly; unavailable policy
+construction returns
 bounded recovery context without a fabricated permission decision, not a second
 command-policy evaluation. Confirmed protected violations retain their deny/ask
 outcomes. No live settings are changed and automatic hot handback is not provided. Keep command mode until

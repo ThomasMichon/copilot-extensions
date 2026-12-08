@@ -52,8 +52,18 @@ stricter owner gate; a charter entry alone is not consent.
 
 - Installed target-owned adapters and unsupported/missing capabilities:
   `<release, installation, machine-state, transport, secrets, session owners>`.
-- Per-machine maintenance issue locator: `<provider, explicit control repo,
-  canonical machine, exact maintenance and machine predicates, claim owner>`.
+- Knowledge-repo maintenance-issue sweep:
+  - State-root eligibility: `<non-stateless harness or paired/bound knowledge
+    repo resolved via state-root; skip if unbound stateless>`.
+  - Maintenance-issue locator: `<provider, explicit knowledge/control repo,
+    canonical current machine, exact maintenance/infrastructure predicates for
+    both the current machine and the machine fleet in general, claim owner>`.
+  - Sweep handling: `<drain queued local tasks via
+    performing-machine-maintenance; diagnose current-machine and fleet-wide
+    infrastructure/connectivity bugs read-only; keep findings in the private
+    report/charter under read-only default and require a recorded tracker-write
+    grant before commenting, closing or publishing escalations; preserve all
+    confirmation gates and active claims>`.
 - Rollout concurrency: `<one environment at a time unless bounded otherwise>`.
 - Regular dependency-update cadence (core duty): `<full repository update
   command, e.g. <repo> update --auto for unattended runs and retries;
@@ -94,6 +104,9 @@ Keep a bounded row or linked record per environment:
   supported repair or blocker report; original-operation and consumer retest>`.
 - Unreachable-target declarative state and deduplicated maintenance issues:
   `<owner references, residual action and verification/confirmation gates>`.
+- Swept knowledge-repo maintenance issues (current machine and fleet-wide):
+  `<last sweep time, open task/bug IDs, active claims/diagnoses, verified
+  resolutions and deferred blockers>`.
 
 ## Continuity and completion
 

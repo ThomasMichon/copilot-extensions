@@ -3109,17 +3109,44 @@ function Get-SignedBasePython {
        `python`/`python3` on PATH -- skipping the WindowsApps App Execution
        Alias, which is a 0-byte reparse stub, not a real interpreter. Each
        candidate is verified to be a real interpreter >=3.11 before its
-       signature is checked. #>
+       signature is checked. On ARM64 Windows, native ARM64 signed interpreters
+       are preferred over x64/x86 emulated ones. #>
+    $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (-not $hostArch) { $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    $isArm64 = ($hostArch -eq 'ARM64')
+    $getPeArch = {
+        param([string]$Path)
+        $fs = $null
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            $hdr = New-Object byte[] 64
+            if ($fs.Read($hdr, 0, 64) -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { return '' }
+            $peOffset = [BitConverter]::ToInt32($hdr, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset -gt ($fs.Length - 6)) { return '' }
+            [void]$fs.Seek($peOffset, [IO.SeekOrigin]::Begin)
+            $sig = New-Object byte[] 6
+            if ($fs.Read($sig, 0, 6) -lt 6 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0 -or $sig[3] -ne 0) { return '' }
+            switch ([BitConverter]::ToUInt16($sig, 4)) {
+                0xAA64 { return 'ARM64' }
+                0x8664 { return 'AMD64' }
+                0x014C { return 'X86' }
+                default { return '' }
+            }
+        } catch { return '' } finally { if ($null -ne $fs) { $fs.Dispose() } }
+    }
     $cands = @()
 
-    # 1. py launcher (when present) -- newest first.
+    # 1. py launcher (when present) -- newest first; native ARM64 tag first on ARM64 hosts.
     if (Get-Command py -ErrorAction SilentlyContinue) {
         foreach ($v in '3.13', '3.12', '3.11') {
-            $result = Invoke-NativeCapture {
-                & py "-$v" -c 'import sys;print(sys.executable)'
-            }
-            if ($result.ExitCode -eq 0 -and $result.Output) {
-                $cands += $result.Output
+            $selectors = if ($isArm64) { @("-$v-arm64", "-$v") } else { @("-$v") }
+            foreach ($sel in $selectors) {
+                $result = Invoke-NativeCapture {
+                    & py $sel -c 'import sys;print(sys.executable)'
+                }
+                if ($result.ExitCode -eq 0 -and $result.Output) {
+                    $cands += $result.Output
+                }
             }
         }
     }
@@ -3143,6 +3170,7 @@ function Get-SignedBasePython {
             ForEach-Object { $cands += $_.Path }
     }
 
+    $emulatedFallback = $null
     foreach ($c in ($cands | Select-Object -Unique)) {
         if (-not (Test-Path $c)) { continue }
         # Must be a real interpreter >= 3.11 ...
@@ -3154,10 +3182,19 @@ function Get-SignedBasePython {
         if ([int]$Matches[1] -lt 3 -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -lt 11)) { continue }
         # ... and SAC-trusted (Authenticode Valid).
         try {
-            if ((Get-AuthenticodeSignature $c).Status -eq 'Valid') { return $c }
+            if ((Get-AuthenticodeSignature $c).Status -eq 'Valid') {
+                if ($isArm64) {
+                    $peArch = & $getPeArch $c
+                    if ($peArch -eq 'AMD64' -or $peArch -eq 'X86') {
+                        if (-not $emulatedFallback) { $emulatedFallback = $c }
+                        continue
+                    }
+                }
+                return $c
+            }
         } catch {}
     }
-    return $null
+    return $emulatedFallback
 }
 
 function Invoke-UvVenvWithRetry {

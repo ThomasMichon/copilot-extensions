@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 import { createPythonPolicy, createResidentPreToolHook, selectResidentPreToolHooks } from "./resident-pre-tool.mjs";
 import { createManagedSessionAdmission } from "./managed-session.mjs";
 import { createResidentPostToolHook, selectResidentPostToolHooks } from "./resident-post-tool.mjs";
+import { resolveResidentPython } from "./runtime-python.mjs";
 import { notifyWorktreeChanged } from "./worktree-changed.mjs";
 
 const { loadExtensionSdk } = await import(
@@ -230,9 +231,16 @@ function maybeNudgeDisposition(longTurn = false) {
 
 // The same launch-time mode gates command entries before any policy work.
 const scriptsRoot = fileURLToPath(new URL("../../scripts/", import.meta.url));
-const admitSession = createManagedSessionAdmission({
-  scriptsRoot, python: process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON,
-});
+// Resident selection resolves the owning installation's slot interpreter when no
+// explicit interpreter is given, so the launch-time selection is version-free.
+// Resolution reads the installation, so it waits for the first hook or event after
+// joinSession(); admission, policy and elevation probing share its one result.
+let residentPythonResolution;
+const residentPython = () => (residentPythonResolution ??= {
+  value: process.env.AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION === "resident"
+    ? resolveResidentPython() : process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON,
+}).value;
+const admitSession = createManagedSessionAdmission({ scriptsRoot, python: residentPython });
 const sessionInput = () => ({
   sessionId: state.sessionId,
   workingDirectory: process.env.COPILOT_PROJECT_DIR || process.cwd(),
@@ -240,11 +248,9 @@ const sessionInput = () => ({
 let pythonPolicy;
 const residentPreHooks = selectResidentPreToolHooks({
   createHook: () => createResidentPreToolHook({
-    scriptsRoot, admit: admitSession,
+    scriptsRoot, admit: admitSession, python: residentPython,
     invokePolicy: payload => {
-      pythonPolicy ??= createPythonPolicy({
-        scriptsRoot, python: process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON,
-      });
+      pythonPolicy ??= createPythonPolicy({ scriptsRoot, python: residentPython() });
       return pythonPolicy(payload);
     },
   }),
