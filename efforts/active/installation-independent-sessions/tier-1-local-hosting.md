@@ -84,6 +84,12 @@ runs `ssh`. Therefore:
     CodeSpace/container resync through the far-side Host. The process-owned
     branch is deleted once mesh SSH starts and resumes through a Host on the
     target machine and elevated sessions through an elevated Host.
+    D-S6 lands as S6a-1 (#15750, cutover groundwork), then S6a-2 (hosted
+    relaunch) and S6b (removal of the process-owned path). S6a-2's
+    behavioural part and S6b wait for the per-session owner refactor in
+    [session-owner.md](session-owner.md) (R0 to R3b). The far-side Host
+    work they rely on follows
+    [far-side-session-host-v2.md](far-side-session-host-v2.md).
 
 ## Scoring against the retained Plan rows
 
