@@ -24,6 +24,171 @@ from worktree_manager import automatic_updates_process as process
 from worktree_manager import automatic_updates_runtime as runtime
 
 
+@pytest.fixture
+def initial_launch_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    _enabled(tmp_path)
+    monkeypatch.setattr(autostart, "inspect_autostart", lambda root: {"registered": False})
+    monkeypatch.setattr(process, "worker_status", lambda root: {"running": False})
+    monkeypatch.setattr(process, "selected_command", lambda root, args: ["fixture", *args])
+    monkeypatch.setattr(process, "update_environment", lambda root: {})
+    return tmp_path
+
+
+def _uncertain_initial_launch(root: Path) -> DaemonSpawnError:
+    failure = DaemonSpawnError(
+        "fixture initial launch unsettled", cleanup_confirmed=False,
+        process_created=True, process_identity=(12345, "fixture-birth"),
+    )
+    setattr(failure, "process", SimpleNamespace(poll=lambda: None))
+    setattr(failure, "instance_receipt", DaemonInstanceReceipt("a" * 32, root / "registry"))
+    return failure
+
+
+def test_initial_ensure_retains_unconfirmed_launch_between_calls(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import automatic_updates_cli as cli
+
+    root = initial_launch_root
+    failure = _uncertain_initial_launch(root)
+    calls = []
+
+    def spawn(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        raise failure
+
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    arguments = ["ensure", "--root", str(root), "--json"]
+    assert cli.main(arguments) == 1
+    capsys.readouterr()
+    assert cli.main(arguments) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1
+    assert "unsettled" in result["reason"]
+    pending = json.loads((policy.state_dir(root) / "launch-custody.json").read_text())
+    assert pending["pid"] == 12345
+    assert pending["instance_id"] == "a" * 32
+
+
+def test_initial_ensure_resumption_requires_exact_settlement(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import automatic_updates_cli as cli
+
+    root = initial_launch_root
+    calls = []
+    native = ["matching"]
+    settlement: list[Literal["held", "missing", "settled"]] = ["held"]
+
+    def spawn(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        if len(calls) == 1:
+            raise _uncertain_initial_launch(root)
+        raise DaemonSpawnError("fixture confirmed refusal", cleanup_confirmed=True)
+
+    def settle(receipt: DaemonInstanceReceipt, **kwargs: object) -> InstanceCleanupResult:
+        assert kwargs["terminate"] is False
+        assert kwargs["runtime_root"] == root
+        return InstanceCleanupResult(receipt.instance_id, settlement[0], "fixture")
+
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    arguments = ["ensure", "--root", str(root), "--json"]
+    assert cli.main(arguments) == 1
+    capsys.readouterr()
+    monkeypatch.setattr(process, "_failed_launches", {}, raising=False)
+    monkeypatch.setattr(process, "identity_state", lambda pid, birth: native[0], raising=False)
+    monkeypatch.setattr(process, "cleanup_instance", settle, raising=False)
+    assert cli.main(arguments) == 1
+    assert len(calls) == 1
+    native[0] = "dead"
+    assert cli.main(arguments) == 1
+    assert len(calls) == 1
+    settlement[0] = "missing"
+    assert cli.main(arguments) == 1
+    assert len(calls) == 1
+    settlement[0] = "settled"
+    assert cli.main(arguments) == 1
+    assert len(calls) == 2
+    assert not (policy.state_dir(root) / "launch-custody.json").exists()
+
+
+def test_initial_ensure_keeps_prelaunch_reservation_if_failure_record_write_fails(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import automatic_updates_cli as cli
+
+    root = initial_launch_root
+    calls = []
+    writes = []
+    writer = policy.atomic_json
+
+    def record(path: Path, value: dict[str, object]) -> None:
+        writes.append(path)
+        if len(writes) == 2:
+            raise OSError("fixture failure-metadata write denied")
+        writer(path, value)
+
+    def spawn(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        raise _uncertain_initial_launch(root)
+
+    monkeypatch.setattr(process, "atomic_json", record, raising=False)
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    arguments = ["ensure", "--root", str(root), "--json"]
+    assert cli.main(arguments) == 1
+    capsys.readouterr()
+    assert cli.main(arguments) == 1
+    assert len(calls) == 1
+    assert (policy.state_dir(root) / "launch-custody.json").is_file()
+
+
+def test_initial_ensure_invalid_custody_stays_blocked(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import automatic_updates_cli as cli
+
+    root = initial_launch_root
+    calls = []
+
+    def spawn(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        raise _uncertain_initial_launch(root)
+
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    arguments = ["ensure", "--root", str(root), "--json"]
+    assert cli.main(arguments) == 1
+    capsys.readouterr()
+    path = policy.state_dir(root) / "launch-custody.json"
+    record = json.loads(path.read_text())
+    record["state"] = []
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert cli.main(arguments) == 1
+    assert "invalid maintenance launch custody" in json.loads(capsys.readouterr().out)["reason"]
+    assert len(calls) == 1
+
+
+def test_initial_ensure_never_spawns_without_a_launch_reservation(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import automatic_updates_cli as cli
+
+    def denied(*args: object, **kwargs: object) -> None:
+        raise OSError("fixture reservation write denied")
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("native launch preceded its durable reservation")
+
+    monkeypatch.setattr(process, "atomic_json", denied)
+    monkeypatch.setattr(process, "spawn_daemon", forbidden)
+    assert cli.main(["ensure", "--root", str(initial_launch_root), "--json"]) == 1
+    assert "reservation write denied" in json.loads(capsys.readouterr().out)["reason"]
+
+
 def _enabled(root: Path) -> None:
     policy.configure(root, owner="manager", provenance="user", project="example")
     (root / "current-version").write_text("0.1.0\n", encoding="utf-8")
@@ -444,8 +609,8 @@ def test_resumed_failed_launch_fence_requires_native_and_receipt_settlement(
             assert isinstance(deadline, float) and 0 < deadline - time.monotonic() <= 1
             return InstanceCleanupResult(receipt.instance_id, cleanup[0], "fixture")
 
-        monkeypatch.setattr(runtime, "identity_state", lambda pid, birth: observed[0], raising=False)
-        monkeypatch.setattr(runtime, "cleanup_instance", settle, raising=False)
+        monkeypatch.setattr(process, "identity_state", lambda pid, birth: observed[0])
+        monkeypatch.setattr(process, "cleanup_instance", settle)
         monkeypatch.setattr(process, "spawn_worker", spawn)
         assert not await worker.handover()
         assert not spawned
@@ -481,7 +646,7 @@ def test_failed_launch_without_native_identity_never_guesses_cleanup(
             pytest.fail("unknown launch custody reached cleanup")
 
         monkeypatch.setattr(process, "spawn_worker", spawn)
-        monkeypatch.setattr(runtime, "cleanup_instance", forbidden)
+        monkeypatch.setattr(process, "cleanup_instance", forbidden)
         assert not await worker.handover()
         worker.restart_after = 0
         assert not await worker.handover()

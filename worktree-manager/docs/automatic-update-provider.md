@@ -62,6 +62,17 @@ unknown, not permission to guess a PID or retry a launch. The exact-instance
 settlement observation is non-terminating and bounded; this adds no cleanup
 daemon or manual-installer veto.
 
+Initial ensure and successor creation use that same gate in `spawn_worker`.
+Before native creation it writes `launch-custody.json` in the installation's
+automatic-update state directory, with schema
+`worktree-manager.automatic-update-launch-custody`, version 1. A dedicated
+launch-admission lease serializes creation; it does not own the update queue or
+installation transaction. A successful launch transfers the tracked process to
+its caller and clears the reservation. Unconfirmed creation/cleanup retains the
+original process and receipt plus its resumable pointer. If failure metadata
+cannot be completed, the earlier reservation still prevents a second launch.
+Malformed or incomplete custody is not silently discarded and has no expiry.
+
 ## Validation scope
 
 The focused Manager packet is `test_automatic_updates.py`,

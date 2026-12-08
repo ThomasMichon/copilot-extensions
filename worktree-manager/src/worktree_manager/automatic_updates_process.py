@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import socket
@@ -11,14 +12,20 @@ import time
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
-from agent_procutil import no_window_kwargs, spawn_daemon
+from agent_procutil import DaemonSpawnError, no_window_kwargs, spawn_daemon
+from agent_procutil._daemon_instance_identity import created_process_identity, identity_state
 from agent_procutil.daemon_broker import WindowsDaemonProcess
-from agent_procutil.daemon_instances import DaemonInstanceSpec
+from agent_procutil.daemon_instances import DaemonInstanceReceipt, DaemonInstanceSpec, cleanup_instance
+from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
-from .automatic_updates_policy import PolicyError, state_dir
+from .automatic_updates_policy import PolicyError, atomic_json, state_dir
 
 STATUS_NAME = "worker.json"
 RESTART_EXIT = 75
+LAUNCH_CUSTODY_NAME = "launch-custody.json"
+_LAUNCH_SCHEMA = "worktree-manager.automatic-update-launch-custody"
+_failed_launches: dict[str, tuple[str, DaemonSpawnError]] = {}
+log = logging.getLogger(__name__)
 
 
 class ChildOptions(TypedDict, total=False):
@@ -149,6 +156,111 @@ def worker_status(root: Path) -> dict[str, Any]:
     return {"running": True, **live}
 
 
+def failed_launch_custody(failure: DaemonSpawnError) -> dict[str, Any]:
+    receipt = getattr(failure, "instance_receipt", None)
+    identity = failure.process_identity
+    return {
+        "instance_id": receipt.instance_id if isinstance(receipt, DaemonInstanceReceipt) else None,
+        "registry_root": str(receipt.registry_root) if isinstance(receipt, DaemonInstanceReceipt) else None,
+        "pid": identity[0] if identity is not None else None,
+        "birth": identity[1] if identity is not None else None,
+    }
+
+
+def launch_custody_settled(
+    root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None = None,
+) -> bool:
+    if pending is None:
+        return True
+    try:
+        child = getattr(failure, "process", None)
+        if child is not None and child.poll() is None:
+            return False
+        pid, birth = pending.get("pid"), pending.get("birth")
+        instance, registry = pending.get("instance_id"), pending.get("registry_root")
+        if (
+            type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth
+            or not isinstance(instance, str) or not isinstance(registry, str)
+            or identity_state(pid, birth) != "dead"
+        ):
+            return False
+        result = cleanup_instance(
+            DaemonInstanceReceipt(instance, Path(registry)),
+            terminate=False, runtime_root=root, deadline=time.monotonic() + 1,
+        )
+        return result.status == "settled"
+    except (OSError, ValueError, TypeError, KeyError):
+        log.warning("failed-launch custody remains unconfirmed", exc_info=True)
+        return False
+
+
+def _launch_key(root: Path) -> str:
+    return os.path.normcase(str(root.absolute()))
+
+
+def _remove_launch_custody(path: Path, expected: dict[str, Any]) -> None:
+    if read_snapshot(path) != expected:
+        raise PolicyError("maintenance launch custody changed; inspect before retry")
+    path.unlink()
+
+
+def _settle_launch_custody(
+    root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None,
+) -> bool:
+    path = state_dir(root) / LAUNCH_CUSTODY_NAME
+    record = read_snapshot(path)
+    if record is None:
+        return launch_custody_settled(root, pending, failure)
+    attempt = record.get("attempt")
+    state = record.get("state")
+    if (
+        record.get("schema") != _LAUNCH_SCHEMA
+        or type(record.get("version")) is not int or record["version"] != 1
+        or record.get("root") != _launch_key(root)
+        or not isinstance(state, str) or state not in {"starting", "unsettled"}
+        or not isinstance(attempt, str) or len(attempt) != 32
+        or any(character not in "0123456789abcdef" for character in attempt)
+    ):
+        raise PolicyError("invalid maintenance launch custody; inspect before retry")
+    held = _failed_launches.get(_launch_key(root))
+    if held is not None and held[0] != attempt:
+        raise PolicyError("maintenance launch identity changed; original custody is retained")
+    if pending is not None and any(
+        pending.get(key) != record.get(key)
+        for key in ("instance_id", "registry_root", "pid", "birth")
+    ):
+        return False
+    if not launch_custody_settled(root, record, held[1] if held is not None else failure):
+        return False
+    _remove_launch_custody(path, record)
+    _failed_launches.pop(_launch_key(root), None)
+    return True
+
+
+def settle_launch_custody(
+    root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None,
+) -> bool:
+    try:
+        with CutoverLock(state_dir(root) / "launch-transaction"):
+            return _settle_launch_custody(root, pending, failure)
+    except (OSError, ValueError, PolicyError, CutoverLockedError):
+        log.warning("maintenance launch custody remains held", exc_info=True)
+        return False
+
+
+def _retain_launch_failure(
+    root: Path, reservation: dict[str, Any], failure: DaemonSpawnError,
+) -> None:
+    _failed_launches[_launch_key(root)] = (reservation["attempt"], failure)
+    path = state_dir(root) / LAUNCH_CUSTODY_NAME
+    try:
+        if read_snapshot(path) != reservation:
+            raise PolicyError("maintenance launch custody changed during launch")
+        atomic_json(path, {**reservation, **failed_launch_custody(failure), "state": "unsettled"})
+    except (OSError, PolicyError) as exc:
+        failure.args = (*failure.args, f"original launch reservation retained: {exc}")
+
+
 def spawn_worker(
     root: Path, *, standby: str | None = None,
 ) -> subprocess.Popen[bytes] | WindowsDaemonProcess:
@@ -156,15 +268,53 @@ def spawn_worker(
     if standby is not None:
         args += ["--standby", standby]
     argv = selected_command(root, args)
-    return spawn_daemon(
-        argv, cwd=root, log_path=state_dir(root) / "worker.log",
-        env=update_environment(root), console_children=True,
-        breakaway=True, contained_fallback=False,
-        display="Manager automatic maintenance",
-        instance=DaemonInstanceSpec(
-            "worktree-manager-automatic-updates", root.absolute(), Path(__file__).resolve(),
-        ),
-    )
+    environment = update_environment(root)
+    path = state_dir(root) / LAUNCH_CUSTODY_NAME
+    try:
+        with CutoverLock(state_dir(root) / "launch-transaction"):
+            if not _settle_launch_custody(root, None, None):
+                raise PolicyError("maintenance launch cleanup remains unsettled; inspect original custody")
+            reservation: dict[str, Any] = {
+                "schema": _LAUNCH_SCHEMA, "version": 1, "root": _launch_key(root),
+                "attempt": secrets.token_hex(16), "state": "starting",
+                "instance_id": None, "registry_root": None, "pid": None, "birth": None,
+            }
+            # Incomplete failure reporting must still leave a durable launch fence.
+            atomic_json(path, reservation)
+            try:
+                child = spawn_daemon(
+                    argv, cwd=root, log_path=state_dir(root) / "worker.log",
+                    env=environment, console_children=True,
+                    breakaway=True, contained_fallback=False,
+                    display="Manager automatic maintenance",
+                    instance=DaemonInstanceSpec(
+                        "worktree-manager-automatic-updates", root.absolute(), Path(__file__).resolve(),
+                    ),
+                )
+            except DaemonSpawnError as exc:
+                if exc.cleanup_confirmed:
+                    _remove_launch_custody(path, reservation)
+                else:
+                    _retain_launch_failure(root, reservation, exc)
+                raise
+            try:
+                _remove_launch_custody(path, reservation)
+            except (OSError, PolicyError) as exc:
+                try:
+                    identity = created_process_identity(child)
+                except (OSError, ValueError):
+                    identity = None
+                failure = DaemonSpawnError(
+                    "maintenance launch returned but custody release is unconfirmed",
+                    cleanup_confirmed=False, process_created=True, process_identity=identity,
+                )
+                setattr(failure, "process", child)
+                setattr(failure, "instance_receipt", getattr(child, "instance_receipt", None))
+                _retain_launch_failure(root, reservation, failure)
+                raise failure from exc
+            return child
+    except CutoverLockedError as exc:
+        raise PolicyError("maintenance launch custody is busy") from exc
 
 
 def ensure_worker(root: Path, *, timeout: float = 15.0) -> dict[str, Any]:

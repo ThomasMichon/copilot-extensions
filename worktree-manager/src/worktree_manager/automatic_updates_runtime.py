@@ -16,8 +16,8 @@ from typing import Any
 
 from agent_procutil import DaemonSpawnError
 from agent_procutil.daemon_broker import WindowsDaemonProcess
-from agent_procutil.daemon_instances import DaemonInstanceReceipt, admit_daemon_instance, cleanup_instance
-from agent_procutil._daemon_instance_identity import birth_identity, identity_state
+from agent_procutil.daemon_instances import admit_daemon_instance
+from agent_procutil._daemon_instance_identity import birth_identity
 from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
 from . import automatic_updates_process as process
@@ -207,41 +207,12 @@ class Worker:
 
     def _retain_failed_launch(self, failure: DaemonSpawnError) -> None:
         self._failed_launch = failure
-        receipt = getattr(failure, "instance_receipt", None)
-        identity = failure.process_identity
-        self.snapshot["unsettled_launch"] = {
-            "instance_id": receipt.instance_id if isinstance(receipt, DaemonInstanceReceipt) else None,
-            "registry_root": str(receipt.registry_root) if isinstance(receipt, DaemonInstanceReceipt) else None,
-            "pid": identity[0] if identity is not None else None,
-            "birth": identity[1] if identity is not None else None,
-        }
+        self.snapshot["unsettled_launch"] = process.failed_launch_custody(failure)
 
     def _failed_launch_is_settled(self) -> bool:
-        pending = self.snapshot.get("unsettled_launch")
-        if pending is None:
-            return True
-        try:
-            child = getattr(self._failed_launch, "process", None)
-            if child is not None and child.poll() is None:
-                return False
-            pid, birth = pending.get("pid"), pending.get("birth")
-            instance, registry = pending.get("instance_id"), pending.get("registry_root")
-            if (
-                type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth
-                or not isinstance(instance, str) or not isinstance(registry, str)
-                or identity_state(pid, birth) != "dead"
-            ):
-                return False
-            result = cleanup_instance(
-                DaemonInstanceReceipt(instance, Path(registry)),
-                terminate=False, runtime_root=self.root, deadline=time.monotonic() + 1,
-            )
-            if result.status != "settled":
-                return False
-        except (OSError, ValueError, TypeError, KeyError):
-            log.warning("failed-launch custody remains unconfirmed", exc_info=True)
-            return False
-        return True
+        return process.settle_launch_custody(
+            self.root, self.snapshot.get("unsettled_launch"), self._failed_launch,
+        )
 
     async def handover(self, *, native_restart: bool = False) -> bool:
         """Qualify a standby before releasing scheduling custody; recover on failure."""
