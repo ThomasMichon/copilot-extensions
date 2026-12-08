@@ -1746,10 +1746,18 @@ are still inspected and stopped as described above.
   its final line: a verdict embedded in a diagnostic line, repeated, or
   followed by more output, a blank line included, is unusable. A raw read that
   times out returns no stdout, so a partial reply cannot confirm a stop.
-- **No-follow authority read.** The stop opens the authority file without
-  following links or blocking and requires a regular file, so a symlinked or
-  FIFO authority is never read as absent or allowed to hang the stop. An
+- **One no-follow authority reader.** The stop, startup recovery, the
+  readiness poll and the read-only probe share one reader
+  (`authority_read.py`): it opens the authority file without following links
+  or blocking and requires a regular file. Only a missing entry is absent; a
+  symlinked, dangling, FIFO or directory authority is unreadable, so recovery
+  keeps the reservation instead of treating it as a completed stop. An
   authority too deeply nested to parse is unusable, never a crash.
+- **Phase-exact stop verdicts.** Each stop reply must be one of the
+  `(state, authority)` pairs allowed for its request: the first request of a
+  failed launch accepts only `gone`/`kept` or `pending`/`kept`, and the
+  retiring request accepts `gone` only with `retired`, `absent` or
+  `superseded`. Any other pair is unusable.
 
 ## Ordinary native startup admission receipts
 

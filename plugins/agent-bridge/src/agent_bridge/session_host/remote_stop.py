@@ -38,6 +38,12 @@ result read-only:
   only if it still names this session and launch nonce, and is otherwise linked
   back without replacing anything published since. No other path removes the
   file.
+* **One authority reader.** The stop, startup recovery, the readiness poll and
+  the read-only probe all read the authority file through
+  :mod:`.authority_read`: no link is followed, a FIFO never blocks, and only a
+  regular file can be *present*. Only a missing entry is *absent*; a link, FIFO
+  or directory in its place is *unreadable*, so no caller mistakes it for a
+  completed stop.
 
 A process that leaves the Host's session (``setsid`` or a daemonizing double
 fork) is outside this custody; the Host's own tree-kill is the only owner that
@@ -51,6 +57,7 @@ import json
 import shlex
 from dataclasses import dataclass
 
+from .authority_read import LOAD_SNIPPET, final_verdict
 from .ssh_destination import checked_remote_path
 
 STOP_MARKER = "__AGENT_BRIDGE_SESSION_HOST_STOP__"
@@ -89,7 +96,17 @@ REASONS = frozenset({
     "stop output missing",
     "stop output malformed",
 })
-_AUTHORITY_OUTCOMES = frozenset({"kept", "retired", "superseded", "absent", "failed"})
+#: Every ``(state, authority)`` pair a stop can report, by whether it was asked
+#: to retire the authority. A non-retiring stop always keeps the file. A
+#: retiring stop reports gone only once the file was retired, was already
+#: absent or now names a newer launch; a kept or failed retirement is pending.
+STOP_PAIRS: dict[bool, frozenset[tuple[str, str]]] = {
+    False: frozenset({("gone", "kept"), ("pending", "kept")}),
+    True: frozenset({
+        ("gone", "retired"), ("gone", "absent"), ("gone", "superseded"),
+        ("pending", "kept"), ("pending", "absent"), ("pending", "failed"),
+    }),
+}
 
 
 #: One settled census of a launch's session, kept separate so its interleavings
@@ -314,32 +331,7 @@ def finish(state, reason, authority="kept"):
     raise SystemExit(0)
 
 
-def load(name):
-    # The entry itself is never followed (a symlink there, even a dangling
-    # one, is unreadable, never absent) and must be a regular file.
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None, "authority absent"
-    except OSError:
-        return None, "authority unreadable"
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return None, "authority unreadable"
-            raw = handle.read(65537)
-    except OSError:
-        return None, "authority unreadable"
-    if len(raw) > 65536:
-        return None, "authority malformed"
-    try:
-        record = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return None, "authority malformed"
-    if not isinstance(record, dict):
-        return None, "authority malformed"
-    return record, ""
-
+""" + LOAD_SNIPPET + """
 
 def names_launch(record):
     nonce = record.get("nonce")
@@ -399,7 +391,7 @@ def without_authority():
     return settled(census(recorded_pids[0]))
 
 
-record, problem = load(path) if path else (None, "authority absent")
+record, problem, _text = load(path) if path else (None, "authority absent", "")
 if record is None:
     if problem == "authority absent":
         state, reason = without_authority()
@@ -502,7 +494,7 @@ def retire_authority():
         return "absent"
     except OSError:
         return "failed"
-    captured, _problem = load(tomb)
+    captured, _problem, _text = load(tomb)
     if captured is not None and names_launch(captured):
         try:
             os.unlink(tomb)
@@ -623,35 +615,23 @@ def remote_stop_command(
     return f"python3 -I -S -c {shlex.quote(script)}"
 
 
-def _final_verdict(output: str | None, marker: str) -> str | None:
-    """The text after ``marker`` on the reply's final line, else ``None``.
-
-    The verdict must be the reply's one standalone final line: ``marker``
-    occurs exactly once in the whole reply (a diagnostic line that embeds it,
-    or a second verdict, makes the reply unusable) and starts the final line
-    (one trailing newline aside). Anything after the verdict -- or a marker
-    inside another line -- is never read as one.
-    """
-    text = output or ""
-    if text.endswith("\n"):
-        text = text[:-1]
-    if text.count(marker) != 1:
-        return None
-    final = text.rsplit("\n", 1)[-1]
-    return final[len(marker):] if final.startswith(marker) else None
-
-
-def parse_stop_verdict(returncode: int | None, output: str | None) -> StopVerdict:
+def parse_stop_verdict(
+    returncode: int | None, output: str | None, *, retire: bool,
+) -> StopVerdict:
     """Classify a stop command's result; anything unexpected is pending.
 
     The verdict is read only from the reply's one standalone final line
-    (see :func:`_final_verdict`).
+    (see :func:`~.authority_read.final_verdict`). ``retire`` is whether the
+    request asked for authority retirement; its ``(state, authority)`` pair
+    must be one that request can produce (:data:`STOP_PAIRS`). A request that
+    kept the authority never confirms a retirement, and a retiring request
+    whose authority was kept never confirms a gone launch.
     """
     if returncode != 0:
         return StopVerdict(False, "stop command failed")
     if STOP_MARKER not in (output or ""):
         return StopVerdict(False, "stop output missing")
-    body = _final_verdict(output, STOP_MARKER)
+    body = final_verdict(output, STOP_MARKER)
     try:
         data = json.loads(body) if body is not None else None
     except (ValueError, RecursionError):
@@ -664,9 +644,8 @@ def parse_stop_verdict(returncode: int | None, output: str | None) -> StopVerdic
     if (
         not isinstance(state, str) or not isinstance(reason, str)
         or not isinstance(authority, str)
-        or state not in ("gone", "pending")
         or reason not in REASONS
-        or authority not in _AUTHORITY_OUTCOMES
+        or (state, authority) not in STOP_PAIRS[bool(retire)]
     ):
         return StopVerdict(False, "stop output malformed")
     return StopVerdict(state == "gone", reason, authority)

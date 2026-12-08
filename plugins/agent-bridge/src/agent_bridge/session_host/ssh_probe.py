@@ -24,6 +24,7 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from .authority_read import LOAD_SNIPPET
 from .deferred_cleanup import DeferredCleanup
 
 # Re-exported: callers validate far-side paths and report failures the same way.
@@ -59,35 +60,25 @@ _ABANDONED = DeferredCleanup()
 _PROBE_SCRIPT = """
 import json
 import os
+import stat
 import sys
-
+""" + LOAD_SNIPPET + """
 args = json.loads(ARGS)
 result = {"marker": args["marker"], "authority": "skipped", "record": None}
 pids = [int(pid) for pid in args["pids"]]
 path = args["path"]
 if path:
-    try:
-        with open(path, encoding="utf-8") as handle:
-            text = handle.read()
-    except FileNotFoundError:
-        result["authority"] = "absent"
-    except OSError:
-        result["authority"] = "unreadable"
+    record, problem, _text = load(path)
+    if record is None:
+        result["authority"] = problem.rsplit(" ", 1)[-1]
     else:
-        try:
-            record = json.loads(text)
-        except ValueError:
-            record = None
-        if isinstance(record, dict):
-            result["authority"] = "present"
-            result["record"] = record
-            for key in ("host_pid", "pid", "child_pid"):
-                try:
-                    pids.append(int(record.get(key) or 0))
-                except (TypeError, ValueError):
-                    pass
-        else:
-            result["authority"] = "malformed"
+        result["authority"] = "present"
+        result["record"] = record
+        for key in ("host_pid", "pid", "child_pid"):
+            try:
+                pids.append(int(record.get(key) or 0))
+            except (TypeError, ValueError, OverflowError):
+                pass
 try:
     with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
         result["boot_id"] = handle.read().strip()
@@ -101,15 +92,15 @@ for pid in sorted({pid for pid in pids if pid > 0}):
         continue
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as handle:
-            stat = handle.read()
+            line = handle.read()
     except (FileNotFoundError, ProcessLookupError):
         procs[str(pid)] = {"status": "absent"}
         continue
     except OSError:
         procs[str(pid)] = {"status": "unreadable"}
         continue
-    close = stat.rfind(")")
-    fields = stat[close + 2:].split() if close >= 0 else []
+    close = line.rfind(")")
+    fields = line[close + 2:].split() if close >= 0 else []
     if len(fields) < 20:
         procs[str(pid)] = {"status": "unreadable"}
         continue
@@ -118,7 +109,12 @@ for pid in sorted({pid for pid in pids if pid > 0}):
         "ticks": fields[19],
     }
 result["procs"] = procs
-sys.stdout.write(json.dumps(result))
+try:
+    reply = json.dumps(result)
+except (ValueError, RecursionError):
+    result["authority"], result["record"] = "malformed", None
+    reply = json.dumps(result)
+sys.stdout.write(reply)
 """
 
 

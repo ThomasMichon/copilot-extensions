@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
+from .authority_read import AuthorityRead, authority_read_command, parse_authority_read
 from .launch_stage import LAUNCH_BOUNDARIES
 from .launch_stage import RemoteLaunchUnsupportedError as RemoteLaunchUnsupportedError
 from .launch_stage import raise_launch_unsupported
@@ -58,6 +59,10 @@ class RemoteHostDeadError(RuntimeError):
 
 class RemoteSpawnCleanupPendingError(RuntimeError):
     """A launched far-side Host could not be confirmed dead after failure."""
+
+
+def _positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -651,7 +656,7 @@ class CodeSpaceSpawner:
                     type(exc).__name__,
                 )
                 return False
-            verdict = parse_stop_verdict(rc, out)
+            verdict = parse_stop_verdict(rc, out, retire=retire)
             if not verdict.gone:
                 log.warning(
                     "Partial remote Session Host cleanup is pending for %s (%s)",
@@ -713,40 +718,35 @@ class CodeSpaceSpawner:
         from .host_index import HostRecord
 
         state_remote = await self._authority_path(session_id)
-        state_q = shlex.quote(state_remote)
-        rc, out, err = await self._transport.run(
-            f"if test -f {state_q}; then cat {state_q}; "
-            "else printf __MISSING__; fi",
-            timeout=30.0,
-        )
-        if rc != 0:
-            raise ConnectionError(
-                f"Remote Session Host authority read failed for {session_id} "
-                f"(rc={rc}): {err or out}"
-            )
-        if (out or "").strip() == "__MISSING__":
+        # The shared reader classifies a symlink (even a dangling one), FIFO
+        # or other non-regular entry as unreadable, never absent; only a
+        # well-formed absent reply lets recovery give up the session.
+        read = await self._read_authority(state_remote)
+        if read.status == "absent":
             log.info(
                 "No remote Session Host authority record for %s",
                 session_id,
             )
             return None
-        if not out:
+        if read.record is None:
             raise ConnectionError(
-                f"Remote Session Host authority read was empty for {session_id}"
+                f"Remote Session Host authority read failed for {session_id} "
+                f"(authority {read.status})"
             )
+        state = read.record
         try:
-            state = json.loads(out)
             recorded_session = str(state["session_id"])
             host_pid = int(state.get("host_pid", state["pid"]))
             child_pid = int(state["child_pid"])
             remote_port = int(state["port"])
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            version = int(state.get("version", 0))
+        except (KeyError, TypeError, ValueError, OverflowError):
             raise ConnectionError(
                 f"Remote Session Host authority record is invalid for {session_id}"
-            )
+            ) from None
         state_name = str(state.get("state") or "")
         if (
-            int(state.get("version", 0)) != 2
+            version != 2
             or recorded_session != session_id
             or host_pid <= 1
             or child_pid <= 1
@@ -843,7 +843,7 @@ class CodeSpaceSpawner:
             stop_rc, stop_out, _stop_err = await self._transport.run(
                 stop, timeout=30.0, raw_stdout=True,
             )
-            verdict = parse_stop_verdict(stop_rc, stop_out)
+            verdict = parse_stop_verdict(stop_rc, stop_out, retire=False)
             if not verdict.gone:
                 raise ConnectionError(
                     f"Remote Session Host cleanup could not verify death for "
@@ -914,6 +914,15 @@ class CodeSpaceSpawner:
         )
         return probe
 
+    async def _read_authority(self, path: str, *, timeout: float = 30.0) -> AuthorityRead:
+        """Read the far-side authority file through the one shared reader."""
+        try:
+            command = authority_read_command(path)
+        except ValueError:
+            raise ConnectionError("Remote Session Host authority path is invalid") from None
+        rc, out, _err = await self._transport.run(command, timeout=timeout, raw_stdout=True)
+        return parse_authority_read(rc, out)
+
     async def _poll_state(
         self,
         state_remote: str,
@@ -924,23 +933,21 @@ class CodeSpaceSpawner:
     ) -> dict[str, Any]:
         """Poll the far-side state file until the Host reports port + child."""
         deadline = time.time() + self._ready_timeout
-        cmd = f"cat {shlex.quote(state_remote)} 2>/dev/null || true"
         while time.time() < deadline:
-            _rc, out, _err = await self._transport.run(cmd, timeout=15.0)
-            out = (out or "").strip()
-            if out:
-                data: dict[str, Any]
-                try:
-                    data = json.loads(out)
-                except json.JSONDecodeError:
-                    data = {}
-                if (
-                    data.get("port")
-                    and data.get("child_pid")
-                    and data.get("session_id") == session_id
-                    and data.get("nonce") == nonce
-                ):
-                    return data
+            # Only a present record naming this launch with usable process
+            # and port fields is ready; an absent, unreadable or malformed
+            # authority (or a FIFO in its place) is simply not ready yet.
+            data = (await self._read_authority(state_remote, timeout=15.0)).record
+            if (
+                data is not None
+                and _positive_int(data.get("port"))
+                and _positive_int(data.get("pid"))
+                and _positive_int(data.get("child_pid"))
+                and _positive_int(data.get("protocol_version", 1))
+                and data.get("session_id") == session_id
+                and data.get("nonce") == nonce
+            ):
+                return data
             await asyncio.sleep(0.5)
         # Surface the Host's own log to explain a launch that never got ready.
         tail = ""

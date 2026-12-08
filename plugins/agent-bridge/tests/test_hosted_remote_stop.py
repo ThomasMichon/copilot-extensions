@@ -159,6 +159,13 @@ def _wait_dead(pid: int, timeout: float = 10.0) -> None:
     assert not _alive(pid)
 
 
+def _retires(script: str) -> bool:
+    """Whether a stop script was built to retire the authority."""
+    first = script.split("\n", 1)[0]
+    assert first.startswith("ARGS = ")
+    return bool(json.loads(ast.literal_eval(first[len("ARGS = "):]))["retire"])
+
+
 def _run(command: str) -> StopVerdict:
     words = shlex.split(command)
     assert words[:4] == ["python3", "-I", "-S", "-c"]
@@ -166,7 +173,7 @@ def _run(command: str) -> StopVerdict:
         [sys.executable, "-I", "-S", "-c", words[4]],
         capture_output=True, text=True, timeout=90, creationflags=no_window_flags(),
     )
-    return parse_stop_verdict(result.returncode, result.stdout)
+    return parse_stop_verdict(result.returncode, result.stdout, retire=_retires(words[4]))
 
 
 class _Host:
@@ -1019,8 +1026,8 @@ def _output(state: str = "gone", reason: str = "host exited", authority: str = "
 
 @pytest.mark.parametrize(("returncode", "output", "expected"), [
     (0, _output(), StopVerdict(True, "host exited", "kept")),
-    (0, "login banner\n" + _output("gone", "far side rebooted", "retired") + "\n",
-     StopVerdict(True, "far side rebooted", "retired")),
+    (0, "login banner\n" + _output("gone", "far side rebooted") + "\n",
+     StopVerdict(True, "far side rebooted", "kept")),
     (0, _output("pending", "host did not exit"), StopVerdict(False, "host did not exit")),
     # Only one standalone final line is a verdict: a second verdict, a marker
     # embedded in a diagnostic line or output after the verdict is unusable.
@@ -1052,10 +1059,36 @@ def _output(state: str = "gone", reason: str = "host exited", authority: str = "
 def test_only_a_well_formed_gone_verdict_confirms(
     returncode: int | None, output: str | None, expected: StopVerdict,
 ) -> None:
-    verdict = parse_stop_verdict(returncode, output)
+    verdict = parse_stop_verdict(returncode, output, retire=False)
 
     assert verdict == expected
     assert verdict.reason in REASONS
+
+
+# The (state, authority) pairs each request can produce: a stop that keeps the
+# authority confirms only a gone launch whose file it kept; a retiring stop
+# confirms only once the file was retired, was already absent or names a newer
+# launch, and never confirms when the file was kept or could not be removed.
+_KEEP_ACCEPTED = {("gone", "kept"), ("pending", "kept")}
+_RETIRE_ACCEPTED = {
+    ("gone", "retired"), ("gone", "absent"), ("gone", "superseded"),
+    ("pending", "kept"), ("pending", "absent"), ("pending", "failed"),
+}
+
+
+@pytest.mark.parametrize("retire", [False, True])
+@pytest.mark.parametrize("state", ["gone", "pending"])
+@pytest.mark.parametrize("authority", ["kept", "retired", "absent", "superseded", "failed"])
+def test_each_phase_accepts_only_its_own_verdict_pairs(
+    retire: bool, state: str, authority: str,
+) -> None:
+    verdict = parse_stop_verdict(0, _output(state, "host exited", authority), retire=retire)
+
+    accepted = (_RETIRE_ACCEPTED if retire else _KEEP_ACCEPTED)
+    if (state, authority) in accepted:
+        assert verdict == StopVerdict(state == "gone", "host exited", authority)
+    else:
+        assert verdict == StopVerdict(False, "stop output malformed")
 
 
 # ---------------------------------------------------------------------------

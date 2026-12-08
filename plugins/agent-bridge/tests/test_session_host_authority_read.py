@@ -1,0 +1,271 @@
+"""Every far-side authority read goes through one no-follow, nonblocking reader.
+
+Startup recovery, the readiness poll, the host-owned stop and the read-only
+probe classify the authority file the same way: only a well-formed absent
+reply is absent. A symlink (even a dangling one), a FIFO or any other
+non-regular entry is unreadable, so recovery keeps ownership instead of
+reading it as a completed stop. The far side runs for real where it can.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shlex
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from test_hosted_remote_stop import NONCE, _retires, linux_only
+from test_session_host_abort_evidence import _LocalFarSide, _spawner
+
+from agent_bridge.session_host import spawner as sp
+from agent_bridge.session_host.authority_read import (
+    MAX_AUTHORITY_BYTES,
+    READ_MARKER,
+    AuthorityRead,
+    authority_read_command,
+    parse_authority_read,
+)
+from agent_bridge.session_host.remote_stop import STOP_MARKER
+from agent_bridge.session_host.ssh_probe import probe_host
+
+_UNREADABLE = AuthorityRead("unreadable")
+_MALFORMED = AuthorityRead("malformed")
+
+
+def _reply(status: object, record: object = None, **extra: object) -> str:
+    return READ_MARKER + json.dumps({"authority": status, "record": record, **extra})
+
+
+@pytest.mark.parametrize(("returncode", "output", "expected"), [
+    (0, _reply("absent"), AuthorityRead("absent")),
+    (0, _reply("absent") + "\n", AuthorityRead("absent")),
+    (0, "login banner\n" + _reply("absent"), AuthorityRead("absent")),
+    (0, _reply("unreadable"), _UNREADABLE),
+    (0, _reply("malformed"), _MALFORMED),
+    (0, _reply("present", '{"pid": 7}'), AuthorityRead("present", {"pid": 7})),
+    # A lone surrogate carried by a JSON escape is counted, not raised.
+    (0, _reply("present", '{"a": "\ud800"}'), AuthorityRead("present", {"a": "\ud800"})),
+    # Anything but one exact final-line verdict is unreadable, never absent.
+    (1, _reply("absent"), _UNREADABLE),
+    (None, _reply("absent"), _UNREADABLE),
+    (0, "", _UNREADABLE),
+    (0, _reply("absent") + "\ntrailing", _UNREADABLE),
+    (0, _reply("absent") + "\n\n", _UNREADABLE),
+    (0, _reply("absent") + "\n" + _reply("absent"), _UNREADABLE),
+    (0, "note " + _reply("absent"), _UNREADABLE),
+    (0, _reply("absent", extra=1), _UNREADABLE),
+    (0, _reply("gone"), _UNREADABLE),
+    (0, _reply(["absent"]), _UNREADABLE),
+    (0, _reply("absent", "{}"), _UNREADABLE),
+    (0, _reply("unreadable", "{}"), _UNREADABLE),
+    (0, READ_MARKER + "[" * 100_000, _UNREADABLE),
+    # A present reply needs a JSON object within the size bound.
+    (0, _reply("present"), _MALFORMED),
+    (0, _reply("present", "[1]"), _MALFORMED),
+    (0, _reply("present", "{bad"), _MALFORMED),
+    (0, _reply("present", "[" * 100_000), _MALFORMED),
+    (0, _reply("present", json.dumps({"a": "x" * MAX_AUTHORITY_BYTES})), _MALFORMED),
+])
+def test_only_one_exact_reply_is_absent_or_present(
+    returncode: object, output: str, expected: AuthorityRead,
+) -> None:
+    assert parse_authority_read(returncode, output) == expected
+
+
+def test_an_unchecked_path_never_builds_a_command() -> None:
+    with pytest.raises(ValueError):
+        authority_read_command("relative/host.json")
+
+
+async def _read(path: Path) -> AuthorityRead:
+    rc, out, _err = await _LocalFarSide().run(authority_read_command(str(path)), raw_stdout=True)
+    return parse_authority_read(rc, out)
+
+
+def _entry(root: Path, kind: str) -> Path:
+    path = root / "host-s1.json"
+    target = root / "elsewhere.json"
+    target.write_text(json.dumps({"session_id": "s1", "nonce": NONCE}))
+    if kind == "regular":
+        path.write_text(json.dumps({"session_id": "s1", "nonce": NONCE}))
+    elif kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "dangling":
+        path.symlink_to(root / "never-written.json")
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "oversize":
+        path.write_text(json.dumps({"pad": "x" * MAX_AUTHORITY_BYTES}))
+    elif kind == "deep":
+        path.write_text("[" * 100_000)
+    elif kind == "list":
+        path.write_text("[1]")
+    elif kind == "binary":
+        path.write_bytes(b"\xff\xfe{}")
+    return path
+
+
+@linux_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "status"), [
+    ("regular", "present"),
+    ("missing", "absent"),
+    ("symlink", "unreadable"),
+    ("dangling", "unreadable"),
+    ("fifo", "unreadable"),
+    ("directory", "unreadable"),
+    ("oversize", "malformed"),
+    ("deep", "malformed"),
+    ("list", "malformed"),
+    ("binary", "malformed"),
+])
+async def test_the_far_side_reader_never_follows_or_blocks(
+    tmp_path: Path, kind: str, status: str,
+) -> None:
+    read = await asyncio.wait_for(_read(_entry(tmp_path, kind)), timeout=60)
+
+    assert read.status == status
+    assert (read.record is not None) is (status == "present")
+
+
+@linux_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["fifo", "dangling", "symlink", "directory", "deep"])
+async def test_recovery_keeps_ownership_unless_the_authority_is_absent(
+    tmp_path: Path, kind: str,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    _entry(tmp_path / "hosts", kind)
+    transport = _LocalFarSide()
+
+    with pytest.raises(ConnectionError, match="authority (unreadable|malformed)"):
+        await asyncio.wait_for(_spawner(transport, tmp_path).recover_record("s1"), timeout=60)
+
+    assert transport.reads == 1
+    assert transport.retire_requests == []
+
+
+@linux_only
+@pytest.mark.asyncio
+async def test_recovery_gives_up_only_on_an_absent_authority(tmp_path: Path) -> None:
+    (tmp_path / "hosts").mkdir()
+    transport = _LocalFarSide()
+
+    assert await _spawner(transport, tmp_path).recover_record("s1") is None
+    assert transport.reads == 1
+
+
+@linux_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["fifo", "dangling", "regular"])
+async def test_the_ready_poll_waits_through_an_unusable_authority(
+    tmp_path: Path, kind: str,
+) -> None:
+    # ``regular`` names this launch but carries no port or processes yet.
+    path = _entry(tmp_path, kind)
+    transport = _LocalFarSide()
+    spawner = sp.CodeSpaceSpawner(
+        cast(sp.RemoteTransport, transport), remote_dir=str(tmp_path), ready_timeout=1.5,
+    )
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            spawner._poll_state(str(path), str(tmp_path / "host.log"),
+                                session_id="s1", nonce=NONCE),
+            timeout=60,
+        )
+    assert transport.reads >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready", [
+    {"port": True, "pid": 7, "child_pid": 8},
+    {"port": 51000, "pid": "7", "child_pid": 8},
+    {"port": 51000, "pid": 7, "child_pid": 0},
+    {"port": 51000, "pid": 7, "child_pid": 8, "protocol_version": "1"},
+])
+async def test_the_ready_poll_needs_positive_integer_fields(ready: dict[str, Any]) -> None:
+    class Reader:
+        boundary = "container"
+        reads = 0
+
+        async def run(self, command: str, **_kwargs: object) -> tuple[int, str, str]:
+            if READ_MARKER not in command:
+                return 0, "", ""
+            Reader.reads += 1
+            record = {"session_id": "s1", "nonce": NONCE, **ready}
+            return 0, _reply("present", json.dumps(record)), ""
+
+    spawner = sp.CodeSpaceSpawner(
+        cast(sp.RemoteTransport, Reader()), remote_dir="/srv/agent", ready_timeout=1.0,
+    )
+    with pytest.raises(TimeoutError):
+        await spawner._poll_state("/srv/agent/hosts/host-s1.json", "/srv/agent/host.log",
+                                  session_id="s1", nonce=NONCE)
+    assert Reader.reads >= 2
+
+
+class _Verdicts:
+    """Answers each stop request with the next scripted ``(state, authority)``."""
+
+    boundary = "container"
+
+    def __init__(self, *verdicts: tuple[str, str]) -> None:
+        self.verdicts = list(verdicts)
+        self.retires: list[bool] = []
+
+    async def run(self, command: str, **_kwargs: object) -> tuple[int, str, str]:
+        assert STOP_MARKER in command
+        self.retires.append(_retires(shlex.split(command)[4]))
+        state, authority = self.verdicts.pop(0)
+        reason = "host exited" if state == "gone" else "host did not exit"
+        return 0, STOP_MARKER + json.dumps(
+            {"state": state, "reason": reason, "authority": authority}), ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("verdicts", "confirmed", "retires"), [
+    ([("gone", "kept"), ("gone", "retired")], True, [False, True]),
+    ([("gone", "kept"), ("gone", "absent")], True, [False, True]),
+    ([("gone", "kept"), ("gone", "superseded")], True, [False, True]),
+    # Phase 1 never retires; a reply claiming it did is not this request's.
+    ([("gone", "retired")], False, [False]),
+    ([("gone", "absent")], False, [False]),
+    # Phase 2 is gone only once the authority left; a kept one is pending.
+    ([("gone", "kept"), ("gone", "kept")], False, [False, True]),
+    ([("gone", "kept"), ("gone", "failed")], False, [False, True]),
+])
+async def test_each_cleanup_phase_accepts_only_its_own_verdicts(
+    tmp_path: Path, verdicts: list[tuple[str, str]], confirmed: bool, retires: list[bool],
+) -> None:
+    transport = _Verdicts(*verdicts)
+
+    assert await _spawner(transport, tmp_path)._abort_remote_launch(
+        str(tmp_path / "hosts" / "host-s1.json"), "s1", expected_nonce=NONCE,
+    ) is confirmed
+    assert transport.retires == retires
+
+
+@linux_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "status"), [
+    ("symlink", "unreadable"),
+    ("dangling", "unreadable"),
+    ("fifo", "unreadable"),
+    ("deep", "malformed"),
+])
+async def test_the_probe_shares_the_reader(tmp_path: Path, kind: str, status: str) -> None:
+    class Local:
+        async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+            rc, out, err = await _LocalFarSide().run(command, raw_stdout=True)
+            return rc, out, err
+
+    path = _entry(tmp_path, kind)
+    probe = await asyncio.wait_for(probe_host(Local(), str(path), []), timeout=60)
+
+    assert probe.authority == status

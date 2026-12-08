@@ -36,6 +36,7 @@ from agent_bridge.session_host.endpoints import (
     forward_from_endpoint,
     ssh_config_from_endpoint,
 )
+from agent_bridge.session_host.authority_read import READ_MARKER
 from agent_bridge.session_host.remote_stop import STOP_MARKER
 
 _HOST_SUPPORT = {
@@ -65,6 +66,13 @@ def _stop_arguments(command: Any) -> dict[str, Any]:
 def _stop_output(state: Any = "gone", reason: Any = None, authority: Any = "kept") -> str:
     reason = reason or ("host exited" if state == "gone" else "host did not exit")
     return STOP_MARKER + json.dumps({"state": state, "reason": reason, "authority": authority})
+
+
+def _read_output(record: Any = None, status: str = "present") -> str:
+    """One shared-reader reply: ``record`` present, or ``status`` with none."""
+    if record is None:
+        return READ_MARKER + json.dumps({"authority": status, "record": None})
+    return READ_MARKER + json.dumps({"authority": "present", "record": json.dumps(record)})
 
 
 class _FakeForward:
@@ -134,16 +142,19 @@ class _FakeTransport:
             self.stops.append(_stop_arguments(command))
             if self.stop_state == "gone":
                 self.liveness = "0:0"
-            out = _stop_output(self.stop_state) + self.stop_tail
+            # A retiring request reports the authority it retired.
+            retired = self.stop_state == "gone" and self.stops[-1]["retire"]
+            out = _stop_output(self.stop_state, authority="retired" if retired else "kept")
+            out += self.stop_tail
             # As ssh-manager does, stdout is trimmed unless asked for raw.
             return (0, out if raw_stdout else out.rstrip(), "")
-        if command.startswith("python3 -I -S "):
-            return self.preflight_result or (0, json.dumps(_HOST_SUPPORT), "")
-        if command.startswith("cat ") or command.startswith("if test -f "):
+        if READ_MARKER in command:
             state = dict(self._state)
             state.setdefault("session_id", self.launched_session_id or "sess1")
             state.setdefault("nonce", "test-nonce")
-            return (0, json.dumps(state), "")
+            return (0, _read_output(state), "")
+        if command.startswith("python3 -I -S "):
+            return self.preflight_result or (0, json.dumps(_HOST_SUPPORT), "")
         if command.startswith("b=$(cat "):
             return (0, self.liveness, "")
         if "/dev/tcp/127.0.0.1/" in command:
@@ -475,7 +486,8 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
                 events.append("identity-retire" if arguments["retire"] else "identity-cleanup")
                 if receipt == "garbled":
                     return 0, STOP_MARKER + "{", ""
-                return 0, _stop_output(receipt), ""
+                retired = receipt == "gone" and arguments["retire"]
+                return 0, _stop_output(receipt, authority="retired" if retired else "kept"), ""
             return await super().run(command, **kwargs)
 
     transport = Transport({}, exists=True, reverse_forwards=["12001:127.0.0.1:12002"])
@@ -583,7 +595,8 @@ async def test_submitted_launch_cleanup_refuses_absent_or_different_identity(
             [sys.executable, "-I", "-S", "-c", script], capture_output=True, text=True,
             timeout=10, creationflags=no_window_flags(),
         )
-        reasons.append(parse_stop_verdict(result.returncode, result.stdout).reason)
+        retire = bool(_stop_arguments(command)["retire"])
+        reasons.append(parse_stop_verdict(result.returncode, result.stdout, retire=retire).reason)
         return result.returncode, result.stdout, result.stderr
 
     owner = sp.CodeSpaceSpawner(SimpleNamespace(run=run))
@@ -725,7 +738,7 @@ async def test_post_launch_failure_requires_confirmed_remote_cleanup(
 
     class PollFailureTransport(_FakeTransport):
         async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
-            if command.startswith("cat "):
+            if READ_MARKER in command:
                 raise ConnectionError("transport dropped after launch")
             if STOP_MARKER in command and not cleanup_confirmed:
                 self.runs.append(command)
@@ -896,10 +909,10 @@ async def test_poll_state_ignores_stale_replacement_record() -> None:
             self.polls = 0
 
         async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
-            if command.startswith("cat "):
+            if READ_MARKER in command:
                 self.polls += 1
                 nonce = "old" if self.polls == 1 else "new"
-                return (0, json.dumps({
+                return (0, _read_output({
                     "session_id": "sess1",
                     "nonce": nonce,
                     "pid": 111,
@@ -951,7 +964,7 @@ async def test_remote_authority_read_failure_is_inconclusive(monkeypatch: pytest
 
     class FailedReadTransport(_FakeTransport):
         async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
-            if command.startswith("if test -f "):
+            if READ_MARKER in command:
                 return (255, "", "ssh transport failed")
             return await super().run(command, timeout=timeout)
 
@@ -1038,8 +1051,8 @@ async def test_remote_preflight_executes_relocated_current_core(monkeypatch: pyt
             await super().push_file(local_path, remote_path)
 
         async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
-            if command.startswith("python3 -I -S "):
-                assert staged.name in command and "--support-json" in command
+            if command.startswith("python3 -I -S ") and "--support-json" in command:
+                assert staged.name in command
                 assert not archive.exists()
                 result = subprocess.run(
                     [sys.executable, "-I", "-S", str(staged), "--support-json"],

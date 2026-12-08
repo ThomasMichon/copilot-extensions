@@ -83,7 +83,7 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
         await mgr.ensure_connected(host, _StaticSource(cfg), [])
         # The verdict must be the final line exactly as printed.
         result = await mgr.exec_command(host, command, timeout=20.0, raw_stdout=True)
-        verdict = parse_stop_verdict(result.exit_code, result.stdout)
+        verdict = parse_stop_verdict(result.exit_code, result.stdout, retire=False)
         confirmed_dead = verdict.gone
         if confirmed_dead:
             log.info("Remote Session Host stopped for session %s (%s)",

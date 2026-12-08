@@ -39,22 +39,30 @@ class _LocalFarSide:
     def __init__(self, *, blank_after: frozenset[int] = frozenset()) -> None:
         self.blank_after = blank_after
         self.retire_requests: list[bool] = []
+        self.reads = 0
 
     async def run(
         self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False,
     ) -> tuple[int, str, str]:
-        if STOP_MARKER in command:
+        if command.startswith("python3 -I -S -c "):
+            # Far-side Python (a stop or an authority read) runs under this
+            # interpreter, as the far side's python3 would run it.
             words = shlex.split(command)
             assert words[:4] == ["python3", "-I", "-S", "-c"]
-            header = words[4].split("\n", 1)[0].removeprefix("ARGS = ")
-            arguments = json.loads(ast.literal_eval(header))
-            index = len(self.retire_requests)
-            self.retire_requests.append(bool(arguments["retire"]))
+            tail = ""
+            if STOP_MARKER in command:
+                header = words[4].split("\n", 1)[0].removeprefix("ARGS = ")
+                arguments = json.loads(ast.literal_eval(header))
+                index = len(self.retire_requests)
+                self.retire_requests.append(bool(arguments["retire"]))
+                tail = "\n\n" if index in self.blank_after else ""
+            else:
+                self.reads += 1
             result = subprocess.run(
                 [sys.executable, "-I", "-S", "-c", words[4]],
                 capture_output=True, text=True, timeout=90, creationflags=no_window_flags(),
             )
-            out = result.stdout + ("\n\n" if index in self.blank_after else "")
+            out = result.stdout + tail
             return result.returncode, out if raw_stdout else out.rstrip(), result.stderr
         result = subprocess.run(
             ["bash", "-c", command], capture_output=True, text=True, timeout=30,
