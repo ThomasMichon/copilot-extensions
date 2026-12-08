@@ -11,12 +11,16 @@ from typing import Any
 
 import pytest
 
-from agent_machines import fleet_update, fleet_update_tasks, self_update_tasks
+from agent_machines import fleet_update, fleet_update_tasks, self_update, self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_windows_arguments
+from agent_machines.manifest import load_package
+from agent_machines.reconcile import Plan, RestoreResult, restore_result_to_dict
+from agent_machines.resources import ResourceContext, RunOutcome, apply_resources
 from agent_machines.scheduler_retirement import RetirementBusy, RetirementRefused
 from agent_machines.scheduler_retirement import WINDOWS_BUSY_MARKER, WINDOWS_MUTATION_MARKER
 from agent_machines.self_update_state import TIER_SPECS
 
+from ._helpers import base_package, write_package
 @pytest.fixture(autouse=True)
 def isolated_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
@@ -674,3 +678,59 @@ def test_busy_receipt_after_mutation_cannot_hide_partial_effects(
         record_task_config=lambda *args, **kwargs: pytest.fail("partial state was recorded"),
     )
     assert result.status == "error" and result.changed
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("failure", ["partial", "readback", "timeout", "busy"])
+def test_resource_restore_json_retains_actual_partial_effect_and_error_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, failure: str,
+) -> None:
+    use_windows(monkeypatch)
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(self_update, "shutil_which", lambda name: name)
+    payload = (
+        self_windows_payload(tmp_path, None) if kind == "self" else windows_payload(tmp_path)
+    )
+    payload["present"] = False
+    mutations: list[str] = []
+
+    def runner(argv: list[str]) -> RunOutcome:
+        if "Write-Output '" + WINDOWS_MUTATION_MARKER + "'" not in argv[-1]:
+            return RunOutcome(0, json.dumps(payload))
+        mutations.append(argv[-1])
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(
+                argv, 30, output=(WINDOWS_MUTATION_MARKER + "\n").encode("utf-8"),
+            )
+        if failure == "busy":
+            return RunOutcome(1, WINDOWS_BUSY_MARKER + "\n")
+        return RunOutcome(
+            0 if failure == "readback" else 1, WINDOWS_MUTATION_MARKER + "\n",
+            "controlled native failure" if failure == "partial" else "",
+        )
+
+    package = load_package(
+        write_package(
+            tmp_path / "repo", "scheduler.yaml",
+            base_package(
+                name="example/scheduler", schema_version=4, manage={},
+                resources=[{"type": kind + "-update", "tier": "sweep"}],
+            ),
+        ),
+        source_repo="example",
+    )
+    results = apply_resources(
+        [package], "box-1", "windows",
+        ResourceContext(tmp_path, {"example": tmp_path / "repo"}, "windows", runner=runner),
+        dry_run=False,
+    )
+    serialized = restore_result_to_dict(RestoreResult(
+        Plan("box-1", [], "fixture", ["example/scheduler"]), resource_results=results,
+    ))
+    assert len(mutations) == len(results) == 1
+    outcome = serialized["resources"][0]
+    assert outcome["changed"] is (failure != "busy")
+    assert outcome["status"] == ("deferred" if failure == "busy" else "error")
+    assert serialized["ok"] is (failure == "busy")

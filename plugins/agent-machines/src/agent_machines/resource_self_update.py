@@ -175,7 +175,7 @@ class SelfUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                False,
+                reconcile.changed,
                 False,
                 "defer",
                 detail=reconcile.detail,
@@ -186,7 +186,7 @@ class SelfUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                False,
+                reconcile.changed,
                 False,
                 "error",
                 detail=reconcile.detail,

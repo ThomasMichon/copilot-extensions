@@ -532,6 +532,10 @@ partial effect whether the runner raises `TimeoutExpired` or returns its
 timeout status. Captured receipts accept text or bytes; missing or incomplete
 output cannot prove the mutation never occurred. Query-only timeouts remain
 inspection failures without a scheduler effect.
+The self/fleet resource adapters retain the lifecycle's `changed` flag on
+error and deferred results, including the serialized restore outcome. Partial
+changes do not become successful convergence, and native busy deferral does
+not invent a change.
 Composed PowerShell controls use inert Windows
 providers and do not establish native COM mapping, lock cost or host acceptance.
 These explicit legacy operations do not enroll a new automatic-update owner
