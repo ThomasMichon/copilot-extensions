@@ -560,9 +560,16 @@ the independent watchdog remain enabled. Invalid policy or unavailable/contended
 transaction evidence reports an error/defer while still permitting unrelated
 maintenance; it does not record a successful sweep. An actually attempted suite
 update that fails or reports automatic-update inhibition still prevents restore,
-preserving the existing no-follow-on-work behavior. The transaction is released
-before restore. This neither enrolls an automatic owner nor changes scheduling,
-manual-update admission or incoming installation readiness.
+preserving the existing no-follow-on-work behavior. That suite transaction is
+released before restore; the maintenance-safe runtime-readiness/repair phase
+independently reacquires the same transaction and checks ownership before any
+runtime command. A competing transaction defers that phase, an owner/disable
+skips it, and invalid policy or unavailable admission reports an error, without
+preventing unrelated surface/resource/module work. Preview does not acquire or
+create a transaction. This closes the secondary installer path after a skipped
+suite update. Ordinary restore without `--maintenance-safe` is unchanged.
+This neither enrolls an automatic owner nor changes scheduling, manual-update
+admission or incoming installation readiness.
 
 ### `fleet-update`
 
@@ -607,7 +614,13 @@ handover inspection. It does not resolve or validate requirement packages and
 never stops, loads, unregisters or rewrites a scheduler artifact. Its stable
 response contract is `copilot-extensions.legacy-update-inventory`, version `1`,
 independent of the package version. It includes both `fleet` and `self` sweep
-observations and the optional automatic-update policy's state. Consumers may
+observations and the optional automatic-update policy's state. Its additive
+`capabilities` list declares `maintenance-runtime-admission-v1` when this actual
+provider enforces the automatic runtime-repair phase's ownership/transaction
+boundary. That declaration is not scheduler qualification or enrollment consent;
+older inventory providers without it do not establish this guard. Owner adoption
+must establish the needed support before enabling or rolling back to a provider;
+this source-only expansion does not expose enrollment. Consumers may
 ignore additive fields, but must check `ok`, `adoption_ready` and each artifact's
 `inspection_complete`, `present`, `in_flight`, `retirement_required` and
 `blocks_adoption` before interpreting readiness. Unknowns are JSON `null`,

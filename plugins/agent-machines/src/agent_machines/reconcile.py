@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from agent_procutil import no_window_kwargs
+from zdd.cutover_lock import CutoverLockedError
 
 from . import fleet_update as _fleet_update
 from . import fleet_update_state as _fleet_update_state
@@ -37,6 +38,7 @@ from .authority import (
     effective_authority,
     sort_decisions,
 )
+from .automatic_update_ownership import read_update_ownership, suite_update_transaction
 from .discover import current_platform
 from .manifest import RequirementPackage, resolve_for_machine
 from .surfaces import apply_surfaces, collect_contributions
@@ -174,6 +176,50 @@ def runtime_spot_check_results(
     plat: str,
     dry_run: bool,
     runner: _RuntimeCommandRunner = _runtime_command_runner,
+) -> list[_resources.ResourceResult]:
+    """Admit the automatic runtime phase separately from unrelated restore work."""
+    def inspect() -> list[_resources.ResourceResult]:
+        ownership = read_update_ownership(home)
+        if ownership.state == "refused" or ownership.hands_off_suite:
+            refused = ownership.state == "refused"
+            return [_resources.ResourceResult(
+                "runtime-spot-check", "suite", False, dry_run,
+                "error" if refused else "skip",
+                detail=ownership.detail + "; unrelated restore work remains enabled",
+                skipped_reason=None if refused else ownership.detail,
+            )]
+        return _runtime_spot_check_results(
+            home=home, plat=plat, dry_run=dry_run, runner=runner,
+        )
+
+    if dry_run:
+        return inspect()
+    try:
+        transaction = suite_update_transaction(home)
+        transaction.acquire()
+    except CutoverLockedError as exc:
+        return [_resources.ResourceResult(
+            "runtime-spot-check", "suite", False, False, "defer",
+            detail=f"automatic runtime repair deferred; unrelated restore continues: {exc}",
+            deferred_reason=str(exc),
+        )]
+    except OSError as exc:
+        return [_resources.ResourceResult(
+            "runtime-spot-check", "suite", False, False, "error",
+            detail=f"automatic runtime repair admission failed: {exc}",
+        )]
+    try:
+        return inspect()
+    finally:
+        transaction.release()
+
+
+def _runtime_spot_check_results(
+    *,
+    home: Path,
+    plat: str,
+    dry_run: bool,
+    runner: _RuntimeCommandRunner,
 ) -> list[_resources.ResourceResult]:
     """Spot-check installed runtime plugins during maintenance-safe restores.
 

@@ -1,5 +1,5 @@
 {
-  "comment": "Honor automatic-update ownership in the self-sweep suite phase while preserving repository sync, maintenance restore and watchdog independence.",
+  "comment": "Honor automatic-update ownership across self-sweep suite updates and maintenance runtime repairs while preserving unrelated maintenance.",
   "changes": [
     {
       "plugin": "agent-machines",
