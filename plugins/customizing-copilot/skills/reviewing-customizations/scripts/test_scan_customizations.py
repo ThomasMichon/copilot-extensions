@@ -3261,6 +3261,33 @@ def test_context_budget_counts_always_applied_plugin_rule_bodies(
     assert row.split()[3:5] == ["1", str(len(body))]
 
 
+def test_context_budget_counts_a_plugin_rule_once_when_sources_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    plugin = tmp_path / "plugin"
+    (plugin / "rules").mkdir(parents=True)
+    body = "Always follow this policy.\n"
+    (plugin / "rules" / "policy.mdc").write_text(
+        f"---\ndescription: 'Policy'\nalwaysApply: true\n---\n{body}",
+        encoding="utf-8", newline="",
+    )
+    # --from-settings and --include-installed can both yield the same payload.
+    from_settings = scan.PluginSource(skills_root=plugin / "skills", origin="market/x")
+    from_installed = scan.PluginSource(skills_root=plugin / "skills", origin="installed/x")
+
+    budget = scan.build_context_budget(
+        repo, [from_settings, from_installed], home=tmp_path / "home",
+    )
+
+    static = budget["static_instruction_payloads"]
+    assert len(static["plugin_always_apply_rule_files"]) == 1
+    assert static["totals"]["characters"] == len(body)
+    assert budget["known_totals"]["characters"] == len(body)
+
+
 def test_metadata_inventory_covers_supported_repo_surfaces(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

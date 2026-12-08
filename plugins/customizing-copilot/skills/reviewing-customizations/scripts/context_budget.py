@@ -447,11 +447,20 @@ def capture_dynamic_session_files(
 
 
 def _plugin_rule_entries(root: Path, plugin_sources: list[PluginSource]) -> list[dict[str, Any]]:
-    """Measure the bodies of always-applied plugin rules; Copilot loads only the body."""
+    """Measure the bodies of always-applied plugin rules; Copilot loads only the body.
+
+    A plugin can arrive both from settings and from an installed-plugin scan,
+    so each rule file is counted once, by resolved path.
+    """
     entries: list[dict[str, Any]] = []
+    seen: set[Path] = set()
     for source in plugin_sources:
         aliases = ((source.payload_root, f"plugin:{source.origin}"),)
         for path, body in always_apply_rules(source.payload_root):
+            key = path.resolve()
+            if key in seen:
+                continue
+            seen.add(key)
             entries.append({"path": _display_path(path, root, aliases), **_text_metrics(body)})
     return sorted(entries, key=lambda entry: str(entry["path"]))
 
