@@ -516,6 +516,26 @@ def test_activation_retirement_is_inert_outside_its_scope(
     assert (legacy is None or _untouched(legacy)) and force.calls == []
 
 
+@pytest.mark.parametrize("endpoint", ["reachable", "unreachable"])
+def test_a_routed_pid_reused_by_a_later_process_is_never_retired(
+    endpoint: str, profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    # The route recorded another birth: its daemon exited and a later process now holds the pid.
+    _select("new")
+    replacement = serving(profile[handoff.LEGACY], LEGACY_PID)
+    _incoming(serving, profile[handoff.NEW])
+    route = mdc.routing_dir(profile[handoff.LEGACY]) / "active.json"
+    table = json.loads(route.read_text(encoding="utf-8"))
+    table["active"]["process_start_time"] = "17"
+    if endpoint == "unreachable":
+        table["active"]["port"] = mdc.pick_free_port()
+    route.write_text(json.dumps(table), encoding="utf-8")
+
+    assert handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0) == {"outcome": "no-other"}
+    time.sleep(0.1)
+    assert _untouched(replacement) and force.calls == [] and _record() is None
+
+
 def test_a_passive_peer_is_neither_retired_nor_trusted_as_serving(
     profile: Roots, serving: _Serving, force: SimpleNamespace,
 ) -> None:

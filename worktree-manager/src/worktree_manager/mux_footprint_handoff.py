@@ -803,6 +803,9 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
     birth = None if endpoint is None or endpoint.pid is None else process_start_time(endpoint.pid)
     if endpoint is None or birth is None:
         return {"outcome": "no-other"}
+    if endpoint.process_start_time is not None and endpoint.process_start_time != birth:
+        # The routed daemon exited and its pid was reused: never adopt the later process's identity.
+        return {"outcome": "no-other"}
     other = LEGACY if footprint == NEW else NEW
     target = {
         "footprint": other, "pid": endpoint.pid, "birth": birth,
