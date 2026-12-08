@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 3.4, approved. Two design critiques have been folded in
+Status: revision 3.5, approved. Two design critiques have been folded in
 (Appendix A and A.2), followed by an author consistency pass (A.3). The
 open questions in section 18 are decided. Revision 3.1 records those
 decisions. Revision 3.2 changes how the Host looks up the peer's uid
@@ -13,8 +13,10 @@ retirement into F7a and F7b (sections 12 and 14), and keeps the v1 launch
 path until F7b (section 13). Revision 3.4 folds in the second review of
 the landed note (Appendix A.5): a v1 launch that never reached readiness
 is released by P3 only when P3 also excludes delayed execution, and a v1
-record must settle before a resume starts v2 (sections 12 and 14). The
-design is otherwise unchanged from revision 3.
+record must settle before a resume starts v2 (sections 12 and 14).
+Revision 3.5 (Appendix A.6) keeps the provider's legacy reply fields for
+mixed-version deployments (sections 8.1 and 14). The design is otherwise
+unchanged from revision 3.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
 SSH afterwards) and the driver-core Session Host they run.
 
@@ -634,11 +636,17 @@ Containers:
 
 - The bridge reads these through the agent-containers provider's
   `session-host-state` command. Today it returns only `name`, `running`
-  and `container_id`, with no engine identity. F4a extends it to a typed
-  reply: `{engine_id, container_id (full 64 hex), started_at, status,
-  pid_mode}`. The provider reads the engine `info`, then `inspect`, then
-  `info` again, and fails if the two engine IDs differ, so the reply
-  describes one engine.
+  and `container_id`, with no engine identity. F4a extends it
+  additively: `name`, `running` and `container_id` keep their current
+  meaning, because an older bridge deployed independently of the provider
+  still reads them (`ContainerTransport.is_running()` requires `name` and
+  `running is True`, and matches `container_id` by prefix). The reply gains
+  `engine_id`, `started_at`, `status` and `pid_mode`, and `container_id`
+  becomes the full 64-hex id, which still satisfies the older prefix match.
+  The provider reads the engine `info`, then `inspect`, then `info` again,
+  and fails if the two engine IDs differ, so the reply describes one
+  engine. A new bridge treats a reply without the new fields (an older
+  provider) as `unknown`, never as a proof.
 - At launch the bridge records the engine ID, the full container id,
   `State.StartedAt` and `HostConfig.PidMode`, read before and after
   `--prepare-launch` and again after the handshake (section 6.1, steps 3
@@ -1038,7 +1046,7 @@ Estimates are changed lines including tests.
 | F2b | driver-core: `--launch-v2` (instance check, bounded stdin secret, single fork and `setsid`, session lock, claim by the child, environment marker, registration, ready line); wires the drain-complete callback to file removal | survival after the launching process group and stdio close; `getsid(host_pid) == host_pid`; ready-line contract; a fenced launch never starts; a second launch while a Host holds `host.lock` reports `busy` without a claim; a delayed launch with a stale `init_start` or boot id refuses; a noisy startup file still yields the ready line; a stdin-consuming startup file fails with `bad-secret` | ~500 |
 | F3a | bridge: v2 client (`far_side_v2.py`: one strict parser per contract, handshake client); HostRecord v2 fields; selector; intent-before-effect launch in the spawner | end to end against the real bundle through a local subprocess transport (no ssh); the secret never in argv, environment, repr or logs; crash between intent and launch | ~750 |
 | F3b | bridge: reattach and rediscovery (10.2, and the live and launching adopt paths of 10.3) | drop the forward mid-session, then ATTACH replay; bridge restart from the index; a `launching` record adopted from a hint; a hint from another instance ignored | ~600 |
-| F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended to `{engine_id, container_id, started_at, status, pid_mode}` with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation | ~600 |
+| F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended additively (legacy `name`, `running` and `container_id` kept; `engine_id`, full `container_id`, `started_at`, `status` and `pid_mode` added) with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation; mixed versions: an older bridge's `is_running()` against the new provider reply still reports a running container, and a new bridge against an older provider reply gets `unknown` | ~600 |
 | F4b | bridge: `Decision` type, proofs P1 to P4, the settle flow (10.4), stop, abort and recovery v2 branches, `reap_far_side_host` v2 dispatch (same signature), tombstones, unknown-launch blocking (10.5) | per-proof release; a property test that injects every failure at every step and asserts no release without a proof; no registration plus an unreachable target stays pending; a weak-scope `launching` record needs P4; a record with `p3_eligible = false` is never released by P3; a `busy` launch is fenced and the session stays reserved and blocked | ~750 |
 | F5 | driver-core: `host_census.py` and `--census`; bridge: settle step 4 and the 10.5 census case | zombie Host, exited-but-unreaped member, start-tick mismatch, environment-marker member, `hidepid` or `EACCES` gives `unknown`, disagreeing scans, instance mismatch | ~400 |
 | F6 | selector default becomes v2; delete the section 13 F6 items (v1 negative-release decisions only); legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3, and a never-ready v1 record only on CodeSpace `Deleted` (a v1 container launch failing before ready stays pending under `stopped`, `restarted` and `removed`); a pending v1 record blocks new launches for its session; lost TERMINATE: resume refused until P3 or `forget`; selector-1 launch test (launch, v1 readiness, v1 ATTACH, stop pending until P3) | deletion-heavy; added lines ~300 |
@@ -1223,3 +1231,9 @@ declined.
 |---|---|---|---|
 | 5-1 | Pinned P3 cannot safely settle a v1 launch that never reached readiness. The v1 launcher has no instance check or claim fence, so a delayed launch command can arrive after the runtime restarts and the reservation is released, and start a second Host. | Accepted. A never-ready v1 record is released by P3 only when P3 also excludes delayed execution, which only CodeSpace `Deleted` does (under a stated name-reuse assumption). Container `stopped`, `restarted` and `removed`, and CodeSpace `Shutdown` and `Archived`, leave it pending until `forget`: v1 reaches a container through its SSH endpoint, which a replacement container can answer. F6 tests a v1 container launch that fails before ready. | 12, 14 |
 | 5-2 | Migration started v2 before the v1 launch had settled. v1 TERMINATE has no acknowledgement, so if it is lost the old Host keeps running, and it does not hold v2's `host.lock`. | Accepted. A pending v1 record keeps its session reserved and blocks every new launch for it (`legacy-launch-unsettled`). Migration resumes only after the v1 record settles by P3 or `forget`. F6 and F7a test a lost TERMINATE. | 12, 14 |
+
+### A.6 Revision 3.5: third review of the landed note
+
+| # | Finding | Resolution | Sections |
+|---|---|---|---|
+| 6-1 | The extended `session-host-state` reply omitted `name` and `running`, which an older bridge deployed independently of the provider requires; a running container would look stopped. | Accepted. F4a extends the reply additively: `name`, `running` and `container_id` keep their meaning (the full 64-hex id still satisfies the older prefix match), and the new fields are added. A new bridge treats a reply without them as `unknown`. F4a tests both mixed-version directions. | 8.1, 14 |
