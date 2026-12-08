@@ -55,6 +55,7 @@ from agent_bridge.session_host.ssh_destination import (
     SshTransportTimeout,
 )
 from agent_bridge.session_host.ssh_probe import PROBE_MARKER
+from agent_bridge.session_host.ssh_remote_scripts import DIRECTORY_SAFE, DIRECTORY_UNSAFE
 from agent_bridge.session_host.ssh_spawner import (
     MeshReadyTimeout,
     MeshSshSpawner,
@@ -227,21 +228,30 @@ class _FakeTransport:
     """Far-side double answering each probe from a scripted sequence.
 
     The ``/proc`` view check (:func:`.remote_stop.procfs_view_command`) is
-    answered with ``procfs``.
+    answered with ``procfs``, the state directory check
+    (:func:`.ssh_remote_scripts.private_directory_check`) with ``directory``.
     """
 
     boundary = "ssh"
     host_alias = "mesh-a"
 
-    def __init__(self, outputs: tuple[Output, ...], procfs: Output = FULL) -> None:
+    def __init__(
+        self, outputs: tuple[Output, ...], procfs: Output = FULL,
+        directory: Output | tuple[int, str] = DIRECTORY_SAFE,
+    ) -> None:
         self.outputs = _fresh(outputs)
         self.procfs = _fresh((procfs,))[0]
+        self.directory = directory
         self.commands: list[str] = []
         self.remote_dir = REMOTE_DIR
 
     async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         self.commands.append(command)
-        if PROCFS_VIEW_MARKER in command:
+        if DIRECTORY_SAFE in command:
+            if isinstance(self.directory, tuple):
+                return self.directory[0], self.directory[1], ""
+            output = self.directory
+        elif PROCFS_VIEW_MARKER in command:
             output = self.procfs
         else:
             output = self.outputs.pop(0) if len(self.outputs) > 1 else self.outputs[0]
@@ -264,6 +274,10 @@ class _FakeTransport:
     def assert_read_only(self) -> None:
         for command in self.commands:
             assert STOP_MARKER not in command, "a fresh launch never asks a Host to stop"
+            if DIRECTORY_SAFE in command:
+                # Its ``find -perm`` tests read as "rm "; it changes nothing.
+                assert not any(word in command for word in ("mkdir", "chmod", "kill"))
+                continue
             assert not any(word in command for word in _FORBIDDEN), command
 
 
@@ -295,12 +309,13 @@ _LAUNCHED = object()
 
 async def _spawn_outcome(
     outputs: tuple[Output, ...], monkeypatch: pytest.MonkeyPatch, *, procfs: Output = FULL,
+    directory: Output | tuple[int, str] = DIRECTORY_SAFE,
 ) -> str:
     async def fake_spawn(self: Any, child_argv: list[str], **kwargs: Any) -> object:
         return _LAUNCHED
 
     monkeypatch.setattr(CodeSpaceSpawner, "spawn", fake_spawn)
-    transport = _FakeTransport(outputs, procfs)
+    transport = _FakeTransport(outputs, procfs, directory)
     spawner = _spawner(transport)
     try:
         result: object = await spawner.spawn(["copilot"], session_id="s1")
@@ -318,6 +333,19 @@ async def _spawn_outcome(
 async def test_spawn_follows_the_contract(row: Row, monkeypatch: pytest.MonkeyPatch) -> None:
     outcome = await _spawn_outcome(row.outputs, monkeypatch, procfs=row.procfs)
     assert outcome == row.spawn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("directory", [
+    DIRECTORY_UNSAFE, (1, DIRECTORY_SAFE), (0, SECRET), "",
+    ConnectionError(SECRET), SshTransportTimeout("timed out"),
+], ids=["unsafe", "failed", "malformed", "empty", "unreachable", "timeout"])
+async def test_spawn_trusts_no_probe_without_a_private_state_directory(
+    directory: Output | tuple[int, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A clean probe alone cannot launch: an "absent" authority file only
+    # counts in a state directory no other account could replace.
+    assert await _spawn_outcome((CLEAN,), monkeypatch, directory=directory) == "refuse"
 
 
 # -- probe-output fuzz ------------------------------------------------------
@@ -452,6 +480,11 @@ class _MeshFarSide:
         self.preflight = preflight or (0, json.dumps(_HOST_SUPPORT), "")
         self.launch = launch
         self.state = state
+        #: Raw receipt text, read in place of ``state`` when set.
+        self.state_text: str | None = None
+        #: Replies to the state directory's read-only check and its creation.
+        self.directory_check = (0, DIRECTORY_SAFE, "")
+        self.directory_create = (0, DIRECTORY_SAFE, "")
         self.reverse = list(reverse or [])
         self.commands: list[str] = []
         self.pushed: list[str] = []
@@ -473,6 +506,8 @@ class _MeshFarSide:
 
     async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         self.commands.append(command)
+        if DIRECTORY_SAFE in command:
+            return self.directory_create if "mkdir -p" in command else self.directory_check
         if PROCFS_VIEW_MARKER in command:
             return 0, FULL, ""
         if PROBE_MARKER in command:
@@ -487,6 +522,8 @@ class _MeshFarSide:
                 raise self.launch
             return self.launch
         if command.startswith("cat "):
+            if self.state_text is not None:
+                return 0, self.state_text, ""
             if self.state is None:
                 return 0, "", ""
             return 0, json.dumps({"session_id": "s1", "nonce": NONCE, **self.state}), ""
@@ -507,7 +544,9 @@ class _MeshFarSide:
 
 NONCE = "launch-nonce"
 #: The version-2 receipt a launched Host publishes once it runs.
-_READY = _authority(nonce=NONCE, protocol_version=proto.PROTOCOL_VERSION)
+_READY = _authority(
+    nonce=NONCE, protocol_version=proto.PROTOCOL_VERSION, lifetime_policy="acp",
+)
 
 
 @pytest.fixture
@@ -673,23 +712,75 @@ async def test_mesh_ready_requires_the_full_identity_of_this_launch(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_launchable")
-async def test_mesh_relay_failure_logs_no_far_side_detail(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    far = _MeshFarSide(state=_READY, reverse=["4100:127.0.0.1:4100"])
+@pytest.mark.parametrize("policy", ["missing", None, "legacy", "cli"])
+async def test_mesh_ready_requires_the_acp_lifetime_policy(policy: str | None) -> None:
+    # The verified stop terminates only an ``acp`` Host, so a Host running
+    # under any other policy could never be stopped: it is never "ready".
+    state = dict(_READY)
+    if policy == "missing":
+        del state["lifetime_policy"]
+    else:
+        state["lifetime_policy"] = policy
+    far = _MeshFarSide(state=state)
 
-    with caplog.at_level(logging.WARNING, logger=spawner_module.log.name):
-        spawned = await _spawner(far, ready_timeout=5).spawn(["copilot"], session_id="s1")
+    with pytest.raises(MeshReadyTimeout):
+        await _spawner(far, ready_timeout=0.2).spawn(["copilot"], session_id="s1")
 
-    assert spawned.relay == []
-    assert _Relay.instances and all(
-        relay.kw.get("redact_diagnostics") is True for relay in _Relay.instances
-    )
-    warnings = [r for r in caplog.records if "continuing auth-light" in r.getMessage()]
-    assert len(warnings) == 1
-    assert not warnings[0].exc_info
-    assert "stage=start, RuntimeError" in warnings[0].getMessage()
-    assert SECRET not in caplog.text
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+async def test_a_too_deeply_nested_receipt_is_not_ready_yet() -> None:
+    # json raises RecursionError, not ValueError, on deep nesting; it must
+    # keep the launch waiting like any other unparseable receipt.
+    far = _MeshFarSide()
+    far.state_text = "[" * 100_000
+
+    with pytest.raises(MeshReadyTimeout) as caught:
+        await _spawner(far, ready_timeout=0.2).spawn(["copilot"], session_id="s1")
+
+    _assert_value_free(caught.value)
+    reads = [command for command in far.commands if command.startswith("cat ")]
+    assert len(reads) > 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+@pytest.mark.parametrize("source", ["transport", "spawner"])
+async def test_mesh_refuses_a_launch_that_would_carry_a_credential_relay(source: str) -> None:
+    # A relay rides its own SSH connection, which the machine-identity guard
+    # never checks: the launch is refused before any SSH call, detached even
+    # inside a caller's handler.
+    relay = ["4100:127.0.0.1:4100"]
+    far = _MeshFarSide(state=_READY, reverse=relay if source == "transport" else None)
+    admissions = _Admissions()
+    kwargs: dict[str, Any] = {"reverse_forwards": relay} if source == "spawner" else {}
+    spawner = _spawner(far, ready_timeout=5, launch_admission=admissions, **kwargs)
+
+    with pytest.raises(RemoteSpawnCleanupPendingError, match="credential relays") as caught:
+        try:
+            raise RuntimeError(SECRET)
+        except RuntimeError:
+            await spawner.spawn(["copilot"], session_id="s1")
+
+    _assert_value_free(caught.value)
+    assert far.commands == [] and far.pushed == [] and far.verify_calls == 0
+    assert admissions.calls == []
+    assert _Relay.instances == [] and _Forward.instances == []
+
+
+@pytest.mark.asyncio
+async def test_build_ssh_spawner_refuses_a_transport_carrying_relays() -> None:
+    target = SpawnTarget(type="ssh", host="mesh-a", project="proj", cwd="/w")
+    far = _MeshFarSide(reverse=["4100:127.0.0.1:4100"])
+
+    with pytest.raises(ValueError, match="credential relays") as caught:
+        try:
+            raise RuntimeError(SECRET)
+        except RuntimeError:
+            await build_ssh_spawner(target, transport=cast(Any, far))
+
+    _assert_value_free(caught.value)
+    assert far.commands == []
 
 
 @pytest.mark.asyncio
@@ -732,6 +823,26 @@ async def test_build_ssh_spawner_uses_a_per_user_directory_under_home() -> None:
     assert spawner.boundary == "ssh"
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+@pytest.mark.parametrize(("shell", "expected"), [(None, "bash"), ("sh", "sh"), ("ZSH", "zsh")])
+async def test_mesh_launch_runs_under_the_targets_login_shell(
+    shell: str | None, expected: str,
+) -> None:
+    target = SpawnTarget(
+        type="ssh", host="mesh-a", project="proj", cwd="/w", ssh_shell=shell,
+    )
+    far = _MeshFarSide(state=_READY)
+    spawner = await build_ssh_spawner(
+        target, transport=cast(Any, far), ready_timeout=5, launch_admission=_Admissions(),
+    )
+
+    await spawner.spawn(["copilot"], session_id="s1")
+
+    [launch] = [command for command in far.commands if "setsid nohup" in command]
+    assert shlex.split(launch)[:2] == [expected, "-lc"]
+
+
 # -- durable admission, binding and detached errors -------------------------
 
 
@@ -771,6 +882,57 @@ async def test_mesh_refuses_to_launch_without_or_against_its_admission() -> None
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_launchable")
+async def test_mesh_trusts_no_absent_authority_in_a_replaceable_state_directory() -> None:
+    # Another account that could swap the state directory (or a link on the
+    # way to it) could hide an earlier launch's authority file from the probe.
+    far = _MeshFarSide(state=_READY)
+    far.directory_check = (0, DIRECTORY_UNSAFE, "")
+
+    with pytest.raises(RemoteSpawnCleanupPendingError, match="not private") as caught:
+        await _spawner(far).spawn(["copilot"], session_id="s1")
+
+    _assert_value_free(caught.value)
+    [check] = far.commands
+    assert DIRECTORY_SAFE in check and "mkdir" not in check
+    assert shlex.quote(STATE.rsplit("/", 1)[0]) in check
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+@pytest.mark.parametrize("reply", [
+    (0, DIRECTORY_UNSAFE, ""), (1, DIRECTORY_SAFE, ""), (0, SECRET, SECRET),
+], ids=["unsafe", "failed", "malformed"])
+async def test_mesh_creates_the_state_directory_privately_before_admitting_a_launch(
+    reply: tuple[int, str, str],
+) -> None:
+    far = _MeshFarSide(state=_READY)
+    far.directory_create = reply
+    admission = _Admissions()
+
+    with pytest.raises(RemoteSpawnCleanupPendingError, match="state directory") as caught:
+        await _spawner(far, launch_admission=admission).spawn(["copilot"], session_id="s1")
+
+    _assert_value_free(caught.value)
+    assert admission.calls == []
+    assert not far.launched()
+    assert not any(STOP_MARKER in command for command in far.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+async def test_mesh_launch_finds_its_state_directory_already_private() -> None:
+    far = _MeshFarSide(state=_READY)
+
+    await _spawner(far, ready_timeout=5).spawn(["copilot"], session_id="s1")
+
+    [create] = [c for c in far.commands if DIRECTORY_SAFE in c and "mkdir -p" in c]
+    [launch] = [c for c in far.commands if "setsid nohup" in c]
+    assert far.commands.index(create) < far.commands.index(launch)
+    assert shlex.quote(STATE.rsplit("/", 1)[0]) in create
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
 async def test_mesh_launch_starts_nothing_over_an_authority_that_appeared(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -796,6 +958,8 @@ async def test_mesh_launch_starts_nothing_over_an_authority_that_appeared(
 
 def _probe_reply(output: str) -> Callable[..., Any]:
     async def run(command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+        if DIRECTORY_SAFE in command:
+            return 0, DIRECTORY_SAFE, ""
         return 0, output, ""
 
     return run

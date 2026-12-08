@@ -1721,9 +1721,19 @@ bridge treats such a record.
 
 `build_ssh_spawner` (`session_host/ssh_spawner.py`) builds the launch half for
 a target that `far_side_ssh_supported` accepts: a POSIX shell, a valid host
-alias, not elevated and no CodeSpace or container. A target it refuses has no
-local-Host fallback. Session start does not call it yet; recovery of a
-launched mesh Host is a later change.
+alias, not elevated, no CodeSpace or container, and only environment-only
+auth hooks. A target it refuses has no local-Host fallback. Session start does
+not call it yet; recovery of a launched mesh Host is a later change.
+
+- **Login shell.** The launch command runs under the target's own validated
+  POSIX login shell (`sh`, `bash` or `zsh`, as `<shell> -lc`). CodeSpace and
+  container launches keep `bash`.
+- **No credential relays yet.** A relay's reverse forward rides its own SSH
+  connection, and nothing yet proves that connection reaches the machine the
+  launch transport verified. A target with a relay hook is therefore not
+  supported, and a spawner or supplied transport carrying relay reverse
+  forwards is refused before any SSH call. Relays return once that
+  connection's machine identity is pinned.
 
 - **Per-user directory.** The bundle and Host logs live under
   `$HOME/.cache/agent-bridge/session-host`, resolved over SSH, rather than a
@@ -1733,7 +1743,16 @@ launched mesh Host is a later change.
   (both the logical and the symlink-resolved path), that the directory is a
   real directory the account owns and nobody else can write, and then makes
   it `0700`. A directory others can write is refused, never repaired. A file
-  directly below `/` is refused before any command runs.
+  directly below `/` is refused before any command runs. The ancestor check
+  walks each symlink on the path one link at a time, so a link another
+  account owns, or one in a directory another account could change, is
+  refused wherever it leads.
+- **Private state directory.** The session's authority file lives outside
+  the bundle cache, so its directory gets the same check. The read-only probe
+  checks it before an absent authority file counts as evidence (an absence
+  proves nothing in a directory another account could swap), and it is
+  created `0700` the same way before the launch is admitted. A directory that
+  fails either check refuses the launch.
 - **Durable admission.** A detached launch outlives the bridge, so the
   caller holds the session's launch lock from the probe until the Host is
   indexed and passes `launch_admission(session_id, nonce)`. Through the launch
@@ -1753,8 +1772,9 @@ launched mesh Host is a later change.
   `RemoteSpawnCleanupPendingError`, so the caller keeps the session's
   ownership.
 - **Ready means this launch.** The ready poll accepts only a state file that
-  parses as a full authority for this session, carries this launch's nonce
-  and the Host protocol version, and reports `running`.
+  parses as a full authority for this session, carries this launch's nonce,
+  the Host protocol version and the `acp` lifetime policy, and reports
+  `running`. A receipt too deeply nested to parse counts as not ready yet.
 - **Verified bundle.** A bundle already on the far side is reused only when
   it is a regular file the account owns, not a symlink or hard link and not
   writable by others, and its size and SHA-256 match the local one. Anything

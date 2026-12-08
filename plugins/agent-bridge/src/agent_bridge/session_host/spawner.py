@@ -241,8 +241,9 @@ def build_remote_launch(
     active_reap_seconds: float = 0.0,
     policy_context: str | None = None,
     replace_state: bool = True,
+    login_shell: str = "bash",
 ) -> str:
-    """Assemble the far-side bash command that launches a survivable Host.
+    """Assemble the far-side login-shell command that launches a survivable Host.
 
     ``setsid nohup … </dev/null &`` detaches the Host from the launch SSH channel
     so it **outlives the channel closing** (the POSIX survival seam, validated in
@@ -255,7 +256,8 @@ def build_remote_launch(
     authority. Fresh hosts use ACP lifetime: disconnect is not a stop
     request, and unqualified idle evidence cannot expire the child. The reap
     options remain accepted by the core but apply only to legacy lifetime.
-    Paths are POSIX (the far side is Linux).
+    Paths are POSIX (the far side is Linux); the command is POSIX shell, run
+    as ``login_shell -lc`` (a POSIX login shell the caller validated).
     """
     import posixpath
 
@@ -302,7 +304,7 @@ def build_remote_launch(
         f"{env_prefix}setsid nohup {host_cmd} "
         f"</dev/null >{shlex.quote(log_remote)} 2>&1 & echo launched"
     )
-    return wrap_login_shell(prep + launch)
+    return wrap_login_shell(prep + launch, login_shell)
 
 
 class CodeSpaceSpawner:
@@ -328,6 +330,8 @@ class CodeSpaceSpawner:
     #: :func:`build_remote_launch`); a boundary whose Hosts outlive the bridge
     #: refuses instead.
     replace_launch_state: bool = True
+    #: The far-side login shell the launch runs under (see :func:`build_remote_launch`).
+    launch_shell: str = "bash"
 
     def __init__(
         self,
@@ -444,7 +448,7 @@ class CodeSpaceSpawner:
             )
         try:
             support = json.loads(preflight_out)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             support = None
         if not (
             isinstance(support, dict)
@@ -511,7 +515,7 @@ class CodeSpaceSpawner:
             unexpected_reap_seconds=self._unexpected_reap_seconds,
             active_reap_seconds=self._active_reap_seconds,
             policy_context=policy_context,
-            replace_state=self.replace_launch_state,
+            replace_state=self.replace_launch_state, login_shell=self.launch_shell,
         )
         await self._admit_launch(session_id, nonce)
         try:

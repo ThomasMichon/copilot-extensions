@@ -326,7 +326,7 @@ def load(name):
         return None, "authority malformed"
     try:
         record = json.loads(raw.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "authority malformed"
     if not isinstance(record, dict):
         return None, "authority malformed"
@@ -626,7 +626,7 @@ def parse_stop_verdict(returncode: int | None, output: str | None) -> StopVerdic
     body = text[start + len(STOP_MARKER):].strip().splitlines()
     try:
         data = json.loads(body[0]) if body else None
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
         return StopVerdict(False, "stop output malformed")

@@ -677,7 +677,7 @@ def test_build_remote_launch_threads_reap_bounds() -> None:
 def test_a_launch_that_keeps_state_starts_nothing_over_an_existing_authority(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: str,
 ) -> None:
-    monkeypatch.setattr(sp, "wrap_login_shell", lambda command: command)
+    monkeypatch.setattr(sp, "wrap_login_shell", lambda command, shell="bash": command)
     state = tmp_path / "hosts" / "host-s1.json"
     state.parent.mkdir()
     if existing == "file":

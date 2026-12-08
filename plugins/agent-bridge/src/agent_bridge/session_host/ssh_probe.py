@@ -76,7 +76,7 @@ if path:
     else:
         try:
             record = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             record = None
         if isinstance(record, dict):
             result["authority"] = "present"

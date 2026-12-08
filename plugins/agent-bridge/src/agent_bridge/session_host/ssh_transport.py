@@ -10,7 +10,8 @@ stops or recovers a Host:
   resolving the alias through the same ``ssh -G`` profile the mesh launch uses.
 * :func:`far_side_ssh_supported` -- whether a target can use a far-side Host.
 * :func:`plan_ssh_auth_hooks` -- maps auth hooks onto Session Host relay
-  supervisors and child environment.
+  supervisors and child environment. A mesh launch does not accept relays
+  yet (see :data:`.ssh_spawner.RELAYS_UNSUPPORTED`).
 * :func:`ssh_remote_child_argv` -- the child command in the target's POSIX
   login shell.
 * :func:`ssh_transport_from_endpoint` -- the restart-time transport rebuilt
@@ -597,10 +598,12 @@ def far_side_ssh_supported(target: SpawnTarget) -> bool:
 
     True only for an unelevated ``ssh`` target whose host is an SSH profile
     name (:func:`~.ssh_destination.profile_alias`), whose remote shell is a
-    documented POSIX login shell, and whose auth hooks are a list that can all
-    ride credential-relay supervisors (see :func:`plan_ssh_auth_hooks`). Windows shells, unknown or
-    wrongly typed shells, malformed hooks, elevated targets and other target
-    kinds keep a bridge-machine Host.
+    documented POSIX login shell, and whose auth hooks are a list of
+    environment-only hooks (see :func:`plan_ssh_auth_hooks`). A hook that
+    needs a credential relay is not supported yet (see
+    :data:`.ssh_spawner.RELAYS_UNSUPPORTED`). Windows shells, unknown or
+    wrongly typed shells, malformed or relay hooks, elevated targets and other
+    target kinds cannot use a far-side Host.
     """
     if getattr(target, "type", None) != "ssh" or not profile_alias(getattr(target, "host", None)):
         return False
@@ -619,15 +622,20 @@ def far_side_ssh_supported(target: SpawnTarget) -> bool:
         return True
     if not isinstance(hooks, (list, tuple)):
         return False
-    return all(_classify_hook(hook).kind != "unsupported" for hook in hooks)
+    return all(_classify_hook(hook).kind == "env-only" for hook in hooks)
+
+
+def ssh_login_shell(target: SpawnTarget) -> str:
+    """The target's POSIX login shell (default ``bash``), or ``ValueError``."""
+    shell = _shell(target)
+    if shell not in POSIX_LOGIN_SHELLS:
+        raise ValueError("far-side SSH Session Host needs a POSIX login shell")
+    return shell
 
 
 def ssh_remote_child_argv(command: str, target: SpawnTarget) -> list[str]:
     """Wrap the mesh child command in the target's POSIX login shell."""
-    shell = _shell(target)
-    if shell not in POSIX_LOGIN_SHELLS:
-        raise ValueError("far-side SSH Session Host needs a POSIX login shell")
-    return [shell, "-lc", command]
+    return [ssh_login_shell(target), "-lc", command]
 
 
 @dataclass(frozen=True)

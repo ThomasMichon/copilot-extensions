@@ -9,6 +9,9 @@ Everything here is pure text: building a script never touches a connection.
 * :func:`install_script` / :func:`verify_script` -- install a file only if it
   arrives intact (size and SHA-256), never into a directory or through a
   symlink, and check a cached copy before reuse.
+* :func:`private_directory_check` / :func:`private_directory_script` -- check
+  (read-only) or create a directory private to this account, walking every
+  symlink on the way to it.
 
 Every far-side path is absolute and normalized
 (:func:`~.ssh_destination.checked_remote_path`) and shell-quoted.
@@ -145,29 +148,60 @@ def _digest_lines(source: str, unavailable: str) -> str:
     )
 
 
-#: Shell helpers for :func:`_private_directory`. ``shared D`` is true when
-#: ``D`` belongs to an account other than root and this one, when another
-#: account could rename or replace entries in it (group or world writable
-#: without the sticky bit), or when it cannot be read. ``ancestors P`` fails
-#: when any existing directory from ``/`` down to ``P`` is shared. ``find -H``
-#: judges a symlink named on its command line by the directory it names; the
-#: link itself is an entry of the directory above it, which is checked too.
-_ANCESTOR_CHECK = (
+#: Shell helpers for :func:`_private_directory`. ``foreign P`` is true when
+#: ``P`` itself (never what a symlink names) belongs to an account other than
+#: root and this one, or cannot be inspected. ``shared P`` is also true when
+#: another account could rename or replace entries in ``P`` (group or world
+#: writable without the sticky bit). ``walk P`` follows ``P`` from ``/`` one
+#: component at a time, as the kernel resolves it: every directory it passes
+#: through must not be shared, and every symlink must not be foreign before
+#: its target is read and followed (relative to the directory holding it, at
+#: most 40 links). Links ``pwd -P`` would resolve silently are judged on the
+#: way, so a link in a sticky directory that another account owns is refused
+#: even when it leads somewhere safe. A missing tail ends the walk (a later
+#: ``mkdir -p`` creates it below the checked directory) unless it climbs with
+#: ``..``. ``walk`` fails on anything unsafe or unreadable.
+_PATH_CHECK = (
     "uid=$(id -u) || exit $?\n"
+    "foreign() {\n"
+    '  o=$(find "$1" -prune ! -user 0 ! -user "$uid" -print) || return 0\n'
+    '  [ -n "$o" ]\n'
+    "}\n"
     "shared() {\n"
-    '  o=$(find -H "$1" -prune ! -user 0 ! -user "$uid" -print) || return 0\n'
-    '  [ -n "$o" ] && return 0\n'
-    '  o=$(find -H "$1" -prune \\( -perm -0020 -o -perm -0002 \\) ! -perm -1000 -print)'
+    '  foreign "$1" && return 0\n'
+    '  o=$(find "$1" -prune \\( -perm -0020 -o -perm -0002 \\) ! -perm -1000 -print)'
     " || return 0\n"
     '  [ -n "$o" ]\n'
     "}\n"
-    "ancestors() {\n"
-    "  p=$1\n"
+    "walk() {\n"
+    "  rest=$1 cur= hops=0\n"
+    "  shared / && return 1\n"
     "  while :; do\n"
-    '    if [ -e "$p" ] || [ -L "$p" ]; then shared "$p" && return 1; fi\n'
-    '    [ "$p" = / ] && return 0\n'
-    "    p=${p%/*}\n"
-    '    [ -n "$p" ] || p=/\n'
+    "    case $rest in\n"
+    "      /*) rest=${rest#/}; continue ;;\n"
+    "      '') return 0 ;;\n"
+    "    esac\n"
+    '    c=${rest%%/*}; rest=${rest#"$c"}\n'
+    "    case $c in\n"
+    "      .) continue ;;\n"
+    "      ..) cur=${cur%/*}; continue ;;\n"
+    "    esac\n"
+    "    p=$cur/$c\n"
+    '    if [ -L "$p" ]; then\n'
+    "      hops=$((hops + 1)); [ \"$hops\" -le 40 ] || return 1\n"
+    '      foreign "$p" && return 1\n'
+    '      t=$(readlink "$p" && printf x) || return 1\n'
+    "      t=${t%x}; t=${t%?}\n"
+    '      [ -n "$t" ] || return 1\n'
+    "      case $t in /*) cur= ;; esac\n"
+    "      rest=$t$rest\n"
+    '    elif [ -e "$p" ]; then\n'
+    '      shared "$p" && return 1\n'
+    "      cur=$p\n"
+    "    else\n"
+    '      case "$rest/" in */./*|*/../*) return 1 ;; esac\n'
+    "      return 0\n"
+    "    fi\n"
     "  done\n"
     "}\n"
 )
@@ -185,37 +219,74 @@ def private_file_path(path: object) -> str:
     return checked
 
 
+def _directory_checks(quoted: str, refuse: str) -> str:
+    """Refuse unless an existing ``quoted`` is a real directory only this account can write."""
+    return (
+        f"if [ -L {quoted} ] || [ ! -d {quoted} ] || [ ! -O {quoted} ]; then {refuse}; fi\n"
+        f"o=$(find {quoted} -prune \\( -perm -0020 -o -perm -0002 \\) -print) || exit $?\n"
+        f'[ -z "$o" ] || {refuse}\n'
+    )
+
+
 def _private_directory(path: str, refuse: str) -> str:
     """Create ``path``'s directory private to this account, or run ``refuse``.
 
     No account but root and this one may be able to replace the directory or
-    anything on the way to it, so every existing ancestor must be owned by
-    root or this account and not writable by others unless sticky (where only
-    an entry's owner can rename it). Both spellings are checked: the logical
-    path (each symlink on it is an entry of a checked directory) and, before
-    anything is created and again afterwards, the physical one the symlinks
-    resolve to. The directory itself must be a real directory this account
-    owns that nobody else can write: a cache another account could write may
-    hold files it can still change, so it is refused, never repaired. It is
-    then made ``0700``. ``path`` is checked by :func:`private_file_path`.
+    anything on the way to it: the path is walked link by link (``walk`` in
+    :data:`_PATH_CHECK`) before anything is created and again afterwards. The
+    directory itself must be a real directory, not a symlink, that this
+    account owns and nobody else can write: a cache another account could
+    write may hold files it can still change, so it is refused, never
+    repaired. It is then made ``0700``. ``path`` is checked by
+    :func:`private_file_path`.
     """
     directory = posixpath.dirname(private_file_path(path))
     quoted = shlex.quote(directory)
     return (
         "umask 077\n"
-        + _ANCESTOR_CHECK
-        + f"d={quoted}\n"
-        'while [ ! -d "$d" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done\n'
-        'real=$(cd -P "$d" && pwd -P) || exit $?\n'
-        f'ancestors "$real" && ancestors {shlex.quote(posixpath.dirname(directory))}'
-        f" || {refuse}\n"
+        + _PATH_CHECK
+        + f"walk {quoted} || {refuse}\n"
         f"mkdir -p {quoted} || exit $?\n"
-        f"if [ -L {quoted} ] || [ ! -O {quoted} ]; then {refuse}; fi\n"
-        f"o=$(find {quoted} -prune \\( -perm -0020 -o -perm -0002 \\) -print) || exit $?\n"
-        f'[ -z "$o" ] || {refuse}\n'
-        f"real=$(cd -P {quoted} && pwd -P) || exit $?\n"
-        f'ancestors "$real" || {refuse}\n'
-        f"chmod 700 {quoted} || exit $?\n"
+        f"walk {quoted} || {refuse}\n"
+        + _directory_checks(quoted, refuse)
+        + f"chmod 700 {quoted} || exit $?\n"
+    )
+
+
+#: :func:`private_directory_check` / :func:`private_directory_script` replies.
+DIRECTORY_SAFE = "__AGENT_BRIDGE_DIRECTORY_SAFE__"
+DIRECTORY_UNSAFE = "__AGENT_BRIDGE_DIRECTORY_UNSAFE__"
+
+
+def private_directory_check(path: str) -> str:
+    """Read-only POSIX script: may ``path``'s directory hold this account's private files?
+
+    Prints :data:`DIRECTORY_SAFE` when the walk to the directory (see
+    :data:`_PATH_CHECK`) finds nothing another account could replace and the
+    directory, if it exists, passes :func:`_private_directory`'s own checks;
+    otherwise :data:`DIRECTORY_UNSAFE`. Creates and changes nothing.
+    """
+    directory = posixpath.dirname(private_file_path(path))
+    quoted = shlex.quote(directory)
+    refuse = f"{{ echo {DIRECTORY_UNSAFE}; exit 0; }}"
+    return (
+        _PATH_CHECK
+        + f"walk {quoted} || {refuse}\n"
+        + f"if [ -e {quoted} ] || [ -L {quoted} ]; then\n"
+        + _directory_checks(quoted, refuse)
+        + f"fi\necho {DIRECTORY_SAFE}\n"
+    )
+
+
+def private_directory_script(path: str) -> str:
+    """POSIX script creating ``path``'s directory as :func:`_private_directory` does.
+
+    Prints :data:`DIRECTORY_SAFE` once the directory is private, else
+    :data:`DIRECTORY_UNSAFE` (nothing is created below an unsafe ancestor).
+    """
+    return (
+        _private_directory(path, f"{{ echo {DIRECTORY_UNSAFE}; exit 0; }}")
+        + f"echo {DIRECTORY_SAFE}\n"
     )
 
 

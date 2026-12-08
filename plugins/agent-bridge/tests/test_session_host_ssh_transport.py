@@ -46,6 +46,8 @@ from agent_bridge.session_host.ssh_destination import (
     strict_port,
 )
 from agent_bridge.session_host.ssh_remote_scripts import (
+    DIRECTORY_SAFE,
+    DIRECTORY_UNSAFE,
     HOME_END_MARKER,
     IDENTITY_MISMATCH_EXIT,
     IDENTITY_MISMATCH_MARKER,
@@ -54,6 +56,9 @@ from agent_bridge.session_host.ssh_remote_scripts import (
     identity_guard,
     identity_mismatch,
     parse_home_reply,
+    private_directory_check,
+    private_directory_script,
+    sh_command,
 )
 from agent_bridge.session_host.ssh_transport import (
     REMOTE_DIR_SUFFIX,
@@ -533,7 +538,9 @@ async def test_remote_paths_are_shell_quoted() -> None:
         ({"ssh_shell": "bash"}, True),
         ({"ssh_shell": "sh"}, True),
         ({"ssh_shell": "zsh"}, True),
-        ({"auth_hooks": [{"name": RELAY, "local_port": 4100}]}, True),
+        # A hook needing a credential relay cannot use a far-side Host yet.
+        ({"auth_hooks": [{"name": RELAY, "local_port": 4100}]}, False),
+        ({"auth_hooks": [{"name": RELAY, "local_port": 0, "env": {"E": "1"}}]}, True),
         ({"ssh_shell": "pwsh"}, False),
         ({"ssh_shell": "powershell"}, False),
         ({"ssh_shell": "cmd"}, False),
@@ -543,7 +550,7 @@ async def test_remote_paths_are_shell_quoted() -> None:
         ({"type": "command"}, False),
         ({"auth_hooks": [{"name": "other", "local_port": 5000}]}, False),
         # Malformed input keeps a bridge-machine Host; it never raises.
-        ({"auth_hooks": [{"name": RELAY, "local_port": "4100"}]}, True),
+        ({"auth_hooks": [{"name": RELAY, "local_port": "4100"}]}, False),
         ({"auth_hooks": [{"name": "env-only", "env": {"Y": "2"}}]}, True),
         ({"auth_hooks": [{"name": RELAY, "local_port": True}]}, False),
         ({"auth_hooks": [{"name": RELAY, "local_port": "abc"}]}, False),
@@ -2176,7 +2183,80 @@ async def test_a_symlinked_ancestor_is_judged_by_where_it_leads(
 
 @pytest.mark.asyncio
 @_POSIX_ONLY
-# A sticky world-writable cache passes the ancestor check, which trusts /tmp-style
+async def test_a_link_another_account_could_replace_is_refused_wherever_it_leads(
+    tmp_path: Path,
+) -> None:
+    # home -> open/lnk -> safe: the second link leads somewhere private, but it
+    # sits in a directory any account could rewrite, so it could be swapped
+    # between the check and the copy. Resolving the path in one step never
+    # sees that link; the walk judges every link on the way.
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    safe = tmp_path / "safe"
+    safe.mkdir(mode=0o700)
+    open_dir = tmp_path / "open"
+    open_dir.mkdir()
+    (open_dir / "lnk").symlink_to(safe, target_is_directory=True)
+    open_dir.chmod(0o777)
+    (tmp_path / "home").symlink_to(open_dir / "lnk", target_is_directory=True)
+    dest = tmp_path / "home" / "cache" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+
+    try:
+        with pytest.raises(SshRemoteError, match="not private to this account"):
+            await transport.verify_file(str(payload), str(dest))
+        with pytest.raises(SshRemoteError, match="not private to this account"):
+            await transport.push_file(str(payload), str(dest))
+        assert list(safe.iterdir()) == []
+    finally:
+        open_dir.chmod(0o700)
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_the_state_directory_is_checked_and_created_only_where_private(
+    tmp_path: Path,
+) -> None:
+    transport = _transport(_LocalShellManager())
+
+    async def reply(script: str) -> str:
+        code, out, _err = await transport.run(sh_command(script))
+        assert code == 0
+        return out.strip()
+
+    fresh = tmp_path / "home" / "sessions" / "host-s1.json"
+    assert await reply(private_directory_check(str(fresh))) == DIRECTORY_SAFE
+    assert not (tmp_path / "home").exists(), "the check creates nothing"
+    assert await reply(private_directory_script(str(fresh))) == DIRECTORY_SAFE
+    assert stat.S_IMODE(fresh.parent.stat().st_mode) == 0o700
+
+    # The authority file's directory reached through a link another account
+    # could swap: neither checked as private nor created.
+    safe = tmp_path / "safe"
+    safe.mkdir(mode=0o700)
+    open_dir = tmp_path / "open"
+    open_dir.mkdir()
+    (open_dir / "lnk").symlink_to(safe, target_is_directory=True)
+    open_dir.chmod(0o777)
+    linked = open_dir / "lnk" / "sessions" / "host-s1.json"
+    try:
+        assert await reply(private_directory_check(str(linked))) == DIRECTORY_UNSAFE
+        assert await reply(private_directory_script(str(linked))) == DIRECTORY_UNSAFE
+        assert list(safe.iterdir()) == []
+    finally:
+        open_dir.chmod(0o700)
+
+    # A state directory that is itself a link is refused, not followed.
+    (tmp_path / "home" / "linked").symlink_to(safe, target_is_directory=True)
+    target = tmp_path / "home" / "linked" / "host-s1.json"
+    assert await reply(private_directory_check(str(target))) == DIRECTORY_UNSAFE
+    assert await reply(private_directory_script(str(target))) == DIRECTORY_UNSAFE
+    assert stat.S_IMODE(safe.stat().st_mode) == 0o700
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+# A sticky world-writable cache passes the path walk, which trusts /tmp-style
 # directories; only the cache's own privacy check refuses it.
 @pytest.mark.parametrize("mode", [0o775, 0o1777], ids=["group-writable", "sticky-shared"])
 async def test_a_cache_others_can_write_is_refused_not_repaired(
@@ -2234,7 +2314,9 @@ async def test_an_unsafe_bundle_directory_reply_is_an_error() -> None:
 
 
 #: The utilities the copy and check scripts use besides a hash tool.
-_CORE_TOOLS = ("sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr", "id", "find")
+_CORE_TOOLS = (
+    "sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr", "id", "find", "readlink",
+)
 
 
 @pytest.mark.asyncio

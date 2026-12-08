@@ -21,11 +21,20 @@ persistent mesh machine needs:
   unchanged owner generation before it durably records the ``(session,
   nonce)`` submission. It runs just before the launch command is sent and
   raises to refuse it. Without it the spawner refuses to launch.
+* **Private state directory.** The authority file's directory, like the
+  bundle cache, must be one no other account could replace, nor any
+  directory or symlink on the way to it: the probe checks it read-only (an
+  absent authority file proves nothing in a directory another account could
+  swap), and it is created ``0700`` before the launch is admitted.
+* **No credential relays yet.** A relay's reverse forward runs on its own SSH
+  connection, which the per-command machine-identity guard cannot check, so a
+  launch that would carry one is refused before any SSH call (see
+  :data:`RELAYS_UNSUPPORTED`).
 * **Value-free diagnostics.** ssh and far-side output can carry the login
   user, destination, remote home or machine identity. Every error this
   spawner raises is detached from any cause or context, and keeps its text
   only for the spawner's own typed errors (see :func:`_launch_failure`);
-  every forward or relay it starts logs and raises without them
+  the forward it starts logs and raises without them
   (``redact_ssh_diagnostics``), and the Host log never leaves the far side.
 * **Verified bundle.** A bundle already on the far side is trusted only once
   its directory and every ancestor are safe from other accounts, and the
@@ -47,7 +56,7 @@ import asyncio
 import json
 import logging
 import shlex
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_remote_driver.session_host.protocol import PROTOCOL_VERSION
@@ -69,7 +78,19 @@ from .ssh_destination import (
     SshTransportTimeout,
 )
 from .ssh_probe import parse_authority, probe_host, remote_failure
-from .ssh_transport import MeshSshTransport, far_side_ssh_supported, ssh_remote_dir
+from .ssh_remote_scripts import (
+    DIRECTORY_SAFE,
+    DIRECTORY_UNSAFE,
+    private_directory_check,
+    private_directory_script,
+    sh_command,
+)
+from .ssh_transport import (
+    MeshSshTransport,
+    far_side_ssh_supported,
+    ssh_login_shell,
+    ssh_remote_dir,
+)
 
 if TYPE_CHECKING:
     from ..spawn_target import SpawnTarget
@@ -82,6 +103,13 @@ log = logging.getLogger("agent-bridge.session-host.ssh-spawner")
 #: sent, raising to refuse it (see the module docstring).
 LaunchAdmission = Callable[[str, str], Awaitable[None]]
 
+#: Why a mesh launch carrying credential-relay reverse forwards is refused: a
+#: relay rides its own SSH connection, and nothing yet proves that connection
+#: reaches the machine the transport verified, so the bridge's credential
+#: relay could be exposed to another server.
+RELAYS_UNSUPPORTED = (
+    "credential relays are not supported for mesh SSH Session Hosts yet"
+)
 #: Default bound for :meth:`MeshSshSpawner.aclose`.
 CLOSE_TIMEOUT = 20.0
 _POLL_INTERVAL = 0.5
@@ -133,15 +161,17 @@ def _ready_state(out: object, session_id: str, nonce: str) -> dict[str, Any] | N
     The far-side text is parsed as written (never stripped first). The receipt
     must be a version-2 authority with the full process identity the verified
     stop needs (:func:`.ssh_probe.parse_authority`), name this launch's nonce,
-    be ``running``, and publish the protocol version the bundle preflight
-    accepted. A partial or corrupt file keeps the launch waiting instead of
-    raising mid-launch.
+    be ``running``, run under the ``acp`` lifetime policy the launch requested
+    (the only policy the verified stop may terminate), and publish the
+    protocol version the bundle preflight accepted. A partial, corrupt or
+    too deeply nested file keeps the launch waiting instead of raising
+    mid-launch.
     """
     if not isinstance(out, str) or not out:
         return None
     try:
         data = json.loads(out)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or type(data.get("pid")) is not int:
         return None
@@ -152,10 +182,20 @@ def _ready_state(out: object, session_id: str, nonce: str) -> dict[str, Any] | N
     protocol = data.get("protocol_version")
     if (
         authority.nonce != nonce or authority.state != "running"
+        or data.get("lifetime_policy") != "acp"
         or type(protocol) is not int or protocol != PROTOCOL_VERSION
     ):
         return None
     return data
+
+
+def _directory_reply(rc: int, out: object) -> str | None:
+    """``"safe"``/``"unsafe"`` for a private-directory script's reply, else None."""
+    # ssh-manager drops the reply's trailing newline; nothing else is trimmed.
+    reply = out[:-1] if isinstance(out, str) and out.endswith("\n") else out
+    if rc != 0:
+        return None
+    return {DIRECTORY_SAFE: "safe", DIRECTORY_UNSAFE: "unsafe"}.get(cast(str, reply))
 
 
 class MeshSshSpawner(CodeSpaceSpawner):
@@ -169,13 +209,22 @@ class MeshSshSpawner(CodeSpaceSpawner):
     replace_launch_state = False
 
     def __init__(
-        self, *args: Any, launch_admission: LaunchAdmission | None = None, **kwargs: Any,
+        self, *args: Any, launch_admission: LaunchAdmission | None = None,
+        launch_shell: str = "bash", **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._launch_admission = launch_admission
+        #: The target's validated POSIX login shell, which runs the launch.
+        self.launch_shell = launch_shell
         #: Tracks cancellation cleanup that outlived one of this spawner's
         #: deadlines (see :class:`DeferredCleanup`); :meth:`aclose` drains it.
         self._cleanup = DeferredCleanup()
+
+    def _relay_specs(self) -> list[str]:
+        """Credential-relay specs from the spawner and its transport (see :meth:`spawn`)."""
+        get_reverse = getattr(self.transport, "reverse_forwards", None)
+        transport_specs = get_reverse() if callable(get_reverse) else []
+        return list(self._reverse_forwards) + list(transport_specs or [])
 
     async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> None:
         """Drain this spawner's and its transport's deferred cleanup within ``timeout``."""
@@ -254,15 +303,27 @@ class MeshSshSpawner(CodeSpaceSpawner):
 
     async def _admit_launch(self, session_id: str, nonce: str) -> None:
         # Runs just before the detached launch is sent: nothing runs yet, so a
-        # refusal here leaves nothing to clean up on the far side.
+        # refusal here leaves nothing to clean up on the far side. The
+        # authority file's directory is created private first (the launch
+        # command's own mkdir/chmod then find it in place): nothing on the way
+        # to it may be replaceable by another account, or a swapped directory
+        # could hide or redirect the receipt the verified stop relies on.
+        stage = "prepare the far side's Session Host state directory"
         try:
             if self._launch_admission is None:
                 raise LookupError
+            authority = await self._authority_path(session_id)
+            rc, out, _err = await self.transport.run(
+                sh_command(private_directory_script(authority)),
+                timeout=_STATE_READ_TIMEOUT,
+            )
+            if _directory_reply(rc, out) != "safe":
+                raise PermissionError
+            stage = "durably admit the mesh Session Host launch"
             await self._launch_admission(session_id, nonce)
         except Exception:
             pending = RemoteSpawnCleanupPendingError(
-                f"could not durably admit the mesh Session Host launch for {session_id}; "
-                "refusing to submit it"
+                f"could not {stage} for {session_id}; refusing to submit it"
             )
         else:
             return
@@ -271,15 +332,33 @@ class MeshSshSpawner(CodeSpaceSpawner):
     async def _refusal(self, session_id: str) -> str | None:
         """Why a fresh launch must not proceed, or ``None``; raises when it cannot inspect.
 
-        One read-only probe (authority file, boot id and pid 1) and the
-        verified stop's own ``/proc`` view check, under one deadline. Nothing
-        here signals or changes the far side.
+        A read-only check that no other account could replace the authority
+        file's directory or anything on the way to it
+        (:func:`.ssh_remote_scripts.private_directory_check`), one read-only
+        probe (authority file, boot id and pid 1) and the verified stop's own
+        ``/proc`` view check, under one deadline. Nothing here signals or
+        changes the far side.
         """
 
         async def inspect() -> str | None:
+            authority = await self._authority_path(session_id)
+            # An "absent" authority file only counts once no other account
+            # could have replaced the directory it lives in (or anything on
+            # the way to it): such a swap could hide an earlier launch.
+            rc, out, _err = await self.transport.run(
+                sh_command(private_directory_check(authority)),
+                timeout=_STATE_READ_TIMEOUT,
+            )
+            directory = _directory_reply(rc, out)
+            if directory is None:
+                raise ConnectionError("unreadable state directory check")
+            if directory == "unsafe":
+                return (
+                    "the far side's Session Host state directory is not private "
+                    "to this account"
+                )
             probe = await probe_host(
-                self.transport, await self._authority_path(session_id), (1,),
-                cleanup=self._cleanup,
+                self.transport, authority, (1,), cleanup=self._cleanup,
             )
             if not probe.boot_id or probe.process(1).status != "present":
                 return "the far side shows no usable Linux boot id and process table"
@@ -313,7 +392,9 @@ class MeshSshSpawner(CodeSpaceSpawner):
 
         Refuses -- raising :class:`RemoteSpawnCleanupPendingError`, so callers
         keep the session's ownership and never retry it as an ordinary
-        failure -- without a ``launch_admission``, when the probe
+        failure -- before any SSH call when the spawner or its transport
+        carries credential-relay reverse forwards (see :data:`RELAYS_UNSUPPORTED`)
+        or no ``launch_admission`` was supplied, when the probe
         (:meth:`_refusal`) refuses or cannot inspect the far side
         (unreachable, drifted, unparseable, past its deadline), when the
         admission fails, and when the launch command finds an authority file
@@ -323,8 +404,10 @@ class MeshSshSpawner(CodeSpaceSpawner):
         """
         failure: Exception
         try:
-            if self._launch_admission is None:
-                reason: str | None = "no durable launch admission was supplied"
+            if self._relay_specs():
+                reason: str | None = RELAYS_UNSUPPORTED
+            elif self._launch_admission is None:
+                reason = "no durable launch admission was supplied"
             else:
                 reason = await self._refusal(session_id)
         except asyncio.CancelledError:
@@ -347,6 +430,26 @@ class MeshSshSpawner(CodeSpaceSpawner):
                     f"refusing to launch a mesh Session Host for {session_id}: {reason}"
                 )
         raise_detached(failure)
+
+
+def _launch_transport(alias: str) -> MeshSshTransport:
+    """A relay-free launch transport for ``alias``; a refusal is detached."""
+    try:
+        return MeshSshTransport(alias)
+    except ValueError:
+        pass
+    raise_detached(ValueError("target does not support a far-side SSH Session Host"))
+
+
+def _has_relays(transport: object) -> bool:
+    """Whether ``transport`` carries reverse forwards (or cannot say), value-free."""
+    get_reverse = getattr(transport, "reverse_forwards", None)
+    if not callable(get_reverse):
+        return False
+    try:
+        return bool(list(get_reverse() or []))
+    except Exception:
+        return True
 
 
 async def _launch_remote_dir(transport: MeshSshTransport) -> str:
@@ -380,9 +483,6 @@ async def build_ssh_spawner(
     ready_timeout: float = 120.0,
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
-    reverse_forwards: Iterable[str] | None = None,
-    require_relay_ready: bool = False,
-    relay_ready_timeout: float | None = None,
     transport: MeshSshTransport | None = None,
     launch_admission: LaunchAdmission | None = None,
 ) -> MeshSshSpawner:
@@ -391,9 +491,11 @@ async def build_ssh_spawner(
     Raises ``ValueError`` unless :func:`.ssh_transport.far_side_ssh_supported`
     accepts ``target``: a target that cannot use a far-side Host is refused,
     with no local-Host fallback. A supplied ``transport`` must reach
-    ``target``'s own SSH profile; one for another alias raises ``ValueError``
-    before any SSH call. ``reverse_forwards`` are credential-relay specs from
-    :func:`.ssh_transport.plan_ssh_auth_hooks`.
+    ``target``'s own SSH profile and carry no credential-relay reverse
+    forwards (see :data:`RELAYS_UNSUPPORTED`); otherwise this raises
+    ``ValueError`` before any SSH call.
+    The launch command runs under ``target``'s own POSIX login shell
+    (:func:`.ssh_transport.ssh_login_shell`).
 
     The spawner launches only fresh Hosts (see the module docstring).
     ``launch_admission(session_id, nonce)`` runs under the caller's session
@@ -413,12 +515,14 @@ async def build_ssh_spawner(
     """
     if not far_side_ssh_supported(target):
         raise_detached(ValueError("target does not support a far-side SSH Session Host"))
-    if transport is not None and getattr(transport, "host_alias", None) != target.host:
+    if transport is None:
+        transport = _launch_transport(str(target.host))
+    elif getattr(transport, "host_alias", None) != target.host:
         raise_detached(
             ValueError("the supplied transport does not reach this target's SSH profile"),
         )
-    forwards = list(reverse_forwards or [])
-    transport = transport or MeshSshTransport(str(target.host), reverse_forwards=forwards)
+    elif _has_relays(transport):
+        raise_detached(ValueError(RELAYS_UNSUPPORTED))
     remote_dir = await _launch_remote_dir(transport)
     transport.remote_dir = remote_dir
     return MeshSshSpawner(
@@ -427,7 +531,5 @@ async def build_ssh_spawner(
         ready_timeout=ready_timeout,
         unexpected_reap_seconds=unexpected_reap_seconds,
         active_reap_seconds=active_reap_seconds,
-        require_relay_ready=require_relay_ready,
-        relay_ready_timeout=relay_ready_timeout,
-        launch_admission=launch_admission,
+        launch_admission=launch_admission, launch_shell=ssh_login_shell(target),
     )
