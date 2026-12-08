@@ -85,8 +85,11 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
     (
         "hosted-session",
         _pattern(
-            r"session-host-[0-9a-f]+\.pyz|pane-launch\.ps1|[\\/]psmux(?:\.exe)?\b"
-            r"|\bcopilot(?:\.exe)?[\"']?\s.*--resume\b"
+            r"session-host-[0-9a-f]+\.pyz|pane-launch\.ps1|launch-command\.ps1"
+            r"|[\\/]psmux(?:\.exe)?\b"
+            # The program itself, never a ~/.copilot or ~/.copilot-extensions path; a
+            # self-updated Copilot keeps running from its renamed copilot.exe.old-<pid>-<n>.
+            r"|(?:^|[\\/\s\"'])copilot(?:\.exe)?(?:\.old-\d+-\d+)?[\"']?(?:\s|$)"
         ),
         "exit the hosted Copilot session; resume it after the migration so it reads the "
         "selected footprint",

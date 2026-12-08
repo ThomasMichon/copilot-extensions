@@ -531,6 +531,61 @@ def test_receipt_advice_follows_what_actually_happened(
         assert text not in advice
 
 
+HOSTED = {"step": "quiesce", "result": {"stopped": [], "waitingFor": [], "notes": [], "sessions": {
+    "found": [
+        {"project": "demo", "worktreeId": "abc", "path": "/w/abc", "sessionId": "s-1",
+         "mux": "wt-abc", "invoker": False, "observed": True},
+        {"project": "demo", "worktreeId": "def", "path": "/w/def", "sessionId": "s-2",
+         "mux": "wt-def", "invoker": True, "observed": True},
+    ],
+    "stopped": ["abc"], "errors": ["def: restart exited 2"],
+}}}
+RESUME_ABC = "agent-worktrees --project demo embody --worktree-id abc --copilot-arg=--resume=s-1"
+# The stop of def was not confirmed, so its manual resume follows the worktree's head.
+RESUME_DEF = "agent-worktrees --project demo embody --worktree-id def --resume-head"
+
+
+@pytest.mark.parametrize(("result", "present", "absent"), [
+    ({"outcome": "applied", "steps": [HOSTED, {"step": "relaunch", "result": {
+        "relaunched": [{"worktreeId": "abc", "sessionId": "s-1"}],
+        "failed": [{"worktreeId": "def", "error": "embody exited 3", "manual": RESUME_DEF}]},
+        "error": "StepFailed: def: embody exited 3"}],
+      "relaunchError": "StepFailed: def: embody exited 3"},
+     [f"resume each session that did not relaunch: {RESUME_DEF}", "migrate --rollback"],
+     [RESUME_ABC]),
+    ({"outcome": "failed", "steps": [HOSTED], "relaunchSkipped": "maintenance-not-released",
+      "maintenance": {"released": False, "error": "PermissionError: in use"}},
+     ["not relaunched while maintenance is held", RESUME_ABC, RESUME_DEF], []),
+    ({"outcome": "failed", "resumeSkipped": "switch-committed", "steps": [HOSTED],
+      "relaunchSkipped": "keep-failed"},
+     ["not relaunched since the incoming footprint's services did not start", RESUME_ABC], []),
+    ({"outcome": "failed", "mode": "apply", "relaunchSkipped": "handoff-failed",
+      "steps": [HOSTED, {"step": "handoff", "error": "RuntimeError: ensure exited 1"}]},
+     ["not relaunched since handing the Manager daemon back failed",
+      "'worktree-manager mux-daemon ensure' first", RESUME_ABC, RESUME_DEF], []),
+    ({"outcome": "applied", "steps": [HOSTED], "relaunchError": "OSError: no launcher"},
+     ["relaunching sessions failed (OSError: no launcher)", RESUME_ABC, RESUME_DEF], []),
+    ({"outcome": "applied", "steps": [HOSTED, {"step": "relaunch", "result": {
+        "relaunched": [{"worktreeId": "abc"}, {"worktreeId": "def"}], "failed": []}}]},
+     [], ["resume each", "not relaunched"]),
+])
+def test_receipt_names_stopped_sessions_and_how_to_resume_them(
+    result: dict[str, Any], present: list[str], absent: list[str],
+) -> None:
+    summary = detaching.summarize(result, "new")
+    advice = " | ".join(summary["advice"])
+
+    assert summary["sessionsStopped"] == ["abc"]
+    relaunch: dict[str, Any] = next(
+        (step["result"] for step in result["steps"] if step["step"] == "relaunch"), {})
+    assert summary["relaunched"] == relaunch.get("relaunched", [])
+    assert summary["relaunchFailed"] == relaunch.get("failed", [])
+    for text in present:
+        assert text in advice
+    for text in absent:
+        assert text not in advice
+
+
 def test_the_runner_is_a_resident_durable_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

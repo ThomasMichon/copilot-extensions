@@ -285,13 +285,14 @@ The steps around the copy run through the Manager's own entry points:
   prepared footprint instead. The plan refuses when the footprint does not
   publish an installed application (`stage-apps-missing`) or would stage an
   SSH carrier.
-- **Quiesce** stops each running service through its global launcher's
-  lifecycle verb (`agent-vault stop`, `agent-index stop`,
-  `agent-dispatch _stop-coordinator`), in reverse start order, and never
-  force-kills. Every other holder is an operator step that the drain waits
-  for; the plan and the receipt name each one (`hosted-session`, `picker`,
-  `picker-streamer`, `status-monitor`, `bridge-daemon`, `bridge-carrier`,
-  `dispatch-supervisor`) with what ends it.
+- **Quiesce** first stops the hosted Copilot sessions (below), then each
+  running service through its global launcher's lifecycle verb
+  (`agent-vault stop`, `agent-index stop`, `agent-dispatch _stop-coordinator`),
+  in reverse start order, and never force-kills. Every other holder is an
+  operator step that the drain waits for; the plan and the receipt name each
+  one (`picker`, `picker-streamer`, `status-monitor`, `bridge-daemon`,
+  `bridge-carrier`, `dispatch-supervisor`, and any `hosted-session` process
+  still running) with what ends it.
 - **Switch** snapshots the global launchers into the journal, activates the
   staged applications (their setup rewrites the launchers, and Manager
   activation retires the outgoing Manager daemon), then starts the stopped
@@ -327,15 +328,58 @@ The steps around the copy run through the Manager's own entry points:
   reported together rather than stopping at the first. A stop that fails
   still reports the stops it confirmed.
 
+A Copilot session hosted in a worktree's multiplexer session keeps the roots it
+was launched with (`WORKTREE_MANAGER_ROOT`, `WORKTREE_MANAGER_ENGINE_ARGV`,
+`AGENT_CONFIGURATION_CONTEXT`), so the migration restarts it rather than
+leaving it on the footprint it moves away from:
+
+- Quiesce lists every registered project's worktrees through the global
+  `agent-worktrees list --json --mux-details` and records each hosted session
+  (project, worktree, path, Copilot session id, multiplexer session, and
+  whether it is the session that started the migration) in `sessions.json` in
+  the journal directory. It then stops each through
+  `agent-worktrees restart <worktree>`, the Picker's Stop: a graceful quit,
+  then the multiplexer session ends. The invoking session is stopped last. A
+  stop that fails is reported, not fatal: the drain still waits for its
+  processes.
+- Once maintenance is released, after an apply, a rollback, or a run that
+  stopped before copying, each recorded session is launched again through
+  `agent-worktrees embody --worktree-id <id> --copilot-arg=--resume=<session>`
+  (`--resume-head` when its stop was not confirmed). The global launcher then
+  resolves the selected footprint, so the relaunched session's environment
+  names it. The invoking session also receives a prompt to read
+  `migrate --status`.
+- Sessions stay stopped when maintenance could not be released, the kept
+  incoming footprint's services did not start, or handing the Manager daemon
+  back after a reverted switch failed (`relaunchSkipped`). The receipt
+  lists `sessionsStopped`, `relaunched` and `relaunchFailed`, with the exact
+  `embody` command that resumes each session left stopped.
+
+Each successful switch also records the selected footprint in
+`~/.copilot-extensions/footprint-migration/selected.json`. A Manager or
+`agent-worktrees` process still running from the footprint the last migration
+moved away from (for example, a session that was not hosted and so was not
+restarted) then refuses with exit code 75 and `restart this session; state
+moved to the new footprint: install-footprint=new, migration <id>`. After a
+rollback, the mirror message refuses a Manager running from the app footprint.
+The check reads the selector and that one small file. It is skipped while a
+maintenance record is held, for `worktree-manager footprint` and `doctor`, for a
+source checkout, and when `COPILOT_EXTENSIONS_ALLOW_STALE_FOOTPRINT=1` is set.
+Only installations that include the guard refuse, so update the legacy
+installation before migrating.
+
 Because quiesce and the drain end processes the invoking session depends on,
 run `--apply` and `--rollback` with `--detach`: the plan's checks run in the
 invoking process, then a durable detached runner (a resident `spawn_daemon`
 launch: the Windows WMI launch, `setsid` on POSIX, outside the invoker's Job)
-waits for the invoker to exit and migrates. The runner
+waits for the invoking command to exit and migrates. Quiesce stops the hosted
+Copilot session that ran the command, last, and the runner relaunches it,
+resumed, once the migration ends. The runner
 writes `progress.log`, `state.json` and a `receipt.json` under
 `~/.copilot-extensions/footprint-migration/runner/`. The receipt records the
 selector read after the run and names what was stopped and started, the
-operator steps the drain waited for, and how to go back; its advice follows
+hosted sessions stopped and relaunched, the operator steps the drain waited
+for, and how to go back; its advice follows
 the recorded steps and selector, including a maintenance record that could not
 be released or services a timed-out drain could not restart. A progress-log
 write failure is reported (`progressError`) and never blocks recovery.
@@ -348,7 +392,8 @@ child's PID, the reservation outlives the invoker until the child records its
 own identity (under the launch lock) or the operator runs
 `footprint migrate --settle-launch`, which refuses while any process carrying
 the run ID, or the recorded runner, is still running; a child that starts
-after settlement finds its run superseded and migrates nothing.
+after settlement finds its run superseded and migrates nothing (it stops no
+hosted session).
 
 The procedure (plan, detached apply, verify, rollback drill, re-apply, soak,
 then the fleet one machine at a time) and the remaining gaps are in the

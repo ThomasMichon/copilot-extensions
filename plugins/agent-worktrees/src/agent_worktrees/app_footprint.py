@@ -9,6 +9,8 @@ import re
 import stat
 import sys
 
+from .footprint_guard import OVERRIDE, stale_legacy
+
 
 def _ordinary(path: Path, *, directory: bool, missing: bool = False) -> None:
     try:
@@ -96,7 +98,10 @@ def _capture(prefix: str, origin: str, profile: str) -> Layout | None:
 
 def current() -> Layout | None:
     """Keep the incoming invocation on its own footprint, including after selection changes."""
-    app = _capture(sys.prefix, __file__, os.environ.get("USERPROFILE" if os.name == "nt" else "HOME", ""))
+    profile = os.environ.get("USERPROFILE" if os.name == "nt" else "HOME", "")
+    app = _capture(sys.prefix, __file__, profile)
+    if app is None and (stale := stale_legacy(sys.prefix, profile, os.environ.get(OVERRIDE, ""))):
+        raise ValueError(stale)
     if app is not None and os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
         raise ValueError("Worktrees app slot cannot act on a marketplace cell's installation context")
     return app

@@ -1571,6 +1571,10 @@ def main(argv: list[str] | None = None) -> int:
 
         print_help()
         return 0
+    from .footprint_guard import EXIT_STALE, refusal as stale_footprint
+    if (stale := stale_footprint(args)) is not None:
+        print(f"worktree-manager: {stale}", file=sys.stderr)
+        return EXIT_STALE
     if args and args[0] == "plugins":
         return _cmd_plugins(args[1:])
     if args and args[0] == "projects":

@@ -49,7 +49,7 @@ The ``agent-worktrees`` prefix is stripped for SSH compatibility
 from __future__ import annotations
 
 import sys as sys
-from . import pr_author_commands, terminal_launch as _terminal_launch
+from . import footprint_guard, pr_author_commands, terminal_launch as _terminal_launch
 
 if __name__ == "__main__":
     _terminal_launch.exit_for_query()
@@ -6312,6 +6312,7 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
         _INVOCATION_CWD = None
 
     output.ensure_utf8_stdio()
+    footprint_guard.exit_if_stale()
     args_list = argv if argv is not None else sys.argv[1:]
     if publication is not None:
         from .pr_selected_publication import dispatch

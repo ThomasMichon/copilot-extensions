@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 import importlib
 from pathlib import Path
@@ -162,3 +163,62 @@ def test_start_publishes_only_after_healthy_selected_app(
             runtime_deployment.start_published_application()
         assert not manifest.exists()
     assert not (selector.parent.parent / ".agent-worktrees").exists()
+
+
+@pytest.fixture
+def legacy_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    from agent_worktrees import footprint_guard
+
+    profile = tmp_path / "home"
+    monkeypatch.setattr(sys, "prefix", str(profile / ".agent-worktrees" / "versions" / "1.0"))
+    monkeypatch.setenv("HOME", str(profile))
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    for name in ("COPILOT_EXTENSIONS_CONTEXT", footprint_guard.OVERRIDE):
+        monkeypatch.delenv(name, raising=False)
+    footprint_guard.stale_legacy.cache_clear()
+    yield profile
+    footprint_guard.stale_legacy.cache_clear()
+
+
+def _migrated(profile: Path, *, selector: str = "new", direction: str = "legacy-to-new") -> None:
+    suite = profile / ".copilot-extensions"
+    (suite / "footprint-migration").mkdir(parents=True)
+    (suite / "install-footprint").write_text(f"{selector}\n", encoding="utf-8")
+    (suite / "footprint-migration" / "selected.json").write_text(json.dumps({
+        "migrationId": "m-1", "direction": direction, "selector": selector, "state": "applied",
+    }), encoding="utf-8")
+
+
+def test_legacy_run_after_a_completed_migration_asks_for_a_restart(
+    legacy_slot: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import footprint_guard
+
+    _migrated(legacy_slot)
+    with pytest.raises(ValueError, match="restart this session; state moved to the new footprint"):
+        app_footprint.current()
+    with pytest.raises(SystemExit) as exited:
+        footprint_guard.exit_if_stale()
+    assert exited.value.code == footprint_guard.EXIT_STALE
+    assert "migration m-1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("case", ["no-migration", "rolled-back", "maintenance", "override"])
+def test_legacy_run_continues_without_a_completed_forward_migration(
+    legacy_slot: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from agent_worktrees import footprint_guard
+
+    if case == "no-migration":
+        (legacy_slot / ".copilot-extensions").mkdir(parents=True)
+        (legacy_slot / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="utf-8")
+    elif case == "rolled-back":
+        _migrated(legacy_slot, selector="legacy", direction="new-to-legacy")
+    else:
+        _migrated(legacy_slot)
+        if case == "maintenance":
+            (legacy_slot / ".copilot-extensions" / "maintenance").write_text("token\n", encoding="utf-8")
+        else:
+            monkeypatch.setenv(footprint_guard.OVERRIDE, "1")
+    assert app_footprint.current() is None
+    footprint_guard.exit_if_stale()

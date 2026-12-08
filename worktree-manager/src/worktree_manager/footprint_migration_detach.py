@@ -29,6 +29,7 @@ from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
 from .footprint_migration_copy import write_json_private
+from .footprint_migration_sessions import HostedSession
 from .mux_file_lock import _try_lock_file_once, _unlock_file
 
 SCHEMA = "copilot-extensions.footprint-migration-runner"
@@ -470,6 +471,19 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
         holder for entry in _step_results(result, "quiesce")
         for holder in entry.get("waitingFor", ())
     ]
+    stopped_sessions = [
+        str(worktree) for entry in _step_results(result, "quiesce")
+        if isinstance(hosted := entry.get("sessions"), dict)
+        for worktree in hosted.get("stopped", ())
+    ]
+    relaunched = [
+        session for entry in _step_results(result, "relaunch")
+        for session in entry.get("relaunched", ())
+    ]
+    relaunch_failed = [
+        session for entry in _step_results(result, "relaunch")
+        for session in entry.get("failed", ())
+    ]
     outcome = result.get("outcome")
     advice: list[str] = []
     maintenance = result.get("maintenance")
@@ -482,6 +496,7 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
             f"maintenance was not released ({maintenance.get('error')}); "
             "~/.copilot-extensions/maintenance.json still holds agent work"
         )
+    advice += _relaunch_advice(result, relaunch_failed)
     if outcome == "applied":
         advice.append(f"to return to the legacy footprint: {_ROLLBACK}")
     elif outcome == "rolled-back":
@@ -501,8 +516,53 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
         advice.append(_failed_advice(result, selector))
     return {
         "stopped": stopped, "started": started, "operatorSteps": waiting,
-        "notes": notes, "advice": advice,
+        "notes": notes, "sessionsStopped": stopped_sessions, "relaunched": relaunched,
+        "relaunchFailed": relaunch_failed, "advice": advice,
     }
+
+
+def _manual_resumes(result: dict[str, Any]) -> list[str]:
+    """The resume command for every session quiesce recorded."""
+    commands: list[str] = []
+    for entry in _step_results(result, "quiesce"):
+        hosted = entry.get("sessions")
+        if not isinstance(hosted, dict):
+            continue
+        confirmed = {str(worktree) for worktree in hosted.get("stopped", ())}
+        for record in hosted.get("found", ()):
+            if not isinstance(record, dict):
+                continue
+            session = HostedSession.from_record(record)
+            if session.worktree_id not in confirmed:
+                # Its stop was not confirmed: resume the head, which embody refuses while live.
+                session = HostedSession.from_record({**record, "sessionId": None})
+            commands.append(session.manual())
+    return commands
+
+
+def _relaunch_advice(result: dict[str, Any], failed: list[dict[str, Any]]) -> list[str]:
+    """How to resume the hosted sessions the migration stopped and did not relaunch."""
+    skipped = result.get("relaunchSkipped")
+    if skipped:
+        commands = _manual_resumes(result)
+        if not commands:
+            return []
+        why = {
+            "maintenance-not-released": "while maintenance is held",
+            "handoff-failed": "since handing the Manager daemon back failed; run "
+                              "'worktree-manager mux-daemon ensure' first",
+        }.get(str(skipped), "since the incoming footprint's services did not start")
+        return [f"stopped sessions were not relaunched {why}; once resolved, resume each: "
+                + "; ".join(commands)]
+    if failed:
+        return ["resume each session that did not relaunch: "
+                + "; ".join(str(entry.get("manual")) for entry in failed)]
+    if result.get("relaunchError"):
+        commands = _manual_resumes(result)
+        if commands:
+            return [f"relaunching sessions failed ({result['relaunchError']}); resume each: "
+                    + "; ".join(commands)]
+    return []
 
 
 def _selector(home: Path) -> str | None:

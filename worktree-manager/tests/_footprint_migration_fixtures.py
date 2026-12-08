@@ -131,6 +131,7 @@ class FakeSteps:
         self, home: Path, *, on_switch: Callable[[], object] | None = None,
         problems: tuple[dict[str, Any], ...] = (), unswitch_error: Exception | None = None,
         restored_error: Exception | None = None,
+        keep_error: Exception | None = None, relaunch_error: Exception | None = None,
     ) -> None:
         self.home = home
         self.calls: list[str] = []
@@ -140,6 +141,10 @@ class FakeSteps:
         self.problems = problems
         self.unswitch_error = unswitch_error
         self.restored_error = restored_error
+        self.keep_error = keep_error
+        self.relaunch_error = relaunch_error
+        # (outcome, whether the maintenance record was still held) per relaunch.
+        self.relaunches: list[tuple[str, bool]] = []
 
     def preflight(self, context: migration.Context) -> list[dict[str, Any]]:
         self.calls.append("preflight")
@@ -177,11 +182,20 @@ class FakeSteps:
 
     def keep(self, context: migration.Context) -> dict[str, Any]:
         self.calls.append("keep")
+        if self.keep_error is not None:
+            raise self.keep_error
         return {}
 
     def resume(self, context: migration.Context) -> dict[str, Any]:
         self.calls.append("resume")
         return {}
+
+    def relaunch(self, context: migration.Context, outcome: str) -> dict[str, Any]:
+        held = (self.home / ".copilot-extensions" / "maintenance").exists()
+        self.relaunches.append((outcome, held))
+        if self.relaunch_error is not None:
+            raise self.relaunch_error
+        return {"relaunched": [], "failed": []}
 
     def verify(self, context: migration.Context) -> list[dict[str, Any]]:
         self.calls.append("verify")

@@ -16,6 +16,11 @@ footprint whole; once the selector is back, the Manager daemon is handed back
 under that selection and resume restarts services. A failed stop reports the
 stops it confirmed. Starting services always tries every one and reports every
 failure together, so one failing service never leaves the others stopped.
+
+Quiesce first stops the hosted Copilot sessions of every migrated project
+(``footprint_migration_sessions``) and records them in the migration folder;
+once maintenance is released, relaunch resumes each through the selected
+footprint, so no session keeps the outgoing footprint's environment.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
+from . import footprint_migration_sessions as sessions
 from . import footprint_migration_state as states
 
 if TYPE_CHECKING:
@@ -235,11 +241,13 @@ class ReceiverSteps:
         self, *, footprint: Path | None = None, footprints: Footprints | None = None,
         runner: Runner = run_logged, retire: Retire = retire_other,
         service_timeout: float = SERVICE_TIMEOUT_S, stage_deadline: float = STAGE_DEADLINE_S,
+        capture: sessions.Capture = sessions.run_captured,
     ) -> None:
         self.footprint = footprint
         self.footprints: Footprints = footprints or RealFootprints()
         self.runner = runner
         self.retire = retire
+        self.capture = capture
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
@@ -250,6 +258,8 @@ class ReceiverSteps:
         self.started: list[str] = []
         self.activated = False
         self.incoming_snapshot: Path | None = None
+        self.sessions: list[sessions.HostedSession] = []
+        self.sessions_stopped: list[str] = []
 
     # -- planning -------------------------------------------------------------
 
@@ -407,7 +417,33 @@ class ReceiverSteps:
             "apps": [{"app": app.name, "version": app.version} for app in planned],
         }
 
+    def _projects(self, context: Context) -> list[str]:
+        return list(dict.fromkeys(
+            root.app for root in context.state.roots if root.kind == "project"
+        ))
+
+    def _stop_sessions(self, context: Context) -> dict[str, Any]:
+        """Record every hosted session of a migrated project, then stop each one."""
+        home = context.home
+        folder = states.migration_dir(home, context.migration_id)
+        log = folder / "sessions.log"
+        found, errors = sessions.discover(
+            home, self._projects(context), context.owner_session, self.capture, log,
+        )
+        # Recorded before any stop, so a later failure still relaunches what stopped.
+        self.sessions = found
+        sessions.write_record(folder, found, errors=errors)
+        results, failures = sessions.stop(home, found, self.capture, log)
+        self.sessions_stopped = [str(entry["worktreeId"]) for entry in results if entry["ok"]]
+        sessions.write_record(folder, found, errors=errors, stopped=results)
+        return {
+            "found": [session.record() for session in found], "stopped": self.sessions_stopped,
+            "errors": errors + failures,
+        }
+
     def quiesce(self, context: Context) -> dict[str, Any]:
+        # Sessions first: a stopped session no longer restarts a service quiesce stops.
+        hosted = self._stop_sessions(context)
         found = processes.census(context.census_roots(), **context.census_options())
         running = list(services.services(found.holders))
         # Recorded before each verb runs, so a failure still restarts what stopped.
@@ -420,9 +456,27 @@ class ReceiverSteps:
             stopped = self._stop(context, running)
         except StepFailed as error:
             done = error.partial["stopped"]
-            error.partial.update({"waitingFor": waiting, "notes": self._notes(done)})
+            error.partial.update({"waitingFor": waiting, "notes": self._notes(done),
+                                  "sessions": hosted})
             raise
-        return {"stopped": stopped, "waitingFor": waiting, "notes": self._notes(stopped)}
+        return {"stopped": stopped, "waitingFor": waiting, "notes": self._notes(stopped),
+                "sessions": hosted}
+
+    def relaunch(self, context: Context, outcome: str) -> dict[str, Any]:
+        """Resume every recorded session through the footprint now selected."""
+        home = context.home
+        log = states.migration_dir(home, context.migration_id) / "sessions.log"
+        relaunched, failed = sessions.relaunch(
+            home, self.sessions, self.capture, log, stopped=self.sessions_stopped,
+            prompt=sessions.seed(context.migration_id, outcome),
+        )
+        result: dict[str, Any] = {"relaunched": relaunched, "failed": failed}
+        if failed:
+            raise StepFailed([
+                f"{entry['worktreeId']}: {entry['error']} (resume with: {entry['manual']})"
+                for entry in failed
+            ], result)
+        return result
 
     def switch(self, context: Context) -> dict[str, Any]:
         home = context.home

@@ -805,15 +805,17 @@ the Manager's own entry points.
   application (`stage-apps-missing`, which would leave it writing legacy
   roots), would stage an SSH carrier, or when git, the preparer or the setup
   shell is missing.
-- **Quiesce** stops each running service holder through its global launcher's
-  lifecycle verb, in reverse start order: `agent-dispatch _stop-coordinator`,
-  `agent-index stop`, `agent-vault stop` (exit 1, already stopped, is
-  accepted). Nothing is force-killed. Every other holder is an operator step
-  the drain waits for, named in the plan and the receipt:
+- **Quiesce** first stops the hosted Copilot sessions (see **Hosted
+  sessions** below), then each running service holder through its global
+  launcher's lifecycle verb, in reverse start order:
+  `agent-dispatch _stop-coordinator`, `agent-index stop`, `agent-vault stop`
+  (exit 1, already stopped, is accepted). Nothing is force-killed. Every other
+  holder is an operator step the drain waits for, named in the plan and the
+  receipt:
 
   | Holder | What ends it |
   | --- | --- |
-  | `hosted-session` (psmux server, pane launch, session host, `copilot --resume`) | the operator exits the session and resumes it afterward |
+  | `hosted-session` (psmux server, pane launch, launch command, session host, `copilot --resume`) | migrate stops and relaunches it; a process still running after that stop is waited for |
   | `picker` and its `picker-streamer` | close the Picker window |
   | `status-monitor` | retires about 90 seconds after the last hosted session exits |
   | `bridge-daemon` | end the bridge sessions, then `agent-bridge service stop`; migrate does not run it, because it ends every hosted bridge session |
@@ -870,6 +872,47 @@ the Manager's own entry points.
   footprint in turn, the roster stays in its keep start list and its own
   journal, and the advised re-apply starts what it still owes. A stop that
   fails or raises keeps the stops already confirmed in the receipt.
+- **Hosted sessions** _(agent-recommended revision)_. A Copilot session
+  hosted in a worktree's multiplexer session holds migrated state, and its
+  environment pins the footprint it was launched from
+  (`WORKTREE_MANAGER_ROOT`, `WORKTREE_MANAGER_ENGINE_ARGV`,
+  `AGENT_CONFIGURATION_CONTEXT`), so a session that survived the switch would
+  keep writing roots the selected footprint no longer reads. Quiesce lists
+  every registered project's worktrees through the global
+  `agent-worktrees list --json --mux-details`, records each hosted session
+  (project, worktree, path, Copilot session id, multiplexer session, whether
+  it started the migration, and whether its multiplexer was observed) in
+  `sessions.json` beside the journal, and stops each through
+  `agent-worktrees restart <worktree>`, the Picker's own Stop (a graceful
+  quit, then the multiplexer session ends). The session that started the
+  migration is stopped last. A failed stop is reported, not fatal: the drain
+  still waits for its processes. Once maintenance is released (after apply,
+  rollback, or a run that stopped before copying), each recorded session is
+  launched again through `agent-worktrees embody` resuming the same Copilot
+  session (`--copilot-arg=--resume=<id>`; `--resume-head` when its stop was
+  not confirmed), so the global launcher, now routed to the selected
+  footprint, refreshes its environment. The invoking session also receives a
+  prompt to read `migrate --status`. These calls go through the global
+  launcher with the hosting session's pinned roots and session identity
+  removed. Sessions stay stopped while maintenance could not be released,
+  when the kept incoming footprint's services did not start, or when handing
+  the Manager daemon back after a reverted switch failed, since the incoming
+  daemon may still run (`relaunchSkipped`); the receipt then gives the exact
+  `embody` command for each.
+- **Stale-environment guard** _(agent-recommended revision)_. Each completed
+  switch, and each kept incoming selection, records the selected footprint in
+  `<suite>/footprint-migration/selected.json` (migration id, direction,
+  selector, state). A Manager whose pinned root or slot belongs to the other
+  footprint, and an `agent-worktrees` run from a legacy slot after a
+  completed apply, then refuse with exit code 75: "restart this session;
+  state moved to the new footprint: install-footprint=new, migration
+  `<id>`". After a rollback, the mirror message refuses a Manager running
+  from the app footprint (an app-footprint `agent-worktrees` already refuses
+  through the selector check). The check costs one selector read and one
+  small JSON read; it never refuses while the maintenance marker exists, for
+  a source run, for the Manager's own `footprint` and `doctor` commands, or
+  with `COPILOT_EXTENSIONS_ALLOW_STALE_FOOTPRINT=1`. The SSH carriers are
+  separate applications and are never checked.
 - **Detached runner.** Quiesce and the drain end processes the invoking
   session depends on, and a hosting session's own host holds migrated state.
   `--apply --detach` (or `--rollback --detach`) runs the plan's checks in
@@ -878,18 +921,21 @@ the Manager's own entry points.
   `spawn_daemon` launch admitted as `worktree-manager-footprint-migrate`:
   the Windows WMI launch, `setsid` on POSIX, so a caller's tree kill or outer
   Job does not end it) with the hosting session's roots
-  removed. The runner waits for its invoker to exit, migrates, and writes
+  removed. The runner waits for its invoking command to exit, migrates
+  (quiesce stops the hosted session that ran the command, last, and it is
+  relaunched, resumed, with the others), and writes
   `progress.log`, `state.json` and `receipt.json` under
   `<suite>/footprint-migration/runner/` (an earlier run's files move to
   `runner/history/`). The receipt records the selector read after the run and
-  names what was stopped and started, the operator steps the drain waited
-  for, notes such as the vault restarting locked, and the command that goes
-  back. Its advice is derived from the recorded steps and that selector (an
-  unreleased maintenance record, a failed restart and a completed migration
-  whose release failed are each reported as such; so is a drain timeout whose
-  restart failed, which leaves the services down). A progress-log write
-  failure disables the sink and is reported (`progressError`); it never
-  stops recovery. `--status` reads it. The
+  names what was stopped and started, the hosted sessions stopped, relaunched
+  and left stopped (with each one's resume command), the operator steps the
+  drain waited for, notes such as the vault restarting locked, and the command
+  that goes back. Its advice is derived from the recorded steps and that
+  selector (an unreleased maintenance record, a failed restart and a completed
+  migration whose release failed are each reported as such; so is a drain
+  timeout whose restart failed, which leaves the services down). A
+  progress-log write failure disables the sink and is reported
+  (`progressError`); it never stops recovery. `--status` reads it. The
   runner's PID is recorded with its start time at spawn, so a reused PID never
   reads as a live runner. A second `--detach` refuses while a runner is alive.
   A launch whose child may survive a failed spawn cleanup is reported as
@@ -898,23 +944,31 @@ the Manager's own entry points.
   PID, the reservation outlives the invoker: the child records its own
   identity under the launch lock, or the operator runs `--settle-launch`,
   which refuses while a process carrying the run ID or the recorded runner
-  still runs and withdraws the run ID, so a late child migrates nothing.
+  still runs and withdraws the run ID, so a late child migrates nothing (and,
+  refusing before quiesce, stops no hosted session).
 
 Runbook _(agent-recommended)_, one machine at a time:
 
-1. `worktree-manager footprint migrate --plan`: review the state map, the
-   operator steps and the refusals. Resolve every refusal except this
-   session's own `hosted-by-state-writer`.
-2. `worktree-manager footprint migrate --apply --detach --drain-timeout 600`,
-   then exit every hosted session, close Picker and end bridge sessions as
-   listed. The drain gives up after the timeout with nothing copied.
-3. From a fresh shell: `worktree-manager footprint migrate --status` until
-   the outcome is `applied`; then `agent-vault unlock` and resume sessions.
-4. Verify: `--plan` now proposes the rollback with no foreign state, each
-   app's status works, and sessions resumed under the new roots.
-5. Rollback drill: `--rollback --detach`, check `--status` and the legacy
+1. Update the legacy installation to a build that includes the
+   stale-environment guard, so a process the migration did not restart
+   refuses rather than writing legacy roots.
+2. `worktree-manager footprint migrate --plan`: review the state map, the
+   hosted sessions, the operator steps and the refusals. Resolve every
+   refusal except this session's own `hosted-by-state-writer`.
+3. `worktree-manager footprint migrate --apply --detach --drain-timeout 600`,
+   then close Picker and end bridge sessions as listed. Hosted sessions,
+   including this one, are stopped and later resumed by the runner. The
+   drain gives up after the timeout with nothing copied.
+4. In the relaunched session (or a fresh shell):
+   `worktree-manager footprint migrate --status` until the outcome is
+   `applied`; then `agent-vault unlock`, and resume by hand any session the
+   receipt lists under `relaunchFailed`.
+5. Verify: `--plan` now proposes the rollback with no foreign state, each
+   app's status works, and resumed sessions' environments name the new
+   roots.
+6. Rollback drill: `--rollback --detach`, check `--status` and the legacy
    footprint, then `--apply --detach` again.
-6. Soak on the new footprint. Remove the legacy roots only after the soak.
+7. Soak on the new footprint. Remove the legacy roots only after the soak.
 
 Fleet: after the dogfood soak, migrate each machine over SSH with the same
 runbook, one at a time, and stop the rollout at the first machine that
@@ -925,10 +979,17 @@ performs it.
 
 Known gaps _(agent-recommended)_:
 
-- Hosted sessions are operator steps: they are not yet journaled, stopped or
-  relaunched by the runner, and a session that survives the switch keeps its
-  legacy environment. A stale-environment guard for legacy-root writers is
-  not there yet.
+- Hosted-session relaunch covers multiplexer-hosted worktree sessions only.
+  Picker windows (including a resident Picker), bare terminal sessions,
+  bridge-hosted sessions and editor-hosted sessions are not relaunched; the
+  stale-environment guard is what stops them writing legacy roots. Fast-path
+  `agent-worktrees` entries that bypass its `main()` are checked only where
+  they resolve the app footprint.
+- The guard exists only in installations built with it, its result is cached
+  per process, and staging a footprint by hand after a rollback needs the
+  override. Stopping a session uses `restart`, whose last resort after the
+  settle timeout ends the multiplexer session; the session list depends on
+  the status monitor for multiplexer details.
 - Staging bypasses update's driver custody and generation selection, and
   automatic maintenance is not blocked from running concurrently. Activation
   stages again before it activates.
@@ -978,7 +1039,11 @@ Known gaps _(agent-recommended)_:
 - [ ] Hosted sessions: the runner journals, stops and relaunches them through
   the selected footprint's Manager with the same Copilot session, and
   legacy-root writers refuse with a restart message once the selector is
-  `new` after a completed migration.
+  `new` after a completed migration. _(In review, stacked on the receivers:
+  session discovery, graceful stop and resumed relaunch through the selected
+  footprint in both directions, relaunch skipped while maintenance is held or
+  the kept footprint is not whole, the receipt's resume commands, and the
+  Manager and agent-worktrees guards with their exemptions.)_
 - [ ] agent-dispatch-service shares agent-dispatch's legacy root; confirm the
   state split between the two apps before the dogfood apply.
 - [ ] Dogfood: apply, use, rollback drill, re-apply, soak.

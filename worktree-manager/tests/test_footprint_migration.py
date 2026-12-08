@@ -121,6 +121,8 @@ def test_held_writer_stops_apply_before_copy_with_nothing_changed(home: Path) ->
     assert result["outcome"] == "stopped-before-copy", result
     assert holder.pid in [found["pid"] for found in result["holders"]]
     assert steps.calls == ["preflight", "stage", "quiesce", "resume"]
+    # Stopped sessions come back on the outgoing footprint that is still selected.
+    assert steps.relaunches == [("stopped-before-copy", False)]
     assert_completion_notice(home, result, "session-1")
     assert tree(home, skip=(".copilot-extensions/maintenance.json",)) == before
     assert not (suite / "apps").exists() and not (suite / "footprint-migration").exists()
@@ -168,7 +170,103 @@ def test_apply_refuses_when_target_root_holds_foreign_state(home: Path) -> None:
     assert len(foreign) == 1 and foreign[0]["count"] == 1
     assert foreign[0]["paths"] == [str(apps / "agent-dispatch" / "stray.json")]
     assert steps.calls == ["preflight"]
+    assert steps.relaunches == []
     assert tree(home) == before
+
+
+def selected(home: Path) -> dict[str, Any]:
+    path = home / ".copilot-extensions" / "footprint-migration" / "selected.json"
+    value: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return value
+
+
+def test_sessions_relaunch_after_release_and_the_selection_is_marked(home: Path) -> None:
+    legacy_profile(home)
+    steps = FakeSteps(home)
+
+    applied = run(migration.apply, home, steps)
+
+    assert applied["outcome"] == "applied", applied
+    # (outcome, maintenance still held): relaunched only once agent work may resume.
+    assert steps.relaunches == [("applied", False)]
+    assert steps.calls[-1] == "verify"
+    marker = selected(home)
+    assert (marker["migrationId"], marker["direction"], marker["selector"], marker["state"]) == (
+        applied["migrationId"], "legacy-to-new", "new", "applied",
+    )
+
+    rolled = run(migration.rollback, home, steps, owner="session-2")
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert steps.relaunches[-1] == ("rolled-back", False)
+    marker = selected(home)
+    assert (marker["migrationId"], marker["direction"], marker["selector"]) == (
+        rolled["migrationId"], "new-to-legacy", "legacy",
+    )
+
+
+def test_a_failed_relaunch_is_reported_without_failing_the_migration(home: Path) -> None:
+    legacy_profile(home)
+    steps = FakeSteps(home, relaunch_error=RuntimeError("abc: embody exited 3"))
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "applied", result
+    assert result["relaunchError"] == "RuntimeError: abc: embody exited 3"
+    assert_completion_notice(home, result, "session-1")
+
+
+def test_sessions_stay_stopped_while_maintenance_is_held(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+
+    def refuse(self: migration.Maintenance) -> dict[str, Any]:
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(migration.Maintenance, "release", refuse)
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert result["relaunchSkipped"] == "maintenance-not-released"
+    assert steps.relaunches == []
+
+
+def test_sessions_stay_stopped_when_the_kept_footprint_is_not_whole(home: Path) -> None:
+    legacy_profile(home)
+    steps = FakeSteps(
+        home, problems=({"reason": "launcher-missing"},),
+        unswitch_error=RuntimeError("service would not stop"),
+        keep_error=RuntimeError("agent-dispatch _ensure-coordinator exited 3"),
+    )
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert result["relaunchSkipped"] == "keep-failed"
+    assert "exited 3" in result["keepError"]
+    assert steps.relaunches == []
+    marker = selected(home)
+    assert (marker["selector"], marker["state"]) == ("new", "switched")
+
+
+def test_sessions_stay_stopped_when_the_manager_is_not_handed_back(home: Path) -> None:
+    legacy_profile(home)
+    steps = FakeSteps(
+        home, problems=({"reason": "launcher-missing"},),
+        restored_error=RuntimeError("worktree-manager mux-daemon ensure exited 1"),
+    )
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert migration.read_selector(home) == "legacy"
+    assert steps.calls[-2:] == ["restored", "resume"]
+    assert result["relaunchSkipped"] == "handoff-failed"
+    assert "ensure exited 1" in result["handoffError"]
+    assert steps.relaunches == []
 
 
 def test_plan_is_read_only_and_real_apply_refuses_a_missing_footprint(

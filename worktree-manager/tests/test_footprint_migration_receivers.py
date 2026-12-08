@@ -32,6 +32,7 @@ from worktree_manager import footprint_migration_detach as detaching
 from worktree_manager import footprint_migration_processes as processes
 from worktree_manager import footprint_migration_receivers as receivers
 from worktree_manager import footprint_migration_services as services
+from worktree_manager import footprint_migration_sessions as sessions
 from worktree_manager import footprint_migration_state as states
 from worktree_manager import mux_footprint_handoff
 from worktree_manager.footprint_migration_processes import ProcessInfo
@@ -125,6 +126,10 @@ class World:
         self.outcomes: list[str] = []
         self._next = 70000
         self.python = str(home.parent / "uv" / "python" / "python.exe")
+        # ``agent-worktrees list --mux-details`` rows of the demo project's hosted sessions.
+        self.hosted: list[dict[str, Any]] = []
+        # Whether maintenance was held, per ``agent-worktrees`` call.
+        self.held: list[bool] = []
 
     def root(self, app: str, side: str) -> Path:
         if side == "new":
@@ -192,6 +197,27 @@ class World:
                 self.start(app, side)
         return self.codes.get(key, 0)
 
+    def capture(
+        self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path,
+    ) -> tuple[int, str]:
+        """An ``agent-worktrees`` call: list, stop or relaunch a hosted session."""
+        bin_dir = services.bin_dir(self.home)
+        index = next(i for i, arg in enumerate(argv) if Path(arg).parent == bin_dir)
+        arguments = tuple(argv[index + 1:])
+        side = Path(argv[index]).read_text(encoding="utf-8").split()[0]
+        self.verbs.append(("agent-worktrees", arguments, side))
+        self.held.append((self.home / ".copilot-extensions" / "maintenance").exists())
+        verb = arguments[2]
+        worktree = arguments[4] if verb == "embody" else arguments[3]
+        code = self.failures.get(("agent-worktrees", f"{verb} {worktree}"), 0)
+        if verb == "list":
+            reply: Any = {"worktrees": self.hosted}
+        elif verb == "restart":
+            reply = {"ok": code == 0, "method": "graceful", "had_session": True}
+        else:
+            reply = {"ok": code == 0, "created": True, "session": f"wt-{worktree}"}
+        return code, json.dumps(reply)
+
     def retire(self, root: Path) -> dict[str, Any]:
         # The real guard: in this isolated profile no daemon routes, so a hand-off made
         # under its footprint's selection finds no other daemon, and one made under the
@@ -206,6 +232,7 @@ class World:
     ) -> receivers.ReceiverSteps:
         return receivers.ReceiverSteps(
             footprint=footprint, footprints=footprints, runner=self.runner, retire=self.retire,
+            capture=self.capture,
         )
 
 
@@ -293,6 +320,193 @@ def test_round_trip_stops_starts_and_restores_launchers(
     assert again["outcome"] == "applied", again
     assert world.side("agent-dispatch") == "new"
     assert (apps / "agent-dispatch" / "config.yaml").read_text(encoding="utf-8") == "mode: soak\n"
+
+
+WORKTREES = {"agent-worktrees": ("1.0", ("agent-worktrees",))}
+LIST = ("--project", "demo", "list", "--json", "--mux-details")
+
+
+def restart(worktree: str) -> tuple[str, ...]:
+    return ("--project", "demo", "restart", worktree, "--json", "--settle-timeout", "60")
+
+
+def embody(worktree: str, resume: str, *seed: str) -> tuple[str, ...]:
+    return ("--project", "demo", "embody", "--worktree-id", worktree, resume,
+            "--verify-timeout", "30", "--json", *seed)
+
+
+def hosted_world(home: Path) -> World:
+    """The demo project hosts this session (``abc``) and another (``def``)."""
+    dispatch_profile(home)
+    write(home / ".agent-worktrees" / "current-version", "1.0\n")
+    install_launcher(home, "agent-worktrees", "legacy agent-worktrees\n")
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.hosted = [
+        {"id": "abc", "path": "/w/abc", "mux_session": "wt-abc",
+         "last_session_id": "session-1", "live_session_ids": ["session-1"]},
+        {"id": "def", "path": "/w/def", "mux_session": "wt-def", "last_session_id": "other"},
+        {"id": "idle", "path": "/w/idle", "mux_session": None, "last_session_id": "gone"},
+    ]
+    return world
+
+
+def test_hosted_sessions_stop_first_and_resume_through_the_selected_footprint(
+    home: Path,
+) -> None:
+    world = hosted_world(home)
+    footprints = FakeFootprints(home, {**DISPATCH, **WORKTREES})
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert applied["outcome"] == "applied", applied
+    seed = ("--seed", sessions.seed(applied["migrationId"], "applied"))
+    # Stopped by the outgoing footprint before its services, the invoking session
+    # last; relaunched by the selected one once maintenance is released.
+    assert world.verbs == [
+        ("agent-worktrees", LIST, "legacy"),
+        ("agent-worktrees", restart("def"), "legacy"),
+        ("agent-worktrees", restart("abc"), "legacy"),
+        ("agent-dispatch", ("_stop-coordinator",), "legacy"),
+        ("agent-dispatch", ("_ensure-coordinator",), "new"),
+        ("agent-worktrees", embody("def", "--copilot-arg=--resume=other"), "new"),
+        ("agent-worktrees", embody("abc", "--copilot-arg=--resume=session-1", *seed), "new"),
+    ]
+    assert world.held == [True, True, True, False, False]
+    recorded = json.loads(sessions.record_path(
+        states.migration_dir(home, applied["migrationId"])).read_text(encoding="utf-8"))
+    assert [(entry["worktreeId"], entry["sessionId"], entry["invoker"])
+            for entry in recorded["sessions"]] == [("def", "other", False), ("abc", "session-1", True)]
+    assert [entry["ok"] for entry in recorded["stopped"]] == [True, True]
+    relaunched = next(step["result"] for step in applied["steps"] if step["step"] == "relaunch")
+    assert [entry["worktreeId"] for entry in relaunched["relaunched"]] == ["def", "abc"]
+
+    world.verbs.clear()
+    rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert [(arguments[2], side) for app, arguments, side in world.verbs
+            if app == "agent-worktrees"] == [
+        ("list", "new"), ("restart", "new"), ("restart", "new"),
+        ("embody", "legacy"), ("embody", "legacy"),
+    ]
+
+
+def test_a_session_that_does_not_stop_or_relaunch_is_reported_with_its_resume(
+    home: Path,
+) -> None:
+    world = hosted_world(home)
+    world.failures[("agent-worktrees", "restart def")] = 1
+    world.failures[("agent-worktrees", "embody abc")] = 3
+    footprints = FakeFootprints(home, {**DISPATCH, **WORKTREES})
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    # The drain, not the stop, decides whether state is still being written.
+    assert applied["outcome"] == "applied", applied
+    quiesced = next(step["result"] for step in applied["steps"] if step["step"] == "quiesce")
+    assert quiesced["sessions"]["stopped"] == ["abc"]
+    assert quiesced["sessions"]["errors"] == ["def: restart exited 1"]
+    # Its stop was not confirmed, so it resumes whichever conversation is its head.
+    assert ("agent-worktrees", embody("def", "--resume-head"), "new") in world.verbs
+    manual = "agent-worktrees --project demo embody --worktree-id abc --copilot-arg=--resume=session-1"
+    assert manual in applied["relaunchError"]
+    step = next(step for step in applied["steps"] if step["step"] == "relaunch")
+    assert step["result"]["failed"][0]["manual"] == manual
+    assert [entry["worktreeId"] for entry in step["result"]["relaunched"]] == ["def"]
+
+
+def test_a_failed_service_stop_keeps_the_stopped_sessions_and_resumes_them(home: Path) -> None:
+    world = hosted_world(home)
+    world.failures[("agent-dispatch", "_stop-coordinator")] = 3
+    footprints = FakeFootprints(home, {**DISPATCH, **WORKTREES})
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    quiesce = next(step for step in result["steps"] if step["step"] == "quiesce")
+    assert "agent-dispatch stop exited 3" in quiesce["error"]
+    # The partial record keeps the sessions it stopped beside the services it did not.
+    assert quiesce["result"]["stopped"] == []
+    assert quiesce["result"]["sessions"]["stopped"] == ["def", "abc"]
+    assert detaching.summarize(result, "legacy")["sessionsStopped"] == ["def", "abc"]
+    assert [(arguments[2], arguments[4], side) for app, arguments, side in world.verbs
+            if app == "agent-worktrees" and arguments[2] == "embody"] == [
+        ("embody", "def", "legacy"), ("embody", "abc", "legacy"),
+    ]
+    assert world.held[-2:] == [False, False]
+
+
+def test_sessions_stay_stopped_when_the_manager_is_not_handed_back(home: Path) -> None:
+    world = hosted_world(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    world.start("worktree-manager", "legacy")
+    world.failures[("worktree-manager", "mux-daemon ensure")] = 1
+    footprints = FakeFootprints(
+        home, {**DISPATCH, **WORKTREES, "worktree-manager": ("2.0", ("worktree-manager",))},
+        unactivated=("worktree-manager",),
+    )
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert selector(home) == "legacy\n"
+    assert "mux-daemon ensure exited 1" in result["handoffError"]
+    # The incoming Manager daemon may still run, so no session is launched beside it.
+    assert result["relaunchSkipped"] == "handoff-failed"
+    assert not [arguments for app, arguments, _side in world.verbs
+                if app == "agent-worktrees" and arguments[2] == "embody"]
+    resumed = next(step["result"] for step in result["steps"] if step["step"] == "resume")
+    assert resumed["started"] == ["agent-dispatch"]
+    advice = " | ".join(detaching.summarize(result, "legacy")["advice"])
+    assert "handing the Manager daemon back failed" in advice
+    assert "embody --worktree-id abc --copilot-arg=--resume=session-1" in advice
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_sessions_follow_keep_when_incoming_writers_outlive_unswitch(
+    home: Path, complete: bool,
+) -> None:
+    world = hosted_world(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    write(home / ".agent-vault" / "config.json", "{}\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world.start("agent-vault", "legacy")
+    # The incoming vault acknowledges unswitch's stop but never exits.
+    world.lingering[("agent-vault", "new")] = 10**6
+    # The coordinator's first incoming start fails, so the switch is undone.
+    world.once[("agent-dispatch", "_ensure-coordinator")] = 5
+    plan = {**DISPATCH, **WORKTREES, "agent-vault": ("0.2.0", ("agent-vault",))}
+    if not complete:
+        plan["worktree-manager"] = ("2.0", ("worktree-manager",))
+        write(home / ".worktree-manager" / "current-version", "1.0\n")
+        install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    footprints = FakeFootprints(
+        home, plan, unactivated=() if complete else ("worktree-manager",),
+    )
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert "still running after their stop" in journal(result)["compensationError"]
+    assert selector(home) == "new\n"
+    # The incoming drain waits for the incoming writer only, never the stopped sessions.
+    unswitch = next(step for step in result["steps"] if step["step"] == "unswitch")
+    assert [holder["class"] for holder in unswitch["result"]["waitingFor"]] == ["service"]
+    embodied = [(arguments[4], side) for app, arguments, side in world.verbs
+                if app == "agent-worktrees" and arguments[2] == "embody"]
+    if complete:
+        # Keep made the incoming footprint whole, so the sessions resume through it.
+        assert "relaunchSkipped" not in result
+        assert embodied == [("def", "new"), ("abc", "new")]
+        assert world.held[-2:] == [False, False]
+    else:
+        # The incoming Manager was never activated: keep cannot start the services.
+        assert result["relaunchSkipped"] == "keep-failed"
+        assert embodied == []
+        advice = " | ".join(detaching.summarize(result, "new")["advice"])
+        assert "embody --worktree-id abc --copilot-arg=--resume=session-1" in advice
 
 
 def test_quiesce_stops_in_reverse_order_and_accepts_a_stopped_vault(home: Path) -> None:
@@ -1064,6 +1278,15 @@ def process(cmdline: str, exe: str = "python.exe", pid: int = 4242) -> ProcessIn
     (r"C:\h\.agent-worktrees\psmux\psmux.exe", r'"C:\h\.agent-worktrees\psmux\psmux.exe" '
      r"server -s wt-1 -c \"pwsh.exe -File 'C:\h\launch\pane-launch.ps1'\"", "hosted-session"),
     ("copilot.exe", '"copilot.exe" --resume 0123', "hosted-session"),
+    # The pane's launch script runs from the project's launch-attempt directory.
+    ("pwsh.exe", r'"pwsh.exe" -NoProfile -File C:\h\.odsp-web-harness\worktrees\launch-attempts'
+     r"\a1\a1.shell\launch-command.ps1 --startup-manifest C:\h\.agent-worktrees\pane-args"
+     r"\aw-pane-a1.json", "hosted-session"),
+    # A self-updated Copilot keeps running from its renamed image.
+    (r"C:\h\.copilot\pkg\copilot.exe.old-4242-1", r'"C:\h\.copilot\pkg\copilot.exe" --yolo',
+     "hosted-session"),
+    (r"C:\h\.copilot\pkg\copilot.exe.old-4242-1", r'"C:\h\.copilot\pkg\copilot.exe" --resume=ab',
+     "hosted-session"),
     ("python.exe", '"python.exe" -m agent_dispatch supervise --once', "dispatch-supervisor"),
     ("python.exe", '"python.exe" -m worktree_manager --project odsp-web', "picker"),
     ("python.exe", '"python.exe" -m agent_worktrees list --json --current --stream --follow',
@@ -1074,6 +1297,9 @@ def process(cmdline: str, exe: str = "python.exe", pid: int = 4242) -> ProcessIn
     ("python.exe", '"python.exe" -B -c "import runpy;runpy.run_module(\'agent_bridge\')" start',
      "bridge-daemon"),
     ("notepad.exe", r"notepad.exe C:\h\.agent-dispatch\notes.txt", "unclassified"),
+    # Paths under ~/.copilot or ~/.copilot-extensions are not a Copilot session.
+    ("python.exe", r'"python.exe" C:\h\.copilot-extensions\apps\x\run.py --resume', "unclassified"),
+    ("python.exe", r'"python.exe" C:\h\.copilot\session-state\x.py --resume', "unclassified"),
 ])
 def test_classify_names_the_receiver_or_operator_step(
     exe: str, cmdline: str, expected: str,

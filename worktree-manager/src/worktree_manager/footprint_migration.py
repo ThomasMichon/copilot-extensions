@@ -7,8 +7,13 @@ other sessions read. Every step is journaled; legacy files are never modified
 by apply, so legacy stays authoritative until the selector switches.
 
 Apply sequence: plan, enter maintenance, stage, quiesce, drain, copy, switch,
-verify, release. The real steps live in ``footprint_migration_receivers``;
+verify, release, relaunch. The real steps live in ``footprint_migration_receivers``;
 what a profile cannot perform refuses up front, before maintenance is entered.
+Quiesce records and stops the hosted Copilot sessions holding migrated state;
+once maintenance is released they are relaunched, resuming the same sessions,
+through whichever footprint is then selected. ``selected.json`` in the journal
+root records the migration that last left a footprint selected, so writers still
+running the other footprint refuse (``footprint_guard``).
 ``--detach`` reruns the same migration as a durable detached process, since
 quiesce and the drain end processes the invoking session depends on;
 ``--status`` reads its progress and receipt.
@@ -32,6 +37,7 @@ from . import footprint_migration_detach as detaching
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
+from .footprint_guard import SELECTED_FILE
 
 FORWARD = "legacy-to-new"
 BACKWARD = "new-to-legacy"
@@ -63,6 +69,10 @@ class Context:
     # Set once the selector may point at the incoming footprint; cleared only after
     # a completed compensating switch. While set, the outgoing side is never resumed.
     switch_committed: bool = False
+    # Why starting the incoming side failed after a failed switch left it selected.
+    keep_error: str | None = None
+    # Why handing the Manager daemon back to the outgoing footprint failed.
+    handoff_error: str | None = None
     # Receives one line per step event; the detached runner appends them to its log.
     progress: Callable[[str], None] | None = None
     # The first failure of ``progress``; the sink is then dropped, never a lifecycle action.
@@ -142,6 +152,9 @@ class Steps(Protocol):
 
     def resume(self, context: Context) -> dict[str, Any]:
         """Restart what quiesce stopped when the migration ends before the switch commits."""
+
+    def relaunch(self, context: Context, outcome: str) -> dict[str, Any]:
+        """After maintenance is released: resume the sessions quiesce stopped."""
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         """Step 8: footprint-specific verification problems."""
@@ -412,12 +425,39 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
             except Exception as error:  # noqa: BLE001 - the marker stays; never fake a notice
                 result["maintenance"] = {"released": False, "error": str(error)}
                 result["outcome"] = "failed"
+        if context.quiesced:
+            _relaunch(context, steps, result)
         if context.progress_error is not None:
             result["progressError"] = context.progress_error
     return {
         **base, "migrationId": context.migration_id, "ownerSessionId": owner,
         "startedAt": maintenance.started_at, "steps": context.steps, **result,
     }
+
+
+def _relaunch(context: Context, steps: Steps, result: dict[str, Any]) -> None:
+    """Resume the stopped sessions through the selected footprint, once it is whole."""
+    maintenance = result.get("maintenance")
+    if not isinstance(maintenance, dict) or maintenance.get("released") is not True:
+        # Agent work stays suspended while the maintenance record is held.
+        result["relaunchSkipped"] = "maintenance-not-released"
+        return
+    if context.keep_error is not None:
+        # The incoming footprint's launchers or services are not whole.
+        result["relaunchSkipped"] = "keep-failed"
+        result["keepError"] = context.keep_error
+        return
+    if context.handoff_error is not None:
+        # The incoming Manager daemon may still run beside the reselected outgoing one;
+        # a session launched now could be hosted by either.
+        result["relaunchSkipped"] = "handoff-failed"
+        result["handoffError"] = context.handoff_error
+        return
+    outcome = str(result.get("outcome"))
+    try:
+        _run(context, "relaunch", lambda: steps.relaunch(context, outcome))
+    except Exception as error:  # noqa: BLE001 - reported with each manual resume command
+        result["relaunchError"] = f"{type(error).__name__}: {error}"
 
 
 def _drain(context: Context) -> processes.Census:
@@ -513,8 +553,26 @@ def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
     try:
         _run(context, "keep", lambda: steps.keep(context))
     except Exception as error:  # noqa: BLE001 - the original failure is what propagates
-        journal["keepError"] = f"{type(error).__name__}: {error}"
+        journal["keepError"] = context.keep_error = f"{type(error).__name__}: {error}"
         journal["restart"] = _quiesced(context)
+    _mark_selected(context, journal)
+
+
+def _mark_selected(context: Context, journal: dict[str, Any]) -> None:
+    """Record which migration last left a footprint selected.
+
+    Writers still running the other footprint read it (``footprint_guard``) and
+    refuse, rather than writing state the selected footprint no longer reads.
+    """
+    try:
+        _atomic_json(states.journal_root(context.home) / SELECTED_FILE, {
+            "schema": "copilot-extensions.footprint-migration-selected", "version": 1,
+            "migrationId": context.migration_id, "direction": context.direction,
+            "selector": read_selector(context.home), "state": journal.get("state"),
+            "at": states.utc_now(),
+        })
+    except (OSError, ValueError) as error:
+        journal["selectionMarkerError"] = f"{type(error).__name__}: {error}"
 
 
 def _switch_and_verify(
@@ -609,7 +667,9 @@ def _switch_and_verify(
         try:
             _run(context, "handoff", lambda: steps.restored(context))
         except Exception as handoff:  # noqa: BLE001 - the outgoing services still resume
-            journal["handoffError"] = f"{type(handoff).__name__}: {handoff}"
+            journal["handoffError"] = context.handoff_error = (
+                f"{type(handoff).__name__}: {handoff}"
+            )
             if not isinstance(getattr(handoff, "partial", None), dict):
                 context.steps.append({"step": "handoff", "error": journal["handoffError"]})
         journal.update(state="failed", error=f"{type(error).__name__}: {error}")
@@ -670,6 +730,7 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
 
 
 def _receipt(context: Context, journal: dict[str, Any], outcome: str) -> dict[str, Any]:
+    _mark_selected(context, journal)
     receipt = {
         "schema": "copilot-extensions.footprint-migration-receipt", "version": 1,
         "migrationId": context.migration_id, "direction": context.direction,
