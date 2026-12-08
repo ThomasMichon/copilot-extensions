@@ -118,7 +118,9 @@ def test_unreadable_policy_remains_a_visible_failure(
 
 @pytest.mark.parametrize("arguments", [
     [], ["status"], ["enable", "--apply"], ["enroll"], ["disable"], ["external"],
-    ["ensure"], ["run"], ["ownership", "--apply"], ["ownership", "--roo", "/example"],
+    ["ensure", "--apply"], ["run", "--standby", "invalid"],
+    ["run", "--controller", "example"], ["ensure", "--standby", "a" * 32],
+    ["ownership", "--apply"], ["ownership", "--roo", "/example"],
     ["ownership", "--controller", "example"], ["capabilities", "--root", "/example"],
     ["capabilities", "--jso"], ["ownership", "--interval-seconds", "300"],
 ])
