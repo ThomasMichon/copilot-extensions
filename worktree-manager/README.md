@@ -31,6 +31,9 @@ On Windows, the additive worker-receiver capability exposes `ensure` and `run`
 for an already-consented standard account root. Separate Windows enrollment
 controls require explicit apply intent and actual installed support; neither
 capability qualifies native worker lifetime or implicitly enrolls setup callers.
+Separate Windows `status` support observes policy, residual worker liveness and
+native registration without startup, enrollment or lifecycle locks. A successful
+status read is not a readiness verdict.
 
 For organization-neutral package-index and acquisition-mirror defaults before
 Python/uv exists, see [adopter toolchain configuration](docs/toolchain-configuration.md).

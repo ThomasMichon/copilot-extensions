@@ -16,6 +16,7 @@ from .self_install import default_root
 SCHEMA = "copilot-extensions.automatic-update-observation"
 WORKER_CAPABILITY = "windows-automatic-worker-receiver-v1"
 ENROLLMENT_CAPABILITY = "windows-automatic-enrollment-receiver-v1"
+STATUS_CAPABILITY = "windows-automatic-status-receiver-v1"
 
 
 def capabilities() -> dict[str, object]:
@@ -25,7 +26,8 @@ def capabilities() -> dict[str, object]:
         "capabilities": [
             "ownership-v1", "automatic-trigger-receiver-v1", "unattended-receiver-v1",
             QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY,
-            *([WORKER_CAPABILITY, ENROLLMENT_CAPABILITY] if sys.platform == "win32" else []),
+            *([WORKER_CAPABILITY, ENROLLMENT_CAPABILITY, STATUS_CAPABILITY]
+              if sys.platform == "win32" else []),
         ],
         "automatic_triggers": ["manager", "external", "legacy-agent-machines"],
     }
@@ -41,6 +43,9 @@ def main(argv: list[str]) -> int:
     ownership = commands.add_parser("ownership", allow_abbrev=False)
     ownership.add_argument("--root", type=Path)
     ownership.add_argument("--json", action="store_true")
+    status = commands.add_parser("status", allow_abbrev=False)
+    status.add_argument("--root", type=Path)
+    status.add_argument("--json", action="store_true")
     for action in ("enable", "enroll", "disable"):
         control = commands.add_parser(action, allow_abbrev=False)
         control.add_argument("--root", type=Path)
@@ -62,7 +67,7 @@ def main(argv: list[str]) -> int:
         from .automatic_updates_enrollment_cli import execute as enroll
 
         return enroll(argv, args)
-    if args.action in ("ensure", "run"):
+    if args.action in ("status", "ensure", "run"):
         from .automatic_updates_worker_cli import execute
 
         return execute(args)
