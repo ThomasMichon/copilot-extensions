@@ -19,7 +19,26 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import BinaryIO, NoReturn
+from typing import IO, TYPE_CHECKING, BinaryIO, NoReturn, Protocol, cast
+
+if TYPE_CHECKING:
+    from _typeshed import WriteableBuffer
+    from typing_extensions import Self
+
+
+class _ByteReader(Protocol):
+    def read(self, size: int = -1, /) -> bytes: ...
+
+
+class _ByteWriter(Protocol):
+    def write(self, data: bytes, /) -> object: ...
+
+
+# Present at runtime on every supported Python, but absent from typeshed.
+_TAR_HEADER_ERRORS: tuple[type[Exception], ...] = (
+    getattr(tarfile, "InvalidHeaderError"),
+    getattr(tarfile, "TruncatedHeaderError"),
+)
 
 MAX_ARCHIVE_MEMBERS = 10_000
 MAX_ARCHIVE_MEMBER_BYTES = 512 * 1024 * 1024
@@ -64,7 +83,7 @@ class _LimitedTarInput(io.FileIO):
 class _LimitedTarDecoded:
     """Bound expanded container bytes before tarfile parses headers or metadata."""
 
-    def __init__(self, source: BinaryIO) -> None:
+    def __init__(self, source: _ByteReader) -> None:
         self.source = source
         self.consumed = 0
 
@@ -110,8 +129,8 @@ def _open_stable_archive(path: Path) -> Iterator[BinaryIO]:
 
 
 def _copy_and_digest(
-    source: BinaryIO,
-    destination: BinaryIO | None,
+    source: _ByteReader,
+    destination: _ByteWriter | None,
     maximum_bytes: int,
     *,
     digest: bool = True,
@@ -388,13 +407,13 @@ class TarGzCodec(Codec):
             _proc_gnusparse_10 = _reject_sparse
 
             @classmethod
-            def frombuf(cls, buf: bytes, encoding: str, errors: str) -> tarfile.TarInfo:
+            def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> Self:
                 return cls._frombuf(buf, encoding, errors)
 
             @classmethod
             def _frombuf(
-                cls, buf: bytes, encoding: str, errors: str, **kwargs: bool
-            ) -> tarfile.TarInfo:
+                cls, buf: bytes | bytearray, encoding: str, errors: str, **kwargs: bool
+            ) -> Self:
                 nonlocal headers, metadata_bytes
                 # Patched Python readers bypass frombuf, including for extended headers.
                 parser = getattr(super(), "_frombuf", None)
@@ -404,7 +423,7 @@ class TarGzCodec(Codec):
                         if parser is not None
                         else super().frombuf(buf, encoding, errors)
                     )
-                except (tarfile.InvalidHeaderError, tarfile.TruncatedHeaderError) as exc:
+                except _TAR_HEADER_ERRORS as exc:
                     # TarFile.next otherwise treats a later corrupt header as EOF.
                     raise ValueError("invalid session tar member header") from exc
                 headers += 1
@@ -429,7 +448,9 @@ class TarGzCodec(Codec):
                 _LimitedTarInput(raw.fileno()) as limited,
                 gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
                 tarfile.open(
-                    fileobj=_LimitedTarDecoded(decoded), mode="r|", tarinfo=BoundedTarInfo,
+                    fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
+                    mode="r|",
+                    tarinfo=BoundedTarInfo,
                 ) as tar,
             ):
                 for info in tar:
@@ -472,10 +493,13 @@ class TarGzCodec(Codec):
                     if result[name].size != info.size:
                         raise ValueError(f"truncated session archive member: {info.name!r}")
                     total += result[name].size
-                container_bytes = tar.fileobj.tell()
+                stream = tar.fileobj
+                if stream is None:
+                    raise ValueError("session tar stream closed before its trailer check")
+                container_bytes = stream.tell()
                 if container_bytes > MAX_TAR_CONTAINER_BYTES:
                     raise ValueError("session tar exceeds its decoded-container byte budget")
-                while trailing := tar.fileobj.read(
+                while trailing := stream.read(
                     min(1024 * 1024, MAX_TAR_CONTAINER_BYTES - container_bytes + 1)
                 ):
                     container_bytes += len(trailing)
@@ -624,7 +648,7 @@ def _open_zip(path: Path) -> Iterator[zipfile.ZipFile]:
 class _ExactSizeReader(io.RawIOBase):
     """Stream a ZIP member, failing if it ends before or after its declared size."""
 
-    def __init__(self, source: BinaryIO, size: int, label: str) -> None:
+    def __init__(self, source: _ByteReader, size: int, label: str) -> None:
         self._source = source
         self._remaining = size
         self._label = label
@@ -632,7 +656,7 @@ class _ExactSizeReader(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def readinto(self, buffer: bytearray | memoryview) -> int:
+    def readinto(self, buffer: WriteableBuffer, /) -> int:
         view = memoryview(buffer).cast("B")
         data = self._source.read(min(len(view), self._remaining + 1))
         if len(data) > self._remaining or (not data and self._remaining and len(view)):
@@ -789,6 +813,20 @@ class ZipCodec(Codec):
                     ensure_real_directory(out.parent)
                     # Publish without replacement; cleanup never unlinks the caller's path.
                     os.link(staged, out)
+
+    def extract_members(
+        self, archive: Path, dest_dir: Path, wanted: Callable[[str], bool],
+    ) -> None:
+        # Open and validate the central directory once for every selected member.
+        with _open_zip(archive) as opened:
+            for name, info in _zip_members(opened).items():
+                out = _wanted_member_path(dest_dir, name, wanted)
+                if out is None:
+                    continue
+                with opened.open(info) as source, open(out, "xb") as dst:
+                    copied = _copy_and_digest(source, dst, info.file_size, digest=False)
+                if copied.size != info.file_size:
+                    raise ValueError(f"truncated session ZIP member: {info.filename!r}")
 
     def list_members(self, archive: Path) -> list[str]:
         with _open_zip(archive) as opened:

@@ -244,6 +244,33 @@ def test_process_tree_keeps_exited_leader_unreaped_until_group_kill() -> None:
     proc.stdout.close()
 
 
+def test_process_tree_observes_darwin_exit_without_os_waitid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    calls: list[int] = []
+
+    def observe_unreaped(process: Any) -> object | None:
+        calls.append(process.pid)
+        return object() if len(calls) >= 2 else None
+
+    fake = types.ModuleType("agent_procutil._darwin_caller_owned")
+    setattr(fake, "observe_unreaped", observe_unreaped)
+    monkeypatch.setitem(sys.modules, "agent_procutil._darwin_caller_owned", fake)
+    monkeypatch.delattr(os, "waitid", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    proc = types.SimpleNamespace(pid=4242, returncode=None)
+
+    started = time.monotonic()
+    events_rotate._ProcessTree().wait_exit(proc, 30.0)  # type: ignore[arg-type]
+
+    assert time.monotonic() - started < 5.0
+    assert calls == [4242, 4242]
+    # Observation never reaps; kill() still owns the leader.
+    assert proc.returncode is None
+
+
 def _wait_until(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
     end = time.monotonic() + timeout
     while not predicate():

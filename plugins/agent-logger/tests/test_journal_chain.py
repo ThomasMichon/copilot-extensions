@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tarfile
+import tempfile
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -11,7 +12,11 @@ from typing import Any
 
 import pytest
 
-from agent_logger.journal_chain import iter_history_lines, iter_session_history, live_segment_opener
+from agent_logger.journal_chain import (
+    iter_history_lines,
+    iter_session_history,
+    live_segment_opener,
+)
 from agent_logger.segmenter.turn_stream import TurnStream
 from agent_logger.sessions import SessionRef, TarGzCodec, open_events_stream
 
@@ -23,7 +28,9 @@ def _line(event_type: str, data: dict[str, Any], **extra: Any) -> str:
 
 
 def _link(previous: str) -> str:
-    return _line("session.journal_link", {"version": 1, "previousFile": previous, "sessionId": "s"})
+    return _line(
+        "session.journal_link", {"version": 1, "previousFile": previous, "sessionId": "s"},
+    )
 
 
 def _write(path: Path, *lines: str) -> None:
@@ -132,3 +139,37 @@ def test_archive_segments_are_read_in_one_pass(
         assert _contents(lines) == ["first", "second", "third"]
 
     assert opens <= 2
+
+
+def test_zip_history_reads_once_and_cleans_up_after_early_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger import session_codecs
+
+    d = _rotated_session(tmp_path)
+    for n in range(3, 6):
+        (d / f"events.{n}.jsonl").write_text("", encoding="utf-8")
+    store = tmp_path / "store"
+    store.mkdir()
+    archive = store / f"{_SESSION_ID}.zip"
+    session_codecs.ZipCodec().archive_dir(d, archive)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    opens = 0
+    real_open_zip = session_codecs._open_zip
+
+    def counting_open_zip(path: Path) -> Any:
+        nonlocal opens
+        opens += 1
+        return real_open_zip(path)
+
+    monkeypatch.setattr(session_codecs, "_open_zip", counting_open_zip)
+    ref = SessionRef(_SESSION_ID, "archive", archive, store)
+    with open_events_stream(ref) as lines:
+        assert lines is not None
+        # Leave while an extracted predecessor segment is still open.
+        assert json.loads(next(lines))["data"]["content"] == "first"
+
+    assert opens <= 2
+    assert list(scratch.iterdir()) == []

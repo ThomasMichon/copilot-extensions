@@ -6,14 +6,17 @@ import hashlib
 import json
 import os
 from bisect import bisect_right
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from agent_logger import usage_transcript
+from agent_logger.journal_chain import PrefixFilter
 from agent_logger.session_codecs import _file_identity, _file_revision
 from agent_logger.sync.lock import sync_lock
-from agent_logger.sync.publication_directory import publication_directory
+from agent_logger.sync.publication_directory import PublicationDirectory, publication_directory
 from agent_logger.usage_ledger import MAX_BYTES, MAX_RECORDS, UsageEvidenceError, UsageObservations
 
 SCHEMA = "agent-logger.transcript-progress"
@@ -27,7 +30,7 @@ class TranscriptBudget:
 
 @dataclass(frozen=True)
 class TranscriptProgress:
-    records: list[dict]
+    records: list[dict[str, Any]]
     complete: bool
     consumed: int
     offset: int
@@ -36,7 +39,7 @@ class TranscriptProgress:
     reason: str = "work budget"
 
 
-def _encode(value: dict) -> bytes:
+def _encode(value: dict[str, Any]) -> bytes:
     output = bytearray()
     encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
     for part in encoder.iterencode(value):
@@ -46,7 +49,9 @@ def _encode(value: dict) -> bytes:
     return bytes(output)
 
 
-def _read_state(directory, name: str, limit: int) -> tuple[dict | None, bool]:
+def _read_state(
+    directory: PublicationDirectory, name: str, limit: int,
+) -> tuple[dict[str, Any] | None, bool]:
     try:
         with directory.open(name, protected=True) as stream:
             if os.fstat(stream.fileno()).st_size > limit:
@@ -64,20 +69,28 @@ def _read_state(directory, name: str, limit: int) -> tuple[dict | None, bool]:
         return None, True
 
 
-def _load(directory, name: str, source: str, session_id: str) -> tuple[dict | None, bool]:
+def _load(
+    directory: PublicationDirectory, name: str, source: str, session_id: str,
+) -> tuple[dict[str, Any] | None, bool]:
     state, rebuilt = _read_state(directory, name, MAX_BYTES)
     if state is None:
         return None, rebuilt
     try:
         if (
-            set(state) != {"schema", "version", "source", "session_id", "revision", "offset", "events", "records"}
-            or state["schema"] != SCHEMA or type(state["version"]) is not int or state["version"] != 1
+            set(state) != {
+                "schema", "version", "source", "session_id", "revision", "offset", "events",
+                "prefix", "prior_events", "records",
+            }
+            or state["schema"] != SCHEMA
+            or type(state["version"]) is not int or state["version"] != 2
             or state["source"] != source or state["session_id"] != session_id
             or not isinstance(state["revision"], list) or len(state["revision"]) != 5
             or any(type(value) is not int or value < 0 for value in state["revision"])
             or type(state["offset"]) is not int
             or not 0 <= state["offset"] <= state["revision"][2]
             or type(state["events"]) is not int or not 0 <= state["events"] <= state["offset"]
+            or type(state["prior_events"]) is not int or state["prior_events"] < 0
+            or state["prefix"] not in ("start", "skip", "done")
             or not isinstance(state["records"], list) or len(state["records"]) > MAX_RECORDS
             or any(not isinstance(row, dict) or row.get("source") != "transcript" for row in state["records"])
         ):
@@ -86,7 +99,9 @@ def _load(directory, name: str, source: str, session_id: str) -> tuple[dict | No
         for row in state["records"]:
             records.add(dict(row, session_id=session_id))
         normalized = records.records()
-        if normalized != state["records"] or sum(row["multiplicity"] for row in normalized) > state["events"]:
+        if normalized != state["records"] or sum(row["multiplicity"] for row in normalized) > (
+            state["events"] + state["prior_events"]
+        ):
             return None, True
         return state, False
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
@@ -94,7 +109,9 @@ def _load(directory, name: str, source: str, session_id: str) -> tuple[dict | No
 
 
 @contextmanager
-def capture_order(cache_root: Path | None, source: Path, sessions: list[str], budget: TranscriptBudget):
+def capture_order(
+    cache_root: Path | None, source: Path, sessions: list[str], budget: TranscriptBudget,
+) -> Iterator[tuple[list[str], bool]]:
     if cache_root is None or not sessions:
         yield sessions, False
         return
@@ -129,7 +146,7 @@ def capture_order(cache_root: Path | None, source: Path, sessions: list[str], bu
                     _save(directory, name, dict(state, last_session=budget.last_session))
 
 
-def _save(directory, name: str, state: dict) -> None:
+def _save(directory: PublicationDirectory, name: str, state: dict[str, Any]) -> None:
     output = _encode(dict(state, digest=hashlib.sha256(_encode(state)).hexdigest()))
     temporary = f"{name}.tmp"
     try:
@@ -180,10 +197,13 @@ def read_transcript_progress(
                         raise UsageEvidenceError("transcript changed while opening")
                     revision = list(_file_revision(before))
                     state = saved if saved and saved["revision"] == revision else {
-                        "schema": SCHEMA, "version": 1, "source": source, "session_id": session_id,
-                        "revision": revision, "offset": 0, "events": 0, "records": [],
+                        "schema": SCHEMA, "version": 2, "source": source, "session_id": session_id,
+                        "revision": revision, "offset": 0, "events": 0, "prefix": "start",
+                        "prior_events": 0, "records": [],
                     }
                     offset = state["offset"]
+                    prior_events = state["prior_events"]
+                    prefix = PrefixFilter(state["prefix"])
                     stream.seek(offset)
                     records = UsageObservations(session_id)
                     for row in state["records"]:
@@ -206,7 +226,23 @@ def read_transcript_progress(
                             if stream.tell() == before.st_size:
                                 reason = "partial tail"
                             break
-                        record = usage_transcript.project_usage_line(line, session_id)
+                        history, previous = prefix.accept(line)
+                        if previous is not None:
+                            # A rotated head's predecessors are immutable; read
+                            # their original history once per head generation.
+                            prior = usage_transcript.UsageScan(session_id)
+                            usage_transcript.scan_predecessors(directory, previous, prior)
+                            if total_budget is not None and prior.consumed:
+                                total_budget.remaining = max(
+                                    0, total_budget.remaining - prior.consumed,
+                                )
+                            for prior_record in prior.records:
+                                records.add(prior_record)
+                            prior_events += prior.count
+                        record = (
+                            usage_transcript.project_usage_line(line, session_id)
+                            if history else None
+                        )
                         if record is not None:
                             records.add(record)
                         offset = stream.tell()
@@ -218,7 +254,7 @@ def read_transcript_progress(
                         raise UsageEvidenceError("transcript changed during accounting capture")
                     state = dict(
                         state, offset=offset, events=state["events"] + events,
-                        records=records.records(),
+                        prefix=prefix.state, prior_events=prior_events, records=records.records(),
                     )
             if state != saved:
                 _save(cache, name, state)

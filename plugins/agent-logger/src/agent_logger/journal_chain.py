@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 import stat
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
+from typing import Protocol
 
 HEAD_SEGMENT = "events.jsonl"
 _MAX_SEGMENTS = 100_000
@@ -59,7 +60,11 @@ def _read_prefix(lines: Iterator[str]) -> tuple[str | None, int, list[str]]:
     if not first:
         return None, 0, consumed
     link = _json_object(first)
-    if link is None or link.get("type") != "session.journal_link" or link.get("checkpoint") is True:
+    if (
+        link is None
+        or link.get("type") != "session.journal_link"
+        or link.get("checkpoint") is True
+    ):
         return None, 0, consumed
     data = link.get("data")
     previous = data.get("previousFile") if isinstance(data, dict) else None
@@ -74,7 +79,7 @@ def _read_prefix(lines: Iterator[str]) -> tuple[str | None, int, list[str]]:
     return previous, skip, []
 
 
-def iter_history_lines(open_segment: OpenSegment) -> Iterator[str]:
+def iter_history_lines(open_segment: OpenSegment) -> Generator[str, None, None]:
     """Yield the original history lines of a possibly rotated journal.
 
     ``open_segment(name)`` returns a context manager yielding that segment's
@@ -109,6 +114,97 @@ def iter_history_lines(open_segment: OpenSegment) -> Iterator[str]:
                         yield line
         yield from pending
         yield from head_lines
+
+
+class PrefixFilter:
+    """Classify a head segment's lines as they are read, without a separate probe.
+
+    ``state`` is ``"start"`` before the first non-blank line, ``"skip"`` inside
+    a link-and-checkpoint prefix, and ``"done"`` once original history begins;
+    it is a plain string so callers can persist it between bounded passes.
+    """
+
+    def __init__(self, state: str = "start") -> None:
+        if state not in ("start", "skip", "done"):
+            raise ValueError("invalid journal prefix state")
+        self.state = state
+
+    def accept(self, line: bytes | str) -> tuple[bool, str | None]:
+        """Return whether ``line`` is original history, and a newly seen predecessor."""
+        if self.state == "done":
+            return True, None
+        text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else line
+        stripped = text.strip().strip("\0")
+        if self.state == "start":
+            if not stripped:
+                return True, None
+            link = _json_object(stripped) if '"session.journal_link"' in stripped else None
+            data = link.get("data") if link is not None else None
+            previous = data.get("previousFile") if isinstance(data, dict) else None
+            if (
+                link is None or link.get("type") != "session.journal_link"
+                or link.get("checkpoint") is True
+                or not isinstance(previous, str) or segment_number(previous) is None
+            ):
+                self.state = "done"
+                return True, None
+            self.state = "skip"
+            return False, previous
+        event = _json_object(stripped) if '"checkpoint"' in stripped else None
+        if event is not None and event.get("checkpoint") is True:
+            return False, None
+        self.state = "done"
+        return True, None
+
+
+class _ByteLines(Protocol):
+    def readline(self, size: int = -1, /) -> bytes: ...
+
+
+def history_start(stream: _ByteLines, max_line_bytes: int) -> tuple[str | None, int]:
+    """Return a byte segment's predecessor name and where its original history starts.
+
+    Reads only the link-and-checkpoint prefix plus one line, each line bounded
+    by ``max_line_bytes``; an oversized line ends the prefix. The caller
+    repositions ``stream`` afterwards.
+    """
+    prefix = PrefixFilter()
+    previous: str | None = None
+    start = 0
+    while prefix.state != "done":
+        raw = stream.readline(max_line_bytes + 1)
+        if not raw or len(raw) > max_line_bytes:
+            break
+        history, found = prefix.accept(raw)
+        if history:
+            break
+        previous = previous or found
+        start += len(raw)
+    return previous, start
+
+
+def predecessor_names(
+    first: str | None, read_previous: Callable[[str], str | bool | None],
+) -> list[str]:
+    """Walk predecessor names oldest first, stopping at a missing segment.
+
+    ``read_previous(name)`` returns that segment's own predecessor name,
+    ``None`` when it has none, or ``False`` when the segment is absent.
+    """
+    chain: list[str] = []
+    previous, current = first, None
+    while previous is not None and len(chain) < _MAX_SEGMENTS:
+        number = segment_number(previous)
+        if number is None or (current is not None and number >= current):
+            break
+        found = read_previous(previous)
+        if found is False:
+            break
+        chain.append(previous)
+        current = number
+        previous = found if isinstance(found, str) else None
+    chain.reverse()
+    return chain
 
 
 def is_plain_segment(path: Path) -> bool:

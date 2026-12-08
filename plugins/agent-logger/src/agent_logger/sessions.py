@@ -663,7 +663,8 @@ def archive_session(session_dir: Path, store: Path, *, codec: str = "targz") -> 
     """
     from agent_logger.sync.worktree_state_namespace import ordinary_publication
     from agent_logger.sync.worktree_state_preservation import (
-        WorktreeStatePreservationError, require_disposable_tree,
+        WorktreeStatePreservationError,
+        require_disposable_tree,
     )
 
     require_disposable_tree(session_dir)
@@ -820,4 +821,9 @@ def open_events_stream(ref: SessionRef) -> Iterator[Iterator[str] | None]:
                 return nullcontext(head)
             return segment_opener()(name)
 
-        yield iter_history_lines(opener)
+        lines = iter_history_lines(opener)
+        try:
+            yield lines
+        finally:
+            # Release any open segment before the extraction directory is removed.
+            lines.close()

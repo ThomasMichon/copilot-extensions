@@ -214,7 +214,8 @@ def _acp_environment(threshold_bytes: int, copilot_home: Path) -> dict[str, str]
     env = dict(os.environ)
     env[ROTATION_ENV] = str(threshold_bytes)
     # Load the session from the scanned store, not an ambient COPILOT_HOME.
-    env["COPILOT_HOME"] = str(copilot_home)
+    # Absolute, because ACP runs with the session workspace as its cwd.
+    env["COPILOT_HOME"] = os.path.abspath(copilot_home)
     # Plugins would otherwise run their session hooks against the loaded session.
     env["COPILOT_PLUGIN_DIR_ONLY"] = "true"
     env["COPILOT_AUTO_UPDATE"] = "false"
@@ -264,20 +265,37 @@ class _ProcessTree:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=timeout)
             return
-        waitid = getattr(os, "waitid", None)
+        exited = self._exit_observer(proc)
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            if waitid is not None:
-                try:
-                    status = waitid(
-                        getattr(os, "P_PID"), proc.pid,
-                        getattr(os, "WEXITED") | getattr(os, "WNOHANG") | getattr(os, "WNOWAIT"),
-                    )
-                except ChildProcessError:
+            try:
+                if exited():
                     return
-                if status is not None:
-                    return
+            except (ChildProcessError, RuntimeError):
+                # Custody is unconfirmed; let kill() retire the group now.
+                return
             time.sleep(0.05)
+
+    @staticmethod
+    def _exit_observer(proc: subprocess.Popen[bytes]) -> Callable[[], bool]:
+        """Return a non-reaping exit probe for ``proc``'s POSIX group leader."""
+        waitid = getattr(os, "waitid", None)
+        if waitid is not None:
+            flags = getattr(os, "WEXITED") | getattr(os, "WNOHANG") | getattr(os, "WNOWAIT")
+
+            def posix_exited() -> bool:
+                return waitid(getattr(os, "P_PID"), proc.pid, flags) is not None
+
+            return posix_exited
+        if sys.platform == "darwin":
+            # Some macOS Python builds omit os.waitid; probe the native call.
+            from agent_procutil._darwin_caller_owned import observe_unreaped
+
+            def darwin_exited() -> bool:
+                return observe_unreaped(proc) is not None
+
+            return darwin_exited
+        return lambda: False
 
     def kill(self, proc: subprocess.Popen[bytes]) -> None:
         """Terminate ``proc`` and every remaining descendant."""
