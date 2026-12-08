@@ -27,7 +27,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -517,25 +517,42 @@ def test_an_unreachable_authority_directory_is_never_absent(
     assert launch.noted() == []
 
 
-@linux_only
-@pytest.mark.parametrize(("layout", "expected"), [
-    ("missing-entry", "absent"),
-    ("missing-directory", "absent"),
-    ("dangling-directory", "failed"),
-])
-def test_retirement_reads_a_vanished_authority_through_the_shared_reader(
-    tmp_path: Path, layout: str, expected: str,
-) -> None:
-    # The record was read, then the rename found nothing: only the shared
-    # reader may call that absent, so a parent that stopped resolving fails.
+class _StepHook:
+    """``os`` for the far-side retirement: for each ``step`` (an ``os``
+    function name) runs its ``change`` once, just before that step's
+    ``call``-th call."""
+
+    def __init__(self, hooks: dict[str, tuple[int, Any]]) -> None:
+        self._hooks = dict(hooks)
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(os, name)
+        if name not in self._hooks:
+            return target
+
+        def hooked(*args: Any, **kwargs: Any) -> Any:
+            if name in self._hooks:
+                call, change = self._hooks[name]
+                if call == 1:
+                    del self._hooks[name]
+                    change()
+                else:
+                    self._hooks[name] = (call - 1, change)
+            return target(*args, **kwargs)
+
+        return hooked
+
+
+def _retire_after_read(
+    name: Path, step: str, change: Any, call: int = 1,
+    then: tuple[str, Any] | None = None,
+) -> str:
+    """Read the authority as the stop does, then retire it with ``change``
+    made just before the retirement's ``step`` (and ``then``'s change just
+    before its first step)."""
     from agent_bridge.session_host import remote_stop
     from agent_bridge.session_host.authority_read import LOAD_SNIPPET
 
-    hosts = tmp_path / "hosts"
-    if layout == "missing-entry":
-        hosts.mkdir()
-    elif layout == "dangling-directory":
-        hosts.symlink_to(tmp_path / "unmounted")
     tree = ast.parse(remote_stop._SCRIPT)
     source = next(
         ast.get_source_segment(remote_stop._SCRIPT, node)
@@ -544,11 +561,154 @@ def test_retirement_reads_a_vanished_authority_through_the_shared_reader(
     )
     namespace: dict[str, Any] = {
         "os": os, "stat": stat, "json": json,
-        "path": str(hosts / "host-s1.json"), "names_launch": lambda _record: True,
+        "names_launch": lambda record: record.get("nonce") == NONCE,
     }
     exec(LOAD_SNIPPET + (source or ""), namespace)
+    fd, parent, leaf, problem = namespace["open_authority_dir"](str(name))
+    assert fd is not None, problem
+    try:
+        record, problem, _text = namespace["load_at"](fd, parent, leaf)
+        assert (record, problem) == ({"nonce": NONCE}, "")
+        namespace.update(
+            authority_fd=fd, parent=parent, leaf=leaf,
+            os=_StepHook({step: (call, change), **({then[0]: (1, then[1])} if then else {})}),
+        )
+        return cast("str", namespace["retire_authority"]())
+    finally:
+        os.close(fd)
 
-    assert namespace["retire_authority"]() == expected
+
+_OURS = json.dumps({"nonce": NONCE})
+_THEIRS = json.dumps({"nonce": "replacement"})
+
+
+@linux_only
+@pytest.mark.parametrize("step", ["lstat", "rename"])
+@pytest.mark.parametrize("change", [
+    "entry-removed", "directory-replaced", "directory-removed", "link-redirected",
+    "link-dangling", "entry-symlink", "entry-directory", "unchanged",
+])
+def test_retirement_acts_only_in_the_directory_it_read(
+    tmp_path: Path, step: str, change: str,
+) -> None:
+    # The record was read through an open directory; the directory or entry
+    # then changes before retirement acts. Every step is relative to the
+    # directory read, and nothing is reported done unless the path still
+    # names it: a replacement directory's record is never touched, and no
+    # retired entry is left stranded under a temporary name.
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "host-s1.json").write_text(_OURS)
+    hosts = tmp_path / "hosts"
+    hosts.symlink_to(real)
+    name = hosts / "host-s1.json"
+
+    def apply() -> None:
+        if change == "entry-removed":
+            (real / "host-s1.json").unlink()
+        elif change == "directory-replaced":
+            hosts.unlink()
+            hosts.mkdir()
+            (hosts / "host-s1.json").write_text(_THEIRS)
+        elif change == "directory-removed":
+            hosts.unlink()
+        elif change in ("link-redirected", "link-dangling"):
+            other = tmp_path / ("other" if change == "link-redirected" else "unmounted")
+            if change == "link-redirected":
+                other.mkdir()
+                (other / "host-s1.json").write_text(_THEIRS)
+            (tmp_path / "next").symlink_to(other)
+            (tmp_path / "next").replace(hosts)
+        elif change == "entry-symlink":
+            (tmp_path / "elsewhere.json").write_text(_OURS)
+            (real / "host-s1.json").unlink()
+            (real / "host-s1.json").symlink_to(tmp_path / "elsewhere.json")
+        elif change == "entry-directory":
+            (real / "host-s1.json").unlink()
+            (real / "host-s1.json").mkdir()
+
+    authority = _retire_after_read(name, step, apply)
+
+    expected = {"entry-removed": "absent", "unchanged": "retired"}.get(change, "failed")
+    assert authority == expected
+    # Nothing is stranded under a temporary name in either directory.
+    for directory in (real, tmp_path / "other", tmp_path / "hosts"):
+        if directory.is_dir():
+            assert [entry.name for entry in directory.iterdir() if ".retired-" in entry.name] == []
+    if change in ("directory-replaced", "link-redirected"):
+        # The current path's record (another launch's) is intact and the
+        # directory read still holds this launch's record.
+        assert name.read_text() == _THEIRS
+        assert (real / "host-s1.json").read_text() == _OURS
+    if change == "directory-removed":
+        assert (real / "host-s1.json").read_text() == _OURS
+    if change == "entry-symlink":
+        # The swapped-in link is put back as itself, never as its target.
+        assert (real / "host-s1.json").is_symlink()
+        assert os.readlink(real / "host-s1.json") == str(tmp_path / "elsewhere.json")
+    if change == "entry-directory":
+        assert (real / "host-s1.json").is_dir()
+
+
+@linux_only
+def test_retirement_restores_another_launchs_record_in_place(tmp_path: Path) -> None:
+    # The entry was replaced by another launch's record after the read: the
+    # retirement captures it, sees it is not this launch's and links it back.
+    (tmp_path / "hosts").mkdir()
+    name = tmp_path / "hosts" / "host-s1.json"
+    name.write_text(_OURS)
+
+    def replace() -> None:
+        name.write_text(_THEIRS)
+
+    assert _retire_after_read(name, "rename", replace) == "superseded"
+    assert name.read_text() == _THEIRS
+    assert [entry.name for entry in (tmp_path / "hosts").iterdir()] == ["host-s1.json"]
+
+
+@linux_only
+def test_retirement_never_reports_its_own_restored_record_superseded(tmp_path: Path) -> None:
+    # This launch's record is captured, but the directory check after the
+    # capture fails for a moment (a home link being re-created): the record
+    # is put back, and the path names the directory again by the end. The
+    # record at the path is still this launch's, so nothing was superseded.
+    (tmp_path / "hosts").mkdir()
+    name = tmp_path / "hosts" / "host-s1.json"
+    name.write_text(_OURS)
+
+    def lookup_fails() -> None:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    # The second directory check is the one after the capture.
+    assert _retire_after_read(name, "stat", lookup_fails, call=2) == "failed"
+    assert name.read_text() == _OURS
+    assert [entry.name for entry in (tmp_path / "hosts").iterdir()] == ["host-s1.json"]
+
+
+@linux_only
+def test_an_unlinkable_retired_entry_never_replaces_a_newer_record(tmp_path: Path) -> None:
+    # Another launch's record was captured, so it is to be put back; the
+    # link fails for a reason other than an existing entry, and a newer
+    # record has taken the path by then. The retired entry stays under its
+    # temporary name rather than being renamed over the newer record.
+    (tmp_path / "hosts").mkdir()
+    name = tmp_path / "hosts" / "host-s1.json"
+    name.write_text(_OURS)
+    newer = json.dumps({"nonce": "newer"})
+
+    def replace() -> None:
+        name.write_text(_THEIRS)
+
+    def newer_then_refuse() -> None:
+        name.write_text(newer)
+        raise PermissionError(1, "Operation not permitted")
+
+    authority = _retire_after_read(name, "rename", replace, then=("link", newer_then_refuse))
+
+    assert authority == "failed"
+    assert name.read_text() == newer
+    retired = [entry for entry in (tmp_path / "hosts").iterdir() if ".retired-" in entry.name]
+    assert [entry.read_text() for entry in retired] == [_THEIRS]
 
 
 @linux_only

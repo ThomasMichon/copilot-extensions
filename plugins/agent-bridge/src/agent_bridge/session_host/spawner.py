@@ -716,8 +716,17 @@ class CodeSpaceSpawner:
         Used when the frontend DB survived but its local HostIndex did not. The
         record is adopted only after the far side confirms both host and child
         PIDs are alive; transport failure is inconclusive and leaves recovery
-        for a later attempt.
+        for a later attempt. Every failure, :class:`RemoteHostDeadError`
+        included, keeps its type and message but carries no ``__cause__`` or
+        ``__context__``, even when recovery runs inside the caller's ``except``.
         """
+        try:
+            return await self._recover_record(session_id)
+        except Exception as error:
+            failure = error
+        raise_unchained(failure)
+
+    async def _recover_record(self, session_id: str) -> HostRecord | None:
         from .endpoints import endpoint_from_ssh_config
         from .host_index import HostRecord
 
@@ -746,6 +755,9 @@ class CodeSpaceSpawner:
             child_pid = int(state["child_pid"])
             remote_port = int(state["port"])
             version = int(state.get("version", 0))
+            protocol_version = int(state.get("protocol_version", 1))
+            created_at = float(state.get("created_at") or 0.0)
+            reverse = [str(spec) for spec in (state.get("reverse_forwards") or []) if spec]
         except (KeyError, TypeError, ValueError, OverflowError):
             raise_unchained(ConnectionError(
                 f"Remote Session Host authority record is invalid for {session_id}"
@@ -758,24 +770,10 @@ class CodeSpaceSpawner:
             or child_pid <= 1
             or remote_port <= 0
         ):
-            raise ConnectionError(
-                "Remote Session Host authority mismatch for %s (version=%s, "
-                "recorded=%s, secured=%s, host_pid=%s, child_pid=%s, port=%s)"
-                % (
-                    session_id,
-                    state.get("version"),
-                    recorded_session,
-                    bool(state.get("nonce")),
-                    host_pid,
-                    child_pid,
-                    remote_port,
-                )
-            )
+            # Value-free: the record's own fields never reach the message.
+            raise ConnectionError(f"Remote Session Host authority mismatch for {session_id}")
         if state_name not in {"running", "stopped", "child_exited"}:
-            raise ConnectionError(
-                f"Remote Session Host state is unknown for {session_id}: "
-                f"{state_name!r}"
-            )
+            raise ConnectionError(f"Remote Session Host state is unknown for {session_id}")
         nonce = str(state.get("nonce") or "")
         if state_name == "running" and not nonce:
             raise ConnectionError(
@@ -812,8 +810,7 @@ class CodeSpaceSpawner:
                 or liveness_text not in {"0:0", "0:1", "1:0", "1:1"}
             ):
                 raise ConnectionError(
-                    f"Remote Session Host liveness probe was inconclusive for "
-                    f"{session_id} (rc={alive_rc}, output={alive_out!r})"
+                    f"Remote Session Host liveness probe was inconclusive for {session_id}"
                 )
             host_flag, child_flag = liveness_text.split(":", 1)
             return host_flag == "1", child_flag == "1", liveness_text
@@ -869,11 +866,6 @@ class CodeSpaceSpawner:
                 f"(host_pid={host_pid}, child_pid={child_pid})"
             )
 
-        reverse = [
-            str(spec)
-            for spec in (state.get("reverse_forwards") or [])
-            if spec
-        ]
         config = self._transport.ssh_config()
         extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
@@ -893,9 +885,9 @@ class CodeSpaceSpawner:
             host_pid=host_pid,
             child_pid=child_pid,
             host_version=str(state.get("host_version") or ""),
-            protocol_version=int(state.get("protocol_version", 1)),
+            protocol_version=protocol_version,
             state_file=state_remote,
-            created_at=float(state.get("created_at") or 0.0),
+            created_at=created_at,
             nonce=nonce,
             boundary=self.boundary,
             endpoint=endpoint,

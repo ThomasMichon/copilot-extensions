@@ -1633,9 +1633,13 @@ A failed launch also retires its authority file, in a second request sent
 only after the bridge has accepted the first request's `gone` verdict; that
 second request proves the launch gone again before it retires anything. Until
 the bridge accepts a verdict the file stays as evidence, so recovery never
-reads a missing authority as a stop the bridge rejected. The file is renamed
-atomically to a private name and removed only if it still names this session
-and nonce; a raced replacement is linked back. Records that lack a nonce or an
+reads a missing authority as a stop the bridge rejected. The stop keeps the
+authority directory it read the record from open and does every retirement
+step relative to it: the file is renamed atomically to a private name and
+removed only if it still names this session and nonce; a raced replacement
+is linked back as itself, never through a link. Nothing is reported retired,
+absent or superseded unless the path still names that same directory; a
+replaced or redirected directory is left alone and the stop stays pending. Records that lack a nonce or an
 absolute state path get an absence-only check, which never stops a live Host;
 recovery declares such a Host dead only when that check reports `gone`.
 A process that leaves the launch session (`setsid` or daemonizing) is outside
@@ -1751,16 +1755,20 @@ are still inspected and stopped as described above.
 - **One no-follow authority reader.** The stop, startup recovery, the
   readiness poll and the read-only probe share one reader
   (`authority_read.py`): it opens the authority file without following links
-  or blocking and requires a regular file. It opens the directory first and
-  then the entry relative to it, so only a missing entry is absent; a
-  symlinked, dangling, FIFO or directory authority is unreadable, so recovery
-  keeps the reservation instead of treating it as a completed stop. A
-  directory that fails to open is absent only when no component of its path
-  exists, even as a link (a state directory never created); a dangling link,
-  loop or non-directory on the way is unreadable. The directory itself is
-  resolved the way the launch's `mkdir -p` created it, so a linked home
-  still reads. An authority too deeply nested to parse is unusable, never a
-  crash.
+  or blocking and requires a regular file. It opens the directory one
+  component at a time from `/`, each relative to the one before (following
+  links, the way the launch's `mkdir -p` created it, so a linked home still
+  reads, and with `O_PATH` where available, so a search-only home still
+  walks), then the entry relative to the authority directory. A symlinked,
+  dangling, FIFO or directory authority is unreadable, so recovery keeps the
+  reservation instead of treating it as a completed stop. A missing
+  component (a state directory never created) or missing entry is absent
+  only when the path, resolved again afterwards, still names the directory
+  the lookup was made in (device and inode); a dangling link, loop or
+  non-directory on the way is unreadable, and so is any answer from a
+  directory that was replaced, or a linked home that was redirected or left
+  dangling, between the lookups. An authority too deeply nested to parse is
+  unusable, never a crash.
 - **Strict far-side JSON.** The authority record and its read reply, the stop
   verdict, the probe reply and the bundle's `--support-json` all decode
   through one strict loader (`strict_json.py`): a repeated object name at any
@@ -1771,9 +1779,12 @@ are still inspected and stopped as described above.
   `raise_unchained` (`unchained.py`), which clears `__cause__` and
   `__context__` even inside the caller's own `except` block. `raise ... from
   None` alone would leave the decoder's error, and with it the whole reply,
-  on `__context__`. A static test fails on any new chained, `from None` or
-  in-handler `raise` in `session_host/`; the kept diagnostic chains and the
-  same-host private IPC modules are listed there.
+  on `__context__`. Startup recovery and the read-only probe, which callers
+  await inside their own `except`, route every failure through it at their
+  boundary. A static test fails on any new chained, `from None`, in-handler
+  or in-`finally` `raise` in `session_host/`, and on a boundary that loses
+  its guard; the kept diagnostic chains and the same-host private IPC
+  modules are listed there.
 - **Phase-exact stop verdicts.** Each stop reply must be one of the
   `(state, authority, reason)` triples allowed for its request: the first
   request of a failed launch accepts only `kept`, and the retiring request

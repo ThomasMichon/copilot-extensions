@@ -33,11 +33,17 @@ result read-only:
   beside it; a later stop recomputes the same evidence from scratch, so a
   retry can never forget a survivor.
 * **Exact authority retirement.** Only a launch-abort asks for the authority
-  file to be retired. The file is first renamed to a private name, which
-  captures exactly the inode that was published at that instant; it is removed
-  only if it still names this session and launch nonce, and is otherwise linked
-  back without replacing anything published since. No other path removes the
-  file.
+  file to be retired. The script keeps the authority directory it read the
+  record from open and names the file only relative to it: a regular file is
+  renamed to a private name, which captures exactly the inode that was
+  published at that instant; it is removed only if it still names this
+  session and launch nonce and the authority path still names that directory
+  (device and inode), and is otherwise linked back as it is (a link is never
+  followed) without replacing anything published since. A directory replaced
+  or redirected at any step leaves the retirement *failed*, which keeps the
+  cleanup pending. Apart from the launch preparation, which clears a stale
+  file under the bridge's target lock before a new Host is started, no other
+  path removes the file.
 * **One authority reader.** The stop, startup recovery, the readiness poll and
   the read-only probe all read the authority file through
   :mod:`.authority_read`: no link is followed, a FIFO never blocks, and only a
@@ -424,7 +430,13 @@ def without_authority():
     return settled(census(recorded_pids[0]))
 
 
-record, problem, _text = load(path) if path else (None, "authority absent", "")
+# The authority directory stays open for the whole script: the record is read
+# from it and a retirement acts only relative to it (see ``retire_authority``).
+authority_fd, parent, leaf, problem = (
+    open_authority_dir(path) if path else (None, "", "", "authority absent"))
+record = None
+if authority_fd is not None:
+    record, problem, _text = load_at(authority_fd, parent, leaf)
 if record is None:
     if problem == "authority absent":
         state, reason = without_authority()
@@ -520,34 +532,56 @@ def request_stop(deadline):
 
 
 def retire_authority():
-    tomb = "%s.retired-%s" % (path, os.urandom(8).hex())
+    # Every step names the entry relative to the directory the record was read
+    # from, and nothing is reported done unless the authority path still names
+    # that directory: a replaced or redirected directory is left as it is.
+    fd = authority_fd
+    if fd is None or not still_names(parent, fd):
+        return "failed"
     try:
-        os.rename(path, tomb)
+        if not stat.S_ISREG(os.lstat(leaf, dir_fd=fd).st_mode):
+            return "failed"
+        tomb = "%s.retired-%s" % (leaf, os.urandom(8).hex())
+        os.rename(leaf, tomb, src_dir_fd=fd, dst_dir_fd=fd)
     except FileNotFoundError:
-        # A rename cannot tell a missing file from a parent that no longer
-        # resolves; only the shared reader may call the authority absent.
-        return "absent" if load(path)[1] == "authority absent" else "failed"
+        return "absent" if still_names(parent, fd) else "failed"
     except OSError:
         return "failed"
-    captured, _problem, _text = load(tomb)
-    if captured is not None and names_launch(captured):
+    captured = _load_entry(fd, tomb)[0]
+    if captured is not None and names_launch(captured) and still_names(parent, fd):
         try:
-            os.unlink(tomb)
+            os.unlink(tomb, dir_fd=fd)
         except OSError:
             return "failed"
-        return "retired"
-    # Not provably ours: put it back without replacing anything newer.
+        return "retired" if still_names(parent, fd) else "failed"
+    # Not provably ours, or no longer at the authority path: put back exactly
+    # the entry that was renamed (never following it), replacing nothing newer.
     try:
-        os.link(tomb, path)
+        os.link(tomb, leaf, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
     except FileExistsError:
         pass
     except OSError:
+        # An entry that cannot be linked (a directory swapped in after the
+        # check) is renamed back only while nothing has taken its place.
+        try:
+            os.lstat(leaf, dir_fd=fd)
+        except FileNotFoundError:
+            try:
+                os.rename(tomb, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+            except OSError:
+                pass
+        except OSError:
+            pass
         return "failed"
     try:
-        os.unlink(tomb)
+        os.unlink(tomb, dir_fd=fd)
     except OSError:
         return "failed"
-    return "superseded" if captured is not None else "failed"
+    # Superseded only when the record put back names another launch: this
+    # launch's own record restored after a failed check is not retired.
+    if captured is not None and not names_launch(captured) and still_names(parent, fd):
+        return "superseded"
+    return "failed"
 
 
 deadline = time.monotonic() + wait

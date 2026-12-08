@@ -211,6 +211,30 @@ async def test_only_the_entrys_own_lookup_can_report_it_absent(
 
 @linux_only
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("record", "status"), [(True, "present"), (False, "absent")])
+async def test_a_search_only_directory_above_the_authority_still_reads(
+    tmp_path: Path, record: bool, status: str,
+) -> None:
+    # A home or ancestor the user may pass through but not list (0711) is
+    # walked the way a path lookup walks it: the answer is unchanged.
+    if sys.platform != "win32" and os.geteuid() == 0:
+        pytest.skip("directory permissions do not bind root")
+    home = tmp_path / "home"
+    (home / "hosts").mkdir(parents=True)
+    if record:
+        (home / "hosts" / "host-s1.json").write_text(
+            json.dumps({"session_id": "s1", "nonce": NONCE}))
+    home.chmod(0o311)
+    try:
+        read = await asyncio.wait_for(_read(home / "hosts" / "host-s1.json"), timeout=60)
+    finally:
+        home.chmod(0o700)
+
+    assert read.status == status
+
+
+@linux_only
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["fifo", "dangling", "symlink", "directory", "deep"])
 async def test_recovery_keeps_ownership_unless_the_authority_is_absent(
     tmp_path: Path, kind: str,
@@ -249,25 +273,36 @@ async def test_recovery_keeps_ownership_when_the_parent_is_unreachable(
     assert transport.retire_requests == []
 
 
-class _SwapBetweenLookups:
-    """``os`` for the far-side snippet: runs ``swap`` just before the entry's
-    own lookup, after the parent directory was opened."""
+# POSIX-only flag; the cases that use it skip elsewhere.
+_O_DIRECTORY: int = getattr(os, "O_DIRECTORY", 0)
 
-    def __init__(self, swap: Callable[[], None]) -> None:
+
+class _SwapBetweenLookups:
+    """``os`` for the far-side snippet: runs ``swap`` just before one lookup
+    made relative to an open directory -- the walk's open of the component
+    ``before``, or by default the entry's own lookup."""
+
+    def __init__(self, swap: Callable[[], None], before: str | None = None) -> None:
         self._swap: Callable[[], None] | None = swap
+        self._before = before
 
     def __getattr__(self, name: str) -> Any:
         return getattr(os, name)
 
     def open(self, path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
-        if dir_fd is not None and self._swap is not None:
+        due = path == self._before if self._before else not flags & _O_DIRECTORY
+        if dir_fd is not None and due and self._swap is not None:
             swap, self._swap = self._swap, None
             swap()
         return os.open(path, flags, mode, dir_fd=dir_fd)
 
 
-def _load_across_swap(name: Path, swap: Callable[[], None]) -> tuple[object, str, str]:
-    namespace: dict[str, Any] = {"json": json, "stat": stat, "os": _SwapBetweenLookups(swap)}
+def _load_across_swap(
+    name: Path, swap: Callable[[], None], before: str | None = None,
+) -> tuple[object, str, str]:
+    namespace: dict[str, Any] = {
+        "json": json, "stat": stat, "os": _SwapBetweenLookups(swap, before),
+    }
     exec(LOAD_SNIPPET, namespace)
     return cast("tuple[object, str, str]", namespace["load"](str(name)))
 
@@ -321,6 +356,38 @@ def test_an_answer_from_a_directory_the_path_no_longer_names_is_unreadable(
     record, problem, _text = _load_across_swap(name, swap)
 
     assert (record, problem) == (None, "authority unreadable")
+
+
+@linux_only
+@pytest.mark.parametrize(("change", "expected"), [
+    ("left-dangling", "authority unreadable"),
+    ("redirected", "authority unreadable"),
+    ("unchanged", "authority absent"),
+])
+def test_a_missing_component_under_a_changed_link_is_unreadable(
+    tmp_path: Path, change: str, expected: str,
+) -> None:
+    # The walk has opened the linked home's directory; the link then changes
+    # before the next component's lookup reports it missing. That directory
+    # is no longer what the path names, so its missing component proves
+    # nothing about the authority.
+    (tmp_path / "real-a").mkdir()
+    (tmp_path / "real-b" / "hosts").mkdir(parents=True)
+    (tmp_path / "real-b" / "hosts" / "host-s1.json").write_text(
+        json.dumps({"session_id": "s1", "nonce": NONCE}))
+    home = tmp_path / "home"
+    home.symlink_to(tmp_path / "real-a")
+
+    def relink() -> None:
+        if change == "unchanged":
+            return
+        target = tmp_path / ("unmounted" if change == "left-dangling" else "real-b")
+        (tmp_path / "home-next").symlink_to(target)
+        (tmp_path / "home-next").replace(home)
+
+    record, problem, _text = _load_across_swap(home / "hosts" / "host-s1.json", relink, "hosts")
+
+    assert (record, problem) == (None, expected)
 
 
 @linux_only

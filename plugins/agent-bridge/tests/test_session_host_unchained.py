@@ -15,7 +15,7 @@ import subprocess
 import traceback
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -314,42 +314,142 @@ _BARE_RERAISES = {
 _RERAISES_ONLY_BASE = {"BaseException", "asyncio.CancelledError"}
 
 
-def _raises_in_handlers() -> tuple[
-    set[tuple[str, str, str]], set[tuple[str, str, str]], set[tuple[str, str, str]],
-]:
-    chains: set[tuple[str, str, str]] = set()
-    implicit: set[tuple[str, str, str]] = set()
-    bare: set[tuple[str, str, str]] = set()
+_Found = set[tuple[str, str, str]]
+# ``ast.TryStar`` (``except*``) exists from Python 3.11.
+_TRY_NODES: tuple[type[ast.AST], ...] = tuple(
+    getattr(ast, kind) for kind in ("Try", "TryStar") if hasattr(ast, kind)
+)
+
+
+def _caught(clause: ast.ExceptHandler) -> str:
+    return ast.unparse(clause.type) if clause.type is not None else "BaseException"
+
+
+def _scan(tree: ast.AST, name: str) -> tuple[_Found, _Found, _Found]:
+    """Every ``raise`` in ``tree`` while an error is being handled: explicit
+    chains, implicit contexts and bare re-raises, by function."""
+    chains: _Found = set()
+    implicit: _Found = set()
+    bare: _Found = set()
+
+    def visit(node: ast.AST, function: str, handler: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                visit(child, child.name, None)
+                continue
+            if isinstance(child, ast.Lambda):
+                visit(child, function, None)
+                continue
+            if isinstance(child, ast.Raise) and child.exc is None:
+                if handler is not None and handler not in _RERAISES_ONLY_BASE:
+                    bare.add((name, function, handler))
+            elif isinstance(child, ast.Raise) and child.exc is not None:
+                if child.cause is not None:
+                    chains.add((name, function, ast.unparse(child.cause)))
+                elif handler is not None:
+                    target = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
+                    implicit.add((name, function, ast.unparse(target)))
+            if isinstance(child, ast.ExceptHandler):
+                visit(child, function, _caught(child))
+            elif isinstance(child, _TRY_NODES):
+                # ``try`` and ``try``/``except*`` share these fields. A
+                # ``finally`` body runs while the ``try`` body's error is in
+                # flight, which a ``raise`` there takes as context.
+                statement = cast("ast.Try", child)
+                for block, active in (
+                    (statement.body, handler), (statement.orelse, handler),
+                    (statement.finalbody, handler or "finally"),
+                ):
+                    visit(ast.Module(body=block, type_ignores=[]), function, active)
+                for clause in statement.handlers:
+                    visit(clause, function, _caught(clause))
+            else:
+                visit(child, function, handler)
+
+    visit(tree, "<module>", None)
+    return chains, implicit, bare
+
+
+def _raises_in_handlers() -> tuple[_Found, _Found, _Found]:
+    chains: _Found = set()
+    implicit: _Found = set()
+    bare: _Found = set()
     for path in sorted(_SESSION_HOST.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-
-        def visit(
-            node: ast.AST, function: str, handler: str | None, name: str = path.name,
-        ) -> None:
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    visit(child, child.name, None)
-                    continue
-                if isinstance(child, ast.Lambda):
-                    visit(child, function, None)
-                    continue
-                if isinstance(child, ast.Raise) and child.exc is None:
-                    if handler is not None and handler not in _RERAISES_ONLY_BASE:
-                        bare.add((name, function, handler))
-                elif isinstance(child, ast.Raise) and child.exc is not None:
-                    if child.cause is not None:
-                        chains.add((name, function, ast.unparse(child.cause)))
-                    elif handler is not None:
-                        target = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
-                        implicit.add((name, function, ast.unparse(target)))
-                if isinstance(child, ast.ExceptHandler):
-                    caught = ast.unparse(child.type) if child.type is not None else "BaseException"
-                    visit(child, function, caught)
-                else:
-                    visit(child, function, handler)
-
-        visit(tree, "<module>", None)
+        found = _scan(tree, path.name)
+        chains |= found[0]
+        implicit |= found[1]
+        bare |= found[2]
     return chains, implicit, bare
+
+
+_GUARD_PROBE = """
+def in_handler():
+    try:
+        pass
+    except Exception:
+        raise ValueError("x")
+
+
+def in_finally():
+    try:
+        pass
+    finally:
+        raise TypeError("z")
+
+
+def in_a_try_inside_a_handler():
+    try:
+        pass
+    except OSError:
+        try:
+            pass
+        except KeyError:
+            pass
+        else:
+            raise LookupError("w")
+        finally:
+            raise KeyError("y")
+
+
+def suppressed():
+    try:
+        pass
+    except Exception:
+        raise ValueError("v") from None
+
+
+def rethrown():
+    try:
+        pass
+    except Exception:
+        raise
+
+
+def outside():
+    raise RuntimeError("free")
+
+
+def deferred():
+    try:
+        pass
+    except Exception:
+        def later():
+            raise IndexError("later")
+"""
+
+
+def test_the_guard_sees_every_raise_while_an_error_is_handled() -> None:
+    chains, implicit, bare = _scan(ast.parse(_GUARD_PROBE), "probe")
+
+    assert implicit == {
+        ("probe", "in_handler", "ValueError"),
+        ("probe", "in_finally", "TypeError"),
+        ("probe", "in_a_try_inside_a_handler", "LookupError"),
+        ("probe", "in_a_try_inside_a_handler", "KeyError"),
+    }
+    assert chains == {("probe", "suppressed", "None")}
+    assert bare == {("probe", "rethrown", "Exception")}
 
 
 def test_session_host_raises_no_new_exception_chains() -> None:
@@ -367,3 +467,44 @@ def test_session_host_passes_no_new_errors_through_bare() -> None:
     _chains, _implicit, bare = _raises_in_handlers()
 
     assert bare == _BARE_RERAISES
+
+
+# Functions whose whole body is guarded: every failure, including one a later
+# branch adds, leaves through ``raise_unchained`` with no chain, even when the
+# function is awaited inside its caller's ``except`` (startup recovery is).
+_VALUE_FREE_BOUNDARIES = {
+    ("spawner.py", "recover_record"),
+    ("ssh_probe.py", "parse_probe_output"),
+    ("ssh_probe.py", "probe_host"),
+}
+
+
+def _is_value_free_boundary(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    body = [
+        statement for statement in function.body
+        if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
+    ]
+    guarded = body[0] if body else None
+    if len(body) != 2 or not isinstance(guarded, ast.Try):
+        return False
+    final = body[1]
+    handlers = guarded.handlers
+    return (
+        isinstance(guarded.body[-1], ast.Return)
+        and not guarded.orelse and not guarded.finalbody and len(handlers) == 1
+        and handlers[0].name is not None
+        and [ast.unparse(line) for line in handlers[0].body] == [f"failure = {handlers[0].name}"]
+        and ast.unparse(final) == "raise_unchained(failure)"
+    )
+
+
+def test_value_free_boundaries_unchain_every_failure() -> None:
+    boundaries = {
+        (path.name, node.name)
+        for path in sorted(_SESSION_HOST.glob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and _is_value_free_boundary(node)
+    }
+
+    assert boundaries == _VALUE_FREE_BOUNDARIES

@@ -1400,31 +1400,81 @@ def _assert_unchained(error: BaseException) -> None:
     assert _RECORD_SENTINEL not in rendered and "caller secret" not in rendered
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("overrides", "message"), [
-    # ``int()`` names the far-side value it rejects.
-    ({"port": f"51000{_RECORD_SENTINEL}"}, "authority record is invalid"),
-    ({"child_pid": [_RECORD_SENTINEL]}, "authority record is invalid"),
+class _ReadReplyTransport(_FakeTransport):
+    """Answers the shared reader with a fixed reply, or fails the read."""
+
+    def __init__(self, state: Any, *, read: Any = None, **kwargs: Any) -> None:
+        super().__init__(state, **kwargs)
+        self.read = read
+
+    async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
+        if READ_MARKER in command and isinstance(self.read, Exception):
+            raise self.read
+        if READ_MARKER in command and self.read is not None:
+            return self.read
+        return await super().run(command, timeout=timeout, raw_stdout=raw_stdout)
+
+
+_RECOVERY_BRANCHES: dict[str, tuple[dict[str, Any], dict[str, Any], type[Exception], str]] = {
+    # The shared reader's non-answers.
+    "unreadable": ({}, {"read": (0, _read_output(status="unreadable"), "")},
+                   ConnectionError, "read failed"),
+    "malformed": ({}, {"read": (0, _read_output(status="malformed"), "")},
+                  ConnectionError, "read failed"),
+    "read-transport": ({}, {"read": (255, "", _RECORD_SENTINEL)}, ConnectionError, "read failed"),
+    "read-raises": ({}, {"read": ConnectionError("transport dropped")},
+                    ConnectionError, "transport dropped"),
+    # ``int()`` and ``float()`` name the far-side value they reject.
+    "invalid-port": ({"port": f"51000{_RECORD_SENTINEL}"}, {}, ConnectionError,
+                     "authority record is invalid"),
+    "invalid-child": ({"child_pid": [_RECORD_SENTINEL]}, {}, ConnectionError,
+                      "authority record is invalid"),
+    "invalid-protocol": ({"protocol_version": _RECORD_SENTINEL}, {}, ConnectionError,
+                         "authority record is invalid"),
+    "invalid-created": ({"created_at": _RECORD_SENTINEL}, {}, ConnectionError,
+                        "authority record is invalid"),
+    "invalid-forwards": ({"reverse_forwards": 7}, {}, ConnectionError,
+                         "authority record is invalid"),
+    # The record's own fields never reach a refusal.
+    "mismatch": ({"session_id": _RECORD_SENTINEL}, {}, ConnectionError, "authority mismatch"),
+    "unknown-state": ({"state": _RECORD_SENTINEL}, {}, ConnectionError, "state is unknown"),
+    "unsecured": ({"nonce": ""}, {}, ConnectionError, "is unsecured"),
+    "no-identity": ({"boot_id": ""}, {}, ConnectionError, "lacks process identity"),
+    "inconclusive": ({}, {"liveness": _RECORD_SENTINEL}, ConnectionError, "inconclusive"),
+    "no-nonce-survivor": ({"nonce": "", "state": "stopped"}, {"liveness": "1:0"},
+                          ConnectionError, "has no launch nonce"),
     # A recorded PID no stop command accepts.
-    ({"pid": 2**40}, "cannot be verified through its Host"),
-])
-async def test_recovery_refusals_are_unchained_inside_a_callers_handler(
-    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], message: str,
+    "unstoppable-pid": ({"pid": 2**40}, {"liveness": "0:0"}, ConnectionError,
+                        "cannot be verified through its Host"),
+    "cleanup-pending": ({}, {"liveness": "1:0", "stop_state": "pending"}, ConnectionError,
+                        "could not verify death"),
+    "dead": ({}, {"liveness": "0:0"}, sp.RemoteHostDeadError, "is dead"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "transport", "expected", "message"),
+                         list(_RECOVERY_BRANCHES.values()), ids=list(_RECOVERY_BRANCHES))
+async def test_every_recovery_failure_is_unchained_inside_a_callers_handler(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], transport: dict[str, Any],
+    expected: type[Exception], message: str,
 ) -> None:
+    """Startup recovery runs inside the caller's ``except`` and logs with the
+    traceback: no failure carries that exception or a far-side value."""
     _patch_common(monkeypatch)
     state = {
         "version": 2, "session_id": "sess1", "pid": 111, "child_pid": 222, "port": 51000,
         "nonce": "secure-nonce", "state": "running", "boot_id": "boot-one",
         "host_start_ticks": "100", "child_start_ticks": "101", **overrides,
     }
-    t = _FakeTransport(state, liveness="0:0")
+    t = _ReadReplyTransport(state, **transport)
     try:
         raise ValueError("caller secret")
     except ValueError:
-        with pytest.raises(ConnectionError, match=message) as caught:
+        with pytest.raises(expected, match=message) as caught:
             await sp.CodeSpaceSpawner(t).recover_record("sess1")
+    assert type(caught.value) is expected
     _assert_unchained(caught.value)
-    assert t.stops == []
 
 
 @pytest.mark.asyncio
