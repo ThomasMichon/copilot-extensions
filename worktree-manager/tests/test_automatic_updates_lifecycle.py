@@ -34,6 +34,205 @@ def initial_launch_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     return tmp_path
 
 
+@pytest.fixture
+def pending_creation(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, list[SimpleNamespace], dict[str, Any]]:
+    root = initial_launch_root
+    children: list[SimpleNamespace] = []
+    status: dict[str, Any] = {"running": False}
+
+    def spawn(*args: object, **kwargs: object) -> SimpleNamespace:
+        pid = 12345 + len(children)
+        exited: list[int | None] = [None]
+        child = SimpleNamespace(
+            pid=pid, birth=f"fixture-birth-{pid}", exited=exited,
+            poll=lambda: exited[0], returncode=0,
+            instance_receipt=DaemonInstanceReceipt(f"{pid:032x}", root / "registry"),
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    monkeypatch.setattr(process, "created_process_identity", lambda child: (child.pid, child.birth))
+    monkeypatch.setattr(process, "identity_state", lambda pid, birth: "matching")
+    monkeypatch.setattr(process, "worker_status", lambda root: dict(status))
+    return root, children, status
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_pending_successful_creation_is_retained_until_its_readiness(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch, restart: bool,
+) -> None:
+    root, children, status = pending_creation
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    if restart:
+        monkeypatch.setattr(process, "_launches", {}, raising=False)
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    assert len(children) == 1
+    pending = json.loads((policy.state_dir(root) / "launch-custody.json").read_text())
+    assert pending["state"] == "pending" and pending["pid"] == children[0].pid
+    status.update(
+        running=True, pid=children[0].pid, birth=children[0].birth,
+        worker_id="ready-worker", runtime=str(root / "versions/0.1.0"),
+    )
+    assert process.ensure_worker(root)["running"] is True
+    assert len(children) == 1
+    assert not (policy.state_dir(root) / "launch-custody.json").exists()
+
+
+def test_pending_creation_is_not_adopted_from_another_workers_readiness(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+) -> None:
+    root, children, status = pending_creation
+    process.ensure_worker(root, timeout=0)
+    status.update(running=True, pid=99999, birth="other-birth", worker_id="other-worker")
+    result = process.ensure_worker(root)
+    assert result["running"] is True and result["activation"] == "blocked"
+    assert len(children) == 1
+    assert (policy.state_dir(root) / "launch-custody.json").is_file()
+
+
+def test_pending_creation_requires_exit_and_settlement_before_retry(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, children, _status = pending_creation
+    process.ensure_worker(root, timeout=0)
+    children[0].exited[0] = 0
+    settlement: list[Literal["held", "missing", "settled"]] = ["held"]
+    monkeypatch.setattr(
+        process, "identity_state",
+        lambda pid, birth: "dead" if pid == children[0].pid else "matching",
+    )
+    monkeypatch.setattr(
+        process, "cleanup_instance",
+        lambda receipt, **kwargs: InstanceCleanupResult(receipt.instance_id, settlement[0], "fixture"),
+    )
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    assert len(children) == 1
+    settlement[0] = "missing"
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    assert len(children) == 1
+    settlement[0] = "settled"
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    assert len(children) == 2
+    record = json.loads((policy.state_dir(root) / "launch-custody.json").read_text())
+    assert record["pid"] == children[1].pid
+
+
+def test_pending_creation_publication_failure_retains_the_actual_child(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, children, _status = pending_creation
+    writer = policy.atomic_json
+    writes = []
+
+    def publish(path: Path, value: dict[str, object]) -> None:
+        writes.append(path)
+        if len(writes) == 2:
+            raise OSError("fixture pending publication denied")
+        writer(path, value)
+
+    monkeypatch.setattr(process, "atomic_json", publish)
+    with pytest.raises(DaemonSpawnError) as raised:
+        process.ensure_worker(root, timeout=0)
+    assert getattr(raised.value, "process", None) is children[0]
+    with pytest.raises(policy.PolicyError, match="unsettled"):
+        process.ensure_worker(root, timeout=0)
+    assert len(children) == 1
+    assert (policy.state_dir(root) / "launch-custody.json").is_file()
+
+
+def test_pending_creation_without_native_identity_never_loses_custody(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, children, _status = pending_creation
+    monkeypatch.setattr(process, "created_process_identity", lambda child: None)
+    with pytest.raises(DaemonSpawnError):
+        process.ensure_worker(root, timeout=0)
+    with pytest.raises(policy.PolicyError, match="unsettled"):
+        process.ensure_worker(root, timeout=0)
+    assert len(children) == 1
+
+
+def test_ready_worker_can_adopt_its_initial_launch_after_parent_exit(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _children, _status = pending_creation
+
+    async def exercise() -> None:
+        worker = runtime.Worker(root)
+        calls = []
+
+        def spawn(*args: object, **kwargs: object) -> SimpleNamespace:
+            calls.append(True)
+            if len(calls) > 1:
+                raise DaemonSpawnError("fixture confirmed refusal", cleanup_confirmed=True)
+            return SimpleNamespace(
+                pid=worker.snapshot["pid"], birth=worker.snapshot["birth"], poll=lambda: None,
+                instance_receipt=DaemonInstanceReceipt("a" * 32, root / "registry"),
+            )
+
+        async def replace() -> bool:
+            assert not await worker.handover()
+            worker.request_stop()
+            return False
+
+        monkeypatch.setattr(process, "spawn_daemon", spawn)
+        assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+        monkeypatch.setattr(process, "_launches", {})
+        monkeypatch.setattr(worker, "replace_if_stale", replace)
+        assert await worker._run() == 0
+        assert len(calls) == 2
+        assert not worker.lease.held
+        assert not (policy.state_dir(root) / "launch-custody.json").exists()
+
+    asyncio.run(exercise())
+
+
+def test_factory_settlement_is_not_replayed_from_a_worker_snapshot(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = initial_launch_root
+
+    async def exercise() -> None:
+        worker = runtime.Worker(root)
+        worker.lease.acquire()
+        calls = []
+        settlements = []
+        failure = _uncertain_initial_launch(root)
+
+        def spawn(*args: object, **kwargs: object) -> None:
+            calls.append(True)
+            if len(calls) == 1:
+                raise failure
+            raise DaemonSpawnError("fixture confirmed refusal", cleanup_confirmed=True)
+
+        def settle(receipt: DaemonInstanceReceipt, **kwargs: object) -> InstanceCleanupResult:
+            settlements.append(receipt)
+            return InstanceCleanupResult(
+                receipt.instance_id, "settled" if len(settlements) == 1 else "missing", "fixture",
+            )
+
+        monkeypatch.setattr(process, "spawn_daemon", spawn)
+        assert not await worker.handover()
+        assert "unsettled_launch" not in worker.snapshot
+        getattr(failure, "process").poll = lambda: 0
+        monkeypatch.setattr(process, "identity_state", lambda pid, birth: "dead")
+        monkeypatch.setattr(process, "cleanup_instance", settle)
+        assert process.pending_worker(root) == (False, None)
+        assert not await worker.handover()
+        assert len(calls) == 2 and len(settlements) == 1
+        worker.lease.release()
+
+    asyncio.run(exercise())
+
+
 def _uncertain_initial_launch(root: Path) -> DaemonSpawnError:
     failure = DaemonSpawnError(
         "fixture initial launch unsettled", cleanup_confirmed=False,
@@ -97,7 +296,7 @@ def test_initial_ensure_resumption_requires_exact_settlement(
     arguments = ["ensure", "--root", str(root), "--json"]
     assert cli.main(arguments) == 1
     capsys.readouterr()
-    monkeypatch.setattr(process, "_failed_launches", {}, raising=False)
+    monkeypatch.setattr(process, "_launches", {})
     monkeypatch.setattr(process, "identity_state", lambda pid, birth: native[0], raising=False)
     monkeypatch.setattr(process, "cleanup_instance", settle, raising=False)
     assert cli.main(arguments) == 1
@@ -208,10 +407,17 @@ def test_confirmed_raw_noncreation_allows_later_ensure(
         if len(calls) == 1:
             raise failure
         live[0] = True
-        return SimpleNamespace(poll=lambda: None)
+        return SimpleNamespace(
+            pid=12345, poll=lambda: None,
+            instance_receipt=DaemonInstanceReceipt("a" * 32, root / "registry"),
+        )
 
     monkeypatch.setattr(process, "spawn_daemon", spawn)
-    monkeypatch.setattr(process, "worker_status", lambda root: {"running": live[0]})
+    monkeypatch.setattr(process, "created_process_identity", lambda child: (child.pid, "fixture-birth"))
+    monkeypatch.setattr(
+        process, "worker_status",
+        lambda root: {"running": live[0], "pid": 12345, "birth": "fixture-birth"},
+    )
     with pytest.raises(error_type):
         process.spawn_worker(root)
     assert cli.main(["ensure", "--root", str(root), "--json"]) == 0

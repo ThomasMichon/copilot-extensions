@@ -24,7 +24,9 @@ STATUS_NAME = "worker.json"
 RESTART_EXIT = 75
 LAUNCH_CUSTODY_NAME = "launch-custody.json"
 _LAUNCH_SCHEMA = "worktree-manager.automatic-update-launch-custody"
-_failed_launches: dict[str, tuple[str, DaemonSpawnError]] = {}
+_LaunchProcess = subprocess.Popen[bytes] | WindowsDaemonProcess
+_LaunchHolder = _LaunchProcess | DaemonSpawnError
+_launches: dict[str, tuple[str, _LaunchHolder]] = {}
 log = logging.getLogger(__name__)
 
 
@@ -157,6 +159,7 @@ def worker_status(root: Path) -> dict[str, Any]:
 
 
 def failed_launch_custody(failure: DaemonSpawnError) -> dict[str, Any]:
+    """Keep resumable native and instance references from an uncertain launch."""
     receipt = getattr(failure, "instance_receipt", None)
     identity = failure.process_identity
     return {
@@ -168,12 +171,13 @@ def failed_launch_custody(failure: DaemonSpawnError) -> dict[str, Any]:
 
 
 def launch_custody_settled(
-    root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None = None,
+    root: Path, pending: dict[str, Any] | None, failure: _LaunchHolder | None = None,
 ) -> bool:
+    """Require native exit and exact-instance settlement, never a PID alone."""
     if pending is None:
         return True
     try:
-        child = getattr(failure, "process", None)
+        child = getattr(failure, "process", None) if isinstance(failure, DaemonSpawnError) else failure
         if child is not None and child.poll() is None:
             return False
         pid, birth = pending.get("pid"), pending.get("birth")
@@ -204,42 +208,65 @@ def _remove_launch_custody(path: Path, expected: dict[str, Any]) -> None:
     path.unlink()
 
 
-def _settle_launch_custody(
-    root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None,
-) -> bool:
-    path = state_dir(root) / LAUNCH_CUSTODY_NAME
-    record = read_snapshot(path)
-    if record is None:
-        return launch_custody_settled(root, pending, failure)
+def _validate_launch_record(root: Path, record: dict[str, Any]) -> str:
     attempt = record.get("attempt")
     state = record.get("state")
     if (
         record.get("schema") != _LAUNCH_SCHEMA
         or type(record.get("version")) is not int or record["version"] != 1
         or record.get("root") != _launch_key(root)
-        or not isinstance(state, str) or state not in {"starting", "unsettled"}
+        or not isinstance(state, str) or state not in {"starting", "pending", "unsettled"}
         or not isinstance(attempt, str) or len(attempt) != 32
         or any(character not in "0123456789abcdef" for character in attempt)
     ):
         raise PolicyError("invalid maintenance launch custody; inspect before retry")
-    held = _failed_launches.get(_launch_key(root))
+    if state == "pending":
+        pid, birth = record.get("pid"), record.get("birth")
+        instance, registry = record.get("instance_id"), record.get("registry_root")
+        if (
+            type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth
+            or not isinstance(instance, str) or not isinstance(registry, str)
+        ):
+            raise PolicyError("incomplete pending maintenance launch custody")
+        try:
+            DaemonInstanceReceipt(instance, Path(registry))
+        except ValueError as exc:
+            raise PolicyError("invalid pending maintenance instance receipt") from exc
+    return attempt
+
+
+def _held_launch(root: Path, attempt: str) -> _LaunchHolder | None:
+    held = _launches.get(_launch_key(root))
     if held is not None and held[0] != attempt:
         raise PolicyError("maintenance launch identity changed; original custody is retained")
+    return held[1] if held is not None else None
+
+
+def _settle_launch_custody(
+    root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None,
+) -> bool:
+    path = state_dir(root) / LAUNCH_CUSTODY_NAME
+    record = read_snapshot(path)
+    if record is None:
+        return _launch_key(root) not in _launches and launch_custody_settled(root, pending, failure)
+    attempt = _validate_launch_record(root, record)
+    held = _held_launch(root, attempt)
     if pending is not None and any(
         pending.get(key) != record.get(key)
         for key in ("instance_id", "registry_root", "pid", "birth")
     ):
         return False
-    if not launch_custody_settled(root, record, held[1] if held is not None else failure):
+    if not launch_custody_settled(root, record, held if held is not None else failure):
         return False
     _remove_launch_custody(path, record)
-    _failed_launches.pop(_launch_key(root), None)
+    _launches.pop(_launch_key(root), None)
     return True
 
 
 def settle_launch_custody(
     root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None,
 ) -> bool:
+    """Settle once under the installation's dedicated launch-admission lease."""
     try:
         with CutoverLock(state_dir(root) / "launch-transaction"):
             return _settle_launch_custody(root, pending, failure)
@@ -248,13 +275,63 @@ def settle_launch_custody(
         return False
 
 
+def pending_worker(root: Path) -> tuple[bool, _LaunchProcess | None]:
+    """Resume readiness observation without reconstructing a process from its PID."""
+    try:
+        with CutoverLock(state_dir(root) / "launch-transaction"):
+            if _settle_launch_custody(root, None, None):
+                return False, None
+            record = read_snapshot(state_dir(root) / LAUNCH_CUSTODY_NAME)
+            if record is None:
+                raise PolicyError("maintenance launch custody remains unsettled")
+            attempt = _validate_launch_record(root, record)
+            if record["state"] != "pending":
+                raise PolicyError("maintenance launch cleanup remains unsettled; inspect original custody")
+            held = _held_launch(root, attempt)
+            child = getattr(held, "process", None) if isinstance(held, DaemonSpawnError) else held
+            return True, cast(_LaunchProcess | None, child)
+    except CutoverLockedError as exc:
+        raise PolicyError("maintenance launch custody is busy") from exc
+
+
+def confirm_launch_ready(
+    root: Path, readiness: dict[str, Any], child: _LaunchProcess | None = None,
+) -> bool:
+    """Transfer pending custody only to the same authenticated ready process."""
+    try:
+        with CutoverLock(state_dir(root) / "launch-transaction"):
+            path = state_dir(root) / LAUNCH_CUSTODY_NAME
+            record = read_snapshot(path)
+            expected = getattr(child, "_maintenance_launch_attempt", None)
+            if record is None:
+                return expected is None and _launch_key(root) not in _launches
+            attempt = _validate_launch_record(root, record)
+            _held_launch(root, attempt)
+            if (
+                record["state"] != "pending" or expected is not None and expected != attempt
+                or readiness.get("pid") != record["pid"] or readiness.get("birth") != record["birth"]
+                or child is None and readiness.get("running") is not True
+                or child is not None and child.pid != record["pid"]
+            ):
+                return False
+            _remove_launch_custody(path, record)
+            _launches.pop(_launch_key(root), None)
+            return True
+    except (OSError, ValueError, PolicyError, CutoverLockedError):
+        log.warning("maintenance readiness did not settle launch custody", exc_info=True)
+        return False
+
+
 def _retain_launch_failure(
     root: Path, reservation: dict[str, Any], failure: DaemonSpawnError,
+    published: dict[str, Any] | None = None,
 ) -> None:
-    _failed_launches[_launch_key(root)] = (reservation["attempt"], failure)
+    setattr(failure, "_maintenance_launch_attempt", reservation["attempt"])
+    _launches[_launch_key(root)] = (reservation["attempt"], failure)
     path = state_dir(root) / LAUNCH_CUSTODY_NAME
     try:
-        if read_snapshot(path) != reservation:
+        actual = read_snapshot(path)
+        if actual != reservation and (published is None or actual != published):
             raise PolicyError("maintenance launch custody changed during launch")
         atomic_json(path, {**reservation, **failed_launch_custody(failure), "state": "unsettled"})
     except (OSError, PolicyError) as exc:
@@ -301,20 +378,28 @@ def spawn_worker(
                 elif isinstance(exc, DaemonSpawnError):
                     _retain_launch_failure(root, reservation, exc)
                 raise
+            identity = None
+            published = None
             try:
-                _remove_launch_custody(path, reservation)
-            except (OSError, PolicyError) as exc:
-                try:
-                    identity = created_process_identity(child)
-                except (OSError, ValueError):
-                    identity = None
+                identity = created_process_identity(child)
+                receipt = getattr(child, "instance_receipt", None)
+                if identity is None or not isinstance(receipt, DaemonInstanceReceipt):
+                    raise PolicyError("maintenance launch has incomplete native or instance identity")
+                published = {
+                    **reservation, "state": "pending", "pid": identity[0], "birth": identity[1],
+                    "instance_id": receipt.instance_id, "registry_root": str(receipt.registry_root),
+                }
+                setattr(child, "_maintenance_launch_attempt", reservation["attempt"])
+                _launches[_launch_key(root)] = (reservation["attempt"], child)
+                atomic_json(path, published)
+            except (OSError, ValueError, PolicyError) as exc:
                 failure = DaemonSpawnError(
-                    "maintenance launch returned but custody release is unconfirmed",
+                    "maintenance launch returned but pending custody publication is unconfirmed",
                     cleanup_confirmed=False, process_created=True, process_identity=identity,
                 )
                 setattr(failure, "process", child)
                 setattr(failure, "instance_receipt", getattr(child, "instance_receipt", None))
-                _retain_launch_failure(root, reservation, failure)
+                _retain_launch_failure(root, reservation, failure, published)
                 raise failure from exc
             return child
     except CutoverLockedError as exc:
@@ -344,18 +429,22 @@ def ensure_worker(root: Path, *, timeout: float = 15.0) -> dict[str, Any]:
                 **status, "activation": "blocked",
                 "reason": "live worker is outside the registered native unit; drain/handover is required",
             }
+        if not confirm_launch_ready(root, status):
+            return {**status, "activation": "blocked", "reason": "maintenance launch custody remains unsettled"}
         return status
-    launcher = None
-    if os.name != "nt" and registration.get("registered") is True:
+    pending, launcher = pending_worker(root)
+    if not pending and os.name != "nt" and registration.get("registered") is True:
         activation = activate_autostart(root)
         if activation.get("activation") == "blocked":
             return {"running": False, "state": "blocked", "reason": activation.get("blockers")}
-    else:
+    elif not pending:
         launcher = spawn_worker(root)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = worker_status(root)
         if status["running"]:
+            if not confirm_launch_ready(root, status, launcher):
+                return {**status, "activation": "blocked", "reason": "maintenance launch custody remains unsettled"}
             return status
         if launcher is not None and launcher.poll() is not None:
             raise PolicyError(f"maintenance launcher exited {launcher.returncode}; see worker.log")

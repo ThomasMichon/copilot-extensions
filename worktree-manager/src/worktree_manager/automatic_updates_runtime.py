@@ -48,6 +48,7 @@ class Worker:
         self._replacement_candidate: subprocess.Popen[bytes] | WindowsDaemonProcess | None = None
         self._selection: tuple[tuple[int, ...], str] | None = None
         self._failed_launch: DaemonSpawnError | None = None
+        self._ready = False
 
     def request_stop(self) -> None:
         self.snapshot["stop_requested"] = True
@@ -215,7 +216,10 @@ class Worker:
 
     def _retain_failed_launch(self, failure: DaemonSpawnError) -> None:
         self._failed_launch = failure
-        self.snapshot["unsettled_launch"] = process.failed_launch_custody(failure)
+        if getattr(failure, "_maintenance_launch_attempt", None) is not None:
+            self.snapshot.pop("unsettled_launch", None)
+        else:
+            self.snapshot["unsettled_launch"] = process.failed_launch_custody(failure)
 
     def _failed_launch_is_settled(self) -> bool:
         return process.settle_launch_custody(
@@ -226,6 +230,11 @@ class Worker:
         """Qualify a standby before releasing scheduling custody; recover on failure."""
         if self.stop_requested.is_set():
             return False
+        if self._ready and self.lease.held:
+            await asyncio.to_thread(
+                process.confirm_launch_ready, self.root,
+                {"running": True, "pid": self.snapshot["pid"], "birth": self.snapshot["birth"]},
+            )
         if not await asyncio.to_thread(self._failed_launch_is_settled):
             return self._defer_replacement("failed launch cleanup remains unsettled; retaining original custody")
         self._failed_launch = None
@@ -269,6 +278,10 @@ class Worker:
             selected if native_restart else process.selected_slot(self.root).resolve()
         ):
             return self._defer_replacement("successor readiness failed")
+        if not await asyncio.to_thread(process.confirm_launch_ready, self.root, ready, child):
+            return self._defer_replacement("successor readiness did not settle launch custody")
+        if self.stop_requested.is_set():
+            return self._defer_replacement("native stop requested; standby is not promoted")
         if native_restart:
             # The old lease stays held: the standby can qualify startup, but
             # must finish its bounded non-owning attempt before systemd restarts.
@@ -368,6 +381,7 @@ class Worker:
                 self.resume_schedule(previous)
             self.snapshot["state"] = "waiting"
             self.publish()
+            self._ready = True
             while True:
                 try:
                     if self.stop_requested.is_set():
@@ -400,6 +414,7 @@ class Worker:
                 except TimeoutError:
                     pass
         finally:
+            self._ready = False
             self.lease.release()
             server.close()
             await server.wait_closed()

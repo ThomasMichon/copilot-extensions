@@ -67,11 +67,19 @@ Before native creation it writes `launch-custody.json` in the installation's
 automatic-update state directory, with schema
 `worktree-manager.automatic-update-launch-custody`, version 1. A dedicated
 launch-admission lease serializes creation; it does not own the update queue or
-installation transaction. A successful launch transfers the tracked process to
-its caller and clears the reservation. Unconfirmed creation/cleanup retains the
+installation transaction. Successful creation remains `pending` until matching,
+authenticated readiness transfers custody, or native exit and exact-instance
+settlement are confirmed. A readiness timeout resumes observation of that same
+launcher on the next ensure, including after the original caller exits.
+Another worker's liveness does not release it. Unconfirmed creation/cleanup retains the
 original process and receipt plus its resumable pointer. If failure metadata
 cannot be completed, the earlier reservation still prevents a second launch.
 Malformed or incomplete custody is not silently discarded and has no expiry.
+An initialized worker can adopt its own initial pending record when preparing
+handover if its ensure parent exited before acknowledging readiness. Candidate
+handover acknowledges the same process identity before promotion. The factory
+owns that durable lifecycle once; worker diagnostics do not replay an already
+consumed settlement as a separate authority.
 An ordinary provider error can release its reservation only when it explicitly
 confirms both non-creation and completed cleanup; exception class or error text
 alone is not that evidence.
