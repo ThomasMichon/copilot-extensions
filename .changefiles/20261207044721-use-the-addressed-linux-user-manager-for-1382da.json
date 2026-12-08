@@ -1,9 +1,0 @@
-{
-  "comment": "Use the addressed Linux user manager for guarded legacy scheduler lifecycle operations",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

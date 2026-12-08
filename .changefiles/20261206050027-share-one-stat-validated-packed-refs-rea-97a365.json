@@ -1,9 +1,0 @@
-{
-  "comment": "Share one stat-validated packed-refs read per common directory across one roster publication's reuse checks.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

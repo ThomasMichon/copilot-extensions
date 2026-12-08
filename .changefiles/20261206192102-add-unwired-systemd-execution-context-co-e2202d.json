@@ -1,9 +1,0 @@
-{
-  "comment": "Add unwired systemd execution-context comparison with explicit inherited defaults",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

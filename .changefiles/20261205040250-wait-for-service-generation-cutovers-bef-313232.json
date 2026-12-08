@@ -1,9 +1,0 @@
-{
-  "comment": "Wait for service generation cutovers before reporting readiness failure.",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

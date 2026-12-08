@@ -1,9 +1,0 @@
-{
-  "comment": "Contract evidence folders that stay on Dev are named in contract/.promotionignore.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

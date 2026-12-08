@@ -1,9 +1,0 @@
-{
-  "comment": "Add unwired complete common Unit-property recognition for canonical user schedulers",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

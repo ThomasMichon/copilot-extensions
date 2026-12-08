@@ -1,9 +1,0 @@
-{
-  "comment": "Isolate standalone application construction and reuse canonical package-index discovery",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

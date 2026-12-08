@@ -1,9 +1,0 @@
-{
-  "comment": "Pass -N to OpenBSD nc in WSL SSH ProxyCommand so stdin EOF closes the socket and prevents orphaned wsl.exe/nc process leaks",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

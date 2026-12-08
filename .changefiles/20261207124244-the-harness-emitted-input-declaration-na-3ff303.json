@@ -1,9 +1,0 @@
-{
-  "comment": "The Harness emitted-input declaration names producer roles and call/write-site counts instead of file digests, so editing a Harness member no longer requires re-hashing it.",
-  "changes": [
-    {
-      "plugin": "copilot-extensions-maintainer",
-      "type": "dev"
-    }
-  ]
-}

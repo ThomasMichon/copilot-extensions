@@ -1,9 +1,0 @@
-{
-  "comment": "Project queued automatic ownership support from the executing Manager through its read-only observation contract.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

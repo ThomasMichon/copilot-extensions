@@ -1,9 +1,0 @@
-{
-  "comment": "Reduce status-monitor sweep CPU/SQLite churn, cap monitor log size, and back off failing remote allocation and fetch probes",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

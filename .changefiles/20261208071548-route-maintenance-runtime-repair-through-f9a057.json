@@ -1,9 +1,0 @@
-{
-  "comment": "Route maintenance runtime repair through the selected Engine's guarded automatic executor instead of raw payload installers.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

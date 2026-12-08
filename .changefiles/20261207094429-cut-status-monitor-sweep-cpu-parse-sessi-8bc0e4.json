@@ -1,9 +1,0 @@
-{
-  "comment": "Cut status-monitor sweep CPU: parse session workspace.yaml once with the C YAML loader, read locality-only ledger fields without a deep copy, and scan packed replace refs once per stable packed-refs read",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

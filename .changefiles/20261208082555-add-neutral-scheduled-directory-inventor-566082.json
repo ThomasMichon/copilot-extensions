@@ -1,9 +1,0 @@
-{
-  "comment": "Add neutral scheduled-directory inventory project-routing regression coverage.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

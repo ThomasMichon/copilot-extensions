@@ -1,9 +1,0 @@
-{
-  "comment": "Keep self-sweep maintenance independent of suite ownership and route automatic suite updates through the selected guarded Engine.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

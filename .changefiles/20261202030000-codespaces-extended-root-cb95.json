@@ -1,1 +1,0 @@
-{"changes":[{"type":"patch","plugin":"agent-codespaces"}],"comment":"Recognize the Connection Owner installed slot when its runtime root uses the Windows extended-length spelling."}

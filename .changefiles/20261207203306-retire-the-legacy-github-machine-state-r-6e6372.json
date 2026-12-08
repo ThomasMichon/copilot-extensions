@@ -1,9 +1,0 @@
-{
-  "comment": "Retire the legacy .github/machine-state/ requirement-package fallback; only .copilot-extensions/agent-machines/ (and the legacy .agent-machines/ layout) are read.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

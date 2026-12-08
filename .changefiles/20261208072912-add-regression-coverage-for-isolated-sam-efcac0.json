@@ -1,9 +1,0 @@
-{
-  "comment": "Add regression coverage for isolated same-version runtime repair when a command binstub is missing.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

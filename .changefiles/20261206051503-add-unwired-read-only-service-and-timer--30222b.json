@@ -1,9 +1,0 @@
-{
-  "comment": "Add unwired read-only service and timer activity admission",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

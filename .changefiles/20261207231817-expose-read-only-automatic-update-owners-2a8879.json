@@ -1,9 +1,0 @@
-{
-  "comment": "Expose read-only automatic-update ownership and executing receiver capabilities without enrollment or startup effects",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

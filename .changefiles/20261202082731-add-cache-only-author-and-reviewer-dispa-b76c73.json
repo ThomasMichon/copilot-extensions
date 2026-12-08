@@ -1,9 +1,0 @@
-{
-  "comment": "Add cache-only author and reviewer dispatcher worklists with bounded actor grouping and stable page cursors.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

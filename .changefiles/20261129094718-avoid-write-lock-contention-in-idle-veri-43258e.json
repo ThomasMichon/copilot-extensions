@@ -1,9 +1,0 @@
-{
-  "comment": "Avoid write-lock contention in idle verification recovery and claim polling.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "dev"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Update payload-invocation missing-runtime shim diagnostics",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}
