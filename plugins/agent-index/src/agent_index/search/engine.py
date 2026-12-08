@@ -63,7 +63,11 @@ class SearchEngine:
                        else self._store)
             return bool(domain.require_fts(content))
         if hasattr(self._store, "fts_available"):
-            return bool(self._store.fts_available)
+            if self._store.fts_available:
+                return True
+            content = getattr(self._store, "_content", None)
+            probe = getattr(content, "probe_existing_fts", None)
+            return bool(probe()) if callable(probe) else False
         # Compatibility with lightweight/legacy stores used by focused callers:
         # if a store exposes FTS retrieval but no availability property, it is
         # safe to attempt FTS and let backend errors propagate.
@@ -272,6 +276,7 @@ class SearchEngine:
                 camera=camera,
                 voice=voice,
                 fts_hits=[(hit.chunk_id, hit.score) for hit in fts_hits],
+                fts_results=fts_hits,
                 strict_vector=True,
             )
             actual_mode = "hybrid" if fts_hits else (

@@ -867,6 +867,12 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
     def fts_available(self) -> bool:
         return self._fts_available
 
+    def probe_existing_fts(self) -> bool:
+        """Check legacy durable metadata without creating or rebuilding an index."""
+        if self._table_name not in self._db.list_tables().tables:
+            return False
+        return self._durable_fts_index_exists(self._db.open_table(self._table_name))
+
     @source_fts_read
     def fts_search(
         self,
@@ -880,7 +886,7 @@ class ContentStore(_ContentFtsWorkerMixin, _ContentItemReadsMixin, _ContentSnaps
         strict: bool = False,
     ) -> list[tuple[str, float]]:
         """BM25 full-text search. Returns (chunk_id, bm25_score) pairs."""
-        if not self.fts_available:
+        if not self.fts_available and not (strict and self.probe_existing_fts()):
             return []
 
         sanitized = sanitize_fts_query(query)

@@ -247,6 +247,54 @@ def test_detailed_search_preserves_legacy_hydration_errors(
         engine.search_detailed("searchable", mode=mode)
 
 
+@pytest.mark.parametrize("model_count", [1, 2])
+def test_reopened_legacy_fts_is_read_without_rehydrating_lexical_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_count: int,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    models = ("first", "second")[:model_count]
+    profiles = [
+        ModelProfile(model, "fixture", table_name=f"vectors_{model}", dim=2)
+        for model in models
+    ]
+    vector = np.array([1.0, 0.0], dtype=np.float32)
+    original = MultiModelStore(tmp_path / "lance")
+    for profile in profiles:
+        original.register_model(profile)
+        original.upsert(profile.model_id, [_chunk(profile.model_id)], np.array([vector]))
+    assert original.ensure_fts_index()
+
+    reopened = MultiModelStore(tmp_path / "lance")
+    for profile in profiles:
+        reopened.register_model(profile)
+    assert not reopened.fts_available
+    database = reopened.content_store.db
+    versions = {name: database.open_table(name).version for name in database.list_tables().tables}
+    monkeypatch.setattr(EngineClient, "embed_query", lambda self, query: vector)
+    engine = SearchEngine(
+        {model: EngineClient(base_url="http://fixture.invalid", model_id=model)
+         for model in models},
+        reopened,
+    )
+    assert engine.search_detailed("searchable", mode="fts").hits
+    calls = 0
+    get_by_ids = reopened.content_store.get_by_ids
+
+    def counting_get_by_ids(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return get_by_ids(*args, **kwargs)
+
+    monkeypatch.setattr(reopened.content_store, "get_by_ids", counting_get_by_ids)
+    result = engine.search_detailed("searchable", mode="hybrid")
+    assert result.mode == "hybrid" and result.hits
+    assert calls == 1 + model_count
+    assert not reopened.fts_available
+    assert {
+        name: database.open_table(name).version for name in database.list_tables().tables
+    } == versions
+
+
 def test_hybrid_without_fts_reuses_bounded_cross_model_fusion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
