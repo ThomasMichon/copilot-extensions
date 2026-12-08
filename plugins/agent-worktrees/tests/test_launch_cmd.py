@@ -1110,10 +1110,14 @@ def test_build_env_defaults_event_log_rotation(monkeypatch: pytest.MonkeyPatch) 
     assert env["COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"] == "5000000"
 
 
-def test_build_env_keeps_inherited_event_log_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("inherited", ["", "0", "2000000"])
+def test_build_env_keeps_inherited_event_log_rotation(
+    monkeypatch: pytest.MonkeyPatch, inherited: str
+) -> None:
     monkeypatch.setattr(cfg, "project_dir", lambda: __import__("pathlib").Path("/proj"))
-    monkeypatch.setenv("COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES", "")
-    assert "COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES" not in m._build_env(None)
+    monkeypatch.setenv("COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES", inherited)
+    env = m._build_env(None)
+    assert env["COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"] == inherited
 
 
 def test_build_env_reuses_launch_policy_for_hooks_and_ownership(
