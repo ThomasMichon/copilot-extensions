@@ -130,6 +130,9 @@ class _SessionHostReattachMixin:
             )
             streams.on_child_exit = on_child_exit
             setattr(client, "session_host_client", sock)
+            # The Host may carry a turn with no local prompt task; it stays
+            # non-reapable until the Host confirms no turn is in flight.
+            setattr(client, "adopted_hosted_turn", True)
             await asyncio.wait_for(
                 client.start_streams(
                     streams.reader, streams.writer, child_pid=rec.child_pid, closer=_closer,

@@ -897,16 +897,13 @@ class _SessionResumeMixin:
             await require_session_hosting(self, session, operation="resync", fence=hosting_fence)
             require_unassociated_session(self, session, operation="resync")
             core = _core()
+            # A reattached Host's own turn is live too, though no local task owns it.
+            if await self._adopted_turn_running(session) or (
+                session.status == SessionStatus.RUNNING
+                and session._prompt_task is not None and not session._prompt_task.done()
+            ):
+                raise ValueError(f"Session {session_id} is running a live turn -- cannot resync")
             if session.status == SessionStatus.RUNNING:
-                turn_live = (
-                    session._prompt_task is not None
-                    and not session._prompt_task.done()
-                )
-                if turn_live:
-                    raise ValueError(
-                        f"Session {session_id} is running a live turn "
-                        "-- cannot resync"
-                    )
                 # Wedged RUNNING: no live turn to protect. Cancel any lingering
                 # (already-finished) task handle and heal the stuck state.
                 log.warning(

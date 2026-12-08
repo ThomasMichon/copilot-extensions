@@ -35,6 +35,23 @@ def _core() -> Any:
 # How long an explicit stop lets a hosted turn settle after its cancel before
 # detaching anyway (non-reapable: the turn did not confirm it ended).
 _STOP_SETTLE_SECONDS = 10.0
+_STOP_SETTLE_POLL_SECONDS = 0.2
+
+
+async def _hosted_turn_state(hc: Any) -> bool | None:
+    """The Host's protocol-observed turn state, or None when it cannot say."""
+    from agent_remote_driver.session_host.client import SessionHostClient
+
+    if not isinstance(hc, SessionHostClient):
+        return None
+    try:
+        observed = await hc.inspect(timeout=1.0)
+    except Exception:
+        return None
+    if observed.get("state") != "responsive":
+        return None
+    value = (observed.get("snapshot") or {}).get("turn_in_flight")
+    return value if isinstance(value, bool) else None
 
 
 class _SessionLifecycleMixin:
@@ -177,8 +194,15 @@ class _SessionLifecycleMixin:
             raise KeyError(f"Session {session_id} not found")
 
         task = session._prompt_task
-        if (session.status != SessionStatus.RUNNING
-                or task is None or task.done()):
+        if task is None or task.done():
+            # A turn a reattached Host carried across a restart has no local
+            # task; the Host's own turn state decides whether one is live.
+            if await self._hosted_turn_live(session):
+                self._clear_pending_queue(session, reason="interrupted")
+                await self._cancel_adopted_turn(session, checked=True)
+                log.info("Interrupted adopted Host turn for session %s", session_id)
+            return session
+        if session.status != SessionStatus.RUNNING:
             # Nothing live to interrupt -- return the session as-is.
             return session
 
@@ -258,13 +282,16 @@ class _SessionLifecycleMixin:
 
         A DETACH sent first would leave the child running its tools after the
         session reads STOPPED, since a Host keeps its child across a detach.
-        The cancel is written before the DETACH, so the child receives it.
+        The cancel is written before the DETACH, so the child receives it. A
+        turn adopted across a bridge restart has no local task, so its settle
+        is confirmed from the Host's own turn state instead.
         """
         self = cast("SessionManager", self)
         task, client = session._prompt_task, session.client
-        if task is None or task.done() or client is None:
+        if client is None or self._session_host_client(session) is None:
             return
-        if self._session_host_client(session) is None:
+        if task is None or task.done():
+            await self._cancel_adopted_turn(session)
             return
         with contextlib.suppress(Exception):
             await client.cancel_prompt()
@@ -277,6 +304,66 @@ class _SessionLifecycleMixin:
             task.cancel()
             with contextlib.suppress(BaseException):
                 await task
+
+    async def _hosted_turn_live(self, session: Session) -> bool:
+        """Whether an adopted Host may still run a turn this bridge did not start.
+
+        ``_reattach_one`` marks its client adopted: after a restart the Host's
+        turn has no local prompt task. Only such a client consults the Host,
+        and the mark clears once the Host confirms no turn is in flight.
+        """
+        self = cast("SessionManager", self)
+        client = session.client
+        if client is None or getattr(client, "adopted_hosted_turn", False) is not True:
+            return False
+        if await _hosted_turn_state(self._session_host_client(session)) is False:
+            setattr(client, "adopted_hosted_turn", False)
+            return False
+        return True
+
+    async def _adopted_turn_running(self, session: Session) -> bool:
+        """Whether the Host confirms an adopted turn is still in flight.
+
+        Prompt admission's view: such a turn makes the session busy. Unlike
+        reap custody, a Host that cannot report its turn admits as before.
+        """
+        self = cast("SessionManager", self)
+        client = session.client
+        if client is None or getattr(client, "adopted_hosted_turn", False) is not True:
+            return False
+        state = await _hosted_turn_state(self._session_host_client(session))
+        if state is False:
+            setattr(client, "adopted_hosted_turn", False)
+        return state is True
+
+    async def _cancel_adopted_turn(self, session: Session, *, checked: bool = False) -> None:
+        """Cancel an adopted Host turn and wait (bounded) for the Host to confirm it.
+
+        Unconfirmed (no settle in time, or a Host that cannot report its turn
+        state) keeps the client adopted, so the Host stays non-reapable and the
+        turn's custody is retained rather than reported ended.
+        """
+        self = cast("SessionManager", self)
+        client = session.client
+        if client is None or not (checked or await self._hosted_turn_live(session)):
+            return
+        with contextlib.suppress(Exception):
+            await client.cancel_prompt()
+        hc = self._session_host_client(session)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _STOP_SETTLE_SECONDS
+        while True:
+            state = await _hosted_turn_state(hc)
+            if state is False:
+                setattr(client, "adopted_hosted_turn", False)
+                return
+            if state is None or loop.time() >= deadline:
+                log.warning(
+                    "Session %s adopted Host turn did not confirm it settled after "
+                    "its cancel; the Host stays non-reapable", session.session_id,
+                )
+                return
+            await asyncio.sleep(_STOP_SETTLE_POLL_SECONDS)
 
     async def stop_session(
         self, session_id: str, *, force: bool = False, reap_host: bool = False,

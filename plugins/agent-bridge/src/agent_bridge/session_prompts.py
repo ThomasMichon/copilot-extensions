@@ -131,6 +131,8 @@ class _SessionPromptMixin:
         if session.status not in (SessionStatus.IDLE, SessionStatus.STOPPED) or session._stop_settling:
             state = "stopping" if session._stop_settling else session.status.value
             raise ValueError(f"Session {session_id} is {state}, not idle")
+        if await self._adopted_turn_running(session):  # a reattached Host's own turn
+            raise ValueError(f"Session {session_id} is running, not idle")
         if no_resume and session.status == SessionStatus.STOPPED:
             raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
         native_owner = session._native_turn_transport
@@ -365,7 +367,9 @@ class _SessionPromptMixin:
         if no_resume:  # a stop is under way: the notice must not leave a successor behind
             session._stop_requested, session._handoff_pending = True, False
             session._stop_notices += 1
-        if (not no_resume and not session._stop_settling
+        # A turn a reattached Host still runs is live, though no local task owns it.
+        adopted_live = await self._adopted_turn_running(session)
+        if (not no_resume and not session._stop_settling and not adopted_live
                 and session.status in (SessionStatus.IDLE, SessionStatus.STOPPED)
                 and self._is_over_critical(session)
                 and self._auto_handoff_eligible(session)):
@@ -381,7 +385,7 @@ class _SessionPromptMixin:
             return ({**delivered, "session_id": delivered.get("session_id") or successor.session_id}, None)
 
         turn_live = (  # a settling stop's turn counts: queue it, kick nothing
-            session.status == SessionStatus.RUNNING or session._stop_settling
+            session.status == SessionStatus.RUNNING or session._stop_settling or adopted_live
             or (session._prompt_task is not None
                 and not session._prompt_task.done())
         )
@@ -500,6 +504,8 @@ class _SessionPromptMixin:
             return
         if not (session.client and session.client.is_running):
             return
+        if await self._adopted_turn_running(session):
+            return  # the heartbeat kicks the drain once the Host's turn ends
         while True:
             row = self._db.peek_pending_prompt(session.session_id)
             if row is None:
@@ -772,6 +778,8 @@ class _SessionPromptMixin:
         if (
             session.status != SessionStatus.IDLE or session.has_active_background_tasks
             or session._native_turn_transport is not None
+            # A reattached Host may still run a turn this bridge did not start.
+            or getattr(session.client, "adopted_hosted_turn", False) is True
         ):
             return False
         from .acquisition_launch_owner import session_association
@@ -833,6 +841,13 @@ class _SessionPromptMixin:
         genuinely idle one (#51)."""
         self = cast("SessionManager", self)
         for session in list(self._sessions.values()):
+            adopted = getattr(session.client, "adopted_hosted_turn", False) is True
+            # Clears an adopted turn the Host now reports ended, then delivers
+            # what was queued behind it.
+            if (adopted and not session._lifecycle_lock.locked()
+                    and not await self._hosted_turn_live(session)
+                    and self._db.count_pending_prompts(session.session_id) > 0):
+                await self._kick_pending_drain(session, allow_resume=False)
             await self._notify_host_reapable(session)
         from .managed_messages import drain_ready
 
