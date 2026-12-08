@@ -24,7 +24,10 @@ from typing import cast, overload
 from plugin_resolve.git import resolve_git
 
 
-from . import env_scrub, git_acquisition_budget, git_classification_memo, git_tree_diff, push_timeout
+from . import (
+    env_scrub, git_acquisition_budget, git_classification_memo, git_lazy_fetch, git_tree_diff,
+    push_timeout,
+)
 from .git_process import (
     ProcessRunner as _ProcessRunner, TextRunner as _TextRunner,
     execute as _execute_git, current_branch as _probe_current_branch,
@@ -219,7 +222,7 @@ def git(
     )
     from .update_auth_context import repository_environment, run_acquisition
     env = repository_environment(env)
-    env = env_scrub.scrub_python_runtime_env({**env, "GIT_TERMINAL_PROMPT": "0"})
+    env = env_scrub.scrub_python_runtime_env({**env, "GIT_TERMINAL_PROMPT": "0", **git_lazy_fetch.env()})
     cmd = [resolve_git(env=env, cwd=cwd), *prefix, *args]
 
     def execute() -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
@@ -437,7 +440,10 @@ def _classify_git_state(
             fetch_failed = True
         else:
             try:
-                fetch_r = _g("fetch", remote, default_branch, "--quiet")
+                fetch_r = _g(
+                    "fetch", "--quiet", "--no-tags", remote,
+                    f"+refs/heads/{default_branch}:refs/remotes/{remote}/{default_branch}",
+                )
             except subprocess.TimeoutExpired:
                 if fetch_started and git_classification_memo.fetch_backoff_active():
                     git_classification_memo.note_fetch_timeout(fetch_key)

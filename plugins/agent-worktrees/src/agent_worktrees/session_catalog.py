@@ -486,9 +486,19 @@ class ResidentSessionReconciler:
         if not os.path.isdir(record.worktree_path):
             return
         from . import git_ops
+        # Only the default branch feeds upstream containment, so fetch just
+        # that branch, without tags, instead of every remote branch.
+        refspec: list[str] = []
+        try:
+            repo_config = tracking._repo_for_record(cfg.load_config(), record)
+        except Exception:
+            repo_config = None
+        if repo_config is not None and repo_config.default_branch:
+            branch = repo_config.default_branch
+            refspec = [f"+refs/heads/{branch}:refs/remotes/origin/{branch}"]
         try:
             result = git_ops.git(
-                "fetch", "origin", "--quiet",
+                "fetch", "--quiet", "--no-tags", "origin", *refspec,
                 cwd=record.worktree_path, check=False, capture=True,
                 timeout=_REPO_FRESHNESS_FETCH_TIMEOUT_S,
             )

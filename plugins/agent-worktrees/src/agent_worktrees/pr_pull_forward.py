@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import shlex
 from pathlib import Path
+from typing import Any, Callable, cast
 
 from . import git_ops, tracking
 from .finalize_ref import landing
@@ -23,12 +24,12 @@ from .tracking import PRRecord
 _SAFE_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 
 
-def _pr_base_and_head(active: PRRecord, repo) -> tuple[str, str]:
+def _pr_base_and_head(active: PRRecord, repo: Any) -> tuple[str, str]:
     """The branch *active* merged into and its merged head, from one provider
     read; ``("", "")`` when unknown, and no head unless the provider says merged."""
     from . import finalize_open_pr_gate as fopg
     try:
-        pulled = fopg.pull_for(active, repo)
+        pulled = cast(Any, fopg).pull_for(active, repo)
     except Exception:
         pulled = None
     if not pulled:
@@ -45,7 +46,7 @@ def pull_forward_recommendation(
     config: Config,
     *,
     live: bool = False,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """Recommend the post-merge pull-forward when the active PR has merged.
 
     Returns recommendation fields, or ``None`` when no nudge is warranted.
@@ -86,7 +87,7 @@ def pull_forward_recommendation(
     # Refresh the upstream ref so "behind" reflects the just-landed merge.
     if git_ops.has_remote(remote, cwd=path):
         try:
-            git_ops.fetch(remote, cwd=path)
+            git_ops.fetch(remote, cwd=path, branch=upstream.partition("/")[2])
         except Exception:
             pass
         else:
@@ -94,7 +95,7 @@ def pull_forward_recommendation(
             # pull-forward check is exactly the "pr-merge" freshness trigger
             # -- share this fetch with every other worktree of the repo.
             if record.repo:
-                tracking.record_repo_fetch_confirmed(record.repo)
+                cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(record.repo)
     # Only once the base is verified to hold the merged PR (a cached base that predates
     # the merge -- a failed fetch -- would move the branch onto it and drop the PR's work).
     if argv and not landing(merged_head, f"refs/remotes/{upstream}", path).landed:
@@ -116,7 +117,7 @@ def pull_forward_recommendation(
     # Already on top of the updated base branch -- nothing to pull forward.
     if behind == 0:
         return None
-    rec: dict = {
+    rec: dict[str, Any] = {
         "pull_forward_recommended": True,
         "pull_forward_command": command,
     }

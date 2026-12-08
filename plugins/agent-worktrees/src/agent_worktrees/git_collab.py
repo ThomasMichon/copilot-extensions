@@ -70,7 +70,7 @@ def sync_forward(worktree_id: str, config: Config, *, dry_run: bool = False) -> 
 
     print(f"Fetching from {remote}...")
     try:
-        git_ops.fetch(remote, cwd=worktree_path)
+        git_ops.fetch(remote, cwd=worktree_path, branch=repo.default_branch)
     except Exception as e:
         output.err(f"Fetch from {remote} failed: {e}")
         return False
@@ -218,7 +218,7 @@ def manage_feature_branch(
             return True
         print(f"Fetching from {remote}...")
         try:
-            git_ops.fetch(remote, cwd=worktree_path)
+            git_ops.fetch(remote, cwd=worktree_path, branch=feature)
         except Exception as e:
             output.err(f"Fetch from {remote} failed: {e}")
             return False
@@ -348,7 +348,7 @@ def merge_to_feature(
 
     print(f"Fetching from {remote}...")
     try:
-        git_ops.fetch(remote, cwd=worktree_path)
+        git_ops.fetch(remote, cwd=worktree_path, branch=feature)
     except Exception as e:
         output.err(f"Fetch from {remote} failed: {e}")
         return False
