@@ -1621,6 +1621,10 @@ def main(argv: list[str] | None = None) -> int:
         from .runtime_source_cli import main as runtime_source
 
         return runtime_source(args[1:])
+    if args and args[0] == "automatic-updates":
+        from .automatic_updates_observation_cli import main as automatic_updates
+
+        return automatic_updates(args[1:])
     if args and args[0] == "update":
         from .update_driver_cli import cmd_update_request
         return cmd_update_request(args[1:])

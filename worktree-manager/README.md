@@ -25,6 +25,8 @@ The [automatic-update provider primitives](docs/automatic-update-provider.md)
 remain default-off. The existing update receiver carries explicit automatic
 intent through its durable request and execution boundaries, but enrollment,
 startup command exposure and scheduler migration remain separate integration.
+`worktree-manager automatic-updates capabilities|ownership --json` observes
+the executing receiver and local policy without enrolling or starting anything.
 
 For organization-neutral package-index and acquisition-mirror defaults before
 Python/uv exists, see [adopter toolchain configuration](docs/toolchain-configuration.md).
