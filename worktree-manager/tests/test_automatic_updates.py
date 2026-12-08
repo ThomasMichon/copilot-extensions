@@ -400,6 +400,85 @@ def test_unattended_ssh_never_invokes_askpass(
     assert not marker.exists()
 
 
+def test_targeted_updates_share_automatic_admission_and_preserve_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import __main__ as manager, installation_updates
+
+    monkeypatch.setattr(cli, "default_root", lambda: tmp_path)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_UPDATE_HOME", str(tmp_path / "telemetry"))
+    calls = []
+
+    def targeted(
+        arguments: list[str], *, trigger: str = "manual", automatic_trigger: str | None = None,
+    ) -> int:
+        calls.append((arguments, trigger, automatic_trigger))
+        return 0
+
+    monkeypatch.setattr(installation_updates, "run_targeted_update", targeted)
+    assert manager._cmd_update(["--target", "agent-bridge"]) == 0
+    assert calls == [(["--target", "agent-bridge"], "manual", None)]
+    policy.configure(tmp_path, owner="manager", provenance="user", project="example")
+    automatic = ["--automatic-trigger", "manager", "--target", "agent-bridge"]
+    assert manager._cmd_update(automatic) == 0
+    assert calls[-1] == (["--auto", "--target", "agent-bridge"], "schedule", "manager")
+    policy.configure(tmp_path, owner="disabled", provenance="user")
+    assert manager._cmd_update(automatic) == 3
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_public_targeted_executor_applies_policy_and_consumes_manager_only_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    import update_driver
+    from worktree_manager import engine_client, update_driver_cli as boundary
+
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_UPDATE_HOME", str(tmp_path / "telemetry"))
+    monkeypatch.setattr(cli, "default_root", lambda: tmp_path)
+    policy.configure(
+        tmp_path, owner="manager" if enabled else "disabled", provenance="user",
+        project="example" if enabled else None,
+    )
+    arguments = ["--target", "agent-bridge", "--automatic-trigger", "manager", "--project", "example"]
+    request = SimpleNamespace(
+        state="running",
+        spec=update_driver.RequestSpec(
+            backend="manager", argv=tuple(arguments), project="example", cwd=str(tmp_path),
+            source=boundary._source_key(), context=tuple(boundary.request_context().items()),
+        ),
+    )
+
+    class Custody:
+        request_id = "targeted-executor"
+        root = tmp_path
+
+        def __enter__(self) -> Custody:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+    calls = []
+    monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
+    monkeypatch.setattr(update_driver, "status", lambda *a, **k: request)
+
+    def passthrough(project: str | None, args: list[str]) -> int:
+        calls.append((project, args))
+        return 0
+
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", passthrough)
+    assert boundary.cmd_update_request(arguments) == (0 if enabled else 3)
+    assert calls == (
+        [("example", ["update", "--no-manager", "--target", "agent-bridge", "--auto"])]
+        if enabled else []
+    )
+
+
 def test_health_proves_live_worker_and_rejects_wrong_cookie(tmp_path: Path) -> None:
     from agent_procutil._daemon_instance_identity import birth_identity
 

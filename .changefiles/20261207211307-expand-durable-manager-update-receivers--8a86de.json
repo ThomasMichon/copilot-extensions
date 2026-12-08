@@ -1,0 +1,9 @@
+{
+  "comment": "Expand durable Manager update receivers for explicit automatic intent, preserve manual and targeted admission and telemetry, and keep automatic completion from publishing persistent Python PATH. Enrollment and scheduler migration remain separate.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
