@@ -1461,13 +1461,18 @@ async def interrupt_turn(session_id: str, request: Request) -> SessionInfo:
 
     Cancels the *current turn* (ACP session/cancel) and returns the agent to
     idle -- distinct from ``/stop`` and ``DELETE`` (which tear the session down).
-    A no-op if nothing is in flight. Returns the session's resulting state.
+    A no-op if nothing is in flight. Returns the session's resulting state; 409
+    while its Session Host may run a turn no client has reattached yet.
     """
+    from ..pending_stop import StopUnconfirmedError
+
     mgr: SessionManager = request.app.state.session_manager
     try:
         session = await mgr.interrupt_turn(session_id)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+    except StopUnconfirmedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return _session_info(session, mgr)
 
 

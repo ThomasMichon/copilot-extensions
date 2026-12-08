@@ -351,6 +351,10 @@ class _SessionHostRecoveryMixin:
                 reattached += 1
         if reattached:
             log.info("Reattached %d session(s) to surviving Session Hosts", reattached)
+        if claim_hosts:
+            from .pending_stop import retry_pending_stops
+
+            await retry_pending_stops(self)
         if claim_hosts and recover_cold:
             from .cold_outages import recover
 

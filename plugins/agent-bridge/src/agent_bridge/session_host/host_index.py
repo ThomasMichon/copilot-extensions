@@ -59,8 +59,11 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
     return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
 
 
-# Fixed when a launch starts and unknown to a record rebuilt from its far side.
-_LAUNCH_POSTURE = ("manual_permissions",)
+# Bridge-side facts about a launch that a record rebuilt from its far side
+# cannot know. A same-launch recovery keeps them; only an explicit value in
+# the replacement changes one: how the launch was started and a stop the
+# bridge owes it.
+_LAUNCH_POSTURE = ("manual_permissions", "pending_stop")
 
 
 def _launch_posture_kept(current: HostRecord, replacement: HostRecord) -> dict[str, Any]:
@@ -198,6 +201,7 @@ _EXTRA_TYPES: dict[str, tuple[type, ...]] = {
     "retiring": (bool,),
     "host_group_leader": (bool,),
     "elevated": (bool,),
+    "pending_stop": (bool,),
 }
 _PID_FIELDS = ("host_pid", "child_pid", "owner_pid")
 # What a read of the index file raises when it is unreadable: a JSON integer

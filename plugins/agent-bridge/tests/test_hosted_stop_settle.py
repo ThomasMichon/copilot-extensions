@@ -250,7 +250,7 @@ class _Host(SessionHostClient):
 
 async def _adopted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, turn: bool | None,
-    settles: bool = True, ttl: float = 0.0, on_start: Any = None,
+    settles: bool = True, ttl: float = 0.0, on_start: Any = None, running: bool = False,
 ) -> tuple[SessionManager, Session, Any, _Host]:
     """A command session a restarted bridge reattached while its Host runs a turn."""
     from agent_bridge.session_host.host_index import HostRecord
@@ -310,6 +310,9 @@ async def _adopted(
     assert session._prompt_task is None and client.adopted_hosted_turn is True
     client.cancel_prompt = AsyncMock(side_effect=host.cancelled)
     client.shutdown = AsyncMock()
+    if running:
+        # A live relay: a stop of an unattached client reaches the Host first.
+        monkeypatch.setattr(type(client), "is_running", property(lambda _self: True))
     return mgr, session, client, host
 
 
@@ -323,7 +326,7 @@ def fast_settle(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_a_restart_adopted_turn_is_cancelled_and_settled_before_the_stop_detaches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=True)
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=True, running=True)
 
     await mgr.stop_session("s1")
 
@@ -339,7 +342,9 @@ async def test_a_restart_adopted_turn_is_cancelled_and_settled_before_the_stop_d
 async def test_an_unconfirmed_adopted_turn_keeps_the_host_non_reapable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: bool | None,
 ) -> None:
-    mgr, session, _client, host = await _adopted(tmp_path, monkeypatch, turn=turn, settles=False)
+    mgr, session, _client, host = await _adopted(
+        tmp_path, monkeypatch, turn=turn, settles=False, running=True,
+    )
 
     await mgr.stop_session("s1")
 
@@ -354,7 +359,7 @@ async def test_an_unconfirmed_adopted_turn_keeps_the_host_non_reapable(
 async def test_a_host_reporting_no_turn_still_gets_the_idempotent_stop_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mgr, session, _client, host = await _adopted(tmp_path, monkeypatch, turn=False)
+    mgr, session, _client, host = await _adopted(tmp_path, monkeypatch, turn=False, running=True)
 
     await mgr.stop_session("s1")
 
@@ -398,7 +403,7 @@ async def test_an_adopted_turn_is_never_idle_reaped_until_the_host_reports_it_en
 async def test_interrupt_cancels_an_adopted_turn_and_keeps_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=True)
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=True, running=True)
     mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
 
     assert await mgr.interrupt_turn("s1") is session

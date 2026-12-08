@@ -326,6 +326,15 @@ def test_cli_busy_stop_exits_75(monkeypatch, capsys):
     assert code == 75 and "background tasks" in out.err
 
 
+def test_a_stop_the_daemon_could_not_confirm_is_unconfirmed_not_busy(monkeypatch, capsys):
+    refused = BridgeClientError(409, "stop_unconfirmed: s1: its Session Host did not answer")
+    fake = _Fake(_Clock(), {0: {"status": "idle", "turn_count": 1}}, stop_error=refused)
+    code, out = _cli(monkeypatch, capsys, fake, ["--json", "stop", "s1"])
+    doc = json.loads(out.out)
+    assert doc["outcome"] == "unconfirmed" and "did not answer" in doc["error"]
+    assert code == session_stop.STOP_UNCONFIRMED_EXIT != session_stop.STOP_BUSY_EXIT
+
+
 def test_cli_grace_reports_phases_in_text(monkeypatch, capsys):
     fake = _Fake(_Clock(), {0: {"status": "running", "turn_count": 1}}, queued=True)
     code, out = _cli(monkeypatch, capsys, fake, ["stop", "s1", "--grace", "3"])

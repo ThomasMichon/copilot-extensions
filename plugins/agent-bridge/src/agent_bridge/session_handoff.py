@@ -15,6 +15,7 @@ from .acquisition_worktree_writer import (
     current, handoff_state, lineage_errors, require_target, session_writer,
 )
 from .acquisition_contract import AcquisitionRefused
+from .pending_stop import StopUnconfirmedError
 from .session_manager import DaemonDrainingError, Session, _workspace_key, log
 
 if TYPE_CHECKING:
@@ -575,7 +576,12 @@ class _SessionHandoffMixin:
             with contextlib.suppress(Exception):
                 await self.stop_session(session_id, force=True)
         else:
-            await self.stop_session(session_id, force=True)
+            try:
+                await self.stop_session(session_id, force=True)
+            except StopUnconfirmedError as exc:
+                raise AcquisitionRefused(
+                    "handoff_pending", "original predecessor retirement is unconfirmed",
+                ) from exc
             if session.status != SessionStatus.STOPPED:
                 raise AcquisitionRefused("handoff_pending", "original predecessor retirement is unconfirmed")
             handoff_state(self._db, session_id, stage="completed")

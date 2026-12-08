@@ -8,7 +8,7 @@ import time
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
-from . import queued_recovery
+from . import pending_stop, queued_recovery
 from .adopted_turn import hosted_turn_state as _hosted_turn_state
 from .adopted_turn import is_adopted, record_turn_state, turn_live
 from .session_host_recovery_outcomes import capture_launch_handles
@@ -193,6 +193,11 @@ class _SessionLifecycleMixin:
         if task is None or task.done():
             # A turn a reattached Host carried across a restart has no local
             # task; the Host's own turn state decides whether one is live.
+            if pending_stop.unattached_launch(self, session) is not None:
+                raise pending_stop.StopUnconfirmedError(
+                    session_id, "its Session Host is not attached; retry once it is",
+                    operation="interrupt",
+                )
             if not is_adopted(session.client):
                 return session
             with teardown_fence(session):
@@ -362,6 +367,7 @@ class _SessionLifecycleMixin:
         allow_background_recovery: bool | None = None,
         _automatic_reap: bool = False,
         expected_native_session_id: str | None = None,
+        _pending_retry: bool = False,
     ) -> None:
         """Stop a session -- shut down ACP client, preserve state for resume.
 
@@ -397,6 +403,12 @@ class _SessionLifecycleMixin:
         ``expected_native_session_id`` selects the additive local managed
         contract: exact IDs, shared turn/lifecycle locks, no workspace cleanup,
         and no force, recreation, cooperative notice or Host reclamation.
+
+        An explicit stop of a recoverable session whose live Host no client
+        has reattached yet (a bridge restart) first reaches that launch to
+        cancel its turn; when it cannot, it raises
+        :class:`~.pending_stop.StopUnconfirmedError` with nothing committed and
+        the stop owed to the launch (``_pending_retry`` finishes it).
         """
         self = cast("SessionManager", self)
         exact = expected_native_session_id is not None
@@ -456,7 +468,8 @@ class _SessionLifecycleMixin:
         if allow_background_recovery is None:
             allow_background_recovery = not cancel_turn
 
-        if not allow_background_recovery and not exact:
+        may_run_turn = session.background_recovery_enabled or _pending_retry
+        if not allow_background_recovery and not exact and not _pending_retry:
             self._db.request_cold_recovery_stop(session_id)
             session.background_recovery_enabled = False
 
@@ -496,6 +509,14 @@ class _SessionLifecycleMixin:
                     "Remote Session Host retirement has no verifiable Host record; "
                     f"retained session {session_id} and target ownership"
                 )
+            if _pending_retry and not pending_stop.still_due(session, rec):
+                return  # a resume or retirement discharged it meanwhile
+            if (
+                cancel_turn and not allow_background_recovery and not exact and not reap_host
+                and rec is not None and not pending_stop.attached(session)
+                and (may_run_turn or pending_stop.is_pending(rec))
+            ):
+                rec = await pending_stop.reach(self, session, rec)
             try:
                 if exact:
                     await before_deadline(self._quiesce_session(
@@ -563,7 +584,10 @@ class _SessionLifecycleMixin:
 
                     self._retire_reaped_record(rec, free_connection)
             else:
-                self._fence_launch(session_id, rec, allow_absent=True, apply=commit_stopped)
+                self._fence_launch(
+                    session_id, rec, allow_absent=True, apply=commit_stopped,
+                    replacement=pending_stop.cleared(self, session_id, rec),
+                )
 
             async def stop_detached() -> None:
                 for relay in relays:

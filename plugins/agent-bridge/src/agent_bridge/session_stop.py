@@ -14,7 +14,9 @@
 
 ``--force`` skips the notice and the grace (and kills background sub-agent
 tasks). Stopping a session that is already stopped or gone is a no-op success,
-so repeating a stop is idempotent.
+so repeating a stop is idempotent. A stop whose live Session Host the daemon
+cannot reach to cancel its turn (before a restarted daemon reattaches it) is
+``unconfirmed``: nothing is committed and the daemon keeps retrying it.
 """
 
 from __future__ import annotations
@@ -115,7 +117,11 @@ def run_stop(
         client.stop_session(session_id, force=force, reap_host=reap_host)
     except BridgeClientError as exc:
         if exc.status == 409:
-            result.update(outcome="refused_busy", error=str(exc.detail))
+            detail = str(exc.detail)
+            # Its live Host could not be reached to cancel the turn: the stop
+            # is owed and retried by the daemon, not refused.
+            outcome = "unconfirmed" if detail.startswith("stop_unconfirmed") else "refused_busy"
+            result.update(outcome=outcome, error=detail)
             return result
         if exc.status != 404:
             raise

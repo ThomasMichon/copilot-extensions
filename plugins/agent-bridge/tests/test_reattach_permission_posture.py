@@ -280,3 +280,23 @@ async def test_a_far_side_recovery_marks_only_the_same_manual_launch(
 
     assert rec is not None and rec.nonce == nonce
     assert "manual_permissions" not in rec.extra
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("locks")
+@pytest.mark.parametrize(("nonce", "owed"), [("nonce", True), ("relaunched", False)],
+                         ids=["same launch", "another launch"])
+async def test_a_far_side_recovery_keeps_a_stop_owed_only_to_the_same_launch(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nonce: str, owed: bool,
+) -> None:
+    from agent_bridge.pending_stop import is_pending
+
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    _stopped(manager, tmp_db, _venue("container")[0])
+    assert manager._host_index is not None
+    manager._host_index.register(_far_side("container", pending_stop=True))
+
+    # A record rebuilt from the far side cannot know the bridge owes a stop.
+    rec = await _recover(manager, monkeypatch, _far_side("container", nonce=nonce))
+
+    assert rec is not None and rec.nonce == nonce and is_pending(rec) is owed

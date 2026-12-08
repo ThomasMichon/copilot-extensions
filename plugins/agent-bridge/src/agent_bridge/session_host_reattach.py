@@ -191,6 +191,14 @@ class _SessionHostReattachMixin:
                 await self._prune_failed_reattach(rec)
             return False
 
+        from .pending_stop import honor_on_reattach
+
+        if retained_check is None and await honor_on_reattach(self, session, rec):
+            # The turn an unconfirmed stop was owed is cancelled, never resumed.
+            if send_resume and self._host_index is not None:
+                with contextlib.suppress(Exception):
+                    self._host_index.set_resume_flag(rec.session_id, False)
+            return True
         if send_resume and self._host_index is not None:
             self._host_index.set_resume_flag(rec.session_id, False)
             try:

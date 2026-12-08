@@ -727,6 +727,39 @@ async def test_required_handoff_retains_unknown_effect_without_replacement(
 
 
 @pytest.mark.asyncio
+async def test_required_handoff_keeps_an_unconfirmed_predecessor_stop_pending(
+    writer_rig: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import worktree_lineage
+    from agent_bridge.pending_stop import StopUnconfirmedError
+
+    rig, request = writer_rig.rig, writer_rig.request
+    first = await rig.runtime.acquire(request)
+    predecessor = rig.manager.get_session(first.session_id)
+    predecessor.status = SessionStatus.IDLE
+    rig.client.acp_session_id = "native-successor"
+    reachable = [False]
+
+    async def stop(session_id: Any, **_kwargs: Any) -> None:
+        if not reachable[0]:
+            raise StopUnconfirmedError(session_id, "its Session Host did not answer")
+        rig.manager.get_session(session_id).status = SessionStatus.STOPPED
+
+    monkeypatch.setattr(rig.manager, "submit_prompt", AsyncMock(return_value=0))
+    monkeypatch.setattr(rig.manager, "stop_session", AsyncMock(side_effect=stop))
+    for name in ("link_succession", "note_handoff", "session_role", "history_digest"):
+        monkeypatch.setattr(worktree_lineage, name, lambda *a, **k: None)
+    options = {"reason": "fixture", "seed_text": "Original continuation"}
+    with pytest.raises(AcquisitionRefused, match="retirement is unconfirmed") as refused:
+        await rig.manager.handoff_session(predecessor.session_id, **options)
+    assert refused.value.code == "handoff_pending"
+    reachable[0] = True
+    successor = await rig.manager.handoff_session(predecessor.session_id, **options)
+    assert successor.acp_session_id == "native-successor"
+    assert predecessor.status == SessionStatus.STOPPED
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bad", [
     "identity", "birth-generation", "preservation", "old", "unavailable", "nonce", "resident-only",
 ])

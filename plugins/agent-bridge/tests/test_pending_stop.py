@@ -1,0 +1,397 @@
+"""An explicit stop before a restarted bridge reattaches a live Host's turn.
+
+After a restart a live indexed Host has no client until the startup pass
+adopts it. An explicit stop in that window reaches the launch (a bounded
+reattach) so it can cancel the turn before it commits STOPPED. When the launch
+cannot be reached the stop is unconfirmed: nothing is committed, the stop is
+recorded on the launch (``pending_stop``) and the daemon retries it; a resume
+cancels the owed turn instead of resuming it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from agent_remote_driver.session_host.client import SessionHostClient
+
+import agent_bridge.session_lifecycle as lifecycle
+import agent_bridge.session_manager as sm
+from agent_bridge.db import Database
+from agent_bridge.pending_stop import StopUnconfirmedError, is_pending, retry_pending_stops
+from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.transport import SpawnTarget
+
+_HOST_PID, _CHILD_PID = 999_960, 999_961
+
+
+class _Host(SessionHostClient):
+    """A live Host still running the turn it carried across the restart."""
+
+    def __init__(self, order: list[str]) -> None:
+        super().__init__(MagicMock(), MagicMock())
+        self.order, self.turn = order, True
+
+    async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+        snapshot = {"turn_in_flight": self.turn, "turn_tracking_reliable": True}
+        return {"state": "responsive", "snapshot": snapshot}
+
+    async def attach(self, last_acked: int = 0, *, nonce: bytes = b"") -> Any:
+        self.order.append("attach")
+        return SimpleNamespace(max_seq=0, child_pid=_CHILD_PID, preference_receipt=None)
+
+    async def send_status(self, reapable: bool) -> None:
+        self.order.append(f"status:{reapable}")
+
+    async def detach(self, reapable: bool) -> None:
+        self.order.append(f"detach:{reapable}")
+
+    async def close(self) -> None:
+        return None
+
+    def cancelled(self, *, force: bool = False) -> None:
+        self.order.append("cancel")
+        self.turn = False
+
+
+class _Restarted:
+    """A session a restarted bridge loaded STOPPED while its Host runs a turn."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent_bridge.session_host.host_index import HostRecord
+
+        monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
+        monkeypatch.setattr(lifecycle, "_STOP_SETTLE_SECONDS", 0.05)
+        monkeypatch.setattr(lifecycle, "_STOP_SETTLE_POLL_SECONDS", 0.005)
+        self.mgr = mgr = SessionManager(
+            Database(tmp_path / "s.db"), session_host_state_dir=str(tmp_path / "hosts"),
+        )
+        target = SpawnTarget(type="command", spawn_command=["provider", "--stdio"])
+        self.session = session = Session("s1", "s1", target)
+        session.status = SessionStatus.STOPPED  # how _rehydrate loads it
+        session.acp_session_id, session.turn_count = "native-1", 1
+        mgr._sessions["s1"] = session
+        mgr._db.create_session(
+            session_id="s1", name="s1", agent_name=None, caller_id=None, target_dir=None,
+            target_type="command", status="stopped", now=1, target_json=target.to_json(),
+        )
+        mgr._db.update_session_acp_id("s1", "native-1")
+        self.rec = HostRecord(
+            session_id="s1", port=49_997, host_pid=_HOST_PID, child_pid=_CHILD_PID,
+            host_version="test", state_file="host.json", created_at=time.time(), nonce="nonce",
+            extra={
+                "hosted_transport": "command", "host_process_start": "h",
+                "child_process_start": "c",
+            },
+        )
+        assert mgr._host_index is not None
+        mgr._host_index.register(self.rec)
+        self.order: list[str] = []
+        self.host = _Host(self.order)
+        self.reachable = True
+        self.host_alive = self.child_alive = True
+        self.clients: list[Any] = []
+        monkeypatch.setattr(mgr, "_rec_host_alive", lambda _rec: self.host_alive)
+        monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: self.child_alive)
+        monkeypatch.setattr(mgr, "_ensure_forward", AsyncMock())
+
+        async def connect(*_a: Any, **_kw: Any) -> _Host:
+            if not self.reachable:
+                raise ConnectionRefusedError("Host unreachable")
+            return self.host
+
+        monkeypatch.setattr(SessionHostClient, "connect", connect)
+        streams = SimpleNamespace(
+            reader=object(), writer=object(), child_exit_code=None, aclose=AsyncMock(),
+        )
+        monkeypatch.setattr(
+            "agent_bridge.session_host.acp_adapter.open_acp_streams",
+            AsyncMock(return_value=streams),
+        )
+        real = sm.AcpClient
+
+        def adopt(**kwargs: Any) -> Any:
+            client: Any = real(**kwargs)
+
+            async def start_streams(*_a: Any, **_kw: Any) -> None:
+                client._host_mode, client._connection = True, MagicMock()
+
+            client.start_streams = AsyncMock(side_effect=start_streams)
+            client.cancel_prompt = AsyncMock(side_effect=self.host.cancelled)
+            client.shutdown = AsyncMock()
+            self.clients.append(client)
+            return client
+
+        monkeypatch.setattr(sm, "AcpClient", adopt)
+        self.committed = MagicMock(wraps=mgr._db.update_session_stopped)
+        monkeypatch.setattr(mgr._db, "update_session_stopped", self.committed)
+
+    def indexed(self) -> Any:
+        assert self.mgr._host_index is not None
+        return self.mgr._host_index.get("s1")
+
+
+@pytest.fixture
+def restarted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    world = _Restarted(tmp_path, monkeypatch)
+    yield world
+    world.mgr._db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["no client", "transport lost"])
+async def test_a_stop_before_reattachment_reaches_the_host_and_cancels_its_turn(
+    restarted: _Restarted, transport: str,
+) -> None:
+    if transport == "transport lost":
+        stale = MagicMock(is_running=False, has_active_background_tasks=False)
+        stale.shutdown = AsyncMock()
+        restarted.session.client = stale
+
+    await restarted.mgr.stop_session("s1")
+
+    assert restarted.order == ["attach", "cancel", "detach:True"]
+    assert restarted.host.turn is False
+    assert restarted.session.status is SessionStatus.STOPPED
+    restarted.committed.assert_called_once()
+    assert restarted.session.background_recovery_enabled is False
+    rec = restarted.indexed()
+    assert rec is not None and not is_pending(rec)
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_host_leaves_the_stop_unconfirmed_and_owed(
+    restarted: _Restarted,
+) -> None:
+    restarted.reachable = False
+
+    with pytest.raises(StopUnconfirmedError, match=r"^stop_unconfirmed: s1: "):
+        await restarted.mgr.stop_session("s1")
+
+    # Nothing committed: the stop is owed to the launch, never reported done.
+    assert restarted.order == [] and restarted.host.turn is True
+    assert restarted.session.client is None
+    assert is_pending(restarted.indexed())
+    # Dormant, so the startup pass never resumes the turn the stop was for.
+    assert restarted.session.background_recovery_enabled is False
+    restarted.committed.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver", ["heartbeat recovery", "startup pass"])
+async def test_the_owed_stop_is_retried_until_it_cancels_the_turn(
+    restarted: _Restarted, driver: str,
+) -> None:
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    restarted.reachable = True
+
+    if driver == "heartbeat recovery":
+        await restarted.mgr.recover_disconnected_hosts()
+    else:
+        await restarted.mgr.reattach_session_hosts(remote_recovery_timeout=1.0, recover_cold=False)
+
+    assert restarted.order == ["attach", "cancel", "detach:True"]
+    assert restarted.session.status is SessionStatus.STOPPED
+    assert not is_pending(restarted.indexed())
+    assert restarted.session.background_recovery_enabled is False
+
+
+@pytest.mark.asyncio
+async def test_a_failing_retry_backs_off_and_keeps_the_stop_owed(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    stops = AsyncMock(wraps=restarted.mgr.stop_session)
+    monkeypatch.setattr(restarted.mgr, "stop_session", stops)
+
+    assert await retry_pending_stops(restarted.mgr) == 0
+    assert await retry_pending_stops(restarted.mgr) == 0  # backing off
+
+    assert stops.await_count == 1
+    assert is_pending(restarted.indexed()) and restarted.order == []
+
+
+@pytest.mark.asyncio
+async def test_a_resume_cancels_the_owed_turn_instead_of_resuming_it(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    restarted.reachable = True
+    submitted = AsyncMock()
+    monkeypatch.setattr(restarted.mgr, "submit_prompt", submitted)
+    stops = AsyncMock()
+    monkeypatch.setattr(restarted.mgr, "stop_session", stops)
+    restarted.session.background_recovery_enabled = True  # a resume re-enabled it
+
+    # A resumed session no longer owes the stop; the retry leaves it alone.
+    assert await retry_pending_stops(restarted.mgr) == 0
+    stops.assert_not_awaited()
+    assert await restarted.mgr._reattach_one(
+        restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE, send_resume=True,
+    )
+
+    assert restarted.order == ["attach", "cancel"]
+    submitted.assert_not_awaited()  # no "Resume" for the turn the stop was owed
+    assert not is_pending(restarted.indexed())
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_that_cannot_be_sent_keeps_the_owed_stop_for_the_next_reattach(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    restarted.reachable = True
+    submitted = AsyncMock()
+    monkeypatch.setattr(restarted.mgr, "submit_prompt", submitted)
+    restarted.session.background_recovery_enabled = True
+    real_cancel = restarted.host.cancelled
+
+    def lost(*, force: bool = False) -> None:
+        raise ConnectionResetError("transport lost")
+
+    restarted.host.cancelled = lost  # type: ignore[method-assign]
+    assert await restarted.mgr._reattach_one(
+        restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE, send_resume=True,
+    )
+    assert is_pending(restarted.indexed()) and restarted.host.turn is True
+    submitted.assert_not_awaited()
+
+    restarted.host.cancelled = real_cancel  # type: ignore[method-assign]
+    assert await restarted.mgr._reattach_one(
+        restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE, send_resume=True,
+    )
+    assert restarted.order == ["attach", "attach", "cancel"]
+    assert not is_pending(restarted.indexed()) and restarted.host.turn is False
+    submitted.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_loses_the_race_with_a_resume_leaves_it_to_the_resume(
+    restarted: _Restarted,
+) -> None:
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    restarted.reachable = True
+    restarted.session.background_recovery_enabled = True  # resumed after the retry was picked
+
+    await restarted.mgr.stop_session("s1", force=True, _pending_retry=True)
+
+    assert restarted.order == [] and is_pending(restarted.indexed())
+    restarted.committed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_reattach_without_an_owed_stop_never_cancels(restarted: _Restarted) -> None:
+    assert await restarted.mgr._reattach_one(
+        restarted.rec, restarted.session, new_status=SessionStatus.IDLE,
+    )
+
+    assert restarted.order == ["attach"] and restarted.host.turn is True
+
+
+@pytest.mark.asyncio
+async def test_a_stop_of_a_dormant_session_never_wakes_its_detached_host(
+    restarted: _Restarted,
+) -> None:
+    restarted.session.background_recovery_enabled = False
+
+    await restarted.mgr.stop_session("s1")
+
+    assert restarted.order == [] and not restarted.clients
+    assert restarted.session.status is SessionStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_a_launch_whose_agent_exited_has_no_turn_to_reach(restarted: _Restarted) -> None:
+    restarted.child_alive = False
+
+    await restarted.mgr.stop_session("s1")
+
+    assert restarted.order == [] and not is_pending(restarted.indexed())
+    assert restarted.session.status is SessionStatus.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_a_local_host_gone_while_its_agent_runs_is_unconfirmed(
+    restarted: _Restarted,
+) -> None:
+    restarted.host_alive = False
+
+    with pytest.raises(StopUnconfirmedError, match="reap_host"):
+        await restarted.mgr.stop_session("s1")
+
+    assert restarted.order == [] and is_pending(restarted.indexed())
+
+
+@pytest.mark.asyncio
+async def test_a_retained_acquisition_owner_keeps_the_stop_unconfirmed(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "agent_bridge.acquisition_launch_owner.session_association",
+        lambda _mgr, _session: object(),
+    )
+
+    with pytest.raises(StopUnconfirmedError, match="acquisition owner"):
+        await restarted.mgr.stop_session("s1")
+
+    assert restarted.order == [] and is_pending(restarted.indexed())
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_host_bounds_the_stop(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_bridge.pending_stop as pending_stop
+
+    monkeypatch.setattr(pending_stop, "_REACH_SECONDS", 0.05)
+
+    async def hang(*_a: Any, **_kw: Any) -> bool:
+        await asyncio.sleep(10)
+        return True
+
+    monkeypatch.setattr(restarted.mgr, "_reattach_one", hang)
+
+    with pytest.raises(StopUnconfirmedError, match="did not answer in time"):
+        await asyncio.wait_for(restarted.mgr.stop_session("s1"), timeout=5)
+
+    assert is_pending(restarted.indexed())
+
+
+@pytest.mark.asyncio
+async def test_an_interrupt_before_reattachment_fails_loud(restarted: _Restarted) -> None:
+    with pytest.raises(StopUnconfirmedError, match=r"^interrupt_unconfirmed: s1: "):
+        await restarted.mgr.interrupt_turn("s1")
+
+    assert restarted.order == [] and restarted.session.background_recovery_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_a_wedged_session_owed_a_stop_is_never_resynced(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.pending_stop import mark
+
+    mark(restarted.mgr, "s1", restarted.rec, True)
+    restarted.session.status = SessionStatus.RUNNING
+    resync = AsyncMock()
+    monkeypatch.setattr(restarted.mgr, "resync_session", resync)
+
+    assert await restarted.mgr.reconcile_wedged_running(now=time.time() + 10_000) == 0
+
+    resync.assert_not_awaited()
