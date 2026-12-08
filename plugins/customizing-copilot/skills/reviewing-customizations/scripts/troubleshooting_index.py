@@ -1,25 +1,18 @@
 """Per-plugin troubleshooting-category coverage registry.
 
-A plugin may ship a ``troubleshooting-index.json`` at its payload root,
-alongside (but independent of) ``instruction-projections.json``. It declares
-the "what do I do when X happens" failure-mode categories that plugin claims
-to own an ambient answer for -- e.g. ``agent-worktrees`` claiming
+A plugin may ship a ``troubleshooting-index.json`` at its payload root. It
+declares the "what do I do when X happens" failure-mode categories that plugin
+claims to own an ambient answer for -- e.g. ``agent-worktrees`` claiming
 ``claims-ledger`` and ``resource-obligations``.
 
 This module validates that declaration and checks it against the plugin's own
-*static* instruction projections (never against a consumer repo's synced
-copies, never against skills): every declared category must have at least one
-of its ``markers`` strings actually present in the rendered body of one of the
-plugin's declared projection templates or always-on (``alwaysApply: true``)
-plugin rules (``rules/*.mdc``). A category that is claimed but not
-backed by any ambient pointer is exactly the failure mode
+always-on (``alwaysApply: true``) plugin rules (``rules/*.mdc``), never against
+skills: every declared category must have at least one of its ``markers``
+strings actually present in one of those rule bodies. A category that is
+claimed but not backed by any ambient pointer is exactly the failure mode
 ``efforts/2026/10/02 ambient-guidance-navigability`` calls a "dead end" --
 content that exists only behind a skill trigger an agent has no reason to
 phrase-match into.
-
-This module is deliberately independent of ``instruction_projections.py``'s
-own (much larger) validation/render/sync machinery -- it only needs to read
-already-declared projection templates, never render, sync, or lock them.
 """
 
 from __future__ import annotations
@@ -33,12 +26,6 @@ from typing import Iterable
 DECLARATION_SCHEMA = "copilot-extensions.troubleshooting-index"
 DECLARATION_VERSION = 1
 DECLARATION_FILE = "troubleshooting-index.json"
-
-# instruction_projections.py's own declaration file/schema names, duplicated
-# here as plain strings (not imported) to keep this module load-independent
-# of that one -- both may load a plugin's instruction-projections.json, but
-# neither depends on the other's internals.
-PROJECTIONS_FILE = "instruction-projections.json"
 
 MAX_CATEGORIES = 32
 MAX_MARKERS_PER_CATEGORY = 8
@@ -129,55 +116,6 @@ def load_declaration(path: Path) -> list[Category]:
     return categories
 
 
-def _projection_template_bodies(plugin_root: Path) -> list[str]:
-    """Read the rendered body of every static projection template a plugin
-    declares in its own ``instruction-projections.json``.
-
-    Returns an empty list if the plugin declares no static projections at
-    all (or the declaration/template is unreadable) -- coverage checking
-    treats that the same as "no ambient content backs this category", which
-    is the fail-closed behavior the guard test relies on.
-    """
-    declaration_path = plugin_root / PROJECTIONS_FILE
-    if not declaration_path.is_file():
-        return []
-    try:
-        raw = json.loads(declaration_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return []
-    if not isinstance(raw, dict):
-        return []
-    projections = raw.get("projections")
-    if not isinstance(projections, list):
-        return []
-
-    bodies: list[str] = []
-    plugin_root_resolved = plugin_root.resolve()
-    for projection in projections:
-        if not isinstance(projection, dict):
-            continue
-        template = projection.get("template")
-        if not isinstance(template, str):
-            continue
-        template_path = plugin_root / template
-        try:
-            resolved = template_path.resolve()
-        except OSError:
-            continue
-        if resolved != plugin_root_resolved and plugin_root_resolved not in resolved.parents:
-            # Refuse a declared template path that escapes the plugin root
-            # (e.g. "../../other-plugin/...") -- coverage must never be
-            # satisfied by a marker in a file the plugin doesn't itself ship.
-            continue
-        if not resolved.is_file():
-            continue
-        try:
-            bodies.append(resolved.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError):
-            continue
-    return bodies
-
-
 _ALWAYS_APPLY_TRUE = re.compile(r"alwaysApply:[ \t]*true[ \t]*")
 
 
@@ -248,8 +186,7 @@ def _always_apply_rule_bodies(plugin_root: Path) -> list[str]:
 
 def uncovered_categories(plugin_root: Path) -> list[Category]:
     """Return every category a plugin's troubleshooting-index.json declares
-    that has no marker present in any of that plugin's static projection
-    templates or always-on plugin rules.
+    that has no marker present in any of that plugin's always-on plugin rules.
 
     Returns an empty list if the plugin has no troubleshooting-index.json at
     all -- the registry is opt-in, not mandatory. Fails closed the moment a
@@ -260,7 +197,7 @@ def uncovered_categories(plugin_root: Path) -> list[Category]:
     if not declaration_path.is_file():
         return []
     categories = load_declaration(declaration_path)
-    bodies = _projection_template_bodies(plugin_root) + _always_apply_rule_bodies(plugin_root)
+    bodies = _always_apply_rule_bodies(plugin_root)
     combined = "\n".join(bodies)
 
     uncovered: list[Category] = []

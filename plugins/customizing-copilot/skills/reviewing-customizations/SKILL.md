@@ -108,256 +108,21 @@ change is imposed. Unreadable hook documents warn that review is incomplete.
 Compatibility matcher groups and their `timeout` fields are outside this native
 check. Actual deadline margin, cleanup and semantic correctness still require review.
 
-The ordinary scan also validates checked-in static instruction projections and
-`.github/copilot/context-projections.json` offline. With `--from-settings`, it
-uses the same enabled-plugin payload resolution as the rest of the scan to
-compare each explicit `instruction-projections.json` declaration with the
-checked-in result. Findings cover missing or stale projections, malformed
-declarations/markers/locks, duplicate ids or destinations, conflicting
-ownership, safely detectable `applyTo` overlap, orphaned lock/file entries,
-legacy marked `AGENTS.md` regions, 4 KiB per-file and 12 KiB aggregate budgets,
-and dynamic/session-specific content that cannot be checked in safely.
-New enabled sources with neither reviewed artifacts nor a verified complete
-enabled canonical local body block as `projection-missing`. Former inline and
-cache-free declarations use the same selector/offline-body pair. Once valid guidance is available,
-stale reviewed freshness remains advisory `projection-source-update`, owned by
-adopted maintenance rather than per-session resync. Missing locked artifacts,
-foreign ownership and unsafe paths remain blocking.
+### Static plugin policy: plugin rules only
 
-### Static fail-safe projection sync
+Static, plugin-owned policy ships as always-applied plugin rules
+(`rules/<topic>.mdc` with `alwaysApply: true`), loaded natively with the
+plugin. There is no static instruction projection: a plugin does not declare
+templates to copy into consumer checkouts, and a consumer does not keep
+checked-in selector, fallback or lock copies of plugin guidance. Facts that
+must be computed at session start use the exact-session writers described in
+`docs/patterns/session-scoped-dynamic-guidance.md`.
 
-Creation/startup copies are the normal automatic full-body delivery path.
-Periodically maintained checked-in fallbacks remain available for offline
-recovery, not a second automatically loaded policy copy. A plugin declares its
-canonical template and, when guidance is dynamic, uses an output-free
-`sessionStart` hook to write the exact session's file.
-Synchronize enabled declarations with the companion manager:
-
-```bash
-python3 <skill-dir>/scripts/manage-instruction-projections.py sync <repo-root>
-python3 <skill-dir>/scripts/manage-instruction-projections.py scan <repo-root>
-python3 <skill-dir>/scripts/manage-instruction-projections.py \
-  scan <repo-root> --from-settings --json
-```
-
-`sync` reads committed repository settings independently of interactive folder
-trust, then reads only the explicit declaration and canonical template from
-each enabled payload (personal activation does not change a shared checked-in
-projection). Malformed settings and unavailable enabled payloads block the
-operation. It creates or updates only the declared
-`.github/instructions/<plugin>/` thin selector and its derived ordinary `.md`
-body under `.github/copilot/context-fallbacks/`, writes deterministic UTF-8/LF
-bytes with machine-readable provenance, and commits both artifacts and
-the deterministic lock as one serialized, compare-before-replace,
-rollback-protected transaction. It refuses
-unmarked files, malformed or missing ownership, different owners, local body
-edits, nonportable or case-conflicting destinations, path escape, and
-symlink/reparse indirection. Scheduled adopters may explicitly consent to
-repairing content edits on valid, already-owned generated artifacts with
-`overwriteExistingManaged`; ordinary sync preserves edits by default.
-Full fallback paths exclude `.instructions.md` anywhere, case-insensitively,
-and native instruction filenames. Legacy inline declarations are accepted but
-normalize to selector/body output; they cannot reintroduce a duplicate automatic
-body. See `docs/patterns/worktree-scoped-dynamic-guidance.md` for the
-provider-first reader/writer upgrade and rollback window and narrow
-transactional repair boundary. It never deletes repository-owned files; orphaned
-projections and old managed regions are review findings for a human or ordinary
-repository change to remove.
-
-### `projection-reflect`: automating the sync (deterministic worker policy)
-
-`sync`/`scan` above are the mechanism; a scheduled, non-agentic worker that
-runs them unattended for a consumer repo needs an additional **policy** layer
-before it may fold a run's diff into an auto-mergeable PR --
-`scripts/projection_reflect.py` provides exactly that layer (pure functions,
-no rendering/writing/pushing of its own):
-
-- **The "did anything happen" trigger is `changed or lock_updated`, never
-  `changed` alone** (`has_actionable_change`) -- `sync` can report an empty
-  `changed` list with a lock-only update, and a no-op sync can still pair
-  with a `scan` that finds something.
-- **Deterministic, fail-closed finding classification** (`classify_findings`):
-  only `projection-missing` and `projection-source-update` are plain drift
-  `sync` already resolved. Every other check name -- including one not yet
-  invented -- is conflict-routed by default, except warning-only
-  `projection-overlap` and `projection-aggregate-budget` audit advisories;
-  blocking severities still conflict. A newly added
-  `instruction_projections.py` check must be reviewed and explicitly
-  allowlisted here before a worker may silently fold it into a bypass.
-- **Trusted-source allowlist** (`marketplace_of` + `bypass_decision`), keyed
-  off a lock entry's own `plugin@marketplace` identity -- `sync`'s
-  `discover_enabled_sources` resolves every repository-enabled marketplace,
-  including third-party ones this repo did not author, so byte-exact
-  reproducibility alone is never sufficient to bypass review.
-
-A worker composes these with `sync_repository`/`scan_repository`'s own
-`Result.findings` and the lock's changed entries to get a single
-`BypassDecision`; `eligible=False` names every violated conjunct (not just
-the first). See `projection_reflect.py`'s own module docstring for the
-immutable upstream-commit pinning conjunct (`pinned_commits`, additive and
-optional). `scan_plugin_sources.resolve_pinned_commits()` is a real,
-honestly-partial resolver for it: it re-probes each `is_local_checkout`
-source's commit **fresh at call time** (never trusting the informational-
-only `PluginSource.commit` field captured at discovery, which can precede
-a `refresh` that advances the checkout) via `git rev-parse HEAD` inside
-that source's own payload root -- a plain installed-plugins payload copy
-(the common case for an externally-installed marketplace plugin, and
-never marked `is_local_checkout`) has no local git history to read, and is
-simply absent from the resulting map rather than guessed at (see its own
-docstring, and issue #3132 for that remaining half). See
-`efforts/2026/10/02 ambient-guidance-navigability`'s Journal for status on
-the
-externally-installed-source resolver described just above -- the only
-remaining piece; the scheduler wrapper (`projection_sync_worker.py`) and
-the setup skill (`setting-up-instruction-sync-worker`) are both already
-implemented. A conflict a worker cannot bypass routes to
-`agent_dispatch.conflict_dispatch`'s generalized dispatch primitive, naming
-the
-[`projection-reconciler` agent template](references/projection-reconciler-agent-template.md)
--- report-only on a hand-edited managed projection without live overwrite
-consent, consent-scoped canonical repair otherwise, re-derive-fresh on an
-ordinary git-level conflict, never a self-merge.
-
-### `projection_sync_worker.py`: the one-shot deterministic sync tool
-
-Composing `sync`, `scan`, and `projection_reflect`'s policy by hand every
-run risks exactly the failure mode this effort exists to close: a worker
-that discovers more work on a second pass and needs a follow-up PR to
-finish resolving a single upstream change. `scripts/projection_sync_worker.py`
-wraps that whole recipe into **one function, one call, one outcome** per
-run:
-
-```bash
-python3 <skill-dir>/scripts/projection_sync_worker.py <repo-root> --json
-```
-
-`run_sync_pass()` acquires `instruction_projections`'s per-repository sync
-lock once (`repository_sync_lock()`), then runs `sync_repository_locked()`
-(the only mutation -- it writes/locks whatever it can safely resolve,
-assuming the caller already holds the lock) then `scan_repository()`
-(which validates the result and reports everything it could not resolve)
-exactly once, keeping the same lock held across both calls and the
-before/after lock-entry reads -- so a concurrent worker's own sync can
-never interleave and get misattributed to this pass's outcome (plain
-`sync_repository()`/`scan_repository()` remain available for a caller that
-only needs one operation standalone, without this atomicity guarantee).
-It returns a `SyncOutcome` whose `needs_pr` / `bypass_eligible` /
-`needs_conflict_dispatch` properties are already the complete decision --
-a caller branches on that outcome directly; it never needs to re-invoke this
-tool to discover more work from the same run, so a scheduler wired to it
-opens at most one PR per invocation. `needs_conflict_dispatch` is true only
-for a real conflict-classified finding (a hand-edit, a failed sync); an
-untrusted-marketplace source or a missing/malformed immutable pin refuses
-the bypass but opens a normal review-only PR instead, since there is
-nothing there for a reconciler to act on. It performs no git or PR/dispatch
-operations of its own (that remains the calling scheduler's job, per-adopting-
-repo and out of this repo's own scope -- see Phase 5); refreshing installed
-plugin payloads is similarly the caller's job, via an optional `refresh`
-callback run once before the pass (never retried mid-pass).
-
-### Worktree-scoped local cache -- the consent-free, permissionless read path
-
-Enabled plugins' declared instructions are copied verbatim into
-`.github/instructions/agent-worktrees-generated/<marketplace>/...`.
-Prefer the applicable current managed copy without comparing instruction hashes,
-fingerprints, versions, provenance markers or receipts. Read the full body unless
-it is already directly visible in this context. Files may be replaced during a
-live session; restart or begin a fresh context to load corrected instructions.
-Copying does not prove model admission. The catch-all covers late copies.
-The owning pattern is `docs/patterns/worktree-scoped-dynamic-guidance.md`.
-The manager's read-only `resolve-source <repo-root> <destination> --json`
-operation uses enabled declarations and safe paths to find the managed copy.
-Add `--from-settings` for effective user, repository and local activation.
-It does not authenticate instruction content. An available declared copy is
-selected before checked-in selector, fallback or lock validation; a stale or
-damaged reviewed artifact cannot block that copy. Without an available copy,
-the existing offline reviewed fallback remains usable.
-`resolve-source` is not an executable: invoke the script at this loaded skill's
-returned base with an absolute Python interpreter, using argv
-`["<python>","<skill-base>/scripts/manage-instruction-projections.py","resolve-source","<repository>","<destination>","--from-settings","--json"]`.
-This skill-loading path is the existing payload-only discovery mechanism; it
-does not add a global command, runtime or PATH entry. Preserve the owning base
-and pass the catalog `--agent-worktrees-path` when repository settings require it.
-
-`sync`/`run_sync_pass()` above mutate the checked-in projection and its lock;
-`scan` audits them. Their authoring checks remain separate from runtime reading.
-`instruction_projections.render_local_cache(repo_root, discover_sources)` is
-a deliberately **un**privileged compatibility publisher. It copies each enabled
-source's current template bytes into the same managed namespace as startup,
-preserving nested paths and copying even `skipLocalCache` sources. Every call
-replaces the selected files, including edited or identical copies, without
-rendering envelopes, comparing instruction content or consulting reviewed locks.
-There is no consent check or mutation of checked-in files or git history.
-Its `_local_cache_lock` uses the startup publisher's workspace lease, separate
-from checked-in `sync`'s lock, so the two publication paths cannot interleave.
-A caller must handle contention: a locked-out call
-returns a blocking `projection-local-cache-lock` finding and refreshes
-nothing at all, rather than assuming every call updates the cache: report
-the degraded outcome and retry at a later lifecycle boundary.
-`discover_sources` is a callable, resolved only after
-the lock is acquired -- never a precomputed list -- so no call can act on a
-source set a more recent call has already superseded. See
-`docs/patterns/worktree-scoped-dynamic-guidance.md`: any session, regardless
-of push rights or scheduled-worker opt-in, can always see a fresh copy of
-what's currently installed without a privileged sync. Call it
-only as the compatibility renderer when no managed startup publisher owns the
-boundary. Managed worktree create/resume and local Bridge preparation publish
-the final complete static set before discovery on every preparation. SessionStart
-always requests its existing bounded backup when the hook budget permits.
-A failure on one source
-must remain visible without withholding independently safe guidance, and no
-compatibility operation mutates checked-in files or git history.
-Failed refreshes retain earlier files with explicit failure findings. Incomplete
-discovery does not authorize stale cleanup. Files outside the reserved namespace
-are retained and reported for explicit migration, not authenticated or deleted.
-
-Local delivery never withholds safe guidance because of a context-budget excess.
-Template, per-file and aggregate excess, and invalid budget configuration, are
-warning findings for this path. Checked-in `scan`/`sync` also report aggregate
-excess as advisory, while retaining their per-file and configuration checks.
-Safety/ownership refusals remain blocking. The authoritative
-distinction is in `docs/patterns/worktree-scoped-dynamic-guidance.md`.
-Lifecycle callers consume the CLI's structured JSON result; installed/unchanged
-counts prove delivery, audit warnings do not mean failure, and safety findings
-or timeouts must remain visible without blocking otherwise-usable sessions.
-
-The CLI (`main()`/`__main__`) is the actual consent-gated scheduled-worker
-surface: it calls `projection_reflect_consent.load_consent()` first and
-refuses to run at all -- no mutation, no trust decision made -- without this
-repo's own live, committed opt-in, deriving its trusted-source allowlist
-from that consent object rather than any command-line flag. There is
-deliberately no `--installed-root`-style override on this CLI: letting the
-bypass-eligible path source projections from a caller-chosen payload root,
-rather than the repo's own settings-resolved, consent-trusted sources,
-would let a substituted, unverified payload tree ride the same auto-merge
-surface a real trusted source gets. `run_sync_pass()` itself stays a
-general-purpose library function that takes `trusted_marketplaces`
-explicitly from any caller (including a test or an already-consent-resolved
-scheduler); the consent gate lives at the CLI boundary, not inside the pure
-composition.
-
-The committed consent file's `requireImmutablePin` (default `false` when
-absent) gates whether the CLI enforces the pin conjunct at all: most
-adopters sync externally-installed marketplace plugins, which
-`resolve_pinned_commits()` cannot pin -- enforcing it unconditionally would
-silently disable the bypass path entirely for that common case. A repo
-opts in explicitly only once it understands today's tradeoff (only
-self-hosted/directory-marketplace sources can ever be pinned). When
-enabled, the CLI passes `resolve_pinned_commits` to `run_sync_pass()` as
-`resolve_pins` (a callback), never a precomputed map: `run_sync_pass` calls
-it after `refresh` and inside its own held lock, immediately before the
-locked sync -- resolving pins any earlier would leave a window where a
-refresh or a concurrent update changes a payload after its commit was
-captured, letting a stale-but-well-formed SHA pass the pin conjunct even
-though it no longer describes what that pass actually renders.
-`resolve_pinned_commits()` itself pins only a clean checkout:
-`_plugin_commit()` rejects any modified, untracked, or ignored file inside
-the payload (forcing full untracked enumeration regardless of a
-`status.showUntrackedFiles` config), re-reads `HEAD` before and after that
-check and requires them to agree, and runs every git subprocess with
-`GIT_*` environment variables stripped so an inherited `GIT_DIR`/
-`GIT_WORK_TREE` override can never redirect the probe at an unrelated
-repository.
+When reviewing a consumer repository, report any checked-in file that still
+copies a plugin's guidance (for example, a `.github/instructions/<plugin>/`
+copy left by an older release) as a retired projection for an ordinary
+repository change to remove. Under `.github/copilot/`, a repository keeps only
+files the Copilot host itself reads, such as `settings.json`.
 
 ### Troubleshooting-category coverage registry
 
@@ -381,16 +146,15 @@ claims to own an ambient answer for (e.g. `agent-worktrees` claiming
 }
 ```
 
-This registry is opt-in, independent of `instruction-projections.json`, and
-targets exactly the gap the
+This registry is opt-in and targets exactly the gap the
 `efforts/2026/10/02 ambient-guidance-navigability` audit found: skills are
 pull-only, so a category with no ambient pointer is undiscoverable to an
 agent that doesn't already know the skill exists. The suite's guard test
 (`plugins/customizing-copilot/tests/test_troubleshooting_index.py`, backed by
 `scripts/troubleshooting_index.py`) fails closed the moment a plugin declares
 a category with no matching `markers` string present in any of that plugin's
-own static instruction-projection templates -- a category claimed but not
-actually indexed anywhere ambient. See
+own always-applied plugin rules -- a category claimed but not actually indexed
+anywhere ambient. See
 [`docs/patterns/agents-md-vs-instructions-split.md`](../../../../docs/patterns/agents-md-vs-instructions-split.md)'s
 fourth audit question for when a category belongs in this registry.
 
@@ -401,20 +165,14 @@ For a complete migration rather than a point-in-time scan, follow
 It has two modes:
 
 - **adopting repository** -- update payloads, disable the retired authority at
-  repository precedence, remove its config, synchronize every enabled
-  projection, scan the settings-derived roster, and run blind launch probes;
+  repository precedence, remove its config, remove retired checked-in
+  projections, scan the settings-derived roster, and run blind launch probes;
 - **plugin suite** -- classify every marketplace plugin, migrate dynamic
   guidance to exact-session writers, preserve static-only/output-free hooks,
   remove retired machinery, and enforce the complete roster mechanically.
 
 The runbook also owns the later native-host transition gate. It never treats a
 custom cross-plugin aggregator as a migration option.
-
-The manager exits nonzero for every blocking conflict. Its `--json` result is a
-stable versioned object for automation. A plugin remains independently usable
-without this manager: its hook and skills do not import a sibling plugin. The
-manager is the suite's reference consumer of the optional inert projection
-contract.
 
 Add `--context-budget` for a reproducible, counts-only inventory:
 
@@ -432,11 +190,8 @@ frontmatter metadata upper bounds, `additionalContext`-capable command-hook
 registrations, prompt-hook registrations, and other hook registrations. Dynamic
 payload size remains unknown by default; prompt-hook payloads are reported
 separately and are not counted as `additionalContext`.
-JSON output includes a stable `context_budget` object.
-Its additive `instruction_delivery` inventory separates automatically
-discovered selectors, inline kernels and current local bodies from non-discovered
-compatibility bodies and reviewed fallbacks. These counts never assert model admission;
-selective reads and native/runtime admission remain unknown.
+JSON output includes a stable `context_budget` object. These counts never assert
+model admission; selective reads and native/runtime admission remain unknown.
 
 Add `--capture-dynamic` to also measure the real session-scoped
 `instructions/**/*.instructions.md` files each plugin's `sessionStart` command
@@ -489,11 +244,9 @@ python3 <skill-dir>/scripts/scan-customizations.py <repo-root> --from-settings
 
 > **`agent-worktrees-repo` marketplace sources.** If any `extraKnownMarketplaces`
 > entry declares `{"source": "agent-worktrees-repo", "repo": "<name>"}`, add
-> `--agent-worktrees-path "<agent-worktrees catalog argv[0]>"` to either
-> `scan-customizations.py --from-settings` or `manage-instruction-projections.py
-> sync` (no flag needed) / `manage-instruction-projections.py scan
-> --from-settings` -- all share the same resolver, and ambient `PATH` could
-> otherwise select a different marketplace/cell's install.
+> `--agent-worktrees-path "<agent-worktrees catalog argv[0]>"` to
+> `scan-customizations.py --from-settings` -- ambient `PATH` could otherwise
+> select a different marketplace/cell's install.
 
 - An **in-repo `directory` marketplace** plugin (e.g. `./.ai`) is *owned* — it
   gets the full frontmatter / name-folder / trigger checks, closing the gap
@@ -634,7 +387,7 @@ Cross-check each artifact against the skill that governs its format:
 | Sub-agents | **`defining-subagents`** | `.agent.md` frontmatter, bounded direct-execution contract, Task-capability, per-agent MCP ownership, anti-recursion pattern |
 | MCP servers | **`registering-mcp-servers`** | registration scope (per-agent vs project vs global), config shape, env substitution, no inline secrets |
 | Plugin registration | **`installing-plugins`** | repo `settings.json` (`extraKnownMarketplaces` + `enabledPlugins`), payload-vs-runtime, no "just in case" plugins |
-| Instructions | this skill + `authoring-skills` | `AGENTS.md` is a lean map with repository-owned invariants/fail-safes; plugin ambient policy uses config-backed injection; declared static projections are locked, provenance-marked, bounded, and free of dynamic state; skills hold detailed procedures |
+| Instructions | this skill + `authoring-skills` | `AGENTS.md` is a lean map with repository-owned invariants/fail-safes; static plugin-owned policy ships as always-applied plugin rules, bounded and free of dynamic state; computed facts use exact-session writers; skills hold detailed procedures |
 
 ## Output and follow-through
 

@@ -1,11 +1,14 @@
 ---
-applyTo: "**"
+description: 'Confirm whether a script or command is plugin-owned before trusting a local tool index'
+alwaysApply: true
 ---
 
 # Agent Worktrees -- ownership-boundary disambiguation
 
-Reflected into the repo so it loads even if `working-cross-repo`'s own skill
-is never explicitly invoked.
+[owner: agent-worktrees]
+
+This rule applies even when the `working-cross-repo` skill is never
+explicitly invoked.
 
 ## Before trusting a local tool/script index, confirm who actually owns it
 

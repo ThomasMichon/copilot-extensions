@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 _PLUGIN = Path(__file__).resolve().parents[1]
-_DECLARATION = _PLUGIN / "instruction-projections.json"
 _RULE = _PLUGIN / "rules" / "contribution-boundary.mdc"
 
 
@@ -17,9 +16,8 @@ def _rule_body(path: Path) -> str:
     return text.split("\n---\n", 1)[1]
 
 
-def test_rule_replaces_the_projection_declaration() -> None:
-    assert not _DECLARATION.exists()
-    assert not (_PLUGIN / "instructions" / "contribution-boundary.instructions.md").exists()
+def test_rule_ships_as_an_always_applied_plugin_rule() -> None:
+    assert not (_PLUGIN / "instructions").exists()
     assert _RULE.is_file()
 
 

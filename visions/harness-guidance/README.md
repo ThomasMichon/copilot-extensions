@@ -284,42 +284,24 @@ policy into an unattributed central voice.
 
 ### simple-local-static-delivery
 
-Static plugin guidance should be delivered as a simple local operation over the
-complete selected plugin set. Every instruction file declared by those plugins
-should be projected, without runtime judgments about its content, quality,
-size or suitability. Harness-wide review and changes to plugin contributions,
-not on-the-fly admission decisions, should determine what plugins provide.
-All applicable workspace allocation and plugin
-composition should precede one final publication batch, so partial preparation
-does not cause repeated copies from incomplete source sets.
-Disabled or removed sources should not leave generated instructions applying
-indefinitely, and overlapping refreshes should not let an older source
-selection supersede a newer one.
-
-Delivering already-static files should not require a separately packaged
+Static plugin guidance should ship inside the plugin as always-applied plugin
+rules that the host loads with the enabled plugin. It should not be copied,
+projected or mirrored into consuming checkouts, and should not depend on a
 projection engine, authoring/review framework, sibling runtime, service or
-network operation. The implementation should stay simple rather than inherit
-unrelated machinery merely to reuse code from a similar subject.
+network operation. Harness-wide review of plugin contributions, not
+on-the-fly admission decisions, should determine what plugins provide.
 
-Every worktree creation and session start should copy the selected plugins'
-current declared files. Content hashes, fingerprints, provenance envelopes,
-version comparisons and prepared-generation receipts should not gate copying
-or the use of these managed instruction copies. Existing plugin selection and
-harness trust boundaries should own instruction trust rather than a second
-runtime authentication layer.
+Disabling or removing a plugin should remove its guidance with it; no copied
+instruction should keep applying afterwards. Content hashes, fingerprints,
+provenance envelopes and version comparisons should not gate rule loading.
+Existing plugin selection and harness trust boundaries should own instruction
+trust rather than a second runtime authentication layer. A plugin update
+reaches a running session after a restart or new context. Loading a file
+should remain distinct from proving model admission.
 
-Generated instructions may be overwritten while a session is running. An
-operator should be able to restart that session to load corrected upstream
-guidance; protecting a previously copied generation must not prevent refresh.
-Filesystem delivery should remain distinct from proving model admission.
-
-Automatically discovered full plugin instruction bodies should come from this
-creation/startup projection, not independently maintained checked-in copies.
-Periodically synchronized offline fallbacks should remain available on demand;
-their content-bearing filenames must not contain `.instructions.md` or otherwise
-match native instruction discovery. Thin recovery locators should not duplicate
-policy or cause an available projected body and its fallback to load together.
-
+Only computed per-session facts should use exact-session guidance writers.
+Copies left by earlier releases should be removed by their former owner without
+touching tracked files or anything outside that owner's namespace.
 ### strategy-neutral-task-guidance
 
 Generic guidance should not impose coordinator-first, driver/worker,
@@ -429,29 +411,17 @@ should remain discoverable from the concise ambient kernel.
 
 ### resilient-safety-boundary
 
-Critical safety and publication constraints should remain recoverable when a
+Critical safety and publication constraints should remain available when a
 launch path cannot load richer plugin-owned guidance. Repository-owned
-invariants should stay with the repository; plugin-owned offline fallback
-content should be periodically synchronized and read only when needed, never
-automatically loaded beside its current projection. Thin recovery locators may
-remain discoverable without embedding another policy body.
+invariants should stay with the repository. Plugin-owned critical policy should
+ship as plugin rules that load with the plugin itself, so it does not depend on
+a startup hook, a preparation step or a copied file. There should be no second
+offline copy of plugin policy to keep synchronized or to choose between.
 
-For worktree-scoped projected content, creation/startup-generated local guidance
-should be the normal automatic delivery path. A checked-in offline fallback
-should remain usable when no usable current projection exists, including
-hookless/headless or failed preparation. Content-bearing fallback filenames
-must not contain `.instructions.md` or otherwise trigger automatic discovery.
-The selected plugin and its declaration should determine the primary file;
-no separate version, content-provenance or fingerprint comparison should choose
-between it and the fallback. A failed copy should be reported explicitly, not
-hidden by a fallback read or mistaken for successful refresh.
-
-Applicable worktree and session-creation boundaries should establish that
-local guidance is available before the agent begins loading instructions. Session-start
-should copy the current plugin files again, including while another session is
-running, not be the sole delivery opportunity on a path that can prepare them
-earlier. A restart is sufficient to let that running session load the update.
-
+Computed per-session facts depend on session-start writers. Their pointer rules
+should treat a missing exact-session file as a no-op, and a failed writer should
+be reported explicitly rather than hidden or mistaken for successful delivery.
+A restart is sufficient to let a running session load updated plugin rules.
 ### ambient-delivery-fails-open
 
 Ambient delivery plumbing should fail open and never block session startup when

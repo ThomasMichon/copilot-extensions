@@ -338,15 +338,7 @@
         "agent-containers/setup.py",
         "agent-remote-driver/setup.py",
         "agent-worktrees/setup.py",
-        "harness-knowledge/skills/binding-knowledge/scripts/binding_yaml.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/instruction_copies.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/instruction_delivery.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/instruction_delivery_io.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/instruction_projection_transaction.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/instruction_projections.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/manage-instruction-projections.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/projection_reflect_consent.py",
-        "customizing-copilot/skills/reviewing-customizations/scripts/scan_plugin_sources.py"
+        "harness-knowledge/skills/binding-knowledge/scripts/binding_yaml.py"
       ]
     },
     {

@@ -1,10 +1,14 @@
 ---
-applyTo: "**"
+description: 'Prepare or consume a context handoff with the bundled CLI when the extension tools did not load'
+alwaysApply: true
 ---
 
 # Context Handoff -- durable fallback guidance
 
-Loads without `context-handoff`; needs only a shell.
+[owner: context-handoff]
+
+Use this when the `context-handoff` extension tools did not load on either end
+of a handoff. The bundled CLI needs only `node` and a shell.
 
 ## Preparing a brief
 
@@ -62,7 +66,7 @@ node "$CH" save --title "<t>" --prompt-file "<f.md>" --session-id "$COPILOT_AGEN
 share that shape; `node "$CH" help` lists every verb. PowerShell: same paths
 under `$HOME\.copilot\...`, `node $CH <verb> ...`
 
-## If the plugin failed to load
+## If the extension tools failed to load
 
 1. Read the session folder's
    `instructions/context-handoff/session-guidance.instructions.md`; else

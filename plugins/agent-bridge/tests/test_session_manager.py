@@ -361,13 +361,10 @@ class TestStartSession:
 
 
 class TestLocalCacheRefreshWiring:
-    """local-cache-delivery-primacy Phase 2: a ``target.type == "local"``
-    spawn refreshes this worktree's gitignored ``*.local.instructions.md``
-    siblings before the Copilot CLI process is launched -- the one
-    remaining local-spawn path ``agent_worktrees``' own create/resume/
-    ``sessionStart`` refresh doesn't already cover. See
-    ``local_cache_refresh.py`` and ``efforts/active/local-cache-delivery-
-    primacy`` Phase 2's Plan.
+    """A ``target.type == "local"`` spawn asks the agent-worktrees owner to
+    prepare the resolved worktree (removing retired instruction copies)
+    before the Copilot CLI process is launched. See
+    ``local_static_preparation.py``.
 
     The refresh call lives inside ``_connect_via_session_host`` itself
     (``session_host_connection.py``), right after ``resolve_local_launch``
@@ -451,7 +448,7 @@ class TestLocalCacheRefreshWiring:
         )
         mock_refresh = AsyncMock()
         monkeypatch.setattr(
-            "agent_bridge.local_cache_refresh.refresh_local_cache", mock_refresh
+            "agent_bridge.local_static_preparation.prepare_for_launch", mock_refresh
         )
 
         db = Database(tmp_path / "s.db")
@@ -494,7 +491,7 @@ class TestLocalCacheRefreshWiring:
         )
         mock_refresh = AsyncMock()
         monkeypatch.setattr(
-            "agent_bridge.local_cache_refresh.refresh_local_cache", mock_refresh
+            "agent_bridge.local_static_preparation.prepare_for_launch", mock_refresh
         )
 
         db = Database(tmp_path / "s.db")
@@ -517,7 +514,7 @@ class TestLocalCacheRefreshWiring:
     async def test_a_refresh_failure_never_fails_the_spawn(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """``refresh_local_cache`` is itself fully best-effort and never
+        """``prepare_for_launch`` is itself fully best-effort and never
         raises in real use -- this proves the call site also doesn't
         depend on that contract never being violated (defense in depth):
         even a callee that raises must never fail the spawn."""
@@ -536,7 +533,7 @@ class TestLocalCacheRefreshWiring:
             raise RuntimeError("boom")
 
         monkeypatch.setattr(
-            "agent_bridge.local_cache_refresh.refresh_local_cache", _boom
+            "agent_bridge.local_static_preparation.prepare_for_launch", _boom
         )
 
         db = Database(tmp_path / "s.db")
@@ -577,7 +574,7 @@ class TestLocalCacheRefreshWiring:
         )
         mock_refresh = AsyncMock()
         monkeypatch.setattr(
-            "agent_bridge.local_cache_refresh.refresh_local_cache", mock_refresh
+            "agent_bridge.local_static_preparation.prepare_for_launch", mock_refresh
         )
 
         class _SentinelStop(Exception):

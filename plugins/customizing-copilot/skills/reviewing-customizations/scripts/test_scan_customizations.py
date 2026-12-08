@@ -9,13 +9,16 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 _SCRIPT = Path(__file__).with_name("scan-customizations.py")
 _spec = importlib.util.spec_from_file_location("scan_customizations", _SCRIPT)
+assert _spec is not None and _spec.loader is not None
 scan = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = scan          # dataclasses introspection needs this
 _spec.loader.exec_module(scan)
@@ -42,8 +45,8 @@ def _skill(dir_: Path, name: str, *, triggers: list[str] | None = None,
 
 def _settings(
     repo: Path,
-    enabled: dict,
-    marketplaces: dict,
+    enabled: dict[str, Any],
+    marketplaces: dict[str, Any],
 ) -> None:
     p = repo / ".github" / "copilot" / "settings.json"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -58,11 +61,11 @@ def _marketplace(
     name: str,
     *,
     plugin_root: str | None = None,
-    entries: list[dict],
+    entries: list[dict[str, Any]],
 ) -> None:
     path = root / ".github" / "plugin" / "marketplace.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    manifest: dict = {"name": name, "plugins": entries}
+    manifest: dict[str, Any] = {"name": name, "plugins": entries}
     if plugin_root is not None:
         manifest["metadata"] = {"pluginRoot": plugin_root}
     path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -165,7 +168,7 @@ def _session_plugin(
     marketplace: str,
     name: str,
     *,
-    contributors: list[dict] | None = None,
+    contributors: list[dict[str, Any]] | None = None,
     declaration: str = "complete",
     session_start: bool = True,
     create_commands: bool = True,
@@ -246,7 +249,7 @@ def _session_plugin(
     return plugin
 
 
-def _pure_contributor(name: str = "ambient") -> dict:
+def _pure_contributor(name: str = "ambient") -> dict[str, Any]:
     return {
         "id": name,
         "pure": True,
@@ -255,7 +258,7 @@ def _pure_contributor(name: str = "ambient") -> dict:
     }
 
 
-def _isolate_user_settings(tmp_path: Path, monkeypatch) -> None:
+def _isolate_user_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(scan.Path, "home", lambda: tmp_path / "empty-home")
 
 
@@ -263,7 +266,7 @@ def _isolate_user_settings(tmp_path: Path, monkeypatch) -> None:
 # assemble_enabled_plugins
 # ---------------------------------------------------------------------------
 
-def test_assemble_directory_marketplace_is_controlled(tmp_path: Path):
+def test_assemble_directory_marketplace_is_controlled(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / ".ai" / "cap" / "skills").mkdir(parents=True)
     _skill(repo / ".ai" / "cap" / "skills", "cap")
@@ -291,7 +294,7 @@ def test_assemble_directory_marketplace_is_controlled(tmp_path: Path):
 
 def test_directory_marketplace_honors_plugin_root_and_entry_source(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     marketplace = repo / "local-marketplace"
@@ -335,7 +338,7 @@ def test_directory_marketplace_honors_plugin_root_and_entry_source(
 
 def test_directory_marketplace_resolves_under_a_distinct_local_settings_key(
     tmp_path: Path,
-):
+) -> None:
     # The CLI keys a directory marketplace by its settings entry, so a repo can
     # register a catalog published as "repo-plugins" under a local-only id.
     repo = tmp_path / "repo"
@@ -384,7 +387,7 @@ def test_directory_marketplace_rejects_escape_or_wrong_plugin_identity(
     tmp_path: Path,
     entry_source: str,
     manifest_name: str,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     marketplace = repo / "local-marketplace"
@@ -426,7 +429,7 @@ def test_directory_marketplace_rejects_escape_or_wrong_plugin_identity(
     assert sources[0].controlled is False
 
 
-def test_local_settings_can_disable_base_plugin(tmp_path: Path):
+def test_local_settings_can_disable_base_plugin(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     plugin = repo / ".ai" / "cap"
     (plugin / "skills").mkdir(parents=True)
@@ -454,8 +457,8 @@ def test_local_settings_can_disable_base_plugin(tmp_path: Path):
 
 
 def test_agent_worktrees_repo_marketplace_resolves_via_registry(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A marketplace declared via {"source": "agent-worktrees-repo", "repo":
     # "<name>"} resolves that repo's local checkout through the trusted
     # agent-worktrees registry (mocked here), then treats it exactly like a
@@ -473,13 +476,13 @@ def test_agent_worktrees_repo_marketplace_resolves_via_registry(
         entries=[{"name": "cap", "source": "cap"}],
     )
 
-    def fake_which(name):
+    def fake_which(name: str) -> str | None:
         return "/usr/bin/agent-worktrees" if name == "agent-worktrees" else None
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert argv[1:3] == ["repos", "find"]
         assert argv[3] == "other-repo-alias"
-        return scan.subprocess.CompletedProcess(
+        return subprocess.CompletedProcess(
             argv, 0, stdout=f"{other_repo}\n", stderr="",
         )
 
@@ -511,8 +514,8 @@ def test_agent_worktrees_repo_marketplace_resolves_via_registry(
 
 
 def test_agent_worktrees_repo_marketplace_prefers_explicit_command(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A caller-supplied resolved command must win over `PATH` -- the whole
     point is not selecting a different marketplace/cell's ambient install."""
     other_repo = tmp_path / "other-repo-checkout"
@@ -527,17 +530,17 @@ def test_agent_worktrees_repo_marketplace_prefers_explicit_command(
         entries=[{"name": "cap", "source": "cap"}],
     )
 
-    commands = []
+    commands: list[list[str]] = []
 
-    def fake_which(name):
+    def fake_which(name: str) -> str | None:
         if name == "agent-worktrees":
             return str(tmp_path / "wrong-cell" / "agent-worktrees")
         return None
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(argv)
         assert argv[1:3] == ["repos", "find"]
-        return scan.subprocess.CompletedProcess(
+        return subprocess.CompletedProcess(
             argv, 0, stdout=f"{other_repo}\n", stderr="",
         )
 
@@ -579,23 +582,23 @@ def test_agent_worktrees_repo_marketplace_prefers_explicit_command(
     ["no_cli", "cli_fails", "empty_output", "bad_repo_name", "not_a_directory"],
 )
 def test_agent_worktrees_repo_marketplace_unresolvable_cases(
-    tmp_path: Path, monkeypatch, break_it: str,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, break_it: str,
+) -> None:
     repo_name = "not a valid name!" if break_it == "bad_repo_name" else "some-repo"
 
-    def fake_which(name):
+    def fake_which(name: str) -> str | None:
         if break_it == "no_cli":
             return None
         return "/usr/bin/agent-worktrees" if name == "agent-worktrees" else None
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if break_it == "cli_fails":
-            return scan.subprocess.CompletedProcess(argv, 1, stdout="", stderr="not found")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="not found")
         if break_it == "empty_output":
-            return scan.subprocess.CompletedProcess(argv, 0, stdout="   \n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="   \n", stderr="")
         if break_it == "not_a_directory":
             missing = tmp_path / "does-not-exist"
-            return scan.subprocess.CompletedProcess(argv, 0, stdout=f"{missing}\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{missing}\n", stderr="")
         raise AssertionError("fake_run should not be reached for this case")
 
     monkeypatch.setattr(scan.shutil, "which", fake_which)
@@ -629,8 +632,8 @@ def test_agent_worktrees_repo_marketplace_unresolvable_cases(
 
 
 def test_agent_worktrees_repo_explicit_unhostable_ps1_raises(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An explicitly resolved .ps1 command with no PowerShell host must
     raise -- unlike the ambient-resolution failures above, it must NOT
     silently fall through to inspecting the unrelated installed-root
@@ -669,8 +672,8 @@ def test_agent_worktrees_repo_explicit_unhostable_ps1_raises(
     ["launch_error", "cli_fails", "empty_output", "not_a_directory"],
 )
 def test_agent_worktrees_repo_explicit_command_failure_raises(
-    tmp_path: Path, monkeypatch, break_it: str,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, break_it: str,
+) -> None:
     """Any failure of an *explicitly* supplied command must raise, not
     silently fall through to inspecting the unrelated installed-root
     footprint -- the same provenance-mismatch risk as the Windows .ps1
@@ -678,16 +681,16 @@ def test_agent_worktrees_repo_explicit_command_failure_raises(
     a CLI that errors, a timeout, ...)."""
     explicit = str(tmp_path / "right-cell" / "agent-worktrees")
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if break_it == "launch_error":
             raise OSError("no such file or directory")
         if break_it == "cli_fails":
-            return scan.subprocess.CompletedProcess(argv, 1, stdout="", stderr="boom")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="boom")
         if break_it == "empty_output":
-            return scan.subprocess.CompletedProcess(argv, 0, stdout="   \n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="   \n", stderr="")
         if break_it == "not_a_directory":
             missing = tmp_path / "does-not-exist"
-            return scan.subprocess.CompletedProcess(argv, 0, stdout=f"{missing}\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{missing}\n", stderr="")
         raise AssertionError("unreachable")
 
     monkeypatch.setattr(scan.subprocess, "run", fake_run)
@@ -717,8 +720,8 @@ def test_agent_worktrees_repo_explicit_command_failure_raises(
 
 
 def test_agent_worktrees_repo_blank_explicit_command_raises(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An explicitly supplied but blank command (e.g. `--agent-worktrees-path
     ""`) must raise, not silently fall back to `shutil.which` -- `bool("")`
     is `False`, so a naive truthiness check would wrongly treat this as
@@ -752,8 +755,8 @@ def test_agent_worktrees_repo_blank_explicit_command_raises(
 
 
 def test_main_forwards_agent_worktrees_path_with_from_settings(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """`--agent-worktrees-path` must reach the real scanner CLI boundary
     (main()), not just the assembler function called directly -- a future
     change could parse the flag yet drop it before the actual call."""
@@ -769,16 +772,16 @@ def test_main_forwards_agent_worktrees_path_with_from_settings(
         entries=[{"name": "cap", "source": "cap"}],
     )
 
-    commands = []
+    commands: list[list[str]] = []
 
-    def fake_which(name):
+    def fake_which(name: str) -> str | None:
         if name == "agent-worktrees":
             return str(tmp_path / "wrong-cell" / "agent-worktrees")
         return None
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(argv)
-        return scan.subprocess.CompletedProcess(
+        return subprocess.CompletedProcess(
             argv, 0, stdout=f"{other_repo}\n", stderr="",
         )
 
@@ -816,7 +819,7 @@ def test_main_forwards_agent_worktrees_path_with_from_settings(
     assert all(c[0] == resolved for c in commands), commands
 
 
-def test_assemble_github_marketplace_is_external_with_source(tmp_path: Path):
+def test_assemble_github_marketplace_is_external_with_source(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     installed = tmp_path / "installed"
@@ -832,7 +835,7 @@ def test_assemble_github_marketplace_is_external_with_source(tmp_path: Path):
     assert srcs[0].version == "1.2.3"
 
 
-def test_assemble_source_falls_back_to_plugin_manifest(tmp_path: Path):
+def test_assemble_source_falls_back_to_plugin_manifest(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     installed = tmp_path / "installed"
@@ -845,7 +848,7 @@ def test_assemble_source_falls_back_to_plugin_manifest(tmp_path: Path):
     assert len(srcs) == 1 and srcs[0].source == "https://github.com/o/r"
 
 
-def test_assemble_skips_disabled_and_missing_footprint(tmp_path: Path):
+def test_assemble_skips_disabled_and_missing_footprint(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     installed = tmp_path / "installed"
@@ -859,7 +862,7 @@ def test_assemble_skips_disabled_and_missing_footprint(tmp_path: Path):
     assert [s.payload_root.is_dir() for s in srcs] == [False, True]
 
 
-def test_assemble_includes_hook_only_plugin(tmp_path: Path):
+def test_assemble_includes_hook_only_plugin(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     installed = tmp_path / "installed"
@@ -879,7 +882,7 @@ def test_assemble_includes_hook_only_plugin(tmp_path: Path):
 
 def test_raw_plugin_discovery_includes_agent_and_hook_only_plugins(
     tmp_path: Path,
-):
+) -> None:
     installed = tmp_path / "installed"
     agent_only = installed / "mkt" / "agent-only"
     _agent(agent_only / "agents", "worker", desc="Worker.")
@@ -903,11 +906,11 @@ def test_raw_plugin_discovery_includes_agent_and_hook_only_plugins(
 # collision annotation for external plugins
 # ---------------------------------------------------------------------------
 
-def _run_with_sources(repo: Path, sources: list) -> scan.Report:
+def _run_with_sources(repo: Path, sources: list[Any]) -> Any:
     return scan.run(repo, sources)
 
 
-def test_local_vs_external_collision_is_annotated(tmp_path: Path):
+def test_local_vs_external_collision_is_annotated(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / ".github" / "skills").mkdir(parents=True)
     _skill(repo / ".github" / "skills", "mine", triggers=["shared phrase"])
@@ -927,7 +930,7 @@ def test_local_vs_external_collision_is_annotated(tmp_path: Path):
     assert "contributing-to-copilot-extensions" in m  # the bridge pointer
 
 
-def test_suite_source_skill_supersedes_installed_copy(tmp_path: Path):
+def test_suite_source_skill_supersedes_installed_copy(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     suite_skills = repo / "plugins" / "suite-skill" / "skills"
     _skill(suite_skills, "worker", triggers=["shared phrase"])
@@ -949,7 +952,7 @@ def test_suite_source_skill_supersedes_installed_copy(tmp_path: Path):
     )
 
 
-def test_controlled_plugin_gets_full_checks(tmp_path: Path):
+def test_controlled_plugin_gets_full_checks(tmp_path: Path) -> None:
     """An in-repo (controlled) plugin is checked like an owned skill -- a
     name/folder mismatch is a BLOCKING finding, not reference-only silence."""
     repo = tmp_path / "repo"
@@ -964,7 +967,7 @@ def test_controlled_plugin_gets_full_checks(tmp_path: Path):
                for f in report.findings)
 
 
-def test_external_plugin_is_reference_only(tmp_path: Path):
+def test_external_plugin_is_reference_only(tmp_path: Path) -> None:
     """An external plugin's own frontmatter problems are NOT flagged (we don't
     own it) -- only its triggers participate in collision detection."""
     repo = tmp_path / "repo"
@@ -983,7 +986,7 @@ def test_external_plugin_is_reference_only(tmp_path: Path):
 
 def test_controlled_plugin_agents_get_frontmatter_and_recursion_checks(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = repo / ".ai" / "cap"
@@ -1012,7 +1015,7 @@ def test_controlled_plugin_agents_get_frontmatter_and_recursion_checks(
 
 def test_controlled_plugin_without_agents_manifest_declaration_is_blocking(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = repo / ".ai" / "cap"
@@ -1044,7 +1047,7 @@ def test_controlled_plugin_without_agents_manifest_declaration_is_blocking(
 
 def test_external_plugin_without_agents_manifest_declaration_is_warning(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = tmp_path / "installed" / "mkt" / "external"
@@ -1072,7 +1075,7 @@ def test_external_plugin_without_agents_manifest_declaration_is_warning(
     assert "cannot edit its installed payload" in finding.message
 
 
-def test_plugin_with_truthy_agents_manifest_declaration_passes(tmp_path: Path):
+def test_plugin_with_truthy_agents_manifest_declaration_passes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = repo / ".ai" / "cap"
@@ -1101,7 +1104,7 @@ def test_plugin_with_truthy_agents_manifest_declaration_passes(tmp_path: Path):
 
 def test_agent_manifest_declaration_check_covers_frontmatter_less_agents(
     tmp_path: Path,
-):
+) -> None:
     """Regression: the manifest-declaration check must fire even for a plugin
     whose only agent file has no YAML frontmatter -- that file's per-file
     loop `continue`s immediately after the (separate) frontmatter check, so
@@ -1128,7 +1131,7 @@ def test_agent_manifest_declaration_check_covers_frontmatter_less_agents(
     )
 
 
-def test_task_capable_project_agent_requires_self_guard(tmp_path: Path):
+def test_task_capable_project_agent_requires_self_guard(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1144,7 +1147,7 @@ def test_task_capable_project_agent_requires_self_guard(tmp_path: Path):
     assert "`worker` agent" in finding.message
 
 
-def test_explicit_owned_agent_root_adds_blocking_agent_checks(tmp_path: Path):
+def test_explicit_owned_agent_root_adds_blocking_agent_checks(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / "services" / "document-intake-bureau" / "agents"
     agents.mkdir(parents=True)
@@ -1170,7 +1173,7 @@ def test_explicit_owned_agent_root_adds_blocking_agent_checks(tmp_path: Path):
     assert finding.path == str(agent.resolve())
 
 
-def test_owned_agent_root_is_shallow_and_agent_only(tmp_path: Path):
+def test_owned_agent_root_is_shallow_and_agent_only(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / "services" / "example" / "agents"
     nested = agents / "nested"
@@ -1199,8 +1202,8 @@ def test_owned_agent_root_is_shallow_and_agent_only(tmp_path: Path):
 
 def test_owned_agent_root_rejects_traversal(
     tmp_path: Path,
-    capsys,
-):
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -1212,7 +1215,7 @@ def test_owned_agent_root_rejects_traversal(
     assert "--owned-agent-root" in capsys.readouterr().err
 
 
-def test_owned_agent_root_reports_missing_directory(tmp_path: Path, capsys):
+def test_owned_agent_root_reports_missing_directory(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -1224,7 +1227,7 @@ def test_owned_agent_root_reports_missing_directory(tmp_path: Path, capsys):
     assert "does not exist" in capsys.readouterr().err
 
 
-def test_owned_agent_root_rejects_absolute_path(tmp_path: Path, capsys):
+def test_owned_agent_root_rejects_absolute_path(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     repo = tmp_path / "repo"
     outside = tmp_path / "outside"
     repo.mkdir()
@@ -1238,7 +1241,7 @@ def test_owned_agent_root_rejects_absolute_path(tmp_path: Path, capsys):
     assert "repository-relative" in capsys.readouterr().err
 
 
-def test_owned_agent_root_rejects_symlink_escape(tmp_path: Path, capsys):
+def test_owned_agent_root_rejects_symlink_escape(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     repo = tmp_path / "repo"
     outside = tmp_path / "outside"
     repo.mkdir()
@@ -1257,7 +1260,7 @@ def test_owned_agent_root_rejects_symlink_escape(tmp_path: Path, capsys):
     assert "must not be a symlink" in capsys.readouterr().err
 
 
-def test_task_disabled_agent_is_exempt_from_self_guard(tmp_path: Path):
+def test_task_disabled_agent_is_exempt_from_self_guard(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1277,7 +1280,7 @@ def test_task_disabled_agent_is_exempt_from_self_guard(tmp_path: Path):
     assert not any(f.check == "anti-recursion" for f in report.findings)
 
 
-def test_scoped_wildcard_does_not_grant_task(tmp_path: Path):
+def test_scoped_wildcard_does_not_grant_task(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1295,7 +1298,7 @@ def test_scoped_wildcard_does_not_grant_task(tmp_path: Path):
     assert not any(f.check == "anti-recursion" for f in report.findings)
 
 
-def test_nested_mcp_tools_do_not_imply_task_is_disabled(tmp_path: Path):
+def test_nested_mcp_tools_do_not_imply_task_is_disabled(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1316,7 +1319,7 @@ def test_nested_mcp_tools_do_not_imply_task_is_disabled(tmp_path: Path):
     assert any(f.check == "anti-recursion" for f in report.findings)
 
 
-def test_coordinator_can_delegate_other_types_with_self_guard(tmp_path: Path):
+def test_coordinator_can_delegate_other_types_with_self_guard(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1332,7 +1335,7 @@ def test_coordinator_can_delegate_other_types_with_self_guard(tmp_path: Path):
     assert not any(f.check == "anti-recursion" for f in report.findings)
 
 
-def test_claude_project_agents_receive_equivalent_checks(tmp_path: Path):
+def test_claude_project_agents_receive_equivalent_checks(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".claude" / "agents"
     agents.mkdir(parents=True)
@@ -1351,7 +1354,7 @@ def test_claude_project_agents_receive_equivalent_checks(tmp_path: Path):
     )
 
 
-def test_suite_plugin_agent_is_blocking_from_editable_source(tmp_path: Path):
+def test_suite_plugin_agent_is_blocking_from_editable_source(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / "plugins" / "suite-agent" / "agents"
     agents.mkdir(parents=True)
@@ -1366,7 +1369,7 @@ def test_suite_plugin_agent_is_blocking_from_editable_source(tmp_path: Path):
     assert finding.severity == scan.BLOCKING
 
 
-def test_suite_source_agent_supersedes_installed_copy(tmp_path: Path):
+def test_suite_source_agent_supersedes_installed_copy(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / "plugins" / "suite-agent" / "agents"
     agents.mkdir(parents=True)
@@ -1398,7 +1401,7 @@ def test_suite_source_agent_supersedes_installed_copy(tmp_path: Path):
     assert not findings[0].path.startswith("<plugin:")
 
 
-def test_agent_mcp_agent_requires_materialized_fallback(tmp_path: Path):
+def test_agent_mcp_agent_requires_materialized_fallback(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1420,7 +1423,7 @@ def test_agent_mcp_agent_requires_materialized_fallback(tmp_path: Path):
     assert any(f.check == "mcp-fallback" for f in report.findings)
 
 
-def test_agent_mcp_agent_with_fallback_passes(tmp_path: Path):
+def test_agent_mcp_agent_with_fallback_passes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1444,7 +1447,7 @@ def test_agent_mcp_agent_with_fallback_passes(tmp_path: Path):
     )
 
 
-def test_agent_mcp_agent_rejects_negated_fallback(tmp_path: Path):
+def test_agent_mcp_agent_rejects_negated_fallback(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1466,7 +1469,7 @@ def test_agent_mcp_agent_rejects_negated_fallback(tmp_path: Path):
     assert any(f.check == "mcp-fallback" for f in report.findings)
 
 
-def test_agent_mcp_agent_rejects_conditional_auth_opt_out(tmp_path: Path):
+def test_agent_mcp_agent_rejects_conditional_auth_opt_out(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1491,7 +1494,7 @@ def test_agent_mcp_agent_rejects_conditional_auth_opt_out(tmp_path: Path):
     assert not any(f.check == "mcp-fallback" for f in report.findings)
 
 
-def test_agent_mcp_agent_accepts_scoped_auth_warning(tmp_path: Path):
+def test_agent_mcp_agent_accepts_scoped_auth_warning(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1514,7 +1517,7 @@ def test_agent_mcp_agent_accepts_scoped_auth_warning(tmp_path: Path):
     assert not any(f.check == "mcp-fallback" for f in report.findings)
 
 
-def test_fallback_parser_rejects_common_negations():
+def test_fallback_parser_rejects_common_negations() -> None:
     for phrase in (
         "You must not use the materialized fleet.",
         "You should not use the materialized fleet.",
@@ -1526,7 +1529,7 @@ def test_fallback_parser_rejects_common_negations():
         assert not scan.has_mcp_fallback(phrase)
 
 
-def test_has_disabled_mcp_fallback_marker_detects_the_obsolete_phrasing():
+def test_has_disabled_mcp_fallback_marker_detects_the_obsolete_phrasing() -> None:
     assert scan.has_disabled_mcp_fallback_marker(
         "Materialized CLI fallback: disabled by the authorization gate."
     )
@@ -1541,7 +1544,7 @@ def test_has_disabled_mcp_fallback_marker_detects_the_obsolete_phrasing():
 
 def test_agent_mcp_agent_with_fallback_but_no_shell_tool_is_flagged(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1564,7 +1567,7 @@ def test_agent_mcp_agent_with_fallback_but_no_shell_tool_is_flagged(
     assert any(f.check == "mcp-fallback-needs-shell-tool" for f in report.findings)
 
 
-def test_agent_mcp_agent_with_fallback_and_execute_tool_passes(tmp_path: Path):
+def test_agent_mcp_agent_with_fallback_and_execute_tool_passes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1591,7 +1594,7 @@ def test_agent_mcp_agent_with_fallback_and_execute_tool_passes(tmp_path: Path):
 
 def test_agent_mcp_agent_with_unrestricted_tools_never_needs_shell_flag(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1617,7 +1620,7 @@ def test_agent_mcp_agent_with_unrestricted_tools_never_needs_shell_flag(
 
 
 @pytest.mark.guard
-def test_mcp_server_narrow_tool_list_is_flagged(tmp_path: Path):
+def test_mcp_server_narrow_tool_list_is_flagged(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1648,7 +1651,7 @@ def test_mcp_server_narrow_tool_list_is_flagged(tmp_path: Path):
 
 
 @pytest.mark.guard
-def test_mcp_server_wildcard_tool_list_passes(tmp_path: Path):
+def test_mcp_server_wildcard_tool_list_passes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1678,7 +1681,7 @@ def test_mcp_server_wildcard_tool_list_passes(tmp_path: Path):
 
 
 @pytest.mark.guard
-def test_mcp_server_block_sequence_tool_list_is_flagged(tmp_path: Path):
+def test_mcp_server_block_sequence_tool_list_is_flagged(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -1708,7 +1711,7 @@ def test_mcp_server_block_sequence_tool_list_is_flagged(tmp_path: Path):
 
 
 @pytest.mark.guard
-def test_mcp_server_block_sequence_with_leading_comment_is_flagged(tmp_path: Path):
+def test_mcp_server_block_sequence_with_leading_comment_is_flagged(tmp_path: Path) -> None:
     # A comment line before (or between) the sequence items must not cause
     # the parser to flush the pending list early and lose the items that
     # follow it.
@@ -1742,7 +1745,7 @@ def test_mcp_server_block_sequence_with_leading_comment_is_flagged(tmp_path: Pat
 
 
 @pytest.mark.guard
-def test_mcp_server_empty_tool_list_is_flagged(tmp_path: Path):
+def test_mcp_server_empty_tool_list_is_flagged(tmp_path: Path) -> None:
     # An explicit empty allow-list grants zero tools -- strictly narrower
     # than ["*"], so it must be flagged too, not treated as "nothing to see."
     repo = tmp_path / "repo"
@@ -1772,7 +1775,7 @@ def test_mcp_server_empty_tool_list_is_flagged(tmp_path: Path):
 @pytest.mark.guard
 def test_mcp_server_block_sequence_with_comment_on_opener_line_is_consumed(
     tmp_path: Path,
-):
+) -> None:
     # A comment on the `tools:` opener line itself (not a leading comment
     # inside the sequence) must not be mistaken for an inline comment-only
     # value -- the real items that follow must still be consumed, and a
@@ -1804,7 +1807,7 @@ def test_mcp_server_block_sequence_with_comment_on_opener_line_is_consumed(
 
 
 @pytest.mark.guard
-def test_mcp_server_narrow_tool_list_with_reasoned_marker_is_suppressed(tmp_path: Path):
+def test_mcp_server_narrow_tool_list_with_reasoned_marker_is_suppressed(tmp_path: Path) -> None:
     # The documented escape hatch: a narrowed list with a trailing reasoned
     # `# mcp-tools-allowlist: allow <reason>` comment is not flagged.
     repo = tmp_path / "repo"
@@ -1833,7 +1836,7 @@ def test_mcp_server_narrow_tool_list_with_reasoned_marker_is_suppressed(tmp_path
 
 
 @pytest.mark.guard
-def test_mcp_server_narrow_tool_list_with_bare_marker_still_flags(tmp_path: Path):
+def test_mcp_server_narrow_tool_list_with_bare_marker_still_flags(tmp_path: Path) -> None:
     # A marker with no stated reason does not count -- same contract as
     # check-headless-launch.py's own escape-hatch comment.
     repo = tmp_path / "repo"
@@ -1860,7 +1863,7 @@ def test_mcp_server_narrow_tool_list_with_bare_marker_still_flags(tmp_path: Path
 
 
 @pytest.mark.guard
-def test_mcp_server_tools_entries_parsed_despite_trailing_comments(tmp_path: Path):
+def test_mcp_server_tools_entries_parsed_despite_trailing_comments(tmp_path: Path) -> None:
     # A trailing YAML comment on either the `mcp-servers:` opener or a
     # server-name line must not prevent the parser from entering that block
     # at all -- every narrowed list beneath it would otherwise silently
@@ -1891,7 +1894,7 @@ def test_mcp_server_tools_entries_parsed_despite_trailing_comments(tmp_path: Pat
 
 
 @pytest.mark.guard
-def test_mcp_server_quoted_name_is_recognized(tmp_path: Path):
+def test_mcp_server_quoted_name_is_recognized(tmp_path: Path) -> None:
     # A quoted YAML mapping key (`"svc-a":` or `'svc-a':`) is a valid server
     # name, but the server-entry regex previously accepted only bare names --
     # a quoted key meant `mcp_server_tool_entries()` returned no entry at
@@ -1924,7 +1927,7 @@ def test_mcp_server_quoted_name_is_recognized(tmp_path: Path):
 @pytest.mark.guard
 def test_mcp_server_deeply_indented_comment_does_not_corrupt_field_indent(
     tmp_path: Path,
-):
+) -> None:
     # A standalone full-line comment indented deeper than the server's real
     # fields must not be mistaken for establishing `field_indent` -- that
     # would make the real `tools:` line (at the server's actual field
@@ -1957,7 +1960,7 @@ def test_mcp_server_deeply_indented_comment_does_not_corrupt_field_indent(
 
 
 @pytest.mark.guard
-def test_mcp_server_nested_env_key_is_not_mistaken_for_tools(tmp_path: Path):
+def test_mcp_server_nested_env_key_is_not_mistaken_for_tools(tmp_path: Path) -> None:
     # A same-named key nested one level deeper than the server's own direct
     # fields (e.g. inside an `env:` mapping) must never be mistaken for the
     # server's own `tools:` field.
@@ -1988,7 +1991,7 @@ def test_mcp_server_nested_env_key_is_not_mistaken_for_tools(tmp_path: Path):
     )
 
 
-def test_external_plugin_agent_guard_is_origin_version_advisory(tmp_path: Path):
+def test_external_plugin_agent_guard_is_origin_version_advisory(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = tmp_path / "installed" / "mkt" / "external"
@@ -2018,7 +2021,7 @@ def test_external_plugin_agent_guard_is_origin_version_advisory(tmp_path: Path):
     assert "cannot edit its installed payload" in finding.message
 
 
-def test_external_plugin_agent_mcp_checks_are_advisory(tmp_path: Path):
+def test_external_plugin_agent_mcp_checks_are_advisory(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = tmp_path / "installed" / "mkt" / "external"
@@ -2092,7 +2095,7 @@ def _mcp_plugin(
 
 def test_controlled_mcp_plugin_requires_recovery_skill_and_dependencies(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = repo / ".ai" / "service"
@@ -2124,7 +2127,7 @@ def test_controlled_mcp_plugin_requires_recovery_skill_and_dependencies(
     assert all(finding.severity == scan.BLOCKING for finding in findings.values())
 
 
-def test_controlled_mcp_plugin_with_recovery_contract_passes(tmp_path: Path):
+def test_controlled_mcp_plugin_with_recovery_contract_passes(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = repo / ".ai" / "service"
@@ -2150,7 +2153,7 @@ def test_controlled_mcp_plugin_with_recovery_contract_passes(tmp_path: Path):
     )
 
 
-def test_external_mcp_plugin_recovery_findings_are_advisory(tmp_path: Path):
+def test_external_mcp_plugin_recovery_findings_are_advisory(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = tmp_path / "installed" / "mkt" / "service"
@@ -2190,7 +2193,7 @@ def test_external_mcp_plugin_recovery_findings_are_advisory(tmp_path: Path):
 
 def test_loose_project_mcp_agent_has_no_plugin_recovery_requirement(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     agents = repo / ".github" / "agents"
     agents.mkdir(parents=True)
@@ -2218,7 +2221,7 @@ def test_loose_project_mcp_agent_has_no_plugin_recovery_requirement(
     )
 
 
-def test_suite_mcp_plugin_layout_gets_recovery_checks(tmp_path: Path):
+def test_suite_mcp_plugin_layout_gets_recovery_checks(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     plugin = repo / "plugins" / "service"
     _mcp_plugin(
@@ -2243,7 +2246,7 @@ def test_suite_mcp_plugin_layout_gets_recovery_checks(tmp_path: Path):
     ]
 
 
-def test_mcp_recovery_check_is_deduplicated_per_plugin(tmp_path: Path):
+def test_mcp_recovery_check_is_deduplicated_per_plugin(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     plugin = repo / ".ai" / "service"
     _mcp_plugin(
@@ -2274,7 +2277,7 @@ def test_mcp_recovery_check_is_deduplicated_per_plugin(tmp_path: Path):
 
 def test_non_troubleshooting_mcp_skill_does_not_satisfy_recovery(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     plugin = repo / ".ai" / "service"
     _mcp_plugin(
@@ -2302,7 +2305,7 @@ def test_non_troubleshooting_mcp_skill_does_not_satisfy_recovery(
     )
 
 
-def test_readme_dependency_heading_requires_real_content(tmp_path: Path):
+def test_readme_dependency_heading_requires_real_content(tmp_path: Path) -> None:
     plugin = tmp_path / "plugin"
     plugin.mkdir()
     (plugin / "README.md").write_text(
@@ -2316,7 +2319,7 @@ def test_readme_dependency_heading_requires_real_content(tmp_path: Path):
     assert not scan.readme_documents_dependencies(plugin)
 
 
-def test_readme_dependency_heading_counts_nested_subsections(tmp_path: Path):
+def test_readme_dependency_heading_counts_nested_subsections(tmp_path: Path) -> None:
     plugin = tmp_path / "plugin"
     plugin.mkdir()
     (plugin / "README.md").write_text(
@@ -2333,7 +2336,7 @@ def test_readme_dependency_heading_counts_nested_subsections(tmp_path: Path):
 
 def test_generic_setup_bridge_skill_does_not_satisfy_mcp_recovery(
     tmp_path: Path,
-):
+) -> None:
     plugin = tmp_path / "plugin"
     _skill(
         plugin / "skills",
@@ -2345,7 +2348,7 @@ def test_generic_setup_bridge_skill_does_not_satisfy_mcp_recovery(
     assert not scan.has_mcp_troubleshooting_skill(plugin)
 
 
-def test_non_mcp_plugin_agent_has_no_recovery_requirement(tmp_path: Path):
+def test_non_mcp_plugin_agent_has_no_recovery_requirement(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / "plugins" / "service" / "agents"
     agents.mkdir(parents=True)
@@ -2366,7 +2369,7 @@ def test_non_mcp_plugin_agent_has_no_recovery_requirement(tmp_path: Path):
     )
 
 
-def test_controlled_plugin_text_files_get_secret_checks(tmp_path: Path):
+def test_controlled_plugin_text_files_get_secret_checks(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = repo / "local-plugins" / "cap"
@@ -2388,7 +2391,7 @@ def test_controlled_plugin_text_files_get_secret_checks(tmp_path: Path):
     assert secret not in findings[0].message
 
 
-def test_manifest_declared_hook_path_is_inventoried(tmp_path: Path):
+def test_manifest_declared_hook_path_is_inventoried(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = tmp_path / "plugin"
@@ -2419,7 +2422,7 @@ def test_manifest_declared_hook_path_is_inventoried(tmp_path: Path):
     )
 
 
-def test_native_manifest_hook_path_wins_over_claude_fallback(tmp_path: Path):
+def test_native_manifest_hook_path_wins_over_claude_fallback(tmp_path: Path) -> None:
     plugin = tmp_path / "plugin"
     native_hook = plugin / "hooks" / "native.json"
     fallback_hook = plugin / "hooks" / "fallback.json"
@@ -2440,7 +2443,7 @@ def test_native_manifest_hook_path_wins_over_claude_fallback(tmp_path: Path):
     assert scan._plugin_hook_files(plugin) == {native_hook}
 
 
-def test_manifest_hook_path_cannot_escape_plugin(tmp_path: Path):
+def test_manifest_hook_path_cannot_escape_plugin(tmp_path: Path) -> None:
     plugin = tmp_path / "plugin"
     plugin.mkdir()
     outside = tmp_path / "outside.json"
@@ -2453,7 +2456,7 @@ def test_manifest_hook_path_cannot_escape_plugin(tmp_path: Path):
     assert scan._plugin_hook_files(plugin) == set()
 
 
-def test_purely_local_collision_has_no_external_annotation(tmp_path: Path):
+def test_purely_local_collision_has_no_external_annotation(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     (repo / ".github" / "skills").mkdir(parents=True)
     _skill(repo / ".github" / "skills", "a", triggers=["dup"])
@@ -2469,8 +2472,8 @@ def test_purely_local_collision_has_no_external_annotation(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 def test_same_named_external_plugin_does_not_use_editable_suite_source(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2505,8 +2508,8 @@ def test_same_named_external_plugin_does_not_use_editable_suite_source(
 
 
 def test_suite_identity_uses_editable_plugin_source(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2532,8 +2535,8 @@ def test_suite_identity_uses_editable_plugin_source(
 
 
 def test_session_context_accepts_output_free_stack(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2565,7 +2568,7 @@ def test_session_context_accepts_output_free_stack(
 
 def test_named_bootstrap_check_with_json_only_stdout_is_output_free(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = _session_plugin(
@@ -2612,7 +2615,7 @@ def test_named_bootstrap_check_with_json_only_stdout_is_output_free(
         "kwargs-destination", "attribute-print", "imported-print-alias",
         "builtins-star-import", "attribute-alias", "getattr-alias", "subscript-alias",
         "unparseable", "null-byte"])
-def test_python_hook_stderr_diagnostics_stay_output_free(tmp_path: Path, line, output_free):
+def test_python_hook_stderr_diagnostics_stay_output_free(tmp_path: Path, line: str, output_free: bool) -> None:
     # stderr never reaches model context; a stdout print may.
     script = tmp_path / "hook.py"
     script.write_text(f"import sys\n{line}\n", encoding="utf-8")
@@ -2621,7 +2624,7 @@ def test_python_hook_stderr_diagnostics_stay_output_free(tmp_path: Path, line, o
 
 def test_session_context_accepts_standard_writer_without_declaration(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = _session_plugin(
@@ -2658,7 +2661,7 @@ def test_session_context_accepts_standard_writer_without_declaration(
 
 def test_named_bootstrap_check_with_stdout_text_is_rejected(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     plugin = _session_plugin(
@@ -2694,7 +2697,7 @@ def test_named_bootstrap_check_with_stdout_text_is_rejected(
 
 def test_suppressed_maintenance_invocation_alongside_standard_writer_is_output_free(
     tmp_path: Path,
-):
+) -> None:
     """A second sessionStart entry that fires an arbitrary fire-and-forget
     maintenance script (e.g. an idempotent installer 'ensure' re-run) is
     output-free when every stream from that invocation is redirected to null
@@ -2744,7 +2747,7 @@ def test_suppressed_maintenance_invocation_alongside_standard_writer_is_output_f
 
 def test_suppressed_maintenance_invocation_without_guaranteed_tail_is_rejected(
     tmp_path: Path,
-):
+) -> None:
     """The suppressed-invocation acceptance path requires the command to
     unconditionally end with the canonical empty-JSON literal -- redirecting
     output alone is not sufficient, since a command that could still emit
@@ -2778,8 +2781,8 @@ def test_suppressed_maintenance_invocation_without_guaranteed_tail_is_rejected(
 
 
 def test_session_context_accepts_one_declared_output(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2821,9 +2824,9 @@ def test_session_context_accepts_one_declared_output(
 @pytest.mark.parametrize("declaration", ["missing", "incomplete"])
 def test_structurally_proven_hook_without_complete_declaration_is_output_free(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     declaration: str,
-):
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2847,8 +2850,8 @@ def test_structurally_proven_hook_without_complete_declaration_is_output_free(
 
 
 def test_invalid_output_declaration_does_not_claim_output_free(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2873,8 +2876,8 @@ def test_invalid_output_declaration_does_not_claim_output_free(
 
 
 def test_unknown_external_plugin_output_is_warning_only(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2902,8 +2905,8 @@ def test_unknown_external_plugin_output_is_warning_only(
 
 
 def test_unknown_external_plus_output_fails_closed(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2942,8 +2945,8 @@ def test_unknown_external_plus_output_fails_closed(
 
 
 def test_multiple_possible_outputs_block(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _isolate_user_settings(tmp_path, monkeypatch)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2976,7 +2979,7 @@ def test_multiple_possible_outputs_block(
     )
 
 
-def test_python_output_free_contract_distinguishes_stderr_diagnostics(tmp_path):
+def test_python_output_free_contract_distinguishes_stderr_diagnostics(tmp_path: Path) -> None:
     script = tmp_path / "hook_client.py"
     for statement, expected in (
         ('print("diagnostic", file=sys.stderr)', True),
@@ -3002,8 +3005,8 @@ def test_python_output_free_contract_distinguishes_stderr_diagnostics(tmp_path):
     "failure", [None, "stdout", "uncaptured-selector", "missing-legacy", "legacy-stdout", "different-delegate"],
 )
 def test_native_bootstrap_admission_preserves_verified_output_free_contract(
-    tmp_path, suffix, failure,
-):
+    tmp_path: Path, suffix: str, failure: str | None,
+) -> None:
     repo = tmp_path / "repo"
     plugin = _session_plugin(repo, "plugins", "native-admission")
     bodies = {
@@ -3077,7 +3080,7 @@ if ($mode -cne 'cell') { throw 'Native installation admission returned an unknow
     )
 
 
-def test_suite_session_start_stack_is_output_free_without_authority():
+def test_suite_session_start_stack_is_output_free_without_authority() -> None:
     root = Path(__file__).resolve().parents[5]
     sources = []
     for plugin in sorted((root / "plugins").iterdir()):
@@ -3114,8 +3117,8 @@ def _agent(dir_: Path, name: str, *, desc: str) -> None:
 
 
 def test_context_budget_counts_static_custom_and_metadata(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "AGENTS.md").write_bytes(b"repo guidance\r\n")
@@ -3213,7 +3216,7 @@ def test_context_budget_counts_static_custom_and_metadata(
     }
 
 
-def test_metadata_inventory_covers_supported_repo_surfaces(tmp_path: Path):
+def test_metadata_inventory_covers_supported_repo_surfaces(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _skill(repo / ".claude" / "skills", "claude-skill")
@@ -3246,7 +3249,7 @@ def test_metadata_inventory_covers_supported_repo_surfaces(tmp_path: Path):
     )
 
 
-def test_owned_agent_root_joins_context_budget_metadata(tmp_path: Path):
+def test_owned_agent_root_joins_context_budget_metadata(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     agents = repo / "services" / "document-intake-bureau" / "agents"
     docs = repo / "services" / "document-intake-bureau" / "docs"
@@ -3283,7 +3286,7 @@ def test_owned_agent_root_joins_context_budget_metadata(tmp_path: Path):
 
 def test_default_budget_does_not_add_unenabled_repo_plugin_agents(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _agent(
@@ -3302,8 +3305,8 @@ def test_default_budget_does_not_add_unenabled_repo_plugin_agents(
 
 
 def test_custom_instruction_dirs_accept_comma_separator(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     first = tmp_path / "first"
@@ -3329,7 +3332,7 @@ def test_custom_instruction_dirs_accept_comma_separator(
     ]
 
 
-def test_repo_instruction_walk_prunes_excluded_trees(tmp_path: Path):
+def test_repo_instruction_walk_prunes_excluded_trees(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     nested = repo / "src"
@@ -3345,8 +3348,8 @@ def test_repo_instruction_walk_prunes_excluded_trees(tmp_path: Path):
 
 
 def test_context_budget_splits_hooks_without_executing(
-    tmp_path: Path, capsys,
-):
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -3448,7 +3451,7 @@ def test_context_budget_splits_hooks_without_executing(
     assert "payload size unknown (not additionalContext)" in output
 
 
-def _write_session_file_hook(marker_dir_name: str) -> dict:
+def _write_session_file_hook(marker_dir_name: str) -> dict[str, Any]:
     """A sessionStart command hook that writes a session-scoped file.
 
     Mirrors the real facility write_session_guidance.py contract: it derives
@@ -3473,7 +3476,7 @@ def _write_session_file_hook(marker_dir_name: str) -> dict:
     return {"type": "command", "bash": bash, "powershell": powershell}
 
 
-def test_capture_dynamic_disabled_by_default(tmp_path: Path):
+def test_capture_dynamic_disabled_by_default(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -3498,7 +3501,7 @@ def test_capture_dynamic_disabled_by_default(tmp_path: Path):
     assert not (home / ".copilot" / "session-state").exists()
 
 
-def test_capture_dynamic_sandboxes_and_measures_session_files(tmp_path: Path):
+def test_capture_dynamic_sandboxes_and_measures_session_files(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -3529,7 +3532,7 @@ def test_capture_dynamic_sandboxes_and_measures_session_files(tmp_path: Path):
     assert not (home / ".copilot" / "session-state").exists()
 
 
-def test_capture_dynamic_reports_hook_failures_without_raising(tmp_path: Path):
+def test_capture_dynamic_reports_hook_failures_without_raising(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -3558,7 +3561,7 @@ def test_capture_dynamic_reports_hook_failures_without_raising(tmp_path: Path):
     assert "exit code" in dynamic["errors"][0]["detail"]
 
 
-def test_capture_dynamic_skips_repo_and_user_hooks(tmp_path: Path):
+def test_capture_dynamic_skips_repo_and_user_hooks(tmp_path: Path) -> None:
     """Only plugin-owned sessionStart hooks run; repo/user ones never do."""
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -3581,7 +3584,7 @@ def test_capture_dynamic_skips_repo_and_user_hooks(tmp_path: Path):
     assert dynamic["errors"] == []
 
 
-def test_json_context_budget_shape(tmp_path: Path, capsys, monkeypatch):
+def test_json_context_budget_shape(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "AGENTS.md").write_text("abcde", encoding="utf-8")
@@ -3592,7 +3595,6 @@ def test_json_context_budget_shape(tmp_path: Path, capsys, monkeypatch):
     output = capsys.readouterr().out
     payload = json.loads(output)
     assert set(payload["context_budget"]) == {
-        "instruction_delivery",
         "token_estimate",
         "static_instruction_payloads",
         "metadata_upper_bounds",
@@ -3617,8 +3619,8 @@ def test_json_context_budget_shape(tmp_path: Path, capsys, monkeypatch):
 
 
 def test_json_from_settings_includes_identity_role_inventory(
-    tmp_path: Path, capsys, monkeypatch,
-):
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -3659,8 +3661,8 @@ def test_json_from_settings_includes_identity_role_inventory(
 
 
 def test_from_settings_ignores_untrusted_repository_settings(
-    tmp_path: Path, capsys, monkeypatch,
-):
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -3686,8 +3688,8 @@ def test_from_settings_ignores_untrusted_repository_settings(
 
 
 def test_from_settings_reports_disabled_installed_mcp_bridge_collision(
-    tmp_path: Path, capsys, monkeypatch,
-):
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "home"
@@ -3733,8 +3735,8 @@ def test_from_settings_reports_disabled_installed_mcp_bridge_collision(
 
 
 def test_custom_instruction_tilde_uses_selected_home(
-    tmp_path: Path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     home = tmp_path / "selected-home"
@@ -3759,8 +3761,8 @@ def test_custom_instruction_tilde_uses_selected_home(
 
 
 def test_json_without_context_budget_preserves_default_shape(
-    tmp_path: Path, capsys,
-):
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -3771,7 +3773,7 @@ def test_json_without_context_budget_preserves_default_shape(
 
 
 # ---------------------------------------------------------------------------
-# _plugin_commit / resolve_pinned_commits (immutable-pin resolver, effort
+# _plugin_commit (immutable-pin resolver, effort
 # ambient-guidance-navigability, issue #3132)
 # ---------------------------------------------------------------------------
 
@@ -3801,7 +3803,7 @@ def _clean_git_checkout(repo: Path) -> None:
 
 
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
-def test_plugin_commit_resolves_head_inside_a_git_checkout(tmp_path: Path):
+def test_plugin_commit_resolves_head_inside_a_git_checkout(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _clean_git_checkout(repo)
 
@@ -3812,7 +3814,7 @@ def test_plugin_commit_resolves_head_inside_a_git_checkout(tmp_path: Path):
 
 
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
-def test_plugin_commit_empty_with_a_modified_tracked_file(tmp_path: Path):
+def test_plugin_commit_empty_with_a_modified_tracked_file(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _clean_git_checkout(repo)
     (repo / "plugin.json").write_text(
@@ -3825,7 +3827,7 @@ def test_plugin_commit_empty_with_a_modified_tracked_file(tmp_path: Path):
 
 
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
-def test_plugin_commit_empty_with_an_untracked_file(tmp_path: Path):
+def test_plugin_commit_empty_with_an_untracked_file(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _clean_git_checkout(repo)
     (repo / "extra.json").write_text("{}", encoding="utf-8")
@@ -3837,8 +3839,8 @@ def test_plugin_commit_empty_with_an_untracked_file(tmp_path: Path):
 
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
 def test_plugin_commit_ignores_ambient_git_dir_override(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import subprocess
 
     repo = tmp_path / "repo"
@@ -3864,7 +3866,7 @@ def test_plugin_commit_ignores_ambient_git_dir_override(
 
 
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
-def test_plugin_commit_empty_with_an_ignored_file(tmp_path: Path):
+def test_plugin_commit_empty_with_an_ignored_file(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _clean_git_checkout(repo)
     (repo / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
@@ -3873,7 +3875,7 @@ def test_plugin_commit_empty_with_an_ignored_file(tmp_path: Path):
     (repo / "ignored.txt").write_text("stray content\n", encoding="utf-8")
 
     # An ignored file inside the payload is exactly as unproven against
-    # HEAD as an untracked one -- the projection scanner does not consult
+    # HEAD as an untracked one -- the scanner does not consult
     # .gitignore, so plain `git status --porcelain` (which omits ignored
     # entries) would wrongly report this payload as clean.
     assert scan._plugin_commit(repo) == ""
@@ -3882,7 +3884,7 @@ def test_plugin_commit_empty_with_an_ignored_file(tmp_path: Path):
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
 def test_plugin_commit_detects_untracked_file_despite_local_config(
     tmp_path: Path,
-):
+) -> None:
     repo = tmp_path / "repo"
     _clean_git_checkout(repo)
     _run_git(repo, "config", "status.showUntrackedFiles", "no")
@@ -3895,8 +3897,8 @@ def test_plugin_commit_detects_untracked_file_despite_local_config(
 
 
 def test_plugin_commit_empty_when_head_moves_during_the_check(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The clean check and rev-parse are two separate subprocesses with no
     # shared lock -- if HEAD moves between the "before" and "after" reads
     # (a concurrent commit/checkout), the payload's provenance is no longer
@@ -3904,7 +3906,7 @@ def test_plugin_commit_empty_when_head_moves_during_the_check(
     repo = tmp_path / "repo"
     calls = {"n": 0}
 
-    def fake_head(_git, _footprint):
+    def fake_head(_git: str, _footprint: Path) -> str:
         calls["n"] += 1
         return "a" * 40 if calls["n"] == 1 else "b" * 40
 
@@ -3918,7 +3920,7 @@ def test_plugin_commit_empty_when_head_moves_during_the_check(
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
 def test_assemble_never_pins_an_uncontrolled_directory_marketplace_source(
     tmp_path: Path,
-):
+) -> None:
     # A plain `directory` marketplace source is an arbitrary local path --
     # it could point at a payload copied into a subdirectory of some
     # entirely unrelated git repository (as it does here). footprint being
@@ -3969,7 +3971,7 @@ def test_assemble_never_pins_an_uncontrolled_directory_marketplace_source(
 
 
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
-def test_assemble_never_pins_an_installed_root_footprint(tmp_path: Path):
+def test_assemble_never_pins_an_installed_root_footprint(tmp_path: Path) -> None:
     # A plain installed-plugins footprint is a copied external payload with
     # no source-commit provenance of its own -- even when the installed
     # root happens to live inside an unrelated git checkout (as it does
@@ -3993,7 +3995,7 @@ def test_assemble_never_pins_an_installed_root_footprint(tmp_path: Path):
 
 
 @pytest.mark.skipif(not _git_available(), reason="git is not installed")
-def test_sources_from_raw_dir_never_pins_a_copied_payload(tmp_path: Path):
+def test_sources_from_raw_dir_never_pins_a_copied_payload(tmp_path: Path) -> None:
     installed = tmp_path / "installed"
     _clean_git_checkout(installed)
     _installed_plugin(installed, "some-market", "cap")
@@ -4006,7 +4008,7 @@ def test_sources_from_raw_dir_never_pins_a_copied_payload(tmp_path: Path):
     assert sources[0].commit == ""
 
 
-def test_plugin_commit_empty_outside_a_git_checkout(tmp_path: Path):
+def test_plugin_commit_empty_outside_a_git_checkout(tmp_path: Path) -> None:
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "plugin.json").write_text(
@@ -4016,62 +4018,14 @@ def test_plugin_commit_empty_outside_a_git_checkout(tmp_path: Path):
     assert scan._plugin_commit(plain) == ""
 
 
-def test_plugin_commit_empty_when_git_unavailable(tmp_path: Path, monkeypatch):
+def test_plugin_commit_empty_when_git_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(scan.shutil, "which", lambda _name: None)
 
     assert scan._plugin_commit(tmp_path) == ""
 
 
-@pytest.mark.skipif(not _git_available(), reason="git is not installed")
-def test_resolve_pinned_commits_re_probes_fresh_not_the_stale_field(
-    tmp_path: Path,
-):
-    # resolve_pinned_commits must NOT trust PluginSource.commit (captured at
-    # discovery time) -- it re-probes fresh, so a checkout that advanced
-    # since discovery (e.g. across a `refresh`) is reflected correctly.
-    checkout = tmp_path / "checkout"
-    _clean_git_checkout(checkout)
-    stale_sha = scan._plugin_commit(checkout)
-    (checkout / "plugin.json").write_text(
-        json.dumps({"name": "cap", "version": "1.0.1"}), encoding="utf-8"
-    )
-    _run_git(checkout, "add", "-A")
-    _run_git(checkout, "commit", "-q", "-m", "advance")
-    fresh_sha = scan._plugin_commit(checkout)
-    assert fresh_sha != stale_sha
-
-    local = scan.PluginSource(
-        skills_root=checkout / "skills",
-        origin="copilot-extensions/cap",
-        commit=stale_sha,  # deliberately stale
-        is_local_checkout=True,
-    )
-
-    result = scan.resolve_pinned_commits([local])
-
-    assert result == {"cap@copilot-extensions": fresh_sha}
-
-
-def test_resolve_pinned_commits_never_pins_a_non_local_checkout_source(
-    tmp_path: Path,
-):
-    # is_local_checkout=False (the default) must never be re-probed or
-    # pinned, regardless of what its (informational-only) commit field or
-    # payload_root on disk look like.
-    unpinned = scan.PluginSource(
-        skills_root=Path("/y/skills"),
-        origin="third-party-marketplace/some-plugin",
-        commit="a" * 40,
-        is_local_checkout=False,
-    )
-
-    result = scan.resolve_pinned_commits([unpinned])
-
-    assert result == {}
-
-
 # Hook timeout checks are static declarations, not runtime admission decisions.
-def _hook_timeout_document(root: Path, entries: list[dict], relative='hooks.json'):
+def _hook_timeout_document(root: Path, entries: list[dict[str, Any]], relative: str = 'hooks.json') -> Path:
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({'version': 1, 'hooks': {'preToolUse': entries}}),
@@ -4079,14 +4033,14 @@ def _hook_timeout_document(root: Path, entries: list[dict], relative='hooks.json
     return path
 
 
-def _hook_timeout_findings(root, sources=None):
-    return [f for f in scan.run(root, sources, projection_sources=[]).findings
+def _hook_timeout_findings(root: Path, sources: list[Any] | None = None) -> list[Any]:
+    return [f for f in scan.run(root, sources).findings
             if f.check.startswith('hook-timeout')]
 
 
 @pytest.mark.parametrize('timeout', [True, False, None, '5', 0, -1,
                                     float('nan'), float('inf'), [], {}])
-def test_hook_timeout_rejects_explicit_invalid_owned_value(tmp_path, timeout):
+def test_hook_timeout_rejects_explicit_invalid_owned_value(tmp_path: Path, timeout: object) -> None:
     path = _hook_timeout_document(tmp_path, [{'type': 'command',
         'bash': 'private-command-must-not-leak', 'timeoutSec': timeout}])
     findings = _hook_timeout_findings(tmp_path)
@@ -4101,12 +4055,12 @@ def test_hook_timeout_rejects_explicit_invalid_owned_value(tmp_path, timeout):
 
 
 @pytest.mark.parametrize('timeout', [0.25, 15, 1000000, 10 ** 400])
-def test_hook_timeout_accepts_finite_positive_without_arbitrary_ceiling(tmp_path, timeout):
+def test_hook_timeout_accepts_finite_positive_without_arbitrary_ceiling(tmp_path: Path, timeout: float) -> None:
     _hook_timeout_document(tmp_path, [{'bash': 'never-execute', 'timeoutSec': timeout}])
     assert _hook_timeout_findings(tmp_path) == []
 
 
-def test_hook_timeout_legacy_missing_is_advisory_and_noncommand_is_untouched(tmp_path):
+def test_hook_timeout_legacy_missing_is_advisory_and_noncommand_is_untouched(tmp_path: Path) -> None:
     _hook_timeout_document(tmp_path, [
         {'bash': 'legacy-default'},
         {'type': 'prompt', 'prompt': 'example', 'timeoutSec': False},
@@ -4123,7 +4077,7 @@ def test_hook_timeout_legacy_missing_is_advisory_and_noncommand_is_untouched(tmp
     '.github/copilot/settings.local.json', '.claude/settings.json',
     '.claude/settings.local.json', 'plugins/example/hooks.json',
 ])
-def test_hook_timeout_scans_owned_registration_locations(tmp_path, relative):
+def test_hook_timeout_scans_owned_registration_locations(tmp_path: Path, relative: str) -> None:
     _hook_timeout_document(tmp_path, [{'timeoutSec': 0}], relative)
     findings = _hook_timeout_findings(tmp_path)
     assert [(f.severity, f.check) for f in findings] == [
@@ -4131,7 +4085,7 @@ def test_hook_timeout_scans_owned_registration_locations(tmp_path, relative):
 
 
 @pytest.mark.parametrize('controlled', [False, True])
-def test_hook_timeout_selected_plugin_findings_respect_ownership(tmp_path, controlled):
+def test_hook_timeout_selected_plugin_findings_respect_ownership(tmp_path: Path, controlled: bool) -> None:
     root = tmp_path / 'repo'
     root.mkdir()
     payload = tmp_path / 'external' / 'cap'
@@ -4147,7 +4101,7 @@ def test_hook_timeout_selected_plugin_findings_respect_ownership(tmp_path, contr
     assert 'https://example.invalid/cap' in findings[0].message
 
 
-def test_hook_timeout_controlled_declared_file_is_deduplicated(tmp_path):
+def test_hook_timeout_controlled_declared_file_is_deduplicated(tmp_path: Path) -> None:
     payload = tmp_path / 'plugins' / 'cap'
     _hook_timeout_document(payload, [{'timeoutSec': 0}], 'hooks/owned.json')
     (payload / 'plugin.json').write_text(
@@ -4159,10 +4113,10 @@ def test_hook_timeout_controlled_declared_file_is_deduplicated(tmp_path):
     assert findings[0].severity == scan.BLOCKING
 
 
-def test_hook_timeout_reports_unreadable_json_without_execution(tmp_path, monkeypatch):
+def test_hook_timeout_reports_unreadable_json_without_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / 'hooks.json'
     path.write_text('{broken', encoding='utf-8')
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail('static hook review must not execute a subprocess')
     monkeypatch.setattr(scan.subprocess, 'run', forbidden)
     findings = _hook_timeout_findings(tmp_path)
@@ -4172,7 +4126,7 @@ def test_hook_timeout_reports_unreadable_json_without_execution(tmp_path, monkey
     assert _hook_timeout_findings(tmp_path) == []
 
 
-def test_hook_timeout_strict_cli_blocks_only_invalid_owned_declaration(tmp_path, capsys):
+def test_hook_timeout_strict_cli_blocks_only_invalid_owned_declaration(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _hook_timeout_document(tmp_path, [{'timeoutSec': 0}])
     assert scan.main([str(tmp_path), '--strict', '--json']) == 1
     payload = json.loads(capsys.readouterr().out)
@@ -4185,7 +4139,7 @@ def test_hook_timeout_strict_cli_blocks_only_invalid_owned_declaration(tmp_path,
     assert payload['findings'][0]['check'] == 'hook-timeout-missing'
 
 
-def test_hook_timeout_editable_source_supersedes_stale_external(tmp_path):
+def test_hook_timeout_editable_source_supersedes_stale_external(tmp_path: Path) -> None:
     root = tmp_path / 'repo'
     editable = root / 'plugins' / 'cap'
     _hook_timeout_document(editable, [{'timeoutSec': 3}])
@@ -4205,8 +4159,8 @@ def test_hook_timeout_editable_source_supersedes_stale_external(tmp_path):
     ('matching-manifest', 'other-marketplace'),
 ])
 def test_hook_timeout_same_basename_never_hides_unrelated_plugin(
-    tmp_path, candidate, marketplace,
-):
+    tmp_path: Path, candidate: str, marketplace: str,
+) -> None:
     root = tmp_path / 'repo'
     editable = root / 'plugins' / 'cap'
     editable.mkdir(parents=True)
@@ -4229,8 +4183,8 @@ def test_hook_timeout_same_basename_never_hides_unrelated_plugin(
 
 @pytest.mark.parametrize('hook_type', ['command', 'prompt', 'http'])
 def test_hook_timeout_compatibility_matcher_group_is_not_native_command(
-    tmp_path, hook_type,
-):
+    tmp_path: Path, hook_type: str,
+) -> None:
     path = tmp_path / '.claude' / 'settings.json'
     path.parent.mkdir()
     entry = {'type': hook_type, 'timeout': 60}
@@ -4240,7 +4194,7 @@ def test_hook_timeout_compatibility_matcher_group_is_not_native_command(
     assert _hook_timeout_findings(tmp_path) == []
 
 
-def test_hook_timeout_compatibility_timeout_field_is_not_native_policy(tmp_path):
+def test_hook_timeout_compatibility_timeout_field_is_not_native_policy(tmp_path: Path) -> None:
     path = tmp_path / '.claude' / 'settings.json'
     path.parent.mkdir()
     path.write_text(json.dumps({'hooks': {'PreToolUse': [
@@ -4249,7 +4203,7 @@ def test_hook_timeout_compatibility_timeout_field_is_not_native_policy(tmp_path)
     assert _hook_timeout_findings(tmp_path) == []
 
 
-def test_hook_timeout_skips_group_without_hiding_flat_native_command(tmp_path):
+def test_hook_timeout_skips_group_without_hiding_flat_native_command(tmp_path: Path) -> None:
     _hook_timeout_document(tmp_path, [
         {'matcher': '*', 'hooks': [{'type': 'prompt', 'timeout': 60}]},
         {'type': 'command', 'timeoutSec': 0},

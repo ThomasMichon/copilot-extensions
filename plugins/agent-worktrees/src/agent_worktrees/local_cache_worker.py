@@ -89,14 +89,10 @@ def _gate(directory: Path) -> SingleInstance:
 
 
 def _failed(state: dict[str, Any], root: Path) -> None:
-    from .static_preparation import publication_revision
-
+    del root  # Retained for callers; the failure record needs no checkout facts.
     state.update(
         phase="failed", completed_at=time.time(),
-        result={
-            "status": "failed", "model_admission": "unknown", "counts_known": False,
-            "publication_revision": publication_revision(root),
-        },
+        result={"status": "failed", "model_admission": "unknown", "counts_known": False},
     )
 
 
@@ -118,7 +114,7 @@ def _reap(process: subprocess.Popen[Any], root: Path, directory: Path, request_i
             )
             if state and state["request_id"] == request_id and not terminal:
                 _failed(state, root)
-                _log(directory, f"[local-guidance] failed: worker exited {code} before publication")
+                _log(directory, f"[local-guidance] failed: worker exited {code} before completing")
                 _save(directory, state)
         except (OSError, ValueError, AlreadyRunningError) as exc:
             _LOG.warning("Could not record failed guidance worker: %s", exc)
@@ -269,7 +265,6 @@ def run(root: Path, directory: Path, request_id: str | None = None) -> int:
                     "removed": result.removed if result.counts_known else None,
                     "counts_known": result.counts_known,
                     "generation": result.generation, "model_admission": "unknown",
-                    "publication_revision": result.publication_revision,
                     "restart_required": restart_required or (None if not result.counts_known else False),
                 },
             )
@@ -298,33 +293,6 @@ def metadata_directory(root: str | Path) -> Path | None:
     else:
         return None
     return git_dir.resolve() / "agent-worktrees-local-guidance"
-
-
-def watch_completion(
-    root: Path, session_id: str | None, *, prepared: bool = False, initial_revision: str = "",
-    started_at: float | None = None,
-) -> None:
-    """A hook-owned watch lets the next post-tool hook surface late completion."""
-    import re
-
-    from . import config as cfg
-
-    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
-        return
-    directory = cfg.copilot_home() / "session-state" / session_id
-    if not directory.is_dir() or directory.is_symlink():
-        return
-    path = directory / "local-guidance-watch.json"
-    if prepared:
-        path.unlink(missing_ok=True)
-        return
-    metadata = metadata_directory(root)
-    if metadata is not None:
-        _write(path, json.dumps({
-            "version": 1, "root": str(root), "metadata": str(metadata),
-            "started_at": time.time() if started_at is None else started_at,
-            "publication_revision": initial_revision,
-        }) + "\n")
 
 
 def is_active(root: str | Path) -> bool:

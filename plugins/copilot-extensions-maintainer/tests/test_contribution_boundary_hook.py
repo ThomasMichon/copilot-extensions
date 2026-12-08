@@ -35,7 +35,6 @@ def test_manifest_uses_static_rule_for_context_without_a_session_hook() -> None:
     assert not (PLUGIN / "hooks.json").exists()
     assert (PLUGIN / "extensions" / "copilot-extensions-maintainer" / "extension.mjs").is_file()
     assert (PLUGIN / "extensions" / "copilot-extensions-maintainer" / "mention-guard.mjs").is_file()
-    assert not (PLUGIN / "instruction-projections.json").exists()
     rule = (PLUGIN / "rules" / "contribution-boundary.mdc").read_text(encoding="utf-8")
     assert "\nalwaysApply: true\n---\n" in rule
 

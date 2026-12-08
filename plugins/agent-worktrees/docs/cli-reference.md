@@ -389,7 +389,7 @@ launches replace the exact-session snapshot. A HOME-cwd resume that recovers
 its project during registration refreshes the identity from that project's
 registry before final guidance is read. Native context rollover reads
 the same file through the existing session-guidance pointer. No machine
-inventory or machine-specific value is checked into instruction projections.
+inventory or machine-specific value is checked into plugin rules.
 An absent, empty or unrelated-only map does not make local identity unresolved:
 the existing OS/substrate context supplies the physical and execution names.
 Only the effective explicit configuration binding can customize that selection;

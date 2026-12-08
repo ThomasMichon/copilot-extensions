@@ -284,7 +284,6 @@ def test_cue_preserves_warning_and_no_optimistic_freshness(tmp_path: Path, monke
 
 @pytest.mark.guard
 def test_rule_and_hook_declarations_are_output_free_and_owner_scoped() -> None:
-    assert not (PLUGIN / "instruction-projections.json").exists()
     assert not (PLUGIN / "instructions").exists()
     rules = {path.stem: path.read_text(encoding="utf-8") for path in (PLUGIN / "rules").glob("*.mdc")}
     assert set(rules) == {"session-guidance", "posture-boundary"}

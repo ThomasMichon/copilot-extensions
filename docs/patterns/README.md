@@ -449,7 +449,7 @@ core of the principles above; a reviewer checks a change against these.
   is empirically unreliable -- sessions have been observed where no
   contributor's output reached the model at all, not just a last-writer-wins
   loss. Ambient session guidance a harness depends on must be delivered through a
-  checked-in static pointer projection plus an output-free `sessionStart` hook
+  plugin-rule pointer plus an output-free `sessionStart` hook
   side effect that writes session-scoped content to
   `~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md`,
   which the pointer instructs the agent to read; the hook itself always emits
@@ -462,18 +462,15 @@ core of the principles above; a reviewer checks a change against these.
   *Vision harness-guidance §Features/concise-context-kernel*,
   *§Behaviors/ambient-delivery-fails-open*; see
   [`session-scoped-dynamic-guidance.md`](session-scoped-dynamic-guidance.md).)
-- **Projected static instruction content gets a worktree-scoped local cache,
-  never a per-session rewrite.** A plugin's rendered `instructions.md` body is
-  too large and too stable to belong in the session-scoped file above, but
-  relying solely on a consumer repo's checked-in copy leaves ordinary
-  contributors unable to self-correct sync-lag they lack push rights to fix.
-  A gitignored auto-discovered `.github/instructions/**/*.local.instructions.md`
-  body, refreshed at worktree create/resume (backed up by `sessionStart`),
-  sits between the checked-in
-  floor and the fully computed session file. (Serves *Vision harness-guidance
-  §Behaviors/ambient-delivery-fails-open*,
-  *§Behaviors/resume-stable-context*; see
-  [`worktree-scoped-dynamic-guidance.md`](worktree-scoped-dynamic-guidance.md).)
+- **Static plugin-owned policy ships as plugin rules, never as projected
+  copies.** Policy that must apply before any skill is chosen is an
+  always-applied `rules/<topic>.mdc` plugin rule that the host loads with the
+  plugin. Do not copy it into consumer checkouts, keep checked-in selectors or
+  reviewed fallback bodies, or rewrite it per session. Only values computed at
+  session start use the exact-session file above. (Serves *Vision
+  harness-guidance §Behaviors/ambient-delivery-fails-open*; see
+  [`worktree-scoped-dynamic-guidance.md`](worktree-scoped-dynamic-guidance.md)
+  for the retired projection and its leftover-copy cleanup.)
 - **A module extracted from a monolith never grows a reverse-import
   accessor back into it.** A sibling module calling back into the root it was
   just split from via a lazy `core()`/`_core()` accessor — kept only so a
@@ -496,8 +493,8 @@ the exemplars, and the vision it serves):
 | [runtime-agent-plugin](runtime-agent-plugin.md) | The complete “add an `agent-*` plugin” path: choose the smallest runtime shape, implement the cross-platform install contract, generate payload-local commands, wire attributable bootstrap/glossary hooks, write skills against logical commands, and add service/provider ownership without dynamic initial-context snapshots |
 | [circumstantial-hook-contracts](circumstantial-hook-contracts.md) | Binding hook responsibilities and the plugin-delivered practical contract: fact exposure, event-time intervention, acknowledgement, failure/retry behavior and whole-path cleanup budgets |
 | [hook-architecture](hook-architecture.md) | The runtime shape of every plugin hook: native shell (sh, PowerShell 5.1, cmd), a thin redirect to the installed binstub and version slot, reading files that services publish, fire-and-forget Python only, time budgets and the shrink-only allowlist enforced by `tools/check-hook-architecture.py` |
-| [session-scoped-dynamic-guidance](session-scoped-dynamic-guidance.md) | The primary delivery path for guidance a harness depends on: a checked-in static pointer projection plus a `sessionStart` hook side effect that writes per-session dynamic content to `~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md`, avoiding unreliable `additionalContext` aggregation entirely |
-| [worktree-scoped-dynamic-guidance](worktree-scoped-dynamic-guidance.md) | Startup copies deliver current declared bodies without content admission; periodic maintenance keeps thin selectors and non-discovered offline fallbacks, including former inline kernels, with provider-first upgrade and rollback controls |
+| [session-scoped-dynamic-guidance](session-scoped-dynamic-guidance.md) | The primary delivery path for guidance a harness depends on: a plugin-rule pointer plus a `sessionStart` hook side effect that writes per-session dynamic content to `~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md`, avoiding unreliable `additionalContext` aggregation entirely |
+| [worktree-scoped-dynamic-guidance](worktree-scoped-dynamic-guidance.md) | Retired: static instruction projection is replaced by plugin rules; `agent-worktrees` only removes leftover generated copies from older releases |
 | [context-handoff-lifecycle](context-handoff-lifecycle.md) | How a stored continuation becomes a successor-owned session without losing prompt fidelity, moving the head early, trusting a reused PID, depending on effort/knowledge state, or crossing an ambient/lossy command boundary |
 | [telemetry-qos-engagement](telemetry-qos-engagement.md) | Proposed QoS/Engagement measurement semantics, OTel span/event/metric mapping, failure buckets and the source-owned event catalog; no runtime adoption claim |
 | [consumer-telemetry-command](consumer-telemetry-command.md) | U0 command-consumer v1 contract: configuration, origin, JSONL framing, bounds, compatibility and source-owner/test scope; runtime adoption remains U1–U4 |

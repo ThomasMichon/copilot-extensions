@@ -473,13 +473,13 @@ test("quiescing owned background work is required before composing, in every sur
     "README turn-end section must quiesce before syncing",
   );
 
-  // The handoff-fallback instructions (loaded when the extension itself
+  // The handoff-fallback rule (always loaded, for when the extension itself
   // fails to register) carry a compact but semantically-accurate version
   // of the same requirement: shells can be stopped directly, agents have
   // no stop primitive and must be waited out, and schedules are always
   // stopped unconditionally (never deferred to an "escape hatch").
   const fallback = readFileSync(
-    join(plugin, "instructions", "handoff-fallback.instructions.md"),
+    join(plugin, "rules", "handoff-fallback.mdc"),
     "utf8",
   ).replace(/\s+/g, " ");
   assert.match(fallback, /quiesc/i);

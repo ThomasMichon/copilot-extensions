@@ -2,27 +2,16 @@
 
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN.parent / "customizing-copilot/skills/reviewing-customizations/scripts"
 sys.path.insert(0, str(SCRIPTS))
-import instruction_projections as projections  # noqa: E402
 import scan_skills  # noqa: E402
 from rule_contract import read_rule_body  # noqa: E402
 
 
-def test_ambient_rules_keep_scoped_modules_without_delegation_policy(tmp_path: Path) -> None:
-    source = SimpleNamespace(
-        origin="copilot-extensions/agent-conduct-guidance",
-        payload_root=PLUGIN, skills_root=PLUGIN / "skills",
-        controlled=False, source="", version="",
-    )
-    result = projections.Result(operation="test")
-    specs, unknown = projections._load_specs(tmp_path, [source], result)
-    assert not unknown and result.blocking == 0, result.findings
-    # Every ambient module now ships as an always-applied plugin rule.
-    assert specs == []
+def test_ambient_rules_keep_scoped_modules_without_delegation_policy() -> None:
+    # Every ambient module ships as an always-applied plugin rule.
     rule_ids = {path.stem for path in (PLUGIN / "rules").glob("*.mdc")}
     assert rule_ids == {
         "charter-boundary", "useful-autonomy", "question-framing", "maintenance-standby", "elevation-fallback",

@@ -450,7 +450,7 @@ depend on that interface or retry the legacy admission path.
 
 The in-place Picker has exited before `ssh -t -o ConnectTimeout=10` takes its
 terminal. The target's project command owns creation, current policy checks,
-instruction projection, durable prompt handling, mux and Copilot startup.
+launch preparation, durable prompt handling, mux and Copilot startup.
 The complete selected options travel to that command; POSIX arguments are
 quoted and PowerShell commands encoded. A physical machine plus environment
 and an execution alias normalize through the existing machine-transport owner.

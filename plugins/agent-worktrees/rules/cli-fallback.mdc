@@ -1,12 +1,11 @@
 ---
-applyTo: "**"
+description: 'Classify agent-worktrees GraphQL failures and missing plugin commands before retrying'
+alwaysApply: true
 ---
 
 # Agent Worktrees -- CLI/GraphQL-call fallback guidance
 
-This file is reflected directly into the consuming repo's own source tree, so
-it loads on every session regardless of whether `agent-worktrees` registered
-correctly this session.
+[owner: agent-worktrees]
 
 ## If a `gh`-family command (or `repos gh`, `create-pr`, `pr-merge`, label operations) fails with a GraphQL error
 

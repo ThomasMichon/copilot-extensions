@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
-import json
 import os
 from pathlib import Path
 import shlex
@@ -226,7 +225,7 @@ def test_composition_cannot_execute_repository_filesystem_monitor(
 
 @pytest.mark.skipif(os.name == "nt", reason="requires Git's native symlink checkout")
 @pytest.mark.parametrize("target", [
-    "manifest", "plugin-parent", "standalone", "fallback", "template", "marketplace",
+    "manifest", "plugin-parent", "standalone", "fallback", "marketplace",
     "changefile-directory", "changefile-file",
 ])
 def test_linked_composition_inputs_cannot_write_or_remove_external_files(
@@ -269,14 +268,6 @@ def test_linked_composition_inputs_cannot_write_or_remove_external_files(
         destination.write_text('__version__ = "0.1.0-dev1"\n', encoding="utf-8")
         link = repo / "plugins/demo-plugin/src/example/__init__.py"
         link.parent.mkdir(parents=True)
-    elif target == "template":
-        root = repo / "plugins/demo-plugin"
-        (root / "instruction-projections.json").write_text(json.dumps({
-            "projections": [{"template": "template.md"}],
-        }), encoding="utf-8")
-        destination = external / "template.md"
-        destination.write_text("[owner: demo-plugin@0.1.0-dev1]\n", encoding="utf-8")
-        link = root / "template.md"
     elif target == "marketplace":
         link = repo / ".github/plugin/marketplace.json"
         destination = external / "marketplace.json"

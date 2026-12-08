@@ -479,7 +479,7 @@ def test_current_repo_matches_a_non_origin_remote(tmp_path: Path) -> None:
 
 def test_hook_is_a_noop_outside_the_target_repo(tmp_path: Path) -> None:
     """The end-to-end entry point: a session working in an unrelated repo
-    (even with this plugin enabled purely for its instruction projections)
+    (even with this plugin enabled purely for its plugin rules)
     must never be denied, no matter what the command says."""
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, creationflags=NO_WINDOW)
     subprocess.run(

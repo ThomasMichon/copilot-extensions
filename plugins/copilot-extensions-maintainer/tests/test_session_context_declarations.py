@@ -73,7 +73,7 @@ def test_every_output_free_declaration_is_complete() -> None:
         }
 
 
-def test_static_projection_plugins_register_no_session_start_hook() -> None:
+def test_static_rule_plugins_register_no_session_start_hook() -> None:
     """These plugins are 'output-free' at session start by design (deferred
     to native host composition, see copilot-extensions-maintainer's own README)
     -- but a preToolUse guardrail has no such composition hazard (each
@@ -122,22 +122,10 @@ def test_output_free_hooks_do_not_invoke_context_producers() -> None:
         assert "--aggregate" not in commands
 
 
-def test_dynamic_pointer_projections_have_exact_session_writers() -> None:
+def test_dynamic_pointer_rules_have_exact_session_writers() -> None:
     for plugin_name in _marketplace_plugin_names():
         plugin = PLUGINS / plugin_name
         sources = sorted((plugin / "rules").glob("*.mdc"))
-        projections_path = plugin / "instruction-projections.json"
-        projections = (
-            _json(projections_path).get("projections", [])
-            if projections_path.is_file()
-            else []
-        )
-        for projection in projections if isinstance(projections, list) else []:
-            if not isinstance(projection, dict):
-                continue
-            template = projection.get("template")
-            if isinstance(template, str) and (plugin / template).is_file():
-                sources.append(plugin / template)
         dynamic = False
         for source in sources:
             body = source.read_text(encoding="utf-8")

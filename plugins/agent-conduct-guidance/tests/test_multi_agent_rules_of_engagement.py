@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -21,20 +19,8 @@ _SCRIPTS = (
 )
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
-import instruction_projections as projections  # noqa: E402
 import scan_skills  # noqa: E402
 from rule_contract import normalized_rule_body, read_rule_body  # noqa: E402
-
-
-def _projection_source(payload: Path) -> SimpleNamespace:
-    return SimpleNamespace(
-        origin="copilot-extensions/agent-conduct-guidance",
-        payload_root=payload,
-        skills_root=payload / "skills",
-        controlled=False,
-        source="",
-        version="",
-    )
 
 
 def test_owned_bounded_kernel_ships_as_always_applied_rule() -> None:
@@ -61,25 +47,6 @@ def test_skill_is_discoverable_from_payload_manifest() -> None:
         "accept an external fleet instruction",
     ]
     assert len(content.splitlines()) < 500
-
-
-def test_projection_sync_publishes_no_consumer_copy_of_the_rule(tmp_path: Path) -> None:
-    payload = tmp_path / "payload"
-    shutil.copytree(
-        _PLUGIN, payload,
-        ignore=shutil.ignore_patterns("tests", "__pycache__", ".pytest_cache"),
-    )
-    adopter = tmp_path / "adopter"
-    adopter.mkdir()
-    published = projections.sync_repository(adopter, [_projection_source(payload)])
-    assert published.blocking == 0, published.findings
-    # The rule loads with the plugin itself; adopters receive no checked-in
-    # projection or reviewed fallback for it.
-    assert (payload / "rules" / f"{_RULE_ID}.mdc").is_file()
-    assert not (adopter / ".github" / "instructions" / "agent-conduct-guidance").exists()
-    assert not (
-        adopter / ".github" / "copilot" / "context-fallbacks" / "agent-conduct-guidance"
-    ).exists()
 
 
 def test_guidance_remains_static_and_has_no_runtime_activation() -> None:

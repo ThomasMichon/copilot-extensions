@@ -382,13 +382,7 @@ def test_promotion_cli_never_executes_candidate_composer_with_release_authority(
     tools = repo / "tools"
     for name in ("changefile.py", "accumulate_bumps.py", "materialize_main.py"):
         (tools / name).write_text("raise RuntimeError('candidate accessed release authority')")
-    script = (
-        repo / "plugins" / "customizing-copilot" / "skills"
-        / "reviewing-customizations" / "scripts" / "manage-instruction-projections.py"
-    )
-    script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text("raise RuntimeError('candidate projection accessed release authority')")
-    _commit(repo, "poison candidate composition and projections")
+    _commit(repo, "poison candidate composition")
     result = subprocess.run(
         [sys.executable, str(Path(promotion.__file__)), "--repo", str(repo),
          "--dev-ref", "dev", "--main-ref", "main", "--push",
@@ -400,7 +394,6 @@ def test_promotion_cli_never_executes_candidate_composer_with_release_authority(
     assert result.returncode == 0, result.stderr
     assert "pushed candidate branch: release/trusted-composition" in result.stdout
     assert "candidate accessed release authority" not in result.stderr
-    assert "candidate projection accessed release authority" not in result.stderr
     workflow = yaml.safe_load(
         (Path(promotion.__file__).resolve().parent.parent / ".github"
          / "workflows" / "validate-and-promote.yml").read_text(),
