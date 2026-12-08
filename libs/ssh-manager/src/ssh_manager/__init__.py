@@ -42,8 +42,11 @@ from .config_sources import ConfigSource, SSHConfig, SSHProfileResolutionError, 
 from .forward import LocalForward, build_forward_ssh_args, build_remote_exec_args, pick_free_local_port
 from .frozen_profile import (
     SSHProfileForwardingError,
+    UnsupportedSSHPlatformError,
     UnsupportedSSHRouteError,
     freeze_ssh_config,
+    is_frozen_config,
+    require_frozen_argv,
 )
 from .health import HealthStatus, check_health, ensure_healthy
 from .locks import LockHolder, TargetBusyError, TargetLock, locks_dir, pid_alive
@@ -90,6 +93,7 @@ __all__ = [
     "TargetBusyError",
     "TargetLock",
     "StdioCarrierServer",
+    "UnsupportedSSHPlatformError",
     "UnsupportedSSHRouteError",
     "build_forward_ssh_args",
     "build_remote_exec_args",
@@ -102,10 +106,12 @@ __all__ = [
     "freeze_ssh_config",
     "get_default_manager",
     "hello_envelope",
+    "is_frozen_config",
     "is_transient_ssh_failure",
     "locks_dir",
     "pick_free_local_port",
     "pid_alive",
     "read_envelope",
+    "require_frozen_argv",
     "validate_hello",
 ]

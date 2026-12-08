@@ -1812,12 +1812,18 @@ not call it yet; recovery of a launched mesh Host is a later change.
   its commands, the `-L` tunnel and the stop) therefore runs one vetted copy.
   ssh-manager's `freeze_ssh_config` resolves the alias's profile with `ssh -G`
   once, refuses a profile that adds forwarding, and writes the resolved view
-  to a private file (`0600` in a `0700` directory, never through a link). It
-  then checks that the file resolves the same way, and every ssh process on
-  the route runs with `-F` set to it, so neither the user's nor the system
-  configuration is read again. A route through a `ProxyJump`, `ProxyCommand`
-  or tunnel device is refused before any connection: a launch is refused as
-  unsupported, and a stop stays unconfirmed.
+  to a private file (`0600` in ssh-manager's fixed per-user `0700` store,
+  whose every ancestor is owned by the account or root, not writable by
+  others and never a link). It then checks that the file resolves the same
+  way, and every ssh process on the route runs with `-F` set to it, so
+  neither the user's nor the system configuration is read again; ssh-manager
+  checks each process's final command line and refuses one that adds a
+  proxy, `Match`, `Include`, tunnel device or second `-F`. A route through a
+  `ProxyJump`, `ProxyCommand` or tunnel device is refused before any
+  connection: a launch is refused as unsupported, and a stop stays
+  unconfirmed. A Windows bridge refuses the route the same way until the
+  store is ACL-checked, and a freeze that outlives its deadline is a timeout
+  (inconclusive, never dead).
 - **Only the requested forward.** The tunnel to the Host is its own ssh
   process. Each attempt runs the frozen copy and first checks that its
   effective configuration (`ssh -G`, ssh-manager's

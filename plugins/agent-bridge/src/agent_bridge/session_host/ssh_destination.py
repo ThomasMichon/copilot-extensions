@@ -60,7 +60,12 @@ every process on that route runs ``-F <that file>``, so the vetted options are
 the ones that run. That ``-F`` is the only one: it is derived from the
 profile's own resolution, never supplied by a caller. A route through a
 ``ProxyJump``, ``ProxyCommand`` or tunnel device, or a profile that adds a
-forward, is refused before any connection.
+forward, is refused before any connection, and ssh-manager refuses any final
+command line on that route that adds a proxy, ``Match``, ``Include``, tunnel
+device or second ``-F``. The file lives in ssh-manager's fixed per-user store,
+whose every ancestor is checked. A Windows bridge is refused until that store
+is ACL-checked; a freeze that outlives its deadline is a
+:class:`SshTransportTimeout`, inconclusive like any other.
 
 Pinned values are passed back to OpenSSH as ``-o`` options, which it may
 expand (``%`` tokens, and ``${VAR}`` references in newer releases), so a
@@ -72,12 +77,18 @@ from __future__ import annotations
 
 import posixpath
 import re
+import subprocess
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
-from ssh_manager import SSHConfig, UnsupportedSSHRouteError, freeze_ssh_config
+from ssh_manager import (
+    SSHConfig,
+    UnsupportedSSHPlatformError,
+    UnsupportedSSHRouteError,
+    freeze_ssh_config,
+)
 from ssh_manager.redaction import raise_detached
 
 #: Resolved fields that identify where a connection lands.
@@ -551,13 +562,20 @@ class PinnedProfileSource:
                 "the Session Host endpoint records no valid SSH destination"
             )
         config: SSHConfig | None
+        timed_out = False
         try:
             config = self._inner.get_ssh_config()
+        except subprocess.TimeoutExpired:
+            config, timed_out = None, True
         except Exception:  # noqa: BLE001 -- normalized below, never chained
             config = None
+        # Raised outside the handlers: the resolver's message (alias, user,
+        # raw ssh -G output, a timeout's command line) must not ride along as
+        # __context__. A resolution that outlives its timeout is a transport
+        # timeout, as in frozen_route.
+        if timed_out:
+            raise SshTransportTimeout("resolving the mesh SSH profile timed out")
         if not isinstance(config, SSHConfig):
-            # Raised outside the handler: the resolver's message (alias, user,
-            # raw ssh -G output) must not ride along as __context__.
             raise SshDestinationError("could not resolve the mesh SSH profile")
         if not supported_profile(config, self._requested):
             raise SshDestinationError(
@@ -597,30 +615,40 @@ class PinnedProfileSource:
         return frozen
 
 
-#: How long freezing a route may spend in each ``ssh -G``.
+#: How long freezing a route may take, both of its ``ssh -G`` runs together.
 FREEZE_TIMEOUT = 15.0
 
 
 def frozen_route(config: SSHConfig) -> SSHConfig:
     """``config`` frozen to one vetted ``ssh -G`` view (see the module docs).
 
-    Raises a value-free, unchained :class:`SshDestinationError`: a route
-    through a proxy or tunnel device is reported as unsupported, anything
+    Raises a value-free, unchained :class:`SshDestinationError`: a Windows
+    bridge, or a route through a proxy or tunnel device, is reported as
+    unsupported; a freeze that outlives :data:`FREEZE_TIMEOUT` as
+    :class:`SshTransportTimeout` (still inconclusive, never dead); anything
     else (an unresolvable profile, a profile that adds forwarding, a file
     that cannot be stored privately) as a profile that cannot be frozen.
     """
+    error: SshDestinationError
     try:
         return freeze_ssh_config(config, timeout=FREEZE_TIMEOUT)
+    except UnsupportedSSHPlatformError:
+        error = SshDestinationError(
+            "far-side Session Hosts over mesh SSH are unsupported on a Windows "
+            "bridge until the frozen profile store is ACL-checked"
+        )
     except UnsupportedSSHRouteError:
-        message = (
+        error = SshDestinationError(
             "the mesh SSH profile routes through a proxy or tunnel, which "
             "far-side Session Hosts do not support yet"
         )
+    except subprocess.TimeoutExpired:
+        error = SshTransportTimeout("freezing the mesh SSH profile timed out")
     except Exception:  # normalized below, never chained
-        message = "could not freeze the mesh SSH profile"
-    # Raised detached: ssh -G's stderr and OS errors can name the
-    # destination, the login user or local paths.
-    raise_detached(SshDestinationError(message))
+        error = SshDestinationError("could not freeze the mesh SSH profile")
+    # Raised detached: ssh -G's stderr, a timeout's command line and OS errors
+    # can name the destination, the login user or local paths.
+    raise_detached(error)
 
 
 def pinned_config(config: SSHConfig, destination: Mapping[str, Any]) -> SSHConfig:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
 import traceback
 from collections.abc import Callable
 from pathlib import Path
@@ -28,7 +29,12 @@ from typing import Any
 import pytest
 import ssh_manager.manager as manager_mod
 import ssh_manager.proxy as proxy_mod
-from ssh_manager import ConnectionManager, SSHConfig
+from ssh_manager import (
+    ConnectionManager,
+    SSHConfig,
+    UnsupportedSSHPlatformError,
+    UnsupportedSSHRouteError,
+)
 from ssh_manager.platform import MultiplexMode, PlatformInfo
 
 from agent_bridge.session_host import ssh_destination
@@ -37,6 +43,7 @@ from agent_bridge.session_host.remote_stop import STOP_MARKER
 from agent_bridge.session_host.ssh_destination import (
     SshDestinationError,
     SshTransportError,
+    SshTransportTimeout,
     pinned_config,
 )
 from agent_bridge.session_host.ssh_remote_scripts import HOME_END_MARKER, VERIFY_MATCH
@@ -326,25 +333,53 @@ async def test_a_bundle_check_reply_must_be_exact_through_the_real_manager(
     _assert_value_free(caplog, tmp_path)
 
 
-def _refuse_proxy_route(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ssh_manager import UnsupportedSSHRouteError
+_FreezeRefusal = tuple[Callable[[], BaseException], type[BaseException], str]
+_FREEZE_REFUSALS: dict[str, _FreezeRefusal] = {
+    "proxy": (
+        lambda: UnsupportedSSHRouteError(f"ProxyJump jump-{SECRET} for {USER}@{HOST}"),
+        SshDestinationError,
+        "the mesh SSH profile routes through a proxy or tunnel, which far-side "
+        "Session Hosts do not support yet",
+    ),
+    # 4837147344: a Windows bridge cannot keep the frozen store private yet.
+    "windows": (
+        lambda: UnsupportedSSHPlatformError(f"store for {USER}@{HOST}"),
+        SshDestinationError,
+        "far-side Session Hosts over mesh SSH are unsupported on a Windows "
+        "bridge until the frozen profile store is ACL-checked",
+    ),
+    # 4837147511: a freeze that outlives its deadline is a transport timeout.
+    "timeout": (
+        lambda: subprocess.TimeoutExpired(["ssh", "-G", f"{USER}@{HOST}", SECRET], 15),
+        SshTransportTimeout,
+        "freezing the mesh SSH profile timed out",
+    ),
+}
+
+
+def _refuse_freeze(monkeypatch: pytest.MonkeyPatch, kind: str) -> tuple[type, str]:
+    build, error_type, message = _FREEZE_REFUSALS[kind]
 
     def refuse(_config: SSHConfig, **_kwargs: Any) -> SSHConfig:
-        raise UnsupportedSSHRouteError(f"ProxyJump jump-{SECRET} for {USER}@{HOST}")
+        raise build()
 
     monkeypatch.setattr(ssh_destination, "freeze_ssh_config", refuse)
+    return error_type, message
 
 
 @pytest.mark.asyncio
-async def test_a_proxy_routed_profile_is_refused_before_any_command_ssh(
+@pytest.mark.parametrize("kind", list(_FREEZE_REFUSALS))
+async def test_an_unfreezable_route_is_refused_before_any_command_ssh(
     ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
-    """4836253038: a profile whose route runs other ssh clients (ProxyJump or
-    ProxyCommand) is refused before the transport starts any ``ssh``; the
-    refusal is value-free and detached even inside a caller's handler (a
-    plain ``raise`` would attach the exception the caller is handling)."""
-    _refuse_proxy_route(monkeypatch)
+    """4836253038, 4837147344, 4837147511: a profile whose route runs other
+    ssh clients (ProxyJump or ProxyCommand), a Windows bridge and a freeze
+    that times out are each refused before the transport starts any ``ssh``,
+    the timeout as a transport timeout; the refusal is value-free and
+    detached even inside a caller's handler (a plain ``raise`` would attach
+    the exception the caller is handling)."""
+    error_type, message = _refuse_freeze(monkeypatch, kind)
     transport = MeshSshTransport(ALIAS, manager=ConnectionManager(), source=_Profile())
 
     try:
@@ -353,10 +388,38 @@ async def test_a_proxy_routed_profile_is_refused_before_any_command_ssh(
         with pytest.raises(SshDestinationError) as caught:
             await transport.run("true", timeout=30)
 
-    assert str(caught.value) == (
-        "the mesh SSH profile routes through a proxy or tunnel, which far-side "
-        "Session Hosts do not support yet"
-    )
+    assert type(caught.value) is error_type
+    assert str(caught.value) == message
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert ssh.argv == []
+    _assert_value_free(caplog, tmp_path)
+
+
+class _SlowProfile:
+    """A profile whose ``ssh -G`` outlives the resolver's timeout."""
+
+    def get_ssh_config(self) -> SSHConfig:
+        raise subprocess.TimeoutExpired(["ssh", "-G", f"{USER}@{HOST}", SECRET], 15)
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_profile_resolution_is_a_transport_timeout(
+    ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path,
+) -> None:
+    """4837147511 sibling: the profile's own ``ssh -G`` timing out is a
+    transport timeout too, not an unresolvable profile; value-free, detached
+    inside a caller's handler, and before any ``ssh`` connection."""
+    transport = MeshSshTransport(ALIAS, manager=ConnectionManager(), source=_SlowProfile())
+
+    try:
+        raise RuntimeError(f"caller failure naming {HOST}")
+    except RuntimeError:
+        with pytest.raises(SshDestinationError) as caught:
+            await transport.run("true", timeout=30)
+
+    assert type(caught.value) is SshTransportTimeout
+    assert str(caught.value) == "resolving the mesh SSH profile timed out"
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert ssh.argv == []
@@ -364,12 +427,14 @@ async def test_a_proxy_routed_profile_is_refused_before_any_command_ssh(
 
 
 @pytest.mark.asyncio
-async def test_a_proxy_routed_profile_leaves_a_stop_unconfirmed_without_ssh(
+@pytest.mark.parametrize("kind", list(_FREEZE_REFUSALS))
+async def test_an_unfreezable_route_leaves_a_stop_unconfirmed_without_ssh(
     session_manager: Any, ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
-    """4836253038 sibling: the remote stop refuses the route the same way."""
-    _refuse_proxy_route(monkeypatch)
+    """4836253038 sibling: the remote stop refuses the route the same way, and
+    a Windows bridge or a timed-out freeze leaves it unconfirmed, never dead."""
+    _refuse_freeze(monkeypatch, kind)
     record = _record()
 
     assert await session_manager._remote_reap_far_side(record, record.endpoint) is False

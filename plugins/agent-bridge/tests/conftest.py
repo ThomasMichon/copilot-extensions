@@ -77,7 +77,10 @@ def _isolate_runtime_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         ssh_destination, "freeze_ssh_config",
         lambda config, **_: replace(config, config_file=FROZEN_PROFILE_STUB),
     )
-    monkeypatch.setenv("SSH_MANAGER_FROZEN_DIR", str(tmp_path / "ssh-frozen"))
+    from ssh_manager import frozen_profile
+
+    store = Path(os.path.realpath(tmp_path)) / "ssh-frozen"
+    monkeypatch.setattr(frozen_profile, "frozen_dir", lambda: store)
 
 
 @pytest.fixture

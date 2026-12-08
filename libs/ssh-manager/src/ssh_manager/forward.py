@@ -33,7 +33,14 @@ from collections.abc import Sequence
 from typing import NoReturn
 
 from .config_sources import SSHConfig, SSHProfileResolutionError, resolve_effective_config
-from .frozen_profile import SSHProfileForwardingError, UnsupportedSSHRouteError, freeze_ssh_config
+from .frozen_profile import (
+    PROXY_KEYWORDS,
+    SSHProfileForwardingError,
+    UnsupportedSSHPlatformError,
+    UnsupportedSSHRouteError,
+    freeze_ssh_config,
+    require_frozen_argv,
+)
 from .process import terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 from .redaction import RedactedSSHConnectionError, await_task, redacted_body, redacted_exit
@@ -89,6 +96,11 @@ def forwards_only_one_local(resolved: Sequence[tuple[str, str]]) -> bool:
         and values.get("clearallforwardings", "no") == "no"
         and values.get("tunnel", "false") in ("false", "no")
     )
+
+
+def _routes_directly(resolved: Sequence[tuple[str, str]]) -> bool:
+    values = dict(resolved)
+    return all(values.get(key, "none").casefold() == "none" for key in PROXY_KEYWORDS)
 
 
 def build_forward_ssh_args(
@@ -259,7 +271,12 @@ class LocalForward:
     check included, runs that private ``-F`` copy: OpenSSH evaluates nothing
     again when the process starts (no ``Match exec``, ``Include`` or edited
     profile), and a route through a ``ProxyJump``/``ProxyCommand`` hop, whose
-    own ``ssh`` client would read the profile again, is refused.
+    own ``ssh`` client would read the profile again, is refused. The final
+    command line, ``extra_options`` included, must still hold that profile
+    (:func:`~.frozen_profile.require_frozen_argv`): a proxy, ``Match``,
+    ``Include``, tunnel device or second ``-F`` added there is refused before
+    the check. Exact forwards are refused on Windows until the frozen store
+    is ACL-checked.
     """
 
     def __init__(
@@ -384,6 +401,11 @@ class LocalForward:
                 freeze_ssh_config, self._config, timeout=EXACT_FORWARDS_RESOLVE_TIMEOUT,
             )
             return self._frozen
+        except UnsupportedSSHPlatformError:
+            detail = (
+                "exact local forwards are unsupported on Windows until the frozen "
+                "ssh profile store is ACL-checked"
+            )
         except UnsupportedSSHRouteError:
             detail = (
                 "the ssh configuration routes through a proxy or tunnel, which an "
@@ -405,7 +427,23 @@ class LocalForward:
         raise ConnectionError(detail)
 
     async def _require_exact_forwards(self, args: list[str], config: SSHConfig) -> None:
-        """Refuse unless ``args`` would forward exactly the requested ``-L``."""
+        """Refuse unless ``args`` would forward exactly the requested ``-L``.
+
+        The final command line (``extra_options`` included) must first hold
+        the frozen profile (:func:`~.frozen_profile.require_frozen_argv`), and
+        its resolved view must route directly, with no proxy.
+        """
+        try:
+            require_frozen_argv(args, config)
+            routed = False
+        except UnsupportedSSHRouteError:
+            routed = True
+        if routed:
+            # Raised outside the handler, like every refusal here.
+            self._raise_refusal(
+                "the local forward's ssh command adds a proxy, tunnel or "
+                "configuration beyond its frozen profile"
+            )
         try:
             resolved = await asyncio.to_thread(
                 resolve_effective_config, args,
@@ -416,13 +454,17 @@ class LocalForward:
             # Raised below, outside this handler: ssh -G's stderr can name the
             # destination and must not ride along as context.
             resolved = None
-        if resolved is not None and forwards_only_one_local(resolved):
+        if resolved is None:
+            detail = "could not resolve the local forward's ssh configuration"
+        elif not _routes_directly(resolved):
+            detail = (
+                "the ssh configuration routes through a proxy or tunnel, which an "
+                "exact local forward does not support"
+            )
+        elif not forwards_only_one_local(resolved):
+            detail = "the ssh configuration adds forwarding beyond the requested local forward"
+        else:
             return
-        detail = (
-            "could not resolve the local forward's ssh configuration"
-            if resolved is None
-            else "the ssh configuration adds forwarding beyond the requested local forward"
-        )
         self._raise_refusal(detail)
 
     @redacted_exit("local forward refresh")

@@ -14,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 import shutil
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,7 +22,7 @@ import pytest
 from ssh_manager import LocalForward
 from ssh_manager.config_sources import SSHConfig
 from ssh_manager.forward import forwards_only_one_local
-from ssh_manager.frozen_profile import frozen_dir
+import ssh_manager.frozen_profile as frozen_profile
 from ssh_manager.redaction import RedactedSSHConnectionError
 
 pytestmark = pytest.mark.skipif(
@@ -139,7 +140,7 @@ async def test_every_attempt_runs_one_frozen_profile(
     argv = [str(arg) for arg in spawns.calls[0]]
     frozen = argv[argv.index("-F") + 1]
     assert argv.count("-F") == 1 and frozen != str(tmp_path / "ssh_config")
-    assert Path(frozen).parent == frozen_dir()
+    assert Path(frozen).parent == frozen_profile.frozen_dir()
     assert marker.read_text(encoding="utf-8").count("x") == evaluations
 
 
@@ -165,6 +166,46 @@ async def test_a_route_through_a_hop_is_refused_before_any_spawn(
     assert _MARK not in str(caught.value) and str(tmp_path) not in str(caught.value)
     assert isinstance(caught.value, RedactedSSHConnectionError) is redact
     assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("option", [
+    {"ProxyJump": f"jump-{_MARK}"},
+    {"ProxyCommand": f"nc {_MARK} %p"},
+    {"Include": f"/{_MARK}"},
+], ids=["proxy-jump", "proxy-command", "include"])
+async def test_extra_options_cannot_leave_the_frozen_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: dict[str, str],
+) -> None:
+    """4837147209: the forward's own ``extra_options`` are part of the final
+    command line the frozen-profile check reads."""
+    forward, spawns = _forward(tmp_path, "", monkeypatch, extra_options=option)
+
+    with pytest.raises(ConnectionError) as caught:
+        await forward.establish()
+
+    assert spawns.calls == []
+    assert "beyond its frozen profile" in str(caught.value)
+    assert _MARK not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_an_exact_forward_is_refused_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4837147344: no frozen profile, so no exact forward, on a Windows bridge."""
+    forward, spawns = _forward(tmp_path, "", monkeypatch)
+    monkeypatch.setattr(frozen_profile, "sys", SimpleNamespace(platform="win32"))
+
+    with pytest.raises(ConnectionError) as caught:
+        await forward.establish()
+
+    assert spawns.calls == []
+    assert str(caught.value) == (
+        "exact local forwards are unsupported on Windows until the frozen "
+        "ssh profile store is ACL-checked"
+    )
 
 
 @pytest.mark.asyncio

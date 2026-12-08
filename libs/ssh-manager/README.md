@@ -110,7 +110,10 @@ Children without a confirmed exit remain registered to their connection.
   once (`freeze_ssh_config`, below) and runs every attempt from that private
   `-F` copy, so a `Match exec`, an `Include` or a profile edit is not
   evaluated again when ssh starts, and it refuses a route through a
-  `ProxyJump`, `ProxyCommand` or tunnel device. Before each attempt it
+  `ProxyJump`, `ProxyCommand` or tunnel device, as well as a final command
+  line (`extra_options` included) that adds one, a `Match`, an `Include` or a
+  second `-F` (`require_frozen_argv`, below). It is refused on Windows until
+  the frozen store is ACL-checked. Before each attempt it
   resolves its own ssh command's effective configuration with `ssh -G`
   (bounded at 15 s) and refuses to start ssh unless that configuration has
   exactly the one requested `LocalForward` and no `RemoteForward`,
@@ -272,16 +275,34 @@ is not valid UTF-8 is an `SSHProfileResolutionError` that names no value.
 
 `ssh_manager.freeze_ssh_config(config, timeout=...)` resolves a config's
 command line once with `ssh -G` and returns the config with a private `-F`
-copy of that view (a `0600` file named by its digest in a `0700` directory,
-`~/.ssh-manager/frozen` unless `SSH_MANAGER_FROZEN_DIR` is set). With `-F`,
-OpenSSH reads neither `~/.ssh/config` nor the system configuration, so every
-process started from the returned config runs the vetted view; command-line
-`-o` options still win. It raises `UnsupportedSSHRouteError` for a
-`ProxyJump`, `ProxyCommand` or tunnel device (a hop's own client would read
-the profile again), `SSHProfileForwardingError` when the view opens any
-forward, and `SSHProfileResolutionError` when it cannot be resolved, stored
-privately or resolved back to the same view. Both subclass
+copy of that view: a `0600` file named by its digest in the fixed per-user
+store `~/.ssh-manager/frozen` under the real home directory, with no override.
+The store is opened by walking its path from `/` without following links:
+every directory above it must be owned by this account or root and not group
+or world writable unless sticky, and the store itself is made `0700`; any
+other path is refused. A path value holding whitespace (an `IdentityFile`,
+say) is written back quoted. With `-F`, OpenSSH reads neither `~/.ssh/config`
+nor the system configuration, so every process started from the returned
+config runs the vetted view; command-line `-o` options still win. One
+`timeout` bounds the whole freeze (both `ssh -G` runs); running out raises
+`subprocess.TimeoutExpired`. It raises `UnsupportedSSHPlatformError` on
+Windows, before running anything, until the store's access control lists are
+checked; `UnsupportedSSHRouteError` for a `ProxyJump`, `ProxyCommand` (the
+config's own `proxy_command` included) or tunnel device (a hop's own client
+would read the profile again); `SSHProfileForwardingError` when the view
+opens any forward; and `SSHProfileResolutionError` when it cannot be
+resolved, stored privately or resolved back to the same view. All subclass
 `SSHProfileResolutionError`.
+
+Every ssh process ssh-manager starts for a frozen config
+(`is_frozen_config`) -- the control master, its commands, `-O` controls,
+health checks and local forwards -- first passes
+`ssh_manager.require_frozen_argv(argv, config)` on its final command line. It
+raises a value-free `UnsupportedSSHRouteError`, before anything starts, for a
+command line that names any `-F` other than the frozen file, adds a
+`ProxyJump`/`ProxyCommand` (`-J` included) other than `none`, a `Match`, an
+`Include` or a tunnel device (`-w`, `Tunnel`), or carries a `-o` it cannot
+read as a bare keyword and value.
 
 `SSHProfileSource` raises the public `SSHProfileResolutionError` when OpenSSH
 is absent, rejects the selected profile, or returns no effective configuration.
