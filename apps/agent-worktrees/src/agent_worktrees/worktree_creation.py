@@ -42,6 +42,7 @@ from . import (
     permissions,
     profile_assignment,
     session_id_allocation,
+    session_model_state,
     state_root as state_root_mod,
     tracking,
     tracking_write,
@@ -481,6 +482,7 @@ def _create_worktree_core(
     identity_mode: IdentityMode = "legacy",
     build_launch_plan: bool = True,
     receiving_allocation: ReceivingAllocation | None = None,
+    copilot_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a new worktree and return a dict with worktree info + launch plan.
 
@@ -556,8 +558,19 @@ def _create_worktree_core(
         }
         if receiving_allocation is not None:
             options["receiving_allocation"] = receiving_allocation
+        if copilot_args:
+            options["copilot_args"] = list(copilot_args)
+        seed_facts = (
+            session_model_state.yaml_fields(
+                session_model_state.selection_from_cli_args(copilot_args)
+            )
+            if copilot_args else {}
+        )
+        facts = creation_requests.allocation_facts(config, **options)
+        if seed_facts:
+            facts = {**facts, "model_selection": seed_facts}
         return creation_requests.create(
-            config, creation_key, creation_requests.allocation_facts(config, **options),
+            config, creation_key, facts,
             lambda reserve: _create_worktree_core(config, **options, creation_intent=reserve),
             validate_record=lambda record: require_record_mutation(record, config),
             validate_replay=lambda record, receipt: creation_replay.require_completed_record(
@@ -640,7 +653,7 @@ def _create_worktree_core(
     fake_args = None
     if launches_copilot or pending_seed:
         fake_args = argparse.Namespace(
-            copilot_args=[],
+            copilot_args=list(copilot_args or []),
             recovery=recovery,
             no_mux=no_mux,
             no_resume=False,
@@ -878,6 +891,7 @@ def _create_worktree_core(
                 # an explicit --owner-ref). Absent = unclaimed.
                 owner_ref=owner_ref or None,
                 bound_agent=bound_agent or None,
+                model_selection=session_model_state.selection_from_cli_args(copilot_args) if copilot_args else None,
                 pending_seed=None,
                 creation_nonce=receiving_nonce,
                 **record_options,

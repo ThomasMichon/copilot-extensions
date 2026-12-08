@@ -43,7 +43,7 @@ COPILOT_ARGS=()
 native_value_option() {
     case "$1" in
         -C|-i|--interactive|-p|--prompt|--model|--reasoning-effort|\
-        --context|--auto-tier|--agent|-n|--name|--session-id|\
+        --fusion-tier|--context|--auto-tier|--agent|-n|--name|--session-id|\
         --log-dir|--extension-sdk-path|--log-level|--stream|--output-format|\
         --add-dir|--attachment|--disable-mcp-server|--add-github-mcp-toolset|\
         --add-github-mcp-tool|--plugin-dir|--additional-mcp-config|--mcp-github-auth|\

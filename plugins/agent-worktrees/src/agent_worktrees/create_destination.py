@@ -9,6 +9,7 @@ import os
 import secrets
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 from machine_transport import (
     known_environment_label, resolve_machine_selection, resolve_ssh_target, split_machine_environment,
@@ -27,7 +28,7 @@ _LOG = logging.getLogger(__name__)
 class DestinationCreationFailure(CreationRequestFailure):
     """Keep the original retry identity visible after uncertain receiving effects."""
 
-    def __init__(self, status: str, message: str, recovery: dict) -> None:
+    def __init__(self, status: str, message: str, recovery: dict[str, Any]) -> None:
         super().__init__(
             status, f"{message}; recover original request with --creation-request-id "
             f"{recovery['request_id']}"
@@ -36,14 +37,14 @@ class DestinationCreationFailure(CreationRequestFailure):
         )
         self.recovery = recovery
 
-    def payload(self) -> dict:
+    def payload(self) -> dict[str, Any]:
         return {**super().payload(), "allocation": self.recovery}
 
 
 def _cwd_project(cwd: Path) -> str | None:
     from .front_door_cli import _reverse_lookup_project
 
-    anchor = invocation_project._git_toplevel(cwd)
+    anchor = cast(Any, invocation_project)._git_toplevel(cwd)
     return _reverse_lookup_project(anchor) if anchor is not None else None
 
 
@@ -56,6 +57,7 @@ def _origin(
         parsed_owner.project if parsed_owner is not None and parsed_owner.is_qualified
         else project or cfg.project_name()
     )
+    assert context_project is not None
     config = cfg.load_project_config(context_project)
     if not owner_ref and not standalone:
         record = worktree_identity.tracked_invocation_record(
@@ -81,7 +83,7 @@ def _origin(
 
 def _creator(owner_ref: str | None) -> tuple[str, Path]:
     parsed = tracking.parse_claim_ref(owner_ref) if owner_ref else None
-    if parsed is None or not parsed.is_qualified or parsed.is_anchor:
+    if parsed is None or not parsed.is_qualified or parsed.is_anchor or not owner_ref or not parsed.project:
         raise ValueError("remote creation requires a managed origin worktree; anchors are not creators")
     config = cfg.load_project_config(parsed.project)
     path, _, error = claims_cli._resolve_owner_ref_record_path(owner_ref, config)
@@ -98,7 +100,7 @@ def _creator(owner_ref: str | None) -> tuple[str, Path]:
     return creator, path
 
 
-def _target(config: cfg.Config, machine: str | None, project: str) -> dict:
+def _target(config: cfg.Config, machine: str | None, project: str) -> dict[str, Any]:
     context = execution_spaces.current_execution_context(config)
     current = context.execution_machine
     if machine is None:
@@ -132,7 +134,7 @@ def _target(config: cfg.Config, machine: str | None, project: str) -> dict:
     return target
 
 
-def _receiver_capabilities(creator: str, target: dict) -> None:
+def _receiver_capabilities(creator: str, target: dict[str, Any]) -> None:
     value = remote.capabilities(creator, target)
     expected = {
         "schema": allocation.SCHEMA, "version": allocation.VERSION, "role": "receiver",
@@ -167,7 +169,7 @@ def _receiver_capabilities(creator: str, target: dict) -> None:
             raise ValueError("selected receiver lacks original dispatch cohort support; update the receiver")
 
 
-def _origin_operation(creator: str, path: Path, operation: str, payload: dict) -> dict:
+def _origin_operation(creator: str, path: Path, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
     result = tracking_write.run_direct("worktree_allocation", {
         "schema": allocation.SCHEMA, "version": allocation.VERSION,
         "operation": operation, "input": payload, "owner_ref": creator, "yaml_path": str(path),
@@ -175,7 +177,7 @@ def _origin_operation(creator: str, path: Path, operation: str, payload: dict) -
     if result.get("ok") is not True:
         raise ValueError(result.get("message") or "origin allocation transaction refused")
     metadata = result.get("producer")
-    if not allocation.valid_metadata(metadata) or metadata["creator"] != creator:
+    if not isinstance(metadata, dict) or not allocation.valid_metadata(metadata) or metadata["creator"] != creator:
         raise ValueError("origin allocation transaction returned invalid responsibility")
     return metadata
 
@@ -190,10 +192,29 @@ def creation_kind(args: argparse.Namespace) -> str:
     return "bridge" if bridge else "system" if system else "session"
 
 
-def _remote_options(args: argparse.Namespace, dispatch_attempt: dict | None) -> dict:
+def _seed_copilot_args(args: argparse.Namespace) -> list[str]:
+    out: list[str] = []
+    for attr, flag in (
+        ("seed_model", "--model"),
+        ("seed_reasoning_effort", "--reasoning-effort"),
+        ("seed_fusion_tier", "--fusion-tier"),
+        ("seed_context_tier", "--context"),
+    ):
+        val = getattr(args, attr, None)
+        if isinstance(val, str) and val.strip():
+            out.extend([flag, val.strip()])
+    return out
+
+
+def _remote_options(args: argparse.Namespace, dispatch_attempt: dict[str, Any] | None) -> dict[str, Any]:
     if getattr(args, "seed", None) is not None:
         raise ValueError("remote create does not support --seed; stage prompts through the composing host")
-    options: dict = {"kind": creation_kind(args), "no_pair": bool(
+    if _seed_copilot_args(args):
+        raise ValueError(
+            "remote create does not support --model/--reasoning-effort/--fusion-tier/--context; "
+            "pass model options when launching the session"
+        )
+    options: dict[str, Any] = {"kind": creation_kind(args), "no_pair": bool(
         getattr(args, "no_pair", False) or os.environ.get("AGENT_WORKTREES_NO_PAIR"),
     )}
     for field in ("interface", "origin", "bound_agent", "caller_worktree"):
@@ -215,9 +236,9 @@ def creation_request_id(key: str) -> str:
 
 
 def _remote_create(
-    args: argparse.Namespace, owner_ref: str | None, target: dict,
-    dispatch_attempt: dict | None,
-) -> dict:
+    args: argparse.Namespace, owner_ref: str | None, target: dict[str, Any],
+    dispatch_attempt: dict[str, Any] | None,
+) -> dict[str, Any]:
     if getattr(args, "no_owner", False) or getattr(args, "system", False):
         raise ValueError("remote create requires origin ownership; --no-owner and --system are not supported")
     creator, path = _creator(owner_ref)
@@ -304,9 +325,9 @@ def _remote_create(
 
 
 def create(
-    args: argparse.Namespace, *, owner_ref: str | None, dispatch_attempt: dict | None,
-    invocation_cwd: Path, create_local: Callable[..., dict],
-) -> dict:
+    args: argparse.Namespace, *, owner_ref: str | None, dispatch_attempt: dict[str, Any] | None,
+    invocation_cwd: Path, create_local: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
     """Capture origin before selecting a destination or changing ambient project."""
     kind = creation_kind(args)
     standalone = bool(getattr(args, "no_owner", False) or getattr(args, "system", False))
@@ -330,6 +351,7 @@ def create(
             project_state.ensure_project_state(destination_project)
         config = cfg.load_config()
         system = getattr(args, "system", False)
+        seed_args = _seed_copilot_args(args)
         return create_local(
             config, no_mux=True, kind=kind,
             owner=(getattr(args, "owner", None) or getattr(args, "name", None)) if system else None,
@@ -339,6 +361,7 @@ def create(
             owner_ref=None if standalone else origin_owner, inherit_parent_session=not standalone,
             dispatch_attempt=dispatch_attempt, bound_agent=getattr(args, "bound_agent", None),
             no_pair=getattr(args, "no_pair", False), pending_seed=getattr(args, "seed", None),
+            **({"copilot_args": seed_args} if seed_args else {}),
             creation_key=getattr(args, "creation_key", None),
             build_launch_plan=False, identity_mode="tuple-v1",
         )
