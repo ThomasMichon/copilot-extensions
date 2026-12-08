@@ -55,8 +55,13 @@ def preparer() -> Path:
 def prepare_footprint(
     tool: Path, resolved: ResolvedSource, output: Path, *,
     deadline: float, environment: dict[str, str] | None = None,
+    applications: tuple[str, ...] = (),
 ) -> Path:
-    """Export a complete Manager footprint with the running payload's producer."""
+    """Export a complete footprint with the running payload's producer.
+
+    ``applications`` names the applications to prepare with their first-party
+    closure; none prepares the Manager alone.
+    """
     from .engine_environment import _engine_environment
 
     remaining = deadline - time.monotonic()
@@ -73,6 +78,8 @@ def prepare_footprint(
         "--main-head", resolved.main_head, "--branch", resolved.selection.branch,
         "--output", native(output), "--timeout", str(remaining),
     ]
+    for name in applications:
+        command.extend(["--application", name])
     if Path(resolved.selection.repo).is_absolute():
         command.extend(["--source-descriptor", json.dumps({
             "source": "directory", "path": resolved.selection.repo,

@@ -130,6 +130,7 @@ class FakeSteps:
     def __init__(
         self, home: Path, *, on_switch: Callable[[], object] | None = None,
         problems: tuple[dict[str, Any], ...] = (), unswitch_error: Exception | None = None,
+        restored_error: Exception | None = None,
     ) -> None:
         self.home = home
         self.calls: list[str] = []
@@ -138,6 +139,7 @@ class FakeSteps:
         self.on_switch = on_switch
         self.problems = problems
         self.unswitch_error = unswitch_error
+        self.restored_error = restored_error
 
     def preflight(self, context: migration.Context) -> list[dict[str, Any]]:
         self.calls.append("preflight")
@@ -167,6 +169,16 @@ class FakeSteps:
             raise self.unswitch_error
         return {}
 
+    def restored(self, context: migration.Context) -> dict[str, Any]:
+        self.calls.append("restored")
+        if self.restored_error is not None:
+            raise self.restored_error
+        return {}
+
+    def keep(self, context: migration.Context) -> dict[str, Any]:
+        self.calls.append("keep")
+        return {}
+
     def resume(self, context: migration.Context) -> dict[str, Any]:
         self.calls.append("resume")
         return {}
@@ -192,7 +204,8 @@ def assert_completion_notice(home: Path, result: dict[str, Any], owner: str) -> 
 
 
 def run(
-    action: Callable[..., dict[str, Any]], home: Path, steps: FakeSteps, owner: str = "session-1",
+    action: Callable[..., dict[str, Any]], home: Path, steps: migration.Steps,
+    owner: str = "session-1",
     enumerator: processes.Enumerator = nothing_running,
 ) -> dict[str, Any]:
     return action(home, steps, owner_session=owner, drain_timeout=0, enumerator=enumerator)

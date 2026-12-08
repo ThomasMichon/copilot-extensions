@@ -364,6 +364,7 @@
       "files": [
         "accumulate_bumps.py",
         "application_footprint.py",
+        "application_roster.py",
         "bootstrap_manager_release.py",
         "application_sources.py",
         "artifact_attestation.py",

@@ -537,9 +537,13 @@ def test_footprint_preparation_takes_published_applications_only_when_opted_in(
         return
     assert preparation.prepare_footprint(
         provider.parent / "prepare_runtime_source.py", resolved, output, deadline=deadline,
+        applications=("worktree-manager", "agent-dispatch"),
     ) == output / "footprint"
     (command,) = commands
     assert ("--published-applications" in command) == (selector is not None and selector.startswith("new"))
+    assert [command[index + 1] for index, part in enumerate(command) if part == "--application"] == [
+        "worktree-manager", "agent-dispatch",
+    ]
 
 
 def test_preparer_prefers_complete_packaged_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -549,6 +553,32 @@ def test_preparer_prefers_complete_packaged_provider(tmp_path: Path, monkeypatch
         (directory / "prepare_runtime_source.py").write_text("# fixture")
     monkeypatch.setattr(preparation, "_runtime_scripts", lambda: tmp_path)
     assert preparation.preparer() == tmp_path / "runtime-source-tools" / "tools" / "prepare_runtime_source.py"
+
+
+def _materialized_canonical_inputs(checkout: Path) -> list[str]:
+    """Canonical sources promotion materializes into a composed checkout's consumers."""
+    import ast
+    import importlib.util
+
+    engine = ast.parse((checkout / "tools" / "installer_engine_ref.py").read_text(encoding="utf-8"))
+    declared = {
+        node.targets[0].id: ast.literal_eval(node.value) for node in engine.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("FILES", "SUPPORT_FILES")
+    }
+    inputs = [f"libs/installer-engine/{name}" for name in (*declared["FILES"], *declared["SUPPORT_FILES"])]
+    spec = importlib.util.spec_from_file_location(
+        "_fixture_command_evidence", checkout / "libs" / "payload-invocation" / "command_evidence.py",
+    )
+    assert spec and spec.loader
+    evidence = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(evidence)
+    inputs += [
+        f"libs/{library}/src/{package}/{name}"
+        for package, library, names in evidence.INPUTS for name in names
+    ]
+    inputs += [*evidence.NATIVE_INPUTS.values(), "libs/process-telemetry/src/process_telemetry/command_errors_assets.py"]
+    return inputs
 
 
 def test_packaged_footprint_producer_composes_without_checkout_tool_imports(tmp_path: Path) -> None:
@@ -586,6 +616,11 @@ def test_packaged_footprint_producer_composes_without_checkout_tool_imports(tmp_
             destination = bundle / group["payloadDir"].removeprefix(prefix) / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(checkout / group["canonicalDir"] / name, destination)
+    for relative in _materialized_canonical_inputs(checkout):
+        destination = repository / relative
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(checkout / relative, destination)
     generator = bundle / "libs" / "payload-invocation" / "generate.py"
     cached_generator = tmp_path / "cached-generator.py"
     generator.rename(cached_generator)

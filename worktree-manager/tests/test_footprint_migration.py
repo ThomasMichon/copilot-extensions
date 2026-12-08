@@ -171,7 +171,7 @@ def test_apply_refuses_when_target_root_holds_foreign_state(home: Path) -> None:
     assert tree(home) == before
 
 
-def test_plan_is_read_only_and_real_apply_refuses_unwired_steps(
+def test_plan_is_read_only_and_real_apply_refuses_a_missing_footprint(
     home: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     legacy_profile(home)
@@ -187,12 +187,15 @@ def test_plan_is_read_only_and_real_apply_refuses_unwired_steps(
     kinds = {(root["app"], root["kind"]) for root in plan["stateMap"]["roots"]}
     assert {("agent-worktrees", "registry"), ("agent-worktrees", "state"),
             ("demo", "project"), ("agent-dispatch", "app")} <= kinds
-    assert not plan["ready"]
-    reasons = {refusal["reason"] for refusal in plan["refusals"]}
-    assert {"source-tree-required", "setup-unwired"} <= reasons
+    assert plan["receivers"] == []
 
-    assert migration.main(["migrate", "--apply", "--owner-session", "session-1"]) == 2
+    missing = home.parent / "no-footprint"
+    assert migration.main([
+        "migrate", "--apply", "--owner-session", "session-1", "--footprint", str(missing),
+    ]) == 2
     refused = json.loads(capsys.readouterr().out)
     assert refused["outcome"] == "refused"
+    assert {"step": "stage", "reason": "stage-footprint-missing",
+            "path": str(missing)} in refused["refusals"]
     assert tree(home) == before
     assert not (home / ".copilot-extensions" / "maintenance.json").exists()
