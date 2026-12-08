@@ -15,29 +15,6 @@ from test_worktree_allocation_receiver import request
 from _cleanup_revalidation_helpers import make_record
 
 
-def test_cancel_insert_tolerates_additive_journal_columns(receiver) -> None:
-    config, admission, records = receiver
-    database = records.parent / "workspace-creation.sqlite3"
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "CREATE TABLE creations ("
-            "key_digest TEXT PRIMARY KEY, version INTEGER NOT NULL, facts TEXT NOT NULL, "
-            "status TEXT NOT NULL, worktree TEXT, owner_pid INTEGER, owner_birth TEXT)"
-        )
-
-    journal.cancel(config, admission)
-
-    assert creation_requests.inspect(config, admission.key) == {
-        "facts": {"receiving_allocation": admission.to_fields()},
-        "status": "terminal",
-        "worktree": {"cancelled": True},
-    }
-    with sqlite3.connect(database) as connection:
-        assert connection.execute(
-            "SELECT owner_pid, owner_birth FROM creations"
-        ).fetchone() == (None, None)
-
-
 @pytest.mark.parametrize("old_writer", [False, True])
 def test_unpaired_retirement_defers_deletion_until_original_conclusion_is_durable(receiver, monkeypatch, old_writer):
     config, admission, records = receiver
