@@ -17,6 +17,7 @@ on:
       - .github/workflows/new-footprint-bootstrap-acceptance.yml
       - install/new-footprint/**
       - tools/application_footprint.py
+      - tools/application_roster.py
       - tools/artifact_attestation.py
       - tools/artifact_bundle_validation.py
       - tools/artifact_release_discovery.py

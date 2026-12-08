@@ -72,6 +72,19 @@ _EXCLUDED_NAMES = frozenset({
     "cache", "list-cache", "token-cache", "review-cache", "managed-mux-cache.json",
     "plugin-reconcile-cache.json", "worktree-status-cache.sqlite3",
 })
+# Installer-owned application-root scaffolding: activation regenerates it with
+# its own root's paths, so carrying it across would point one footprint at the
+# other. Excluded only directly under an application root (``StateRoot``); nested
+# names and project roots' files of the same name are ordinary state.
+_ROOT_SCAFFOLDING = frozenset({
+    "snapshots", "payload-dir", "payload-origin", "stamped-version", "running-version.json",
+    "resolve-runtime.ps1", "resolve-runtime.sh", "versioned_runtime.py",
+    "versioned_runtime_leases.py", "versioned_runtime_construction.py",
+    "versioned_runtime_source.py", "versioned_runtime_publication.py",
+    "installation-context.ps1", "installation-context.sh", "guest-environment.ps1",
+    "guest-environment.sh", "json-query.awk", "serve-service.ps1", "supervise-service.ps1",
+    "supervise-service.sh", "service.ps1", "service.sh", "start-agent-bridge.ps1",
+})
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
     "-locks", "-routing", "-leases", ".migrating",
@@ -122,12 +135,19 @@ class StateRoot:
     only: frozenset[str] | None = None
     skip: frozenset[str] = frozenset()
 
+    def _admits(self, top: str) -> bool:
+        # Installer scaffolding sits only at an application root; a project's
+        # identically named files are ordinary state.
+        return top not in _fold(self.skip) and (
+            self.kind == "project" or top not in _ROOT_SCAFFOLDING
+        )
+
     def forward(self, rel: tuple[str, ...]) -> bool:
         top = rel[0].casefold()
-        return (self.only is None or top in _fold(self.only)) and top not in _fold(self.skip)
+        return (self.only is None or top in _fold(self.only)) and self._admits(top)
 
     def reverse(self, rel: tuple[str, ...]) -> bool:
-        return rel[0].casefold() not in _fold(self.skip)
+        return self._admits(rel[0].casefold())
 
     def report(self) -> dict[str, Any]:
         return {
@@ -597,7 +617,10 @@ def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[s
 
 
 def latest_applied(home: Path) -> dict[str, Any] | None:
-    journals = read_journals(home)
+    return _latest_applied(read_journals(home))
+
+
+def _latest_applied(journals: list[dict[str, Any]]) -> dict[str, Any] | None:
     reverted = {
         journal.get("revertsMigrationId") for journal in journals
         if journal.get("direction") == "new-to-legacy" and journal.get("state") == "rolled-back"
@@ -609,6 +632,30 @@ def latest_applied(home: Path) -> dict[str, Any] | None:
         and journal.get("migrationId") not in reverted
     ]
     return applied[-1] if applied else None
+
+
+def owed_starts(home: Path, *, forward: bool, current: str) -> list[str]:
+    """Services an earlier kept failure left down, which the next switch owes a start.
+
+    A kept apply names them in the applied journal (``restart``), which a rollback
+    reads; a kept rollback names them in its own journal, which reverts that applied
+    migration without rolling it back, and which the next apply reads.
+    """
+    journals = [journal for journal in read_journals(home) if journal.get("migrationId") != current]
+    applied = _latest_applied(journals)
+    if applied is None:
+        return []
+    if forward:
+        owed = [
+            app for journal in journals
+            if journal.get("direction") == "new-to-legacy"
+            and journal.get("revertsMigrationId") == applied.get("migrationId")
+            and journal.get("state") != "rolled-back"
+            for app in journal.get("restart", ())
+        ]
+    else:
+        owed = list(applied.get("restart", ()))
+    return sorted({app for app in owed if isinstance(app, str)})
 
 
 def _root_of(entry: dict[str, Any], side: str) -> Path:
