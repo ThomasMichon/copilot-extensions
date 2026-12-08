@@ -11,10 +11,14 @@ from typing import Any
 
 from agent_procutil import no_window_kwargs
 
+from .automatic_updates_absence import (
+    LEGACY_NAME as LEGACY_NAME,
+    SELF_NAME as SELF_NAME,
+    path_present,
+    read_linux_absence,
+)
 from .automatic_updates_policy import PolicyError
 
-LEGACY_NAME = "agent-machines-fleet-update-sweep"
-SELF_NAME = "agent-machines-self-update-sweep"
 _MACHINES_CAPABILITIES = {
     "self-sweep-automatic-ownership/v1",
     "runtime-repair-automatic-ownership/v1",
@@ -84,7 +88,7 @@ def installed_inventory() -> dict[str, Any] | None:
     base = agent_plugin_runtime.resolve_installed_plugin_command("agent-machines")
     if base is None:
         root = agent_plugin_runtime.legacy_plugin_root("agent-machines")
-        if any((root / name).exists() for name in ("current-version", "deploy-manifest.json")):
+        if any(path_present(root / name) for name in ("current-version", "deploy-manifest.json")):
             raise PolicyError("Agent Machines installation exists but its inventory runtime is unavailable")
         return None
     completed = subprocess.run(
@@ -141,91 +145,13 @@ def installed_inventory() -> dict[str, Any] | None:
 
 
 def legacy_triggers() -> list[str]:
-    if sys.platform == "win32":
-        script = (
-            "$ErrorActionPreference='Stop'; "
-            "try { $tasks=@(Get-ScheduledTask -ErrorAction Stop | "
-            "Where-Object {$_.TaskName -in @('agent-machines-fleet-update-sweep',"
-            "'agent-machines-self-update-sweep')}); "
-            "@($tasks | Select-Object TaskName,TaskPath,State) | "
-            "ConvertTo-Json -Compress } catch { [Console]::Error.WriteLine($_); exit 1 }"
+    if sys.platform != "linux":
+        raise PolicyError(
+            "legacy scheduler absence requires qualified installed Machines inventory "
+            f"on {sys.platform}; no fallback scheduler commands were run"
         )
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, timeout=20, check=False,
-            **no_window_kwargs(),
-        )
-        if result.returncode != 0:
-            raise PolicyError("could not inventory legacy scheduled updates: " + result.stderr.strip())
-        try:
-            value = json.loads(result.stdout) if result.stdout.strip() else []
-        except ValueError as exc:
-            raise PolicyError("invalid legacy task inventory") from exc
-        if isinstance(value, dict):
-            value = [value]
-        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-            raise PolicyError("invalid legacy task inventory")
-        blockers = []
-        for task in value:
-            name, state = task.get("TaskName"), task.get("State")
-            if name not in (LEGACY_NAME, SELF_NAME) or state not in ("Ready", "Disabled", "Running", "Queued", 1, 2, 3, 4):
-                raise PolicyError("legacy task state could not be verified")
-            if name == LEGACY_NAME or state in ("Running", "Queued", 2, 4):
-                blockers.append(f"{task.get('TaskPath', '')}{name} ({state})")
-        return blockers
     config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-    directories = dict.fromkeys((
-        config / "systemd" / "user", Path.home() / ".config" / "systemd" / "user",
-    ))
-    paths = [
-        directory / f"{LEGACY_NAME}.{suffix}"
-        for directory in directories for suffix in ("timer", "service")
-    ]
-    installed = [str(path) for path in paths if path.exists() or path.is_symlink()]
-    if installed:
-        return installed
-    # Loaded units and queued jobs can outlive deleted unit files.
-    for unit in (f"{LEGACY_NAME}.timer", f"{LEGACY_NAME}.service", f"{SELF_NAME}.service"):
-        try:
-            result = subprocess.run(
-                ["systemctl", "--user", "show", unit,
-                 "--property=LoadState,ActiveState,Job", "--no-pager"],
-                capture_output=True, text=True, timeout=10, check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            raise PolicyError(f"legacy user-unit inventory failed for {unit}: {error}") from error
-        if result.returncode != 0 and not result.stdout.strip():
-            raise PolicyError(
-                f"legacy user-unit inventory is unavailable for {unit}: " + result.stderr.strip()
-            )
-        properties = {}
-        for line in result.stdout.splitlines():
-            key, separator, value = line.partition("=")
-            if not separator or key not in {"LoadState", "ActiveState", "Job"} or key in properties:
-                raise PolicyError(f"legacy unit activity could not be verified: {unit}")
-            properties[key] = value.strip()
-        if set(properties) != {"LoadState", "ActiveState", "Job"}:
-            raise PolicyError(f"legacy unit activity could not be verified: {unit}")
-        job = properties["Job"]
-        if not job or not job.isascii() or not job.isdigit():
-            raise PolicyError(f"legacy unit job could not be verified: {unit}")
-        if result.returncode != 0 and not (
-            properties["LoadState"] == "not-found"
-            and properties["ActiveState"] == "inactive" and not job.lstrip("0")
-        ):
-            raise PolicyError(
-                f"legacy user-unit inventory is unavailable for {unit}: " + result.stderr.strip()
-            )
-        if job.lstrip("0"):
-            installed.append(f"{unit} (pending job {job})")
-        elif properties.get("ActiveState") in ("active", "activating", "deactivating", "reloading"):
-            installed.append(f"{unit} ({properties['ActiveState']})")
-        elif (
-            properties.get("ActiveState") not in ("inactive", "failed")
-            or properties.get("LoadState") not in ("not-found", "loaded", "masked")
-        ):
-            raise PolicyError(f"legacy unit activity could not be verified: {unit}")
-    return installed
+    return read_linux_absence(Path.home(), config)
 
 
 def require_legacy_retired() -> None:
@@ -235,7 +161,7 @@ def require_legacy_retired() -> None:
     legacy_state = Path.home() / ".agent-machines"  # marketplace-isolation: allow legacy-compatibility
     for kind in ("self-update", "fleet-update"):
         lock = legacy_state / kind / "sweep.lock.json"
-        if lock.exists() or lock.is_symlink():
+        if path_present(lock):
             raise PolicyError(f"orphaned legacy update lock requires verification: {lock}")
     triggers = legacy_triggers()
     if triggers:

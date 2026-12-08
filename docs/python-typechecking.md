@@ -196,6 +196,9 @@ Machines uses `tools/typecheck-machines-requirements.txt`, a flat extension of
 the YAML checker lock with its seasoned `dbus-fast` dependency. The runtime
 dependency remains Linux-only; this checker profile supplies the actual typed
 library without changing the project's analysis targets or admission level.
+Manager's existing checker profile likewise supplies its already-declared
+typed `dbus-next` dependency for native absence-observer source and fixtures;
+runtime dependency policy, analysis targets and pending admission are unchanged.
 Repository tooling uses a separate flat lock with YAML support and Coverage's
 typed plugin API. Its declared `tools` and Versioned Runtime import roots bind
 the actual first-party source rather than treating local helpers as missing
