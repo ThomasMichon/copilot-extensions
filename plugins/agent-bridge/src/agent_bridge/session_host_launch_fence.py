@@ -662,21 +662,38 @@ class _SessionHostLaunchFenceMixin:
     async def _reap_remote_launch(
         self, session: Any, rec: Any, *, kind: str = "Remote", contain_errors: bool = False,
     ) -> None:
-        """Tear down ``rec``'s forward and relays, then await its verified remote reap.
+        """Commit ``rec``'s retirement, tear down its handles, then await its verified stop.
 
-        The caller holds the session's launch lock, so the handles installed
-        now are ``rec``'s. An unverified reap marks the session failed --
-        fenced to ``rec`` -- and raises :class:`RemoteHostRecoveryPendingError`;
-        a confirmed one leaves retiring the record (with
-        :meth:`_retire_reaped_record`) to the caller.
+        An explicit stop's or end's reap follows :meth:`_retire_before_owned_spawn`'s
+        durable-intent order. The caller holds the session's launch lock, so
+        the handles installed now are ``rec``'s: its ``retiring`` marker is
+        committed (those handles detached under that fence, then killed) and
+        its retirement noted for the heartbeat (:meth:`retry_remote_retirements`)
+        *before* the far-side stop is asked for. A stop that is lost,
+        interrupted or unconfirmed leaves that marked record and retry
+        obligation, so a later resume or startup finishes the retirement
+        rather than adopting the launch. An unverified reap also marks the
+        session failed -- fenced to ``rec`` -- and raises
+        :class:`RemoteHostRecoveryPendingError`; a confirmed one leaves
+        retiring the record (with :meth:`_retire_reaped_record`) to the
+        caller. A launch without an endpoint has nothing to stop and is left
+        to the caller's retirement at once (as :meth:`_reap_host_record` does).
         """
         self = cast("SessionManager", self)
         sid = rec.session_id
         handles = capture_launch_handles(self, sid)
-        self._detach_launch_handles(sid, *handles)
+        endpoint = getattr(rec, "endpoint", None) or {}
+        marked = _marked_retiring(rec) if endpoint else rec
+        self._fence_launch(
+            sid, rec, replacement=None if marked is rec else marked, allow_absent=True,
+            apply=lambda: self._detach_launch_handles(sid, *handles),
+        )
         self._kill_launch_handles_sync(*handles)
+        if not endpoint:
+            return
+        self._note_remote_retirement(marked)
         try:
-            confirmed = await self._remote_reap(rec, getattr(rec, "endpoint", None) or {})
+            confirmed = await self._remote_reap(marked, endpoint)
         except Exception as exc:
             if not contain_errors:
                 raise
@@ -689,8 +706,10 @@ class _SessionHostLaunchFenceMixin:
             )
             confirmed = False
         if not confirmed:
+            # This attempt counts: the heartbeat retries it with backoff.
+            self._retirement_book().settle(marked, done=False, now=time.monotonic())
             self._fence_launch(
-                sid, rec, allow_absent=True,
+                sid, marked, allow_absent=True,
                 apply=lambda: self._mark_session_failed(
                     session, trigger="remote_reap_inconclusive", stop_relays=False,
                 ),
@@ -699,7 +718,7 @@ class _SessionHostLaunchFenceMixin:
                 f"{kind} Session Host reap is inconclusive; "
                 f"retained session {sid} and target ownership"
             )
-        self._retirement_book().forget(rec)  # a background retry is no longer needed
+        self._retirement_book().forget(marked)  # a background retry is no longer needed
 
 
 def _marked_retiring(rec: Any) -> Any:
