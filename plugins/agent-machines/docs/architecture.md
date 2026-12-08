@@ -135,7 +135,10 @@ scheduler handoff or an installed update.
 
 `agent_machines.legacy_fleet_definitions` renders the historical direct-Manager
 fleet action, with and without the `legacy-agent-machines` automatic-trigger
-marker. It retains both Linux service-body forms (with and without the explicit
+marker, and the deployed `update --auto` form. These historical forms remain
+recognized independently of the current scheduled-action renderer, so changing
+that renderer does not lose ownership recognition for an outgoing definition.
+It retains both Linux service-body forms (with and without the explicit
 PATH environment) and Windows command-line quoting. The addressed home is
 explicit; no command is resolved on PATH or executed. Windows executable paths
 and `cmd.exe` names compare case-insensitively; subcommands, options and trigger
