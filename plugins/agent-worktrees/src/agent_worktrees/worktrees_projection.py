@@ -7,11 +7,12 @@ reads are explicitly advisory, including after restart.
 
 from __future__ import annotations
 
-import json
 import copy
+import json
 import math
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, closing, nullcontext
@@ -351,9 +352,16 @@ class WorktreesProjection:
         self,
         *,
         authority_check: Callable[[], bool] | None = None,
-        vacuum_pages: int = 512,
+        vacuum_pages: int = 256,
+        max_duration_s: float = 0.1,
     ) -> bool:
-        """Best-effort freelist compaction run off promotion and runtime locks."""
+        """Bounded, cancellable incremental freelist reclamation off critical locks.
+
+        Runs ``PRAGMA incremental_vacuum(1)`` inside an atomic ``BEGIN IMMEDIATE``
+        transaction after verifying ownership via :meth:`_claim`, so a superseded
+        publisher can never compact a successor's database and no unbounded full
+        ``VACUUM`` ever blocks activation or graceful drain.
+        """
         if not self._storage_maintenance_pending:
             return False
         if not self._writer_lock.acquire(blocking=False):
@@ -366,48 +374,46 @@ class WorktreesProjection:
                 return False
             if authority_check is not None and not authority_check():
                 return False
-            with closing(sqlite3.connect(self.db_path, timeout=0.1)) as conn:
-                owner = conn.execute(
-                    "SELECT generation, writer_id FROM worktrees_projection_owner WHERE singleton=1",
-                ).fetchone()
-                if owner != (self.generation, self._writer_id):
-                    return False
-                mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
-                auto_vacuum = mode_row[0] if mode_row else 0
-                page_row = conn.execute("PRAGMA page_count").fetchone()
-                free_row = conn.execute("PRAGMA freelist_count").fetchone()
-                page_count = page_row[0] if page_row else 0
-                freelist_count = free_row[0] if free_row else 0
-                if auto_vacuum == 0:
-                    needs_upgrade = (
-                        freelist_count >= 1024
-                        or (page_count >= 512 and freelist_count * 4 >= page_count)
-                    )
-                    if not needs_upgrade:
+            with closing(sqlite3.connect(
+                self.db_path, timeout=0.05, isolation_level=None,
+            )) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if authority_check is not None and not authority_check():
+                        conn.execute("ROLLBACK")
+                        return False
+                    self._claim(conn, None)
+                    mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+                    auto_vacuum = mode_row[0] if mode_row else 0
+                    self._incremental_vacuum = auto_vacuum == 2
+                    free_row = conn.execute("PRAGMA freelist_count").fetchone()
+                    freelist_count = free_row[0] if free_row else 0
+                    if auto_vacuum != 2 or freelist_count <= 0:
+                        conn.execute("ROLLBACK")
                         self._storage_maintenance_pending = False
                         return False
-                    if authority_check is not None and not authority_check():
+                    target = min(freelist_count, max(1, int(vacuum_pages)))
+                    deadline = time.monotonic() + max(0.0, float(max_duration_s))
+                    reclaimed = 0
+                    for step in range(target):
+                        if step > 0 and (
+                            time.monotonic() >= deadline
+                            or (authority_check is not None and not authority_check())
+                        ):
+                            break
+                        conn.execute("PRAGMA incremental_vacuum(1)")
+                        reclaimed += 1
+                    if reclaimed == 0 or (authority_check is not None and not authority_check()):
+                        conn.execute("ROLLBACK")
                         return False
-                    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                    conn.execute("VACUUM")
-                    rechecked = conn.execute("PRAGMA auto_vacuum").fetchone()
-                    self._incremental_vacuum = bool(rechecked and rechecked[0] == 2)
-                    self._storage_maintenance_pending = False
+                    conn.execute("COMMIT")
+                    self._storage_maintenance_pending = (freelist_count - reclaimed) >= 64
                     return True
-                self._incremental_vacuum = auto_vacuum == 2
-                if auto_vacuum != 2 or freelist_count == 0:
-                    self._storage_maintenance_pending = False
-                    return False
-                if authority_check is not None and not authority_check():
-                    return False
-                budget = max(1, int(vacuum_pages))
-                # Python sqlite3's execute() stops after 1 step on 0-column PRAGMAs;
-                # executescript() runs sqlite3_exec() to SQLITE_DONE for the full budget.
-                conn.executescript(f"PRAGMA incremental_vacuum({budget});")
-                remaining = conn.execute("PRAGMA freelist_count").fetchone()
-                self._storage_maintenance_pending = bool(remaining and remaining[0] >= 64)
-                return True
-        except sqlite3.OperationalError:
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+        except (sqlite3.OperationalError, ProjectionUnavailable):
             return False
         finally:
             self._writer_lock.release()

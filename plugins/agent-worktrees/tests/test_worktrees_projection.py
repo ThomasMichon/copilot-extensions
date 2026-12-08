@@ -470,60 +470,67 @@ def test_advisory_read_never_claims_publication_ownership(tmp_path: Path) -> Non
         assert conn.execute("SELECT * FROM worktrees_projection_owner").fetchall() == before
 
 
-def test_maintain_storage_upgrades_bloated_legacy_db_and_drains_incremental_vacuum_cursor(
+def test_maintain_storage_reclaims_freelist_atomically_and_stops_on_supersession(
     tmp_path: Path,
 ) -> None:
     # 1. Brand-new database enables auto_vacuum=INCREMENTAL at creation without VACUUM.
-    fresh_path = tmp_path / "fresh.sqlite3"
-    fresh = projection.WorktreesProjection(fresh_path)
-    fresh.activate()
-    with sqlite3.connect(fresh_path) as conn:
+    path = tmp_path / "incremental.sqlite3"
+    first = projection.WorktreesProjection(path)
+    first.activate()
+    with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
 
-    # 2. Legacy auto_vacuum=NONE database with heavy freelist bloat (>25% free pages).
-    path = tmp_path / "bloated.sqlite3"
-    seed = projection.WorktreesProjection(path)
+    # 2. Deleting publish marks maintenance pending without reclaiming inside publish();
+    # maintain_storage(vacuum_pages=200) reclaims the full 200-page budget atomically.
     big_rows = [
-        _row(id=f"wt-bloated-worktree-identifier-{i:04d}", summary="x" * 2048)
-        for i in range(600)
+        _row(id=f"wt-incremental-worktree-id-{i:04d}", summary="x" * 2048)
+        for i in range(300)
     ]
-    seed.publish("project", big_rows, observed_at=1)
-    seed.publish("project", [_row(id="wt-keep-0001")], observed_at=2)
-    with sqlite3.connect(path) as conn:
-        before_mode = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
-        before_pages = conn.execute("PRAGMA page_count").fetchone()[0]
-        before_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
-    assert before_mode == 0 and before_free > 200
-
-    # 3. Activation stays off the full-VACUUM path so promotion never stalls on legacy DBs.
-    elected = projection.WorktreesProjection(path)
-    elected.activate(expected_generation=seed.generation, authority_check=lambda: True)
-    with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
-
-    # 4. Unelected maintenance refuses without mutating storage.
-    assert elected.maintain_storage(authority_check=lambda: False) is False
-    with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
-
-    # 5. Elected off-lock maintenance upgrades to INCREMENTAL and compacts the dead freelist.
-    assert elected.maintain_storage(authority_check=lambda: True) is True
-    with sqlite3.connect(path) as conn:
-        after_mode = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
-        after_pages = conn.execute("PRAGMA page_count").fetchone()[0]
-        after_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
-    assert after_mode == 2
-    assert after_free == 0
-    assert after_pages < before_pages
-
-    # 6. Deleting publish marks maintenance pending without vacuuming inside publish();
-    # maintain_storage(vacuum_pages=200) drains the cursor and reclaims the full 200-page budget.
-    elected.publish("project", big_rows[:250], observed_at=3)
-    elected.publish("project", [_row(id="wt-keep-0001")], observed_at=4)
+    first.publish("project", big_rows, observed_at=1)
+    first.publish("project", [_row(id="wt-keep-0001")], observed_at=2)
     with sqlite3.connect(path) as conn:
         pre_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
     assert pre_free >= 400
-    assert elected.maintain_storage(authority_check=lambda: True, vacuum_pages=200) is True
+
+    # Unelected maintenance refuses without touching the freelist.
+    assert first.maintain_storage(authority_check=lambda: False, vacuum_pages=200) is False
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] == pre_free
+
+    # Cancellation mid-maintenance rolls back without committing partial mutations.
+    checks = iter([True, True, True, False])
+    assert first.maintain_storage(
+        authority_check=lambda: next(checks, False), vacuum_pages=200,
+    ) is False
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] == pre_free
+
+    # Elected maintenance reclaims the bounded 200-page budget atomically.
+    assert first.maintain_storage(
+        authority_check=lambda: True, vacuum_pages=200, max_duration_s=5.0,
+    ) is True
     with sqlite3.connect(path) as conn:
         post_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
     assert pre_free - post_free >= 200
+
+    # 3. Ownership replacement before maintain_storage() detects supersession under
+    # BEGIN IMMEDIATE and leaves the successor's database untouched.
+    successor = projection.WorktreesProjection(path)
+    successor.activate(expected_generation=first.generation, authority_check=lambda: True)
+    with sqlite3.connect(path) as conn:
+        before_superseded = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert first.maintain_storage(authority_check=lambda: True, vacuum_pages=200) is False
+    assert first.superseded is True
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] == before_superseded
+
+    # 4. Legacy auto_vacuum=NONE databases never run an unbounded full VACUUM live.
+    legacy_path = tmp_path / "legacy.sqlite3"
+    legacy = projection.WorktreesProjection(legacy_path)
+    legacy.publish("project", big_rows[:100], observed_at=1)
+    legacy.publish("project", [_row(id="wt-keep-0001")], observed_at=2)
+    with sqlite3.connect(legacy_path) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+    assert legacy.maintain_storage(authority_check=lambda: True) is False
+    with sqlite3.connect(legacy_path) as conn:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0

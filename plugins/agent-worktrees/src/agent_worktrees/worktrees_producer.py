@@ -151,7 +151,11 @@ def publish_active_project(
     # Best-effort freelist compaction runs off runtime and state locks after publication.
     maintain = getattr(runtime.store, "maintain_storage", None)
     if callable(maintain):
+        elected_check = getattr(runtime, "_elected", None)
+
         def _maintenance_elected() -> bool:
+            if callable(elected_check) and not elected_check():
+                return False
             if publication_recheck is None:
                 return True
             try:
