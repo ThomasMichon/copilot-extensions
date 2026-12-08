@@ -68,12 +68,21 @@ def windows_runner(
     *,
     failure: str | None = None,
 ) -> Any:
+    retired = False
+
     def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        nonlocal retired
         script = argv[-1]
         calls.append(script)
         if "Unregister-ScheduledTask" not in script:
-            return fleet_update.CommandResult(argv, 0, json.dumps(payload))
+            observed = (
+                {"present": False, "task_name": payload["task_name"],
+                 "observed_user": payload["observed_user"]}
+                if retired else payload
+            )
+            return fleet_update.CommandResult(argv, 0, json.dumps(observed))
         assert "Unregister-ScheduledTask" in script
+        retired = failure is None
         return fleet_update.CommandResult(argv, 1 if failure else 0, "", failure or "")
 
     return runner
@@ -142,11 +151,11 @@ def test_scheduler_retirement_windows_live_lock_preserved(
     assert not any("Unregister-ScheduledTask" in call for call in calls)
 
 
-@pytest.mark.parametrize("old", [False, True])
+@pytest.mark.parametrize("historical", [None, 0, 1, 2, 3])
 def test_scheduler_retirement_windows_exact_owned_definition_can_retire_after_adoption(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    old: bool,
+    historical: int | None,
 ) -> None:
     use_windows(monkeypatch)
     policy = tmp_path / "manager" / "automatic-updates.json"
@@ -167,8 +176,10 @@ def test_scheduler_retirement_windows_exact_owned_definition_can_retire_after_ad
         encoding="utf-8",
     )
     payload = windows_payload(tmp_path)
-    if old:
-        payload["arguments"] = historical_windows_arguments(fleet_update_tasks, home=tmp_path)[0]
+    if historical is not None:
+        payload["arguments"] = historical_windows_arguments(
+            fleet_update_tasks, home=tmp_path,
+        )[historical]
     calls: list[str] = []
     result = fleet_update.reconcile_scheduled_task(
         "sweep",

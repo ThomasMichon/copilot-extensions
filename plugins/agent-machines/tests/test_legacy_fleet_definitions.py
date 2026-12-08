@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from agent_machines import fleet_update_tasks
+from agent_machines import fleet_update_tasks, scheduler_retirement
 from agent_machines import legacy_fleet_definitions as definitions
 
 
@@ -64,6 +64,8 @@ def test_historical_windows_quotes_spaced_home_and_preserves_marker() -> None:
     assert arguments == (
         baseline,
         baseline + " --automatic-trigger legacy-agent-machines",
+        baseline + " --auto",
+        baseline + ' "--auto"',
     )
 
 
@@ -86,7 +88,7 @@ def test_historical_linux_recognizes_each_complete_body(
         f'ExecStart="/home/example user/.local/bin/worktree-manager" update{marker}\n'
     )
     bodies = definitions.historical_linux_bodies(tasks, home=home)
-    assert len(bodies) == 4
+    assert len(bodies) == 6
     assert body in bodies
     assert definitions.classify_fleet_trigger(tasks, body, home=home, windows=False) == (
         "direct-manager-marked" if marked else "direct-manager-preflag"
@@ -175,3 +177,46 @@ def test_windows_current_arguments_preserve_case(argument: str) -> None:
     assert definitions.classify_fleet_trigger(
         tasks, action.replace(argument, argument.upper()), home=None, windows=True,
     ) is None
+
+
+@pytest.mark.parametrize("flag", ["--auto", '"--auto"'])
+def test_preceding_windows_auto_writer_remains_recognized(flag: str) -> None:
+    tasks = tasks_for("win32")
+    home = Path("C:/Users/Example User")
+    action = (
+        r'--headless cmd.exe /c "C:\Users\Example User\.local\bin\worktree-manager.cmd"'
+        f" update {flag}"
+    )
+    assert definitions.classify_fleet_trigger(
+        tasks, action, home=home, windows=True,
+    ) == "direct-manager-auto"
+    assert action in scheduler_retirement.owned_windows_arguments(
+        "fleet", tasks, "sweep", home=home,
+    )
+    for suffix in (" --unknown", " && foreign-command"):
+        assert definitions.classify_fleet_trigger(
+            tasks, action + suffix, home=home, windows=True,
+        ) is None
+
+
+@pytest.mark.parametrize("with_path", [False, True])
+def test_preceding_linux_auto_writer_requires_complete_body(with_path: bool) -> None:
+    tasks = tasks_for("linux")
+    home = linux_home("/home/example user")
+    environment = (
+        'Environment="PATH=/home/example user/.local/bin:/usr/local/sbin:/usr/local/bin:'
+        '/usr/sbin:/usr/bin:/sbin:/bin"\n' if with_path else ""
+    )
+    body = (
+        "[Unit]\nDescription=agent-machines unattended fleet-update sweep "
+        "(daily worktree-manager update)\n\n[Service]\nType=oneshot\n"
+        f"WorkingDirectory=/home/example user/.agent-machines\n{environment}"
+        'ExecStart="/home/example user/.local/bin/worktree-manager" update --auto\n'
+    )
+    assert definitions.classify_fleet_trigger(
+        tasks, body, home=home, windows=False,
+    ) == "direct-manager-auto"
+    bodies = definitions.historical_linux_bodies(tasks, home=home)
+    assert body in bodies
+    assert body + "User=foreign\n" not in bodies
+    assert body.replace(" --auto", " --auto --unknown") not in bodies

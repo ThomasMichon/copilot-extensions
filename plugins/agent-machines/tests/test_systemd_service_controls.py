@@ -130,8 +130,10 @@ def test_current_and_every_historical_command_helper(
         candidates = [current]
         if kind == "fleet":
             candidates.extend(
-                tuple(historical_manager_parts(tasks, home=cast(Path, HOME), marked=marked))
-                for marked in (False, True)
+                tuple(historical_manager_parts(
+                    tasks, home=cast(Path, HOME), marked=marked, automatic=automatic,
+                ))
+                for marked, automatic in ((False, False), (True, False), (False, True))
             )
         for body in owned_linux_service_bodies(
             kind, tasks, tier, home=cast(Path, HOME), machine=machine,
