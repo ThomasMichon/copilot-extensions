@@ -497,3 +497,73 @@ def test_rollback_retry_replaces_its_own_earlier_write_after_the_soak_reverted_i
     assert (legacy / "config.yaml").read_text(encoding="utf-8") == "mode: queue\n"
     assert edited.read_text(encoding="utf-8") == '{"id": "edited"}\n'
     assert (legacy / "extra.json").read_text(encoding="utf-8") == "{}\n"
+
+
+class _Corrupting:
+    """A writer that changes the bytes it is given, as a faulty disk might."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def __enter__(self) -> _Corrupting:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.inner.close()
+
+    def write(self, data: bytes) -> int:
+        written: int = self.inner.write(data.upper())
+        return written
+
+    def flush(self) -> None:
+        self.inner.flush()
+
+    def fileno(self) -> int:
+        number: int = self.inner.fileno()
+        return number
+
+
+def test_plain_copy_whose_staged_bytes_differ_from_the_source_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = write(tmp_path / "legacy" / "config.yaml", "mode: queue\n")
+    target = tmp_path / "new" / "config.yaml"
+    real = os.fdopen
+
+    def corrupting_fdopen(fd: int, *args: Any, **kwargs: Any) -> _Corrupting:
+        return _Corrupting(real(fd, *args, **kwargs))
+
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="staged copy"):
+        patch.setattr(os, "fdopen", corrupting_fdopen)
+        copying.copy_file(
+            source, target, source_root=source.parent, target_root=target.parent,
+            aside=tmp_path / "aside",
+        )
+
+    assert not target.exists()
+    assert list(target.parent.iterdir()) == []
+    assert source.read_text(encoding="utf-8") == "mode: queue\n"
+
+
+@posix_only
+def test_rollback_carries_back_restrictions_added_during_the_soak(home: Path) -> None:
+    legacy_profile(home)
+    auth = write(home / ".agent-bridge" / "auth.yaml", "token: x\n")
+    os.chmod(auth, 0o644)
+    os.chmod(home / ".agent-dispatch", 0o755)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    os.chmod(_apps(home) / "agent-bridge" / "auth.yaml", 0o600)
+    os.chmod(_apps(home) / "agent-dispatch", 0o700)
+    independent = home / ".demo" / "config.yaml"
+    os.chmod(independent, 0o600)
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert mode(auth) == 0o600
+    assert mode(home / ".agent-dispatch") == 0o700
+    assert mode(independent) == 0o600
+    assert auth.read_text(encoding="utf-8") == "token: x\n"
+    narrowed = {entry["path"] for entry in journal(result)["narrowed"]}
+    assert {str(auth), str(home / ".agent-dispatch")} <= narrowed
+    assert str(independent) not in narrowed

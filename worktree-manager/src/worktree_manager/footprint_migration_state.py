@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_copy import (
-    SQLITE_SIDECARS, classify, copy_file, first_indirect, indirect, move_aside, sha256,
-    write_json_private,
+    SQLITE_SIDECARS, classify, copy_file, first_indirect, indirect, move_aside, narrow_to,
+    sha256, write_json_private,
 )
 
 SUITE_NAME = ".copilot-extensions"
@@ -615,6 +615,7 @@ def copy_back(
     recorded = {_key(entry["target"]) for entry in applied.get("entries", [])}
     earlier = _rollback_writes(home, applied, str(journal["migrationId"]))
     pairs: list[tuple[str, Path, Path, Path, Path, bool]] = []
+    present: list[dict[str, Any]] = []
     deleted: list[str] = []
     skipped: list[str] = []
     for entry in applied.get("entries", []):
@@ -628,6 +629,7 @@ def copy_back(
         if not target.is_file():
             deleted.append(str(target))
             continue
+        present.append(entry)
         changed, mine = _changed(entry), earlier.get(_key(legacy), set())
         current = sha256(legacy) if (changed or mine) and legacy.is_file() else None
         # Legacy still holding a failed rollback's write is refreshed even when the
@@ -666,12 +668,45 @@ def copy_back(
             aside=folder / "displaced" / str(index), displace_target=moved,
         ))
         _record_copied(folder, index, entry)
+    journal["narrowed"] = _narrow_legacy(present)
     journal["unchanged"] = len(applied.get("entries", [])) - len(deleted) - linked - sum(
         1 for pair in pairs if pair[0] == "changed"
     )
     journal["state"] = "copied"
     write_journal(home, journal)
     return journal
+
+
+def _narrow_legacy(entries: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Carry access restrictions added during the soak back; legacy is never widened.
+
+    Content comparison misses a chmod-only change to a file or a folder above it,
+    so each surviving file and the folders down to it are reconciled. A legacy
+    folder that several new folders mirror loses only access all of them lack.
+    """
+    pairs: dict[str, tuple[Path, dict[str, Path]]] = {}
+
+    def pair(legacy: Path, new: Path) -> None:
+        pairs.setdefault(_key(legacy), (legacy, {}))[1].setdefault(_key(new), new)
+
+    for entry in entries:
+        new_root, legacy_root = _root_of(entry, "target"), _root_of(entry, "source")
+        target, legacy = Path(entry["target"]), Path(entry["source"])
+        if not legacy.is_file() or first_indirect(legacy_root.parent, legacy) is not None:
+            continue
+        pair(legacy, target)
+        new_dir, legacy_dir = new_root, legacy_root
+        pair(legacy_dir, new_dir)
+        for part in Path(os.path.relpath(target.parent, new_root)).parts:
+            if part != os.curdir:
+                new_dir, legacy_dir = new_dir / part, legacy_dir / part
+                pair(legacy_dir, new_dir)
+    changes = []
+    for legacy, news in pairs.values():
+        present = [new for new in news.values() if new.exists()]
+        if legacy.exists() and (change := narrow_to(legacy, present)):
+            changes.append(change)
+    return changes
 
 
 def verify(journal: dict[str, Any]) -> list[str]:

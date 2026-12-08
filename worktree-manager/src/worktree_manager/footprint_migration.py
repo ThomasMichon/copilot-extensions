@@ -551,7 +551,7 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
         states.copy_back(home, context.state, applied, journal)
         context.steps.append({"step": "copy", "result": {
             "files": len(journal["entries"]), "unchanged": journal["unchanged"],
-            "deletedOnNew": journal["deletedOnNew"],
+            "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
         }})
         _switch_and_verify(context, steps, journal, "legacy", "new")
         journal["state"] = "rolled-back"

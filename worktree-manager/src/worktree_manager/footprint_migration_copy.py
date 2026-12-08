@@ -227,6 +227,10 @@ def copy_file(
                 os.fsync(output.fileno())
         if sha256(source) != before:
             raise RuntimeError(f"state changed while it was copied: {source}")
+        after = sha256(staged)
+        # A database backup is rewritten page by page; a plain copy must be byte-identical.
+        if kind != "sqlite" and after != before:
+            raise RuntimeError(f"staged copy does not match its source: {source}")
         if _POSIX:
             os.chmod(staged, stat.S_IMODE(source.stat().st_mode))
         if displace_target and target.is_file():
@@ -240,5 +244,23 @@ def copy_file(
         if owned:
             os.close(descriptor)
         staged.unlink(missing_ok=True)
-    result = {"kind": kind, "sha256Before": before, "sha256After": sha256(target)}
+    result = {"kind": kind, "sha256Before": before, "sha256After": after}
     return {**result, "displaced": displaced} if displaced else result
+
+
+def narrow_to(path: Path, references: list[Path]) -> dict[str, str] | None:
+    """Remove group/other access every reference lacks from ``path``; never widen it.
+
+    Links are the caller's to refuse: every path is followed.
+    """
+    if not _POSIX or not references:
+        return None
+    current = stat.S_IMODE(path.stat().st_mode)
+    allowed = 0o700
+    for reference in references:
+        allowed |= stat.S_IMODE(reference.stat().st_mode)
+    narrowed = current & allowed
+    if narrowed == current:
+        return None
+    os.chmod(path, narrowed)
+    return {"path": str(path), "modeBefore": oct(current), "modeAfter": oct(narrowed)}
