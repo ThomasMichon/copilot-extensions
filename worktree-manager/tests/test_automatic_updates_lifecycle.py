@@ -189,6 +189,37 @@ def test_initial_ensure_never_spawns_without_a_launch_reservation(
     assert "reservation write denied" in json.loads(capsys.readouterr().out)["reason"]
 
 
+@pytest.mark.parametrize("error_type", [OSError, ValueError, TypeError])
+def test_confirmed_raw_noncreation_allows_later_ensure(
+    initial_launch_root: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], error_type: type[Exception],
+) -> None:
+    from worktree_manager import automatic_updates_cli as cli
+
+    root = initial_launch_root
+    calls = []
+    live = [False]
+    failure = error_type("fixture creation refused")
+    setattr(failure, "process_created", False)
+    setattr(failure, "cleanup_confirmed", True)
+
+    def spawn(*args: object, **kwargs: object) -> SimpleNamespace:
+        calls.append(True)
+        if len(calls) == 1:
+            raise failure
+        live[0] = True
+        return SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(process, "spawn_daemon", spawn)
+    monkeypatch.setattr(process, "worker_status", lambda root: {"running": live[0]})
+    with pytest.raises(error_type):
+        process.spawn_worker(root)
+    assert cli.main(["ensure", "--root", str(root), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["worker"]["running"] is True
+    assert len(calls) == 2
+    assert not (policy.state_dir(root) / "launch-custody.json").exists()
+
+
 def _enabled(root: Path) -> None:
     policy.configure(root, owner="manager", provenance="user", project="example")
     (root / "current-version").write_text("0.1.0\n", encoding="utf-8")
@@ -263,8 +294,9 @@ def test_invalid_startup_policy_still_fails_without_starting_a_worker(
         asyncio.run(getattr(runtime.Worker(tmp_path), entry)())
 
 
-def test_disable_during_lease_acquisition_prevents_startup_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("change", ["disable", "stop"])
+def test_owner_change_during_lease_acquisition_prevents_startup_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
     async def exercise() -> None:
         _enabled(tmp_path)
@@ -272,7 +304,10 @@ def test_disable_during_lease_acquisition_prevents_startup_refresh(
 
         async def acquire() -> bool:
             worker.lease.acquire()
-            policy.configure(tmp_path, owner="disabled", provenance="user")
+            if change == "disable":
+                policy.configure(tmp_path, owner="disabled", provenance="user")
+            else:
+                worker.request_stop()
             return True
 
         def forbidden(*args: object, **kwargs: object) -> None:
@@ -285,6 +320,51 @@ def test_disable_during_lease_acquisition_prevents_startup_refresh(
         assert not (policy.state_dir(tmp_path) / process.STATUS_NAME).exists()
 
     asyncio.run(exercise())
+
+
+def test_stop_during_replacement_observation_never_admits_a_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        _enabled(tmp_path)
+        worker = runtime.Worker(tmp_path)
+
+        async def observe() -> bool:
+            worker.request_stop()
+            return False
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("shutdown admitted new worker or installer work")
+
+        monkeypatch.setattr(autostart, "inspect_autostart", lambda root: {"registered": False})
+        monkeypatch.setattr(worker, "replace_if_stale", observe)
+        monkeypatch.setattr(process, "spawn_worker", forbidden)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+        assert await worker._run() == 0
+        assert worker.snapshot["state"] == "drained"
+        assert not worker.lease.held
+        assert not await worker.handover()
+
+    asyncio.run(exercise())
+
+
+def test_stop_during_cycle_command_preparation_never_creates_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enabled(tmp_path)
+    worker = runtime.Worker(tmp_path)
+
+    def prepare(root: Path, args: list[str]) -> list[str]:
+        worker.request_stop()
+        return ["fixture", *args]
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("shutdown admitted an installer after preparation")
+
+    monkeypatch.setattr(process, "selected_command", prepare)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+    asyncio.run(worker.cycle())
+    assert not (policy.state_dir(tmp_path) / process.STATUS_NAME).exists()
 
 
 def test_worker_stays_responsive_and_drains_overdue_update_before_disable(
@@ -662,13 +742,17 @@ def test_failed_activation_reacquires_old_custody(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def exercise() -> None:
+        _enabled(tmp_path)
         worker = runtime.Worker(tmp_path)
         worker.lease.acquire()
         monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "new")
         monkeypatch.setattr(
             process, "spawn_worker", lambda *args, **kwargs: SimpleNamespace(poll=lambda: 1),
         )
-        monkeypatch.setattr(process, "probe", lambda snapshot: {"runtime": str(tmp_path / "new")})
+        monkeypatch.setattr(
+            process, "probe",
+            lambda snapshot: {"runtime": str(tmp_path / "new"), "worker_id": "successor"},
+        )
         monkeypatch.setattr(process, "worker_status", lambda root: {"running": False})
         assert not await worker.handover()
         assert worker.lease.held
@@ -718,5 +802,49 @@ def test_real_standby_activation_preserves_due_time_and_single_owner(
         policy.configure(tmp_path, owner="disabled", provenance="user")
         assert await asyncio.wait_for(task, timeout=2) == 0
         assert not successor.lease.held
+
+    asyncio.run(exercise())
+
+
+def test_stop_during_successor_preparation_never_promotes_standby(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        _enabled(tmp_path)
+        old = runtime.Worker(tmp_path)
+        old.lease.acquire()
+        old.publish()
+        loop = asyncio.get_running_loop()
+        candidates: list[tuple[runtime.Worker, asyncio.Task[int]]] = []
+        monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "new")
+        monkeypatch.setattr(process, "runtime_identity", lambda: str(tmp_path / "new"))
+        monkeypatch.setattr(autostart, "inspect_autostart_refresh", lambda root: {"registered": False})
+        monkeypatch.setattr(autostart, "inspect_autostart", lambda root: {"registered": False})
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("uncommitted standby started new work after shutdown")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+
+        async def launch(standby: str) -> SimpleNamespace:
+            candidate = runtime.Worker(tmp_path, standby=standby)
+            task = asyncio.create_task(candidate.run())
+            candidates.append((candidate, task))
+            old.request_stop()
+            return SimpleNamespace(poll=lambda: task.result() if task.done() else None)
+
+        def spawn(root: Path, *, standby: str) -> SimpleNamespace:
+            return asyncio.run_coroutine_threadsafe(launch(standby), loop).result(timeout=2)
+
+        monkeypatch.setattr(process, "spawn_worker", spawn)
+        assert not await asyncio.wait_for(old.handover(), timeout=3)
+        assert old.lease.held
+        old.lease.release()
+        candidate, task = candidates[0]
+        assert await asyncio.wait_for(task, timeout=2) == 0
+        assert not candidate.lease.held
+        assert candidate.snapshot["state"] == "standby"
+        observed = process.read_snapshot(policy.state_dir(tmp_path) / process.STATUS_NAME)
+        assert observed is not None and observed["worker_id"] == old.snapshot["worker_id"]
 
     asyncio.run(exercise())

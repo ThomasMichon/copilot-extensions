@@ -117,6 +117,8 @@ class Worker:
         A slow installation drains rather than being killed mid-publication.
         Its CLI owns the execution lock even if this scheduler is lost.
         """
+        if self.stop_requested.is_set():
+            return
         policy = load_policy(self.root)
         if policy.owner != "manager":
             return
@@ -124,6 +126,8 @@ class Worker:
             self.root, ["update", "--automatic-trigger", "manager",
                         *(["--project", policy.project] if policy.project else [])],
         )
+        if self.stop_requested.is_set():
+            return
         self.snapshot.update(state="updating", cycle_started=time.time())
         self.publish()
         child = await asyncio.create_subprocess_exec(
@@ -173,15 +177,18 @@ class Worker:
         return selected
 
     async def replace_if_stale(self) -> bool:
-        if not self.snapshot["self_cycle_enabled"]:
+        if self.stop_requested.is_set() or not self.snapshot["self_cycle_enabled"]:
             return False
         if time.time() < self.restart_after:
             return False
-        if await asyncio.to_thread(self._selected_runtime) == self.snapshot["runtime"]:
+        selected = await asyncio.to_thread(self._selected_runtime)
+        if self.stop_requested.is_set() or selected == self.snapshot["runtime"]:
             return False
         from .automatic_updates_autostart import native_supervisor_state
 
         supervisor = await asyncio.to_thread(native_supervisor_state, self.root)
+        if self.stop_requested.is_set():
+            return False
         if supervisor == "ambiguous":
             raise PolicyError("native supervisor identity is ambiguous; worker replacement deferred")
         if supervisor == "systemd":
@@ -189,6 +196,7 @@ class Worker:
         return await self.handover()
 
     def _defer_replacement(self, reason: str, *, state: str = "replacement-deferred") -> bool:
+        self.snapshot.pop("handover_to", None)
         self.snapshot.update(state=state, reason=reason)
         self.restart_after = time.time() + 300
         self.publish()
@@ -216,10 +224,14 @@ class Worker:
 
     async def handover(self, *, native_restart: bool = False) -> bool:
         """Qualify a standby before releasing scheduling custody; recover on failure."""
+        if self.stop_requested.is_set():
+            return False
         if not await asyncio.to_thread(self._failed_launch_is_settled):
             return self._defer_replacement("failed launch cleanup remains unsettled; retaining original custody")
         self._failed_launch = None
         self.snapshot.pop("unsettled_launch", None)
+        if self.stop_requested.is_set():
+            return False
         if self._replacement_candidate is not None and self._replacement_candidate.poll() is None:
             return self._defer_replacement("previous successor qualification remains unsettled")
         selected = process.selected_slot(self.root).resolve() if native_restart else None
@@ -238,15 +250,21 @@ class Worker:
             log.exception("maintenance successor launch deferred; retaining current controller")
             return self._defer_replacement(f"successor launch failed: {exc}")
         self._replacement_candidate = child
+        if self.stop_requested.is_set():
+            return self._defer_replacement("native stop requested; standby is not promoted")
         deadline = time.monotonic() + 15
         ready = None
         while time.monotonic() < deadline:
+            if self.stop_requested.is_set():
+                return self._defer_replacement("native stop requested; standby is not promoted")
             ready = await asyncio.to_thread(process.probe, process.read_snapshot(candidate_path))
             if ready is not None:
                 break
             if child.poll() is not None:
                 break
             await asyncio.sleep(0.1)
+        if self.stop_requested.is_set():
+            return self._defer_replacement("native stop requested; standby is not promoted")
         if ready is None or ready.get("runtime") != str(
             selected if native_restart else process.selected_slot(self.root).resolve()
         ):
@@ -270,6 +288,15 @@ class Worker:
             self.publish()
             self.lease.release()
             return True
+        candidate_id = ready.get("worker_id")
+        if not isinstance(candidate_id, str) or not candidate_id:
+            return self._defer_replacement("successor identity is unavailable")
+        if load_policy(self.root).owner != "manager":
+            return self._defer_replacement("automatic ownership changed; standby is not promoted")
+        self.snapshot["handover_to"] = {
+            "nonce": nonce, "worker_id": candidate_id, "runtime": ready["runtime"],
+        }
+        self.publish()
         self.lease.release()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -319,8 +346,16 @@ class Worker:
                 atomic_json(candidate_path, self.snapshot)
             if not await self.acquire():
                 return 0
-            if load_policy(self.root).owner != "manager":
+            if self.stop_requested.is_set() or load_policy(self.root).owner != "manager":
                 return 0
+            if self.standby:
+                previous = process.read_snapshot(state_dir(self.root) / process.STATUS_NAME)
+                expected = {
+                    "nonce": self.standby, "worker_id": self.snapshot["worker_id"],
+                    "runtime": self.snapshot["runtime"],
+                }
+                if previous is None or previous.get("handover_to") != expected:
+                    return 0
             from .automatic_updates_autostart import inspect_autostart, register_autostart
 
             registration = await asyncio.to_thread(inspect_autostart, self.root)
@@ -345,6 +380,8 @@ class Worker:
                         return 0
                     if await self.replace_if_stale():
                         return process.RESTART_EXIT if self.snapshot["state"] == "native-restart-requested" else 0
+                    if self.stop_requested.is_set():
+                        continue
                     if time.time() >= self.snapshot["next_due"]:
                         await self.cycle()
                 except (OSError, PolicyError, ValueError) as exc:

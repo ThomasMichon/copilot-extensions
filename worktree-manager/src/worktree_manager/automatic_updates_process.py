@@ -291,10 +291,14 @@ def spawn_worker(
                         "worktree-manager-automatic-updates", root.absolute(), Path(__file__).resolve(),
                     ),
                 )
-            except DaemonSpawnError as exc:
-                if exc.cleanup_confirmed:
+            except BaseException as exc:
+                refused = (
+                    getattr(exc, "process_created", None) is False
+                    and getattr(exc, "cleanup_confirmed", None) is True
+                )
+                if refused or isinstance(exc, DaemonSpawnError) and exc.cleanup_confirmed:
                     _remove_launch_custody(path, reservation)
-                else:
+                elif isinstance(exc, DaemonSpawnError):
                     _retain_launch_failure(root, reservation, exc)
                 raise
             try:

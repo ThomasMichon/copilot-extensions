@@ -72,6 +72,16 @@ its caller and clears the reservation. Unconfirmed creation/cleanup retains the
 original process and receipt plus its resumable pointer. If failure metadata
 cannot be completed, the earlier reservation still prevents a second launch.
 Malformed or incomplete custody is not silently discarded and has no expiry.
+An ordinary provider error can release its reservation only when it explicitly
+confirms both non-creation and completed cleanup; exception class or error text
+alone is not that evidence.
+
+Shutdown closes admission for new cycles and successor promotion, including
+after awaited observation/preparation. A prepared standby does not infer a
+handover from a released scheduling lease: it also requires the predecessor's
+nonce-, worker- and runtime-matched commit in the existing worker snapshot.
+Aborted/recovered handover clears that commit. Active installer work still drains;
+shutdown does not kill it or rewrite the user's maintenance policy.
 
 ## Validation scope
 
