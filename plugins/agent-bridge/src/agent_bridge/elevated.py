@@ -41,6 +41,7 @@ import re
 import socket
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -79,6 +80,8 @@ IDLE_SHUTDOWN_SECONDS = 600
 _HEALTH_TIMEOUT = 5.0
 # Readiness polling backs off from 1s up to this delay.
 _MAX_POLL_DELAY = 15.0
+# Serializes the start-or-wait decision across threads in this process.
+_START_LOCK = threading.Lock()
 
 
 def elevated_dir() -> Path:
@@ -488,19 +491,36 @@ def _published_at() -> float:
 
 
 def _record_launch(now: float | None = None) -> None:
-    """Stamp a task launch; fold the previous launch's startup time in."""
+    """Stamp a task launch, keeping the longest startup measured so far."""
     now = time.time() if now is None else now
     prev = _read_launch_stamp()
     longest = float(prev.get("longest_startup_seconds") or 0.0)
-    launched = prev.get("launched_at")
-    published = _published_at()
-    if isinstance(launched, (int, float)) and published >= launched:
-        longest = max(longest, published - launched)
-    stamp = {"launched_at": now, "longest_startup_seconds": longest}
+    _write_launch_stamp({"launched_at": now, "longest_startup_seconds": longest})
+
+
+def _write_launch_stamp(stamp: dict[str, Any]) -> None:
     try:
         (elevated_dir() / _LAUNCH_STAMP).write_text(json.dumps(stamp))
     except OSError:
         log.debug("Could not write elevated launch stamp", exc_info=True)
+
+
+def _note_ready(now: float | None = None) -> None:
+    """Record that the last launch is serving; measure its startup once.
+
+    Measured from the first observed readiness, not from ``active.json``:
+    normal shutdown rewrites that file, so its mtime tracks the daemon's
+    whole lifetime rather than its startup.
+    """
+    stamp = _read_launch_stamp()
+    launched = stamp.get("launched_at")
+    if not isinstance(launched, (int, float)) or "ready_at" in stamp:
+        return
+    now = time.time() if now is None else now
+    longest = float(stamp.get("longest_startup_seconds") or 0.0)
+    stamp["ready_at"] = now
+    stamp["longest_startup_seconds"] = max(longest, now - launched)
+    _write_launch_stamp(stamp)
 
 
 def _startup_grace(stamp: dict[str, Any]) -> float:
@@ -515,15 +535,17 @@ def _startup_grace(stamp: dict[str, Any]) -> float:
     return max(_DEFAULT_STARTUP_GRACE_SECONDS, 2.0 * longest)
 
 
-def _task_state() -> str | None:
-    """Scheduled-task state (``Running``, ``Ready``, ...) or None if unknown.
+def _task_state() -> tuple[str, float | None] | None:
+    """Scheduled-task ``(state, last_run_epoch)`` or None if unknown.
 
     Uses the locale-independent ``ScheduledTask`` state enum rather than the
     translated ``schtasks /query`` status column.
     """
     ps = (
-        f"(Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK_NAME}' "
-        f"-ErrorAction Stop).State"
+        f"$t = Get-ScheduledTask -TaskPath '\\' -TaskName '{TASK_NAME}' -ErrorAction Stop; "
+        "$i = $t | Get-ScheduledTaskInfo; "
+        "$r = if ($i.LastRunTime) { ([DateTimeOffset]$i.LastRunTime).ToUnixTimeSeconds() } else { '' }; "
+        "\"$($t.State)|$r\""
     )
     try:
         out = subprocess.run(
@@ -533,8 +555,13 @@ def _task_state() -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    state = (out.stdout or "").strip()
-    return state if out.returncode == 0 and state else None
+    state, _, last_run = (out.stdout or "").strip().partition("|")
+    if out.returncode != 0 or not state:
+        return None
+    try:
+        return state, float(last_run) if last_run else None
+    except ValueError:
+        return state, None
 
 
 def _startup_in_progress(now: float | None = None) -> bool:
@@ -548,13 +575,20 @@ def _startup_in_progress(now: float | None = None) -> bool:
     launched = stamp.get("launched_at")
     if not isinstance(launched, (int, float)):
         return False
-    if _published_at() >= launched:
-        return False  # this launch finished starting
+    if "ready_at" in stamp or _published_at() >= launched:
+        return False  # this launch got far enough to serve or publish
     if now - launched >= _startup_grace(stamp):
         return False
-    state = _task_state()
-    # Only a known, non-running state proves the launch is gone.
-    return state is None or state == "Running"
+    task = _task_state()
+    if task is None:
+        return True
+    state, last_run = task
+    if state == "Running":
+        return True
+    # Not running: only proof the launch is gone once the task has actually
+    # run since our stamp (LastRunTime has 1s resolution). Right after
+    # `schtasks /run` the task may not have transitioned yet.
+    return last_run is None or last_run < launched - 1
 
 
 def read_token() -> str | None:
@@ -570,25 +604,13 @@ def read_token() -> str | None:
         return None
 
 
-def ensure_running(*, wait: float = 60.0) -> str:
-    """Ensure the elevated sub-daemon is up; return its bearer token.
+def _start_or_wait() -> Path:
+    """Start the task unless a daemon is alive or still starting.
 
-    Idempotent and **headless after first use**: if already serving, returns the
-    token. Otherwise it re-seeds config + launcher and starts the daemon. The
-    very first start registers a persistent ``/RL HIGHEST`` scheduled task (one
-    UAC prompt); every subsequent cold start runs that already-consented task
-    via ``schtasks /run`` with **no** prompt.
-
-    The sub-daemon binds an OS-assigned ephemeral loopback port (dotfiles #694,
-    seeded via ``port 0``) and advertises it through ``<primary>/elevated/
-    active.json``; callers resolve the live port with ``discovered_port()`` /
-    ``is_up()``.
+    Caller holds ``_START_LOCK``. Returns the elevated config dir.
     """
     if is_up(timeout=_HEALTH_TIMEOUT):
-        tok = read_token()
-        if tok:
-            return tok
-        state = "busy"  # serving, token not readable yet: never end it
+        state = "busy"  # serving (token may not be readable yet): never end it
     else:
         state = _health_state(timeout=_HEALTH_TIMEOUT)
 
@@ -639,6 +661,35 @@ def ensure_running(*, wait: float = 60.0) -> str:
         )
         _record_launch()
         _run_elevated(bootstrap)
+    return ed
+
+
+def ensure_running(*, wait: float = 60.0) -> str:
+    """Ensure the elevated sub-daemon is up; return its bearer token.
+
+    Idempotent and **headless after first use**: if already serving, returns the
+    token. Otherwise it re-seeds config + launcher and starts the daemon. The
+    very first start registers a persistent ``/RL HIGHEST`` scheduled task (one
+    UAC prompt); every subsequent cold start runs that already-consented task
+    via ``schtasks /run`` with **no** prompt.
+
+    The sub-daemon binds an OS-assigned ephemeral loopback port (dotfiles #694,
+    seeded via ``port 0``) and advertises it through ``<primary>/elevated/
+    active.json``; callers resolve the live port with ``discovered_port()`` /
+    ``is_up()``.
+    """
+    if is_up(timeout=_HEALTH_TIMEOUT):
+        tok = read_token()
+        if tok:
+            _note_ready()
+            return tok
+
+    # Serialize the launch decision: two callers that both saw "down" must not
+    # end each other's freshly started daemon. The second caller rechecks under
+    # the lock and sees the first one's launch stamp. Readiness polling runs
+    # outside the lock.
+    with _START_LOCK:
+        ed = _start_or_wait()
 
     deadline = time.time() + wait
     delay = 1.0
@@ -646,6 +697,7 @@ def ensure_running(*, wait: float = 60.0) -> str:
         if is_up(timeout=_HEALTH_TIMEOUT):
             tok = read_token()
             if tok:
+                _note_ready()
                 log.info(
                     "Elevated sub-daemon ready on 127.0.0.1:%d", discovered_port(),
                 )

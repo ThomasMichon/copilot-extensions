@@ -1401,6 +1401,32 @@ class TestSpawnDispatchCommand:
 
 
 
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        waited, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        waited = 0
+    return waited == 0
+
+
 class TestLocalResolveBridgeFallback:
     """The local resolve marks new worktrees kind=bridge, retrying without
     --bridge when the local agent-worktrees runtime is too old for it."""
@@ -1501,12 +1527,20 @@ class TestLocalResolveBridgeFallback:
         resolver.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_timed_out_resolve_kills_resolver_child(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # A caller timeout cancels the resolve; the hung resolver child must be
-        # killed so retries do not pile up behind it.
+    async def test_timed_out_resolve_kills_resolver_tree(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        # A caller timeout cancels the resolve; the hung resolver and its
+        # descendants (e.g. git) must be killed so retries do not pile up.
+        pid_file = tmp_path / "grandchild.pid"
+        script = (
+            "import pathlib, subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); time.sleep(120)"
+        )
         monkeypatch.setattr(
             "agent_bridge.transport._agent_worktrees_launch_prefix",
-            lambda: [sys.executable, "-c", "import time; time.sleep(120)"],
+            lambda: [sys.executable, "-c", script],
         )
         spawned: list[Any] = []
         real_exec = asyncio.create_subprocess_exec
@@ -1519,10 +1553,22 @@ class TestLocalResolveBridgeFallback:
 
         monkeypatch.setattr("asyncio.create_subprocess_exec", capture)
         target = SpawnTarget(type="local", cwd="/c", project="proj")
-        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
-            await asyncio.wait_for(_resolve_worktree(target, dict(os.environ)), 3)
+        task = asyncio.ensure_future(_resolve_worktree(target, dict(os.environ)))
+        for _ in range(300):
+            if pid_file.exists() and pid_file.read_text():
+                break
+            await asyncio.sleep(0.1)
+        grandchild = int(pid_file.read_text())
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
         assert len(spawned) == 1
         assert spawned[0].returncode is not None
+        for _ in range(50):
+            if not _pid_alive(grandchild):
+                break
+            await asyncio.sleep(0.1)
+        assert not _pid_alive(grandchild)
 
     @pytest.mark.asyncio
     async def test_local_new_sends_bridge(self) -> None:

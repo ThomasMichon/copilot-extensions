@@ -323,7 +323,7 @@ def test_ensure_running_waits_for_launch_still_starting(monkeypatch: pytest.Monk
     state = _stub_start(monkeypatch, tmp_path)
     monkeypatch.setattr(elevated, "is_up", _flip_up_on_poll(state))
     monkeypatch.setattr(elevated, "_task_registered", lambda: True)
-    monkeypatch.setattr(elevated, "_task_state", lambda: "Running")
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Running", None))
     elevated._record_launch()
     order: list[str] = []
     monkeypatch.setattr(elevated, "_end_task", lambda: _record(order, "end"))
@@ -342,14 +342,15 @@ def test_ensure_running_restarts_when_launch_is_not_starting(
 
     state = _stub_start(monkeypatch, tmp_path)
     monkeypatch.setattr(elevated, "_task_registered", lambda: True)
-    monkeypatch.setattr(elevated, "_task_state", lambda: "Running")
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Running", None))
     ed = elevated.elevated_dir()
     now = _time.time()
     launched = now - 10
     if reason == "grace-expired":
         launched = now - elevated._DEFAULT_STARTUP_GRACE_SECONDS - 10
     elif reason == "task-not-running":
-        monkeypatch.setattr(elevated, "_task_state", lambda: "Ready")
+        # The task ran after our stamp and has exited.
+        monkeypatch.setattr(elevated, "_task_state", lambda: ("Ready", now))
     else:
         (ed / "active.json").write_text("{}")
         _os.utime(ed / "active.json", (now, now))
@@ -373,15 +374,57 @@ def test_startup_grace_grows_with_measured_startup(monkeypatch: pytest.MonkeyPat
     monkeypatch.delenv(elevated._STARTUP_GRACE_ENV, raising=False)
     ed = elevated.elevated_dir()
     elevated._record_launch(now=1000.0)
+    elevated._note_ready(now=2000.0)  # startup took 1000s
+    elevated._note_ready(now=9000.0)  # later observations don't re-measure
+    # Normal shutdown rewrites active.json long after startup; that must not
+    # be mistaken for a startup measurement.
     (ed / "active.json").write_text("{}")
-    _os.utime(ed / "active.json", (2000.0, 2000.0))  # startup took 1000s
-    elevated._record_launch(now=5000.0)
+    _os.utime(ed / "active.json", (50000.0, 50000.0))
+    elevated._record_launch(now=60000.0)
     stamp = elevated._read_launch_stamp()
     assert stamp["longest_startup_seconds"] == pytest.approx(1000.0)
     assert elevated._startup_grace(stamp) == pytest.approx(2000.0)
     assert elevated._startup_grace({}) == elevated._DEFAULT_STARTUP_GRACE_SECONDS
     monkeypatch.setenv(elevated._STARTUP_GRACE_ENV, "42")
     assert elevated._startup_grace(stamp) == 42.0
+
+
+def test_launch_not_yet_picked_up_by_task_is_still_starting(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Right after `schtasks /run` the task can still report Ready with an
+    # older LastRunTime; that is not proof our launch already exited.
+    elevated._record_launch(now=10_000.0)
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Ready", 9_000.0))
+    assert elevated._startup_in_progress(now=10_005.0) is True
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Ready", 10_002.0))
+    assert elevated._startup_in_progress(now=10_005.0) is False
+
+
+def test_concurrent_callers_start_the_daemon_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import threading
+
+    state = _stub_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(elevated, "_task_registered", lambda: True)
+    monkeypatch.setattr(elevated, "_task_state", lambda: ("Running", None))
+    order: list[str] = []
+    monkeypatch.setattr(elevated, "_end_task", lambda: _record(order, "end"))
+
+    def _run() -> Any:
+        order.append("run")
+        threading.Timer(1.5, lambda: state.__setitem__("up", True)).start()
+        return 0
+
+    monkeypatch.setattr(elevated, "_run_task", _run)
+    results: list[str] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(elevated.ensure_running(wait=10.0)))
+        for _ in range(2)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert results == ["subtok", "subtok"]
+    assert order == ["end", "run"]
 
 
 def test_health_state_reports_busy_for_silent_listener() -> None:

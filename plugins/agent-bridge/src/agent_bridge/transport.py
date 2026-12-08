@@ -245,6 +245,9 @@ async def _resolve_worktree(
             stderr=asyncio.subprocess.PIPE,
             env=env,
             creationflags=_creation_flags(),
+            # Own process group on POSIX so a cancelled resolve can kill the
+            # whole resolver tree (git included), not just the direct child.
+            start_new_session=sys.platform != "win32",
         )
         from .startup_progress import current, preparation_output
         try:

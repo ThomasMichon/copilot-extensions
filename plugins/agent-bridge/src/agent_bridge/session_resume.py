@@ -150,8 +150,8 @@ class _SessionResumeMixin:
         self._sessions[session_id] = session
         return session
 
-    @session_writer
     @_launch_tracked
+    @session_writer
     async def resume_session(
         self,
         session_id: str,
