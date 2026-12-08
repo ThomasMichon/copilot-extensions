@@ -272,6 +272,72 @@ def test_cli_delegates_the_exact_source_and_one_budget_to_canonical_preparation(
     assert json.loads(capsys.readouterr().out) == {"footprint": str(output / "footprint")}
 
 
+def test_cli_composes_the_closure_and_publishes_only_the_requested_applications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_install_source
+
+    output = tmp_path / "output"
+    roster: list[tuple[str, ...]] = []
+    def components(
+        repository: Path, commit: str, apps: tuple[str, ...], **_kw: Any,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        assert repository == tmp_path and commit == "a" * 40
+        roster.append(apps)
+        return ("worktree-manager", "dispatch-service", "agent-dispatch"), ("worktree-manager", "dispatch-service")
+    composed: list[tuple[str, ...]] = []
+    def prepare(
+        _repository: Path, _commit: str, _main: str, _destination: Path, **options: Any,
+    ) -> dict[str, str]:
+        composed.append(options["components"])
+        return {name: str(tmp_path / name) for name in options["components"]}
+    exported: list[dict[str, str]] = []
+    def export(snapshots: dict[str, str], destination: Path, **_kw: Any) -> Path:
+        exported.append(snapshots)
+        return destination / "footprint"
+    monkeypatch.setattr(footprint, "application_components", components)
+    monkeypatch.setattr(local_install_source, "prepare_applications", prepare)
+    monkeypatch.setattr(footprint, "export_prepared", export)
+    assert footprint.main([
+        "--source-checkout", str(tmp_path), "--source-commit", "a" * 40, "--main-head", "b" * 40,
+        "--branch", "dev", "--output", str(output), "--timeout", "30",
+        "--application", "worktree-manager", "--application", "agent-dispatch-service",
+    ]) == 0
+    assert roster == [("worktree-manager", "agent-dispatch-service")]
+    assert composed == [("worktree-manager", "dispatch-service", "agent-dispatch")]
+    assert exported == [{name: str(tmp_path / name) for name in ("worktree-manager", "dispatch-service")}]
+
+
+def test_application_components_read_the_roster_from_the_commit(tmp_path: Path) -> None:
+    import prepare_runtime_source as source
+
+    deadline = time.monotonic() + 60
+    def git(*args: str) -> str:
+        return source._git(tmp_path, "-c", "user.name=Fixture", "-c",
+                           "user.email=fixture@example.invalid", *args, deadline=deadline)
+    def declare(directory: str, app: str, project: str, dependencies: list[str]) -> None:
+        (tmp_path / directory).mkdir(parents=True)
+        (tmp_path / directory / "application-source.json").write_text(json.dumps({
+            "schema": "copilot-extensions.application-source", "version": 1, "name": app,
+        }), encoding="utf-8")
+        (tmp_path / directory / "pyproject.toml").write_text(
+            f'[project]\nname = "{project}"\ndependencies = {json.dumps(dependencies)}\n', encoding="utf-8",
+        )
+
+    git("init", "--quiet")
+    declare("plugins/host", "host", "host", [])
+    declare("services/relay", "relay-app", "relay-app", ["host>=1"])
+    git("add", "-A")
+    git("commit", "--quiet", "-m", "roster")
+    commit = git("rev-parse", "HEAD")
+    shutil.rmtree(tmp_path / "services")
+    assert footprint.application_components(tmp_path, commit, ("relay-app",), deadline=deadline) == (
+        ("relay-service", "host"), ("relay-service",),
+    )
+    with pytest.raises(ValueError, match="declares no application"):
+        footprint.application_components(tmp_path, commit, ("absent",), deadline=deadline)
+
+
 @pytest.mark.parametrize("options", [("--branch", "wip"), ("--branch", "dev", "--dev-head", "c" * 40)])
 def test_cli_requires_explicit_dev_seed_only_for_frozen_wip(
     tmp_path: Path, options: tuple[str, ...],

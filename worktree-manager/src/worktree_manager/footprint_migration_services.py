@@ -332,6 +332,14 @@ def differences(home: Path, record: dict[str, Any]) -> list[str]:
     return sorted(problems)
 
 
+def unchanged(home: Path, record: dict[str, Any]) -> list[str]:
+    """Launchers still exactly what ``record`` captured: activation never replaced them."""
+    directory = bin_dir(home)
+    return sorted(
+        str(row["name"]) for row in record["files"] if _current(directory / row["name"], row)
+    )
+
+
 def restore(home: Path, record: dict[str, Any], directory: Path) -> dict[str, Any]:
     """Make the launchers for the snapshot's commands exactly what it recorded."""
     target = bin_dir(home)

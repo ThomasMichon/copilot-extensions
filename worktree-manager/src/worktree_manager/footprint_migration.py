@@ -600,17 +600,22 @@ def _parser() -> argparse.ArgumentParser:
         "run --apply or --rollback as a durable detached process; read it with --status"
     ))
     migrate.add_argument("--runner-of", type=int, help=argparse.SUPPRESS)
+    migrate.add_argument("--run-id", help=argparse.SUPPRESS)
     return parser
 
 
 def _runner_arguments(args: argparse.Namespace, owner: str) -> list[str]:
+    """The runner's arguments, with local paths anchored here: it runs elsewhere."""
+    from .source_config import absolute_local_source
+
     arguments = ["--apply" if args.apply else "--rollback", "--owner-session", owner,
                  "--drain-timeout", str(args.drain_timeout)]
     if args.footprint is not None:
         arguments += ["--footprint", str(args.footprint.absolute())]
-    for flag, value in (("--source", args.source), ("--ref", args.ref)):
-        if value is not None:
-            arguments += [flag, value]
+    if args.source is not None:
+        arguments += ["--source", absolute_local_source(args.source)]
+    if args.ref is not None:
+        arguments += ["--ref", args.ref]
     return arguments
 
 
@@ -625,9 +630,14 @@ def _detach(home: Path, args: argparse.Namespace, steps: Steps,
     owner = (context.owner_session or os.environ.get("COPILOT_AGENT_SESSION_ID", "")).strip()
     if not owner:
         refusals.append({"step": "maintenance", "reason": "owner-session-required"})
+    try:
+        arguments = _runner_arguments(args, owner)
+    except ValueError as error:
+        refusals.append({"step": "detach", "reason": "source-unresolvable", "detail": str(error)})
+        arguments = []
     return detaching.launch(
         home, mode="apply" if args.apply else "rollback",
-        arguments=_runner_arguments(args, owner), refusals=refusals, report=report,
+        arguments=arguments, refusals=refusals, report=report,
     )
 
 
@@ -664,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = detaching.runner_entry(
                     home, args.runner_of,
                     lambda progress: migrate(home, steps, progress=progress, **options),
+                    run_id=args.run_id,
                 )
             else:
                 result = migrate(home, steps, **options)

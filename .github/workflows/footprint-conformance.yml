@@ -35,6 +35,7 @@ on:
       - tools/footprint_transition.py
       - tools/test_footprint_transition.py
       - tools/application_footprint.py
+      - tools/application_roster.py
       - tools/bootstrap_manager_release.py
       - tools/runtime_application_project.py
       - tools/plugin_test_environment.py

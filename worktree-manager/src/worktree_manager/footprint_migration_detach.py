@@ -12,12 +12,14 @@ move to ``runner/history/<stamp>`` when the next one starts.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import secrets
 import shutil
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
 from .footprint_migration_copy import write_json_private
+from .mux_file_lock import _try_lock_file_once, _unlock_file
 
 SCHEMA = "copilot-extensions.footprint-migration-runner"
 RECEIPT_SCHEMA = "copilot-extensions.footprint-migration-runner-receipt"
@@ -125,9 +128,12 @@ def runner_command(arguments: Sequence[str]) -> tuple[list[str], dict[str, str]]
         env["WORKTREE_MANAGER_ROOT"] = str(slot.parent.parent)
     else:
         command += ["-B", "-X", "utf8"]
-        # A source run imports the Manager from its PYTHONPATH.
+        # A source run imports the Manager from its PYTHONPATH, anchored here
+        # because the runner starts in its own directory (an empty entry is this one).
         if inherited.get("PYTHONPATH"):
-            env["PYTHONPATH"] = inherited["PYTHONPATH"]
+            env["PYTHONPATH"] = os.pathsep.join(
+                os.path.abspath(entry) for entry in inherited["PYTHONPATH"].split(os.pathsep)
+            )
     command += ["-m", "worktree_manager", "footprint", "migrate", *arguments]
     env.update(extra)
     return command, env
@@ -164,13 +170,44 @@ def _archive(home: Path) -> None:
         shutil.move(str(path), str(history / path.name))
 
 
+@contextlib.contextmanager
+def _launch_lock(home: Path) -> Iterator[bool]:
+    """Hold ``runner/launch.lock`` without waiting; yields whether this caller holds it."""
+    folder = runner_dir(home)
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "launch.lock").open("a+b") as handle:
+        if not _try_lock_file_once(handle):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            _unlock_file(handle)
+
+
 def launch(
     home: Path, *, mode: str, arguments: Sequence[str], refusals: list[dict[str, Any]],
     report: dict[str, Any], spawner: Spawner = spawn_runner,
     enumerator: processes.Enumerator = processes.enumerate_processes,
 ) -> dict[str, Any]:
-    """Start the detached runner once the invoker's assessment allows it."""
+    """Start the detached runner once the invoker's assessment allows it.
+
+    The launch lock spans the active-runner check through recording the spawned
+    PID, so two concurrent launches can never both archive and start a runner.
+    """
     base = {"action": "footprint-migrate", "mode": mode, "detach": True, **report}
+    with _launch_lock(home) as held:
+        if not held:
+            return {**base, "outcome": "refused", "refusals": [
+                *refusals, {"step": "detach", "reason": "runner-launching"},
+            ]}
+        return _launch_held(home, mode, arguments, refusals, base, spawner, enumerator)
+
+
+def _launch_held(
+    home: Path, mode: str, arguments: Sequence[str], refusals: list[dict[str, Any]],
+    base: dict[str, Any], spawner: Spawner, enumerator: processes.Enumerator,
+) -> dict[str, Any]:
     running = active(home, enumerator)
     if running is not None:
         refusals = [*refusals, {"step": "detach", "reason": "runner-active",
@@ -184,10 +221,11 @@ def launch(
         started = identity(me, enumerator)
     except OSError:
         started = None
-    _update(home, status="starting", mode=mode, invokerPid=me, invokerStarted=started,
-            argv=list(arguments), startedAt=states.utc_now())
+    run_id = secrets.token_hex(8)
+    _update(home, status="starting", runId=run_id, mode=mode, invokerPid=me,
+            invokerStarted=started, argv=list(arguments), startedAt=states.utc_now())
     try:
-        command, env = runner_command([*arguments, "--runner-of", str(me)])
+        command, env = runner_command([*arguments, "--runner-of", str(me), "--run-id", run_id])
         pid = spawner(command, env, folder, folder / "runner.log")
     except (OSError, RuntimeError, ValueError) as error:
         _update(home, status="finished", outcome="refused", exitCode=2,
@@ -198,7 +236,7 @@ def launch(
         }]}
     _update(home, pid=pid)
     return {
-        **base, "outcome": "detached", "pid": pid, "runnerDir": str(folder),
+        **base, "outcome": "detached", "pid": pid, "runId": run_id, "runnerDir": str(folder),
         "status": "worktree-manager footprint migrate --status",
     }
 
@@ -245,9 +283,11 @@ def _failed_advice(result: dict[str, Any], selector: str | None) -> str:
     if result.get("resumeSkipped") or _step_results(result, "keep"):
         kept = _step_error(result, "keep")
         failure = f"; starting its services failed: {kept}" if kept else ""
+        # The kept footprint is the incoming one, so only the opposite migration returns.
+        back = _APPLY if result.get("mode") == "rollback" else _ROLLBACK
         return (
-            f"the incoming footprint stays selected{failure}: inspect the journal, then run "
-            f"'{_ROLLBACK}' or the apply again"
+            f"the incoming footprint stays selected{failure}: inspect the journal, then, "
+            f"to return to the outgoing footprint, run '{back}'"
         )
     mode = result.get("mode")
     if mode not in ("apply", "rollback"):
@@ -320,19 +360,37 @@ def _selector(home: Path) -> str | None:
         return None
 
 
+def _owns(home: Path, run_id: str | None) -> bool:
+    """Whether the recorded run is still ``run_id``'s (always, for an unbound run)."""
+    return run_id is None or (read_state(home) or {}).get("runId") == run_id
+
+
 def run(
     home: Path, invoker: int, migrate: Callable[[Progress], dict[str, Any]], *,
+    run_id: str | None = None,
     enumerator: processes.Enumerator = processes.enumerate_processes,
     wait: float = INVOKER_WAIT_S, sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """The runner: wait for the invoker, migrate, then write the receipt."""
+    """The runner: wait for the invoker, migrate, then write the receipt.
+
+    A runner bound to ``run_id`` writes the state and receipt only while that run
+    is still the recorded one; a superseded runner migrates nothing and writes nothing.
+    """
+    if not _owns(home, run_id):
+        return {"action": "footprint-migrate", "outcome": "refused", "refusals": [
+            {"step": "detach", "reason": "runner-superseded", "runId": run_id},
+        ]}
     progress = progress_writer(home)
     state = read_state(home) or {}
     started = state.get("invokerStarted") if state.get("invokerPid") == invoker else None
     if not _wait_for(invoker, started if isinstance(started, int) else None, enumerator, wait,
                      sleep, monotonic):
         progress(f"invoker {invoker} still running after {wait:.0f}s; the drain waits for it")
+    if not _owns(home, run_id):
+        return {"action": "footprint-migrate", "outcome": "refused", "refusals": [
+            {"step": "detach", "reason": "runner-superseded", "runId": run_id},
+        ]}
     me = os.getpid()
     try:
         mine = identity(me, enumerator)
@@ -345,6 +403,8 @@ def run(
     except Exception as error:  # noqa: BLE001 - the receipt must still be written
         result = {"action": "footprint-migrate", "outcome": "failed",
                   "error": f"{type(error).__name__}: {error}"}
+    if not _owns(home, run_id):
+        return result
     selector = _selector(home)
     receipt = {
         "schema": RECEIPT_SCHEMA, "version": 1, "finishedAt": states.utc_now(),
@@ -357,14 +417,15 @@ def run(
 
 
 def runner_entry(
-    home: Path, invoker: int, migrate: Callable[[Progress], dict[str, Any]],
+    home: Path, invoker: int, migrate: Callable[[Progress], dict[str, Any]], *,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """The detached runner process: admit its daemon instance, then run."""
     with admit_daemon_instance(
         "worktree-manager-footprint-migrate", source=Path(__file__).resolve(),
         runtime_root=runner_dir(home), purpose="production",
     ):
-        return run(home, invoker, migrate)
+        return run(home, invoker, migrate, run_id=run_id)
 
 
 def status(

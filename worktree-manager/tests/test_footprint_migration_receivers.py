@@ -27,6 +27,7 @@ from _footprint_migration_fixtures import (
 
 from worktree_manager import application_footprints
 from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_detach as detaching
 from worktree_manager import footprint_migration_processes as processes
 from worktree_manager import footprint_migration_receivers as receivers
 from worktree_manager import footprint_migration_services as services
@@ -60,6 +61,7 @@ class FakeFootprints:
         self.dependencies = dict(dependencies or {})
         self.unactivated = unactivated
         self.calls: list[tuple[Any, ...]] = []
+        self.logs: list[Path | None] = []
 
     def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
         self.calls.append(("preflight", prepared))
@@ -83,9 +85,10 @@ class FakeFootprints:
 
     def install(
         self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
-        deadline: float,
+        deadline: float, log: Path | None = None,
     ) -> None:
         self.calls.append(("install", names, stage))
+        self.logs.append(log)
         for name in names:
             version, commands = self.apps[name]
             write(apps_root / name / "versions" / version / "application.json", "{}\n")
@@ -109,6 +112,8 @@ class World:
         # Exit codes returned after the verb acted, and failures that act on nothing.
         self.codes: dict[tuple[str, str], int] = {}
         self.failures: dict[tuple[str, str], int] = {}
+        # Failures that act on nothing the first time only.
+        self.once: dict[tuple[str, str], int] = {}
         self.environments: list[Mapping[str, str]] = []
         self.retired: list[Path] = []
         self._next = 70000
@@ -160,6 +165,8 @@ class World:
         self.verbs.append((app, verb, side))
         self.environments.append(dict(env))
         key = (app, " ".join(verb))
+        if key in self.once:
+            return self.once.pop(key)
         if key in self.failures:
             return self.failures[key]
         if app in [service.app for service in services.SERVICES]:
@@ -354,9 +361,10 @@ def test_a_failed_launcher_restore_keeps_the_incoming_footprint_whole(
     world = World(home)
     world.start("agent-dispatch", "legacy")
     world.start("worktree-manager", "legacy")
+    # The incoming footprint activates whole; only its first service start fails.
+    world.once[("agent-dispatch", "_ensure-coordinator")] = 4
     footprints = FakeFootprints(
         home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
-        unactivated=("worktree-manager",),
     )
     restore = services.restore
     incoming: dict[str, Any] = {}
@@ -390,6 +398,66 @@ def test_a_failed_launcher_restore_keeps_the_incoming_footprint_whole(
     assert kept["started"] == ["agent-dispatch"]
 
 
+def test_a_partial_activation_that_must_be_kept_leaves_its_services_stopped(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    legacy_bin = tree(services.bin_dir(home))
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.start("worktree-manager", "legacy")
+    # The Manager never activates, so its outgoing launcher stays beside the incoming ones.
+    footprints = FakeFootprints(
+        home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
+        unactivated=("worktree-manager",),
+    )
+    restore = services.restore
+    incoming: dict[str, Any] = {}
+
+    def locked_restore(
+        target: Path, record: dict[str, Any], directory: Path,
+    ) -> dict[str, Any]:
+        if incoming:
+            return restore(target, record, directory)
+        incoming.update(tree(services.bin_dir(home)))
+        raise PermissionError(13, "launcher in use")
+
+    monkeypatch.setattr(services, "restore", locked_restore)
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert result["resumeSkipped"] == "switch-committed"
+    assert journal(result)["state"] == "switched"
+    assert selector(home) == "new\n"
+    assert tree(services.bin_dir(home)) == incoming
+    # Nothing starts through the mixed launchers, and the Manager is not handed off.
+    assert world.verbs[-1] == ("agent-dispatch", ("_stop-coordinator",), "new")
+    assert world.side("agent-dispatch") is None
+    assert world.retired == []
+    keep = next(step for step in result["steps"] if step["step"] == "keep")
+    assert "services left stopped" in keep["error"]
+    assert keep["result"]["started"] == []
+    assert {
+        (problem["reason"], problem.get("app") or problem.get("name"))
+        for problem in keep["result"]["unqualified"]
+    } == {
+        ("app-not-activated", "worktree-manager"),
+        ("launcher-still-outgoing", launcher_name("worktree-manager")),
+    }
+    advice = " | ".join(detaching.summarize(result, "new")["advice"])
+    assert "migrate --rollback --detach" in advice
+
+    # The advised rollback returns the outgoing footprint whole.
+    rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert selector(home) == "legacy\n"
+    assert tree(services.bin_dir(home)) == legacy_bin
+
+
 def test_a_failed_selector_revert_puts_the_incoming_launchers_back(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -398,9 +466,9 @@ def test_a_failed_selector_revert_puts_the_incoming_launchers_back(
     install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
     world = World(home)
     world.start("agent-dispatch", "legacy")
+    world.once[("agent-dispatch", "_ensure-coordinator")] = 4
     footprints = FakeFootprints(
         home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
-        unactivated=("worktree-manager",),
     )
     write_selector = migration.write_selector
     incoming: dict[str, Any] = {}
@@ -492,6 +560,29 @@ def test_plan_names_missing_receivers_and_unpublished_applications(home: Path) -
     report = migration.plan(home, world.steps(carried, footprint), enumerator=world.enumerate)
     assert "stage-includes-ssh-carrier" in reasons(report)
     assert "stage-apps-missing" not in reasons(report)
+
+
+def test_a_shared_root_companion_is_never_published_or_left_writing_the_legacy_root(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    footprint = home.parent / "footprint"
+    footprint.mkdir()
+    world = World(home)
+    assert receivers.footprint_applications(home) == ("worktree-manager", "agent-dispatch")
+    report = migration.plan(
+        home, world.steps(FakeFootprints(home, DISPATCH), footprint), enumerator=world.enumerate,
+    )
+    assert "stage-shared-root-companion" not in reasons(report)
+
+    install_launcher(home, "agent-dispatch-service", "legacy dispatch service\n")
+    report = migration.plan(
+        home, world.steps(FakeFootprints(home, DISPATCH), footprint), enumerator=world.enumerate,
+    )
+
+    companion = next(r for r in report["refusals"] if r["reason"] == "stage-shared-root-companion")
+    assert companion["apps"] == ["agent-dispatch-service"]
+    assert receivers.footprint_applications(home) == ("worktree-manager", "agent-dispatch")
 
 
 def test_rollback_refuses_without_the_recorded_launchers(home: Path) -> None:
@@ -615,6 +706,41 @@ def test_setup_runs_without_the_hosting_sessions_pinned_roots(
 
     assert seen == [{"apps": ["planned"], "stage": False, "root": None, "context": None}]
     assert os.environ["WORKTREE_MANAGER_ROOT"] == str(home / ".worktree-manager")
+
+
+def test_an_empty_install_request_never_plans_every_published_application(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_k: calls.append("plan"))
+    monkeypatch.setattr(application_footprints, "install", lambda *_a, **_k: calls.append("install"))
+
+    receivers.RealFootprints().install(home / "footprint", home / "apps", (), stage=True, deadline=1.0)
+
+    assert calls == []
+
+
+def test_setup_output_goes_to_the_log_never_the_result_stream(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_k: ["planned"])
+
+    def install(applications: list[str], *, stage: bool, deadline: float) -> None:
+        print("setup record")
+        print("setup warning", file=sys.stderr)
+
+    monkeypatch.setattr(application_footprints, "install", install)
+    log = home / "migration" / "setup.log"
+
+    receivers.RealFootprints().install(
+        home / "footprint", home / "apps", ("worktree-manager",), stage=True, deadline=1.0,
+        log=log,
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+    text = log.read_text(encoding="utf-8")
+    assert "setup record" in text and "setup warning" in text
 
 
 def test_lifecycle_verbs_are_logged_with_their_exit_codes(tmp_path: Path) -> None:

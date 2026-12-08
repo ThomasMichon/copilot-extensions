@@ -354,6 +354,48 @@ def export_prepared(
         return export({name: Path(path) for name, path in snapshots.items()}, output / "footprint", deadline=deadline)
 
 
+def application_components(
+    repository: Path, commit: str, apps: tuple[str, ...], *, deadline: float,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Producer components to compose and to publish for ``apps`` at ``commit``.
+
+    Composition takes the first-party closure so dependencies resolve to first-party
+    projects; the footprint publishes the requested applications alone, since closure
+    members can share one install root, which the Manager refuses to plan together.
+    An acquired checkout's working files can lag the selected commit, so the roster
+    and each application's project metadata are read from the commit itself.
+    """
+    import tempfile
+
+    import application_roster
+    import prepare_runtime_source as source
+
+    if not apps or not all(_NAME.fullmatch(app) for app in apps):
+        raise ValueError("Invalid application roster")
+    listed = source._git(repository, "ls-tree", "-r", "--name-only", commit, deadline=deadline)
+    declarations = [
+        path for path in listed.splitlines()
+        if path.endswith("/application-source.json") and path.count("/") in (1, 2)
+    ]
+    with tempfile.TemporaryDirectory(prefix="application-roster-") as temporary:
+        tree = Path(temporary)
+        for declaration in declarations:
+            directory = declaration.rsplit("/", 1)[0]
+            for path in (declaration, f"{directory}/pyproject.toml"):
+                try:
+                    text = source._git(repository, "show", f"{commit}:{path}", deadline=deadline)
+                except source.SourcePreparationError:
+                    continue
+                target = tree / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+        sources = application_roster.discover(tree)
+        return (
+            application_roster.components(tree, apps),
+            tuple(dict.fromkeys(sources[app].component for app in apps)),
+        )
+
+
 def source_line(repository: Path, commit: str, *, deadline: float) -> tuple[str, str]:
     """Classify an exact object against the fetched release and development tips."""
     import prepare_runtime_source as source
@@ -398,6 +440,10 @@ def main(argv: list[str] | None = None) -> int:
         "--published-applications", action="store_true",
         help="Take the application's source from its published apps/<app> and fail closed without it",
     )
+    parser.add_argument(
+        "--application", action="append", default=[], metavar="NAME",
+        help="Prepare this application and its first-party closure (repeatable; default: Manager only)",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
         parser.error("--timeout must be finite seconds in (0, 7200]")
@@ -417,21 +463,29 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--main-head differs from fetched Main in automatic mode")
         args.main_head = main_tip
     with redirect_stdout(sys.stderr):
+        components: tuple[str, ...] = ("worktree-manager",)
+        published = components
+        if args.application:
+            components, published = application_components(
+                args.source_checkout, args.source_commit, tuple(args.application), deadline=deadline,
+            )
         if args.branch == "wip":
             snapshots = prepare_frozen(
                 args.source_checkout, args.source_commit, args.main_head, args.dev_head, args.output,
-                uv=uv, deadline=deadline, published_applications=args.published_applications,
+                uv=uv, deadline=deadline, components=components,
+                published_applications=args.published_applications,
             )
         else:
             snapshots = preparation.prepare_applications(
                 args.source_checkout, args.source_commit, args.main_head, args.output,
-                components=("worktree-manager",), branch=args.branch, uv=uv, deadline=deadline,
+                components=components, branch=args.branch, uv=uv, deadline=deadline,
                 published_applications=args.published_applications,
                 **({"source_descriptor": json.loads(args.source_descriptor)}
                    if args.source_descriptor is not None else {}),
             )
         destination = export_prepared(
-            snapshots, args.output, published_applications=args.published_applications, deadline=deadline,
+            {name: path for name, path in snapshots.items() if name in published},
+            args.output, published_applications=args.published_applications, deadline=deadline,
         )
     print(json.dumps({"footprint": str(destination)}, sort_keys=True))
     return 0

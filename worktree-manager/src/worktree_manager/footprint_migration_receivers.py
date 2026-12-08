@@ -18,12 +18,13 @@ failure together, so one failing service never leaves the others stopped.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -82,9 +83,12 @@ class Footprints(Protocol):
 
     def install(
         self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
-        deadline: float,
+        deadline: float, log: Path | None = None,
     ) -> None:
-        """Stage, or stage and activate, exactly the named applications."""
+        """Stage, or stage and activate, exactly the named applications.
+
+        Setup output goes to ``log`` (when given), never this process's stdout.
+        """
 
 
 class RealFootprints:
@@ -129,6 +133,7 @@ class RealFootprints:
         ) as resolved:
             return prepare_footprint(
                 preparer(), resolved, output, deadline=deadline, environment=environment,
+                applications=footprint_applications(home),
             )
 
     def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
@@ -141,10 +146,12 @@ class RealFootprints:
 
     def install(
         self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
-        deadline: float,
+        deadline: float, log: Path | None = None,
     ) -> None:
         from . import application_footprints
 
+        if not names:
+            return  # an empty selection plans every application, SSH carriers included
         applications = application_footprints.plan(footprint, apps_root, selected=names)
         # Setup inherits this environment; a root pinned by the hosting session
         # would route the incoming applications back to the outgoing footprint.
@@ -152,10 +159,23 @@ class RealFootprints:
         os.environ.clear()
         os.environ.update(services.scrubbed_environment(saved))
         try:
-            application_footprints.install(applications, stage=stage, deadline=deadline)
+            with _output_to(log):
+                application_footprints.install(applications, stage=stage, deadline=deadline)
         finally:
             os.environ.clear()
             os.environ.update(saved)
+
+
+@contextlib.contextmanager
+def _output_to(log: Path | None) -> Iterator[None]:
+    """Route printed setup records and output into ``log``: stdout carries one result."""
+    if log is None:
+        yield
+        return
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8", errors="replace", newline="\n") as stream, \
+            contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
+        yield
 
 
 def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
@@ -196,6 +216,16 @@ def installed_apps(home: Path) -> list[str]:
     ]
 
 
+def footprint_applications(home: Path) -> tuple[str, ...]:
+    """The applications a produced footprint must publish for this profile.
+
+    The Manager and every installed legacy application. A companion sharing its host's
+    root declares the host's root environment, which one footprint cannot plan twice,
+    so the host alone carries that root's state.
+    """
+    return tuple(dict.fromkeys(["worktree-manager", *installed_apps(home)]))
+
+
 class ReceiverSteps:
     """``Steps`` backed by footprint setup and each application's lifecycle verbs."""
 
@@ -230,11 +260,15 @@ class ReceiverSteps:
                 "detail": "installed applications the footprint does not publish would keep "
                 "writing legacy roots after the switch",
             })
-        hosted = {host for host in states.SHARED_ROOTS.values() if host in installed}
-        wanted = tuple(
-            app for app in states.APPLICATIONS
-            if app in available and (app in installed or states.SHARED_ROOTS.get(app) in hosted)
-        )
+        companions = [app for app in states.SHARED_ROOTS if services.launcher(home, app) is not None]
+        if companions:
+            refusals.append({
+                "step": "stage", "reason": "stage-shared-root-companion", "apps": companions,
+                "detail": "a companion sharing its host's legacy root cannot be staged beside "
+                "the host and would keep writing the legacy root after the switch; "
+                "uninstall it before migrating",
+            })
+        wanted = tuple(app for app in states.APPLICATIONS if app in available and app in installed)
         planned = self.footprints.plan(footprint, apps_root, wanted) if wanted else []
         carriers = [app.name for app in planned if app.name in states.SSH_CARRIERS]
         if carriers:
@@ -281,6 +315,10 @@ class ReceiverSteps:
     @staticmethod
     def _snapshot_dir(home: Path, migration_id: str) -> Path:
         return states.migration_dir(home, migration_id) / "launchers"
+
+    @staticmethod
+    def _setup_log(context: Context) -> Path:
+        return states.migration_dir(context.home, context.migration_id) / "setup.log"
 
     # -- lifecycle verbs ------------------------------------------------------
 
@@ -354,6 +392,7 @@ class ReceiverSteps:
         names = tuple(app.name for app in planned)
         self.footprints.install(
             footprint, states.suite_root(home) / "apps", names, stage=True, deadline=deadline,
+            log=self._setup_log(context),
         )
         return {
             "status": "staged", "footprint": str(footprint), "produced": produced,
@@ -384,7 +423,7 @@ class ReceiverSteps:
                 raise RuntimeError("switch requires the staged footprint")
             self.footprints.install(
                 self.footprint, states.suite_root(home) / "apps", names, stage=False,
-                deadline=time.monotonic() + self.stage_deadline,
+                deadline=time.monotonic() + self.stage_deadline, log=self._setup_log(context),
             )
             result: dict[str, Any] = {"activated": list(names)}
         else:
@@ -452,11 +491,34 @@ class ReceiverSteps:
         self.activated = False
         return result
 
+    def _unqualified(self, context: Context) -> list[dict[str, Any]]:
+        """Why the incoming footprint cannot run yet: incomplete or mixed with the outgoing.
+
+        A partial activation leaves some outgoing launchers in place, so services started
+        through them would write outgoing state while the incoming selector stands.
+        """
+        try:
+            problems = self.verify(context)
+            if context.direction == FORWARD:
+                record = services.read_snapshot(
+                    self._snapshot_dir(context.home, context.migration_id),
+                )
+                if record is not None:
+                    problems += [
+                        {"reason": "launcher-still-outgoing", "name": name}
+                        for name in services.unchanged(context.home, record)
+                    ]
+        except Exception as error:  # noqa: BLE001 - an unreadable footprint never qualifies
+            return [{"reason": "qualification-failed", "detail": _failure(error)}]
+        return problems
+
     def keep(self, context: Context) -> dict[str, Any]:
         """The incoming footprint stays selected after a failed switch: run its services.
 
         A partial unswitch may have restored outgoing launchers or Manager first, so
-        those are put back on the incoming side before anything starts.
+        those are put back on the incoming side before anything starts. Nothing starts,
+        and the Manager is not handed off, unless the incoming footprint qualifies:
+        an incomplete one leaves every service stopped with the recovery to run.
         """
         result: dict[str, Any] = {}
         failures: list[str] = []
@@ -473,6 +535,18 @@ class ReceiverSteps:
                     [_failure(error), "services not started: the incoming launchers could "
                      "not be restored"], result,
                 ) from error
+        problems = self._unqualified(context)
+        if problems:
+            result["started"] = []
+            result["unqualified"] = problems
+            recovery = "--rollback" if context.direction == FORWARD else "--apply"
+            raise StepFailed([
+                "services left stopped: the incoming footprint is not complete: "
+                f"{json.dumps(problems)}",
+                "to return to the outgoing footprint, run 'worktree-manager footprint "
+                f"migrate {recovery} --detach'",
+            ], result)
+        if self.incoming_snapshot is not None:
             try:
                 result["manager"] = self._hand_off(
                     context, self._manager_root(context, outgoing=False),

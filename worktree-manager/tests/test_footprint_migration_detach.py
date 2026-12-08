@@ -18,6 +18,7 @@ from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_detach as detaching
 from worktree_manager import runtime_identity
 from worktree_manager.footprint_migration_processes import ProcessInfo
+from worktree_manager.mux_file_lock import _try_lock_file_once, _unlock_file
 
 
 @pytest.fixture
@@ -82,6 +83,7 @@ def test_launch_run_and_status_report_the_whole_detached_migration(home: Path) -
     assert command[command.index("-m"):] == [
         "-m", "worktree_manager", "footprint", "migrate",
         "--apply", "--owner-session", "session-1", "--runner-of", str(os.getpid()),
+        "--run-id", launched["runId"],
     ]
     assert cwd == detaching.runner_dir(home) and log == cwd / "runner.log"
     state = detaching.read_state(home)
@@ -89,6 +91,7 @@ def test_launch_run_and_status_report_the_whole_detached_migration(home: Path) -
     assert (state["status"], state["pid"], state["invokerPid"], state["invokerStarted"]) == (
         "starting", launched["pid"], os.getpid(), 10,
     )
+    assert state["runId"] == launched["runId"]
     assert detaching.status(home, table.enumerate)["running"] is True
 
     refused = launch(home, table)
@@ -103,7 +106,8 @@ def test_launch_run_and_status_report_the_whole_detached_migration(home: Path) -
         return APPLIED
 
     table.exit(os.getpid())
-    result = detaching.run(home, os.getpid(), migrate, enumerator=table.enumerate)
+    result = detaching.run(home, os.getpid(), migrate, run_id=launched["runId"],
+                           enumerator=table.enumerate)
 
     assert result is APPLIED
     report = detaching.status(home, table.enumerate)
@@ -155,6 +159,58 @@ def test_launch_refusals_and_spawn_failures_leave_no_live_runner(home: Path) -> 
     state = detaching.read_state(home)
     assert state is not None and (state["status"], state["outcome"]) == ("finished", "refused")
     assert launch(home, table)["outcome"] == "detached"
+
+
+def test_a_launch_in_progress_refuses_a_concurrent_one_without_spawning(home: Path) -> None:
+    table = Table()
+    folder = detaching.runner_dir(home)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    with (folder / "launch.lock").open("a+b") as held:
+        assert _try_lock_file_once(held)
+        try:
+            refused = launch(home, table)
+        finally:
+            _unlock_file(held)
+
+    assert refused["outcome"] == "refused"
+    assert refused["refusals"] == [{"step": "detach", "reason": "runner-launching"}]
+    assert table.spawned == [] and detaching.read_state(home) is None
+    assert launch(home, table)["outcome"] == "detached"
+
+
+def test_a_superseded_runner_migrates_and_writes_nothing(home: Path) -> None:
+    table = Table()
+    first = launch(home, table)
+    table.exit(first["pid"])
+    table.exit(os.getpid())
+    second = launch(home, table)
+    assert second["outcome"] == "detached" and second["runId"] != first["runId"]
+    before = detaching.read_state(home)
+    migrated: list[str] = []
+
+    def migrate(progress: detaching.Progress) -> dict[str, Any]:
+        migrated.append("ran")
+        return APPLIED
+
+    result = detaching.run(home, os.getpid(), migrate, run_id=first["runId"],
+                           enumerator=table.enumerate, wait=0)
+
+    assert result["refusals"] == [
+        {"step": "detach", "reason": "runner-superseded", "runId": first["runId"]},
+    ]
+    assert migrated == [] and detaching.read_state(home) == before
+    assert not (detaching.runner_dir(home) / "receipt.json").exists()
+
+    def superseding(progress: detaching.Progress) -> dict[str, Any]:
+        detaching._update(home, runId="another-run")
+        return APPLIED
+
+    assert detaching.run(home, os.getpid(), superseding, run_id=second["runId"],
+                         enumerator=table.enumerate, wait=0) is APPLIED
+    assert not (detaching.runner_dir(home) / "receipt.json").exists()
+    after = detaching.read_state(home)
+    assert after is not None and after["status"] == "running"
 
 
 def test_runner_waits_for_its_invoker_and_records_a_crashed_migration(home: Path) -> None:
@@ -230,7 +286,11 @@ RESUMED = {"step": "resume", "result": {"started": ["agent-dispatch"]}}
     ({"outcome": "failed", "resumeSkipped": "switch-committed", "steps": [
         {"step": "keep", "result": {"started": []},
          "error": "StepFailed: agent-vault start exited 5"}]},
-     "new", ["incoming footprint stays", "starting its services failed"], []),
+     "new", ["incoming footprint stays", "starting its services failed",
+             "migrate --rollback --detach"], ["migrate --apply"]),
+    # A kept rollback leaves the legacy footprint selected: only an apply returns.
+    ({"outcome": "failed", "mode": "rollback", "resumeSkipped": "switch-committed"},
+     "legacy", ["incoming footprint stays", "migrate --apply --detach"], ["--rollback"]),
 ])
 def test_receipt_advice_follows_what_actually_happened(
     result: dict[str, Any], selector: str | None, present: list[str], absent: list[str],
@@ -307,12 +367,16 @@ def test_runner_command_runs_the_same_manager_without_pinned_roots(
     home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(home / ".worktree-manager"))
-    monkeypatch.setenv("PYTHONPATH", "source-tree")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["source-tree", "", str(home)]))
+    monkeypatch.chdir(tmp_path)
 
     command, env = detaching.runner_command(["--apply"])
 
     assert command[-5:] == ["-m", "worktree_manager", "footprint", "migrate", "--apply"]
-    assert env["PYTHONPATH"] == "source-tree"
+    # The runner starts in its own directory, so relative entries are anchored here.
+    assert env["PYTHONPATH"].split(os.pathsep) == [
+        str(tmp_path / "source-tree"), str(tmp_path), str(home),
+    ]
     assert "WORKTREE_MANAGER_ROOT" not in env
 
     slot = tmp_path / "manager" / "versions" / "2.0"
@@ -368,6 +432,33 @@ def test_detach_assesses_here_but_lets_the_runner_leave_this_session(
 
     assert [refusal["reason"] for refusal in launched[1]["refusals"]] == [
         "owner-session-required",
+    ]
+
+
+def test_detach_anchors_a_local_source_here_and_keeps_remote_urls(
+    home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    legacy_profile(home)
+    monkeypatch.delenv("WORKTREE_MANAGER_SOURCE_ANCHOR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    launched: list[dict[str, Any]] = []
+
+    def launch(home: Path, **kwargs: Any) -> dict[str, Any]:
+        launched.append(kwargs)
+        return {"outcome": "detached"}
+
+    monkeypatch.setattr(detaching, "launch", launch)
+    options = {"owner_session": "session-1", "drain_timeout": 5.0, "enumerator": lambda: []}
+    for source in (".", "https://example.invalid/repo.git"):
+        args = migration._parser().parse_args(
+            ["migrate", "--apply", "--detach", "--source", source, "--ref", "dev"],
+        )
+        migration._detach(home, args, FakeSteps(home), options)
+
+    # The runner starts in its own directory, so '.' must already name this checkout.
+    assert launched[0]["arguments"][-4:] == ["--source", str(tmp_path.resolve()), "--ref", "dev"]
+    assert launched[1]["arguments"][-4:] == [
+        "--source", "https://example.invalid/repo.git", "--ref", "dev",
     ]
 
 
