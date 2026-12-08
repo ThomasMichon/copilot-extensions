@@ -1,0 +1,9 @@
+{
+  "comment": "Expose explicit Windows automatic-update enrollment with actual selected startup support and preserved user disable.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

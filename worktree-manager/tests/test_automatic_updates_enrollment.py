@@ -17,6 +17,7 @@ from worktree_manager import automatic_updates_cli as cli
 from worktree_manager import automatic_updates_legacy as legacy
 from worktree_manager import automatic_updates_policy as policy
 from worktree_manager import automatic_updates_process as process
+from worktree_manager import automatic_updates_support as support
 
 
 @pytest.fixture
@@ -31,6 +32,7 @@ def enrollment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "selected")
     monkeypatch.setattr(legacy, "require_legacy_retired", lambda: None)
     monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
+    monkeypatch.setattr(support, "require_windows_worker", lambda root: None)
     monkeypatch.setattr(process, "worker_status", lambda root: {"running": False})
     monkeypatch.setattr(cli, "require_registered_project", lambda name: None)
     return home / ".worktree-manager"

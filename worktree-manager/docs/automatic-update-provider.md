@@ -9,8 +9,8 @@ before emitting its automatic origin; scheduled direct invocations do not yet
 use that consumer boundary. Setup and schedulers do not enroll the
 worker. The public `worktree-manager automatic-updates`
 command retains read-only capability and ownership observations, and on Windows
-exposes guarded startup receivers for an already-consented installation.
-Enrollment and native lifetime qualification remain separate integration work.
+exposes guarded startup and explicit enrollment receivers. Setup callers,
+scheduler migration and native lifetime qualification remain separate integration.
 
 ## Boundaries
 
@@ -19,7 +19,9 @@ Enrollment and native lifetime qualification remain separate integration work.
 | `automatic_updates_policy` | Installation-local consent, strict version-1 policy validation and serialized owner transitions. Missing policy means disabled; malformed policy is an error. |
 | `automatic_updates_legacy` | Consume installed Machines inventory/support and selected Engine capabilities before enrollment; use the bounded absence-only fallback when that optional peer is genuinely absent. Incomplete or unavailable evidence refuses handover. |
 | `automatic_updates_absence` | Same-generation, caller-contained Linux absence observation; never load, stop, reload or remove scheduler units. Unqualified platforms refuse. |
-| `automatic_updates_cli` | Callable enrollment/admission adapter for later dispatcher integration. Previews and ownership reads do not write state; mutations require explicit apply intent. |
+| `automatic_updates_cli` | Shared enrollment/admission owner. Previews and ownership reads do not write state; mutations require explicit apply intent. |
+| `automatic_updates_enrollment_cli` | Strict public Windows enable/enroll/disable routing with versioned finite results; no implicit setup migration. |
+| `automatic_updates_support` | Bounded observation of the actual selected Manager's startup receiver before Windows Manager consent. |
 | `automatic_updates_observation_cli` | Strict public parser; capability and policy observations remain effect-free. |
 | `automatic_updates_worker_cli` | Windows-only public startup receivers with account-root and policy admission before worker effects. |
 | `automatic_updates_startup` | Standard-library bootstrap that selects a completed installed Manager slot without importing its mutable source checkout. |
@@ -73,8 +75,8 @@ These declare the installed update receiver's syntax and admission behavior,
 not policy consent, worker readiness, enrollment, fresh-bootstrap support or
 native lifetime qualification. Observations do not acquire locks, register
 startup, start workers, submit updates or change policy. Mutation and lifecycle
-verbs (`enable`, `enroll`, `disable` and `external`) and native `status` remain
-private. Windows worker startup receivers are the separate expansion below.
+verb `external` and native `status` remain private. Windows worker startup
+and explicit enrollment receivers are the separate expansions below.
 
 `queued-automatic-ownership/v1` projects the executing Manager's shared update
 driver support: raw automatic engine work rechecks ownership under the queue
@@ -130,9 +132,68 @@ the private Linux status/register path. Consumers must select the actual
 immutable runtime and require this capability before emitting the new forms.
 An older provider or supported rollback without it retains read-only
 observations and manual updates, but cannot receive these startup commands.
-Enrollment/setup callers are not migrated by this provider expansion, and no
+Setup callers are not migrated by this provider expansion, and no
 old public form is retired. Native Windows lifetime and installed acceptance
 are not established by parser or unit-test coverage.
+
+## Public Windows enrollment controls
+
+The executing Windows runtime separately advertises
+`windows-automatic-enrollment-receiver-v1`:
+
+```text
+worktree-manager automatic-updates enable --project NAME [--interval-seconds N] [--root PATH] [--apply] [--json]
+worktree-manager automatic-updates enroll --harness NAME --project NAME [--interval-seconds N] [--root PATH] [--apply] [--json]
+worktree-manager automatic-updates disable [--root PATH] [--apply] [--json]
+```
+
+Without `--apply`, these return a policy-validated plan without locks, installed
+peer probes, startup registration or policy writes. Manager enrollment requires
+an explicit registered project; there is no ambient/default project guess.
+Applied controls reuse the existing admission owner and its transaction.
+User disable still wins over trusted setup enrollment before binding or peer
+probes; explicit user enable remains a separate choice. Disable does not
+require an Engine or startup capability and retains its written preference
+when legacy verification remains blocked. Unknown per-command flags are
+syntax errors, not ignored enrollment options.
+
+Finite results declare `copilot-extensions.automatic-update-enrollment`,
+version 1, independently of package versions. Existing plan/policy/startup/
+worker fields and actual exit semantics are retained. A partial application
+reports its changed policy and blocked readiness, never convergence; original
+unsettled-cleanup resources still propagate instead of becoming retry permission.
+If startup or worker observation raises after consent, public error JSON retains
+the committed policy, completed startup result when available, and failing
+`stage`. It does not claim an unknown worker result. Private adapter output
+remains unchanged.
+Non-Windows receivers refuse before dispatching the private adapter. Capability
+and ownership observations remain pure on every platform.
+
+Before Windows Manager consent, the existing update-admission transaction
+queries the **selected installed Manager**, not this caller's newer payload,
+using its retained immutable command's pure `capabilities --json` form. It
+requires the version-1 observation contract and Windows worker capability.
+Unknown/older providers, malformed or duplicate fields, nonzero exits and a
+selection change refuse before consent or startup; no effectful fallback is
+tried. The existing caller-owned process primitive bounds this explicit
+observation to 60 seconds including cleanup/response reserves and 64 KiB streams.
+After the Engine/Machines probes, admission acquires the installer's existing
+selector-publication lease without waiting and revalidates the observed
+selection. That same lease protects consent through startup/ensure settlement;
+a concurrent self-install or rollback cannot change the startup selection in
+that interval. It is not held during capability or peer probes and introduces
+no second publication owner. A busy publisher defers enrollment, not manual
+installation or updates.
+It runs once per applied Manager enrollment, not during previews, disable,
+manual updates, hooks or worker polling. Native cold/warm latency remains
+unmeasured; the timeout is a containment bound, not a passing latency budget.
+
+The provider sequence is additive: worker support precedes these enrollment
+controls, and a future setup caller must require the actual selected enrollment
+capability before invoking them. Supported rollback without enrollment support
+retains observations and manual updates, but refuses new enrollment syntax.
+No old form is retired, no setup preference is applied automatically, and
+neither source publication nor capability discovery authorizes a host change.
 
 ## Installed support before enrollment
 
@@ -175,8 +236,8 @@ an external owner do not require a Manager Engine; they retain their existing
 legacy handover checks.
 
 The source-delivered optional-peer fallback below is an absence-only baseline,
-not native/installed acceptance or retirement admission. Public enrollment
-remains unexposed. Public read-only observation and manual update
+not native/installed acceptance or retirement admission. Native qualification
+and setup-caller migration remain separate. Public read-only observation and manual update
 admission remain unchanged.
 
 ## Optional Machines absence
@@ -227,7 +288,7 @@ inventory; they do not issue a broad PowerShell task query or treat unavailable
 observations as absence. This is a declared automatic-enrollment limitation,
 not a manual installation/update veto or a new unconditional Machines dependency
 on supported Linux absence paths. The original Windows lifecycle qualification,
-public enrollment wiring and actual installed acceptance remain separate.
+setup-caller wiring and actual installed acceptance remain separate.
 
 ## Update receiver contract
 
