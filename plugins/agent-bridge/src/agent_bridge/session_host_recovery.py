@@ -363,6 +363,10 @@ class _SessionHostRecoveryMixin:
             from .cold_outages import recover
 
             reattached += await recover(self)
+        if claim_hosts:
+            from . import queued_recovery
+
+            queued_recovery.restore(self)  # owed recoveries the restart dropped
         return reattached
 
     async def _recover_remote_host_records(

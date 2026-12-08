@@ -1370,6 +1370,82 @@ async def test_an_explicit_stop_retires_an_owed_queue_recovery(
     mgr._db.close()
 
 
+async def _exhausted_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[SessionManager, Session]:
+    """A queue recovery whose real resume failed: STOPPED, no client, no Host record."""
+    from agent_bridge import hosting_policy
+
+    mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
+    _host_exited(mgr, monkeypatch, client)
+    monkeypatch.setattr(
+        mgr, "_resume_via_new_remote_host", AsyncMock(side_effect=RuntimeError("spawn failed")),
+    )
+    await mgr.refresh_host_reapable()
+    assert mgr._host_index is not None and mgr._host_index.get("s1") is None
+    assert session.client is None and session.status is SessionStatus.STOPPED
+    assert queued_recovery.owed(session) and not queued_recovery.due(session)
+    return mgr, session
+
+
+async def _restarted(tmp_path: Path) -> tuple[SessionManager, Session]:
+    """A new bridge over the same durable state, after its startup reattach pass."""
+    mgr = SessionManager(
+        Database(tmp_path / "s.db"), session_host_state_dir=str(tmp_path / "hosts"),
+    )
+    await mgr.reattach_session_hosts()
+    return mgr, mgr._sessions["s1"]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_during_a_queue_recoverys_backoff_still_delivers_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old, _session = await _exhausted_recovery(tmp_path, monkeypatch)
+    old._db.close()  # restarted inside the backoff: the in-memory marker is gone
+
+    mgr, session = await _restarted(tmp_path)
+
+    assert session.status is SessionStatus.STOPPED and session.client is None
+    assert queued_recovery.owed(session) and queued_recovery.due(session)
+    assert mgr.heartbeat_work_pending()
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    ran = _record_prompts(mgr, monkeypatch)
+    await mgr.refresh_host_reapable()
+    assert session._prompt_task is not None
+    await session._prompt_task
+
+    assert resumed == ["s1"] and ran == ["queued follow-up"]
+    assert not queued_recovery.owed(session) and mgr._db.count_pending_prompts("s1") == 0
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit stop", "dormant"])
+async def test_a_restart_does_not_recover_a_queue_whose_session_was_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    old, _session = await _exhausted_recovery(tmp_path, monkeypatch)
+    if explicit:
+        await old.stop_session("s1")
+    else:
+        await old.stop_session("s1", cancel_turn=False, allow_background_recovery=False)
+    old._db.close()
+
+    mgr, session = await _restarted(tmp_path)
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    monkeypatch.setattr(queued_recovery, "_now", lambda: time.time() + 3_600)
+    await mgr.refresh_host_reapable()
+
+    assert not queued_recovery.owed(session) and not mgr.heartbeat_work_pending()
+    assert resumed == [] and session.status is SessionStatus.STOPPED
+    assert mgr._db.count_pending_prompts("s1") == 1
+    mgr._db.close()
+
+
 # -- review round 8: the heartbeat gate, interrupt vs. admission --------------
 
 
