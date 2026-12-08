@@ -16,7 +16,7 @@ from agent_index.query_surface import hit_to_dict
 from agent_index.search.engine import SearchEngine
 from agent_index.server import build_app
 from agent_index.store.multi_model_store import MultiModelStore
-from agent_index.store.source_layout import LAYOUT, initialize_source_store
+from agent_index.store.source_layout import LAYOUT, SourceLayoutError, initialize_source_store
 
 pytestmark = [pytest.mark.portfolio_tier("T3"), pytest.mark.effect("filesystem")]
 
@@ -161,3 +161,119 @@ def test_hosted_native_selectors_and_metadata_match_direct_core(
     } == versions
     if domain is not None:
         assert domain.receipt() == receipt
+
+
+def test_strict_multi_vector_reads_source_aware_store_without_fts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT)
+    profiles = {
+        model: ModelProfile(model, "fixture", table_name=f"vectors_{model}", dim=2)
+        for model in ("first", "second")
+    }
+    config = IndexConfig(data_dir=tmp_path / "data", model_profiles=profiles)
+    store = initialize_source_store(config)
+    chunks = [_chunk("first"), _chunk("second")]
+    for model, chunk in zip(profiles, chunks):
+        store.upsert(model, [chunk], np.array([[1.0, 0.0]], dtype=np.float32))
+    vector = np.array([1.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr(EngineClient, "embed_query", lambda self, query: vector)
+    engine = SearchEngine(
+        {model: EngineClient(base_url="http://fixture.invalid", model_id=model)
+         for model in profiles},
+        store,
+    )
+    assert store._source_domain is not None
+    before = store._source_domain.receipt()
+    with pytest.raises(SourceLayoutError):
+        store.search_all({model: vector for model in profiles}, "fixture")
+    result = engine.search_detailed("fixture", mode="vector")
+    assert {hit.chunk_id for hit in result.hits} == {chunk.chunk_id for chunk in chunks}
+    assert result.score_type == "rrf_normalized"
+    assert store._source_domain.receipt() == before
+
+
+def test_detailed_fts_preserves_backend_errors_but_legacy_remains_compatible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    content = store.content_store
+    content._fts_available = True
+
+    class BrokenTable:
+        def search(self, *args: object, **kwargs: object) -> None:
+            raise RuntimeError("FTS backend failed")
+
+    monkeypatch.setattr(content, "_get_or_create_table", lambda: BrokenTable())
+    assert store.fts_search("needle") == []
+    with pytest.raises(RuntimeError, match="FTS backend failed"):
+        SearchEngine({}, store).search_detailed("needle", mode="fts")
+
+
+def test_hybrid_without_fts_reuses_bounded_cross_model_fusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    profiles = {
+        model: ModelProfile(model, "fixture", table_name=f"vectors_{model}", dim=2)
+        for model in ("first", "second")
+    }
+    for profile in profiles.values():
+        store.register_model(profile)
+    chunks = [
+        _chunk(str(index), source="git:other", path=f"other/{index}.md")
+        for index in range(54)
+    ]
+    selected = _chunk("selected", source="git:keep", path="selected.md")
+    chunks.append(selected)
+    vectors = np.array([[1.0, 0.0]] * 54 + [[0.8, 0.6]], dtype=np.float32)
+    for model in profiles:
+        store.upsert(model, chunks, vectors)
+    query_vector = np.array([1.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr(EngineClient, "embed_query", lambda self, query: query_vector)
+    engine = SearchEngine(
+        {model: EngineClient(base_url="http://fixture.invalid", model_id=model)
+         for model in profiles},
+        store,
+    )
+    expected = store.search_all(
+        {model: query_vector for model in profiles},
+        "fixture",
+        source="git:keep",
+        limit=1,
+        fts_hits=[],
+    )
+    actual = engine.search_detailed("fixture", mode="hybrid", source="git:keep", limit=1)
+    assert [hit.chunk_id for hit in actual.hits] == [selected.chunk_id]
+    assert actual.hits == expected
+    assert actual.mode == "multi_vector"
+    assert actual.score_type == "rrf_normalized"
+    assert actual.degradation_reason == "fts_unavailable"
+
+
+def test_strict_vector_deduplicates_before_the_final_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    profile = ModelProfile("first", "fixture", table_name="vectors_first", dim=2)
+    store.register_model(profile)
+    chunks = [
+        Chunk("duplicate", f"{index}.md", "text", "markdown", 1, 1, "git:repo")
+        for index in range(2)
+    ]
+    distinct = Chunk("distinct", "distinct.md", "text", "markdown", 1, 1, "git:repo")
+    chunks.append(distinct)
+    vectors = np.array([[1.0, 0.0], [0.99, 0.1], [0.8, 0.6]], dtype=np.float32)
+    store.upsert("first", chunks, vectors)
+    query_vector = np.array([1.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr(EngineClient, "embed_query", lambda self, query: query_vector)
+    engine = SearchEngine(
+        {"first": EngineClient(base_url="http://fixture.invalid", model_id="first")},
+        store,
+    )
+    result = engine.search_detailed("fixture", mode="vector", limit=2)
+    assert len(result.hits) == 2
+    assert distinct.chunk_id in {hit.chunk_id for hit in result.hits}

@@ -28,6 +28,7 @@ class _DetailedTestStore:
         self.fts_calls = 0
         self.fts_limits: list[int] = []
         self.search_all_calls = 0
+        self.search_all_limits: list[int] = []
         self.search_all_fts_hits: list[tuple[str, float]] | None = None
         self.search_calls: list[str] = []
         self.search_limits: dict[str, int] = {}
@@ -65,6 +66,9 @@ class _DetailedTestStore:
         **kwargs: object,
     ) -> list[SearchResult]:
         self.search_all_calls += 1
+        limit = kwargs.get("limit")
+        if isinstance(limit, int):
+            self.search_all_limits.append(limit)
         fts_hits = kwargs.get("fts_hits")
         if isinstance(fts_hits, list):
             self.search_all_fts_hits = cast(
@@ -172,16 +176,17 @@ def test_hybrid_no_configured_engine_returns_fts_fallback() -> None:
     assert execution.unavailable_engines == []
 
 
-def test_single_engine_hybrid_without_lexical_hits_reports_cosine() -> None:
+def test_single_engine_hybrid_without_lexical_hits_reports_normalized_vector() -> None:
     store = _DetailedTestStore(fts_available=True, fts_hits=[])
     engine = _engine({"prose": _QueryClient()}, store)
 
     execution = engine.search_detailed("needle", mode="hybrid")
 
     assert execution.mode == "vector"
-    assert execution.score_type == "cosine"
+    assert execution.score_type == "vector_normalized"
     assert execution.degraded is False
-    assert store.search_all_calls == 0
+    assert store.search_all_calls == 1
+    assert store.search_all_fts_hits == []
 
 
 def test_filtered_single_engine_hybrid_preserves_boosted_fts_budget() -> None:
@@ -209,7 +214,8 @@ def test_filtered_single_engine_hybrid_does_not_double_expand_vector_budget() ->
         source="fixture:source",
     )
 
-    assert store.search_limits == {"prose": 1}
+    assert store.search_all_limits == [1]
+    assert store.search_all_fts_hits == []
 
 
 def test_strict_multi_vector_search_uses_rank_fusion() -> None:
@@ -237,8 +243,8 @@ def test_two_engine_hybrid_without_fts_hits_reports_multi_vector() -> None:
 
     assert execution.mode == "multi_vector"
     assert execution.score_type == "rrf_normalized"
-    assert execution.degraded is True
-    assert execution.degradation_reason == "fts_no_matches"
+    assert execution.degraded is False
+    assert execution.degradation_reason is None
     assert store.search_all_calls == 1
 
 
@@ -257,8 +263,8 @@ def test_source_domain_fts_coverage_overrides_cached_availability() -> None:
 
     assert engine._fts_available() is False
     execution = engine.search_detailed("needle", mode="hybrid")
-    assert execution.mode == "multi_vector"
-    assert execution.score_type == "cosine"
+    assert execution.mode == "vector"
+    assert execution.score_type == "vector_normalized"
 
 
 class _BrokenFtsDomain(_StaleFtsDomain):
@@ -269,10 +275,19 @@ class _BrokenFtsDomain(_StaleFtsDomain):
 def test_source_domain_fts_coverage_error_is_not_suppressed() -> None:
     store = _DetailedTestStore(fts_available=True)
     setattr(store, "_source_domain", _BrokenFtsDomain())
-    engine = _engine({"prose": _QueryClient()}, store)
+    client = _QueryClient()
+    engine = _engine({"prose": client}, store)
 
     with pytest.raises(SourceLayoutError, match="source-aware FTS is stale"):
         engine.search_detailed("needle", mode="hybrid")
+    assert client.calls == 0
+
+
+def test_legacy_search_preserves_empty_unknown_model_and_fallback_behavior() -> None:
+    store = _DetailedTestStore(fts_error=RuntimeError("FTS failure"))
+    engine = _engine({"prose": _QueryClient(unavailable=True)}, store)
+    assert engine.search("needle", model="missing") == []
+    assert engine.search("needle") == []
 
 
 def test_hybrid_partial_engine_failure_reports_degradation() -> None:
@@ -296,7 +311,7 @@ def test_hybrid_partial_engine_failure_reports_degradation() -> None:
     assert execution.unavailable_engines == ["code"]
 
 
-def test_hybrid_without_fts_reports_multi_vector() -> None:
+def test_hybrid_without_fts_reports_normalized_vector() -> None:
     store = _DetailedTestStore(fts_available=False)
     engine = _engine(
         {"prose": _QueryClient()},
@@ -305,9 +320,9 @@ def test_hybrid_without_fts_reports_multi_vector() -> None:
 
     execution = engine.search_detailed("needle", mode="hybrid")
 
-    assert [hit.chunk_id for hit in execution.hits] == ["prose"]
-    assert execution.mode == "multi_vector"
-    assert execution.score_type == "cosine"
+    assert [hit.chunk_id for hit in execution.hits] == ["hybrid"]
+    assert execution.mode == "vector"
+    assert execution.score_type == "vector_normalized"
     assert execution.degraded is True
     assert execution.degradation_reason == "fts_unavailable"
     assert execution.used_engines == ["prose"]

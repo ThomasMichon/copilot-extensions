@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from agent_index.store.source_layout import source_read
+from agent_index.store.source_layout import source_fts_read, source_read
 
 if TYPE_CHECKING:
     from agent_index_engine.query_embedder import InProcessQueryEmbedder
@@ -119,6 +119,7 @@ class SearchEngine:
                 labels=labels,
                 camera=camera,
                 voice=voice,
+                strict=True,
             )
             return SearchExecution(
                 hits=hits,
@@ -126,6 +127,7 @@ class SearchEngine:
                 score_type="bm25",
             )
 
+        fts_available = self._fts_available() if mode == "hybrid" else False
         target_models = [model] if model else list(self._engine_clients)
         unknown = [model_id for model_id in target_models
                    if model_id not in self._engine_clients]
@@ -190,6 +192,7 @@ class SearchEngine:
                     labels=labels,
                     camera=camera,
                     voice=voice,
+                    deduplicate=True,
                 )
                 for model_id, vector in vectors.items()
             ]
@@ -204,7 +207,6 @@ class SearchEngine:
                 unavailable_engines=unavailable,
             )
 
-        fts_available = self._fts_available()
         degraded: bool = False
         degradation_reason: str | None = None
 
@@ -220,6 +222,7 @@ class SearchEngine:
                     labels=labels,
                     camera=camera,
                     voice=voice,
+                    strict=True,
                 )
                 return SearchExecution(
                     hits=lexical,
@@ -236,147 +239,62 @@ class SearchEngine:
             )
 
         if fts_available:
-            if len(vectors) == 1:
-                candidate_limit = self._fts_candidate_limit(
+            fts_hits = self._store.fts_search(
+                query,
+                limit=self._fts_candidate_limit(
                     limit,
                     source=source,
                     repo=repo,
                     labels=labels,
                     camera=camera,
                     voice=voice,
-                )
-                fts_hits = self._store.fts_search(
-                    query,
-                    limit=candidate_limit,
-                    source=source,
-                    language=language,
-                    file_path_glob=file_path_glob,
-                    repo=repo,
-                    labels=labels,
-                    camera=camera,
-                    voice=voice,
-                )
-                if fts_hits:
-                    hits = self._store.search_all(
-                        vectors,
-                        query,
-                        limit=limit,
-                        source=source,
-                        language=language,
-                        file_path_glob=file_path_glob,
-                        repo=repo,
-                        labels=labels,
-                        camera=camera,
-                        voice=voice,
-                        fts_hits=[
-                            (hit.chunk_id, hit.score)
-                            for hit in fts_hits
-                        ],
-                    )
-                    actual_mode = "hybrid"
-                    score_type = "rrf_normalized"
-                else:
-                    model_id, vector = next(iter(vectors.items()))
-                    hits = self._store.search(
-                        model_id,
-                        vector,
-                        limit=limit,
-                        source=source,
-                        language=language,
-                        file_path_glob=file_path_glob,
-                        repo=repo,
-                        labels=labels,
-                        camera=camera,
-                        voice=voice,
-                    )
-                    hits = self._merge_vector_results([hits], limit)
-                    actual_mode = "vector"
-                    score_type = "cosine"
-            else:
-                fts_hits = self._store.fts_search(
-                    query,
-                    limit=self._fts_candidate_limit(
-                        limit,
-                        source=source,
-                        repo=repo,
-                        labels=labels,
-                        camera=camera,
-                        voice=voice,
-                    ),
-                    source=source,
-                    language=language,
-                    file_path_glob=file_path_glob,
-                    repo=repo,
-                    labels=labels,
-                    camera=camera,
-                    voice=voice,
-                )
-                if fts_hits:
-                    hits = self._store.search_all(
-                        vectors,
-                        query,
-                        limit=limit,
-                        source=source,
-                        language=language,
-                        file_path_glob=file_path_glob,
-                        repo=repo,
-                        labels=labels,
-                        camera=camera,
-                        voice=voice,
-                        fts_hits=[
-                            (hit.chunk_id, hit.score)
-                            for hit in fts_hits
-                        ],
-                    )
-                    actual_mode = "hybrid"
-                    score_type = "rrf_normalized"
-                else:
-                    hits = self._store.search_all(
-                        vectors,
-                        query,
-                        limit=limit,
-                        source=source,
-                        language=language,
-                        file_path_glob=file_path_glob,
-                        repo=repo,
-                        labels=labels,
-                        camera=camera,
-                        voice=voice,
-                        fts_hits=[],
-                    )
-                    actual_mode = "multi_vector"
-                    score_type = "rrf_normalized"
-                    degraded = True
-                    degradation_reason = "fts_no_matches"
-            if actual_mode == "hybrid":
-                degraded = bool(unavailable)
-                degradation_reason = (
-                    "partial_engine_failure" if unavailable else None
-                )
-            elif actual_mode == "vector":
-                degraded = bool(unavailable)
-                degradation_reason = (
-                    "partial_engine_failure" if unavailable else None
-                )
+                ),
+                source=source,
+                language=language,
+                file_path_glob=file_path_glob,
+                repo=repo,
+                labels=labels,
+                camera=camera,
+                voice=voice,
+                strict=True,
+            )
+            hits = self._store.search_all(
+                vectors,
+                query,
+                limit=limit,
+                source=source,
+                language=language,
+                file_path_glob=file_path_glob,
+                repo=repo,
+                labels=labels,
+                camera=camera,
+                voice=voice,
+                fts_hits=[(hit.chunk_id, hit.score) for hit in fts_hits],
+            )
+            actual_mode = "hybrid" if fts_hits else (
+                "multi_vector" if len(vectors) > 1 else "vector"
+            )
+            score_type = (
+                "rrf_normalized" if fts_hits or len(vectors) > 1 else "vector_normalized"
+            )
+            degraded = bool(unavailable)
+            degradation_reason = "partial_engine_failure" if unavailable else None
         else:
-            result_lists = [
-                self._store.search(
-                    model_id,
-                    vector,
-                    limit=limit,
-                    source=source,
-                    language=language,
-                    file_path_glob=file_path_glob,
-                    repo=repo,
-                    labels=labels,
-                    camera=camera,
-                    voice=voice,
-                )
-                for model_id, vector in vectors.items()
-            ]
-            hits = self._merge_vector_results(result_lists, limit)
-            actual_mode = "multi_vector"
-            score_type = "cosine"
+            hits = self._store.search_all(
+                vectors,
+                query,
+                limit=limit,
+                source=source,
+                language=language,
+                file_path_glob=file_path_glob,
+                repo=repo,
+                labels=labels,
+                camera=camera,
+                voice=voice,
+                fts_hits=[],
+            )
+            score_type = "rrf_normalized" if len(vectors) > 1 else "vector_normalized"
+            actual_mode = "multi_vector" if len(vectors) > 1 else "vector"
             degraded = True
             degradation_reason = (
                 "partial_engine_failure"
@@ -411,6 +329,7 @@ class SearchEngine:
         ranked = sorted(by_id.values(), key=lambda result: result.score, reverse=True)
         return _deduplicate_by_content(ranked)[:limit]
 
+    @source_fts_read
     def search(
         self,
         query: str,
@@ -424,22 +343,34 @@ class SearchEngine:
         camera: list[str] | None = None,
         voice: list[str] | None = None,
         model: str | None = None,
-        mode: str = "hybrid",
     ) -> list[SearchResult]:
-        """Preserve the list API while exposing explicit mode through details."""
-        return self.search_detailed(
-            query,
-            limit=limit,
-            source=source,
-            language=language,
-            file_path_glob=file_path_glob,
-            repo=repo,
-            labels=labels,
-            camera=camera,
-            voice=voice,
-            model=model,
-            mode=mode,
-        ).hits
+        """Run the original hybrid search, preserving its legacy fallback."""
+        from agent_index.engine.client import EngineUnavailableError
+
+        filters: dict[str, Any] = {
+            "source": source, "language": language, "file_path_glob": file_path_glob,
+            "repo": repo, "labels": labels, "camera": camera, "voice": voice,
+        }
+        target_models = [model] if model else list(self._engine_clients)
+        vectors = {}
+        engine_down = False
+        for model_id in target_models:
+            client = self._engine_clients.get(model_id)
+            if client is None:
+                continue
+            try:
+                vectors[model_id] = client.embed_query(query)
+            except EngineUnavailableError:
+                logger.warning("Engine for model '%s' unavailable", model_id)
+                engine_down = True
+        if not vectors:
+            if engine_down:
+                try:
+                    return self._store.fts_search(query, limit=limit, **filters)
+                except Exception:
+                    logger.warning("Lexical fallback failed", exc_info=True)
+            return []
+        return self._store.search_all(vectors, query, limit=limit, **filters)
 
     @source_read
     def search_authorized(
