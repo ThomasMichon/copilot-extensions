@@ -38,6 +38,7 @@ class _Peer(_FakeMuxDaemon):
     def __init__(self, pid: int, **kwargs: Any) -> None:
         super().__init__(pid, **kwargs)
         self.active: bool | None = None  # None: an older daemon that omits ``active``.
+        self.reports_pid: int | None = None  # Set: another process now answers at this endpoint.
         self.reaped = True  # False: exited, but its start time stays readable until its parent reaps it.
         self.faults: dict[str, str] = {}  # kind -> "fail" (before effect) | "lose" (after effect)
         self.hooks: dict[str, Callable[[], object]] = {}  # kind -> callable run before handling
@@ -51,7 +52,7 @@ class _Peer(_FakeMuxDaemon):
             raise RuntimeError(f"injected {kind} failure")
         result = super()._compute(kind, payload)
         if kind == mdc.health_kind():
-            result["pid"] = self.pid
+            result["pid"] = self.pid if self.reports_pid is None else self.reports_pid
             if self.active is not None:
                 result["active"] = self.active
         if fault == "lose":
@@ -64,11 +65,12 @@ def _record() -> dict[str, Any] | None:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
-def _write_record(owner: dict[str, Any], peer: _Peer, footprint: str) -> None:
+def _write_record(owner: dict[str, Any], peer: _Peer, footprint: str, *, owns_drain: bool | None = None) -> None:
     target = {"footprint": footprint, "pid": peer.pid, "birth": None, "host": "127.0.0.1", "port": peer.port}
-    (handoff.coordination_dir() / handoff.RECORD_NAME).write_text(
-        json.dumps({"owner": owner, "target": target}), encoding="utf-8",
-    )
+    record: dict[str, Any] = {"owner": owner, "target": target}
+    if owns_drain is not None:
+        record["owns_drain"] = owns_drain
+    (handoff.coordination_dir() / handoff.RECORD_NAME).write_text(json.dumps(record), encoding="utf-8")
 
 
 def _dead_owner() -> dict[str, Any]:
@@ -304,6 +306,77 @@ def test_a_self_retiring_outgoing_daemon_is_retired_without_undoing_its_drain(
     expected = {"idle": "retired", "busy": "force-stopped", "unproven": "cleanup-unproven"}[case]
     assert result == {"outcome": expected, "pid": LEGACY_PID, "footprint": handoff.LEGACY}
     assert legacy.draining and legacy.alive == (case == "unproven")
+    assert _record() is None
+
+
+@pytest.mark.parametrize("case", ["stale-route", "changed-under-lock"])
+def test_a_peer_answering_as_another_process_is_never_retired(
+    case: str, profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    # A stale route whose port now belongs to another daemon must not receive the drain or shutdown.
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    incoming = _incoming(serving, profile[handoff.NEW])
+    peers = [legacy]
+    if case == "stale-route":
+        successor = serving(profile[handoff.LEGACY], 999_904)
+        mdc.publish_route(successor.port, root=profile[handoff.LEGACY], pid=LEGACY_PID, version=legacy.generation)
+        peers.append(successor)
+    else:
+        incoming.hooks[mdc.health_kind()] = lambda: setattr(legacy, "reports_pid", 999_904)
+
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)
+
+    assert result == {"outcome": "other-mismatch", "pid": LEGACY_PID, "footprint": handoff.LEGACY}
+    assert all(_untouched(peer) for peer in peers)
+    assert force.calls == [] and _record() is None
+
+
+@pytest.mark.parametrize("case", ["same", "older"])
+def test_a_retry_restores_a_drain_an_interrupted_attempt_owned(
+    case: str, profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    # The earlier owner died mid-retirement; an unproven retry must not strand that drain.
+    _select("new")
+    older = serving(profile[handoff.LEGACY], 999_905) if case == "older" else None
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    drained = legacy if older is None else older
+    drained.draining = True
+    _write_record(_dead_owner(), drained, handoff.LEGACY)
+    _incoming(serving, profile[handoff.NEW])
+    legacy.busy.set()
+    force.proven = False
+
+    result = handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)
+
+    assert result == {"outcome": "cleanup-unproven", "pid": LEGACY_PID, "footprint": handoff.LEGACY}
+    assert legacy.alive and not legacy.draining
+    assert older is None or _untouched(older)
+    assert _record() is None
+
+
+def test_a_peers_own_drain_survives_the_death_of_the_attempt_retiring_it(
+    profile: Roots, serving: _Serving, force: SimpleNamespace,
+) -> None:
+    _select("new")
+    legacy = serving(profile[handoff.LEGACY], LEGACY_PID)
+    legacy.draining = True
+    legacy.active = False
+    _incoming(serving, profile[handoff.NEW])
+    legacy.busy.set()
+    force.proven = False
+    journal: dict[str, Any] = {}
+    legacy.hooks[mdc.drain_kind()] = lambda: journal.update(_record() or {})
+
+    assert handoff.retire_outgoing(profile[handoff.NEW], deadline_s=3.0)["outcome"] == "cleanup-unproven"
+    assert journal["owns_drain"] is False
+    # Model the attempt dying with its record left behind: a resident clears it without undraining.
+    (handoff.coordination_dir() / handoff.RECORD_NAME).write_text(
+        json.dumps({**journal, "owner": _dead_owner()}), encoding="utf-8",
+    )
+
+    assert handoff.check(_runtime(profile[handoff.NEW]), resident=True, now=0.0) == "selected"
+    assert legacy.alive and legacy.draining
     assert _record() is None
 
 

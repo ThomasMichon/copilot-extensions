@@ -28,12 +28,17 @@ it. The profile's install-footprint selector decides which footprint serves:
   replacement cannot stall the surviving daemon's own resident work.
 
 Both footprints serialize on one lock in the legacy root's routing directory,
-beside a durable record of the drain in progress. The record is written before
-the drain request, so an activation owner that exits mid-drain leaves the drain
-owned: once that owner is gone, either footprint's resident restores the
-drained daemon, which then retires itself only through self-retirement.
-Selection is revalidated after each blocking request and probe, immediately
-before every stop; a reversal restores only the drain its cancelled attempt owns.
+beside a durable record of the drain in progress and whether that attempt owns
+it. The record is written before the drain request, so an activation owner that
+exits mid-drain leaves the drain owned: once that owner is gone, either
+footprint's resident restores the drained daemon, which then retires itself only
+through self-retirement. A peer that was already draining owns its own drain, so
+recovery leaves it unchanged. A later activation adopts or restores a recorded
+drain before replacing its record. Selection is revalidated after each blocking
+request and probe, immediately before every stop; a reversal restores only the
+drain its cancelled attempt owns. A peer whose routed endpoint answers as
+another process is never drained or stopped, since that endpoint belongs to a
+different daemon.
 
 Nothing retires without a serving daemon in the selected footprint: a peer
 that reports itself passive or draining does not count. A custom
@@ -227,7 +232,13 @@ def _valid_record(data: Any) -> bool:
         and isinstance(target, dict) and type(target.get("pid")) is int
         and target.get("footprint") in (LEGACY, NEW)
         and isinstance(target.get("host"), str) and type(target.get("port")) is int
+        and type(data.get("owns_drain", True)) is bool
     )
+
+
+def _owns_drain(record: dict[str, Any]) -> bool:
+    """Whether the recorded attempt owns its target's drain; one it found already draining does not."""
+    return record.get("owns_drain", True) is True
 
 
 def _read_record() -> dict[str, Any] | None:
@@ -292,22 +303,33 @@ def _client(
     )
 
 
+def _identify(
+    target: dict[str, Any], root: Path, *, timeout: float = _REQUEST_TIMEOUT_S,
+) -> tuple[str, dict[str, Any] | None]:
+    """``("ok", health)`` from the target itself, ``("unreachable", None)``, or ``("mismatch", None)``.
+
+    A mismatch is another process answering at the target's endpoint, such as a
+    stale route whose port now belongs to a different daemon of the same root.
+    """
+    try:
+        status = _client(target, root, timeout=timeout).health()
+    except Exception:  # noqa: BLE001 - an unreachable peer is simply not serving.
+        return "unreachable", None
+    if not isinstance(status, dict):
+        return "unreachable", None
+    if type(status.get("pid")) is int and status["pid"] != target["pid"]:
+        return "mismatch", None
+    birth = status.get("process_start_time")
+    if target.get("birth") is not None and birth is not None and birth != target["birth"]:
+        return "mismatch", None
+    return "ok", status
+
+
 def _health(
     target: dict[str, Any], root: Path, *, timeout: float = _REQUEST_TIMEOUT_S,
 ) -> dict[str, Any] | None:
     """The target's own health report, or ``None`` when it is unreachable or is another process."""
-    try:
-        status = _client(target, root, timeout=timeout).health()
-    except Exception:  # noqa: BLE001 - an unreachable peer is simply not serving.
-        return None
-    if not isinstance(status, dict):
-        return None
-    if type(status.get("pid")) is int and status["pid"] != target["pid"]:
-        return None
-    birth = status.get("process_start_time")
-    if target.get("birth") is not None and birth is not None and birth != target["birth"]:
-        return None
-    return status
+    return _identify(target, root, timeout=timeout)[1]
 
 
 def _serving(status: dict[str, Any] | None) -> bool:
@@ -334,15 +356,20 @@ def _reconcile(
     owner, target = record["owner"], record["target"]
     if not _is_me(owner) and _alive(owner):
         return "handoff-pending"
+    owned = _owns_drain(record)
     if target["footprint"] == footprint:
-        if target["pid"] == os.getpid():
+        if target["pid"] == os.getpid() and owned:
             # The other footprint drained this daemon and is gone: keep serving.
             if runtime.draining and not runtime.retire_requested and not runtime.shutdown_requested:
                 runtime.undrain()
             _clear_record()
             return "restored-self"
-        if _alive(target):
+        if owned and _alive(target):
             return "handoff-pending"
+        _clear_record()
+        return None
+    if not owned:
+        # The recorded attempt found its peer already retiring itself; that drain is the peer's own.
         _clear_record()
         return None
     # The other footprint's daemon was drained by an owner that is gone: undo that drain.
@@ -782,11 +809,9 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
         "host": endpoint.client_host, "port": endpoint.port,
     }
     report: dict[str, Any] = {"pid": endpoint.pid, "footprint": other}
-    status = _health(target, other_root, timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
-    if status is not None and status.get("status") == "ready" and status.get("active") is False:
-        # A passive peer is the other footprint's own successor mid-cutover; leave it to that owner.
-        # A draining peer also reports inactive, but it is already leaving: retire it within the deadline.
-        return {**report, "outcome": "other-passive"}
+    gate = _peer_gate(*_identify(target, other_root, timeout=_remaining(deadline, _REQUEST_TIMEOUT_S)))
+    if gate is not None:
+        return {**report, "outcome": gate}
     if not _selected_serving(root, min(deadline, time.monotonic() + SERVING_WAIT_S)):
         # The outgoing daemon may be the only one serving; its own self-retirement converges later.
         return {**report, "outcome": "incoming-not-serving"}
@@ -798,7 +823,63 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
     with _coordinated(wait_s=max(0.0, min(_remaining(deadline) / 3, 10.0))) as held:
         if not held:
             return {**report, "outcome": "busy"}
-        if not _write_record({"owner": _me(), "target": target}):
+        # Identify the peer again right before any request that changes it: the route may have gone stale.
+        kind, status = _identify(target, other_root, timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
+        gate = _peer_gate(kind, status)
+        if gate is not None:
+            return {**report, "outcome": gate}
+        record = _read_record()
+        adopted = False
+        if record is not None:
+            pending, adopted = _settle_prior(record, target, other_root, footprint, deadline)
+            if pending is not None:
+                return {**report, "outcome": pending}
+        owns_drain = adopted or status is None or status.get("status") != "draining"
+        if not _write_record({"owner": _me(), "target": target, "owns_drain": owns_drain}):
             return {**report, "outcome": "retire-failed"}
-        owns_drain = status is None or status.get("status") != "draining"
         return {**report, "outcome": _retire(target, other_root, footprint, deadline, owns_drain=owns_drain)}
+
+
+def _peer_gate(kind: str, status: dict[str, Any] | None) -> str | None:
+    """Why the outgoing peer must be left alone, or ``None`` when this attempt may retire it."""
+    if kind == "mismatch":
+        # Another process answers at the routed endpoint; its drain or shutdown would hit the wrong daemon.
+        return "other-mismatch"
+    if status is not None and status.get("status") == "ready" and status.get("active") is False:
+        # A passive peer is the other footprint's own successor mid-cutover; leave it to that owner.
+        # A draining peer also reports inactive, but it is already leaving: retire it within the deadline.
+        return "other-passive"
+    return None
+
+
+def _settle_prior(
+    record: dict[str, Any], target: dict[str, Any], other_root: Path, footprint: str, deadline: float,
+) -> tuple[str | None, bool]:
+    """Settle a drain an earlier attempt left recorded before this attempt replaces its record.
+
+    Returns an outcome that ends this attempt with the record kept, or ``None``
+    and whether this attempt adopts the recorded drain of ``target`` itself, so
+    an unproven stop still restores a drain a crashed or failed attempt owned.
+    """
+    owner, prior = record["owner"], record["target"]
+    if not _is_me(owner) and _alive(owner):
+        return "handoff-pending", False
+    owned = _owns_drain(record)
+    same = (
+        prior["footprint"] == target["footprint"] and prior["pid"] == target["pid"]
+        and prior.get("birth") in (None, target["birth"])
+    )
+    if same:
+        return None, owned
+    if not owned or not _alive(prior):
+        return None, False
+    if prior["footprint"] == footprint:
+        # A daemon of this footprint restores its own recorded drain once it sees the owner gone.
+        return "handoff-pending", False
+    status = _health(prior, other_root, timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
+    if status is None:
+        return "handoff-pending", False
+    if status.get("status") != "draining":
+        return None, False
+    restored = _restore(prior, other_root, "restored", timeout=_remaining(deadline, _REQUEST_TIMEOUT_S))
+    return (None if restored == "restored" else restored), False
