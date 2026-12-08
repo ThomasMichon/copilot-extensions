@@ -10,37 +10,82 @@ hosted. An agent behind an explicit elevation wrapper (``sudo``, ``doas``,
 runs elevated, so it is never hosted under an unelevated Session Host.
 
 This is a misconfiguration guard, not a sandbox: it does not look inside a
-shell's ``-c`` script or a ``cmd /c`` line. ``env``'s split-string form
-(``-S``/``--split-string``) packs the program into one string, so a command
-using it is refused as uninspectable instead of re-parsed.
+shell's ``-c`` script or a ``cmd /c`` line. A wrapper option it does not know
+(any option outside GNU coreutils, BSD/macOS and busybox ``env`` or ``sudo``),
+an ambiguous long-option prefix, or ``env``'s split-string form
+(``-S``/``--split-string``, which packs the program into one string) makes a
+command uninspectable, and such a command is refused rather than guessed at.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
 _SSH_CLIENTS = frozenset({"ssh", "scp", "sftp"})
 _ELEVATION_WRAPPERS = frozenset({"sudo", "doas", "pkexec", "run0", "su", "gsudo", "runas"})
-# Each looked-through wrapper's value-taking short letters and long options.
-_WRAPPERS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "sudo": (frozenset("CDghpRrTtUu"), frozenset({
-        "--close-from", "--chdir", "--group", "--host", "--prompt", "--chroot", "--role",
-        "--command-timeout", "--type", "--other-user", "--user",
-    })),
-    "env": (frozenset("uC"), frozenset({"--unset", "--chdir"})),
+
+
+@dataclass(frozen=True)
+class _Options:
+    """A looked-through wrapper's options; anything else is uninspectable."""
+
+    short_values: frozenset[str]
+    short_flags: frozenset[str]
+    long_values: frozenset[str]
+    long_flags: frozenset[str]
+    # ``--opt[=VALUE]``: an optional value is only ever attached with ``=``.
+    long_optional: frozenset[str] = frozenset()
+
+
+_WRAPPERS: dict[str, _Options] = {
+    "sudo": _Options(
+        short_values=frozenset("aCcDghpRrTtUu"),
+        short_flags=frozenset("AbBEeHiKklNnPSsVv"),
+        long_values=frozenset({
+            "--auth-type", "--close-from", "--chdir", "--group", "--host", "--login-class",
+            "--prompt", "--chroot", "--role", "--command-timeout", "--type", "--other-user",
+            "--user",
+        }),
+        long_flags=frozenset({
+            "--askpass", "--bell", "--background", "--edit", "--help", "--set-home", "--login",
+            "--remove-timestamp", "--reset-timestamp", "--list", "--no-update",
+            "--non-interactive", "--preserve-groups", "--stdin", "--shell", "--version",
+            "--validate",
+        }),
+        long_optional=frozenset({"--preserve-env"}),
+    ),
+    # GNU coreutils (``-a``, ``-C``, ``-u``), BSD/macOS (``-C``, ``-L``,
+    # ``-P``, ``-U``, ``-u``) and busybox (``-u``) take a value; ``-S`` is
+    # refused below.
+    "env": _Options(
+        short_values=frozenset("aCLPUu"),
+        short_flags=frozenset("0iv"),
+        long_values=frozenset({"--argv0", "--chdir", "--unset"}),
+        long_flags=frozenset({
+            "--debug", "--help", "--ignore-environment", "--list-signal-handling", "--null",
+            "--version",
+        }),
+        long_optional=frozenset({"--block-signal", "--default-signal", "--ignore-signal"}),
+    ),
 }
 _SPLIT_STRING = "--split-string"
 
 
 class UninspectableCommandError(ValueError):
-    """A command whose program this guard cannot name (``env -S``)."""
+    """A command whose program this guard cannot name (see module doc)."""
 
-    def __init__(self) -> None:
+    def __init__(self, wrapper: str, option: str) -> None:
+        if wrapper == "env" and (option == "-S" or option == _SPLIT_STRING):
+            why = (
+                "runs 'env' in split-string form (-S/--split-string), which packs "
+                "its program into one string this guard does not re-parse"
+            )
+        else:
+            why = f"passes {wrapper!r} the option {option!r}, which this guard does not know"
         super().__init__(
-            "The command runs 'env' in split-string form (-S/--split-string), "
-            "which packs its program into one string this guard does not "
-            "re-parse; refusing a command whose program cannot be inspected"
+            f"The command {why}; refusing a command whose program cannot be inspected"
         )
 
 
@@ -52,23 +97,36 @@ def _program(token: str) -> str:
     return name
 
 
+def _long_option(name: str, options: _Options, wrapper: str) -> str:
+    """The long option ``name`` (an unambiguous prefix, as getopt_long accepts) names."""
+    known = options.long_values | options.long_flags | options.long_optional
+    if wrapper == "env":
+        known = known | {_SPLIT_STRING}
+    matches = [name] if name in known else [o for o in known if o.startswith(name)]
+    if len(name) <= 2 or len(matches) != 1:
+        raise UninspectableCommandError(wrapper, name)
+    return matches[0]
+
+
 def _option_width(token: str, wrapper: str) -> int:
     """How many tokens the option ``token`` of ``wrapper`` spans (1 or 2)."""
-    short, long = _WRAPPERS[wrapper]
+    options = _WRAPPERS[wrapper]
     if token.startswith("--"):
-        # getopt_long accepts any unambiguous prefix of a long option.
         name, has_value = token.split("=", 1)[0], "=" in token
-        if wrapper == "env" and len(name) > 2 and _SPLIT_STRING.startswith(name):
-            raise UninspectableCommandError()
-        return 2 if not has_value and len(name) > 2 and any(o.startswith(name) for o in long) else 1
+        option = _long_option(name, options, wrapper)
+        if option == _SPLIT_STRING or (has_value and option in options.long_flags):
+            raise UninspectableCommandError(wrapper, option)
+        return 2 if option in options.long_values and not has_value else 1
     # A bundle like ``-Eu`` takes its value from the next token only when the
     # value-taking letter ends it; ``-uroot`` carries it.
     letters = token[1:]
     for k, letter in enumerate(letters):
         if wrapper == "env" and letter == "S":
-            raise UninspectableCommandError()
-        if letter in short:
+            raise UninspectableCommandError(wrapper, "-S")
+        if letter in options.short_values:
             return 2 if k == len(letters) - 1 else 1
+        if letter not in options.short_flags:
+            raise UninspectableCommandError(wrapper, f"-{letter}")
     return 1
 
 
@@ -112,7 +170,7 @@ def ssh_client_in(argv: list[str] | None) -> str | None:
 
     ``sudo`` and ``env`` wrappers (with their options and ``NAME=VALUE``
     assignments) are looked through to the command they run. Raises
-    :class:`UninspectableCommandError` for ``env``'s split-string form.
+    :class:`UninspectableCommandError` for an option it cannot model.
     """
     if not argv:
         return None
@@ -133,7 +191,7 @@ def elevation_wrapper_in(argv: list[str] | None) -> str | None:
     """Name the elevation wrapper ``argv`` runs its agent behind (``None``: none).
 
     ``env`` wrappers are looked through. Raises
-    :class:`UninspectableCommandError` for ``env``'s split-string form.
+    :class:`UninspectableCommandError` for an option it cannot model.
     """
     tokens = [str(token) for token in argv or ()]
     for _i, program in _command_chain(tokens):

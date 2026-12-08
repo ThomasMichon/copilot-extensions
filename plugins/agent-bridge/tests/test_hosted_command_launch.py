@@ -122,7 +122,8 @@ async def test_elevated_agent_is_never_hosted_under_an_unelevated_host(
     ["env", "X=1", "doas", "provider"],
     [r"C:\Tools\gsudo.exe", "provider"],
     ["runas", "/user:Administrator", "provider"],
-], ids=["sudo", "env-doas", "gsudo", "runas"])
+    ["env", "-P", "/usr/bin", "sudo", "-A", "provider"],
+], ids=["sudo", "env-doas", "gsudo", "runas", "env-P-sudo"])
 async def test_an_elevation_wrapper_command_is_never_hosted_unelevated(
     admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
 ) -> None:
@@ -143,8 +144,10 @@ async def test_an_elevation_wrapper_command_is_never_hosted_unelevated(
 @pytest.mark.parametrize("argv", [
     ["env", "-S", "ssh mesh-host"],
     ["env", "--split-string=sudo -A provider"],
-], ids=["short", "long"])
-async def test_an_uninspectable_env_split_string_command_fails_loud(
+    ["env", "-Z", "sudo", "-A", "provider"],
+    ["sudo", "--frobnicate", "provider"],
+], ids=["short", "long", "unknown-env-option", "unknown-sudo-option"])
+async def test_an_uninspectable_command_fails_loud(
     admitted: list[SpawnTarget], monkeypatch: pytest.MonkeyPatch, argv: list[str],
 ) -> None:
     monkeypatch.setattr(

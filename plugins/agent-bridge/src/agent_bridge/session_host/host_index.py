@@ -59,6 +59,25 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
     return tuple(getattr(record, name, None) for name in _LAUNCH_FIELDS)
 
 
+# Fixed when a launch starts and unknown to a record rebuilt from its far side.
+_LAUNCH_POSTURE = ("manual_permissions",)
+
+
+def _launch_posture_kept(current: HostRecord, replacement: HostRecord) -> dict[str, Any]:
+    """``replacement``'s extra, keeping ``current``'s launch posture for the same launch.
+
+    A remote recovery rebuilds the record of the launch it found, which
+    cannot know how that launch was started; a different launch (another
+    nonce) keeps its own.
+    """
+    extra = dict(replacement.extra)
+    if current.nonce and current.nonce == replacement.nonce:
+        for key in _LAUNCH_POSTURE:
+            if key in current.extra:
+                extra.setdefault(key, current.extra[key])
+    return extra
+
+
 def is_retiring(rec: object) -> bool:
     """Whether ``rec`` carries a committed reap decision.
 
@@ -620,6 +639,7 @@ class HostIndex:
                     owner_generation=current.owner_generation,
                     owner_pid=current.owner_pid,
                     resume_on_reattach=current.resume_on_reattach,
+                    extra=_launch_posture_kept(current, replacement),
                 )
             remaining = {**self._records, session_id: stored}
         elif retire and current is not None:
@@ -634,6 +654,7 @@ class HostIndex:
                 replacement.owner_generation = stored.owner_generation
                 replacement.owner_pid = stored.owner_pid
                 replacement.resume_on_reattach = stored.resume_on_reattach
+                replacement.extra = stored.extra
                 remaining[session_id] = replacement
             self._records = remaining
         if apply is not None:

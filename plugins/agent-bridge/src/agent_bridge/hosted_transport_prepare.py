@@ -92,8 +92,9 @@ def far_side_venue(target: SpawnTarget) -> str | None:
 def _elevation_wrapper(target: SpawnTarget) -> str | None:
     """The explicit elevation wrapper (``sudo -A ...``) a command runs behind.
 
-    ``None`` for an SSH client or ``env -S`` command, which
-    :func:`prepare_hosted_launch` refuses loudly instead.
+    ``None`` for an SSH client or an uninspectable command (an unknown
+    wrapper option, ``env -S``), which :func:`prepare_hosted_launch` refuses
+    loudly instead.
     """
     from .ssh_command_guard import UninspectableCommandError, elevation_wrapper_in, ssh_client_in
 

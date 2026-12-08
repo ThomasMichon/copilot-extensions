@@ -42,6 +42,13 @@ _CODESPACE = [
     (["sudo", "--", "FOO=1", "ssh", "host"], "ssh"),
     (["env", "--un", "HOME", "ssh", "host"], "ssh"),
     (["env", "-uS", "ssh", "host"], "ssh"),
+    (["env", "-P", "/usr/bin", "ssh", "host"], "ssh"),
+    (["env", "-0iP/usr/bin", "ssh", "host"], "ssh"),
+    (["env", "-L", "user/class", "-C", "/w", "ssh", "host"], "ssh"),
+    (["env", "--argv0", "agent", "--block-signal", "ssh", "host"], "ssh"),
+    (["env", "--ignore-signal=INT", "--chdir=/w", "ssh", "host"], "ssh"),
+    (["sudo", "-a", "type", "-c", "class", "-BHNn", "ssh", "host"], "ssh"),
+    (["sudo", "--preserve-env", "--login-class", "class", "ssh", "host"], "ssh"),
     (["agent-codespaces", "ssh", "cs-1"], "agent-codespaces ssh"),
     (["gh", "codespace", "ssh", "-c", "cs-1"], "gh codespace ssh"),
     (["sudo", "-A", "gh.exe", "cs", "ssh", "-c", "cs-1"], "gh codespace ssh"),
@@ -105,8 +112,35 @@ def test_envs_split_string_form_is_refused_as_uninspectable(argv: list[str]) -> 
         refuse_unless_codespace(argv, None, agent="a")
 
 
+@pytest.mark.parametrize(("argv", "elevation"), [
+    (["env", "-Z", "ssh", "host"], None),
+    (["env", "-iZ", "provider"], None),
+    (["env", "--frobnicate", "ssh", "host"], None),
+    (["env", "--null=1", "provider"], None),
+    (["env", "-P", "/usr/bin", "sudo", "-X", "provider"], "sudo"),
+    (["sudo", "-X", "provider"], "sudo"),
+    (["sudo", "--frobnicate=1", "provider"], "sudo"),
+    (["sudo", "--h", "ssh", "host"], "sudo"),
+])
+def test_an_unknown_or_ambiguous_wrapper_option_fails_closed(
+    argv: list[str], elevation: str | None,
+) -> None:
+    """The next option this guard does not model cannot hide an SSH client."""
+    with pytest.raises(UninspectableCommandError, match="does not know"):
+        ssh_client_in(argv)
+    with pytest.raises(ValueError, match="cannot be inspected"):
+        refuse_unless_codespace(argv, None, agent="a")
+    # An elevation wrapper reached before the unknown option is still named.
+    if elevation is None:
+        with pytest.raises(UninspectableCommandError):
+            elevation_wrapper_in(argv)
+    else:
+        assert elevation_wrapper_in(argv) == elevation
+
+
 @pytest.mark.parametrize(("argv", "wrapper"), [
     (["sudo", "-A", "provider"], "sudo"),
+    (["env", "-P", "/usr/bin", "sudo", "-A", "provider"], "sudo"),
     (["env", "X=1", "sudo", "provider"], "sudo"),
     (["env", "--", "pkexec", "provider"], "pkexec"),
     (["doas", "provider"], "doas"),

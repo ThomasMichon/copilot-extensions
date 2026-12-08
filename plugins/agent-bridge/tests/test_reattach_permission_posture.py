@@ -190,3 +190,93 @@ async def test_an_unmarked_launch_still_auto_approves_after_a_reattach(
 
     assert clients[0].auto_approve is True
     assert not await _held_for_resolution(clients[0])
+
+
+@pytest.fixture
+def locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "locks"
+    monkeypatch.setattr("ssh_manager.locks.locks_dir", lambda: path)
+    return path
+
+
+def _venue(kind: str) -> tuple[SpawnTarget, dict[str, Any]]:
+    if kind == "container":
+        return (SpawnTarget(type="command", cwd="/w", container={"name": "box"}),
+                {"kind": "container", "container": "box", "host_alias": "x"})
+    return (SpawnTarget(type="codespace", cwd="/w", codespace={"name": "cs-one"}),
+            {"kind": "codespace", "codespace": "cs-one", "host_alias": "cs-one"})
+
+
+def _far_side(kind: str, *, nonce: str = "nonce", **extra: Any) -> HostRecord:
+    return HostRecord(
+        session_id="s1", port=4100, host_pid=_HOST, child_pid=_CHILD, boundary=kind,
+        endpoint=_venue(kind)[1], state_file="/home/u/.agent-bridge/session-hosts/host-s1.json",
+        created_at=1000.0, nonce=nonce, extra={"remote_authority_v2": True, **extra},
+    )
+
+
+async def _recover(
+    manager: SessionManager, monkeypatch: pytest.MonkeyPatch, rebuilt: HostRecord,
+) -> HostRecord | None:
+    """Startup recovery whose far side rebuilds ``rebuilt``; the indexed record after it."""
+
+    class Spawner:
+        boundary = rebuilt.boundary
+
+        async def can_inspect_without_wake(self) -> bool:
+            return True
+
+        async def recover_record(self, _session_id: str) -> HostRecord:
+            return rebuilt
+
+    for module in ("container", "codespace"):
+        monkeypatch.setattr(
+            f"agent_bridge.session_host.{module}_transport.build_{module}_spawner",
+            lambda *_args, **_kwargs: Spawner(),
+        )
+    await manager._recover_remote_host_records(session_ids={"s1"})
+    return manager._host_index.get("s1") if manager._host_index is not None else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("locks")
+@pytest.mark.parametrize("kind", ["codespace", "container"])
+async def test_a_far_side_recovery_keeps_a_manual_launch_manual(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    from agent_bridge.session_host.host_index import HostIndex
+
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    session = _stopped(manager, tmp_db, _venue(kind)[0])
+    assert manager._host_index is not None
+    manager._host_index.register(_far_side(kind, manual_permissions=True))
+
+    # The far side's record cannot know how its launch was started.
+    rec = await _recover(manager, monkeypatch, _far_side(kind, recovered_from_remote=True))
+
+    assert rec is not None and rec.extra.get("recovered_from_remote") is True
+    durable = HostIndex(manager._host_index._path).get("s1")
+    assert durable is not None and durable.extra.get("manual_permissions") is True
+    clients = _live_host(manager, monkeypatch)
+    assert await manager._reattach_one(rec, session, new_status=SessionStatus.IDLE)
+    assert clients[0].auto_approve is False
+    assert await _held_for_resolution(clients[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("locks")
+@pytest.mark.parametrize(("manual", "nonce"), [(False, "nonce"), (True, "relaunched")],
+                         ids=["unmarked launch", "another launch"])
+async def test_a_far_side_recovery_marks_only_the_same_manual_launch(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual: bool, nonce: str,
+) -> None:
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    _stopped(manager, tmp_db, _venue("codespace")[0])
+    assert manager._host_index is not None
+    marks: dict[str, Any] = {"manual_permissions": True} if manual else {}
+    manager._host_index.register(_far_side("codespace", **marks))
+
+    rec = await _recover(manager, monkeypatch, _far_side("codespace", nonce=nonce))
+
+    assert rec is not None and rec.nonce == nonce
+    assert "manual_permissions" not in rec.extra
