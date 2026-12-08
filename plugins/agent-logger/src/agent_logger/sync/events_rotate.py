@@ -563,8 +563,12 @@ def _drive_acp(
                 proc.stdin.close()
         except OSError:
             pass
-        tree.wait_exit(proc, max(5.0, min(30.0, deadline - time.monotonic())))
-        tree.kill(proc)
+        try:
+            tree.wait_exit(proc, max(5.0, min(30.0, deadline - time.monotonic())))
+        finally:
+            # Copilot runs in its own session/group, so an interrupt here never
+            # reaches it; retire the group even when the wait is cancelled.
+            tree.kill(proc)
 
 
 def _wait_for_rotation(session_dir: Path, before: set[str], wait: float) -> set[str]:

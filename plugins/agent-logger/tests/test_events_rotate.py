@@ -321,3 +321,39 @@ def _wait_until(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
     while not predicate():
         assert time.monotonic() < end, "condition not met in time"
         time.sleep(0.1)
+
+
+def test_drive_acp_retires_group_when_shutdown_wait_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[object] = []
+
+    class Proc:
+        stdin = None
+
+    class Tree:
+        def popen(self, *_args: object, **_kwargs: object) -> Proc:
+            return Proc()
+
+        def wait_exit(self, _proc: object, _timeout: float) -> None:
+            raise KeyboardInterrupt
+
+        def kill(self, proc: object) -> None:
+            killed.append(proc)
+
+    class Client:
+        def __init__(self, _proc: object) -> None:
+            pass
+
+        def request(self, *_args: object) -> dict[str, object]:
+            raise events_rotate.AcpError("stop")
+
+    monkeypatch.setattr(events_rotate, "_ProcessTree", Tree)
+    monkeypatch.setattr(events_rotate, "_AcpClient", Client)
+
+    with pytest.raises(KeyboardInterrupt):
+        events_rotate._drive_acp(
+            "copilot", "s", str(tmp_path), THRESHOLD, 30.0, str(tmp_path), tmp_path,
+        )
+
+    assert len(killed) == 1

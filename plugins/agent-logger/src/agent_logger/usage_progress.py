@@ -13,12 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger import usage_transcript
-from agent_logger.journal_chain import (
-    PrefixFilter,
-    history_start,
-    predecessor_names,
-    segment_number,
-)
+from agent_logger.journal_chain import PrefixFilter, segment_number
 from agent_logger.session_codecs import _file_identity, _file_revision
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.publication_directory import PublicationDirectory, publication_directory
@@ -46,7 +41,9 @@ class TranscriptProgress:
 
 def _encode(value: dict[str, Any]) -> bytes:
     output = bytearray()
-    encoder = json.JSONEncoder(sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    encoder = json.JSONEncoder(
+        sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+    )
     for part in encoder.iterencode(value):
         output.extend(part.encode("utf-8"))
         if len(output) > MAX_BYTES:
@@ -92,6 +89,14 @@ def _load(
             or not _valid_segments(state["segments"])
             or type(state["segment_offset"]) is not int or state["segment_offset"] < 0
             or (not state["segments"] and state["segment_offset"] != 0)
+            or (
+                state["segments"] and not state["segments"][0]["revision"]
+                and (state["segment_offset"] or state["segment_prefix"] != "start")
+            )
+            or (
+                state["segments"] and state["segments"][0]["revision"]
+                and state["segment_offset"] > state["segments"][0]["revision"][2]
+            )
             or state["segment_prefix"] not in ("start", "skip", "done")
             or state["source"] != source or state["session_id"] != session_id
             or not isinstance(state["revision"], list) or len(state["revision"]) != 5
@@ -102,7 +107,10 @@ def _load(
             or type(state["prior_events"]) is not int or state["prior_events"] < 0
             or state["prefix"] not in ("start", "skip", "done")
             or not isinstance(state["records"], list) or len(state["records"]) > MAX_RECORDS
-            or any(not isinstance(row, dict) or row.get("source") != "transcript" for row in state["records"])
+            or any(
+                not isinstance(row, dict) or row.get("source") != "transcript"
+                for row in state["records"]
+            )
         ):
             return None, True
         records = UsageObservations(session_id)
@@ -119,37 +127,27 @@ def _load(
 
 
 def _valid_segments(value: object) -> bool:
-    return isinstance(value, list) and all(
+    """At most the segment being read plus its discovered, unopened predecessor."""
+    if not isinstance(value, list) or len(value) > 2 or not all(
         isinstance(item, dict) and set(item) == {"name", "revision"}
         and isinstance(item["name"], str) and segment_number(item["name"]) is not None
-        and isinstance(item["revision"], list) and len(item["revision"]) == 5
+        and isinstance(item["revision"], list) and len(item["revision"]) in (0, 5)
         and all(type(part) is int and part >= 0 for part in item["revision"])
         for item in value
-    )
+    ):
+        return False
+    if len(value) == 2 and (value[1]["revision"] or _number(value[1]) >= _number(value[0])):
+        return False
+    return True
 
 
 def _segment_revision(stream: Any) -> list[int]:
     return list(_file_revision(os.fstat(stream.fileno())))
 
 
-def _pending_segments(directory: PublicationDirectory, previous: str) -> list[dict[str, Any]]:
-    """Name a rotated head's predecessors, oldest first, pinned to their revisions."""
-    revisions: dict[str, list[int]] = {}
-
-    def read_previous(name: str) -> str | bool | None:
-        try:
-            stream = directory.open(name)
-        except FileNotFoundError:
-            return False
-        with stream:
-            revisions[name] = list(_file_revision(os.fstat(stream.fileno())))
-            found, _ = history_start(stream, usage_transcript.MAX_LINE_BYTES)
-            return found
-
-    return [
-        {"name": name, "revision": revisions[name]}
-        for name in predecessor_names(previous, read_previous)
-    ]
+def _number(segment: dict[str, Any]) -> int:
+    # Validated canonical names always carry a positive number.
+    return segment_number(segment["name"]) or 0
 
 
 @contextmanager
@@ -217,7 +215,12 @@ def read_transcript_progress(
     """
     byte_budget = usage_transcript.MAX_TRANSCRIPT_BYTES if byte_budget is None else byte_budget
     event_budget = usage_transcript.MAX_EVENTS if event_budget is None else event_budget
-    if type(byte_budget) is not int or byte_budget < 0 or type(event_budget) is not int or event_budget < 1:
+    if (
+        type(byte_budget) is not int
+        or byte_budget < 0
+        or type(event_budget) is not int
+        or event_budget < 1
+    ):
         raise ValueError("invalid transcript work budget")
     if session.name != session_id:
         raise UsageEvidenceError("transcript session identity mismatch")
@@ -267,18 +270,61 @@ def read_transcript_progress(
                             if line:
                                 total_budget.last_session = session_id
 
-                    while segments and consumed < byte_budget and segment_events < event_budget:
-                        # Immutable predecessors are read under this pass's budgets,
-                        # resuming at a persisted per-segment cursor.
+                    def budget_left() -> bool:
+                        return consumed < byte_budget and events + segment_events < event_budget
+
+                    while budget_left():
+                        if not segments:
+                            if offset >= before.st_size:
+                                break
+                            remaining = byte_budget - consumed
+                            line = stream.readline(
+                                min(usage_transcript.MAX_LINE_BYTES + 1, remaining)
+                            )
+                            charge(line)
+                            if not line:
+                                raise UsageEvidenceError(
+                                    "transcript ended before its snapshot size"
+                                )
+                            if len(line) > usage_transcript.MAX_LINE_BYTES:
+                                raise UsageEvidenceError("transcript read limit exceeded")
+                            if not line.endswith(b"\n"):
+                                if stream.tell() == before.st_size:
+                                    reason = "partial tail"
+                                break
+                            history, previous = prefix.accept(line)
+                            if previous is not None:
+                                # Predecessors are immutable; discover and read them
+                                # lazily, newest first, under this pass's budgets.
+                                segments = [{"name": previous, "revision": []}]
+                                segment_offset, segment_prefix = 0, "start"
+                            record = (
+                                usage_transcript.project_usage_line(line, session_id)
+                                if history else None
+                            )
+                            if record is not None:
+                                records.add(record)
+                            offset = stream.tell()
+                            events += 1
+                            continue
                         segment = segments[0]
-                        with directory.open(segment["name"]) as older:
-                            if _segment_revision(older) != segment["revision"]:
+                        try:
+                            older = directory.open(segment["name"])
+                        except FileNotFoundError:
+                            # A missing predecessor ends the surviving history.
+                            segments.pop(0)
+                            segment_offset, segment_prefix = 0, "start"
+                            continue
+                        with older:
+                            if not segment["revision"]:
+                                segment["revision"] = _segment_revision(older)
+                            elif _segment_revision(older) != segment["revision"]:
                                 raise UsageEvidenceError(
                                     "rotated transcript segment changed during capture"
                                 )
                             older.seek(segment_offset)
                             older_prefix = PrefixFilter(segment_prefix)
-                            while consumed < byte_budget and segment_events < event_budget:
+                            while budget_left():
                                 line = older.readline(
                                     min(
                                         usage_transcript.MAX_LINE_BYTES + 1,
@@ -297,7 +343,13 @@ def read_transcript_progress(
                                     raise UsageEvidenceError(
                                         "rotated transcript segment has a partial tail"
                                     )
-                                history, _ = older_prefix.accept(line)
+                                history, found = older_prefix.accept(line)
+                                if found is not None and len(segments) == 1:
+                                    number = segment_number(found)
+                                    if number is not None and number < _number(segment):
+                                        # The segment's own link names the next one;
+                                        # no separate prefix probe is needed.
+                                        segments.append({"name": found, "revision": []})
                                 record = (
                                     usage_transcript.project_usage_line(line, session_id)
                                     if history else None
@@ -316,35 +368,6 @@ def read_transcript_progress(
                                 break
                         segments.pop(0)
                         segment_offset, segment_prefix = 0, "start"
-                    while (
-                        not segments and offset < before.st_size
-                        and consumed < byte_budget and events + segment_events < event_budget
-                    ):
-                        remaining = byte_budget - consumed
-                        line = stream.readline(min(usage_transcript.MAX_LINE_BYTES + 1, remaining))
-                        charge(line)
-                        if not line:
-                            raise UsageEvidenceError("transcript ended before its snapshot size")
-                        if len(line) > usage_transcript.MAX_LINE_BYTES:
-                            raise UsageEvidenceError("transcript read limit exceeded")
-                        if not line.endswith(b"\n"):
-                            if stream.tell() == before.st_size:
-                                reason = "partial tail"
-                            break
-                        history, previous = prefix.accept(line)
-                        if previous is not None:
-                            # A rotated head's predecessors are immutable; read their
-                            # original history once per head generation, under budget.
-                            segments = _pending_segments(directory, previous)
-                            segment_offset, segment_prefix = 0, "start"
-                        record = (
-                            usage_transcript.project_usage_line(line, session_id)
-                            if history else None
-                        )
-                        if record is not None:
-                            records.add(record)
-                        offset = stream.tell()
-                        events += 1
                     if (
                         _file_revision(before) != _file_revision(os.fstat(stream.fileno()))
                         or _file_revision(named) != _file_revision(directory.stat("events.jsonl"))

@@ -14,6 +14,7 @@ import pytest
 
 from agent_logger import session_codecs, usage_transcript
 from agent_logger.sessions import SessionRef
+from agent_logger.sync.publication_directory import PublicationDirectory
 from agent_logger.usage_progress import TranscriptProgress, read_transcript_progress
 from agent_logger.usage_reader import read_session_events
 
@@ -134,6 +135,79 @@ def test_rotated_progress_budgets_predecessors_beyond_one_pass(
             break
 
     assert passes > 2
+    assert sorted(
+        (row["values"]["input_tokens"], row.get("multiplicity", 1))
+        for row in result.records
+    ) == [(1, 1), (2, 1), (3, 1)]
+
+
+def test_rotated_progress_discovers_predecessors_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Link discovery is charged: no pass reads more segment bytes than its budget."""
+    session = _rotated(tmp_path)
+    replay = _usage(1)
+    replay["checkpoint"] = True
+    replay["data"]["pad"] = "x" * 150
+    link = {
+        "type": "session.journal_link",
+        "data": {"version": 1, "previousFile": "events.1.jsonl", "sessionId": "s"},
+    }
+    # events.2 has a large checkpoint prefix; the head now links to it.
+    (session / "events.2.jsonl").write_bytes(
+        _line(link) + _line(replay) * 6 + _line(_usage(2))
+    )
+    (session / "events.1.jsonl").write_bytes(_line(_usage(1)))
+    head_link = {
+        "type": "session.journal_link",
+        "data": {"version": 1, "previousFile": "events.2.jsonl", "sessionId": "s"},
+    }
+    (session / "events.jsonl").write_bytes(_line(head_link) + _line(_usage(3)))
+
+    read: dict[str, int] = {}
+    original = PublicationDirectory.open
+
+    class Counting:
+        def __init__(self, stream: BinaryIO, name: str) -> None:
+            self._stream, self._name = stream, name
+
+        def readline(self, size: int = -1) -> bytes:
+            line = self._stream.readline(size)
+            read[self._name] = read.get(self._name, 0) + len(line)
+            return line
+
+        def read(self, size: int = -1) -> bytes:
+            data = self._stream.read(size)
+            read[self._name] = read.get(self._name, 0) + len(data)
+            return data
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self._stream, attr)
+
+        def __enter__(self) -> Counting:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._stream.close()
+
+    def counting_open(self: Any, name: str, *, protected: bool = False) -> Any:
+        stream = original(self, name, protected=protected)
+        return Counting(stream, name) if name.startswith("events") else stream
+
+    monkeypatch.setattr(PublicationDirectory, "open", counting_open)
+    cache = tmp_path / "cache"
+    for _ in range(100):
+        read.clear()
+        result = read_transcript_progress(
+            session, session.name, cache, byte_budget=400, event_budget=50,
+        )
+        assert sum(read.values()) <= 400
+        if result.complete:
+            break
+    else:
+        pytest.fail("predecessor discovery did not converge")
+
+    assert set(read) <= {"events.jsonl", "events.1.jsonl", "events.2.jsonl"}
     assert sorted(
         (row["values"]["input_tokens"], row.get("multiplicity", 1))
         for row in result.records
