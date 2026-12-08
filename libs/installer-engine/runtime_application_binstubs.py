@@ -14,6 +14,16 @@ _CLEAR = (
     "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON",
 )
 _FLAGS = "run --locked --no-dev --no-editable --link-mode hardlink"
+# Legacy hosts reparse native arguments; Windows PowerShell also counts escaped
+# quotes when deciding whether to wrap one, so it doubles them instead.
+_PS_LEGACY_ARGUMENTS = r"""} else {
+    $quote = if ($PSVersionTable.PSVersion.Major -lt 6) { '$1$1""' } else { '$1$1\"' }
+    $forwarded = @($args | ForEach-Object {
+        if ($_ -and $_ -notmatch '[\s"]') { $_ }
+        else { '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', $quote), '(\\+)$', '$1$1') + '"' }
+    })
+}
+"""
 
 
 def setup_binstubs() -> dict[str, str]:
@@ -121,6 +131,7 @@ def slot_binstubs(
         if removal and command == name:
             ps_removal = (
                 "if ($args.Count -gt 0 -and $args[0] -ceq 'uninstall') {\n"
+                "    $ErrorActionPreference = 'Continue'\n"
                 f"    & uv {external_flags} python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded\n"
                 "    exit $LASTEXITCODE\n"
                 "}\n"
@@ -150,11 +161,13 @@ def slot_binstubs(
             "$forwarded = @($args)\n"
             "if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {\n"
             "    $PSNativeCommandArgumentPassing = 'Standard'\n"
-            "} else {\n"
-            "    $forwarded = @($args | ForEach-Object { if ($_ -eq '') { '\"\"' } else { $_ } })\n"
-            "}\n"
+            + _PS_LEGACY_ARGUMENTS
             + ps_removal + ps_prepare
-            + "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            # Native stderr must not terminate a caller that redirects it; the
+            # application's exit status is the contract.
+            + "$ErrorActionPreference = 'Continue'\n"
+            "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            "    $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
             f"    (Get-Variable input -ValueOnly) | & uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
             "} else {\n"
             f"    & uv {selected_flags} --project $slot python {ps_target} @forwarded\n"

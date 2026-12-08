@@ -94,6 +94,30 @@ if ($_appRoute) {
 """
 
 _APP_ROUTE_POSIX = r"""_app_route=""
+_app_cr=""
+# Builtin reads keep frequent launches free of helper processes. A marker is one
+# token line ending in LF, CRLF or EOF. Shell reads cannot observe NUL bytes;
+# only a line ending outside the token alphabet spends a subshell to spell CR.
+_app_read() {
+    _app_line=""
+    _app_lf=""
+    _app_more=""
+    {
+        if IFS= read -r _app_line; then _app_lf=1; fi
+        if IFS= read -r _app_more || [ -n "$_app_more" ]; then _app_lf=""; _app_line="?"; fi
+    } 2>/dev/null < "$1" || :
+    case "$_app_line" in
+        *[!0-9A-Za-z._+-])
+            if [ -n "$_app_lf" ]; then
+                [ -n "$_app_cr" ] || _app_cr="$(printf '\r')"
+                _app_line="${_app_line%"$_app_cr"}"
+            fi
+            ;;
+    esac
+    case "$_app_line" in
+        *[!0-9A-Za-z._+-]*) _app_line="" ;;
+    esac
+}
 _app_home="${HOME:-}"
 _app_home="${_app_home%/}"
 _app_agent_home="${AGENT_HOME:-}"
@@ -109,11 +133,9 @@ if [ -n "$_app_home" ] && [ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ] \
     && [ -d "$_app_suite" ] && [ ! -L "$_app_suite" ] \
     && [ -f "$_app_selector" ] && [ ! -L "$_app_selector" ] \
     && [ ! -e "$_app_suite/marketplaces" ] && [ ! -L "$_app_suite/marketplaces" ] \
-    && { printf 'new' | cmp -s - "$_app_selector" \
-        || printf 'new\n' | cmp -s - "$_app_selector" \
-        || printf 'new\r\n' | cmp -s - "$_app_selector"; } 2>/dev/null; then
-    _app_version="$(cat "$_app_root/current-version" 2>/dev/null || true)"
-    _app_version="$(printf '%s' "$_app_version" | tr -d '\r\n')"
+    && _app_read "$_app_selector" && [ "$_app_line" = new ]; then
+    _app_read "$_app_root/current-version"
+    _app_version="$_app_line"
     case "$_app_version" in
         ""|[!0-9]*|*[!0-9A-Za-z._+-]*) ;;
         *)

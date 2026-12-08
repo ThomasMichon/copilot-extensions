@@ -3286,7 +3286,10 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
     fake.mkdir()
     (fake / "fake_uv.py").write_text(
         "import json, sys\n"
-        "print(json.dumps({'args': sys.argv[1:], 'stdin': sys.stdin.read().splitlines()}))\n"
+        "sys.stderr.write('routed child diagnostic\\n')\n"
+        "sys.stderr.flush()\n"
+        "stdin = sys.stdin.buffer.read().decode('utf-8').splitlines()\n"
+        "print(json.dumps({'args': sys.argv[1:], 'stdin': stdin}))\n"
         "raise SystemExit(37)\n",
         encoding="utf-8",
     )
@@ -3300,7 +3303,8 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
 
     def run(script: str) -> tuple[int, dict[str, Any]]:
         result = subprocess.run(
-            [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             base64.b64encode(script.encode("utf-16-le")).decode("ascii")],
             cwd=tmp_path, env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", timeout=60,
             creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
@@ -3309,11 +3313,17 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
         assert len(lines) == 1, result.stdout + result.stderr
         return result.returncode, json.loads(lines[0])
 
-    code, record = run(f"'a', 'b c' | & {quoted} status 'x y'; exit $LASTEXITCODE")
+    # Legacy argument passing must keep literal quotes and trailing backslashes, the
+    # pipeline must stay UTF-8, and redirected native stderr must not end the call.
+    arguments = ["status", "x y", 'say "hi there"', '{"k": "v w"}', "dir name\\", ""]
+    quoted_arguments = " ".join("'" + argument.replace("'", "''") + "'" for argument in arguments)
+    code, record = run(
+        f"'a', 'b c', '\u03b1\u2192\u03b2' | & {quoted} {quoted_arguments} 2>$null; exit $LASTEXITCODE"
+    )
     assert code == 37
-    assert record["stdin"] == ["a", "b c"]
-    assert record["args"][-2:] == ["status", "x y"]
-    code, record = run(f"& {quoted} status; exit $LASTEXITCODE")
+    assert record["stdin"] == ["a", "b c", "\u03b1\u2192\u03b2"]
+    assert record["args"][-len(arguments):] == arguments
+    code, record = run(f"& {quoted} status 2>$null; exit $LASTEXITCODE")
     assert code == 37
     assert record["stdin"] == []
     assert record["args"][-1] == "status"

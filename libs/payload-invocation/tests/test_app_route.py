@@ -89,12 +89,23 @@ def _command(host: str) -> str | None:
     return shutil.which(host)
 
 
-def _run(manifest: Path, home: Path, host: str, **env: str) -> subprocess.CompletedProcess[str]:
+def _posix(path: Path) -> str:
+    text = str(path)
+    return "/" + text[0].lower() + text[2:].replace("\\", "/") if os.name == "nt" else text
+
+
+def _run(
+    manifest: Path, home: Path, host: str, helpers: Path | None = None, **env: str,
+) -> subprocess.CompletedProcess[str]:
     command = _command(host)
     if not command:
         pytest.skip(f"{host} unavailable")
     launcher = manifest.parent / "bin" / ("agent-example" + ("" if host == "sh" else ".ps1"))
     argv = [command, str(launcher)] if host == "sh" else [command, "-NoProfile", "-File", str(launcher)]
+    if helpers is not None:
+        # Git Bash's wrapper prepends its own tools, so put helpers first from inside.
+        argv = [command, "-c", 'PATH="$1:$PATH"; export PATH; shift; exec sh "$@"', "_",
+                _posix(helpers), str(launcher)]
     base = {
         key: value for key, value in os.environ.items()
         if key not in {
@@ -154,7 +165,7 @@ def test_powershell_hand_off_restores_the_root_environment(tmp_path: Path, host:
 @pytest.mark.parametrize("case", [
     "legacy-selector", "missing-selector", "padded-selector", "upper-selector",
     "context", "foreign-agent-home", "foreign-root", "marketplaces",
-    "missing-slot-command", "invalid-version",
+    "missing-slot-command", "invalid-version", "missing-version",
 ])
 def test_anything_unexpected_keeps_the_legacy_path(tmp_path: Path, host: str, case: str) -> None:
     selector = {
@@ -176,11 +187,30 @@ def test_anything_unexpected_keeps_the_legacy_path(tmp_path: Path, host: str, ca
         slot = suite / "apps" / "agent-example" / "versions" / "1.0.0"
         (slot / "agent-example.ps1").unlink()
         (slot / "agent-example.sh").unlink()
+    elif case == "missing-version":
+        (suite / "apps" / "agent-example" / "current-version").unlink()
     manifest = _manifest(tmp_path)
     generator.process_manifest(manifest, check=False)
-    result = _run(manifest, home, host, **env)
+    result = _run(manifest, home, host, None, **env)
     assert result.returncode == LEGACY_EXIT, result.stdout + result.stderr
     assert result.stdout.splitlines()[0] == "LEGACY"
+
+
+@pytest.mark.parametrize("selector", [None, b"new", b"new\n", b"new\r\n", b"legacy\n", b"new\n\n", b"new\r"])
+def test_posix_route_reads_markers_without_helper_processes(tmp_path: Path, selector: bytes | None) -> None:
+    helpers = tmp_path / "helpers"
+    helpers.mkdir()
+    log = tmp_path / "helpers.log"
+    for name in ("cat", "cmp", "tr", "head", "od", "wc", "dd", "sed", "awk"):
+        helper = helpers / name
+        helper.write_bytes(f'#!/bin/sh\nprintf "%s\\n" {name} >> "$HELPER_LOG"\nexit 1\n'.encode())
+        helper.chmod(0o755)
+    manifest = _manifest(tmp_path)
+    generator.process_manifest(manifest, check=False)
+    result = _run(manifest, _home(tmp_path, selector), "sh", helpers=helpers, HELPER_LOG=_posix(log))
+    routed = selector in {b"new", b"new\n", b"new\r\n"}
+    assert result.returncode == (ROUTED_EXIT if routed else LEGACY_EXIT), result.stdout + result.stderr
+    assert not log.exists(), log.read_text()
 
 
 @pytest.mark.parametrize("host", _hosts())

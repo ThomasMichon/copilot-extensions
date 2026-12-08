@@ -142,7 +142,9 @@ are unset or name the default home and app root; no
 `~/.copilot-extensions/marketplaces` exists; the payload itself is not already
 under `apps/`; and the slot launcher exists. Any other state, including a
 read error, falls through to the unchanged legacy path, so removing the
-selector file rolls launchers back. The hand-off clears `payloadRootEnv`,
+selector file rolls launchers back. POSIX launchers check the selector and
+version markers with shell-builtin reads, so a launch starts no helper process;
+those reads cannot observe NUL bytes. The hand-off clears `payloadRootEnv`,
 binds the app's root variable to the app root (a PowerShell hand-off restores
 the caller's prior value afterwards), preserves arguments and exit status, and
 forwards PowerShell object input
