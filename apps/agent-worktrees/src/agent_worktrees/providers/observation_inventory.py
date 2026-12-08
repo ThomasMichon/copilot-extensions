@@ -25,7 +25,7 @@ def inventory(
     page_size: int = PAGE_SIZE,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Keep accepted pages when a later read fails; only empty pages prove completion."""
+    """Keep accepted pages; require empty-page or provider last-page evidence."""
     if (
         provider.name not in ("github", "gitea")
         or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
@@ -52,16 +52,19 @@ def inventory(
     pages = 0
     outcome, error = "partial", "page_limit"
     for page in range(1, max_pages + 1):
+        last_page = None
         try:
             if deadline is not None and time.monotonic() >= deadline:
                 raise ValueError("inventory deadline exhausted")
             path = f"/repos/{quote(repo, safe='/')}/pulls?state=open&page={page}"
             if provider.name == "github" and credentials.http_profile == "direct-v1":
                 from .observation_http import read_get
-                status, body = read_get(
+                http_response = read_get(
                     endpoint + path + f"&per_page={page_size}", credentials.authorization(),
-                    invoke=run_cli, deadline=deadline, github=True,
+                    invoke=run_cli, deadline=deadline, github=True, capture_links=True,
                 )
+                status, body = http_response
+                last_page = getattr(http_response, "last_page", None)
                 if status != 200:
                     raise ProviderError("inventory read failed")
             elif provider.name == "github":
@@ -98,13 +101,16 @@ def inventory(
             if len(set(batch)) != len(batch) or set(batch).intersection(numbers):
                 raise ValueError("repeated inventory member")
             pages += 1
-            if not rows:
+            if not rows and last_page is not False:
                 outcome, error = "complete", ""
                 break
             capacity = max_pulls - len(numbers)
             numbers.extend(batch[:capacity])
             if len(batch) > capacity or len(numbers) == max_pulls:
                 error = "pull_limit"
+                break
+            if last_page is True:
+                outcome, error = "complete", ""
                 break
         except ObservationCredentialError:
             if credentials.expected_account is not None:

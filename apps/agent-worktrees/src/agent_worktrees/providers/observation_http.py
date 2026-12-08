@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from .observation_credentials import ObservationCredentialError, ObservationCredentials
 from .gitea_pagination import COUNT_WRITE_OUT, counted_response
+from .github_pagination import linked_response
 
 MAX_BODY = 1_048_576
 MAX_CAPTURE = MAX_BODY + 8
@@ -36,6 +37,7 @@ def read_get(
     deadline: float | None = None, github: bool = False,
     max_body_bytes: int = MAX_BODY,
     capture_count: bool = False,
+    capture_links: bool = False,
 ) -> tuple[int, str]:
     """Use one fixed GET command; authentication was admitted by the caller."""
     address = urlsplit(url)
@@ -45,6 +47,7 @@ def read_get(
         or address.fragment or any(ord(char) < 32 for char in url)
         or not authorization or "\r" in authorization or "\n" in authorization
         or type(max_body_bytes) is not int or not 1 <= max_body_bytes <= MAX_BODY
+        or capture_links and (not github or capture_count)
     ):
         raise ObservationCredentialError("invalid direct observation read")
     address.port
@@ -57,7 +60,7 @@ def read_get(
                    "-H", "X-GitHub-Api-Version: 2022-11-28"]
     result = invoke(
         ["curl", *_ARGUMENTS, "-sS", "--max-time", str(remaining),
-         "-X", "GET", url, "-H", "@-", *headers, "-w",
+         "-X", "GET", url, "-H", "@-", *headers, *(["--include"] if capture_links else []), "-w",
          COUNT_WRITE_OUT if capture_count else "\n%{http_code}"],
         input_text="Authorization: " + authorization + "\n",
         timeout=max(1, int(remaining)), max_stdout_bytes=max_body_bytes + 8,
@@ -74,6 +77,11 @@ def read_get(
         raise ObservationCredentialError("invalid direct observation response", transient=True)
     if status in (401, 403):
         raise ObservationCredentialError("observation authorization lost", transient=True)
+    if capture_links:
+        try:
+            return linked_response(status, body, url)
+        except ValueError:
+            raise ObservationCredentialError("invalid direct observation response", transient=True) from None
     return counted_response(status, body) if capture_count else (status, body)
 
 

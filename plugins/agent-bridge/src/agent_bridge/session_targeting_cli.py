@@ -226,8 +226,19 @@ def _send(args: argparse.Namespace) -> None:
         core._submit_and_stream(client, args, target, prompt, caller_id=core._caller_id_for(args))
         return
 
+    from .client import BridgeClientError
     from .live_peer_address import peer_target_after_lookup
-    live = client.resolve_live_session(target)
+
+    try:
+        live = client.resolve_live_session(target)
+    except BridgeClientError as exc:
+        if not (
+            target.startswith("live:") and exc.status == 503
+            and exc.detail == "owner_source_unavailable"
+        ):
+            raise
+        # This read is local. The qualified address names the admission owner.
+        live = None
     address = peer_target_after_lookup(target, prompt, live=bool(live))
     from .startup_observation import refuse_live_target
     refuse_live_target(live, address, target)

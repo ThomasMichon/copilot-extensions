@@ -247,6 +247,7 @@ function snapshot(pr, peers) {
 const STATUS_CREATOR = "github-actions[bot]";
 const PENDING = "Validating current source metadata.";
 const SUPERSEDED = "Source metadata changed or could not be verified; this result is superseded.";
+const READBACK_DELAYS_MS = [500, 1000, 2000, 4000];
 
 function runUrl(context) {
   return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
@@ -271,18 +272,51 @@ function setStatus(github, context, budget, sha, status, cleanup = false) {
   }), cleanup);
 }
 
-async function latestStatus(github, context, budget, sha) {
+async function contextStatuses(github, context, budget, sha) {
   const { data } = await invoke(budget, () => github.rest.repos.listCommitStatusesForRef({
     ...context.repo, ref: sha, per_page: 100,
   }));
   // Statuses are listed newest first; only the newest for this context counts.
-  const latest = data.find((status) => status.context === CONTEXT);
+  return data.filter((status) => status.context === CONTEXT);
+}
+
+async function latestStatus(github, context, budget, sha) {
+  const [latest] = await contextStatuses(github, context, budget, sha);
   return latest?.creator?.login === STATUS_CREATOR ? latest : null;
+}
+
+function isStaleReadback(statuses, writtenId) {
+  const [latest] = statuses;
+  if (writtenId !== null) {
+    return !statuses.some((status) => status.id === writtenId) &&
+      statuses.every((status) => Number.isSafeInteger(status.id) && status.id < writtenId);
+  }
+  return !latest ||
+    (latest.creator?.login === STATUS_CREATOR && latest.state === "pending" && latest.description === PENDING);
+}
+
+async function confirmStatus(github, context, budget, sha, result, written, pause) {
+  const writtenId = Number.isSafeInteger(written?.id) ? written.id : null;
+  for (let attempt = 0; ; attempt++) {
+    const statuses = await contextStatuses(github, context, budget, sha);
+    const [latest] = statuses;
+    const matches = latest?.creator?.login === STATUS_CREATOR &&
+      latest.state === result.state && latest.description === result.description &&
+      (writtenId === null || !Number.isSafeInteger(latest.id) || latest.id === writtenId);
+    if (matches) return;
+    if (!isStaleReadback(statuses, writtenId)) {
+      throw new Error("Source attribution status changed during reconciliation; retry the check.");
+    }
+    if (attempt >= READBACK_DELAYS_MS.length) {
+      throw new Error("Source attribution status was not visible after reconciliation; retry the check.");
+    }
+    await pause(READBACK_DELAYS_MS[attempt]);
+  }
 }
 
 // With boundHead, the caller holds that head's lock: a PR that has moved to
 // another head is left untouched rather than written outside the lock.
-async function reconcilePR(github, context, number, budget, boundHead, core) {
+async function reconcilePR(github, context, number, budget, boundHead, core, pause) {
   const initial = await currentPR(github, context, number, budget);
   if (initial.state !== "open" || initial.base.ref !== "dev") {
     throw new Error("Scoped source refresh requires a current open dev pull request.");
@@ -306,12 +340,10 @@ async function reconcilePR(github, context, number, budget, boundHead, core) {
     await setStatus(github, context, budget, sha, { state: "pending", description: PENDING });
     if (result.state === "success") await repair();
     if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
-    await setStatus(github, context, budget, sha, result);
-    // A concurrent writer's newer status would silently replace this result.
-    const latest = await latestStatus(github, context, budget, sha);
-    if (latest?.state !== result.state || latest.description !== result.description) {
-      throw new Error("Source attribution status changed during reconciliation; retry the check.");
-    }
+    const written = (await setStatus(github, context, budget, sha, result))?.data;
+    // Wait briefly for read-after-write propagation while failing closed immediately
+    // if a concurrent writer supersedes this status.
+    await confirmStatus(github, context, budget, sha, result, written, pause);
     // Metadata is revalidated after the read-back so a same-head peer that
     // joined while it was in flight still supersedes the result.
     if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
@@ -343,7 +375,7 @@ async function backfill({ github, context, core, head, pullRequest, boundHead, r
       throw new Error("Invalid or conflicting scoped pull request metadata.");
     }
     const reconciled = await reconcilePR(github, context, Number(pullRequest),
-      new RefreshBudget(requestLimit), boundHead, core);
+      new RefreshBudget(requestLimit), boundHead, core, pause);
     core.info(reconciled ? "Selected dev pull request source metadata checks reconciled." :
       "Selected dev pull request moved off the bound head; its new head's own signal reconciles it.");
     return;

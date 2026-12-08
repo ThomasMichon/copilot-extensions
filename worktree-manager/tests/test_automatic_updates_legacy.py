@@ -217,11 +217,13 @@ def test_absent_units_allow_explicit_enrollment(
     from worktree_manager import automatic_updates_autostart as startup
     from worktree_manager import automatic_updates_cli as cli, automatic_updates_process as process
     from worktree_manager import automatic_updates_policy as policy
+    from worktree_manager import automatic_updates_support as support
 
     calls, _ = native_inventory
     monkeypatch.setattr(cli, "require_legacy_root_binding", lambda root: None)
     monkeypatch.setattr(cli, "require_registered_project", lambda name: None)
     monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
+    monkeypatch.setattr(support, "require_windows_worker", lambda root: None)
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "slot")
     activations = []
 
