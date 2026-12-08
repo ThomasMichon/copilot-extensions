@@ -51,11 +51,7 @@ def test_cached_command_entry_selects_only_command_policy(
         assert json.loads(capsys.readouterr().out) == {}
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("modern", [False, True])
-def test_extension_registers_only_selected_policy(mode: str | None, modern: bool, tmp_path: Path) -> None:
-    node = shutil.which("node")
-    assert node, "resident selection requires Node"
+def _extension_fixture(tmp_path: Path, modern: bool) -> tuple[Path, Path]:
     plugin = tmp_path / "plugin"
     extension = plugin / "extensions" / "agent-worktrees"
     shutil.copytree(PLUGIN / "extensions" / "agent-worktrees", extension)
@@ -78,6 +74,15 @@ export async function joinSession(options) {
   return { sessionId: "fixture-session", on: () => {} };
 }
 """, encoding="utf-8")
+    return extension, sdk
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("modern", [False, True])
+def test_extension_registers_only_selected_policy(mode: str | None, modern: bool, tmp_path: Path) -> None:
+    node = shutil.which("node")
+    assert node, "resident selection requires Node"
+    extension, sdk = _extension_fixture(tmp_path, modern)
     script = r"""
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
@@ -104,6 +109,130 @@ if (resident) assert.deepEqual(await hooks.onPreToolUse({
         **no_window_kwargs(), env=env, cwd=tmp_path,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _slot(root: Path, version: str, *, venv: bool = True, slot: Path | None = None) -> Path:
+    slot = slot or root / "versions" / version
+    environment = slot / ".venv" if venv else slot
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\n", encoding="utf-8")
+    python.chmod(0o755)
+    (slot / ".install-complete.json").write_text(
+        f'{{"version": "{version}", "completed_at": "2026-01-01T00:00:00Z", "pid": 1}}\n',
+        encoding="utf-8")
+    return python
+
+
+def _resolve(environment: dict[str, str]) -> str | None:
+    node = shutil.which("node")
+    assert node, "resident selection requires Node"
+    script = r"""
+import { pathToFileURL } from "node:url";
+const [module, environment] = process.argv.slice(2);
+const { resolveResidentPython } = await import(pathToFileURL(module));
+console.log(JSON.stringify(resolveResidentPython({ environment: JSON.parse(environment) }) ?? null));
+"""
+    module = PLUGIN / "extensions" / "agent-worktrees" / "runtime-python.mjs"
+    result = subprocess.run(
+        [node, "--input-type=module", "-", str(module), json.dumps(environment)],
+        input=script, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+def _home(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    home = tmp_path.resolve() / "home"
+    root = home / ".agent-worktrees"
+    root.mkdir(parents=True)
+    return root, {"HOME": str(home), "USERPROFILE": str(home)}
+
+
+def test_resident_python_resolves_current_then_last_known_good(tmp_path: Path) -> None:
+    root, environment = _home(tmp_path)
+    current = _slot(root, "2.0.0")
+    previous = _slot(root, "1.0.0", venv=False)
+    (root / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    (root / "last-known-good").write_text("1.0.0\n", encoding="utf-8")
+    assert _resolve(environment) == str(current)
+    (root / "versions" / "2.0.0" / ".install-complete.json").unlink()
+    assert _resolve(environment) == str(previous)
+    (root / "versions" / "2.0.0" / ".install-complete.json").write_text(
+        '{"version": "9.9.9", "completed_at": "2026-01-01T00:00:00Z", "pid": 1}', encoding="utf-8")
+    assert _resolve(environment) == str(previous)
+    assert _resolve({**environment, "AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON": "explicit"}) == "explicit"
+
+
+def test_resident_python_never_guesses_or_escapes_the_runtime(tmp_path: Path) -> None:
+    root, environment = _home(tmp_path)
+    _slot(root, "1.0.0")
+    assert _resolve(environment) is None, "an unselected slot is never the newest guess"
+    escape = "../../../elsewhere"
+    _slot(root, escape, slot=tmp_path.resolve() / "elsewhere")
+    (root / "current-version").write_text(escape, encoding="utf-8")
+    assert _resolve(environment) is None, "a selector never leaves the runtime's versions"
+    (root / "current-version").write_text("1.0.0", encoding="utf-8")
+    assert _resolve({**environment, "COPILOT_EXTENSIONS_CONTEXT": "relative/install.json"}) is None
+    assert _resolve({**environment, "COPILOT_EXTENSIONS_CONTEXT": str(tmp_path / "context.json")}) is None
+
+
+def test_resident_python_uses_the_context_pointer_runtime(tmp_path: Path) -> None:
+    _, environment = _home(tmp_path)
+    root = tmp_path.resolve() / "context" / "plugins" / "agent-worktrees"
+    python = _slot(root, "3.0.0")
+    (root / "current-version").write_text("3.0.0", encoding="utf-8")
+    (root / "install.json").write_text("{}", encoding="utf-8")
+    pointer = str(root / "install.json")
+    assert _resolve({**environment, "COPILOT_EXTENSIONS_CONTEXT": pointer}) == str(python)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation needs privilege on Windows")
+def test_resident_python_refuses_a_linked_environment(tmp_path: Path) -> None:
+    root, environment = _home(tmp_path)
+    target = _slot(tmp_path / "target", "1.0.0").parents[1]
+    slot = root / "versions" / "1.0.0"
+    slot.mkdir(parents=True)
+    (slot / ".venv").symlink_to(target, target_is_directory=True)
+    (slot / ".install-complete.json").write_text(
+        '{"version": "1.0.0", "completed_at": "2026-01-01T00:00:00Z", "pid": 1}', encoding="utf-8")
+    (root / "current-version").write_text("1.0.0", encoding="utf-8")
+    assert _resolve(environment) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fixture interpreter is a POSIX shell script")
+def test_resident_mode_admits_through_the_resolved_slot_interpreter(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    assert node, "resident selection requires Node"
+    extension, sdk = _extension_fixture(tmp_path, True)
+    root, environment = _home(tmp_path)
+    python = _slot(root, "1.0.0")
+    marker = tmp_path / "resolved-interpreter-ran"
+    python.write_text(f"#!/bin/sh\n: > '{marker}'\necho '{{\"admitted\": false, \"inputs\": {{}}}}'\n",
+                      encoding="utf-8")
+    (root / "current-version").write_text("1.0.0", encoding="utf-8")
+    script = r"""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const [entry, sdk] = process.argv.slice(2);
+const { calls } = await import(pathToFileURL(sdk));
+await import(pathToFileURL(entry));
+const hooks = calls[0].hooks?.handlers ?? calls[0].hooks;
+assert.deepEqual(await hooks.onPreToolUse({
+  sessionId: "fixture-session", workingDirectory: process.cwd(), toolName: "edit",
+}), {});
+"""
+    env = {**os.environ, **environment, "AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION": "resident"}
+    for name in ("AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON", "COPILOT_EXTENSIONS_CONTEXT"):
+        env.pop(name, None)
+    result = subprocess.run(
+        [node, "--input-type=module", "-", str(extension / "extension.mjs"), str(sdk / "mock.mjs")],
+        input=script, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        **no_window_kwargs(), env=env, cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert marker.exists(), "admission must use the owning installation's slot interpreter"
 
 
 @pytest.mark.parametrize("mode", MODES)

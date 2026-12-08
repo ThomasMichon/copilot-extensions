@@ -1,0 +1,9 @@
+{
+  "comment": "Resident pre-tool mode resolves the owning installation's current or last-known-good slot interpreter when no explicit interpreter is set, so the launch-time selection needs no version-scoped path; the resolved interpreter also drives the native elevation probe",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
