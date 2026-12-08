@@ -593,6 +593,29 @@ class _SessionHostLaunchFenceMixin:
         if not await self._finish_remote_retirement(rec):
             raise LaunchFencePendingError(rec.session_id, "exit")
 
+    async def _retire_before_owned_spawn(self, session: Any) -> None:
+        """Retire ``session``'s still-indexed launch before a bridge-owned relaunch.
+
+        A resume, recreate or resync that falls back to a bridge-owned child
+        (``core.spawn``) runs only once no Session Host launch for the session
+        remains: a client shutdown merely detaches from a Host, and a failed
+        reattach keeps a live one indexed. Under the caller's launch lock the
+        record is admitted (:meth:`_admit_relaunch`), then stopped and retired
+        -- a local launch through :meth:`_reap_launch`, a remote one through a
+        verified :meth:`_reap_remote_launch`. An exit that is not confirmed
+        raises a pending error and keeps the record, so nothing spawns beside it.
+        """
+        self = cast("SessionManager", self)
+        rec = await self._admit_relaunch(session)
+        if rec is None:
+            return
+        reason = "replaced by a bridge-owned relaunch"
+        if getattr(rec, "boundary", "local") == "local":
+            await self._reap_launch(rec, reason)
+            return
+        await self._reap_remote_launch(session, rec, contain_errors=True)
+        self._retire_reaped_record(rec)
+
     async def _reap_if_current(self, rec: Any, reason: str) -> bool:
         """:meth:`_reap_launch` for callers that settle on success only.
 

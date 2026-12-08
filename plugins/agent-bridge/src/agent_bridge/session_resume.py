@@ -490,6 +490,7 @@ class _SessionResumeMixin:
                     client = host_result[0] if host_result is not None else None
                     if client is None:
                         with phase("process-preparation"):
+                            await self._retire_before_owned_spawn(session)
                             await prepare_owned_workspace(session, self._db)
                             agent_proc = await core.spawn(session.target)
                         client = core.AcpClient(
@@ -721,6 +722,7 @@ class _SessionResumeMixin:
                     if host_result is not None:
                         recreate_client, new_acp = host_result
                     else:
+                        await self._retire_before_owned_spawn(session)
                         await prepare_owned_workspace(session, self._db)
                         agent_proc = await core.spawn(session.target)
                         recreate_client = core.AcpClient(
@@ -936,6 +938,7 @@ class _SessionResumeMixin:
             client: AcpClient | None = None
             try:
                 core = _core()
+                await self._retire_before_owned_spawn(session)
                 await prepare_owned_workspace(session, self._db)
                 from .acp_permission_posture import preapproved_target
                 from .retained_session_recovery import permission_held
