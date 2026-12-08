@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 from agent_remote_driver.session_preferences import client_preferences
 from .acp_call_log import launch_stall_details
 from .acp_diagnostics import capture_acp_parse_errors, describe_truncated_child
+from .committed_cleanup import finish_committed
 from .connect import ConnectError, ConnectStage
 from .hosted_transport_prepare import HostedLaunch, _HostedTransportMixin, child_exit_handler, spawner_stderr_tail
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
@@ -226,8 +227,19 @@ class _SessionHostConnectionMixin(
                 await require_target_hosting(target)
             if recovery_operation is not None:
                 recovery_operation.require_current()
+            from .retained_session_recovery import permission_held
+
+            # Recovery and a durable permission hold always require manual
+            # resolution; ``keep_auto_approve`` only spares a supplied callback.
+            # Settled before the Host spawns: an owner registers the launch,
+            # with its posture, while spawning.
+            manual_permissions = bool(
+                recovery_operation is not None or permission_held(self._db, target)
+                or (permission_callback and not keep_auto_approve)
+            )
             host_options: _HostLaunchOptions = {}
             if acquisition_launch is not None:
+                acquisition_launch.manual_permissions = manual_permissions
                 host_options["acquisition_launch"] = acquisition_launch
             if recovery_operation is not None:
                 host_options["recovery_operation"] = recovery_operation
@@ -303,14 +315,7 @@ class _SessionHostConnectionMixin(
                 acquisition_launch.retain_client(client)
             if recovery_operation is not None:
                 recovery_operation.session.client = client
-            from .retained_session_recovery import permission_held
-
-            # Recovery and a durable permission hold always require manual
-            # resolution; ``keep_auto_approve`` only spares a supplied callback.
-            if (
-                recovery_operation is not None or permission_held(self._db, target)
-                or (permission_callback and not keep_auto_approve)
-            ):
+            if manual_permissions:
                 client.auto_approve = False
             with capture_acp_parse_errors() as parse_errors:
                 try:
@@ -371,6 +376,15 @@ class _SessionHostConnectionMixin(
                         ))
                         timing.add("session_new_total", time.monotonic() - step_started)
                     log.info("ACP launch timing: result=ok %s", timing.summary())
+                except asyncio.CancelledError:
+                    if hosted_launch is None and acquisition_launch is None and (
+                        recovery_operation is None
+                    ):  # No owner holds this launch but its cancelled caller.
+                        await self._abandon_unowned_launch(
+                            None, spawner, spawned, sock, streams, session_id,
+                            parity_fault_result,
+                        )
+                    raise
                 except (TimeoutError, asyncio.TimeoutError) as exc:
                     # Leave a queryable marker so a stalled session-host resume/launch
                     # is not a silent [starting]->[stopped] (#1468). A hosted
@@ -470,17 +484,28 @@ class _SessionHostConnectionMixin(
                         raise ConnectionError(f"{exc}\n{tail}") from exc
                     raise
 
-        record = (
-            acquisition_launch._host_record if acquisition_launch is not None
-            else recovery_operation.host_record if recovery_operation is not None
-            else self._register_host_launch(
-                spawned, session_id,
-                {
+        if acquisition_launch is not None:
+            record = acquisition_launch._host_record
+        elif recovery_operation is not None:
+            record = recovery_operation.host_record
+        else:
+            extra: dict[str, Any] = {
+                **({
                     **spawn_identity, "hosted_transport": hosted_launch.boundary,
                     **({"stderr_log": stderr_log} if stderr_log else {}),
-                } if hosted_launch is not None else None,
+                } if hosted_launch is not None else {}),
+                # A later reattach (a restart has no callback) keeps this posture.
+                **({"manual_permissions": True} if manual_permissions else {}),
+            }
+            # A hosted launch's custody reaps it on cancellation; any other has
+            # no holder but this caller, which a cancellation here never reaches.
+            record = await (
+                self._register_host_launch_off_loop(spawned, session_id, extra)
+                if hosted_launch is not None
+                else self._register_unowned_host_launch(
+                    spawner, spawned, sock, streams, session_id, extra, parity_fault_result,
+                )
             )
-        )
         if hosted_launch is not None:
             # A transport child is not a local copilot: no local privileged
             # launch evidence or worktree bridge lock describes it.
@@ -496,9 +521,15 @@ class _SessionHostConnectionMixin(
         # effort: never breaks a launch.
         if getattr(spawned, "boundary", "local") == "local":
             from . import bridge_lock
-            with contextlib.suppress(Exception):
-                await bridge_lock.write(
-                    session_id, target.worktree_id, spawned.child_pid)
+            try:
+                with contextlib.suppress(Exception):
+                    await bridge_lock.write(session_id, target.worktree_id, spawned.child_pid)
+            except asyncio.CancelledError:
+                if acquisition_launch is None and recovery_operation is None:
+                    await self._abandon_unowned_launch(
+                        record, spawner, spawned, sock, streams, session_id, parity_fault_result,
+                    )
+                raise
         return client, acp_sid
 
     async def _ensure_forward(
@@ -563,8 +594,9 @@ class _SessionHostConnectionMixin(
                 try:
                     local_port = await fwd.establish()
                 except BaseException:
-                    with contextlib.suppress(Exception):
-                        await fwd.cancel()
+                    # Unpublished, so nothing else stops it: a cancellation
+                    # cutting the graceful cancel short kills it instead.
+                    await self._stop_launch_handles(sid, fwd, ())
                     raise
             await self._commit_forward(rec, endpoint, fwd, local_port, new=existing is None)
             relay_source = {**source, "local_port": local_port} if mesh else rec.endpoint
@@ -617,8 +649,7 @@ class _SessionHostConnectionMixin(
                 )
             except LaunchFencePendingError:
                 if new:
-                    with contextlib.suppress(Exception):
-                        await fwd.cancel()
+                    await self._stop_launch_handles(sid, fwd, ())
                 raise
         else:
             publish()
@@ -709,19 +740,14 @@ class _SessionHostConnectionMixin(
                             f"remote loopback port {relay_port}"
                         ) from exc
             except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await relay.stop()
-                for prior in started:
-                    with contextlib.suppress(Exception):
-                        await prior.stop()
+                # Not yet published, so nothing else stops them: a further
+                # cancellation cutting a graceful stop short kills them instead.
+                await self._stop_launch_handles(session_id, None, (relay, *started))
                 raise
             except Exception as exc:
-                with contextlib.suppress(Exception):
-                    await relay.stop()
+                await self._stop_launch_handles(session_id, None, (relay,))
                 if require_ready:
-                    for prior in started:
-                        with contextlib.suppress(Exception):
-                            await prior.stop()
+                    await self._stop_launch_handles(session_id, None, tuple(started))
                     if isinstance(exc, CredentialRelayReadinessError):
                         raise
                     raise CredentialRelayReadinessError(
@@ -741,34 +767,41 @@ class _SessionHostConnectionMixin(
     async def _stop_relays(self, session_id: str) -> None:
         """Stop and forget a session's credential-relay supervisors."""
         self = cast("SessionManager", self)
-        relays = self._relays.pop(session_id, [])
-        for relay in relays:
-            with contextlib.suppress(Exception):
-                await relay.stop()
+        await self._stop_launch_handles(session_id, None, tuple(self._relays.get(session_id, ())))
 
     async def _drop_forward(self, session_id: str) -> None:
         """Cancel and forget a session's remote-boundary forwards (if any)."""
         self = cast("SessionManager", self)
-        await self._stop_relays(session_id)
-        fwd = self._forwards.pop(session_id, None)
-        if fwd is not None:
-            with contextlib.suppress(Exception):
-                await fwd.cancel()
+        await self._stop_launch_handles(
+            session_id, self._forwards.get(session_id), tuple(self._relays.get(session_id, ())),
+        )
         self._release_container_lock(session_id)
         self._release_unprotected_codespace_lock(session_id)
 
     async def _stop_launch_handles(
         self, session_id: str, fwd: Any, relays: tuple[Any, ...],
     ) -> None:
-        """Stop exactly these captured handles; forget a session entry only if still them."""
+        """Stop exactly these captured handles; forget a session entry only if still them.
+
+        Once detached nothing else owns them, so a cancellation during the
+        graceful stop kills them (:func:`finish_committed`) before it is
+        re-raised.
+        """
         self = cast("SessionManager", self)
         self._detach_launch_handles(session_id, fwd, relays)
-        for relay in relays:
-            with contextlib.suppress(Exception):
-                await relay.stop()
-        if fwd is not None:
-            with contextlib.suppress(Exception):
-                await fwd.cancel()
+
+        async def stop() -> None:
+            for relay in relays:
+                with contextlib.suppress(Exception):
+                    await relay.stop()
+            if fwd is not None:
+                with contextlib.suppress(Exception):
+                    await fwd.cancel()
+
+        await finish_committed(
+            stop, lambda: self._kill_launch_handles_sync(fwd, relays),
+            f"Session Host handle stop for {session_id}",
+        )
 
     def _detach_launch_handles(
         self, session_id: str, fwd: Any, relays: tuple[Any, ...],

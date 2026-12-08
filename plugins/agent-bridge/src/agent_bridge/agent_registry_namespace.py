@@ -25,6 +25,7 @@ from .transport import PluginRef, SpawnTarget
 from .reader_admission import ReaderAdmission
 from .reader_command import OwnedReaderCommand
 from .reader_observation import ReaderCpuObservation
+from .ssh_command_guard import refuse_unless_codespace
 
 log = logging.getLogger("agent-bridge")
 
@@ -622,6 +623,7 @@ class CliNamespaceResolver(NamespaceResolver):
                             f"{self._binstub} namespace-resolve returned an "
                             "invalid spawn_command"
                         )
+                    refuse_unless_codespace(spawn_command, spec.get("codespace"), agent=name)
                     self.invalidate_list_cache()
                     return SpawnTarget(
                         type=target_type,

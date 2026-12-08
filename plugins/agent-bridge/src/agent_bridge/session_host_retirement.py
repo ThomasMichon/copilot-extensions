@@ -243,7 +243,7 @@ class _RemoteRetirementMixin:
                 if not self._retirement_book().pending(rec):
                     return  # finished by the operation that held the lock
                 try:
-                    admitted = self._admit_far_side_stop(rec)
+                    admitted = await self._admit_far_side_stop(rec)
                 except LaunchFencePendingError as exc:
                     log.warning(
                         "Remote Session Host stop for %s cannot read its launch "
@@ -268,11 +268,17 @@ class _RemoteRetirementMixin:
                     # since may hold them now.
                     done = True
                     return
+                def retired() -> None:
+                    # Settled with the commit, so a cancellation re-raised
+                    # after it leaves no stale retry obligation.
+                    nonlocal done
+                    self._release_launch_targets(sid)
+                    done = True
+
                 try:
                     # ``False``: another launch is indexed and keeps its targets.
-                    self._retire_index_launch(
-                        rec, apply=lambda: self._release_launch_targets(sid),
-                        confirmed_stop=True,
+                    await self._retire_index_launch_off_loop(
+                        rec, apply=retired, confirmed_stop=True,
                     )
                     done = True
                 except LaunchFencePendingError as exc:
@@ -291,7 +297,7 @@ class _RemoteRetirementMixin:
                     "an explicit end", sid, abandoned,
                 )
 
-    def _admit_far_side_stop(self, rec: Any) -> bool:
+    async def _admit_far_side_stop(self, rec: Any) -> bool:
         """Admit a stop of ``rec``'s far-side launch; ``False`` when re-adopted.
 
         The one admission for the heartbeat attempt and a resume finishing
@@ -303,13 +309,13 @@ class _RemoteRetirementMixin:
         retiring row keeps its venue (``reserve_retiring_target``) and this
         daemon's forward and relays for ``rec``'s launch are torn down
         (:meth:`_stop_retiring_handles`), both against that same read with no
-        await since. An unreadable index raises
-        :class:`LaunchFencePendingError`.
+        await since; the read itself runs off the event loop. An unreadable
+        index raises :class:`LaunchFencePendingError`.
         """
         self = cast("SessionManager", self)
         from .session_host_recovery_outcomes import reserve_retiring_target
 
-        current = self._admitted_record(rec.session_id)
+        current = await self._admitted_record_off_loop(rec.session_id)
         if current is not None and _readopted(current, rec):
             return False
         reserve_retiring_target(self, current)
@@ -365,7 +371,7 @@ class _RemoteRetirementMixin:
         """
         self = cast("SessionManager", self)
         try:
-            if not self._admit_far_side_stop(rec):
+            if not await self._admit_far_side_stop(rec):
                 log.warning(
                     "Remote Session Host for %s was adopted again by another "
                     "writer; leaving the resume pending", rec.session_id,
@@ -373,9 +379,14 @@ class _RemoteRetirementMixin:
                 return False
             if not await self._remote_reap_far_side(rec, getattr(rec, "endpoint", None) or {}):
                 return False
-            retired = self._retire_index_launch(
-                rec, apply=lambda: self._release_launch_targets(rec.session_id),
-                confirmed_stop=True,
+            def settle() -> None:
+                # With the commit, so a cancellation re-raised after it leaves
+                # no stale retry obligation.
+                self._release_launch_targets(rec.session_id)
+                self._retirement_book().forget(rec)
+
+            retired = await self._retire_index_launch_off_loop(
+                rec, apply=settle, confirmed_stop=True,
             )
         except Exception as exc:  # LaunchFencePendingError included
             log.warning("Remote Session Host retirement for %s did not complete (%s)",
@@ -387,7 +398,6 @@ class _RemoteRetirementMixin:
                 "indexed meanwhile; leaving the resume pending", rec.session_id,
             )
             return False
-        self._retirement_book().forget(rec)
         return True
 
     async def retry_remote_retirements(self) -> int:
