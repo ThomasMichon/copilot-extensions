@@ -2,8 +2,7 @@
 ``test_self_update.py``'s scheduling-engine coverage (manifest validation,
 resource selection, locking, register/reconcile/status, CLI, and the Linux
 systemd --user path), scoped to fleet-update's single ``sweep`` tier and its
-much simpler business logic (one subprocess call to ``worktree-manager
-update`` instead of self-update's dtssh/repo-sweep steps).
+compatible Manager dispatch instead of self-update's dtssh/repo-sweep steps.
 """
 
 from __future__ import annotations
@@ -13,8 +12,8 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Callable, NoReturn
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, NoReturn, cast
 
 import pytest
 
@@ -504,7 +503,7 @@ def test_task_action_arguments_preserves_windows_and_routes_linux_through_fleet(
     monkeypatch: pytest.MonkeyPatch, platform: str,
 ) -> None:
     monkeypatch.setattr(sys, "platform", platform)
-    home = Path(r"C:\Users\operator" if platform == "win32" else "/home/operator")
+    home = Path(r"C:\Users\operator") if platform == "win32" else cast(Path, PurePosixPath("/home/operator"))
     args = fleet_update_tasks.task_action_arguments("sweep", home=home)
     if platform == "win32":
         assert args.startswith("--headless cmd.exe /c ")
