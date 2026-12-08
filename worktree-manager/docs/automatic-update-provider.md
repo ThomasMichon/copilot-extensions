@@ -17,7 +17,8 @@ separate integration work.
 | Module | Responsibility |
 |---|---|
 | `automatic_updates_policy` | Installation-local consent, strict version-1 policy validation and serialized owner transitions. Missing policy means disabled; malformed policy is an error. |
-| `automatic_updates_legacy` | Consume installed Machines inventory/support and selected Engine capabilities before enrollment; the older native fallback remains separately unqualified. Incomplete or unavailable evidence refuses handover. |
+| `automatic_updates_legacy` | Consume installed Machines inventory/support and selected Engine capabilities before enrollment; use the bounded absence-only fallback when that optional peer is genuinely absent. Incomplete or unavailable evidence refuses handover. |
+| `automatic_updates_absence` | Same-generation, caller-contained Linux absence observation; never load, stop, reload or remove scheduler units. Unqualified platforms refuse. |
 | `automatic_updates_cli` | Callable enrollment/admission adapter for later dispatcher integration. Previews and ownership reads do not write state; mutations require explicit apply intent. |
 | `automatic_updates_observation_cli` | Public, strict read-only capability and policy projection; does not dispatch the enrollment adapter. |
 | `automatic_updates_startup` | Standard-library bootstrap that selects a completed installed Manager slot without importing its mutable source checkout. |
@@ -129,11 +130,60 @@ path rather than becoming an unconditional dependency. Disable and selecting
 an external owner do not require a Manager Engine; they retain their existing
 legacy handover checks.
 
-The older native inventory fallback still needs separate non-loading/permission-
-aware qualification. This support-consumption change does not qualify that
-fallback, expose enrollment/startup verbs, register schedules, start workers or
-establish installed/native acceptance. Public read-only observation and manual
-update admission remain unchanged.
+The source-delivered optional-peer fallback below is an absence-only baseline,
+not native/installed acceptance or retirement admission. Public enrollment and
+startup verbs remain unexposed. Public read-only observation and manual update
+admission remain unchanged.
+
+## Optional Machines absence
+
+An installed Machines provider remains preferred. An unavailable runtime with
+existing installation markers is not optional absence, including dangling
+markers. Inaccessible metadata and orphaned sweep locks require verification
+rather than falling through to a scheduler probe.
+
+When Machines is genuinely absent, Linux uses one bounded, read-only observation
+child from the executing Manager generation. It uses the retained runtime
+launcher for an installed application/legacy slot, or the isolated interpreter
+module path outside a slot, and verifies the returned module origin. It does
+not consult a newer payload, invoke an ambient command or provision a runtime.
+Missing or mismatched helper code refuses observation, never retries the old
+`systemctl show` path. That command can load a unit and is no longer used.
+
+The child addresses `/run/user/<uid>/bus` explicitly, authenticates normally,
+and sends only non-activating D-Bus reads to the selected account's manager.
+It binds the manager owner/account and `UnitPath`, asks `GetUnit` for the
+fleet and self sweep service/timer names, and rechecks the owner/search path.
+Only explicit `NoSuchUnit` replies establish unloaded-name absence. Every
+loaded unit blocks this fallback, even if it might be inactive: the fallback
+does not infer inactivity, cached-definition ownership or permission to retire
+it. Permission, transport and malformed responses remain unknown.
+
+Filesystem inspection includes the manager's actual search roots, normal
+home configuration and a declared XDG configuration root. Stored units,
+drop-ins, relevant aliases and activation entries block handover. Directory
+changes, dangling configuration ancestors and unreadable locations refuse
+instead of becoming absence. Scanning is limited to the unit directories and
+one level of activation directories, with an aggregate 16,384-entry budget;
+it is not a recursive home/filesystem walk.
+
+The existing D-Bus library can block in its constructor before async connection
+setup, and filesystem reads can block too. Therefore async timeouts alone are
+not the outer lifetime bound. The existing caller-owned process primitive
+contains the whole observation with a ten-second budget, response/cleanup
+reserves and 64 KiB stdout/stderr limits. Inside that boundary, manager reads
+share a five-second observation budget and connection cleanup is verified.
+There is no helper daemon, schedule, updater, retry loop or new lifetime owner.
+Unconfirmed process cleanup propagates its original owned exception/resources
+instead of returning absence or starting another observation. Disable retains
+its written user preference even when later legacy cleanup remains unconfirmed.
+
+Windows and other unqualified fallback platforms require qualified installed
+inventory; they do not issue a broad PowerShell task query or treat unavailable
+observations as absence. This is a declared automatic-enrollment limitation,
+not a manual installation/update veto or a new unconditional Machines dependency
+on supported Linux absence paths. The original Windows lifecycle qualification,
+public enrollment/startup wiring and actual installed acceptance remain separate.
 
 ## Update receiver contract
 
@@ -268,6 +318,13 @@ providers through a real strict parser/process, unsupported metadata, wrong
 installation identity, selection changes and truthful pre-enrollment refusal.
 Enrollment tests retain transaction exclusion and prove support failures
 precede legacy inspection, policy publication and startup.
+`test_automatic_updates_absence.py` exercises the real D-Bus message types through
+a private fake bus, filesystem/alias/shadow evidence, changed manager identity,
+permission failures and strict helper parsing. It is Linux-only.
+`test_automatic_updates_absence_transport.py` covers same-generation launch,
+finite transport bounds, malformed/wrong-origin responses and retained cleanup.
+Its contained real Linux process control verifies that a blocking observer
+cannot outlive the caller's actual budget; it never contacts an account bus.
 Run it with the [repository test runner](../../docs/testing/the-turn-key-runner.md).
 It exercises actual policy files, lock contention, private liveness sockets and
 startup/handover control flow. Native service, registry and launcher effects use

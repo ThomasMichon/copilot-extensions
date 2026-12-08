@@ -198,6 +198,24 @@ def test_other_owner_choices_do_not_require_a_manager_engine(
     assert result["policy"]["owner"] == ("disabled" if action == "disable" else "external")
 
 
+def test_disable_preserves_its_policy_and_unsettled_absence_cleanup_custody(
+    enrollment: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    policy.configure(enrollment, owner="manager", provenance="user", project="example")
+    pending = OwnedCleanupError(None)
+
+    def observe() -> None:
+        raise pending
+
+    monkeypatch.setattr(legacy, "require_legacy_retired", observe)
+    with pytest.raises(OwnedCleanupError) as raised:
+        cli.main(["disable", "--root", str(enrollment), "--apply", "--json"])
+    assert raised.value is pending
+    assert policy.load_policy(enrollment).user_disabled is True
+
+
 def test_registration_block_is_not_hidden_by_an_existing_worker(
     enrollment: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

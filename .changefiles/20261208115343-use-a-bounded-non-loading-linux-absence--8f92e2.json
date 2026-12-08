@@ -1,0 +1,9 @@
+{
+  "comment": "Use a bounded non-loading Linux absence observer instead of unsafe legacy scheduler probes",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
