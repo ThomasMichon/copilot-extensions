@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from .connect import ConnectError, ConnectStage, ConnectTracker
 from .local_launch_arguments import append_local_launch_arguments as _append_local_launch_arguments
 from .posix_fd_state import POWERSHELL_SCRUB, scrub_posix_fd_state
 from .procgroup import safe_killpg, terminate_windows_tree
+from . import resolver_job
 from .relay_state import get_live_relay_port
 from .resolver_diagnostics import (
     can_retry_legacy_resolve,
@@ -197,7 +199,7 @@ async def _resolve_worktree(
     # inside the target repo, so without --project it fails "could not resolve a
     # project".
     base_args = list(prefix)
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.project and target.uses_worktree_owner:
         base_args += ["--project", target.project]
     base_args += ["resolve", "--json", "--no-resume"]
     if target.native_resume_id:
@@ -227,18 +229,38 @@ async def _resolve_worktree(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
-            creationflags=_creation_flags(),
+            creationflags=_creation_flags() | resolver_job.suspended_flag(),
+            # Own process group on POSIX so a cancelled resolve can kill the
+            # whole resolver tree (git included), not just the direct child.
+            start_new_session=sys.platform != "win32",
         )
+        try:
+            job = resolver_job.contain(p)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(asyncio.wait_for(p.wait(), 5))
+            raise
+        birth = resolver_job.birth(p)
         from .startup_progress import current, preparation_output
-        if current() is None:
-            out, err = await p.communicate()
-        else:
-            from agent_procutil.streaming import communicate_progress
-            out, err = await communicate_progress(
-                p, on_output=lambda name, chunk: preparation_output(
-                    chunk, parse_phase=name == "stderr",
-                ),
-            )
+        try:
+            if current() is None:
+                out, err = await p.communicate()
+            else:
+                from agent_procutil.streaming import communicate_progress
+                out, err = await communicate_progress(
+                    p, on_output=lambda name, chunk: preparation_output(
+                        chunk, parse_phase=name == "stderr",
+                    ),
+                )
+        except BaseException:
+            # A caller timeout cancels this await but not the child. Kill the
+            # resolver tree so a retry does not pile up behind a still-running
+            # (possibly hung) earlier resolver.
+            log.warning("Cleaning up unfinished worktree resolver pid=%s", p.pid)
+            await asyncio.shield(resolver_job.kill(p, birth, job))
+            raise
+        if job is not None:
+            resolver_job.release(job)
         if p.returncode is None:  # communicate() has always reaped the child
             raise RuntimeError("Worktree resolve exited without a status")
         return p.returncode, out, err
@@ -522,7 +544,7 @@ async def resolve_local_launch(
     env.update(target.env)
     record_path = None
 
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.uses_worktree_owner:
         # Stage 6: create/resume the worktree. Failures propagate (no retry).
         with tracker.stage(ConnectStage.WORKTREE, f"project={target.project}"):
             plan = await _resolve_worktree(target, env)
@@ -718,7 +740,7 @@ def _unguarded_remote_cmd(
     copilot = target.copilot_path or "copilot"
     breadcrumb = _breadcrumb_prelude(session_id)
 
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.project and target.uses_worktree_owner:
         # ``--json`` marks the launch as non-interactive: it forces the
         # binstub's ``resolve`` step to skip the TTY picker and resolve the
         # worktree deterministically (by ``--worktree-id`` or ``--new``).
@@ -976,8 +998,7 @@ async def prepare_ssh_launch(
     # The plan's ``worktree_id``/``work_dir`` override any configured cwd.
     plan_environment = {}
     if (
-        target.project
-        and (not target.explicit_cwd or target.native_resume_id)
+        target.uses_worktree_owner
         and (
             not target.worktree_id or not target.cwd
             or target.static_plugin_args is not None
@@ -1051,7 +1072,7 @@ async def prepare_ssh_launch(
 
         environment = {**target.env, **plan_environment}
         if target.copilot_path and (
-            not target.project or (target.explicit_cwd and not target.native_resume_id)
+            not target.uses_worktree_owner
         ):
             environment["COPILOT_PATH"] = target.copilot_path
         with tracker.stage(ConnectStage.TARGET_BINSTUB, "prepare receiver repository plugins"):

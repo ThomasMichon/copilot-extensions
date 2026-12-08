@@ -15,6 +15,7 @@ from repository_policy import AgentHostingError
 from agent_remote_driver.session_preferences import client_preferences
 from .retained_metadata_import import MetadataImport
 from .cold_outages import admitted_recovery, guarded_resume, recovery_admission
+from .launch_activity import tracked as _launch_tracked
 from .session_status import SessionStatus
 from .acquisition_worktree_writer import session_writer
 from .owned_workspace import (
@@ -149,6 +150,7 @@ class _SessionResumeMixin:
         self._sessions[session_id] = session
         return session
 
+    @_launch_tracked
     @session_writer
     async def resume_session(
         self,
