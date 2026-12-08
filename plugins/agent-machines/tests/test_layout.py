@@ -40,14 +40,26 @@ def test_doctor_reports_canonical_layout(tmp_path: Path) -> None:
     assert report.findings == []
 
 
-def test_doctor_reports_legacy_layout_with_migration_command(tmp_path: Path) -> None:
-    write_package(tmp_path, "defaults.yaml", base_package(gate=["*"]), legacy=True)
+def test_doctor_reports_retired_layout_as_error_with_migration_command(
+    tmp_path: Path,
+) -> None:
+    write_package(tmp_path, "defaults.yaml", base_package(gate=["*"]), retired=True)
+    report = inspect_repo_layout(tmp_path, "acme", "box-1")
+    assert not report.ok
+    assert report.status == "retired"
+    assert report.package_count == 0
+    assert report.findings[0].level == "error"
+    assert report.findings[0].code == "retired-layout"
+    assert "no longer read" in report.findings[0].message
+    assert "agent-machines migrate --repo acme" in report.findings[0].message
+
+
+def test_doctor_reports_empty_retired_layout_as_advisory(tmp_path: Path) -> None:
+    (tmp_path / ".github" / "machine-state").mkdir(parents=True)
     report = inspect_repo_layout(tmp_path, "acme", "box-1")
     assert report.ok
-    assert report.status == "legacy"
-    assert report.package_count == 1
-    assert report.findings[0].code == "legacy-layout"
-    assert "agent-machines migrate --repo acme" in report.findings[0].message
+    assert report.status == "retired"
+    assert report.findings[0].code == "empty-retired-layout"
 
 
 def test_doctor_reports_mixed_layout_as_error(tmp_path: Path) -> None:
@@ -56,7 +68,7 @@ def test_doctor_reports_mixed_layout_as_error(tmp_path: Path) -> None:
         tmp_path,
         "legacy.yaml",
         base_package(name="acme/legacy"),
-        legacy=True,
+        retired=True,
     )
     report = inspect_repo_layout(tmp_path, "acme", "box-1")
     assert not report.ok
@@ -82,7 +94,7 @@ def test_migrate_dry_run_preserves_legacy_files(tmp_path: Path) -> None:
         tmp_path,
         "defaults.yaml",
         base_package(gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     result = migrate_repo_layout(tmp_path, "acme")
     assert result.status == "would-migrate"
@@ -96,7 +108,7 @@ def test_migrate_apply_moves_yaml_and_readme_byte_for_byte(tmp_path: Path) -> No
         tmp_path,
         "defaults.yaml",
         base_package(gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     original = source.read_bytes()
     readme = source.parent / "README.md"
@@ -124,33 +136,22 @@ def test_migrate_refuses_unknown_legacy_entries(tmp_path: Path) -> None:
     assert not (tmp_path / ".copilot-extensions" / "agent-machines").exists()
 
 
-def test_doctor_keeps_nonmigratable_legacy_layout_advisory(tmp_path: Path) -> None:
+def test_doctor_reports_nonmigratable_retired_layout_as_error(tmp_path: Path) -> None:
     source = write_package(
         tmp_path,
         "defaults.yaml",
         base_package(gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     notes = source.parent / "notes"
     notes.mkdir()
     (notes / "detail.txt").write_text("keep", encoding="utf-8")
     report = inspect_repo_layout(tmp_path, "acme", "box-1")
-    assert report.ok
-    assert report.status == "legacy"
-    assert report.package_count == 1
-    assert report.findings[0].code == "legacy-not-migratable"
-
-
-def test_legacy_package_count_is_gate_filtered(tmp_path: Path) -> None:
-    write_package(
-        tmp_path,
-        "defaults.yaml",
-        base_package(gate=["other-box"]),
-        legacy=True,
-    )
-    report = inspect_repo_layout(tmp_path, "acme", "box-1")
-    assert report.status == "legacy"
+    assert not report.ok
+    assert report.status == "retired"
     assert report.package_count == 0
+    assert report.findings[0].code == "retired-layout"
+    assert "manually" in report.findings[0].message
 
 
 def test_migrate_refuses_duplicate_legacy_package_names(tmp_path: Path) -> None:
@@ -158,13 +159,13 @@ def test_migrate_refuses_duplicate_legacy_package_names(tmp_path: Path) -> None:
         tmp_path,
         "one.yaml",
         base_package(name="acme/duplicate", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     write_package(
         tmp_path,
         "two.yaml",
         base_package(name="acme/duplicate", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     with pytest.raises(ManifestError, match="canonical packages require unique names"):
         migrate_repo_layout(tmp_path, "acme")
@@ -176,7 +177,7 @@ def test_migrate_refuses_mixed_layout(tmp_path: Path) -> None:
         tmp_path,
         "legacy.yaml",
         base_package(name="acme/legacy"),
-        legacy=True,
+        retired=True,
     )
     with pytest.raises(ManifestError, match="refusing mixed-layout migration"):
         migrate_repo_layout(tmp_path, "acme")
@@ -189,13 +190,13 @@ def test_migrate_rolls_back_partial_move_and_created_dirs(
         tmp_path,
         "one.yaml",
         base_package(name="acme/one", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     second = write_package(
         tmp_path,
         "two.yaml",
         base_package(name="acme/two", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     original_replace = Path.replace
 
@@ -218,7 +219,7 @@ def test_migrate_rolls_back_when_legacy_directory_removal_fails(
         tmp_path,
         "one.yaml",
         base_package(name="acme/one", gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     legacy = source.parent
     original_rmdir = Path.rmdir
@@ -258,7 +259,7 @@ def test_migrate_second_apply_is_idempotent(tmp_path: Path) -> None:
         tmp_path,
         "defaults.yaml",
         base_package(gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     first = migrate_repo_layout(tmp_path, "acme", apply=True)
     second = migrate_repo_layout(tmp_path, "acme", apply=True)
@@ -508,7 +509,7 @@ def test_unavailable_bound_supplemental_repo_is_error(tmp_path: Path) -> None:
 
 
 def test_doctor_cli_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    write_package(tmp_path, "defaults.yaml", base_package(gate=["*"]), legacy=True)
+    write_package(tmp_path, "defaults.yaml", base_package(gate=["*"]), retired=True)
     rc = cli.main([
         "doctor",
         "--machine",
@@ -518,9 +519,9 @@ def test_doctor_cli_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
         "--json",
     ])
     payload = json.loads(capsys.readouterr().out)
-    assert rc == 0
-    assert payload["ok"] is True
-    assert payload["repos"][0]["status"] == "legacy"
+    assert rc == 1
+    assert payload["ok"] is False
+    assert payload["repos"][0]["status"] == "retired"
 
 
 def test_doctor_cli_returns_one_for_malformed_layout(
@@ -590,7 +591,7 @@ def test_migrate_cli_is_dry_run_by_default(
         tmp_path,
         "defaults.yaml",
         base_package(gate=["*"]),
-        legacy=True,
+        retired=True,
     )
     rc = cli.main(["migrate", "--repo", str(tmp_path), "--json"])
     payload = json.loads(capsys.readouterr().out)

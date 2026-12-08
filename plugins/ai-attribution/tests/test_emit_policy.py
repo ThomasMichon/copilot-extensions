@@ -21,6 +21,8 @@ SETUP_SKILL = PLUGIN / "skills" / "ai-attribution-setup" / "SKILL.md"
 PROJECTION_DECLARATION = PLUGIN / "instruction-projections.json"
 PUBLICATION_SAFETY_RULE = PLUGIN / "rules" / "publication-safety.mdc"
 SESSION_GUIDANCE_RULE = PLUGIN / "rules" / "session-guidance.mdc"
+REPO_CONFIG = Path(".copilot-extensions") / "ai-attribution" / "config.conf"
+LEGACY_REPO_CONFIG = Path(".github") / "ai-attribution.conf"
 # The hook derives its emitted version from this plugin's own plugin.json at
 # runtime (falling back to a compiled-in literal only when unreadable); tests
 # that assert on normal hook output must derive the expected marker the same
@@ -589,7 +591,7 @@ def test_repo_additive_contribution_guide(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path / "repo")
     _write_guide(repo, "docs/CONTRIBUTING.md")
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         "contribution_guide=docs/CONTRIBUTING.md\n",
     )
     context = _context(_run(_native_hook(), repo, tmp_path / "home"))
@@ -600,7 +602,7 @@ def test_repo_additive_contribution_guide(tmp_path: Path) -> None:
 def test_forbidden_repo_keys_are_ignored(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path / "repo", "https://example.com/other/repo.git")
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         "disclosure=always\nowned_account=example.com/other\nunknown=something\n",
     )
     result = _run(_native_hook(), repo, tmp_path / "home")
@@ -616,7 +618,7 @@ def test_unknown_config_key_cannot_inject_terminal_controls(tmp_path: Path) -> N
     repo = _git_repo(tmp_path / "repo")
     hostile_key = "unknown\x1b[2J"
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         f"{hostile_key}=value\n",
     )
     hooks = _parity_hooks()
@@ -780,7 +782,7 @@ def test_symlinked_target_repo_config_is_rejected(tmp_path: Path) -> None:
     outside = tmp_path / "outside.conf"
     _write(outside, "contribution_guide=CONTRIBUTING.md\n")
     _write_guide(repo, "CONTRIBUTING.md")
-    config = repo / ".github" / "ai-attribution.conf"
+    config = repo / REPO_CONFIG
     config.parent.mkdir(parents=True)
     _symlink_or_skip(config, outside)
     hooks = _parity_hooks()
@@ -792,11 +794,14 @@ def test_symlinked_target_repo_config_is_rejected(tmp_path: Path) -> None:
 
 def test_symlinked_repo_config_directory_is_rejected(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path / "repo")
-    outside = tmp_path / "outside-github"
-    _write(outside / "ai-attribution.conf", "contribution_guide=CONTRIBUTING.md\n")
+    outside = tmp_path / "outside-config"
+    _write(
+        outside / "ai-attribution" / "config.conf",
+        "contribution_guide=CONTRIBUTING.md\n",
+    )
     _write_guide(repo, "CONTRIBUTING.md")
     _symlink_or_skip(
-        repo / ".github",
+        repo / ".copilot-extensions",
         outside,
         target_is_directory=True,
     )
@@ -807,6 +812,57 @@ def test_symlinked_repo_config_directory_is_rejected(tmp_path: Path) -> None:
         assert "could not safely read config" in result.stderr
     if len(results) == 2:
         assert results[1].stderr == results[0].stderr
+
+
+LEGACY_REPO_CONFIG_NOTICE = (
+    "[ai-attribution] deprecated .github/ai-attribution.conf; "
+    "move it to .copilot-extensions/ai-attribution/config.conf"
+)
+
+
+def test_repo_config_prefers_canonical_path_over_legacy(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path / "repo")
+    _write_guide(repo, "docs/CANONICAL.md")
+    _write_guide(repo, "docs/LEGACY.md")
+    _write(repo / REPO_CONFIG, "contribution_guide=docs/CANONICAL.md\n")
+    _write(repo / LEGACY_REPO_CONFIG, "contribution_guide=docs/LEGACY.md\n")
+    results = [_run(hook, repo, tmp_path / "home") for hook in _parity_hooks()]
+    for result in results:
+        context = _context(result)
+        assert "Target-repo contribution guide: `docs/CANONICAL.md`" in context
+        assert "docs/LEGACY.md" not in context
+        assert "deprecated" not in result.stderr
+    if len(results) == 2:
+        assert results[1].stdout == results[0].stdout
+
+
+def test_legacy_repo_config_is_read_with_deprecation_notice(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path / "repo")
+    _write_guide(repo, "docs/CONTRIBUTING.md")
+    _write(repo / LEGACY_REPO_CONFIG, "contribution_guide=docs/CONTRIBUTING.md\n")
+    results = [_run(hook, repo, tmp_path / "home") for hook in _parity_hooks()]
+    for result in results:
+        context = _context(result)
+        assert "Target-repo contribution guide: `docs/CONTRIBUTING.md`" in context
+        assert result.stderr.splitlines().count(LEGACY_REPO_CONFIG_NOTICE) == 1
+    if len(results) == 2:
+        assert results[1].stdout == results[0].stdout
+        assert results[1].stderr == results[0].stderr
+
+
+def test_rejected_canonical_repo_config_does_not_fall_back(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path / "repo")
+    outside = tmp_path / "outside.conf"
+    _write(outside, "contribution_guide=docs/OUTSIDE.md\n")
+    _write_guide(repo, "docs/LEGACY.md")
+    _write(repo / LEGACY_REPO_CONFIG, "contribution_guide=docs/LEGACY.md\n")
+    (repo / REPO_CONFIG).parent.mkdir(parents=True)
+    _symlink_or_skip(repo / REPO_CONFIG, outside)
+    for hook in _parity_hooks():
+        result = _run(hook, repo, tmp_path / "home")
+        assert "Target-repo contribution guide:" not in _context(result)
+        assert "could not safely read config" in result.stderr
+        assert "deprecated" not in result.stderr
 
 
 def test_invalid_operator_accounts_are_ignored_without_glob_matching(
@@ -1262,7 +1318,7 @@ def test_internal_host_is_not_repo_delegable(tmp_path: Path) -> None:
     )
     home = tmp_path / "home"
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         "internal_host=github.com\n",
     )
     result = _run(_native_hook(), repo, home)
@@ -1353,7 +1409,7 @@ def test_invalid_contribution_guides_are_rejected_and_never_emitted(
 ) -> None:
     repo = _git_repo(tmp_path / "repo")
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         f"contribution_guide={hostile}\n",
     )
     result = _run(_native_hook(), repo, tmp_path / "home")
@@ -1367,7 +1423,7 @@ def test_invalid_contribution_guides_are_rejected_and_never_emitted(
 def test_missing_contribution_guide_is_rejected(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path / "repo")
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         "contribution_guide=docs/MISSING.md\n",
     )
     result = _run(_native_hook(), repo, tmp_path / "home")
@@ -1385,7 +1441,7 @@ def test_contribution_guide_symlink_escape_is_rejected(tmp_path: Path) -> None:
         target_is_directory=True,
     )
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         "contribution_guide=linked/guide.md\n",
     )
     hooks = _parity_hooks()
@@ -1401,7 +1457,7 @@ def test_exact_json_output_and_kernel_size(tmp_path: Path) -> None:
     for guide in guides:
         _write_guide(repo, guide)
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         "".join(f"contribution_guide={guide}\n" for guide in guides),
     )
     result = _run(_native_hook(), repo, tmp_path / "home")
@@ -1604,7 +1660,7 @@ def test_bash_powershell_parity_or_static_semantics(tmp_path: Path) -> None:
     )
     _write_guide(repo, "CONTRIBUTING.md")
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         "contribution_guide=CONTRIBUTING.md\n",
     )
     native = _run(_native_hook(), repo, home)
@@ -1645,7 +1701,7 @@ def test_malicious_input_rejection_has_live_shell_parity(tmp_path: Path) -> None
     )
     hostile = "$(touch executed); `touch executed`; & touch executed"
     _write(
-        repo / ".github" / "ai-attribution.conf",
+        repo / REPO_CONFIG,
         f"contribution_guide={hostile}\n",
     )
     extra = {"COPILOT_CUSTOM_INSTRUCTIONS_DIRS": str(inside)}

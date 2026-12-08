@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
-import tomllib
 
 from agent_mcp import _FALLBACK_VERSION
 from agent_mcp.config import (
@@ -17,8 +19,13 @@ from agent_mcp.config import (
 )
 
 
-def _http_doc(**over):
-    doc = {
+# Imported by name like the repository's strictly typed TOML readers: the checker
+# targets Python 3.10, where `tomllib` is not part of the standard library.
+tomllib = importlib.import_module("tomllib")
+
+
+def _http_doc(**over: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
         "server": {"type": "http", "url": "https://mcp.example/org"},
         "auth": {"kind": "entra", "resource": "res-id"},
         "timeout": 15,
@@ -28,13 +35,13 @@ def _http_doc(**over):
     return doc
 
 
-def test_source_fallback_version_matches_pyproject():
+def test_source_fallback_version_matches_pyproject() -> None:
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
     assert _FALLBACK_VERSION == project["version"]
 
 
-def test_parse_http_entra_ok():
+def test_parse_http_entra_ok() -> None:
     cfg = parse_config(_http_doc(), name="ado")
     assert cfg.server.type == "http"
     assert cfg.server.url == "https://mcp.example/org"
@@ -45,7 +52,7 @@ def test_parse_http_entra_ok():
     assert cfg.name == "ado"
 
 
-def test_stdio_command_string_and_args_merge():
+def test_stdio_command_string_and_args_merge() -> None:
     doc = {
         "server": {"type": "stdio", "command": "npx", "args": ["-y", "@scope/mcp"]},
         "auth": {"kind": "env", "source_env": "TOK", "target_env": "API_KEY"},
@@ -55,24 +62,24 @@ def test_stdio_command_string_and_args_merge():
     assert cfg.auth.resolve_inject("stdio") == "env"
 
 
-def test_missing_server_rejected():
+def test_missing_server_rejected() -> None:
     with pytest.raises(ConfigError):
         parse_config({"auth": {"kind": "none"}})
 
 
-def test_http_requires_url():
+def test_http_requires_url() -> None:
     with pytest.raises(ConfigError) as exc:
         parse_config({"server": {"type": "http"}})
     assert "server.url" in str(exc.value)
 
 
-def test_stdio_requires_command():
+def test_stdio_requires_command() -> None:
     with pytest.raises(ConfigError) as exc:
         parse_config({"server": {"type": "stdio"}})
     assert "server.command" in str(exc.value)
 
 
-def test_stdio_npm_declaration():
+def test_stdio_npm_declaration() -> None:
     cfg = parse_config({
         "server": {"type": "stdio", "npm": "gitea-mcp"},
         "auth": {"kind": "none"},
@@ -83,7 +90,7 @@ def test_stdio_npm_declaration():
     assert cfg.server.launch_desc == "npm:gitea-mcp"
 
 
-def test_stdio_npm_with_args():
+def test_stdio_npm_with_args() -> None:
     cfg = parse_config({
         "server": {"type": "stdio", "npm": "some-mcp", "args": ["--port", "0"]},
     })
@@ -92,7 +99,7 @@ def test_stdio_npm_with_args():
     assert cfg.server.command == []
 
 
-def test_stdio_command_wins_over_npm():
+def test_stdio_command_wins_over_npm() -> None:
     # An explicit command takes precedence; args fold into it and npm is ignored.
     cfg = parse_config({
         "server": {"type": "stdio", "command": "npx",
@@ -102,28 +109,28 @@ def test_stdio_command_wins_over_npm():
     assert cfg.server.npm is None
 
 
-def test_stdio_accepts_npm_without_command():
+def test_stdio_accepts_npm_without_command() -> None:
     # Validation is satisfied by npm alone (no ConfigError).
     cfg = parse_config({"server": {"type": "stdio", "npm": "gitea-mcp"}})
     assert cfg.server.npm == "gitea-mcp"
 
 
-def test_entra_requires_resource_or_scope():
+def test_entra_requires_resource_or_scope() -> None:
     with pytest.raises(ConfigError):
         parse_config({"server": {"type": "http", "url": "u"}, "auth": {"kind": "entra"}})
 
 
-def test_allow_and_deny_mutually_exclusive():
+def test_allow_and_deny_mutually_exclusive() -> None:
     with pytest.raises(ConfigError):
         parse_config(_http_doc(tools={"allow": ["a*"], "deny": ["b*"]}))
 
 
-def test_unknown_auth_kind_rejected():
+def test_unknown_auth_kind_rejected() -> None:
     with pytest.raises(ConfigError):
         parse_config(_http_doc(auth={"kind": "magic"}))
 
 
-def test_command_parses_request_and_args():
+def test_command_parses_request_and_args() -> None:
     doc = {
         "server": {"type": "stdio", "command": "npx"},
         "auth": {
@@ -143,21 +150,21 @@ def test_command_parses_request_and_args():
     assert cfg.auth.field_name == "password"
 
 
-def test_command_requires_command():
+def test_command_requires_command() -> None:
     with pytest.raises(ConfigError) as exc:
         parse_config({"server": {"type": "stdio", "command": "npx"},
                       "auth": {"kind": "command"}})
     assert "command" in str(exc.value)
 
 
-def test_command_invalid_parse_rejected():
+def test_command_invalid_parse_rejected() -> None:
     with pytest.raises(ConfigError) as exc:
         parse_config({"server": {"type": "stdio", "command": "npx"},
                       "auth": {"kind": "command", "command": "vault", "parse": "xml"}})
     assert "auth.parse" in str(exc.value)
 
 
-def test_auth_list_parses_to_extra_auths():
+def test_auth_list_parses_to_extra_auths() -> None:
     doc = {
         "server": {"type": "stdio", "command": "npx"},
         "auth": [
@@ -173,7 +180,7 @@ def test_auth_list_parses_to_extra_auths():
     assert [a.target_env for a in cfg.auths] == ["PW", "KEY"]
 
 
-def test_auth_list_requires_target_env():
+def test_auth_list_requires_target_env() -> None:
     doc = {
         "server": {"type": "stdio", "command": "npx"},
         "auth": [
@@ -188,7 +195,7 @@ def test_auth_list_requires_target_env():
     assert "target_env" in str(exc.value)
 
 
-def test_auth_list_rejects_duplicate_target_env():
+def test_auth_list_rejects_duplicate_target_env() -> None:
     doc = {
         "server": {"type": "stdio", "command": "npx"},
         "auth": [
@@ -203,20 +210,20 @@ def test_auth_list_rejects_duplicate_target_env():
     assert "duplicate target_env" in str(exc.value)
 
 
-def test_empty_auth_list_is_none():
+def test_empty_auth_list_is_none() -> None:
     cfg = parse_config({"server": {"type": "stdio", "command": "npx"}, "auth": []})
     assert len(cfg.auths) == 1
     assert cfg.auth.kind == "none"
 
 
-def test_inject_mismatch_rejected_on_http():
+def test_inject_mismatch_rejected_on_http() -> None:
     with pytest.raises(ConfigError) as exc:
         parse_config({"server": {"type": "http", "url": "u"},
                       "auth": {"kind": "env", "value": "x", "inject": "env"}})
     assert "not supported" in str(exc.value)
 
 
-def test_multi_auth_rejected_on_http():
+def test_multi_auth_rejected_on_http() -> None:
     with pytest.raises(ConfigError) as exc:
         parse_config({
             "server": {"type": "http", "url": "u"},
@@ -228,18 +235,72 @@ def test_multi_auth_rejected_on_http():
     assert "stdio" in str(exc.value)
 
 
-def test_resolve_explicit_path(tmp_path):
+def test_resolve_explicit_path(tmp_path: Path) -> None:
     p = tmp_path / "x.yaml"
     p.write_text("server: {type: http, url: u}\n", encoding="utf-8")
     assert resolve_config_path(str(p)) == p
 
 
-def test_resolve_named_missing():
+CANONICAL_BRIDGE = Path(".copilot-extensions") / "agent-mcp" / "agents" / "svc.mcp.yaml"
+LEGACY_BRIDGE = Path(".github") / "agents" / "svc.mcp.yaml"
+
+
+def _write_bridge(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_http_doc()), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def notices(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("agent_mcp.repository_bridges._REPORTED_NOTICES", set())
+
+
+@pytest.mark.parametrize("named", [CANONICAL_BRIDGE, LEGACY_BRIDGE])
+def test_repository_bridge_prefers_canonical_location(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], notices: None, named: Path,
+) -> None:
+    canonical = _write_bridge(tmp_path / CANONICAL_BRIDGE)
+    _write_bridge(tmp_path / LEGACY_BRIDGE)
+
+    assert resolve_config_path(named.as_posix(), repository_root=tmp_path) == canonical
+    expected = (
+        "[agent-mcp] deprecated --config .github/agents/svc.mcp.yaml; "
+        "using .copilot-extensions/agent-mcp/agents/svc.mcp.yaml\n"
+        if named == LEGACY_BRIDGE else ""
+    )
+    assert capsys.readouterr() == ("", expected)
+
+
+@pytest.mark.parametrize("named", [CANONICAL_BRIDGE, LEGACY_BRIDGE])
+def test_repository_bridge_falls_back_to_legacy_location_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], notices: None, named: Path,
+) -> None:
+    legacy = _write_bridge(tmp_path / LEGACY_BRIDGE)
+
+    assert resolve_config_path(named.as_posix(), repository_root=tmp_path) == legacy
+    assert resolve_config_path(str(tmp_path / named)) == legacy
+    assert capsys.readouterr() == ("", (
+        "[agent-mcp] deprecated .github/agents/svc.mcp.yaml; "
+        "move it to .copilot-extensions/agent-mcp/agents/svc.mcp.yaml\n"
+    ))
+    assert load_config(str(tmp_path / named)).server.url == "https://mcp.example/org"
+
+
+def test_missing_repository_bridge_keeps_named_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], notices: None,
+) -> None:
+    named = tmp_path / CANONICAL_BRIDGE
+    assert resolve_config_path(str(named)) == named
+    assert capsys.readouterr() == ("", "")
+
+
+def test_resolve_named_missing() -> None:
     with pytest.raises(ConfigError):
         resolve_config_path("definitely-not-a-real-bridge-xyz")
 
 
-def test_load_named_from_home(tmp_path, monkeypatch):
+def test_load_named_from_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_mcp.config.BRIDGES_DIR", tmp_path)
     (tmp_path / "ado.json").write_text(json.dumps(_http_doc()), encoding="utf-8")
     cfg = load_config("ado")
@@ -247,7 +308,7 @@ def test_load_named_from_home(tmp_path, monkeypatch):
     assert cfg.server.url == "https://mcp.example/org"
 
 
-def test_bridges_dir_default_location():
+def test_bridges_dir_default_location() -> None:
     assert BRIDGES_DIR.name == "bridges"
 
 
@@ -257,7 +318,10 @@ def test_bridges_dir_default_location():
 # no user-space copy under ~/.agent-mcp/bridges is needed.
 
 
-def _make_plugin_bridge(root, marketplace, plugin, filename, doc=None):
+def _make_plugin_bridge(
+    root: Path, marketplace: str, plugin: str, filename: str,
+    doc: dict[str, Any] | None = None,
+) -> Path:
     d = root / marketplace / plugin / "agents"
     d.mkdir(parents=True, exist_ok=True)
     p = d / filename
@@ -265,7 +329,7 @@ def _make_plugin_bridge(root, marketplace, plugin, filename, doc=None):
     return p
 
 
-def test_resolve_plugin_bridge(tmp_path, monkeypatch):
+def test_resolve_plugin_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_MCP_PLUGIN_ROOTS", str(tmp_path))
     p = _make_plugin_bridge(tmp_path, "example-marketplace", "ado-data", "ado.mcp.yaml")
     # File uses the ``.mcp`` infix; the bridge name is the bare ``ado``.
@@ -274,15 +338,15 @@ def test_resolve_plugin_bridge(tmp_path, monkeypatch):
     assert cfg.server.url == "https://mcp.example/org"
 
 
-def test_resolve_plugin_bridge_no_infix(tmp_path, monkeypatch):
+def test_resolve_plugin_bridge_no_infix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_MCP_PLUGIN_ROOTS", str(tmp_path))
     p = _make_plugin_bridge(tmp_path, "mkt", "plug", "vei.yaml")
     assert resolve_config_path("vei") == p
 
 
 def test_selected_marketplace_root_scopes_duplicate_plugin_bridges(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     market_a = tmp_path / "market-a"
     market_b = tmp_path / "market-b"
     expected = _make_plugin_bridge(market_a, ".", "plug-a", "demo.mcp.yaml")
@@ -293,8 +357,8 @@ def test_selected_marketplace_root_scopes_duplicate_plugin_bridges(
 
 
 def test_selected_marketplace_root_trims_surrounding_whitespace(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     market = tmp_path / "market-a"
     expected = _make_plugin_bridge(market, ".", "plug-a", "demo.mcp.yaml")
     monkeypatch.setenv("AGENT_MCP_MARKETPLACE_ROOT", f"  {market}  ")
@@ -303,8 +367,8 @@ def test_selected_marketplace_root_trims_surrounding_whitespace(
 
 
 def test_selected_marketplace_root_does_not_fall_back_to_global_scan(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     market_a = tmp_path / "market-a"
     market_b = tmp_path / "market-b"
     _make_plugin_bridge(market_b, ".", "plug-b", "demo.mcp.yaml")
@@ -314,7 +378,7 @@ def test_selected_marketplace_root_does_not_fall_back_to_global_scan(
         resolve_config_path("demo")
 
 
-def test_user_bridge_wins_over_plugin(tmp_path, monkeypatch):
+def test_user_bridge_wins_over_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # User-space bridges/ takes precedence over a plugin-shipped one.
     bridges = tmp_path / "bridges"
     bridges.mkdir()
@@ -326,7 +390,7 @@ def test_user_bridge_wins_over_plugin(tmp_path, monkeypatch):
     assert resolve_config_path("ado") == bridges / "ado.json"
 
 
-def test_ambiguous_plugin_bridge_raises(tmp_path, monkeypatch):
+def test_ambiguous_plugin_bridge_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_MCP_PLUGIN_ROOTS", str(tmp_path))
     _make_plugin_bridge(tmp_path, "mkt-a", "plug-a", "dup.mcp.yaml")
     _make_plugin_bridge(tmp_path, "mkt-b", "plug-b", "dup.mcp.yaml")
@@ -336,7 +400,7 @@ def test_ambiguous_plugin_bridge_raises(tmp_path, monkeypatch):
 
 
 def test_live_directory_marketplace_wins_over_stale_installed_copy(
-        tmp_path, monkeypatch):
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace = tmp_path / "workspace"
     live = workspace / ".ai"
     current = _make_plugin_bridge(
@@ -365,7 +429,9 @@ def test_live_directory_marketplace_wins_over_stale_installed_copy(
     assert resolve_config_path("ado-review") == current
 
 
-def test_ambiguous_live_directory_marketplaces_raise(tmp_path, monkeypatch):
+def test_ambiguous_live_directory_marketplaces_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     workspace = tmp_path / "workspace"
     for marketplace in (".ai-a", ".ai-b"):
         _make_plugin_bridge(
@@ -387,7 +453,7 @@ def test_ambiguous_live_directory_marketplaces_raise(tmp_path, monkeypatch):
     assert "ambiguous" in str(exc.value).lower()
 
 
-def test_discover_plugin_bridges(tmp_path, monkeypatch):
+def test_discover_plugin_bridges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_mcp.config import discover_plugin_bridges
     monkeypatch.setenv("AGENT_MCP_PLUGIN_ROOTS", str(tmp_path))
     _make_plugin_bridge(tmp_path, "example-marketplace", "ado-data", "ado.mcp.yaml")
@@ -402,13 +468,13 @@ def test_discover_plugin_bridges(tmp_path, monkeypatch):
 # with a trailing ``.mcp`` stripped. Mappings merge; scalars/lists replace.
 
 
-def _write(path, mapping):
+def _write(path: Path, mapping: dict[str, Any]) -> None:
     import json as _json
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(_json.dumps(mapping), encoding="utf-8")
 
 
-def test_overlay_replaces_url(tmp_path, monkeypatch):
+def test_overlay_replaces_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_mcp.config.OVERRIDES_DIR", tmp_path / "overrides")
     cfg_path = tmp_path / "vei.mcp.yaml"
     _write(cfg_path, {"server": {"type": "http", "url": "https://gateway/vei/mcp/"}})
@@ -420,7 +486,7 @@ def test_overlay_replaces_url(tmp_path, monkeypatch):
     assert cfg.server.type == "http"
 
 
-def test_overlay_absent_is_noop(tmp_path, monkeypatch):
+def test_overlay_absent_is_noop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_mcp.config.OVERRIDES_DIR", tmp_path / "overrides")
     cfg_path = tmp_path / "vei.mcp.yaml"
     _write(cfg_path, {"server": {"type": "http", "url": "https://gateway/vei/mcp/"}})
@@ -428,7 +494,7 @@ def test_overlay_absent_is_noop(tmp_path, monkeypatch):
     assert cfg.server.url == "https://gateway/vei/mcp/"
 
 
-def test_overlay_keyed_by_explicit_id(tmp_path, monkeypatch):
+def test_overlay_keyed_by_explicit_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_mcp.config.OVERRIDES_DIR", tmp_path / "overrides")
     cfg_path = tmp_path / "anything.yaml"
     _write(cfg_path, {"id": "vei", "server": {"type": "http", "url": "https://g/mcp/"}})
@@ -437,7 +503,7 @@ def test_overlay_keyed_by_explicit_id(tmp_path, monkeypatch):
     assert cfg.server.url == "http://local/mcp/"
 
 
-def test_overlay_stem_strips_dot_mcp(tmp_path, monkeypatch):
+def test_overlay_stem_strips_dot_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # ``vei.mcp.yaml`` keys on ``vei`` (the ``.mcp`` infix is stripped).
     monkeypatch.setattr("agent_mcp.config.OVERRIDES_DIR", tmp_path / "overrides")
     cfg_path = tmp_path / "vei.mcp.yaml"
@@ -447,7 +513,7 @@ def test_overlay_stem_strips_dot_mcp(tmp_path, monkeypatch):
     assert cfg.server.url == "http://local/mcp/"
 
 
-def test_overlay_overrides_auth_field(tmp_path, monkeypatch):
+def test_overlay_overrides_auth_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_mcp.config.OVERRIDES_DIR", tmp_path / "overrides")
     cfg_path = tmp_path / "svc.mcp.yaml"
     _write(cfg_path, {
@@ -464,7 +530,7 @@ def test_overlay_overrides_auth_field(tmp_path, monkeypatch):
     assert cfg.auth.normalized_kind == "none"
 
 
-def test_overlay_replaces_list_wholesale(tmp_path, monkeypatch):
+def test_overlay_replaces_list_wholesale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_mcp.config.OVERRIDES_DIR", tmp_path / "overrides")
     cfg_path = tmp_path / "svc.mcp.yaml"
     _write(cfg_path, {
@@ -476,8 +542,8 @@ def test_overlay_replaces_list_wholesale(tmp_path, monkeypatch):
     assert cfg.tools.allow == ["vei_*"]  # replaced, not concatenated
 
 
-def test_deep_merge_semantics():
-    from agent_mcp.config import _deep_merge
+def test_deep_merge_semantics() -> None:
+    from agent_mcp.config_routing import _deep_merge
     base = {"a": {"b": 1, "c": 2}, "list": [1, 2], "scalar": "x"}
     overlay = {"a": {"c": 3, "d": 4}, "list": [9], "scalar": "y"}
     assert _deep_merge(base, overlay) == {
@@ -489,14 +555,14 @@ def test_deep_merge_semantics():
 
 # --- ${config_dir} command expansion ---------------------------------------
 
-def _write_cfg_file(path, doc):
+def _write_cfg_file(path: Path, doc: dict[str, Any]) -> Path:
     import yaml
 
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")
     return path
 
 
-def test_config_dir_expands_in_auth_command(tmp_path):
+def test_config_dir_expands_in_auth_command(tmp_path: Path) -> None:
     doc = {
         "server": {"type": "http", "url": "https://mcp.example/o"},
         "auth": {"kind": "command",
@@ -507,7 +573,7 @@ def test_config_dir_expands_in_auth_command(tmp_path):
     assert cfg.auth.command == ["python", f"{tmp_path}/mint.py", "--r", "R"]
 
 
-def test_config_dir_expands_in_server_command(tmp_path):
+def test_config_dir_expands_in_server_command(tmp_path: Path) -> None:
     doc = {
         "server": {"type": "stdio",
                    "command": ["python", "${config_dir}/server.py"]},
@@ -517,7 +583,7 @@ def test_config_dir_expands_in_server_command(tmp_path):
     assert cfg.server.command == ["python", f"{tmp_path}/server.py"]
 
 
-def test_config_dir_left_intact_without_source_path():
+def test_config_dir_left_intact_without_source_path() -> None:
     # parse_config on a bare dict has no directory -> token is preserved verbatim.
     doc = {
         "server": {"type": "http", "url": "https://mcp.example/o"},
@@ -529,7 +595,9 @@ def test_config_dir_left_intact_without_source_path():
 
 # --- ${python} interpreter expansion ---------------------------------------
 
-def test_python_token_expands_to_resolved_interpreter(tmp_path, monkeypatch):
+def test_python_token_expands_to_resolved_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_mcp.config as cfgmod
 
     monkeypatch.setattr(cfgmod, "_resolve_python", lambda: "/opt/py/python3")
@@ -543,7 +611,7 @@ def test_python_token_expands_to_resolved_interpreter(tmp_path, monkeypatch):
     assert cfg.auth.command == ["/opt/py/python3", f"{tmp_path}/mint.py"]
 
 
-def test_python_token_expands_without_source_path(monkeypatch):
+def test_python_token_expands_without_source_path(monkeypatch: pytest.MonkeyPatch) -> None:
     # ${python} is path-independent, so it resolves even for a bare-dict parse
     # (where ${config_dir} is intentionally left intact).
     import agent_mcp.config as cfgmod
@@ -558,9 +626,9 @@ def test_python_token_expands_without_source_path(monkeypatch):
     assert cfg.server.command == ["/opt/py/python3", "${config_dir}/server.py"]
 
 
-def test_python_token_ignores_hostile_path(tmp_path, monkeypatch):
-    import agent_mcp.config as cfgmod
-
+def test_python_token_ignores_hostile_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     hostile = tmp_path / "hostile"
     hostile.mkdir()
     fake_python = hostile / ("python.exe" if os.name == "nt" else "python3")
@@ -570,7 +638,7 @@ def test_python_token_ignores_hostile_path(tmp_path, monkeypatch):
     runtime_python.write_text("runtime")
     runtime_python.chmod(0o755)
     monkeypatch.setenv("PATH", str(hostile))
-    monkeypatch.setattr(cfgmod.sys, "executable", str(runtime_python))
+    monkeypatch.setattr(sys, "executable", str(runtime_python))
 
     cfg = parse_config(
         {
@@ -582,37 +650,43 @@ def test_python_token_ignores_hostile_path(tmp_path, monkeypatch):
     assert cfg.server.command == [str(runtime_python.absolute()), "server.py"]
 
 
-def test_resolve_python_uses_runtime_executable(tmp_path, monkeypatch):
+def test_resolve_python_uses_runtime_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_mcp.config as cfgmod
 
     executable = tmp_path / "runtime-python"
     executable.write_text("runtime")
-    monkeypatch.setattr(cfgmod.sys, "executable", str(executable))
+    monkeypatch.setattr(sys, "executable", str(executable))
 
     assert cfgmod._resolve_python() == str(executable.absolute())
 
 
-def test_resolve_python_rejects_empty_runtime_executable(monkeypatch):
+def test_resolve_python_rejects_empty_runtime_executable(monkeypatch: pytest.MonkeyPatch) -> None:
     import agent_mcp.config as cfgmod
 
-    monkeypatch.setattr(cfgmod.sys, "executable", "")
+    monkeypatch.setattr(sys, "executable", "")
 
     with pytest.raises(ConfigError, match="interpreter is unavailable"):
         cfgmod._resolve_python()
 
 
-def test_resolve_python_rejects_missing_runtime_executable(tmp_path, monkeypatch):
+def test_resolve_python_rejects_missing_runtime_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_mcp.config as cfgmod
 
     missing = tmp_path / "missing-python"
-    monkeypatch.setattr(cfgmod.sys, "executable", str(missing))
+    monkeypatch.setattr(sys, "executable", str(missing))
 
     with pytest.raises(ConfigError, match="interpreter is not a file"):
         cfgmod._resolve_python()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation is privilege-gated on Windows")
-def test_resolve_python_preserves_virtualenv_symlink(tmp_path, monkeypatch):
+def test_resolve_python_preserves_virtualenv_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import agent_mcp.config as cfgmod
 
     base = tmp_path / "base-python"
@@ -620,6 +694,6 @@ def test_resolve_python_preserves_virtualenv_symlink(tmp_path, monkeypatch):
     venv_python = tmp_path / "venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
     venv_python.symlink_to(base)
-    monkeypatch.setattr(cfgmod.sys, "executable", str(venv_python))
+    monkeypatch.setattr(sys, "executable", str(venv_python))
 
     assert cfgmod._resolve_python() == str(venv_python.absolute())

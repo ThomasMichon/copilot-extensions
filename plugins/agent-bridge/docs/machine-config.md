@@ -498,7 +498,19 @@ the remote agent process, where `<relay-port>` is the daemon's live relay port
 1. `{repo}/machines.yaml`
 2. `{repo}/.agent-worktrees/machines.yaml`
 3. `{repo}/config/machines.yaml`
-4. `{repo}/.github/machines.yaml`
+
+`config adopt` does not read `{repo}/.github/machines.yaml`. Move such a file
+to `{repo}/.agent-worktrees/machines.yaml`.
+
+A profile adopted earlier stores the absolute `machines_yaml` path it found.
+After you move the file, update each such profile: run
+`agent-bridge config adopt --repo {repo} --profile <name>` again, or change the
+profile's `machines_yaml` in the agent-bridge `config.yaml`. Re-adoption
+replaces the whole profile, so re-apply any `default_copilot_args`,
+`default_env` or `agents_config` that it set. Until you update the profile,
+`config validate` and the agent roster report the missing file with the new
+location and the re-adopt command. That command quotes the repository path and
+profile name for the local shell: PowerShell on Windows, a POSIX shell elsewhere.
 
 ---
 

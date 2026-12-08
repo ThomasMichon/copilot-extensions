@@ -499,8 +499,8 @@ fields describe topology, not live machine state.
 
 Both `mesh-status` and `refresh-mesh` resolve "the calling repository" from the
 process's current working directory. Within the Git toplevel they search, in
-order, `machines.yaml`, `.agent-worktrees/machines.yaml`,
-`config/machines.yaml`, and `.github/machines.yaml`, matching Bridge's existing
+order, `machines.yaml`, `.agent-worktrees/machines.yaml` and
+`config/machines.yaml`, matching Bridge's existing
 conventional-location priority. They never borrow topology from outside that
 Git repository or from a nearer subdirectory. Without Git, parent walking
 remains available but stops at a `.git` directory or worktree file.

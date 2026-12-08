@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -787,6 +789,27 @@ class TestAdoptTopology:
         with pytest.raises(FileNotFoundError, match="No machines.yaml"):
             adopt_topology("fail", str(empty))
 
+    def test_retired_github_machines_yaml_is_ignored(
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # .github belongs to GitHub Copilot; a machines.yaml there is not a topology source.
+        repo = tmp_path / "retired-repo"
+        (repo / ".github").mkdir(parents=True)
+        (repo / ".github" / "machines.yaml").write_text(
+            yaml.dump({"machines": {"retired": {}}}))
+        monkeypatch.setattr(
+            "agent_bridge.config._state_root_machines_yaml", lambda repo: None)
+        with pytest.raises(FileNotFoundError, match="No machines.yaml"):
+            adopt_topology("retired", str(repo))
+
+        (repo / ".agent-worktrees").mkdir()
+        canonical = repo / ".agent-worktrees" / "machines.yaml"
+        canonical.write_text(yaml.dump({"machines": {"current": {}}}))
+        cfg = adopt_topology("retired", str(repo))
+        assert cfg.topologies["retired"].machines_yaml == (
+            str(canonical.resolve()).replace("\\", "/")
+        )
+
     def test_discovers_agent_worktrees_canonical_location(
         self, config_home: Path, tmp_path: Path,
     ) -> None:
@@ -948,6 +971,24 @@ class TestStateRootMachinesYaml:
         got = _state_root_machines_yaml(tmp_path / "harness")
         assert got is not None and "knowledge" in got
 
+    def test_ignores_retired_github_machines_yaml_in_knowledge_repo(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_bridge.config import _state_root_machines_yaml
+        knowledge = tmp_path / "knowledge"
+        (knowledge / ".github").mkdir(parents=True)
+        (knowledge / ".github" / "machines.yaml").write_text("machines: {retired: {}}")
+        self._fake_state_root(monkeypatch, {
+            "state_root": str(knowledge), "requires_external": True, "bound": True,
+        })
+        assert _state_root_machines_yaml(tmp_path / "harness") is None
+
+        (knowledge / ".agent-worktrees").mkdir()
+        canonical = knowledge / ".agent-worktrees" / "machines.yaml"
+        canonical.write_text("machines: {current: {}}")
+        got = _state_root_machines_yaml(tmp_path / "harness")
+        assert got is not None and Path(got).resolve() == canonical.resolve()
+
     def test_self_hosted_not_redirected(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -1003,6 +1044,68 @@ class TestValidateConfig:
         save_config(cfg)
         issues = validate_config()
         assert any("not found" in i for i in issues)
+        assert not any("no longer supported" in i for i in issues)
+
+    def test_saved_retired_github_machines_yaml_names_the_move(
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # A profile adopted before .github/machines.yaml was retired keeps that
+        # absolute path; once the file moves, both validation and the resolver
+        # explain the new location and how to update the profile.
+        from agent_bridge.agent_registry import build_resolver
+        from agent_bridge.topology import TopologyLoadError, load_machines_yaml
+
+        monkeypatch.setenv(
+            "AGENT_WORKTREES_PROJECTS_YAML", str(tmp_path / "no-projects.yaml"),
+        )
+        repo = tmp_path / "repo"
+        (repo / ".github").mkdir(parents=True)
+        saved = (repo / ".github" / "machines.yaml").as_posix()
+        save_config(ServiceConfig(topologies={"fleet": TopologyProfile(machines_yaml=saved)}))
+        target = (repo / ".agent-worktrees" / "machines.yaml").as_posix()
+        readopt = f"agent-bridge config adopt --repo {repo.as_posix()} --profile"
+
+        issues = validate_config()
+        retired = [i for i in issues if i.startswith("topologies.fleet.machines_yaml")]
+        assert len(retired) == 1
+        assert target in retired[0] and f"{readopt} fleet`" in retired[0]
+        assert "default_copilot_args" in retired[0]
+
+        with pytest.raises(TopologyLoadError, match="no longer supported") as raised:
+            load_machines_yaml(saved, strict=True)
+        assert target in str(raised.value) and readopt in str(raised.value)
+
+        resolver = build_resolver(load_config())
+        assert resolver is not None
+        assert any(
+            error.startswith("fleet: ") and target in error
+            for error in resolver.topology_errors
+        )
+
+    @pytest.mark.parametrize("windows", [False, True], ids=["posix", "powershell"])
+    def test_readopt_command_keeps_each_value_one_argument(
+        self, tmp_path: Path, windows: bool,
+    ) -> None:
+        from agent_bridge.topology import retired_machines_yaml_hint
+
+        repo = tmp_path / "team repo's"
+        hint = retired_machines_yaml_hint(
+            repo / ".github" / "machines.yaml", "multi-machine system", windows=windows,
+        )
+        command = hint.split("`")[1]
+        words = _powershell_words(command) if windows else shlex.split(command)
+        assert words == [
+            "agent-bridge", "config", "adopt",
+            "--repo", repo.as_posix(), "--profile", "multi-machine system",
+        ]
+
+
+def _powershell_words(command: str) -> list[str]:
+    """Split bare words and PowerShell single-quoted strings ('' is one quote)."""
+    return [
+        bare or quoted.replace("''", "'")
+        for quoted, bare in re.findall(r"'((?:[^']|'')*)'|([^\s']+)", command)
+    ]
 
 
 class TestInRepoBridgeConfig:

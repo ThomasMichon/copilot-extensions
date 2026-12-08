@@ -1,0 +1,9 @@
+{
+  "comment": "Stop reading .github/machines.yaml from the state root or during topology adoption; document .agent-worktrees/machines.yaml as its replacement.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

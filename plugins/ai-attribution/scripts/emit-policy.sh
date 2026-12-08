@@ -767,6 +767,21 @@ read_custom_instruction_configs() {
     done
 }
 
+# The repository config lives under .copilot-extensions/; the retired
+# .github/ location is still read, with a deprecation diagnostic, only when the
+# canonical file is absent. A present but unsafe canonical file never falls
+# back to the legacy one.
+read_repo_config() {
+    local canonical="$repo_root/.copilot-extensions/ai-attribution/config.conf"
+    local legacy="$repo_root/.github/ai-attribution.conf"
+    if [[ -e "$canonical" || -L "$canonical" ]]; then
+        read_config "$canonical" "repo"
+    elif [[ -e "$legacy" || -L "$legacy" ]]; then
+        diag "deprecated .github/ai-attribution.conf; move it to .copilot-extensions/ai-attribution/config.conf"
+        read_config "$legacy" "repo"
+    fi
+}
+
 main() {
     local config_home account guide kernel payload_cwd payload_nul=0
     local script_dir plugin_root manifest_version
@@ -814,7 +829,7 @@ main() {
         read_custom_instruction_configs
     fi
 
-    read_config "$repo_root/.github/ai-attribution.conf" "repo"
+    read_repo_config
 
     kernel="[owner: ai-attribution@$plugin_version] Before publishing, determine the audience of this specific contribution and the repository's host. "
 

@@ -23,7 +23,7 @@ $script = Join-Path (Join-Path $root 'scripts') 'write_session_guidance.py'
 
 $MaxInputBytes = 65536
 $GuidanceMaxBytes = 4096
-$CacheFormatVersion = 3
+$CacheFormatVersion = 4
 $GuidanceHeader = "# AI attribution session guidance`n`n"
 $SessionIdPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 
