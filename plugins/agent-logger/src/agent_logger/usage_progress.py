@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger import usage_transcript
-from agent_logger.journal_chain import PrefixFilter
+from agent_logger.journal_chain import (
+    PrefixFilter,
+    history_start,
+    predecessor_names,
+    segment_number,
+)
 from agent_logger.session_codecs import _file_identity, _file_revision
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.publication_directory import PublicationDirectory, publication_directory
@@ -79,10 +84,15 @@ def _load(
         if (
             set(state) != {
                 "schema", "version", "source", "session_id", "revision", "offset", "events",
-                "prefix", "prior_events", "records",
+                "prefix", "prior_events", "records", "segments", "segment_offset",
+                "segment_prefix",
             }
             or state["schema"] != SCHEMA
-            or type(state["version"]) is not int or state["version"] != 2
+            or type(state["version"]) is not int or state["version"] != 3
+            or not _valid_segments(state["segments"])
+            or type(state["segment_offset"]) is not int or state["segment_offset"] < 0
+            or (not state["segments"] and state["segment_offset"] != 0)
+            or state["segment_prefix"] not in ("start", "skip", "done")
             or state["source"] != source or state["session_id"] != session_id
             or not isinstance(state["revision"], list) or len(state["revision"]) != 5
             or any(type(value) is not int or value < 0 for value in state["revision"])
@@ -106,6 +116,40 @@ def _load(
         return state, False
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return None, True
+
+
+def _valid_segments(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, dict) and set(item) == {"name", "revision"}
+        and isinstance(item["name"], str) and segment_number(item["name"]) is not None
+        and isinstance(item["revision"], list) and len(item["revision"]) == 5
+        and all(type(part) is int and part >= 0 for part in item["revision"])
+        for item in value
+    )
+
+
+def _segment_revision(stream: Any) -> list[int]:
+    return list(_file_revision(os.fstat(stream.fileno())))
+
+
+def _pending_segments(directory: PublicationDirectory, previous: str) -> list[dict[str, Any]]:
+    """Name a rotated head's predecessors, oldest first, pinned to their revisions."""
+    revisions: dict[str, list[int]] = {}
+
+    def read_previous(name: str) -> str | bool | None:
+        try:
+            stream = directory.open(name)
+        except FileNotFoundError:
+            return False
+        with stream:
+            revisions[name] = list(_file_revision(os.fstat(stream.fileno())))
+            found, _ = history_start(stream, usage_transcript.MAX_LINE_BYTES)
+            return found
+
+    return [
+        {"name": name, "revision": revisions[name]}
+        for name in predecessor_names(previous, read_previous)
+    ]
 
 
 @contextmanager
@@ -197,27 +241,88 @@ def read_transcript_progress(
                         raise UsageEvidenceError("transcript changed while opening")
                     revision = list(_file_revision(before))
                     state = saved if saved and saved["revision"] == revision else {
-                        "schema": SCHEMA, "version": 2, "source": source, "session_id": session_id,
+                        "schema": SCHEMA, "version": 3, "source": source, "session_id": session_id,
                         "revision": revision, "offset": 0, "events": 0, "prefix": "start",
-                        "prior_events": 0, "records": [],
+                        "prior_events": 0, "records": [], "segments": [],
+                        "segment_offset": 0, "segment_prefix": "start",
                     }
                     offset = state["offset"]
                     prior_events = state["prior_events"]
                     prefix = PrefixFilter(state["prefix"])
+                    segments: list[dict[str, Any]] = [dict(item) for item in state["segments"]]
+                    segment_offset = state["segment_offset"]
+                    segment_prefix = state["segment_prefix"]
                     stream.seek(offset)
                     records = UsageObservations(session_id)
                     for row in state["records"]:
                         records.add(dict(row, session_id=session_id))
-                    consumed = events = 0
+                    consumed = events = segment_events = 0
                     reason = "work budget"
-                    while offset < before.st_size and consumed < byte_budget and events < event_budget:
-                        remaining = byte_budget - consumed
-                        line = stream.readline(min(usage_transcript.MAX_LINE_BYTES + 1, remaining))
+
+                    def charge(line: bytes) -> None:
+                        nonlocal consumed
                         consumed += len(line)
                         if total_budget is not None:
                             total_budget.remaining -= len(line)
                             if line:
                                 total_budget.last_session = session_id
+
+                    while segments and consumed < byte_budget and segment_events < event_budget:
+                        # Immutable predecessors are read under this pass's budgets,
+                        # resuming at a persisted per-segment cursor.
+                        segment = segments[0]
+                        with directory.open(segment["name"]) as older:
+                            if _segment_revision(older) != segment["revision"]:
+                                raise UsageEvidenceError(
+                                    "rotated transcript segment changed during capture"
+                                )
+                            older.seek(segment_offset)
+                            older_prefix = PrefixFilter(segment_prefix)
+                            while consumed < byte_budget and segment_events < event_budget:
+                                line = older.readline(
+                                    min(
+                                        usage_transcript.MAX_LINE_BYTES + 1,
+                                        byte_budget - consumed,
+                                    )
+                                )
+                                if not line:
+                                    break
+                                charge(line)
+                                if len(line) > usage_transcript.MAX_LINE_BYTES:
+                                    raise UsageEvidenceError("transcript read limit exceeded")
+                                if not line.endswith(b"\n"):
+                                    if older.tell() < segment["revision"][2]:
+                                        # Budget split the line; reread it next pass.
+                                        break
+                                    raise UsageEvidenceError(
+                                        "rotated transcript segment has a partial tail"
+                                    )
+                                history, _ = older_prefix.accept(line)
+                                record = (
+                                    usage_transcript.project_usage_line(line, session_id)
+                                    if history else None
+                                )
+                                if record is not None:
+                                    records.add(record)
+                                segment_offset = older.tell()
+                                segment_events += 1
+                                prior_events += 1
+                            segment_prefix = older_prefix.state
+                            if _segment_revision(older) != segment["revision"]:
+                                raise UsageEvidenceError(
+                                    "rotated transcript segment changed during capture"
+                                )
+                            if segment_offset < segment["revision"][2]:
+                                break
+                        segments.pop(0)
+                        segment_offset, segment_prefix = 0, "start"
+                    while (
+                        not segments and offset < before.st_size
+                        and consumed < byte_budget and events + segment_events < event_budget
+                    ):
+                        remaining = byte_budget - consumed
+                        line = stream.readline(min(usage_transcript.MAX_LINE_BYTES + 1, remaining))
+                        charge(line)
                         if not line:
                             raise UsageEvidenceError("transcript ended before its snapshot size")
                         if len(line) > usage_transcript.MAX_LINE_BYTES:
@@ -228,17 +333,10 @@ def read_transcript_progress(
                             break
                         history, previous = prefix.accept(line)
                         if previous is not None:
-                            # A rotated head's predecessors are immutable; read
-                            # their original history once per head generation.
-                            prior = usage_transcript.UsageScan(session_id)
-                            usage_transcript.scan_predecessors(directory, previous, prior)
-                            if total_budget is not None and prior.consumed:
-                                total_budget.remaining = max(
-                                    0, total_budget.remaining - prior.consumed,
-                                )
-                            for prior_record in prior.records:
-                                records.add(prior_record)
-                            prior_events += prior.count
+                            # A rotated head's predecessors are immutable; read their
+                            # original history once per head generation, under budget.
+                            segments = _pending_segments(directory, previous)
+                            segment_offset, segment_prefix = 0, "start"
                         record = (
                             usage_transcript.project_usage_line(line, session_id)
                             if history else None
@@ -255,10 +353,13 @@ def read_transcript_progress(
                     state = dict(
                         state, offset=offset, events=state["events"] + events,
                         prefix=prefix.state, prior_events=prior_events, records=records.records(),
+                        segments=segments, segment_offset=segment_offset,
+                        segment_prefix=segment_prefix,
                     )
             if state != saved:
                 _save(cache, name, state)
             return TranscriptProgress(
                 [dict(row, session_id=session_id) for row in state["records"]],
-                offset == before.st_size, consumed, offset, before.st_size, rebuilt, reason,
+                offset == before.st_size and not state["segments"], consumed, offset,
+                before.st_size, rebuilt, reason,
             )

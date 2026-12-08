@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -269,6 +270,50 @@ def test_process_tree_observes_darwin_exit_without_os_waitid(
     assert calls == [4242, 4242]
     # Observation never reaps; kill() still owns the leader.
     assert proc.returncode is None
+
+
+@pytest.mark.parametrize("observe_first", [True, False])
+def test_process_tree_never_signals_group_after_custody_loss(
+    monkeypatch: pytest.MonkeyPatch, observe_first: bool,
+) -> None:
+    import types
+
+    def reaped_elsewhere() -> bool:
+        raise ChildProcessError("leader already reaped")
+
+    signaled: list[int] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        events_rotate._ProcessTree, "_exit_observer", staticmethod(lambda _proc: reaped_elsewhere),
+    )
+    monkeypatch.setattr(os, "killpg", lambda pgid, _sig: signaled.append(pgid), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    tree = events_rotate._ProcessTree()
+    tree._custody = True
+    proc = types.SimpleNamespace(pid=4242, returncode=None, wait=lambda timeout=None: 0)
+
+    if observe_first:
+        tree.wait_exit(proc, 1.0)  # type: ignore[arg-type]
+    tree.kill(proc)  # type: ignore[arg-type]
+
+    # The PID may name a reused group, so it is never signaled.
+    assert signaled == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGCHLD disposition")
+def test_process_tree_refuses_spawn_when_sigchld_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sigchld = getattr(signal, "SIGCHLD")
+    spawned: list[object] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: spawned.append(a))
+    previous = signal.signal(sigchld, signal.SIG_IGN)
+    try:
+        with pytest.raises(events_rotate.AcpError, match="SIGCHLD"):
+            events_rotate._ProcessTree().popen([sys.executable, "-c", "pass"])
+    finally:
+        signal.signal(sigchld, previous)
+    assert spawned == []
 
 
 def _wait_until(predicate: Callable[[], bool], timeout: float = 10.0) -> None:

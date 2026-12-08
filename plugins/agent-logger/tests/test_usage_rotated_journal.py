@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
+import tarfile
+import zipfile
+from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import pytest
 
-from agent_logger import usage_transcript
+from agent_logger import session_codecs, usage_transcript
 from agent_logger.sessions import SessionRef
 from agent_logger.usage_progress import TranscriptProgress, read_transcript_progress
 from agent_logger.usage_reader import read_session_events
@@ -42,13 +46,12 @@ def _rotated(tmp_path: Path) -> Path:
 
 
 def _finish(session: Path, cache: Path) -> TranscriptProgress:
-    previous = -1
     for _ in range(100):
         result = read_transcript_progress(
             session, session.name, cache, byte_budget=512, event_budget=2,
         )
-        assert result.offset > previous
-        previous = result.offset
+        # Each pass reads predecessor or head bytes until complete.
+        assert result.consumed > 0
         if result.complete:
             return result
     pytest.fail("finite source did not converge within its measured budgets")
@@ -73,3 +76,65 @@ def test_rotated_journal_reads_session_events_across_segments(tmp_path: Path) ->
     events = read_session_events(SessionRef(session.name, "live", session, session.parent))
 
     assert [event["data"]["usage"]["inputTokens"] for event in events] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("kind", ["tar", "zip"])
+def test_rotated_archive_reads_chain_in_one_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    session = _rotated(tmp_path)
+    names = ("events.jsonl", "events.1.jsonl")
+    members = [(name, (session / name).read_bytes()) for name in names]
+    archive = tmp_path / ("s.tar.gz" if kind == "tar" else "s.zip")
+    if kind == "tar":
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, data in members:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    else:
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            for name, data in members:
+                out.writestr(name, data)
+    opened: list[Path] = []
+    original = session_codecs._open_stable_archive
+
+    def counting(path: Path) -> AbstractContextManager[BinaryIO]:
+        opened.append(path)
+        return original(path)
+
+    monkeypatch.setattr(session_codecs, "_open_stable_archive", counting)
+
+    events = read_session_events(SessionRef("s", "archive", archive, tmp_path))
+
+    assert [event["data"]["usage"]["inputTokens"] for event in events] == [1, 2, 3]
+    # One archive traversal serves the head and every predecessor segment.
+    assert opened == [archive]
+
+
+def test_rotated_progress_budgets_predecessors_beyond_one_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _rotated(tmp_path)
+    filler = {"type": "user.message", "data": {"content": "x" * 200}}
+    older = session / "events.1.jsonl"
+    older.write_bytes(_line(_usage(1)) + _line(filler) * 20 + _line(_usage(2)))
+    # The whole-file scan cap must not govern bounded progress passes.
+    monkeypatch.setattr(usage_transcript, "MAX_TRANSCRIPT_BYTES", 1024)
+    cache = tmp_path / "cache"
+    passes = 0
+    while True:
+        passes += 1
+        assert passes < 200, "predecessor progress did not converge"
+        result = read_transcript_progress(
+            session, session.name, cache, byte_budget=512, event_budget=3,
+        )
+        assert result.consumed <= 512
+        if result.complete:
+            break
+
+    assert passes > 2
+    assert sorted(
+        (row["values"]["input_tokens"], row.get("multiplicity", 1))
+        for row in result.records
+    ) == [(1, 1), (2, 1), (3, 1)]

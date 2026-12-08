@@ -12,7 +12,12 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any, BinaryIO, NoReturn
 
-from agent_logger.journal_chain import PrefixFilter, history_start, predecessor_names
+from agent_logger.journal_chain import (
+    PrefixFilter,
+    history_start,
+    predecessor_names,
+    segment_number,
+)
 from agent_logger.session_codecs import (
     _file_identity,
     _file_revision,
@@ -161,6 +166,37 @@ def _read_chain(
     return reader.events
 
 
+_ARCHIVE_ERRORS = (
+    OSError, ValueError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error,
+)
+
+
+def _chain_member(name: str) -> bool:
+    return name == EVENTS_MEMBER or segment_number(name) is not None
+
+
+def _read_archived_chain(ref: SessionRef) -> dict[str, bytes]:
+    """Read the head and every rotated segment in one bounded archive traversal.
+
+    The chain shares one transcript bound, so the selected members' combined
+    size is bounded by it rather than decompressing the archive per segment.
+    """
+    try:
+        members = codec_for_archive(ref.path).read_members_bounded(
+            ref.path, _chain_member, max_bytes=MAX_TRANSCRIPT_BYTES,
+        )
+    except _ARCHIVE_ERRORS as exc:
+        raise UsageEvidenceError(f"cannot read bounded session member: {exc}") from exc
+    if (
+        not isinstance(members, dict)
+        or any(not _chain_member(name) or not isinstance(data, bytes)
+               for name, data in members.items())
+        or sum(len(data) for data in members.values()) > MAX_TRANSCRIPT_BYTES
+    ):
+        raise UsageEvidenceError("codec violated its bounded member read contract")
+    return members
+
+
 def read_session_events(ref: SessionRef) -> list[dict[str, Any]]:
     """Return complete JSONL objects transiently; reject partial or changed evidence.
 
@@ -177,9 +213,13 @@ def read_session_events(ref: SessionRef) -> list[dict[str, Any]]:
                     raise UsageEvidenceError("session transcript is missing")
                 return _read_chain(stream, live)
 
+        if ref.kind != "archive":
+            raise UsageEvidenceError(f"unsupported session reference kind: {ref.kind!r}")
+        members = _read_archived_chain(ref)
+
         @contextmanager
         def archived(name: str) -> Iterator[BinaryIO | None]:
-            data = read_session_member(ref, name, max_bytes=MAX_TRANSCRIPT_BYTES)
+            data = members.get(name)
             if data is None:
                 yield None
                 return

@@ -190,6 +190,16 @@ class Codec(ABC):
         """Read with a preallocation bound, or explicitly decline support."""
         raise ValueError(f"codec {self.name!r} does not support bounded member reads")
 
+    def read_members_bounded(
+        self, archive: Path, wanted: Callable[[str], bool], *, max_bytes: int,
+    ) -> dict[str, bytes]:
+        """Read every wanted member in one archive pass under a shared byte bound.
+
+        ``max_bytes`` bounds the selected members' combined size. Codecs that
+        cannot bound their reads explicitly decline support.
+        """
+        raise ValueError(f"codec {self.name!r} does not support bounded member reads")
+
     @abstractmethod
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
         """Safely extract every member of ``archive`` under ``dest_dir``."""
@@ -383,15 +393,27 @@ class TarGzCodec(Codec):
         """Validate the whole bounded TAR stream while retaining only one member."""
         _validate_read_limit(max_bytes)
         target = _validate_source_member_name(member)
-        _, data = self._scan_members(archive, target=target, max_bytes=max_bytes)
+        _, data = self._scan_members(
+            archive, wanted=lambda name: name == target, max_bytes=max_bytes,
+        )
+        return data.get(target)
+
+    def read_members_bounded(
+        self, archive: Path, wanted: Callable[[str], bool], *, max_bytes: int,
+    ) -> dict[str, bytes]:
+        """Validate the whole bounded TAR stream once, retaining the wanted members."""
+        _validate_read_limit(max_bytes)
+        _, data = self._scan_members(archive, wanted=wanted, max_bytes=max_bytes)
         return data
 
     def _scan_members(
-        self, archive: Path, *, target: str | None = None, max_bytes: int = 0,
-    ) -> tuple[dict[str, ArchiveMemberDigest], bytes | None]:
+        self, archive: Path, *, wanted: Callable[[str], bool] | None = None,
+        max_bytes: int = 0,
+    ) -> tuple[dict[str, ArchiveMemberDigest], dict[str, bytes]]:
         result: dict[str, ArchiveMemberDigest] = {}
         names: set[str] = set()
-        selected: bytes | None = None
+        selected: dict[str, bytes] = {}
+        selected_total = 0
         total = 0
         headers = 0
         metadata_bytes = 0
@@ -473,22 +495,23 @@ class TarGzCodec(Codec):
                         raise ValueError("session archive member exceeds its byte budget")
                     if info.size > MAX_ARCHIVE_BYTES - total:
                         raise ValueError("session archive exceeds its total byte budget")
-                    if name == target and info.size > max_bytes:
+                    keep = wanted is not None and wanted(name)
+                    if keep and info.size > max_bytes - selected_total:
                         raise ValueError("session archive member exceeds its requested byte limit")
                     source = tar.extractfile(info)
                     if source is None:
                         raise ValueError(f"missing session archive member: {info.name!r}")
-                    destination = io.BytesIO() if name == target else None
-                    # Bounded single-member reads only need the selected member's
-                    # bytes/digest; draining the rest without hashing avoids
-                    # SHA-256 cost proportional to total archive content.
+                    destination = io.BytesIO() if keep else None
+                    # Bounded member reads only need the selected members' bytes;
+                    # draining the rest without hashing avoids SHA-256 cost
+                    # proportional to total archive content.
                     with source:
                         result[name] = _copy_and_digest(
-                            source, destination, info.size,
-                            digest=target is None or name == target,
+                            source, destination, info.size, digest=wanted is None or keep,
                         )
                     if destination is not None:
-                        selected = destination.getvalue()
+                        selected[name] = destination.getvalue()
+                        selected_total += len(selected[name])
                         destination.close()
                     if result[name].size != info.size:
                         raise ValueError(f"truncated session archive member: {info.name!r}")
@@ -791,6 +814,26 @@ class ZipCodec(Codec):
             if len(data) != info.file_size:
                 raise ValueError(f"truncated session ZIP member: {info.filename!r}")
             return data
+
+    def read_members_bounded(
+        self, archive: Path, wanted: Callable[[str], bool], *, max_bytes: int,
+    ) -> dict[str, bytes]:
+        """Validate the central directory once and bound the selection before reading."""
+        _validate_read_limit(max_bytes)
+        with _open_zip(archive) as opened:
+            infos = {
+                name: info for name, info in _zip_members(opened).items() if wanted(name)
+            }
+            if sum(info.file_size for info in infos.values()) > max_bytes:
+                raise ValueError("session ZIP members exceed their requested byte limit")
+            result: dict[str, bytes] = {}
+            for name, info in infos.items():
+                with opened.open(info) as source:
+                    data = source.read(info.file_size + 1)
+                if len(data) != info.file_size:
+                    raise ValueError(f"truncated session ZIP member: {info.filename!r}")
+                result[name] = data
+            return result
 
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
         from agent_logger.sync.provenance import ensure_real_directory

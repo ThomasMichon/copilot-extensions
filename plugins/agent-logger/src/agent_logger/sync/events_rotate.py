@@ -240,6 +240,8 @@ class _ProcessTree:
 
     def __init__(self) -> None:
         self._job: int | None = None
+        # POSIX: whether the unreaped group leader still pins our group ID.
+        self._custody = False
 
     def popen(self, args: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
         if sys.platform == "win32":
@@ -252,7 +254,13 @@ class _ProcessTree:
                 proc.wait()
                 raise
             return proc
-        return subprocess.Popen(args, start_new_session=True, **kwargs)
+        if signal.getsignal(getattr(signal, "SIGCHLD")) == signal.SIG_IGN:
+            # The kernel would auto-reap the leader, freeing its PID (our group
+            # ID) for reuse before kill() could retire the group safely.
+            raise AcpError("SIGCHLD is ignored; cannot keep custody of the copilot group")
+        proc = subprocess.Popen(args, start_new_session=True, **kwargs)
+        self._custody = True
+        return proc
 
     def wait_exit(self, proc: subprocess.Popen[bytes], timeout: float) -> None:
         """Wait up to ``timeout`` for ``proc`` to exit without reaping it on POSIX.
@@ -272,9 +280,20 @@ class _ProcessTree:
                 if exited():
                     return
             except (ChildProcessError, RuntimeError):
-                # Custody is unconfirmed; let kill() retire the group now.
+                # Someone else reaped the leader: its PID may already be reused.
+                self._custody = False
                 return
             time.sleep(0.05)
+
+    def _custody_confirmed(self, proc: subprocess.Popen[bytes]) -> bool:
+        """Re-observe the unreaped leader before signaling its group ID."""
+        if not self._custody:
+            return False
+        try:
+            self._exit_observer(proc)()
+        except (ChildProcessError, RuntimeError):
+            self._custody = False
+        return self._custody
 
     @staticmethod
     def _exit_observer(proc: subprocess.Popen[bytes]) -> Callable[[], bool]:
@@ -305,7 +324,7 @@ class _ProcessTree:
                 _win_close_job(job)
             with contextlib.suppress(OSError):
                 proc.kill()
-        else:
+        elif self._custody_confirmed(proc):
             # The leader is still unreaped here, so its PID still names our group.
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
