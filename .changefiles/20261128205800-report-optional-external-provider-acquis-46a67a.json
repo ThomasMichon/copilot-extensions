@@ -1,9 +1,0 @@
-{
-  "comment": "Report optional external provider acquisition work without changing indexing admission",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

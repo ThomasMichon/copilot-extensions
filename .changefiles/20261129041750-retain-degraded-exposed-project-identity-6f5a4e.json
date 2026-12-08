@@ -1,9 +1,0 @@
-{
-  "comment": "Retain degraded exposed-project identity rows without freshness or liveness credit.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "dev"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Select prepared UV-managed Python for native removal without ambient interpreter discovery.",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}
