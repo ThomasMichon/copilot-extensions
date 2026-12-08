@@ -24,6 +24,8 @@ def recording_client(calls: list[dict[str, Any]], result: dict[str, Any]) -> Sim
     [
         ["--project", "demo", "--json", "list"],
         ["--project", "demo", "list", "--json"],
+        ["list", "--project", "demo", "--json"],
+        ["list", "-p", "demo", "--json"],
     ],
 )
 def test_list_json_keeps_explicit_project_and_does_not_ensure(
@@ -80,8 +82,71 @@ def test_unscoped_list_requires_explicit_all_projects_before_contacting_bridge(
 ) -> None:
     monkeypatch.setattr(cli, "_sender_repo", lambda: None)
     monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: pytest.fail("unscoped request"))
-    with pytest.raises(SystemExit, match="project"):
+    with pytest.raises(SystemExit, match="before or after the verb") as raised:
         cli.main(["list"])
+    assert "list --all-projects --json" in str(raised.value)
+
+
+def test_verb_local_project_overrides_cwd_for_show_and_potential_targets(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "_sender_repo", lambda: cli._PROJECT_OVERRIDE or "cwd-project")
+    monkeypatch.setattr(
+        cli,
+        "_get_client",
+        lambda **_kwargs: SimpleNamespace(
+            resolve_bridge=lambda target, **scope: calls.append(("show", scope))
+            or {"bridge": {}, "complete": True},
+            list_potential_targets=lambda **scope: calls.append(("targets", scope))
+            or {"targets": [], "complete": True},
+        ),
+    )
+    cli.main(["show", "native-a", "--project", "other", "--json"])
+    cli.main(["potential-targets", "-p", "other", "--json"])
+    assert [(verb, scope["project"]) for verb, scope in calls] == [
+        ("show", "other"), ("targets", "other"),
+    ]
+    capsys.readouterr()
+
+
+def test_human_list_guides_cross_project_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rows = [{
+        "handle": "workspace-b", "project": "other", "machine": "host-b",
+        "status": "running", "control": "available",
+    }]
+    monkeypatch.setattr(cli, "_sender_repo", lambda: "demo")
+    monkeypatch.setattr(
+        cli,
+        "_get_client",
+        lambda **_kwargs: SimpleNamespace(
+            list_bridges=lambda **scope: {
+                "version": 1, "complete": True, "sources": {},
+                "bridges": [] if scope["project"] else rows,
+            },
+        ),
+    )
+    cli.main(["list"])
+    empty = capsys.readouterr()
+    assert empty.out == ""
+    assert "--all-projects" in empty.err
+    cli.main(["list", "--all-projects"])
+    assert "project=other" in capsys.readouterr().out
+
+
+def test_list_help_explains_scope_and_name_discovery(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["list", "--help"])
+    text = capsys.readouterr().out
+    assert "--project REPO" in text
+    assert "list --all-projects --json" in text
+    assert "namespace" in text
 
 
 def test_explicit_all_projects_is_not_an_implicit_cwd_filter(

@@ -15,7 +15,11 @@ def _scope(args: argparse.Namespace) -> dict[str, Any]:
     )
     project = None if all_projects else core._sender_repo()
     if not project and not all_projects:
-        raise SystemExit("Cannot determine project; use --project REPO or --all-projects")
+        raise SystemExit(
+            "Cannot determine the current project from the working directory; "
+            "use --project REPO (before or after the verb) or --all-projects. "
+            "Project names appear in the 'project' field of 'list --all-projects --json'."
+        )
     return {
         "project": project,
         "machine": getattr(args, "machine", None),
@@ -53,6 +57,7 @@ def command(args: argparse.Namespace) -> None:
     if args.json:
         core._json_out(result)
         return
+    cross_project = scope.get("project") is None
     for row in result["bridges"]:
         route = row.get("route") or {}
         handle = route.get("host") or row.get("machine") or "unknown-host"
@@ -60,10 +65,18 @@ def command(args: argparse.Namespace) -> None:
         activity = (
             disposition.get("activity") or disposition.get("summary") or row.get("title") or ""
         )
+        project = f" project={row.get('project') or 'unknown'}" if cross_project else ""
         print(
             f"{handle}/{row['handle']} [{row['status']}] "
             f"{row.get('hosting', 'unknown')}/{row.get('transport', 'unknown')} "
-            f"control={row['control']}{' archived' if row.get('archived') else ''} {activity}".rstrip()
+            f"control={row['control']}{project}"
+            f"{' archived' if row.get('archived') else ''} {activity}".rstrip()
+        )
+    if not result["bridges"] and not cross_project:
+        print(
+            f"[INFO] No bridges matched project {scope['project']!r} with these filters. "
+            "Use --all-projects (or --fleet) to see other projects and their names.",
+            file=sys.stderr,
         )
     if not result["complete"]:
         print(
@@ -118,25 +131,57 @@ def potential_targets(args: argparse.Namespace) -> None:
         )
 
 
+_SCOPE_EPILOG = """\
+Scope: by default only the project that owns the current working directory.
+  --project REPO      another project, without changing directories
+                      (accepted before or after the verb)
+  --all-projects      every project known to this Bridge host
+  --fleet             every declared machine and venue; spans all projects
+                      unless --project is also given
+Discover names without prior knowledge: run 'list --all-projects --json' (or
+'list --fleet --json') and read each row's 'project', 'machine' and
+'namespace'. A namespace is the hosting venue kind, for example local,
+container or codespace. Incomplete or unavailable sources are reported in
+'sources' and 'complete'; an empty list with complete=false is not "none".
+"""
+
+
+def _add_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="Output in JSON format")
+    parser.add_argument(
+        "--project", "-p", dest="project", metavar="REPO", default=argparse.SUPPRESS,
+        help="Scope to project REPO instead of the current directory's project",
+    )
+    parser.add_argument(
+        "--all-projects", action="store_true",
+        help="Include every project, not only the current one",
+    )
+    parser.add_argument("--machine", help="Filter the conversation's machine")
+    parser.add_argument(
+        "--namespace",
+        help="Filter the venue namespace, for example local, container or codespace",
+    )
+
+
 def register(sub: argparse._SubParsersAction[Any]) -> None:
     placements = sub.add_parser(
-        "potential-targets", help="List cached potential placements, without discovery or allocation",
-        allow_abbrev=False,
+        "potential-targets",
+        help="List cached potential placements, without discovery or allocation",
+        allow_abbrev=False, epilog=_SCOPE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    placements.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    placements.add_argument("--all-projects", action="store_true")
-    placements.add_argument("--machine")
-    placements.add_argument("--namespace")
+    _add_scope_arguments(placements)
     placements.set_defaults(func=potential_targets)
     parser = sub.add_parser(
-        "list", help="List project bridges, including dormant workspace conversations"
+        "list", help="List project bridges, including dormant workspace conversations",
+        epilog=_SCOPE_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    parser.add_argument("--all-projects", action="store_true")
-    parser.add_argument("--machine", help="Filter the conversation's machine")
-    parser.add_argument("--namespace")
-    parser.add_argument("--status", choices=("running", "dormant", "retained"))
-    parser.add_argument("--live", action="store_true")
+    _add_scope_arguments(parser)
+    parser.add_argument("--status", choices=("running", "dormant", "retained"),
+                        help="Filter the conversation status")
+    parser.add_argument("--live", action="store_true",
+                        help="Only conversations confirmed live (live: true; unknown is excluded)")
     parser.add_argument(
         "--active", action="store_true",
         help="Only conversations with confirmed native Copilot process activity",
@@ -161,13 +206,11 @@ def register(sub: argparse._SubParsersAction[Any]) -> None:
     )
     parser.set_defaults(func=command)
     inspection = sub.add_parser(
-        "show", help="Inspect one bridge by exact workspace, native or managed identity"
+        "show", help="Inspect one bridge by exact workspace, native or managed identity",
+        epilog=_SCOPE_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     inspection.add_argument("target")
-    inspection.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    inspection.add_argument("--all-projects", action="store_true")
-    inspection.add_argument("--machine", help="Filter the conversation's machine")
-    inspection.add_argument("--namespace")
+    _add_scope_arguments(inspection)
     inspection.add_argument(
         "--host",
         dest="hosts",
