@@ -217,10 +217,14 @@ async def cancel_owed(
 
     The caller publishes ``client`` only after this returns, so no admitted
     prompt can be written to the launch ahead of the cancel, and the turn the
-    stop was owed is never resumed. A cancel that cannot be written keeps the
-    mark and raises :class:`LaunchFencePendingError` (``stop``): the reattach
-    publishes nothing, and nothing prunes or relaunches beside the owed turn
-    until a later reattach writes the cancel or the launch is found gone.
+    stop was owed is never resumed. The stop is discharged only once the mark
+    is durably cleared: a cancel that cannot be written, or a mark that cannot
+    be cleared, keeps the stop owed and raises :class:`LaunchFencePendingError`
+    (the fence's own refusal, else ``stop``). The reattach then publishes
+    nothing, so no new turn can start that a later reattach's owed cancel
+    would kill, and nothing prunes or relaunches beside the owed turn until a
+    later reattach writes the cancel and clears the mark (the cancel is
+    idempotent) or the launch is found gone.
     """
     from .session_host_launch_fence import LaunchFencePendingError
 
@@ -232,9 +236,12 @@ async def cancel_owed(
         raise LaunchFencePendingError(session.session_id, "stop", standing=current) from exc
     try:
         mark(manager, session.session_id, current, False)
-    except Exception:
-        log.warning("Could not clear the pending stop of session %s",
-                    session.session_id, exc_info=True)
+    except Exception as exc:
+        log.warning("Could not clear the pending stop of session %s (%s); the stop "
+                    "stays owed", session.session_id, type(exc).__name__)
+        if isinstance(exc, LaunchFencePendingError):
+            raise
+        raise LaunchFencePendingError(session.session_id, "stop", standing=current) from exc
     log.info("Cancelled the turn of session %s that an unconfirmed stop was owed",
              session.session_id)
 

@@ -14,7 +14,7 @@ import asyncio
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -458,6 +458,62 @@ async def test_a_cancel_that_cannot_be_sent_keeps_the_owed_stop_for_the_next_rea
     assert restarted.order == ["attach", "attach", "cancel"]
     assert not is_pending(restarted.indexed()) and restarted.host.turn is False
     submitted.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["refused", "error"])
+async def test_a_stop_mark_that_cannot_be_cleared_publishes_nothing_until_it_is(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    import agent_bridge.pending_stop as pending_stop
+
+    restarted.reachable = False
+    with pytest.raises(StopUnconfirmedError):
+        await restarted.mgr.stop_session("s1")
+    restarted.reachable = True
+    submitted = AsyncMock()
+    monkeypatch.setattr(restarted.mgr, "submit_prompt", submitted)
+    restarted.session.background_recovery_enabled = True
+    real_mark = pending_stop.mark
+
+    def unclearable(manager: Any, session_id: str, rec: Any, value: bool) -> Any:
+        if value is False:
+            if failure == "refused":
+                raise LaunchFencePendingError(session_id, "flush", standing=rec)
+            raise OSError("index write failed")
+        return real_mark(manager, session_id, rec, value)
+
+    monkeypatch.setattr(pending_stop, "mark", unclearable)
+    with pytest.raises(LaunchFencePendingError):
+        await restarted.mgr._reattach_one(
+            restarted.indexed(), restarted.session,
+            new_status=SessionStatus.IDLE, send_resume=True,
+        )
+    # The cancel was written, but the stop is still owed: nothing is published,
+    # so no new turn starts that the next reattach's owed cancel would kill.
+    assert restarted.order == ["attach", "cancel"] and restarted.host.turn is False
+    assert restarted.session.client is None
+    assert restarted.session.status is SessionStatus.STOPPED
+    assert is_pending(restarted.indexed())
+
+    monkeypatch.setattr(pending_stop, "mark", real_mark)
+    assert await restarted.mgr._reattach_one(
+        restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE, send_resume=True,
+    )
+    # The cancel is idempotent; only once the mark is cleared is the client published.
+    assert restarted.order == ["attach", "cancel", "attach", "cancel"]
+    assert not is_pending(restarted.indexed())
+    assert restarted.session.client is restarted.clients[-1]
+    assert cast(SessionStatus, restarted.session.status) is SessionStatus.IDLE
+    submitted.assert_not_awaited()
+
+    # A later reconnect owes nothing, so it never cancels the next turn.
+    restarted.host.turn = True
+    restarted.session.client = None
+    assert await restarted.mgr._reattach_one(
+        restarted.indexed(), restarted.session, new_status=SessionStatus.IDLE,
+    )
+    assert restarted.order[-1] == "attach" and restarted.host.turn is True
 
 
 @pytest.fixture

@@ -226,8 +226,19 @@ class _SessionHostConnectionMixin(
                 await require_target_hosting(target)
             if recovery_operation is not None:
                 recovery_operation.require_current()
+            from .retained_session_recovery import permission_held
+
+            # Recovery and a durable permission hold always require manual
+            # resolution; ``keep_auto_approve`` only spares a supplied callback.
+            # Settled before the Host spawns: an owner registers the launch,
+            # with its posture, while spawning.
+            manual_permissions = bool(
+                recovery_operation is not None or permission_held(self._db, target)
+                or (permission_callback and not keep_auto_approve)
+            )
             host_options: _HostLaunchOptions = {}
             if acquisition_launch is not None:
+                acquisition_launch.manual_permissions = manual_permissions
                 host_options["acquisition_launch"] = acquisition_launch
             if recovery_operation is not None:
                 host_options["recovery_operation"] = recovery_operation
@@ -303,14 +314,6 @@ class _SessionHostConnectionMixin(
                 acquisition_launch.retain_client(client)
             if recovery_operation is not None:
                 recovery_operation.session.client = client
-            from .retained_session_recovery import permission_held
-
-            # Recovery and a durable permission hold always require manual
-            # resolution; ``keep_auto_approve`` only spares a supplied callback.
-            manual_permissions = bool(
-                recovery_operation is not None or permission_held(self._db, target)
-                or (permission_callback and not keep_auto_approve)
-            )
             if manual_permissions:
                 client.auto_approve = False
             with capture_acp_parse_errors() as parse_errors:

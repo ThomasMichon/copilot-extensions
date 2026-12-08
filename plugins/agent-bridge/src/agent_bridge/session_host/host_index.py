@@ -62,7 +62,7 @@ def launch_identity(record: object) -> tuple[object, ...] | None:
 # Bridge-side facts about a launch that a record rebuilt from its far side
 # cannot know. A same-launch recovery keeps them; only an explicit value in
 # the replacement changes one: how the launch was started and a stop the
-# bridge owes it.
+# bridge owes it. A manual permission posture never loosens for its launch.
 _LAUNCH_POSTURE = ("manual_permissions", "pending_stop")
 
 
@@ -71,13 +71,16 @@ def _launch_posture_kept(current: HostRecord, replacement: HostRecord) -> dict[s
 
     A remote recovery rebuilds the record of the launch it found, which
     cannot know how that launch was started; a different launch (another
-    nonce) keeps its own.
+    nonce) keeps its own. A launch once recorded manual stays manual, so a
+    later callback-free reattach never auto-approves it.
     """
     extra = dict(replacement.extra)
     if current.nonce and current.nonce == replacement.nonce:
         for key in _LAUNCH_POSTURE:
             if key in current.extra:
                 extra.setdefault(key, current.extra[key])
+        if current.extra.get("manual_permissions") is True:
+            extra["manual_permissions"] = True
     return extra
 
 
@@ -494,13 +497,15 @@ class HostIndex:
         this durable index currently has recorded for ownership when the
         record already exists; a genuinely new record keeps its own
         caller-stamped ownership (the initial-spawn path stamps its own
-        generation at registration time).
+        generation at registration time). Re-registering the same launch
+        keeps its launch posture (:func:`_launch_posture_kept`).
         """
         with self._locked_reload():
             existing = self._records.get(record.session_id)
             if existing is not None:
                 record.owner_generation = existing.owner_generation
                 record.owner_pid = existing.owner_pid
+                record.extra = _launch_posture_kept(existing, record)
             self._records[record.session_id] = record
 
     def remove(self, session_id: str) -> bool:

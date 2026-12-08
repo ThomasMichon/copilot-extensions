@@ -5,15 +5,39 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import contextlib
+import dataclasses
 import time
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_remote_driver.session_preferences import client_preferences
 
+from .session_host.host_index import launch_identity
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
+
+
+def _hold_manual_posture(manager: SessionManager, session: Session, rec: Any) -> None:
+    """Persist a manual permission posture on ``rec``'s launch before its client is published.
+
+    A client's posture lives on its launch record, so a later reattach with no
+    callback to supply (a restart) keeps it manual. Posture only tightens: an
+    automatic launch resumed with a callback becomes manual for good. A write
+    that cannot be committed raises :class:`LaunchFencePendingError` and the
+    caller publishes nothing.
+    """
+    index = manager._host_index
+    if index is None:
+        return
+    current = index.get(session.session_id)
+    if launch_identity(current) != launch_identity(rec):
+        current = rec  # no longer indexed: the fence below refuses it
+    if (getattr(current, "extra", {}) or {}).get("manual_permissions") is True:
+        return
+    manager._fence_launch(session.session_id, current, replacement=dataclasses.replace(
+        current, extra={**current.extra, "manual_permissions": True},
+    ))
 
 
 class _SessionHostReattachMixin:
@@ -29,10 +53,13 @@ class _SessionHostReattachMixin:
         The adopted client keeps the launch's permission posture: a resuming
         caller's ``permission_callback`` resolves requests, and a launch
         recorded as manual (``manual_permissions``) never auto-approves after
-        a restart that has no callback to supply. A launch that owes a stop
-        (``pending_stop``) gets its cancel before the client is published; a
-        cancel that cannot be written publishes nothing and raises pending
-        with the stop still owed.
+        a restart that has no callback to supply. A manual client's posture is
+        durably recorded on its launch before the client is published, so it
+        only ever tightens. A launch that owes a stop (``pending_stop``) gets
+        its cancel, and the mark is durably cleared, before the client is
+        published. Any of these durable writes that fails publishes nothing
+        and raises pending (:class:`LaunchFencePendingError`), the stop still
+        owed.
         """
         self = cast("SessionManager", self)
         from . import session_manager as core
@@ -122,10 +149,11 @@ class _SessionHostReattachMixin:
                 effort_override=session.effort_override,
                 **client_preferences(session.target, self._db, rec.session_id),
             )
-            if (
+            manual = (
                 permission_callback is not None or permission_held(self._db, session.target)
                 or (getattr(rec, "extra", {}) or {}).get("manual_permissions") is True
-            ):
+            )
+            if manual:
                 client.auto_approve = False
             streams.on_transport_lost = client.mark_transport_lost
             # A hosted transport's record names its child's stderr log.
@@ -157,6 +185,10 @@ class _SessionHostReattachMixin:
             from .privileged_plugins import restore_host_launch
 
             restore_host_launch(session, rec, client)
+            if manual and retained_check is None:
+                # Retained completion keeps its record unchanged; it was
+                # registered manual.
+                _hold_manual_posture(self, session, rec)
             from .pending_stop import cancel_owed, owed_on_reattach
 
             owed = owed_on_reattach(self, session, rec) if retained_check is None else None

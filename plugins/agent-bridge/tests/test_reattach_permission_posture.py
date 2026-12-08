@@ -300,3 +300,124 @@ async def test_a_far_side_recovery_keeps_a_stop_owed_only_to_the_same_launch(
     rec = await _recover(manager, monkeypatch, _far_side("container", nonce=nonce))
 
     assert rec is not None and rec.nonce == nonce and is_pending(rec) is owed
+
+
+@pytest.mark.usefixtures("admitted")
+@pytest.mark.asyncio
+@_KINDS
+async def test_a_callback_resume_keeps_an_automatic_launch_manual_for_good(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    from agent_bridge.session_host.host_index import HostIndex
+
+    target = _target(kind, tmp_path)
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    session = _stopped(manager, tmp_db, target)
+    assert manager._host_index is not None
+    manager._host_index.register(_record(session.session_id, target))
+    clients = _live_host(manager, monkeypatch)
+
+    await manager.resume_session(session.session_id, AsyncMock(), drain=False)
+
+    assert clients[0].auto_approve is False
+    durable = HostIndex(manager._host_index._path).get(session.session_id)
+    assert durable is not None and durable.extra.get("manual_permissions") is True
+    # A restart has no callback to supply; the launch stays manual.
+    session.client, session.status = None, SessionStatus.STOPPED
+    assert await manager._reattach_one(durable, session, new_status=SessionStatus.IDLE)
+    assert clients[-1] is not clients[0] and clients[-1].auto_approve is False
+    assert await _held_for_resolution(clients[-1])
+
+
+@pytest.mark.asyncio
+async def test_a_posture_that_cannot_be_recorded_publishes_nothing(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host_launch_fence import LaunchFencePendingError
+
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    target = _target("command", tmp_path)
+    session = _stopped(manager, tmp_db, target)
+    assert manager._host_index is not None
+    rec = _record(session.session_id, target)
+    manager._host_index.register(rec)
+    _live_host(manager, monkeypatch)
+
+    def refuse(session_id: str, expected: Any, **_kwargs: Any) -> None:
+        raise LaunchFencePendingError(session_id, "flush", standing=expected)
+
+    monkeypatch.setattr(manager, "_fence_launch", refuse)
+    with pytest.raises(LaunchFencePendingError):
+        await manager._reattach_one(
+            rec, session, new_status=SessionStatus.IDLE, permission_callback=AsyncMock(),
+        )
+
+    assert session.client is None and session.status is SessionStatus.STOPPED
+    indexed = manager._host_index.get(session.session_id)
+    assert indexed is not None and "manual_permissions" not in indexed.extra
+
+
+def test_the_index_never_loosens_a_manual_launch(tmp_path: Path) -> None:
+    import dataclasses
+
+    from agent_bridge.session_host.host_index import HostIndex
+
+    target = _target("command", tmp_path)
+    index = HostIndex(tmp_path / "hosts.json")
+    index.register(_record("s1", target, manual=True))
+    for loosened in ({}, {"manual_permissions": False}):
+        record = _record("s1", target)
+        record.extra.update(loosened)
+        index.register(record)
+        assert HostIndex(tmp_path / "hosts.json").get("s1").extra["manual_permissions"] is True  # type: ignore[union-attr]
+        current = index.get("s1")
+        index.fenced_launch("s1", current, replacement=dataclasses.replace(
+            _record("s1", target), extra={**_record("s1", target).extra, **loosened},
+        ))
+        assert HostIndex(tmp_path / "hosts.json").get("s1").extra["manual_permissions"] is True  # type: ignore[union-attr]
+
+    # Another launch keeps its own posture.
+    index.register(dataclasses.replace(_record("s1", target), nonce="relaunched"))
+    assert "manual_permissions" not in HostIndex(tmp_path / "hosts.json").get("s1").extra  # type: ignore[union-attr]
+
+
+def _spawned() -> Any:
+    return SimpleNamespace(
+        local_port=49_999, host_pid=_HOST, child_pid=_CHILD, protocol_version=1,
+        state_file="host.json", nonce="nonce", boundary="local", endpoint={},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner", ["retained recovery", "manual acquisition", "automatic acquisition"],
+)
+async def test_an_owned_launch_registers_its_permission_posture(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str,
+) -> None:
+    from typing import cast
+
+    from agent_bridge.local_launch_owner import LocalLaunchOwner
+    from agent_bridge.retained_session_recovery import RetainedRecovery
+
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    session = _stopped(manager, tmp_db, _target("local", tmp_path))
+    assert manager._host_index is not None
+    if owner == "retained recovery":
+        RetainedRecovery.retain_host(
+            cast(Any, SimpleNamespace(manager=manager, session_id=session.session_id)), _spawned(),
+        )
+    else:
+        LocalLaunchOwner.retain_host(cast(Any, SimpleNamespace(
+            frontend=SimpleNamespace(manager=manager), session_id=session.session_id,
+            manual_permissions=owner == "manual acquisition",
+        )), _spawned())
+    manual = owner != "automatic acquisition"
+    rec = manager._host_index.get(session.session_id)
+    assert rec is not None and (rec.extra.get("manual_permissions") is True) is manual
+
+    # A restart has no callback to supply.
+    clients = _live_host(manager, monkeypatch)
+    assert await manager._reattach_one(rec, session, new_status=SessionStatus.IDLE)
+    assert clients[0].auto_approve is not manual
+    assert await _held_for_resolution(clients[0]) is manual

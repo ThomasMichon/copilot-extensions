@@ -123,7 +123,8 @@ class LaunchFencePendingError(RemoteHostRecoveryPendingError):
     confirmed stop, or a replacement that would clear the marker, met a
     committed ``retiring`` marker; :attr:`superseded` too, as that retirement
     now owns the launch), ``exit`` (signalled processes did not exit) or
-    ``stop`` (a reattach could not write the cancel an unconfirmed stop owes).
+    ``stop`` (a reattach could not write, or durably discharge, the cancel an
+    unconfirmed stop owes).
     ``standing`` is the indexed record that refused the commit, when known.
     ``signalled`` means local processes were already signalled, so the
     failure is a pending cleanup obligation rather than "no effects".
