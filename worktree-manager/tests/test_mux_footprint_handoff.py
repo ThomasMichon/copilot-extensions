@@ -636,8 +636,9 @@ class _Watch:
 @pytest.fixture
 def darwin(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Force-stop as on macOS, with native identity, the exit watch and the signal faked."""
+    watch = _Watch()
     state = SimpleNamespace(
-        watch=_Watch(), birth="100:1", reborn=None, open_error=None, opened=[], signals=[], on_kill=None,
+        watch=watch, birth="100:1", reborn=None, open_error=None, opened=[], signals=[], on_kill=None,
     )
     real_kill = os.kill
 
@@ -647,21 +648,21 @@ def darwin(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             raise state.open_error
         if birth != state.birth:
             raise ProcessLookupError("process identity does not match captured reference")
-        return state.watch
+        return watch
 
     def kill(pid: int, sig: int) -> None:
         if pid not in (LEGACY_PID, NEW_PID):
             real_kill(pid, sig)
             return
         state.signals.append((pid, sig))
-        state.watch.exited = True
+        watch.exited = True
         if state.on_kill is not None:
             state.on_kill()
 
     monkeypatch.setattr(handoff, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(handoff, "open_process", open_process)
     monkeypatch.setattr(handoff, "native_identity", lambda pid: (state.reborn or state.birth, False))
-    monkeypatch.setattr(handoff.os, "kill", kill)
+    monkeypatch.setattr(os, "kill", kill)
     return state
 
 
