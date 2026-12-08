@@ -59,11 +59,9 @@ AuthorityStatus = Literal["absent", "present", "unreadable", "malformed"]
 #: object (``None`` on any problem), ``problem`` one of ``""``,
 #: ``"authority absent"``, ``"authority unreadable"`` or
 #: ``"authority malformed"``, and ``text`` the file's decoded text when present.
-#: ``load`` is ``open_authority_dir(name) -> (fd, parent, leaf, problem)``
-#: (``fd`` is ``None`` with a problem when the directory is not opened)
-#: followed by ``load_at(fd, parent, leaf)``; a caller that acts on the file
-#: afterwards (the stop's retirement) keeps ``fd`` open, performs every step
-#: relative to it and checks ``still_names(parent, fd)`` before any answer.
+#: ``load`` opens the authority directory (``open_authority_dir``), reads the
+#: entry relative to it and checks ``still_names(parent, fd)`` before any
+#: answer other than unreadable; it never writes, renames or removes anything.
 #: ``strict_json(text)`` is the far-side twin of
 #: :func:`~.strict_json.strict_loads`: any record the far side acts on rejects
 #: a repeated name and a non-finite number exactly as the bridge does.
@@ -136,19 +134,15 @@ def open_authority_dir(name):
     return fd, parent, leaf, ""
 
 
-def load_at(fd, parent, leaf):
-    record, problem, text = _load_entry(fd, leaf)
-    if problem != "authority unreadable" and not still_names(parent, fd):
-        return None, "authority unreadable", ""
-    return record, problem, text
-
-
 def load(name):
     fd, parent, leaf, problem = open_authority_dir(name)
     if fd is None:
         return None, problem, ""
     try:
-        return load_at(fd, parent, leaf)
+        record, problem, text = _load_entry(fd, leaf)
+        if problem != "authority unreadable" and not still_names(parent, fd):
+            return None, "authority unreadable", ""
+        return record, problem, text
     finally:
         os.close(fd)
 

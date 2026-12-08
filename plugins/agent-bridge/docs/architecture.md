@@ -1629,19 +1629,20 @@ launch replaced the record, releases it. A lock a live competitor already holds
 is not taken over; the refusal is logged once per launch and the stop still
 runs. Mesh SSH targets take no target lock.
 
-A failed launch also retires its authority file, in a second request sent
-only after the bridge has accepted the first request's `gone` verdict; that
-second request proves the launch gone again before it retires anything. Until
-the bridge accepts a verdict the file stays as evidence, so recovery never
-reads a missing authority as a stop the bridge rejected. The stop keeps the
-authority directory it read the record from open and does every retirement
-step relative to it: the file is renamed atomically to a private name and
-removed only if it still names this session and nonce; a raced replacement
-is linked back as itself, never through a link. Nothing is reported retired,
-absent or superseded unless the path still names that same directory; a
-replaced or redirected directory is left alone and the stop stays pending. Records that lack a nonce or an
-absolute state path get an absence-only check, which never stops a live Host;
-recovery declares such a Host dead only when that check reports `gone`.
+A failed launch's cleanup is one stop request, and no stop writes, renames
+or removes the authority file. A Host never removes its own authority file,
+so a stale one is normal: a later launch of the same session clears it under
+the target lock, and recovery adopts a record only when its Host PID, start
+time, boot and launch nonce all still match. A rejected reply therefore
+leaves the launch owned with its evidence in place, and a later recovery
+settles it only on a verdict the bridge accepts; a confirmed-gone launch's
+leftover record settles as dead, the same as a missing one. Startup recovery
+reads the record's adoption-only fields (protocol version, creation time and
+reverse forwards) only after the stop has decided liveness, so a malformed
+one cannot keep a launch the stop proves gone reserved. Records that lack a
+nonce or an absolute state path get an absence-only check, which never stops
+a live Host; recovery declares such a Host dead only when that check reports
+`gone`.
 A process that leaves the launch session (`setsid` or daemonizing) is outside
 this custody.
 
@@ -1781,17 +1782,17 @@ are still inspected and stopped as described above.
   None` alone would leave the decoder's error, and with it the whole reply,
   on `__context__`. Startup recovery and the read-only probe, which callers
   await inside their own `except`, route every failure through it at their
-  boundary. A static test fails on any new chained, `from None`, in-handler
-  or in-`finally` `raise` in `session_host/`, and on a boundary that loses
-  its guard; the kept diagnostic chains and the same-host private IPC
-  modules are listed there.
-- **Phase-exact stop verdicts.** Each stop reply must be one of the
-  `(state, authority, reason)` triples allowed for its request: the first
-  request of a failed launch accepts only `kept`, and the retiring request
-  accepts `gone` only with `retired`, `absent` or `superseded`. `gone` must
-  carry a positive exit reason (host exited, host pid was reused, far side
-  rebooted); a pending-only reason never confirms. Any other triple is
-  unusable.
+  boundary, after yielding once to the event loop: a failure retrieved from
+  an awaited task is thrown into the awaiting coroutine, which chains the
+  caller's handled exception onto it again. A static test fails on any new
+  chained, `from None`, in-handler or in-`finally` `raise` in
+  `session_host/`, and on a boundary that loses its guard; the kept
+  diagnostic chains and the same-host private IPC modules are listed there.
+- **Exact stop verdicts.** Each stop reply carries exactly a `state` and a
+  `reason`, and the pair must be one the far-side script can produce: `gone`
+  only with a positive exit reason (host exited, host pid was reused, far
+  side rebooted), `pending` only with a pending reason. Any other pair, or an
+  extra field, is unusable.
 - **Checked far-side paths.** The bundle, log and authority paths are built
   by one helper that drops trailing slashes from the directory or home and
   refuses an empty, relative or root-only one, then applies the validator

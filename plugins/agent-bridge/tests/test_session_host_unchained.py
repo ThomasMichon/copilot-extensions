@@ -11,6 +11,7 @@ never decode a far-side reply, are listed separately below.
 from __future__ import annotations
 
 import ast
+import asyncio
 import subprocess
 import traceback
 from collections.abc import Awaitable, Callable
@@ -22,6 +23,7 @@ import pytest
 from agent_bridge.session_host import codespace_transport, container_transport
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 from agent_bridge.session_host.host_inventory import HostInventoryError, strict_index_hosts
+from agent_bridge.session_host.spawner import CodeSpaceSpawner, RemoteTransport
 from agent_bridge.session_host.ssh_destination import SshDestinationError, SshTransportError
 from agent_bridge.session_host.ssh_probe import probe_host
 from agent_bridge.session_host.ssh_transport import MeshSshTransport, SshRemoteError
@@ -223,6 +225,35 @@ async def test_probe_host_passes_the_transport_destination_error_without_a_chain
 
     assert error is given
     assert type(error) is SshDestinationError
+    _assert_unchained(error)
+
+
+class _FailedFutureTransport:
+    """Fails the way a failed awaited future does: thrown into the task."""
+
+    boundary = "codespace"
+
+    async def run(self, command: str, **_kwargs: object) -> tuple[int, str, str]:
+        del command
+        return await asyncio.ensure_future(self._fail())
+
+    @staticmethod
+    async def _fail() -> tuple[int, str, str]:
+        await asyncio.sleep(0)
+        raise ConnectionError("far-side read dropped")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handling", [False, True], ids=["plain", "in-handler"])
+async def test_recovery_failing_after_a_suspended_read_carries_no_chain(handling: bool) -> None:
+    spawner = CodeSpaceSpawner(
+        cast(RemoteTransport, _FailedFutureTransport()), remote_dir="/home/u/.cache/hosts",
+    )
+
+    error = await _araised(lambda: spawner.recover_record("s1"), handling=handling)
+
+    assert type(error) is ConnectionError
+    assert str(error) == "far-side read dropped"
     _assert_unchained(error)
 
 
@@ -471,7 +502,10 @@ def test_session_host_passes_no_new_errors_through_bare() -> None:
 
 # Functions whose whole body is guarded: every failure, including one a later
 # branch adds, leaves through ``raise_unchained`` with no chain, even when the
-# function is awaited inside its caller's ``except`` (startup recovery is).
+# function is awaited inside its caller's ``except`` (startup recovery is). An
+# async boundary first yields once: a failure a failed awaited future delivers
+# arrives through a throw into the task, and CPython chains every awaiting
+# frame's handled exception onto whatever unwinds back through that throw.
 _VALUE_FREE_BOUNDARIES = {
     ("spawner.py", "recover_record"),
     ("ssh_probe.py", "parse_probe_output"),
@@ -485,16 +519,18 @@ def _is_value_free_boundary(function: ast.FunctionDef | ast.AsyncFunctionDef) ->
         if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))
     ]
     guarded = body[0] if body else None
-    if len(body) != 2 or not isinstance(guarded, ast.Try):
+    exit_lines = ["raise_unchained(failure)"]
+    if isinstance(function, ast.AsyncFunctionDef):
+        exit_lines.insert(0, "await asyncio.sleep(0)")
+    if len(body) != 1 + len(exit_lines) or not isinstance(guarded, ast.Try):
         return False
-    final = body[1]
     handlers = guarded.handlers
     return (
         isinstance(guarded.body[-1], ast.Return)
         and not guarded.orelse and not guarded.finalbody and len(handlers) == 1
         and handlers[0].name is not None
         and [ast.unparse(line) for line in handlers[0].body] == [f"failure = {handlers[0].name}"]
-        and ast.unparse(final) == "raise_unchained(failure)"
+        and [ast.unparse(line) for line in body[1:]] == exit_lines
     )
 
 

@@ -1,12 +1,11 @@
-"""A failed launch keeps its far-side evidence until the bridge accepts a stop.
+"""A failed launch keeps its far-side evidence; the bridge settles it by verdict.
 
-The launch-cleanup stop is sent twice: first without retiring the authority
-file, then -- only after the bridge has accepted a ``gone`` verdict from the
-first reply -- again with retirement. A reply the bridge rejects (here, a
-verdict followed by a blank line) therefore leaves the authority in place, so
-a later recovery still reads the launch's identity and holds ownership instead
-of reading a missing file as a completed stop. The far side runs for real against
-the stand-in Session Host from ``test_hosted_remote_stop``.
+The launch-cleanup stop asks the launch's own Host to exit and never writes,
+renames or removes the authority file. A reply the bridge rejects (here, a
+verdict followed by a blank line) is not a confirmed stop, so the launch stays
+owned; a later recovery still reads the launch's identity from the file it left
+and settles the launch only on a verdict it accepts. The far side runs for
+real against the stand-in Session Host from ``test_hosted_remote_stop``.
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ class _LocalFarSide:
 
     def __init__(self, *, blank_after: frozenset[int] = frozenset()) -> None:
         self.blank_after = blank_after
-        self.retire_requests: list[bool] = []
+        self.stops: list[dict[str, object]] = []
         self.reads = 0
 
     async def run(
@@ -52,10 +51,8 @@ class _LocalFarSide:
             tail = ""
             if STOP_MARKER in command:
                 header = words[4].split("\n", 1)[0].removeprefix("ARGS = ")
-                arguments = json.loads(ast.literal_eval(header))
-                index = len(self.retire_requests)
-                self.retire_requests.append(bool(arguments["retire"]))
-                tail = "\n\n" if index in self.blank_after else ""
+                tail = "\n\n" if len(self.stops) in self.blank_after else ""
+                self.stops.append(json.loads(ast.literal_eval(header)))
             else:
                 self.reads += 1
             result = subprocess.run(
@@ -77,13 +74,16 @@ def _spawner(transport: object, root: Path) -> sp.CodeSpaceSpawner:
 
 @linux_only
 @pytest.mark.asyncio
-async def test_a_rejected_stop_reply_keeps_the_authority_and_recovery_holds(tmp_path: Path) -> None:
+async def test_a_rejected_stop_reply_keeps_ownership_until_recovery_verifies(
+    tmp_path: Path,
+) -> None:
     hosts = tmp_path / "hosts"
     hosts.mkdir()
     launch = _Host(hosts)
     try:
         # A real Host also records its own PID as ``pid``, which recovery reads.
         launch.write(pid=launch.pids[0])
+        recorded = launch.state.read_bytes()
         transport = _LocalFarSide(blank_after=frozenset({0, 1}))
         spawner = _spawner(transport, tmp_path)
 
@@ -92,54 +92,59 @@ async def test_a_rejected_stop_reply_keeps_the_authority_and_recovery_holds(tmp_
                 str(launch.state), "s1", NONCE, RuntimeError("post-launch setup failed"),
             )
 
-        # The far side did stop the Host, but its reply was rejected: no
-        # retirement was asked for and the launch's evidence survives.
+        # The far side did stop the Host, but its reply was rejected: the
+        # launch's evidence survives unchanged.
         assert launch.process.wait(timeout=10) == 0
-        assert transport.retire_requests == [False]
-        assert launch.state.exists()
+        assert len(transport.stops) == 1
+        assert launch.state.read_bytes() == recorded
 
         with pytest.raises(ConnectionError, match="could not verify death"):
             await spawner.recover_record("s1")
-        assert launch.state.exists()
 
         transport.blank_after = frozenset()
         with pytest.raises(sp.RemoteHostDeadError):
             await spawner.recover_record("s1")
-        # Recovery verifies the death but never retires the evidence itself.
-        assert transport.retire_requests == [False, False, False]
+        assert len(transport.stops) == 3
+        # No stop or recovery changes the authority file.
+        assert launch.state.read_bytes() == recorded
     finally:
         launch.close()
 
 
 @linux_only
 @pytest.mark.asyncio
-async def test_an_accepted_stop_retires_the_authority_in_a_second_request(tmp_path: Path) -> None:
+async def test_an_accepted_stop_confirms_cleanup_in_one_request(tmp_path: Path) -> None:
     launch = _Host(tmp_path)
     try:
+        recorded = launch.state.read_bytes()
         transport = _LocalFarSide()
 
         assert await _spawner(transport, tmp_path)._abort_remote_launch(
             str(launch.state), "s1", expected_nonce=NONCE,
         )
 
-        assert transport.retire_requests == [False, True]
-        assert not launch.state.exists()
+        assert len(transport.stops) == 1
+        assert "retire" not in transport.stops[0]
+        assert launch.process.wait(timeout=10) == 0
+        # The authority is left as the Host wrote it; the next launch's
+        # preparation clears it under the target lock.
+        assert launch.state.read_bytes() == recorded
     finally:
         launch.close()
 
 
 @linux_only
 @pytest.mark.asyncio
-async def test_a_rejected_retirement_reply_does_not_confirm_cleanup(tmp_path: Path) -> None:
+async def test_a_rejected_stop_reply_does_not_confirm_cleanup(tmp_path: Path) -> None:
     launch = _Host(tmp_path)
     try:
-        transport = _LocalFarSide(blank_after=frozenset({1}))
+        transport = _LocalFarSide(blank_after=frozenset({0}))
 
         assert not await _spawner(transport, tmp_path)._abort_remote_launch(
             str(launch.state), "s1", expected_nonce=NONCE,
         )
 
-        assert transport.retire_requests == [False, True]
+        assert len(transport.stops) == 1
     finally:
         launch.close()
 

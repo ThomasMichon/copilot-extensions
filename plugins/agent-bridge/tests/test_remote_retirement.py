@@ -40,7 +40,7 @@ NONCE = "this-launch"
 
 def _verdict(state: str) -> Any:
     reason = "host exited" if state == "gone" else "host did not exit"
-    payload = {"state": state, "reason": reason, "authority": "kept"}
+    payload = {"state": state, "reason": reason}
     return SimpleNamespace(exit_code=0, stdout=STOP_MARKER + json.dumps(payload))
 
 

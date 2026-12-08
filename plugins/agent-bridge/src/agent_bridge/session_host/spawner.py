@@ -634,13 +634,12 @@ class CodeSpaceSpawner:
     ) -> bool:
         """Stop a Host after post-launch setup fails, through the Host itself.
 
-        True only when the far side proves the launch gone, the bridge accepts
-        that verdict, and only then a second request (which proves the launch
-        gone again) retires its authority file (see :mod:`.remote_stop`). Until
-        the bridge has accepted a verdict the far side never removes that
-        evidence, so recovery never reads a missing authority as a stop the
-        bridge rejected. Without the launch nonce nothing is asked to stop and
-        the cleanup stays pending.
+        True only when the far side proves the launch gone and the bridge
+        accepts that verdict (see :mod:`.remote_stop`). The authority file is
+        left in place either way, so recovery never reads a missing file as a
+        stop the bridge rejected; a later launch of the same session clears it
+        under the target lock. Without the launch nonce nothing is asked to
+        stop and the cleanup stays pending.
         """
         if not expected_nonce:
             log.warning(
@@ -649,42 +648,31 @@ class CodeSpaceSpawner:
                 session_id,
             )
             return False
-        for retire in (False, True):
-            try:
-                command = remote_stop_command(
-                    state_remote, session_id, expected_nonce,
-                    pids=pids, retire_authority=retire,
-                )
-                rc, out, _err = await self._transport.run(
-                    command, timeout=30.0, raw_stdout=True,
-                )
-            except Exception as exc:
-                log.warning(
-                    "Could not stop a partially launched remote Session Host for %s (%s)",
-                    session_id,
-                    type(exc).__name__,
-                )
-                return False
-            verdict = parse_stop_verdict(rc, out, retire=retire)
-            if not verdict.gone:
-                log.warning(
-                    "Partial remote Session Host cleanup is pending for %s (%s)",
-                    session_id,
-                    verdict.reason,
-                )
-                return False
-        return True
+        try:
+            command = remote_stop_command(state_remote, session_id, expected_nonce, pids=pids)
+            rc, out, _err = await self._transport.run(command, timeout=30.0, raw_stdout=True)
+        except Exception as exc:
+            log.warning(
+                "Could not stop a partially launched remote Session Host for %s (%s)",
+                session_id,
+                type(exc).__name__,
+            )
+            return False
+        verdict = parse_stop_verdict(rc, out)
+        if not verdict.gone:
+            log.warning(
+                "Partial remote Session Host cleanup is pending for %s (%s)",
+                session_id,
+                verdict.reason,
+            )
+        return verdict.gone
 
     async def abort_spawned(
         self,
         spawned: SpawnedHost,
         session_id: str,
     ) -> bool:
-        """Stop one launched remote Host, then retire its authority record.
-
-        Retirement follows only a stop verdict the bridge has accepted; see
-        :meth:`_abort_remote_launch`.
-        """
+        """Stop one launched remote Host; see :meth:`_abort_remote_launch`."""
         pids = tuple(
             pid for pid in (spawned.host_pid, spawned.child_pid)
             if isinstance(pid, int) and pid > 1
@@ -719,11 +707,16 @@ class CodeSpaceSpawner:
         for a later attempt. Every failure, :class:`RemoteHostDeadError`
         included, keeps its type and message but carries no ``__cause__`` or
         ``__context__``, even when recovery runs inside the caller's ``except``.
+        A failure delivered by a failed awaited future reaches this frame
+        through a throw into the task, and CPython chains each awaiting
+        frame's handled exception onto whatever unwinds back through that
+        throw; yielding once first raises it from an ordinary resume instead.
         """
         try:
             return await self._recover_record(session_id)
         except Exception as error:
             failure = error
+        await asyncio.sleep(0)
         raise_unchained(failure)
 
     async def _recover_record(self, session_id: str) -> HostRecord | None:
@@ -755,9 +748,6 @@ class CodeSpaceSpawner:
             child_pid = int(state["child_pid"])
             remote_port = int(state["port"])
             version = int(state.get("version", 0))
-            protocol_version = int(state.get("protocol_version", 1))
-            created_at = float(state.get("created_at") or 0.0)
-            reverse = [str(spec) for spec in (state.get("reverse_forwards") or []) if spec]
         except (KeyError, TypeError, ValueError, OverflowError):
             raise_unchained(ConnectionError(
                 f"Remote Session Host authority record is invalid for {session_id}"
@@ -846,7 +836,7 @@ class CodeSpaceSpawner:
             stop_rc, stop_out, _stop_err = await self._transport.run(
                 stop, timeout=30.0, raw_stdout=True,
             )
-            verdict = parse_stop_verdict(stop_rc, stop_out, retire=False)
+            verdict = parse_stop_verdict(stop_rc, stop_out)
             if not verdict.gone:
                 raise ConnectionError(
                     f"Remote Session Host cleanup could not verify death for "
@@ -866,6 +856,16 @@ class CodeSpaceSpawner:
                 f"(host_pid={host_pid}, child_pid={child_pid})"
             )
 
+        # Adoption-only metadata is read after the verified-stop branch, so a
+        # malformed field never keeps a provably dead launch pending.
+        try:
+            protocol_version = int(state.get("protocol_version", 1))
+            created_at = float(state.get("created_at") or 0.0)
+            reverse = [str(spec) for spec in (state.get("reverse_forwards") or []) if spec]
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise_unchained(ConnectionError(
+                f"Remote Session Host authority record is invalid for {session_id}"
+            ))
         config = self._transport.ssh_config()
         extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)

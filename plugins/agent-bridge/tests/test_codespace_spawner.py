@@ -63,9 +63,9 @@ def _stop_arguments(command: Any) -> dict[str, Any]:
     return arguments
 
 
-def _stop_output(state: Any = "gone", reason: Any = None, authority: Any = "kept") -> str:
+def _stop_output(state: Any = "gone", reason: Any = None) -> str:
     reason = reason or ("host exited" if state == "gone" else "host did not exit")
-    return STOP_MARKER + json.dumps({"state": state, "reason": reason, "authority": authority})
+    return STOP_MARKER + json.dumps({"state": state, "reason": reason})
 
 
 def _read_output(record: Any = None, status: str = "present") -> str:
@@ -142,10 +142,7 @@ class _FakeTransport:
             self.stops.append(_stop_arguments(command))
             if self.stop_state == "gone":
                 self.liveness = "0:0"
-            # A retiring request reports the authority it retired.
-            retired = self.stop_state == "gone" and self.stops[-1]["retire"]
-            out = _stop_output(self.stop_state, authority="retired" if retired else "kept")
-            out += self.stop_tail
+            out = _stop_output(self.stop_state) + self.stop_tail
             # As ssh-manager does, stdout is trimmed unless asked for raw.
             return (0, out if raw_stdout else out.rstrip(), "")
         if READ_MARKER in command:
@@ -481,13 +478,10 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
                 assert (arguments["path"], arguments["session_id"]) == (
                     "/state/host.json", "cancelled",
                 )
-                # The authority is retired only by a second request, sent
-                # after the bridge accepted a gone verdict from the first.
-                events.append("identity-retire" if arguments["retire"] else "identity-cleanup")
+                events.append("identity-cleanup")
                 if receipt == "garbled":
                     return 0, STOP_MARKER + "{", ""
-                retired = receipt == "gone" and arguments["retire"]
-                return 0, _stop_output(receipt, authority="retired" if retired else "kept"), ""
+                return 0, _stop_output(receipt), ""
             return await super().run(command, **kwargs)
 
     transport = Transport({}, exists=True, reverse_forwards=["12001:127.0.0.1:12002"])
@@ -554,7 +548,6 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
         with pytest.raises(expected) as captured:
             await task
         assert events.count("identity-cleanup") == int(stage != "prelaunch")
-        assert events.count("identity-retire") == int(stage != "prelaunch" and receipt == "gone")
         assert bool(session_manager._codespace_lock_sessions) == unconfirmed
         assert (TargetLock("synthetic", directory=locks).read_holder() is not None) == unconfirmed
         assert core._release_codespace_claim.call_count == int(not unconfirmed)
@@ -595,8 +588,7 @@ async def test_submitted_launch_cleanup_refuses_absent_or_different_identity(
             [sys.executable, "-I", "-S", "-c", script], capture_output=True, text=True,
             timeout=10, creationflags=no_window_flags(),
         )
-        retire = bool(_stop_arguments(command)["retire"])
-        reasons.append(parse_stop_verdict(result.returncode, result.stdout, retire=retire).reason)
+        reasons.append(parse_stop_verdict(result.returncode, result.stdout).reason)
         return result.returncode, result.stdout, result.stderr
 
     owner = sp.CodeSpaceSpawner(SimpleNamespace(run=run))
@@ -763,7 +755,8 @@ async def test_post_launch_failure_requires_confirmed_remote_cleanup(
             session_id="sess1",
         )
     stops = [_stop_arguments(c) for c in transport.runs if STOP_MARKER in c]
-    assert [stop["retire"] for stop in stops] == ([False, True] if cleanup_confirmed else [False])
+    # One request; a confirmed stop leaves the authority file in place.
+    assert len(stops) == 1
 
 
 @pytest.mark.asyncio
@@ -836,7 +829,6 @@ async def test_remote_authority_stops_asymmetric_survivor_through_its_host(
     assert not any("kill " in command for command in t.runs)
     assert [stop["pids"] for stop in t.stops] == [[111, 222]]
     assert t.stops[0]["nonce_sha256"] == hashlib.sha256(b"secure-nonce").hexdigest()
-    assert t.stops[0]["retire"] is False
     assert t.stops[0]["boot"] == "boot-one"
 
 
@@ -870,7 +862,7 @@ async def test_remote_authority_without_a_nonce_never_stops_a_survivor(
     # the recorded processes and the Host's whole session are gone.
     assert t.stops == ([{
         "marker": STOP_MARKER, "path": "", "session_id": "sess1", "nonce_sha256": "",
-        "pids": [111, 222], "wait": 10.0, "retire": False, "boot": "boot-one",
+        "pids": [111, 222], "wait": 10.0, "boot": "boot-one",
     }] if checked else [])
 
 
@@ -1232,7 +1224,7 @@ async def test_required_relay_failure_aborts_before_acp_ready(
 
     assert _FakeRelay.instances[0].stopped == 1
     assert _FakeForward.instances[-1].cancelled is True
-    assert [stop["retire"] for stop in transport.stops] == [False, True]
+    assert len(transport.stops) == 1
 
 
 @pytest.mark.asyncio
@@ -1441,6 +1433,13 @@ _RECOVERY_BRANCHES: dict[str, tuple[dict[str, Any], dict[str, Any], type[Excepti
     "unsecured": ({"nonce": ""}, {}, ConnectionError, "is unsecured"),
     "no-identity": ({"boot_id": ""}, {}, ConnectionError, "lacks process identity"),
     "inconclusive": ({}, {"liveness": _RECORD_SENTINEL}, ConnectionError, "inconclusive"),
+    # Adoption-only metadata is never read for a launch the stop proves gone.
+    "dead-invalid-protocol": ({"protocol_version": _RECORD_SENTINEL}, {"liveness": "0:0"},
+                              sp.RemoteHostDeadError, "is dead"),
+    "dead-invalid-created": ({"created_at": _RECORD_SENTINEL}, {"liveness": "0:0"},
+                             sp.RemoteHostDeadError, "is dead"),
+    "dead-invalid-forwards": ({"reverse_forwards": 7}, {"liveness": "1:0"},
+                              sp.RemoteHostDeadError, "is dead"),
     "no-nonce-survivor": ({"nonce": "", "state": "stopped"}, {"liveness": "1:0"},
                           ConnectionError, "has no launch nonce"),
     # A recorded PID no stop command accepts.

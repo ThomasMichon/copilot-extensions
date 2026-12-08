@@ -323,6 +323,9 @@ async def probe_host(
         return await _probe_host(transport, path, pids, timeout=timeout, cleanup=cleanup)
     except ConnectionError as error:  # SshDestinationError included, same object
         failure = error
+    # Raised from an ordinary resume, never through a throw into the task,
+    # which would chain each awaiting frame's handled exception back on.
+    await asyncio.sleep(0)
     raise_unchained(failure)
 
 

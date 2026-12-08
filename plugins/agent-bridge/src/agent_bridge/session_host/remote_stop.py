@@ -32,18 +32,14 @@ result read-only:
   Callers that await the verdict keep their record and refuse a relaunch
   beside it; a later stop recomputes the same evidence from scratch, so a
   retry can never forget a survivor.
-* **Exact authority retirement.** Only a launch-abort asks for the authority
-  file to be retired. The script keeps the authority directory it read the
-  record from open and names the file only relative to it: a regular file is
-  renamed to a private name, which captures exactly the inode that was
-  published at that instant; it is removed only if it still names this
-  session and launch nonce and the authority path still names that directory
-  (device and inode), and is otherwise linked back as it is (a link is never
-  followed) without replacing anything published since. A directory replaced
-  or redirected at any step leaves the retirement *failed*, which keeps the
-  cleanup pending. Apart from the launch preparation, which clears a stale
-  file under the bridge's target lock before a new Host is started, no other
-  path removes the file.
+* **The authority file is left in place.** No stop removes it, and the Host
+  itself never removes it either, so a stopped launch's record stays behind
+  as evidence. Only the launch preparation, under the bridge's target lock
+  before a new Host starts, clears a stale file. A leftover record cannot be
+  mistaken for a live launch: recovery adopts a record only while its Host
+  and child are the recorded processes, so the record of a launch this stop
+  proved gone settles as dead after the same verified stop, and the
+  readiness poll accepts only its own launch nonce.
 * **One authority reader.** The stop, startup recovery, the readiness poll and
   the read-only probe all read the authority file through
   :mod:`.authority_read`: no link is followed, a FIFO never blocks, and only a
@@ -98,7 +94,6 @@ REASONS = frozenset({
     "host port unreachable",
     "host refused the stop request",
     "host did not exit",
-    "authority retirement failed",
     "stop command failed",
     "stop output missing",
     "stop output malformed",
@@ -106,46 +101,24 @@ REASONS = frozenset({
 #: The only reasons that confirm a launch gone: each is positive evidence the
 #: launch's processes ended. Every other script reason can only be pending.
 GONE_REASONS = frozenset({"host exited", "host pid was reused", "far side rebooted"})
-#: Pending reasons reported with no authority file to act on.
-_ABSENT_PENDING = frozenset({
-    "authority absent", "boot id unreadable", "process view filtered",
-    "process evidence unreadable", "a recorded pid is present without an authority",
-    "session members outlived the host", "session census unsettled",
+#: The reasons the far-side script reports for a pending stop.
+PENDING_REASONS = frozenset({
+    "authority absent", "authority unreadable", "authority malformed",
+    "authority names a different launch", "authority version unsupported",
+    "authority lacks process identity", "host lifetime is not acp",
+    "boot id unreadable", "process evidence unreadable", "process view filtered",
+    "a recorded pid is present without an authority", "host identity is ambiguous",
+    "child outlived its host", "session members outlived the host",
+    "session census unsettled", "host port unreachable",
+    "host refused the stop request", "host did not exit",
 })
-#: Pending reasons reported while an authority file is present (and kept).
-_PRESENT_PENDING = frozenset({
-    "authority unreadable", "authority malformed", "authority names a different launch",
-    "authority version unsupported", "authority lacks process identity",
-    "host lifetime is not acp", "boot id unreadable", "process evidence unreadable",
-    "process view filtered", "host identity is ambiguous", "child outlived its host",
-    "session members outlived the host", "session census unsettled",
-    "host port unreachable", "host refused the stop request", "host did not exit",
-})
-
-
-def _triples(
-    state: str, authorities: tuple[str, ...], reasons: frozenset[str],
-) -> frozenset[tuple[str, str, str]]:
-    return frozenset((state, authority, reason) for authority in authorities for reason in reasons)
-
-
-#: Every ``(state, authority, reason)`` triple a stop can report, by whether it
-#: was asked to retire the authority. ``gone`` always carries a positive exit
-#: reason (:data:`GONE_REASONS`). A non-retiring stop always keeps the file. A
-#: retiring stop reports gone only once the file was retired, was already
-#: absent or now names a newer launch; a kept or failed retirement is pending.
-STOP_TRIPLES: dict[bool, frozenset[tuple[str, str, str]]] = {
-    False: (
-        _triples("gone", ("kept",), GONE_REASONS)
-        | _triples("pending", ("kept",), _ABSENT_PENDING | _PRESENT_PENDING)
-    ),
-    True: (
-        _triples("gone", ("retired", "absent", "superseded"), GONE_REASONS)
-        | _triples("pending", ("kept",), _PRESENT_PENDING)
-        | _triples("pending", ("absent",), _ABSENT_PENDING)
-        | _triples("pending", ("failed",), frozenset({"authority retirement failed"}))
-    ),
-}
+#: Every ``(state, reason)`` pair a stop can report: ``gone`` only with a
+#: positive exit reason (:data:`GONE_REASONS`), ``pending`` only with a
+#: pending one.
+STOP_VERDICTS = frozenset(
+    {("gone", reason) for reason in GONE_REASONS}
+    | {("pending", reason) for reason in PENDING_REASONS}
+)
 
 
 #: One settled census of a launch's session, kept separate so its interleavings
@@ -357,15 +330,14 @@ session_id = args["session_id"]
 nonce_sha = args["nonce_sha256"]
 recorded_pids = [int(pid) for pid in args["pids"]]
 wait = float(args["wait"])
-retire = bool(args["retire"])
 recorded_boot = args["boot"]
 UNREADABLE = "unreadable"
 DEAD = ("Z", "X")
 
 
-def finish(state, reason, authority="kept"):
+def finish(state, reason):
     sys.stdout.write(args["marker"] + json.dumps(
-        {"state": state, "reason": reason, "authority": authority}))
+        {"state": state, "reason": reason}))
     sys.stdout.flush()
     raise SystemExit(0)
 
@@ -430,17 +402,10 @@ def without_authority():
     return settled(census(recorded_pids[0]))
 
 
-# The authority directory stays open for the whole script: the record is read
-# from it and a retirement acts only relative to it (see ``retire_authority``).
-authority_fd, parent, leaf, problem = (
-    open_authority_dir(path) if path else (None, "", "", "authority absent"))
-record = None
-if authority_fd is not None:
-    record, problem, _text = load_at(authority_fd, parent, leaf)
+record, problem, _text = load(path) if path else (None, "authority absent", "")
 if record is None:
     if problem == "authority absent":
-        state, reason = without_authority()
-        finish(state, reason, "absent" if retire else "kept")
+        finish(*without_authority())
     finish("pending", problem)
 if not names_launch(record):
     finish("pending", "authority names a different launch")
@@ -531,59 +496,6 @@ def request_stop(deadline):
     return "" if sent else "host refused the stop request"
 
 
-def retire_authority():
-    # Every step names the entry relative to the directory the record was read
-    # from, and nothing is reported done unless the authority path still names
-    # that directory: a replaced or redirected directory is left as it is.
-    fd = authority_fd
-    if fd is None or not still_names(parent, fd):
-        return "failed"
-    try:
-        if not stat.S_ISREG(os.lstat(leaf, dir_fd=fd).st_mode):
-            return "failed"
-        tomb = "%s.retired-%s" % (leaf, os.urandom(8).hex())
-        os.rename(leaf, tomb, src_dir_fd=fd, dst_dir_fd=fd)
-    except FileNotFoundError:
-        return "absent" if still_names(parent, fd) else "failed"
-    except OSError:
-        return "failed"
-    captured = _load_entry(fd, tomb)[0]
-    if captured is not None and names_launch(captured) and still_names(parent, fd):
-        try:
-            os.unlink(tomb, dir_fd=fd)
-        except OSError:
-            return "failed"
-        return "retired" if still_names(parent, fd) else "failed"
-    # Not provably ours, or no longer at the authority path: put back exactly
-    # the entry that was renamed (never following it), replacing nothing newer.
-    try:
-        os.link(tomb, leaf, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-    except FileExistsError:
-        pass
-    except OSError:
-        # An entry that cannot be linked (a directory swapped in after the
-        # check) is renamed back only while nothing has taken its place.
-        try:
-            os.lstat(leaf, dir_fd=fd)
-        except FileNotFoundError:
-            try:
-                os.rename(tomb, leaf, src_dir_fd=fd, dst_dir_fd=fd)
-            except OSError:
-                pass
-        except OSError:
-            pass
-        return "failed"
-    try:
-        os.unlink(tomb, dir_fd=fd)
-    except OSError:
-        return "failed"
-    # Superseded only when the record put back names another launch: this
-    # launch's own record restored after a failed check is not retired.
-    if captured is not None and not names_launch(captured) and still_names(parent, fd):
-        return "superseded"
-    return "failed"
-
-
 deadline = time.monotonic() + wait
 state, reason = assess()
 sent = False
@@ -603,12 +515,7 @@ while state == "live":
             sent = True
     time.sleep(0.1 if sent else 0.25)
     state, reason = assess()
-authority = "kept"
-if state == "gone" and retire:
-    authority = retire_authority()
-    if authority == "failed":
-        state, reason = "pending", "authority retirement failed"
-finish(state, reason, authority)
+finish(state, reason)
 """
 
 
@@ -618,13 +525,12 @@ class StopVerdict:
 
     ``gone`` is true only on positive evidence that the launch's Host, child
     and session members have all exited; every other answer is pending.
-    ``reason`` is drawn from :data:`REASONS`. ``authority`` reports what a
-    retiring stop did with the authority file (``kept`` when not asked).
+    ``reason`` is drawn from :data:`REASONS`. No stop removes the
+    authority file.
     """
 
     gone: bool
     reason: str
-    authority: str = "kept"
 
 
 def remote_stop_command(
@@ -634,7 +540,6 @@ def remote_stop_command(
     *,
     pids: tuple[int, ...] = (),
     wait_seconds: float = 10.0,
-    retire_authority: bool = False,
     boot_id: str = "",
 ) -> str:
     """Far-side command that stops one launch through its own Session Host.
@@ -660,8 +565,8 @@ def remote_stop_command(
     if not all(type(pid) is int and 1 < pid <= _MAX_PID for pid in pids):
         raise ValueError("far-side stop pids must be integers in 2..PID_MAX_LIMIT")
     if state_path == "" and nonce == "":
-        if not pids or retire_authority:
-            raise ValueError("an absence-only check requires pids and retires nothing")
+        if not pids:
+            raise ValueError("an absence-only check requires pids")
     else:
         checked_remote_path(state_path)
         if not isinstance(nonce, str) or not nonce:
@@ -677,27 +582,22 @@ def remote_stop_command(
         "nonce_sha256": hashlib.sha256(nonce.encode("utf-8")).hexdigest() if nonce else "",
         "pids": list(pids),
         "wait": float(wait_seconds),
-        "retire": bool(retire_authority),
         "boot": boot_id,
     })
     script = f"ARGS = {args!r}\n{_SCRIPT}"
     return f"python3 -I -S -c {shlex.quote(script)}"
 
 
-def parse_stop_verdict(
-    returncode: int | None, output: str | None, *, retire: bool,
-) -> StopVerdict:
+def parse_stop_verdict(returncode: int | None, output: str | None) -> StopVerdict:
     """Classify a stop command's result; anything unexpected is pending.
 
     The verdict is read only from the reply's one standalone final line
     (see :func:`~.authority_read.final_verdict`) and decoded as strict JSON
     (:func:`~.strict_json.strict_loads`), so a repeated name is malformed,
-    never whichever value came last. ``retire`` is whether the
-    request asked for authority retirement; its ``(state, authority, reason)``
-    triple must be one that request can produce (:data:`STOP_TRIPLES`). Only
-    a positive exit reason confirms a launch gone, a request that kept the
-    authority never confirms a retirement, and a retiring request whose
-    authority was kept never confirms a gone launch.
+    never whichever value came last. It must carry exactly ``state`` and
+    ``reason``, and that pair must be one the script can produce
+    (:data:`STOP_VERDICTS`), so only a positive exit reason confirms a launch
+    gone.
     """
     if returncode != 0:
         return StopVerdict(False, "stop command failed")
@@ -708,15 +608,13 @@ def parse_stop_verdict(
         data = strict_loads(body) if body is not None else None
     except StrictJsonError:
         data = None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or set(data) != {"state", "reason"}:
         return StopVerdict(False, "stop output malformed")
     state = data.get("state")
     reason = data.get("reason")
-    authority = data.get("authority")
     if (
         not isinstance(state, str) or not isinstance(reason, str)
-        or not isinstance(authority, str)
-        or (state, authority, reason) not in STOP_TRIPLES[bool(retire)]
+        or (state, reason) not in STOP_VERDICTS
     ):
         return StopVerdict(False, "stop output malformed")
-    return StopVerdict(state == "gone", reason, authority)
+    return StopVerdict(state == "gone", reason)

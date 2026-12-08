@@ -43,7 +43,7 @@ DESTINATION = {
     "hostname": HOST, "port": "22", "user": USER,
     "machine_id": "0123456789abcdef0123456789abcdef",
 }
-GONE = STOP_MARKER + json.dumps({"state": "gone", "reason": "host exited", "authority": "kept"})
+GONE = STOP_MARKER + json.dumps({"state": "gone", "reason": "host exited"})
 
 
 def _record(*, legacy: bool = False) -> SimpleNamespace:

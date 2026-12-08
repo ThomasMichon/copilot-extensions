@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
 import stat
 import sys
 from collections.abc import Callable
@@ -25,7 +24,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from test_hosted_remote_stop import NONCE, _retires, linux_only
+from test_hosted_remote_stop import NONCE, linux_only
 from test_session_host_abort_evidence import _LocalFarSide, _spawner
 
 from agent_bridge.session_host import spawner as sp
@@ -247,7 +246,7 @@ async def test_recovery_keeps_ownership_unless_the_authority_is_absent(
         await asyncio.wait_for(_spawner(transport, tmp_path).recover_record("s1"), timeout=60)
 
     assert transport.reads == 1
-    assert transport.retire_requests == []
+    assert transport.stops == []
 
 
 @linux_only
@@ -270,7 +269,7 @@ async def test_recovery_keeps_ownership_when_the_parent_is_unreachable(
         await asyncio.wait_for(_spawner(transport, remote_dir).recover_record("s1"), timeout=60)
 
     assert transport.reads == 1
-    assert transport.retire_requests == []
+    assert transport.stops == []
 
 
 # POSIX-only flag; the cases that use it skip elsewhere.
@@ -500,44 +499,40 @@ async def test_the_ready_poll_needs_positive_integer_fields(ready: dict[str, Any
 
 
 class _Verdicts:
-    """Answers each stop request with the next scripted ``(state, authority)``."""
+    """Answers each stop request with the next scripted verdict body."""
 
     boundary = "container"
 
-    def __init__(self, *verdicts: tuple[str, str]) -> None:
+    def __init__(self, *verdicts: dict[str, object]) -> None:
         self.verdicts = list(verdicts)
-        self.retires: list[bool] = []
+        self.requests = 0
 
     async def run(self, command: str, **_kwargs: object) -> tuple[int, str, str]:
         assert STOP_MARKER in command
-        self.retires.append(_retires(shlex.split(command)[4]))
-        state, authority = self.verdicts.pop(0)
-        reason = "host exited" if state == "gone" else "host did not exit"
-        return 0, STOP_MARKER + json.dumps(
-            {"state": state, "reason": reason, "authority": authority}), ""
+        self.requests += 1
+        return 0, STOP_MARKER + json.dumps(self.verdicts.pop(0)), ""
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("verdicts", "confirmed", "retires"), [
-    ([("gone", "kept"), ("gone", "retired")], True, [False, True]),
-    ([("gone", "kept"), ("gone", "absent")], True, [False, True]),
-    ([("gone", "kept"), ("gone", "superseded")], True, [False, True]),
-    # Phase 1 never retires; a reply claiming it did is not this request's.
-    ([("gone", "retired")], False, [False]),
-    ([("gone", "absent")], False, [False]),
-    # Phase 2 is gone only once the authority left; a kept one is pending.
-    ([("gone", "kept"), ("gone", "kept")], False, [False, True]),
-    ([("gone", "kept"), ("gone", "failed")], False, [False, True]),
+@pytest.mark.parametrize(("verdict", "confirmed"), [
+    ({"state": "gone", "reason": "host exited"}, True),
+    ({"state": "gone", "reason": "far side rebooted"}, True),
+    # Only a positive exit reason confirms a launch gone.
+    ({"state": "gone", "reason": "host did not exit"}, False),
+    ({"state": "pending", "reason": "host did not exit"}, False),
+    # A stop never reports on the authority file; a reply that does is not
+    # this script's.
+    ({"state": "gone", "reason": "host exited", "authority": "retired"}, False),
 ])
-async def test_each_cleanup_phase_accepts_only_its_own_verdicts(
-    tmp_path: Path, verdicts: list[tuple[str, str]], confirmed: bool, retires: list[bool],
+async def test_launch_cleanup_is_one_stop_confirmed_only_by_its_own_verdict(
+    tmp_path: Path, verdict: dict[str, object], confirmed: bool,
 ) -> None:
-    transport = _Verdicts(*verdicts)
+    transport = _Verdicts(verdict)
 
     assert await _spawner(transport, tmp_path)._abort_remote_launch(
         str(tmp_path / "hosts" / "host-s1.json"), "s1", expected_nonce=NONCE,
     ) is confirmed
-    assert transport.retires == retires
+    assert transport.requests == 1
 
 
 @linux_only

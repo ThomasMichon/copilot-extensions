@@ -6,8 +6,8 @@ loopback, publishes a version-2 authority (boot id, start times, nonce), answers
 ATTACH for its own nonce with HELLO and, on TERMINATE, kills its child and
 exits. The script must ask only the Host its authority names, report *gone*
 only on positive evidence that the Host, its child and every member of its
-session have exited, keep everything else *pending*, and retire the authority
-file only when the retired inode still names this launch.
+session have exited, keep everything else *pending*, and never write, rename
+or remove the authority file.
 """
 
 from __future__ import annotations
@@ -20,14 +20,13 @@ import json
 import os
 import shlex
 import signal
-import stat
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -58,9 +57,7 @@ NONCE = "this-launch"
 
 # A stand-in Session Host. argv: authority path, events path, nonce, lifetime,
 # mode. Modes: obey (kill the child and exit), refuse (close without HELLO),
-# ignore (HELLO, then never exit), orphan (leave a session member behind),
-# replace (publish a replacement launch's authority, then exit), garble
-# (overwrite the authority with garbage, then exit).
+# ignore (HELLO, then never exit), orphan (leave a session member behind).
 _HOST = r"""
 import json, os, socket, struct, subprocess, sys
 path, events, nonce, lifetime, mode = sys.argv[1:6]
@@ -128,11 +125,6 @@ while True:
     if mode == "orphan":
         orphan = subprocess.Popen(["sleep", "60"])
         note("orphan %d" % orphan.pid)
-    if mode == "replace":
-        publish({**state, "nonce": "replacement-launch"})
-    if mode == "garble":
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write("{not json")
     child.kill()
     child.wait()
     conn.close()
@@ -160,13 +152,6 @@ def _wait_dead(pid: int, timeout: float = 10.0) -> None:
     assert not _alive(pid)
 
 
-def _retires(script: str) -> bool:
-    """Whether a stop script was built to retire the authority."""
-    first = script.split("\n", 1)[0]
-    assert first.startswith("ARGS = ")
-    return bool(json.loads(ast.literal_eval(first[len("ARGS = "):]))["retire"])
-
-
 def _run(command: str) -> StopVerdict:
     words = shlex.split(command)
     assert words[:4] == ["python3", "-I", "-S", "-c"]
@@ -174,7 +159,7 @@ def _run(command: str) -> StopVerdict:
         [sys.executable, "-I", "-S", "-c", words[4]],
         capture_output=True, text=True, timeout=90, creationflags=no_window_flags(),
     )
-    return parse_stop_verdict(result.returncode, result.stdout, retire=_retires(words[4]))
+    return parse_stop_verdict(result.returncode, result.stdout)
 
 
 class _Host:
@@ -208,11 +193,10 @@ class _Host:
         self.state.write_text(json.dumps({**self.authority, **changes}), encoding="utf-8")
 
     def stop(self, *, nonce: str = NONCE, path: str | None = None, wait: float = 10.0,
-             retire: bool = False, pids: tuple[int, ...] | None = None) -> StopVerdict:
+             pids: tuple[int, ...] | None = None) -> StopVerdict:
         return _run(remote_stop_command(
             str(self.state) if path is None else path, "s1", nonce,
             pids=self.pids if pids is None else pids, wait_seconds=wait,
-            retire_authority=retire,
         ))
 
     def kill(self) -> None:
@@ -255,13 +239,19 @@ def host_factory(tmp_path: Path) -> Iterator[Any]:
 def test_stop_asks_the_host_and_confirms_its_session_is_empty(host_factory: Any) -> None:
     launch = host_factory()
 
+    recorded = launch.state.read_bytes()
+    listing = sorted(entry.name for entry in launch.state.parent.iterdir())
+
     verdict = launch.stop()
 
-    assert verdict == StopVerdict(True, "host exited", "kept")
+    assert verdict == StopVerdict(True, "host exited")
     assert launch.noted() == ["attach", "terminate"]
     assert launch.process.wait(timeout=10) == 0
     assert not _alive(launch.child)
-    assert launch.state.exists()
+    # A confirmed stop leaves the authority exactly as the Host left it; the
+    # next launch's preparation clears it under the target lock.
+    assert launch.state.read_bytes() == recorded
+    assert sorted(entry.name for entry in launch.state.parent.iterdir()) == listing
 
 
 @linux_only
@@ -281,7 +271,7 @@ def test_a_session_member_outliving_the_host_stays_pending_on_every_retry(
 
     assert (first.gone, first.reason) == (False, "session members outlived the host")
     assert (again.gone, again.reason) == (False, "session members outlived the host")
-    assert launch.stop() == StopVerdict(True, "host exited", "kept")
+    assert launch.stop() == StopVerdict(True, "host exited")
 
 
 @linux_only
@@ -290,7 +280,7 @@ def test_an_authority_naming_another_launch_is_never_asked_to_stop(host_factory:
 
     verdict = launch.stop(nonce="another-launch")
 
-    assert verdict == StopVerdict(False, "authority names a different launch", "kept")
+    assert verdict == StopVerdict(False, "authority names a different launch")
     assert launch.noted() == []
     assert launch.process.poll() is None
 
@@ -309,9 +299,9 @@ def test_a_symlinked_authority_is_never_followed(
     launch.state.unlink()
     launch.state.symlink_to(elsewhere)
 
-    verdict = launch.stop(retire=True)
+    verdict = launch.stop()
 
-    assert verdict == StopVerdict(False, "authority unreadable", "kept")
+    assert verdict == StopVerdict(False, "authority unreadable")
     assert launch.noted() == []
     assert launch.process.poll() is None
     assert launch.state.is_symlink()
@@ -331,7 +321,7 @@ def test_a_host_that_does_not_stop_stays_pending(
 
     verdict = launch.stop(wait=1.0)
 
-    assert verdict == StopVerdict(False, reason, "kept")
+    assert verdict == StopVerdict(False, reason)
     assert set(launch.noted()) == events
     assert launch.noted().count("terminate") <= 1
     assert launch.process.poll() is None and _alive(launch.child)
@@ -343,42 +333,10 @@ def test_a_live_host_without_acp_lifetime_is_never_asked(host_factory: Any) -> N
 
     verdict = launch.stop()
 
-    assert verdict == StopVerdict(False, "host lifetime is not acp", "kept")
+    assert verdict == StopVerdict(False, "host lifetime is not acp")
     assert launch.noted() == []
     launch.kill()
-    assert launch.stop() == StopVerdict(True, "host exited", "kept")
-
-
-@linux_only
-def test_retiring_a_stopped_launch_removes_exactly_its_authority(host_factory: Any) -> None:
-    launch = host_factory()
-
-    verdict = launch.stop(retire=True)
-
-    assert verdict == StopVerdict(True, "host exited", "retired")
-    assert not launch.state.exists()
-    assert list(launch.state.parent.glob("host-s1.json*")) == []
-
-
-@linux_only
-def test_retiring_never_removes_a_replacement_published_meanwhile(host_factory: Any) -> None:
-    launch = host_factory(mode="replace")
-
-    verdict = launch.stop(retire=True)
-
-    assert verdict == StopVerdict(True, "host exited", "superseded")
-    assert json.loads(launch.state.read_text(encoding="utf-8"))["nonce"] == "replacement-launch"
-    assert list(launch.state.parent.glob("host-s1.json.*")) == []
-
-
-@linux_only
-def test_an_unreadable_retired_authority_is_restored_and_pending(host_factory: Any) -> None:
-    launch = host_factory(mode="garble")
-
-    verdict = launch.stop(retire=True)
-
-    assert verdict == StopVerdict(False, "authority retirement failed", "failed")
-    assert launch.state.read_text(encoding="utf-8") == "{not json"
+    assert launch.stop() == StopVerdict(True, "host exited")
 
 
 @linux_only
@@ -392,12 +350,10 @@ def test_without_an_authority_only_absent_pids_and_an_empty_session_are_gone(
     unnamed = launch.stop(pids=())
     launch.kill()
     absent = launch.stop()
-    retired = launch.stop(retire=True)
 
-    assert present == StopVerdict(False, "a recorded pid is present without an authority", "kept")
-    assert unnamed == StopVerdict(False, "authority absent", "kept")
-    assert absent == StopVerdict(True, "host exited", "kept")
-    assert retired == StopVerdict(True, "host exited", "absent")
+    assert present == StopVerdict(False, "a recorded pid is present without an authority")
+    assert unnamed == StopVerdict(False, "authority absent")
+    assert absent == StopVerdict(True, "host exited")
     assert launch.noted() == []
 
 
@@ -409,8 +365,8 @@ def test_an_absence_only_check_names_no_host(host_factory: Any) -> None:
     launch.kill()
     dead = _run(remote_stop_command("", "s1", "", pids=launch.pids))
 
-    assert live == StopVerdict(False, "a recorded pid is present without an authority", "kept")
-    assert dead == StopVerdict(True, "host exited", "kept")
+    assert live == StopVerdict(False, "a recorded pid is present without an authority")
+    assert dead == StopVerdict(True, "host exited")
     assert launch.noted() == []
 
 
@@ -430,8 +386,8 @@ def test_dead_roots_with_a_live_session_member_are_pending_until_a_reboot(
         os.kill(orphan, _SIGKILL)
     _wait_dead(orphan)
 
-    assert same_boot == StopVerdict(False, "session members outlived the host", "kept")
-    assert rebooted == StopVerdict(True, "far side rebooted", "kept")
+    assert same_boot == StopVerdict(False, "session members outlived the host")
+    assert rebooted == StopVerdict(True, "far side rebooted")
 
 
 @linux_only
@@ -446,8 +402,8 @@ def test_process_identity_decides_reuse_and_ambiguity(host_factory: Any) -> None
     launch.write(host_start_ticks="1")
     ambiguous = launch.stop(wait=1.0)
 
-    assert reused == StopVerdict(True, "host pid was reused", "kept")
-    assert ambiguous == StopVerdict(False, "host identity is ambiguous", "kept")
+    assert reused == StopVerdict(True, "host pid was reused")
+    assert ambiguous == StopVerdict(False, "host identity is ambiguous")
     assert launch.noted() == []
     assert launch.process.poll() is None
 
@@ -461,7 +417,7 @@ def test_a_child_outliving_its_host_is_pending(host_factory: Any) -> None:
     launch.write(host_pid=gone.pid)
     verdict = launch.stop()
 
-    assert verdict == StopVerdict(False, "child outlived its host", "kept")
+    assert verdict == StopVerdict(False, "child outlived its host")
     assert launch.noted() == []
 
 
@@ -495,220 +451,25 @@ def test_a_malformed_authority_is_pending(host_factory: Any, content: str) -> No
     launch = host_factory()
     launch.state.write_text(content, encoding="utf-8")
 
-    assert launch.stop() == StopVerdict(False, "authority malformed", "kept")
+    assert launch.stop() == StopVerdict(False, "authority malformed")
     assert launch.noted() == []
 
 
 @linux_only
-@pytest.mark.parametrize("retire", [False, True])
 def test_an_unreachable_authority_directory_is_never_absent(
-    host_factory: Any, tmp_path: Path, retire: bool,
+    host_factory: Any, tmp_path: Path,
 ) -> None:
     # A dangling link on the way to the authority is not a missing file: the
-    # stop stays pending and never retires or confirms the launch gone.
+    # stop stays pending and never confirms the launch gone.
     launch = host_factory()
     launch.kill()
     hosts = tmp_path / "hosts"
     hosts.symlink_to(tmp_path / "unmounted")
 
-    verdict = launch.stop(path=str(hosts / "host-s1.json"), retire=retire)
+    verdict = launch.stop(path=str(hosts / "host-s1.json"))
 
-    assert verdict == StopVerdict(False, "authority unreadable", "kept")
+    assert verdict == StopVerdict(False, "authority unreadable")
     assert launch.noted() == []
-
-
-class _StepHook:
-    """``os`` for the far-side retirement: for each ``step`` (an ``os``
-    function name) runs its ``change`` once, just before that step's
-    ``call``-th call."""
-
-    def __init__(self, hooks: dict[str, tuple[int, Any]]) -> None:
-        self._hooks = dict(hooks)
-
-    def __getattr__(self, name: str) -> Any:
-        target = getattr(os, name)
-        if name not in self._hooks:
-            return target
-
-        def hooked(*args: Any, **kwargs: Any) -> Any:
-            if name in self._hooks:
-                call, change = self._hooks[name]
-                if call == 1:
-                    del self._hooks[name]
-                    change()
-                else:
-                    self._hooks[name] = (call - 1, change)
-            return target(*args, **kwargs)
-
-        return hooked
-
-
-def _retire_after_read(
-    name: Path, step: str, change: Any, call: int = 1,
-    then: tuple[str, Any] | None = None,
-) -> str:
-    """Read the authority as the stop does, then retire it with ``change``
-    made just before the retirement's ``step`` (and ``then``'s change just
-    before its first step)."""
-    from agent_bridge.session_host import remote_stop
-    from agent_bridge.session_host.authority_read import LOAD_SNIPPET
-
-    tree = ast.parse(remote_stop._SCRIPT)
-    source = next(
-        ast.get_source_segment(remote_stop._SCRIPT, node)
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "retire_authority"
-    )
-    namespace: dict[str, Any] = {
-        "os": os, "stat": stat, "json": json,
-        "names_launch": lambda record: record.get("nonce") == NONCE,
-    }
-    exec(LOAD_SNIPPET + (source or ""), namespace)
-    fd, parent, leaf, problem = namespace["open_authority_dir"](str(name))
-    assert fd is not None, problem
-    try:
-        record, problem, _text = namespace["load_at"](fd, parent, leaf)
-        assert (record, problem) == ({"nonce": NONCE}, "")
-        namespace.update(
-            authority_fd=fd, parent=parent, leaf=leaf,
-            os=_StepHook({step: (call, change), **({then[0]: (1, then[1])} if then else {})}),
-        )
-        return cast("str", namespace["retire_authority"]())
-    finally:
-        os.close(fd)
-
-
-_OURS = json.dumps({"nonce": NONCE})
-_THEIRS = json.dumps({"nonce": "replacement"})
-
-
-@linux_only
-@pytest.mark.parametrize("step", ["lstat", "rename"])
-@pytest.mark.parametrize("change", [
-    "entry-removed", "directory-replaced", "directory-removed", "link-redirected",
-    "link-dangling", "entry-symlink", "entry-directory", "unchanged",
-])
-def test_retirement_acts_only_in_the_directory_it_read(
-    tmp_path: Path, step: str, change: str,
-) -> None:
-    # The record was read through an open directory; the directory or entry
-    # then changes before retirement acts. Every step is relative to the
-    # directory read, and nothing is reported done unless the path still
-    # names it: a replacement directory's record is never touched, and no
-    # retired entry is left stranded under a temporary name.
-    real = tmp_path / "real"
-    real.mkdir()
-    (real / "host-s1.json").write_text(_OURS)
-    hosts = tmp_path / "hosts"
-    hosts.symlink_to(real)
-    name = hosts / "host-s1.json"
-
-    def apply() -> None:
-        if change == "entry-removed":
-            (real / "host-s1.json").unlink()
-        elif change == "directory-replaced":
-            hosts.unlink()
-            hosts.mkdir()
-            (hosts / "host-s1.json").write_text(_THEIRS)
-        elif change == "directory-removed":
-            hosts.unlink()
-        elif change in ("link-redirected", "link-dangling"):
-            other = tmp_path / ("other" if change == "link-redirected" else "unmounted")
-            if change == "link-redirected":
-                other.mkdir()
-                (other / "host-s1.json").write_text(_THEIRS)
-            (tmp_path / "next").symlink_to(other)
-            (tmp_path / "next").replace(hosts)
-        elif change == "entry-symlink":
-            (tmp_path / "elsewhere.json").write_text(_OURS)
-            (real / "host-s1.json").unlink()
-            (real / "host-s1.json").symlink_to(tmp_path / "elsewhere.json")
-        elif change == "entry-directory":
-            (real / "host-s1.json").unlink()
-            (real / "host-s1.json").mkdir()
-
-    authority = _retire_after_read(name, step, apply)
-
-    expected = {"entry-removed": "absent", "unchanged": "retired"}.get(change, "failed")
-    assert authority == expected
-    # Nothing is stranded under a temporary name in either directory.
-    for directory in (real, tmp_path / "other", tmp_path / "hosts"):
-        if directory.is_dir():
-            assert [entry.name for entry in directory.iterdir() if ".retired-" in entry.name] == []
-    if change in ("directory-replaced", "link-redirected"):
-        # The current path's record (another launch's) is intact and the
-        # directory read still holds this launch's record.
-        assert name.read_text() == _THEIRS
-        assert (real / "host-s1.json").read_text() == _OURS
-    if change == "directory-removed":
-        assert (real / "host-s1.json").read_text() == _OURS
-    if change == "entry-symlink":
-        # The swapped-in link is put back as itself, never as its target.
-        assert (real / "host-s1.json").is_symlink()
-        assert os.readlink(real / "host-s1.json") == str(tmp_path / "elsewhere.json")
-    if change == "entry-directory":
-        assert (real / "host-s1.json").is_dir()
-
-
-@linux_only
-def test_retirement_restores_another_launchs_record_in_place(tmp_path: Path) -> None:
-    # The entry was replaced by another launch's record after the read: the
-    # retirement captures it, sees it is not this launch's and links it back.
-    (tmp_path / "hosts").mkdir()
-    name = tmp_path / "hosts" / "host-s1.json"
-    name.write_text(_OURS)
-
-    def replace() -> None:
-        name.write_text(_THEIRS)
-
-    assert _retire_after_read(name, "rename", replace) == "superseded"
-    assert name.read_text() == _THEIRS
-    assert [entry.name for entry in (tmp_path / "hosts").iterdir()] == ["host-s1.json"]
-
-
-@linux_only
-def test_retirement_never_reports_its_own_restored_record_superseded(tmp_path: Path) -> None:
-    # This launch's record is captured, but the directory check after the
-    # capture fails for a moment (a home link being re-created): the record
-    # is put back, and the path names the directory again by the end. The
-    # record at the path is still this launch's, so nothing was superseded.
-    (tmp_path / "hosts").mkdir()
-    name = tmp_path / "hosts" / "host-s1.json"
-    name.write_text(_OURS)
-
-    def lookup_fails() -> None:
-        raise FileNotFoundError(2, "No such file or directory")
-
-    # The second directory check is the one after the capture.
-    assert _retire_after_read(name, "stat", lookup_fails, call=2) == "failed"
-    assert name.read_text() == _OURS
-    assert [entry.name for entry in (tmp_path / "hosts").iterdir()] == ["host-s1.json"]
-
-
-@linux_only
-def test_an_unlinkable_retired_entry_never_replaces_a_newer_record(tmp_path: Path) -> None:
-    # Another launch's record was captured, so it is to be put back; the
-    # link fails for a reason other than an existing entry, and a newer
-    # record has taken the path by then. The retired entry stays under its
-    # temporary name rather than being renamed over the newer record.
-    (tmp_path / "hosts").mkdir()
-    name = tmp_path / "hosts" / "host-s1.json"
-    name.write_text(_OURS)
-    newer = json.dumps({"nonce": "newer"})
-
-    def replace() -> None:
-        name.write_text(_THEIRS)
-
-    def newer_then_refuse() -> None:
-        name.write_text(newer)
-        raise PermissionError(1, "Operation not permitted")
-
-    authority = _retire_after_read(name, "rename", replace, then=("link", newer_then_refuse))
-
-    assert authority == "failed"
-    assert name.read_text() == newer
-    retired = [entry for entry in (tmp_path / "hosts").iterdir() if ".retired-" in entry.name]
-    assert [entry.read_text() for entry in retired] == [_THEIRS]
 
 
 @linux_only
@@ -721,7 +482,7 @@ def test_a_non_regular_authority_is_unreadable_without_blocking(host_factory: An
     launch.state.unlink()
     os.mkfifo(launch.state)
 
-    assert launch.stop() == StopVerdict(False, "authority unreadable", "kept")
+    assert launch.stop() == StopVerdict(False, "authority unreadable")
     assert launch.noted() == []
     assert launch.process.poll() is None
 
@@ -743,14 +504,14 @@ def _arguments(command: str) -> dict[str, Any]:
 def test_the_command_carries_only_the_nonce_digest() -> None:
     command = remote_stop_command(
         "/home/u/.agent-bridge/session-hosts/host-s1.json", "s1", "secret-nonce",
-        pids=(900, 901), wait_seconds=5.0, retire_authority=True,
+        pids=(900, 901), wait_seconds=5.0,
     )
 
     assert "secret-nonce" not in command
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": "/home/u/.agent-bridge/session-hosts/host-s1.json",
         "session_id": "s1", "nonce_sha256": hashlib.sha256(b"secret-nonce").hexdigest(),
-        "pids": [900, 901], "wait": 5.0, "retire": True, "boot": "",
+        "pids": [900, 901], "wait": 5.0, "boot": "",
     }
 
 
@@ -765,7 +526,6 @@ def test_the_command_carries_only_the_nonce_digest() -> None:
     (("/state.json", "s1", "n"), {"wait_seconds": 0.0}),
     (("/state.json", "s1", "n"), {"wait_seconds": 61.0}),
     (("", "s1", ""), {}),
-    (("", "s1", ""), {"pids": (900,), "retire_authority": True}),
     (("", "s1", "n"), {"pids": (900,)}),
     (("", "s1", ""), {"pids": (900,), "boot_id": 7}),
 ])
@@ -1228,21 +988,21 @@ def test_a_zombie_leader_with_live_threads_keeps_the_session_pending() -> None:
         time.sleep(0.05)
     gone = _run(remote_stop_command("", "s1", "", pids=(launcher.pid,)))
 
-    assert session_pending == StopVerdict(False, "session members outlived the host", "kept")
+    assert session_pending == StopVerdict(False, "session members outlived the host")
     assert member_pending == StopVerdict(
-        False, "a recorded pid is present without an authority", "kept",
+        False, "a recorded pid is present without an authority",
     )
-    assert gone == StopVerdict(True, "host exited", "kept")
+    assert gone == StopVerdict(True, "host exited")
 
 
-def _output(state: str = "gone", reason: str = "host exited", authority: str = "kept") -> str:
-    return STOP_MARKER + json.dumps({"state": state, "reason": reason, "authority": authority})
+def _output(state: str = "gone", reason: str = "host exited") -> str:
+    return STOP_MARKER + json.dumps({"state": state, "reason": reason})
 
 
 @pytest.mark.parametrize(("returncode", "output", "expected"), [
-    (0, _output(), StopVerdict(True, "host exited", "kept")),
+    (0, _output(), StopVerdict(True, "host exited")),
     (0, "login banner\n" + _output("gone", "far side rebooted") + "\n",
-     StopVerdict(True, "far side rebooted", "kept")),
+     StopVerdict(True, "far side rebooted")),
     (0, _output("pending", "host did not exit"), StopVerdict(False, "host did not exit")),
     # Only one standalone final line is a verdict: a second verdict, a marker
     # embedded in a diagnostic line or output after the verdict is unusable.
@@ -1263,25 +1023,26 @@ def _output(state: str = "gone", reason: str = "host exited", authority: str = "
                  id="deeply-nested"),
     (0, _output("reaped"), StopVerdict(False, "stop output malformed")),
     (0, _output(reason="anything else"), StopVerdict(False, "stop output malformed")),
-    (0, _output(authority="deleted"), StopVerdict(False, "stop output malformed")),
-    (0, STOP_MARKER + json.dumps({"state": "gone", "reason": [], "authority": "kept"}),
+    (0, STOP_MARKER + json.dumps({"state": "gone", "reason": []}),
      StopVerdict(False, "stop output malformed")),
-    (0, STOP_MARKER + json.dumps({"state": "gone", "reason": "host exited", "authority": {}}),
+    (0, STOP_MARKER + json.dumps({"state": ["gone"], "reason": "host exited"}),
      StopVerdict(False, "stop output malformed")),
-    (0, STOP_MARKER + json.dumps({"state": ["gone"], "reason": "host exited", "authority": "kept"}),
+    # A verdict carries exactly its state and reason: no stop reports on the
+    # authority file, which it never changes.
+    (0, STOP_MARKER + json.dumps({"state": "gone", "reason": "host exited", "authority": "kept"}),
      StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + json.dumps({"state": "gone"}), StopVerdict(False, "stop output malformed")),
     # A repeated name is never resolved to whichever value came last.
-    (0, STOP_MARKER + '{"state": "pending", "reason": "host exited", "authority": "kept", '
-     '"state": "gone"}', StopVerdict(False, "stop output malformed")),
-    (0, STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept", '
-     '"extra": {"a": 1, "a": 2}}', StopVerdict(False, "stop output malformed")),
-    (0, STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept", '
-     '"n": NaN}', StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + '{"state": "pending", "reason": "host exited", "state": "gone"}',
+     StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + '{"state": "gone", "reason": "host exited", "reason": "host exited"}',
+     StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + '{"state": "gone", "reason": NaN}', StopVerdict(False, "stop output malformed")),
 ])
 def test_only_a_well_formed_gone_verdict_confirms(
     returncode: int | None, output: str | None, expected: StopVerdict,
 ) -> None:
-    verdict = parse_stop_verdict(returncode, output, retire=False)
+    verdict = parse_stop_verdict(returncode, output)
 
     assert verdict == expected
     assert verdict.reason in REASONS
@@ -1305,68 +1066,41 @@ _WITH_AUTHORITY = (
     "boot id unreadable", "process evidence unreadable", "process view filtered",
     "session members outlived the host", "session census unsettled",
 )
-_AUTHORITIES = ("kept", "retired", "absent", "superseded", "failed")
 
 
-def _expected(retire: bool, state: str, authority: str, reason: str) -> bool:
-    """Whether a request of this phase can produce ``(state, authority, reason)``."""
-    if state == "gone":
-        # A gone launch always carries a positive exit reason; a retiring
-        # stop reports gone only once the authority no longer names it.
-        allowed = ("retired", "absent", "superseded") if retire else ("kept",)
-        return reason in _POSITIVE and authority in allowed
-    if state != "pending":
-        return False
-    if not retire:
-        return authority == "kept" and reason in _WITHOUT_AUTHORITY + _WITH_AUTHORITY
-    if authority == "kept":
-        return reason in _WITH_AUTHORITY
-    if authority == "absent":
-        return reason in _WITHOUT_AUTHORITY
-    return authority == "failed" and reason == "authority retirement failed"
-
-
-def test_each_phase_accepts_only_its_own_verdict_triples() -> None:
-    mismatches: list[tuple[bool, str, str, str]] = []
-    for retire in (False, True):
-        for state in ("gone", "pending", "live"):
-            for authority in _AUTHORITIES:
-                for reason in sorted(REASONS):
-                    verdict = parse_stop_verdict(
-                        0, _output(state, reason, authority), retire=retire,
-                    )
-                    accepted = verdict != StopVerdict(False, "stop output malformed")
-                    if accepted != _expected(retire, state, authority, reason):
-                        mismatches.append((retire, state, authority, reason))
-                    elif accepted:
-                        assert verdict == StopVerdict(state == "gone", reason, authority)
+def test_only_the_verdicts_the_script_can_produce_are_accepted() -> None:
+    mismatches: list[tuple[str, str]] = []
+    for state in ("gone", "pending", "live"):
+        for reason in sorted(REASONS):
+            verdict = parse_stop_verdict(0, _output(state, reason))
+            accepted = verdict != StopVerdict(False, "stop output malformed")
+            expected = (
+                reason in _POSITIVE if state == "gone"
+                else state == "pending" and reason in _WITHOUT_AUTHORITY + _WITH_AUTHORITY
+            )
+            if accepted != expected:
+                mismatches.append((state, reason))
+            elif accepted:
+                assert verdict == StopVerdict(state == "gone", reason)
 
     assert mismatches == []
     assert set(_POSITIVE + _WITHOUT_AUTHORITY + _WITH_AUTHORITY) <= REASONS
 
 
-@pytest.mark.parametrize("retire", [False, True])
 @pytest.mark.parametrize("reason", [
     "host did not exit", "host port unreachable", "host refused the stop request",
     "authority absent", "session census unsettled", "process view filtered",
-    "authority retirement failed", "stop command failed", "stop output malformed",
+    "stop command failed", "stop output malformed",
 ])
-def test_gone_without_a_positive_exit_reason_never_confirms(retire: bool, reason: str) -> None:
-    authority = "retired" if retire else "kept"
-
-    verdict = parse_stop_verdict(0, _output("gone", reason, authority), retire=retire)
+def test_gone_without_a_positive_exit_reason_never_confirms(reason: str) -> None:
+    verdict = parse_stop_verdict(0, _output("gone", reason))
 
     assert verdict == StopVerdict(False, "stop output malformed")
 
 
-@pytest.mark.parametrize("retire", [False, True])
 @pytest.mark.parametrize("reason", _POSITIVE)
-def test_each_positive_exit_reason_confirms_gone(retire: bool, reason: str) -> None:
-    authority = "absent" if retire else "kept"
-
-    verdict = parse_stop_verdict(0, _output("gone", reason, authority), retire=retire)
-
-    assert verdict == StopVerdict(True, reason, authority)
+def test_each_positive_exit_reason_confirms_gone(reason: str) -> None:
+    assert parse_stop_verdict(0, _output("gone", reason)) == StopVerdict(True, reason)
 
 
 # ---------------------------------------------------------------------------
@@ -1428,7 +1162,7 @@ async def test_remote_reap_asks_the_records_own_host(
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": _STATE_FILE, "session_id": "s1",
         "nonce_sha256": hashlib.sha256(NONCE.encode()).hexdigest(),
-        "pids": [900, 901], "wait": 10.0, "retire": False, "boot": "",
+        "pids": [900, 901], "wait": 10.0, "boot": "",
     }
     # Only the caller's admitted retirement may release the launch's targets.
     released.assert_not_called()
@@ -1446,7 +1180,7 @@ async def test_remote_reap_without_a_launch_name_only_checks_absence(
     await session_manager._remote_reap(record, record.endpoint)
 
     arguments = _arguments(far_side["commands"][0])
-    assert (arguments["path"], arguments["nonce_sha256"], arguments["retire"]) == ("", "", False)
+    assert (arguments["path"], arguments["nonce_sha256"]) == ("", "")
     assert arguments["pids"] == [900, 901]
 
 
