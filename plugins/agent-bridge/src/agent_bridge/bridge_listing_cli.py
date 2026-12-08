@@ -17,7 +17,8 @@ def _scope(args: argparse.Namespace) -> dict[str, Any]:
     if not project and not all_projects:
         raise SystemExit(
             "Cannot determine the current project from the working directory; "
-            "use --project REPO (before or after the verb) or --all-projects. "
+            "use --project REPO before the verb (list, show and potential-targets also "
+            "accept it after the verb) or --all-projects. "
             "Project names appear in the 'project' field of 'list --all-projects --json'."
         )
     return {

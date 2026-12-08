@@ -82,7 +82,7 @@ def test_unscoped_list_requires_explicit_all_projects_before_contacting_bridge(
 ) -> None:
     monkeypatch.setattr(cli, "_sender_repo", lambda: None)
     monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: pytest.fail("unscoped request"))
-    with pytest.raises(SystemExit, match="before or after the verb") as raised:
+    with pytest.raises(SystemExit, match="also accept it after the verb") as raised:
         cli.main(["list"])
     assert "list --all-projects --json" in str(raised.value)
 
