@@ -551,6 +551,21 @@ runs on either platform, retaining its existing optional-peer/no-mesh skips
 and unreachable-peer failures. A successful watchdog run is not proof of
 local SSH service health on Linux/WSL.
 
+A runtime-phase result marked deferred is incomplete, not successful:
+restore JSON has `ok: false` and `deferred: true`, and both text and JSON modes
+exit `5`. Independent resource/module failures retain exit `2` and take
+precedence over deferral. The sweep propagates restore exit `5` as deferred
+without advancing its last-success timestamp, including an incomplete restore
+after a successful suite-update phase. Existing non-runtime resource deferral
+semantics are unchanged.
+
+This is an additive outcome contract, not automatic-owner admission. Existing
+suite dispatch, runtime repair execution and scheduling remain unchanged.
+Ownership/transaction wiring must bind the actual accepted update executor's
+lifetime before exclusive-owner adoption; a lock around a waiting CLI does not
+cover a durable worker that survives it. Enrollment remains unexposed, and this
+outcome prerequisite neither enables an owner nor claims handover qualification.
+
 ### `fleet-update`
 
 Declare machine-local opt-in for the unattended `agent-machines fleet-update`

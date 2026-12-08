@@ -384,7 +384,7 @@ def test_installed_host_process_register_observe_reconnect_restart_and_ack(
         evidence: dict[str, Any] = {}
         scope: dict[str, Any] = {}
         preparation_state = tmp_path / "preparation-state.json"
-        preparation_profile = tmp_path / "producer/.github/ai-attribution.json"
+        preparation_profile = tmp_path / "producer/.copilot-extensions/ai-attribution/config.json"
         allocation: dict[str, Any] = {}
         prepared_preview: dict[str, Any] = {}
         retained_request: dict[str, Any] = {}
@@ -526,7 +526,7 @@ def test_installed_host_process_register_observe_reconnect_restart_and_ack(
                     source_config.write_text("{}")
                     origin_script = tmp_path / "origin-native.py"
                     origin_script.write_text(_PREPARATION_NATIVE)
-                    producer_root = preparation_profile.parent.parent
+                    producer_root = preparation_profile.parents[2]
                     preparation_state.write_text(json.dumps({
                         "supported": True, "origin": True,
                         "expected": ["--source-root", str(producer_root),

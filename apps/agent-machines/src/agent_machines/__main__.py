@@ -450,7 +450,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         payload["machine_aliases"] = list(identity.accepted)
         payload["machine_identity_warnings"] = list(identity.warnings)
         print(json.dumps(payload, indent=2))
-        return 0 if result.ok else 2
+        return 5 if result.deferred else 0 if result.ok else 2
     header = "DRY-RUN (preview only; re-run with --apply to make changes)" if dry_run else "APPLY"
     print(f"restore [{header}] for {machine} [{scope}]  (drift-key {result.plan.drift_key})")
     _print_authority_decisions(result.plan.authority_decisions)
@@ -543,7 +543,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
                 f"  module {module_result.name} <- {owner}: skipped ({module_result.skipped_reason}) "
                 f"[authority {module_result.authority}; {module_result.authority_mode}]"
             )
-    return 0 if result.ok else 2
+    return 5 if result.deferred else 0 if result.ok else 2
 
 
 def _self_update_packages(

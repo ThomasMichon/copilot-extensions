@@ -135,6 +135,21 @@ literal installation roots, including spaces, quotes, dollars and percent
 characters; uninstall recognizes the old and new owned service forms.
 These source controls do not establish installed-host adoption.
 
+## Rotating oversized event logs of inactive sessions
+
+Copilot rotates a session's `events.jsonl` into `events.<n>.jsonl` archives
+only while the session runs with `COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES`
+set. `session-sync rotate-events` applies that rotation to idle sessions that
+grew large before the variable was set. It lists sessions at or above
+`--threshold-mb` (default 100) and, with `--apply`, loads each one in a
+headless `copilot --acp` with plugins disabled and re-selects its current
+model. That makes no model call; it adds a few session events and lets the
+runtime rotate the log itself. Sessions that are locked by a live owner or
+written within `--min-idle-seconds` (default 1800) are skipped. The runtime
+may decline to rotate a session whose history it cannot checkpoint; those are
+reported as `declined` and left unchanged. Use `--session` and `--limit` to
+narrow a run and `--json` for a machine-readable summary.
+
 ## Design principles
 
 - **Personality- and layout-neutral.** Voices, output path templates,

@@ -66,7 +66,7 @@ class NotGitRepositoryError(ManifestError):
 
 def _legacy_moves(repo_path: Path, repo_name: str) -> list[tuple[Path, Path]]:
     structured_legacy = repo_path / discover.LEGACY_MACHINE_STATE_ROOT
-    flat_legacy = repo_path / discover.LEGACY_MACHINE_STATE_DIR
+    flat_legacy = repo_path / discover.RETIRED_MACHINE_STATE_DIR
     if structured_legacy.exists() and flat_legacy.exists():
         raise ManifestError(
             f"refusing migration with both {structured_legacy} and {flat_legacy} present"
@@ -140,7 +140,7 @@ def inspect_repo_layout(
     repo_path = repo_path.expanduser().absolute()
     root = repo_path / discover.MACHINE_STATE_ROOT
     structured_legacy = repo_path / discover.LEGACY_MACHINE_STATE_ROOT
-    legacy = repo_path / discover.LEGACY_MACHINE_STATE_DIR
+    legacy = repo_path / discover.RETIRED_MACHINE_STATE_DIR
     findings: list[LayoutFinding] = []
 
     if root.exists() and not root.is_dir():
@@ -239,55 +239,47 @@ def inspect_repo_layout(
         )
 
     if legacy.is_dir():
-        try:
-            packages = discover.packages_in_repo(
-                repo_path,
-                repo_name,
-                machine,
-                accepted_machines=accepted_machines,
-            )
-        except ManifestError as exc:
-            return LayoutReport(
-                repo_name,
-                str(repo_path),
-                "malformed",
-                0,
-                [LayoutFinding("error", "legacy-not-migratable", str(exc))],
-            )
+        # Discovery no longer reads the retired flat directory; its packages
+        # stay unapplied until they move to the canonical root.
         try:
             moves = _legacy_moves(repo_path, repo_name)
         except ManifestError as exc:
             findings.append(LayoutFinding(
-                "advisory",
-                "legacy-not-migratable",
-                f"{exc}; migrate this repo manually",
+                "error",
+                "retired-layout",
+                f"{legacy} is no longer read; {exc}; move its packages to "
+                f"{root / discover.ALL_PACKAGES_DIR} manually",
             ))
         else:
-            code = "legacy-layout" if moves else "empty-legacy-layout"
-            message = (
-                f"run `agent-machines migrate --repo {repo_name}` to preview migration"
-                if moves
-                else "legacy directory is empty; remove it or add canonical packages"
-            )
-            findings.append(LayoutFinding("advisory", code, message))
-        return LayoutReport(
-            repo_name, str(repo_path), "legacy", len(packages), findings
-        )
+            if moves:
+                findings.append(LayoutFinding(
+                    "error",
+                    "retired-layout",
+                    f"{legacy} is no longer read; run `agent-machines migrate "
+                    f"--repo {repo_name}` to move its packages to {root}",
+                ))
+            else:
+                findings.append(LayoutFinding(
+                    "advisory",
+                    "empty-retired-layout",
+                    f"{legacy} is empty and no longer read; remove it",
+                ))
+        return LayoutReport(repo_name, str(repo_path), "retired", 0, findings)
 
     return LayoutReport(repo_name, str(repo_path), "absent")
 
 
 def _adopted_repos(
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> list[discover.RepoCandidate]:
     return discover.candidate_repos(registry, projects)
 
 
 def resolve_repo(
     value: str,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> tuple[str, Path]:
     for candidate in _adopted_repos(registry, projects):
         if candidate.name.casefold() == value.casefold():
@@ -295,9 +287,9 @@ def resolve_repo(
             if not path.is_dir():
                 raise ManifestError(f"registered repo {name!r} is unavailable at {path}")
             return name, path
-    candidate = Path(value).expanduser()
-    if candidate.is_dir():
-        return candidate.resolve().name, candidate.resolve()
+    directory = Path(value).expanduser()
+    if directory.is_dir():
+        return directory.resolve().name, directory.resolve()
     raise ManifestError(
         f"repo {value!r} is neither a directory nor an adopted project name"
     )
@@ -326,8 +318,8 @@ def _git_path(repo_path: Path, argument: str) -> Path | None:
 
 def resolve_cwd_repo(
     cwd: Path | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> tuple[str, Path, Path]:
     """Resolve the package-owning repository containing ``cwd``.
 
@@ -365,8 +357,8 @@ def resolve_cwd_repo(
 def inspect_layouts(
     machine: str,
     repo: str | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
     accepted_machines: tuple[str, ...] | None = None,
 ) -> list[LayoutReport]:
     if repo:
@@ -409,7 +401,7 @@ def migrate_repo_layout(
     repo_path = repo_path.expanduser().absolute()
     root = repo_path / discover.MACHINE_STATE_ROOT
     structured_legacy = repo_path / discover.LEGACY_MACHINE_STATE_ROOT
-    legacy = repo_path / discover.LEGACY_MACHINE_STATE_DIR
+    legacy = repo_path / discover.RETIRED_MACHINE_STATE_DIR
 
     if root.exists() and not root.is_dir():
         raise ManifestError(f"{root}: canonical package path is not a directory")

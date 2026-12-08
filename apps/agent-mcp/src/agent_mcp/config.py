@@ -22,13 +22,14 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import yaml
 
 from ._predicate import validate_predicate
 from .config_routing import RoutingSpec as RoutingSpec, _deep_merge, _parse_routing
 from .home import default_home_dir
+from .repository_bridges import select_repository_bridge
 
 # Transport kinds (mirror MCP server-launch ``type`` values, plus ``cli`` --
 # the local CLI->MCP responder that has no upstream MCP at all).
@@ -74,7 +75,6 @@ DECORATOR_TYPES = ("filter", "rename", "defer", "code-mode", "storage", "transfo
                     "gate", "input_gate")
 
 BRIDGES_DIR = default_home_dir() / "bridges"
-
 
 def _marketplace_roots() -> list[Path]:
     """Return explicit same-marketplace payload roots, when provided."""
@@ -482,7 +482,9 @@ def resolve_config_path(name_or_path: str, *, repository_root: Path | None = Non
     """Resolve a ``--config`` value or a bare bridge name to a file path.
 
     A value containing a path separator or an explicit extension is treated as a
-    path. A bare name resolves in order:
+    path. An in-repo path under ``.copilot-extensions/agent-mcp/agents/`` or the
+    deprecated ``.github/agents/`` selects the canonical file first, then the
+    legacy file with a deprecation notice. A bare name resolves in order:
 
     1. ``~/.agent-mcp/bridges/<name>.{yaml,yml,json}`` (user-space; explicit
        override wins first);
@@ -492,7 +494,8 @@ def resolve_config_path(name_or_path: str, *, repository_root: Path | None = Non
     """
     candidate = Path(name_or_path).expanduser()
     if candidate.suffix or os.sep in name_or_path or "/" in name_or_path:
-        return candidate if repository_root is None else repository_root / candidate
+        path = candidate if repository_root is None else repository_root / candidate
+        return select_repository_bridge(path)
     for ext in (".yaml", ".yml", ".json"):
         p = BRIDGES_DIR / f"{name_or_path}{ext}"
         if p.exists():
@@ -822,7 +825,8 @@ def _apply_overlay(data: dict[str, Any], path: Path) -> dict[str, Any]:
     config so a single host can vary any field without editing the shared file
     or exporting an environment variable. No overlay file -> ``data`` unchanged.
     """
-    return _deep_merge(data, _machine_overlay(data, path))
+    # Both arguments are mappings, so the recursive merge always yields a mapping.
+    return cast(dict[str, Any], _deep_merge(data, _machine_overlay(data, path)))
 
 
 def load_config(name_or_path: str, *, repository_root: Path | None = None) -> BridgeConfig:
@@ -1048,7 +1052,7 @@ def _validate_input_gate_position(decorators: list[DecoratorSpec]) -> list[str]:
     return errors
 
 
-def _validate_gate(opts: dict, label: str) -> list[str]:
+def _validate_gate(opts: dict[str, Any], label: str) -> list[str]:
     """Validate a gate decorator (match_tools + preflight + allow_when + actions)."""
     errors: list[str] = []
     match_tools = opts.get("match_tools")
@@ -1077,7 +1081,7 @@ def _validate_gate(opts: dict, label: str) -> list[str]:
     return errors
 
 
-def _validate_input_gate(opts: dict, label: str) -> list[str]:
+def _validate_input_gate(opts: dict[str, Any], label: str) -> list[str]:
     """Validate an input_gate decorator (match_tools + deny_when + on_deny)."""
     errors: list[str] = []
     match_tools = opts.get("match_tools")
@@ -1093,7 +1097,7 @@ def _validate_input_gate(opts: dict, label: str) -> list[str]:
     return errors
 
 
-def _validate_transform_rules(opts: dict, label: str) -> list[str]:
+def _validate_transform_rules(opts: dict[str, Any], label: str) -> list[str]:
     """Validate a transform decorator's rules (a ``rules`` list or inline rule)."""
     raw = opts.get("rules")
     if raw is None:

@@ -20,7 +20,24 @@ pytest_plugins = ["pytester"]
 
 
 @pytest.fixture(autouse=True)
-def _sandbox_real_user_paths(request):
+def _isolate_automatic_enrollment_queue(request: pytest.FixtureRequest) -> None:
+    module = request.module.__name__.rsplit(".", 1)[-1]
+    if module not in {
+        "test_automatic_updates", "test_automatic_updates_enrollment",
+        "test_automatic_updates_lifecycle", "test_automatic_updates_telemetry",
+        "test_update_driver_cli", "test_automatic_ownership_execution",
+    }:
+        return
+    if module == "test_update_driver_cli" and "queued" not in request.fixturenames:
+        return
+    from update_driver import core
+
+    area = request.getfixturevalue("tmp_path")
+    request.getfixturevalue("monkeypatch").setattr(core, "default_root", lambda: area / "queue")
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_real_user_paths(request: pytest.FixtureRequest) -> None:
     """Checks the module name BEFORE touching ``tmp_path``/``monkeypatch`` at
     all -- materializing either one unconditionally (even just to pass them
     into a function that then no-ops) forces pytest to create a real

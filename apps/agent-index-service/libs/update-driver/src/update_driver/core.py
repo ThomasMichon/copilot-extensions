@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import codecs
 import json
-import importlib
 import math
 import os
 import re
@@ -25,6 +24,7 @@ from ._self_wait import refuse_self_wait as _refuse_self_wait
 from ._directory import create_queue_directory
 from .pending_updates import capture_home as _capture_home, supersede_waiting as _supersede_waiting
 from ._explicit import run_explicit as run_explicit
+from .automatic_updates import automatic_update_refusal as automatic_update_refusal
 
 SCHEMA = 4
 STATES = frozenset({"pending", "running", "completed", "interrupted", "blocked"})
@@ -156,74 +156,6 @@ def _spec_document(spec: RequestSpec) -> dict[str, Any]:
     if not spec.authority:
         document.pop("authority")
     return document
-
-
-def automatic_update_refusal(spec: RequestSpec) -> str | None:
-    """Read applicable automation vetoes; explicit updates never consult them."""
-    # Older Manager/engine update requests retained flags without the verb.
-    update = spec.argv[:1] == ("update",) or spec.backend in {
-        "manager", "engine", "engine-launch-update",
-    }
-    if not update or "--auto" not in spec.argv:
-        return None
-    context = dict(spec.context)
-    cell = bool(context.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
-    manager_root = context.get("WORKTREE_MANAGER_ROOT")
-    if not cell or manager_root or spec.backend == "manager":
-        try:
-            root = Path(manager_root).expanduser() if manager_root else Path.home() / ".worktree-manager"
-            if not root.is_absolute():
-                if not spec.cwd or not Path(spec.cwd).is_absolute():
-                    return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
-                root = Path(spec.cwd) / root
-                if not root.is_absolute():
-                    return "Manager automatic-maintenance policy root cannot resolve against request cwd; nothing ran"
-            path = root.resolve() / "config.toml"
-            content = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            content = None
-        except (OSError, UnicodeError, RuntimeError) as error:
-            return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
-        if content is not None:
-            try:
-                parser = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
-                policy = parser.loads(content).get("maintenance", {})
-                if (
-                    not isinstance(policy, dict) or policy.keys() - {"automatic"}
-                    or type(policy.get("automatic", True)) is not bool
-                ):
-                    raise ValueError("maintenance.automatic must be a boolean")
-                if not policy.get("automatic", True):
-                    return "Manager maintenance.automatic is false; automatic update not run"
-            except (ModuleNotFoundError, ValueError) as error:
-                return f"Manager automatic-maintenance policy invalid or unsupported: {error}; nothing ran"
-    if cell or (spec.backend == "engine-launch-update" and "--no-update" in spec.argv):
-        return None
-    override = spec.killswitch_path
-    try:
-        base = Path.home() / ".copilot-extensions"
-        path = Path(override).expanduser() if override else base / "killSwitches" / "bootstrap-killswitch.json"
-        path = path.parent.resolve() / path.name
-        if not override and not path.exists():
-            path = base / "bootstrap-killswitch.json"
-        with path.open("rb") as stream:
-            data = stream.read(65537)
-    except FileNotFoundError:
-        return None
-    except (OSError, RuntimeError) as error:
-        print(f"[bootstrap-killswitch] unreadable state; automatic update allowed: "
-              f"{type(error).__name__}", file=sys.stderr)
-        return None
-    try:
-        if len(data) > 65536:
-            raise ValueError("state exceeds size limit")
-        state = json.loads(data.decode("utf-8-sig"))
-        if not isinstance(state, dict) or type(state.get("active")) is not bool:
-            raise ValueError("state requires a boolean active field")
-    except (UnicodeError, ValueError):
-        print("[bootstrap-killswitch] invalid state; automatic update allowed", file=sys.stderr)
-        return None
-    return "automatic-update KillSwitch active; nothing ran" if state["active"] else None
 
 
 def _automatic_update_inhibited(spec: RequestSpec) -> bool:

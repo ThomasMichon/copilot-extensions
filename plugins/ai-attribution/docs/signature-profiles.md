@@ -26,7 +26,11 @@ separate, so removing the last profile cannot replay its old presentation.
 Profiles are discovered in this order; later layers override equally specific
 slots:
 
-1. `<target-repo>/.github/ai-attribution.json`: repository presentation defaults.
+1. `<target-repo>/.copilot-extensions/ai-attribution/config.json`: repository
+   presentation defaults. When it is absent, the legacy
+   `<target-repo>/.github/ai-attribution.json` is read instead. A deprecation
+   notice naming the new path is written to standard error and added to the
+   session guidance file.
 2. `ai-attribution.json` in each `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` directory,
    in environment order: shared harness defaults followed by private overrides.
    The platform path separator and comma are accepted; target-contained

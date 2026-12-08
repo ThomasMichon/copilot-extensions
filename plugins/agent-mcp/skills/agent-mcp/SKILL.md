@@ -66,7 +66,7 @@ A bridge config can be referenced two ways:
 
 | Form | Reference | Lives in | Use for |
 |------|-----------|----------|---------|
-| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.github/agents/<name>.mcp.yaml`) | **repo-scoped agents** -- config is version-controlled, travels with the repo, needs no deploy |
+| **In-repo `--config`** (preferred) | `bridge --config <path>` | the repo (e.g. `.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml`) | **repo-scoped agents** -- config is version-controlled, travels with the repo, needs no deploy |
 | **Named bridge** | `bridge <name>` | `~/.agent-mcp/bridges/<name>.{yaml,yml,json}` | **personal / cross-repo** MCPs not tied to one repo <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
 | **Plugin-shipped bridge** | `bridge <name>` | installed plugin `agents/` or `mcp/` directory | a plugin ships its own sub-agent + bridge config; user-space bridge file is not required |
 
@@ -74,6 +74,14 @@ A bridge config can be referenced two ways:
 > Reserve named bridges (user-global `~/.agent-mcp/bridges/`) for MCPs you use <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
 > across many repos or that do not belong to a checkout. Both forms read the
 > same config schema; only the lookup differs.
+
+> **Legacy location.** In-repo bridge configs used to live at
+> `.github/agents/<name>.mcp.yaml`. That location is deprecated: `.github/` is
+> owned by GitHub Copilot. agent-mcp still reads the legacy file when the new
+> file is absent and prints a one-line deprecation notice to stderr. A
+> `--config` that still names the legacy path uses the new file when it exists.
+> To migrate, move the file to `.copilot-extensions/agent-mcp/agents/` and
+> update the agent's `--config` argument.
 
 > **Customizing an existing bridge on one machine** — to change a committed or
 > plugin-shipped bridge (which tools it exposes, its decorators, headers, auth)
@@ -89,14 +97,14 @@ bridge-specific transport and fallback wiring for giving that agent
 authenticated MCP tools -- e.g. an `@ado-data` agent backed by the Azure DevOps
 MCP.
 
-**1. Write the bridge config in the repo**, next to the agent
-(`.github/agents/<name>.mcp.yaml`). It holds the upstream `server` launch info
+**1. Write the bridge config in the repo**
+(`.copilot-extensions/agent-mcp/agents/<name>.mcp.yaml`). It holds the upstream `server` launch info
 (same shape as a `.mcp.json` entry) plus `auth` and overrides. Copy the full
 annotated example, [`references/ado.mcp.yaml`](references/ado.mcp.yaml), and
 adapt -- at a glance:
 
 ```yaml
-# .github/agents/ado.mcp.yaml
+# .copilot-extensions/agent-mcp/agents/ado.mcp.yaml
 server:
   type: http                       # http | stdio | cli
   url: https://mcp.dev.azure.com/your-org
@@ -108,7 +116,7 @@ tools: { allow: ["repo_*", "wit_*"], deny: [] }    # optional upstream filter
 ```
 
 Validate before wiring:
-`<agent-mcp catalog argv[0]> validate .github/agents/ado.mcp.yaml`.
+`<agent-mcp catalog argv[0]> validate .copilot-extensions/agent-mcp/agents/ado.mcp.yaml`.
 
 > **MCP 2.x (dual-era).** agent-mcp speaks both the **modern** stateless
 > revision (`2026-07-28`+ — per-request `_meta`, no `initialize`/session,
@@ -134,7 +142,7 @@ mcp-servers:
   ado-remote-mcp:
     type: stdio
     command: agent-mcp              # marketplace-isolation: allow mcp-server-startup
-    args: ['bridge', '--config', '.github/agents/ado.mcp.yaml']
+    args: ['bridge', '--config', '.copilot-extensions/agent-mcp/agents/ado.mcp.yaml']
     tools: ['*']
 ```
 

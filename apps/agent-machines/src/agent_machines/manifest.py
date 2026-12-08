@@ -197,8 +197,6 @@ class RequirementPackage:
                 return parent.parent.parent
             if parent.name == _legacy:
                 return parent.parent
-            if parent.name == "machine-state" and parent.parent.name == ".github":
-                return parent.parent.parent
         return None
 
     def repo_anchor(self) -> Path | None:

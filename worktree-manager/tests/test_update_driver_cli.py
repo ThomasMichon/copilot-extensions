@@ -836,6 +836,7 @@ def test_durable_project_request_rechecks_retained_automatic_owner(
     import sys
     import update_driver
     from update_driver import core
+    from single_instance_lease.operation import OperationLockedError
     from update_driver.authority import UpdateAuthority, selection
     from update_driver.participant import borrowed_custody
     from worktree_manager import __main__ as manager, engine_client
@@ -885,7 +886,8 @@ def test_durable_project_request_rechecks_retained_automatic_owner(
         assert os.environ["WORKTREE_MANAGER_ROOT"] == str(root)
         engine_calls.append(arguments)
         if change == "callback-disable":
-            policy.configure(root, owner="disabled", provenance="user")
+            with pytest.raises(OperationLockedError):
+                policy.configure(root, owner="disabled", provenance="user")
         return driver.cmd_update_request([
             "--project", project, "--no-project-controller", "--auto",
             *(["--automatic-trigger", "external", "--controller", "replacement"]
@@ -910,10 +912,10 @@ def test_durable_project_request_rechecks_retained_automatic_owner(
 
     assert core.drain(root=queue_root, executor=execute) == 0
     result = core.status(request.id, root=queue_root)
-    expected = 0 if change == "unchanged" else (1 if change == "callback-relabel" else 3)
+    expected = 0 if change in {"unchanged", "callback-disable"} else (1 if change == "callback-relabel" else 3)
     assert result.state == "completed" and result.exit_code == expected
     assert len(engine_calls) == (1 if change.startswith("callback-") or change == "unchanged" else 0)
-    assert installs == ([owner] if change == "unchanged" else [])
+    assert installs == ([owner] if change in {"unchanged", "callback-disable"} else [])
     assert os.environ["WORKTREE_MANAGER_ROOT"] == str(tmp_path / "unrelated-manager")
 
 

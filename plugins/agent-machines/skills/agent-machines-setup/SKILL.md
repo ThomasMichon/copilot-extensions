@@ -107,9 +107,10 @@ guest topology is diagnosed while retaining the qualified identity.
 based on the caller's environment. SSH transport aliases are independent.
 Multi-machine packages belong in `all/` with an explicit `gate`.
 Use a package-local `per-machine` block for partial overrides; files do not merge
-across folders. Legacy `.agent-machines/` and `.github/machine-state/` are
-consulted only when `.copilot-extensions/agent-machines/` is absent, so migrate
-all of a repo's packages atomically.
+across folders. Legacy `.agent-machines/` is consulted only when
+`.copilot-extensions/agent-machines/` is absent, so migrate all of a repo's
+packages atomically. The retired `.github/machine-state/` directory is never
+read; run `agent-machines migrate --repo <name>` to move it.
 
 Minimal shape:
 

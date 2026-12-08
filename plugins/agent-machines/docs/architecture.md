@@ -86,16 +86,18 @@ overlay, and directory gates. Ambiguous matches fail before package loading.
 When no topology matches, the raw host remains the standalone identity.
 
 The canonical repo root is `.copilot-extensions/agent-machines/`. Legacy
-`.agent-machines/` and `.github/machine-state/` are read only when that newer
-root is absent. This makes migration atomic per repo and prevents duplicate
-settings, resources, or module executions. A marketplace-specific overlay may
+`.agent-machines/` is read only when that newer root is absent. This makes
+migration atomic per repo and prevents duplicate settings, resources, or module
+executions. Discovery never reads the retired `.github/machine-state/`
+directory; `doctor` reports it as an error and `migrate` moves it. A
+marketplace-specific overlay may
 live under
 `.copilot-extensions/agent-machines/marketplaces/<marketplace-id>/`.
 
 `src\agent_machines\layout.py` owns layout diagnosis and migration.
-`agent-machines doctor` inspects canonical and legacy locations without
+`agent-machines doctor` inspects canonical, legacy and retired locations without
 activating modules; `agent-machines migrate --repo ...` is dry-run by default
-and moves legacy YAML byte-for-byte into `all/`. Its preflight rejects mixed
+and moves legacy or retired YAML byte-for-byte into the canonical root. Its preflight rejects mixed
 layouts, unknown entries, invalid manifests, and destination collisions before
 writing. Apply rolls back completed moves if a later filesystem operation
 fails. It never guesses machine scoping from package gates.
