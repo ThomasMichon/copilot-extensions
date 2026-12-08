@@ -189,6 +189,11 @@ def cmd_inventory(args: argparse.Namespace) -> int:
     payload = {
         "schema": "copilot-extensions.legacy-update-inventory",
         "version": 1,
+        "automatic_update_capabilities": [
+            "self-sweep-automatic-ownership/v1",
+            "runtime-repair-automatic-ownership/v1",
+            "fleet-registration-automatic-ownership/v1",
+        ],
         "ok": ok,
         "ownership": {
             "state": ownership.state, "detail": ownership.detail, "path": str(ownership.path),

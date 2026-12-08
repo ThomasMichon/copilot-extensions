@@ -15,13 +15,18 @@ from worktree_manager import automatic_updates_legacy as legacy
 from worktree_manager.automatic_updates_policy import PolicyError
 
 
-NativeInventory = tuple[list[str], dict[str, Any]]
+NativeInventory = tuple[list[tuple[Path, Path]], list[str]]
 
 
 def _inventory() -> dict[str, Any]:
     return {
         "schema": "copilot-extensions.legacy-update-inventory", "version": 1,
         "ok": True, "adoption_ready": True,
+        "automatic_update_capabilities": [
+            "self-sweep-automatic-ownership/v1",
+            "runtime-repair-automatic-ownership/v1",
+            "fleet-registration-automatic-ownership/v1",
+        ],
         "legacy_artifacts": [
             {
                 "kind": kind, "present": False, "in_flight": False,
@@ -84,6 +89,7 @@ def test_incomplete_public_inventory_blocks_adoption(
     ("fleet", "present", True), ("fleet", "retirement_required", True),
     ("self", "in_flight", True), ("self", "in_flight", None),
     ("self", "blocks_adoption", True),
+    ("self", "inspection_complete", False), ("self", "inspection_complete", None),
 ])
 def test_ready_claim_cannot_override_artifact_evidence(
     installed: Path, monkeypatch: pytest.MonkeyPatch, kind: str, key: str, value: object,
@@ -96,6 +102,22 @@ def test_ready_claim_cannot_override_artifact_evidence(
         ),
     )
     with pytest.raises(PolicyError, match="handover is blocked"):
+        legacy.require_legacy_retired()
+
+
+@pytest.mark.parametrize("capabilities", [
+    None, [], ["self-sweep-automatic-ownership/v1"], "all",
+])
+def test_ready_inventory_from_older_machines_does_not_prove_guarded_maintenance(
+    installed: Path, monkeypatch: pytest.MonkeyPatch, capabilities: object,
+) -> None:
+    payload = {**_inventory(), "automatic_update_capabilities": capabilities}
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout=json.dumps(payload), stderr="",
+        ),
+    )
+    with pytest.raises(PolicyError, match="guarded self-sweep, runtime repair or fleet"):
         legacy.require_legacy_retired()
 
 
@@ -155,103 +177,36 @@ def native_inventory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> NativeI
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    calls = []
-    replies: dict[str, Any] = {
-        unit: SimpleNamespace(
-            returncode=0, stdout="LoadState=not-found\nActiveState=inactive\nJob=0\n", stderr="",
-        )
-        for unit in (f"{legacy.LEGACY_NAME}.timer", f"{legacy.LEGACY_NAME}.service",
-                     f"{legacy.SELF_NAME}.service")
-    }
+    calls: list[tuple[Path, Path]] = []
+    blockers: list[str] = []
 
-    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
-        unit = argv[3]
-        assert argv == [
-            "systemctl", "--user", "show", unit, "--property=LoadState,ActiveState,Job", "--no-pager",
-        ]
-        calls.append(unit)
-        reply = replies[unit]
-        if isinstance(reply, BaseException):
-            raise reply
-        assert isinstance(reply, SimpleNamespace)
-        return reply
+    def observe(home: Path, config: Path) -> list[str]:
+        calls.append((home, config))
+        return list(blockers)
 
-    monkeypatch.setattr(subprocess, "run", run)
-    return calls, replies
+    monkeypatch.setattr(legacy, "read_linux_absence", observe)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: pytest.fail("no raw scheduler command"),
+    )
+    return calls, blockers
 
 
-@pytest.mark.parametrize("state", ["active", "activating", "deactivating", "reloading"])
-def test_cached_fleet_timer_blocks_even_with_inactive_services(
-    native_inventory: NativeInventory, tmp_path: Path, state: str,
-) -> None:
-    calls, replies = native_inventory
-    timer = f"{legacy.LEGACY_NAME}.timer"
-    replies[timer].stdout = f"LoadState=loaded\nActiveState={state}\nJob=0\n"
-    before = list(tmp_path.rglob("*"))
-    with pytest.raises(PolicyError, match=rf"{timer} \({state}\)"):
-        legacy.require_legacy_retired()
-    assert calls == list(replies)
-    assert list(tmp_path.rglob("*")) == before
-
-
-@pytest.mark.parametrize("stdout", [
-    "", "LoadState=loaded\n", "LoadState=loaded\nActiveState=unknown\nJob=0\n",
-    "LoadState=unknown\nActiveState=inactive\nJob=0\n",
-])
-def test_unverifiable_cached_timer_blocks_adoption(
-    native_inventory: NativeInventory, stdout: str,
-) -> None:
-    calls, replies = native_inventory
-    timer = f"{legacy.LEGACY_NAME}.timer"
-    replies[timer].stdout = stdout
-    with pytest.raises(PolicyError, match="activity could not be verified"):
-        legacy.require_legacy_retired()
-    assert calls == [timer]
-
-
-@pytest.mark.parametrize("load_state", ["not-found", "loaded", "masked"])
-@pytest.mark.parametrize("active_state", ["inactive", "failed"])
-def test_known_inactive_cached_units_allow_adoption(
-    native_inventory: NativeInventory, load_state: str, active_state: str,
-) -> None:
-    calls, replies = native_inventory
-    for reply in replies.values():
-        reply.stdout = f"LoadState={load_state}\nActiveState={active_state}\nJob=0\n"
-    legacy.require_legacy_retired()
-    assert calls == list(replies)
-
-
-def test_nonzero_absent_unit_response_still_proves_no_legacy_work(
+def test_absent_optional_plugin_uses_the_bounded_native_observer(
     native_inventory: NativeInventory, tmp_path: Path,
 ) -> None:
-    calls, replies = native_inventory
-    for reply in replies.values():
-        reply.returncode = 1
-        reply.stderr = "Unit could not be found."
-    before = list(tmp_path.rglob("*"))
+    calls, _ = native_inventory
     legacy.require_legacy_retired()
-    assert calls == list(replies)
-    assert list(tmp_path.rglob("*")) == before
+    assert calls == [(tmp_path, tmp_path / "config")]
 
 
-@pytest.mark.parametrize("stdout", [
-    "LoadState=loaded\nActiveState=inactive\nJob=0\n",
-    "LoadState=masked\nActiveState=inactive\nJob=0\n",
-    "LoadState=not-found\nActiveState=failed\nJob=0\n",
-    "LoadState=not-found\nActiveState=inactive\nJob=42\n",
-    "LoadState=not-found\nActiveState=inactive\n",
-    "LoadState=not-found\nActiveState=inactive\nJob=0\nJob=0\n",
-])
-def test_nonzero_query_needs_complete_consistent_absence(
-    native_inventory: NativeInventory, stdout: str,
+def test_loaded_unit_blocks_without_guessing_inactivity(
+    native_inventory: NativeInventory,
 ) -> None:
-    calls, replies = native_inventory
-    unit = f"{legacy.LEGACY_NAME}.timer"
-    replies[unit].returncode = 1
-    replies[unit].stdout = stdout
-    with pytest.raises(PolicyError):
+    calls, blockers = native_inventory
+    blockers.append(f"{legacy.LEGACY_NAME}.timer (loaded; absence is not verified)")
+    with pytest.raises(PolicyError, match="retirement"):
         legacy.require_legacy_retired()
-    assert calls == [unit]
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("action", ["enable", "enroll"])
@@ -263,16 +218,15 @@ def test_absent_units_allow_explicit_enrollment(
     from worktree_manager import automatic_updates_cli as cli, automatic_updates_process as process
     from worktree_manager import automatic_updates_policy as policy
 
-    calls, replies = native_inventory
-    for reply in replies.values():
-        reply.returncode = 1
+    calls, _ = native_inventory
     monkeypatch.setattr(cli, "require_legacy_root_binding", lambda root: None)
     monkeypatch.setattr(cli, "require_registered_project", lambda name: None)
+    monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "slot")
     activations = []
 
     def register(root: Path) -> dict[str, bool]:
-        assert calls == list(replies)
+        assert calls == [(tmp_path, tmp_path / "config")]
         assert policy.load_policy(root).owner == "manager"
         activations.append("startup")
         return {"registered": True}
@@ -294,106 +248,69 @@ def test_absent_units_allow_explicit_enrollment(
     assert activations == ["startup", "worker"]
 
 
-@pytest.mark.parametrize("unit", [
-    f"{legacy.LEGACY_NAME}.timer", f"{legacy.LEGACY_NAME}.service", f"{legacy.SELF_NAME}.service",
-])
-def test_inactive_unit_with_queued_start_blocks_adoption(
-    native_inventory: NativeInventory, unit: str,
-) -> None:
-    calls, replies = native_inventory
-    replies[unit].stdout = "LoadState=loaded\nActiveState=inactive\nJob=42\n"
-    with pytest.raises(PolicyError, match=rf"{unit} \(pending job 42\)"):
-        legacy.require_legacy_retired()
-    assert calls == list(replies)
-
-
-@pytest.mark.parametrize("job", [None, "", "unknown", "-1", "1 start", "42\nJob=0"])
-def test_unverifiable_unit_job_blocks_adoption(
-    native_inventory: NativeInventory, job: str | None,
-) -> None:
-    calls, replies = native_inventory
-    unit = f"{legacy.LEGACY_NAME}.service"
-    replies[unit].stdout = "LoadState=loaded\nActiveState=inactive\n"
-    if job is not None:
-        replies[unit].stdout += f"Job={job}\n"
-    with pytest.raises(PolicyError, match="could not be verified"):
-        legacy.require_legacy_retired()
-    assert calls == list(replies)[:2]
-
-
-@pytest.mark.parametrize("inventory", ["queued", "unavailable"])
+@pytest.mark.parametrize("retained", [False, True])
 def test_unsettled_legacy_inventory_refuses_before_enrollment(
     native_inventory: NativeInventory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], inventory: str,
+    capsys: pytest.CaptureFixture[str], retained: bool,
 ) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
     from worktree_manager import automatic_updates_autostart as startup
     from worktree_manager import automatic_updates_cli as cli, automatic_updates_process as process
     from worktree_manager.automatic_updates_policy import POLICY_NAME
 
-    calls, replies = native_inventory
-    unit = f"{legacy.LEGACY_NAME}.service"
-    if inventory == "queued":
-        replies[unit].stdout = "LoadState=loaded\nActiveState=inactive\nJob=42\n"
-    else:
-        replies[unit] = FileNotFoundError("systemctl")
+    pending = OwnedCleanupError(None) if retained else PolicyError("account bus unavailable")
+
+    def observe(home: Path, config: Path) -> list[str]:
+        raise pending
+
+    monkeypatch.setattr(legacy, "read_linux_absence", observe)
     monkeypatch.setattr(cli, "require_legacy_root_binding", lambda root: None)
     monkeypatch.setattr(cli, "require_registered_project", lambda name: None)
+    monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "slot")
     monkeypatch.setattr(
-        startup, "register_autostart", lambda root: pytest.fail("queued legacy job enrolled startup"),
+        startup, "register_autostart", lambda root: pytest.fail("unknown absence enrolled startup"),
     )
     monkeypatch.setattr(
-        process, "ensure_worker", lambda root: pytest.fail("queued legacy job launched a worker"),
+        process, "ensure_worker", lambda root: pytest.fail("unknown absence launched a worker"),
     )
     root = tmp_path / "manager"
-    assert cli.main(["enable", "--project", "example", "--root", str(root), "--apply", "--json"]) == 1
-    result = json.loads(capsys.readouterr().out)
-    assert result["state"] == "blocked"
-    assert ("pending job 42" if inventory == "queued" else "inventory failed") in result["reason"]
+    arguments = ["enable", "--project", "example", "--root", str(root), "--apply", "--json"]
+    if retained:
+        with pytest.raises(OwnedCleanupError) as raised:
+            cli.main(arguments)
+        assert raised.value is pending
+    else:
+        assert cli.main(arguments) == 1
+        result = json.loads(capsys.readouterr().out)
+        assert result["state"] == "blocked" and "account bus unavailable" in result["reason"]
     assert not (root / POLICY_NAME).exists()
-    assert calls == (list(replies) if inventory == "queued" else list(replies)[:2])
 
 
-@pytest.mark.parametrize("failure", [
-    OSError("inspection denied"), subprocess.TimeoutExpired("systemctl", 10),
-    SimpleNamespace(returncode=1, stdout="", stderr="user bus unavailable"),
-])
-def test_timer_inspection_failure_blocks_adoption(
-    native_inventory: NativeInventory, failure: OSError | subprocess.TimeoutExpired | SimpleNamespace,
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_unqualified_fallback_never_probes_another_scheduler(
+    native_inventory: NativeInventory, monkeypatch: pytest.MonkeyPatch, platform: str,
 ) -> None:
-    calls, replies = native_inventory
-    timer = f"{legacy.LEGACY_NAME}.timer"
-    replies[timer] = failure
-    with pytest.raises(PolicyError, match="legacy user-unit inventory"):
-        legacy.require_legacy_retired()
-    assert calls == [timer]
-
-
-def test_missing_systemctl_is_unverifiable_not_optional_absence(native_inventory: NativeInventory) -> None:
-    calls, replies = native_inventory
-    replies[f"{legacy.LEGACY_NAME}.timer"] = FileNotFoundError("systemctl")
-    with pytest.raises(PolicyError, match="legacy user-unit inventory failed"):
-        legacy.require_legacy_retired()
-    assert calls == [f"{legacy.LEGACY_NAME}.timer"]
-
-
-def test_disappearing_systemctl_still_blocks_after_an_observed_timer(native_inventory: NativeInventory) -> None:
-    _calls, replies = native_inventory
-    replies[f"{legacy.LEGACY_NAME}.timer"].stdout = "LoadState=loaded\nActiveState=active\nJob=0\n"
-    replies[f"{legacy.LEGACY_NAME}.service"] = FileNotFoundError("systemctl")
-    with pytest.raises(PolicyError, match="legacy user-unit inventory failed"):
-        legacy.require_legacy_retired()
-
-
-def test_default_directory_timer_blocks_with_custom_xdg_config(
-    native_inventory: NativeInventory, tmp_path: Path,
-) -> None:
-    calls, _replies = native_inventory
-    timer = tmp_path / ".config" / "systemd" / "user" / f"{legacy.LEGACY_NAME}.timer"
-    timer.parent.mkdir(parents=True)
-    timer.write_text("[Timer]\nOnBootSec=1min\n", encoding="utf-8")
-    before = timer.read_bytes()
-    with pytest.raises(PolicyError, match="retirement"):
+    calls, _ = native_inventory
+    monkeypatch.setattr(legacy, "sys", SimpleNamespace(platform=platform))
+    with pytest.raises(PolicyError, match="qualified installed Machines inventory"):
         legacy.require_legacy_retired()
     assert calls == []
-    assert timer.read_bytes() == before
+
+
+def test_unreadable_optional_runtime_marker_is_not_absence(
+    native_inventory: NativeInventory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls, _ = native_inventory
+    marker = tmp_path / "agent-machines" / "current-version"
+    original = Path.lstat
+
+    def inspect(path: Path) -> Any:
+        if path == marker:
+            raise PermissionError("fixture metadata unavailable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", inspect)
+    with pytest.raises(PermissionError, match="metadata unavailable"):
+        legacy.require_legacy_retired()
+    assert calls == []

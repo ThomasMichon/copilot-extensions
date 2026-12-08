@@ -665,6 +665,18 @@ ignore additive fields, but must check `ok`, `adoption_ready` and each artifact'
 `blocks_adoption` before interpreting readiness. Unknowns are JSON `null`,
 not absence.
 
+The additive `automatic_update_capabilities` list describes the executing
+Machines implementation, not a newer payload or another installed peer:
+`self-sweep-automatic-ownership/v1` preserves independent maintenance while
+honoring suite ownership, `runtime-repair-automatic-ownership/v1` requires the
+selected Engine's guarded automatic repair path instead of raw installers,
+and `fleet-registration-automatic-ownership/v1` serializes registration
+admission with the existing policy writer. Consumers needing those semantics
+must require all relevant names. The list does not qualify scheduler evidence,
+declare another Engine's support or make `adoption_ready` an enrollment grant.
+Older version-1 readers may ignore it. A provider rollback without the needed
+declarations is unknown support, not proof that competing maintenance is safe.
+
 On Linux/WSL, inventory uses non-loading account-manager observations and
 captured exact owned definitions. An unloaded fleet definition still requires
 explicit retirement, including the current wrapper. A loaded pair or orphaned

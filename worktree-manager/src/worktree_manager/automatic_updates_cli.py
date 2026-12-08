@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
+from agent_procutil.owned_process import OwnedCleanupError
 from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
 from .automatic_updates_policy import (
@@ -206,6 +207,10 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
         if owner != "disabled":
             from .automatic_updates_legacy import require_legacy_retired
 
+            if owner == "manager":
+                from .automatic_updates_legacy import require_engine_admission
+
+                require_engine_admission(args.project)
             require_legacy_retired()
         policy = configure(
             root, owner=owner, provenance=str(planned["provenance"]),
@@ -218,6 +223,8 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
 
             try:
                 require_legacy_retired()
+            except OwnedCleanupError:
+                raise
             except (PolicyError, OSError, subprocess.SubprocessError) as exc:
                 legacy_blocker = str(exc)
     if args.action == "enroll" and policy.user_disabled:
@@ -277,6 +284,8 @@ def main(argv: list[str]) -> int:
         else:
             with CutoverLock(state_dir(root) / "enrollment"):
                 result = _result(args, root)
+    except OwnedCleanupError:
+        raise
     except (OSError, PolicyError, CutoverLockedError, RuntimeError, subprocess.SubprocessError) as exc:
         result = {"state": "blocked", "reason": str(exc), "root": str(root)}
         if args.json:
