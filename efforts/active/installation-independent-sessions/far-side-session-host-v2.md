@@ -921,7 +921,11 @@ records, and that the index directory is 0700.
 Until F3a adds these fields, F4a carries a v1 launch's `runtime_identity`
 in `HostRecord.extra`. The index does not type-check that entry, so each
 reader validates it as a complete pinned identity first, and an invalid
-one is `unknown`.
+one is `unknown`. A record rebuilt from the far side cannot know the pin,
+so the index keeps it with the rest of the launch posture: a replacement
+for the same nonempty nonce keeps the pin, and a different launch, or one
+with no nonce, never inherits it. F3a's dedicated fields follow the same
+rule.
 
 The selector `far_side_protocol` (`1` or `2`) is a plugin setting, with an
 environment override for tests only (Q3). It chooses the protocol for new
@@ -1314,6 +1318,7 @@ declined.
 | 9-4 | Until F3a adds the dedicated `HostRecord` fields, the v1 `runtime_identity` lives in `HostRecord.extra` and every reader validates it. | 11 |
 | 9-5 | v1 `missing` becoming pending moves from F4a to F6. Before F6 there is no settlement route for a pending v1 record (pinned P3 has no consumer and `forget` does not exist), and the v1 failed-launch rollback deletes the authority file after its own verified stop. Holding `missing` in F4a would therefore strand a session whose resume attempts all failed with confirmed cleanup, with no route out. F6 makes `dead` and `missing` pending together, with P3 and `forget` in place. | 8.2, 12, 13, 14 |
 | 9-6 | The provider's two engine-ID reads share one short budget and are optional: an unanswered read omits `engine_id` instead of failing the reply, so a slow `docker info` cannot push the reply past the bridge's provider deadline and hide a successful inspect. | 8.1 |
+| 9-7 | A same-launch recovery keeps the launch-time pin. Startup recovery replaces the record with one rebuilt from the far side, which has no `runtime_identity`; the index now carries the pin forward for the same nonempty nonce, as it does for the other launch posture, and never to a different launch. | 11 |
 
 ### A.10 Revision history
 

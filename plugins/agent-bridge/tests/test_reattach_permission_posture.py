@@ -4,7 +4,9 @@ Adopting a live Host must not quietly turn a manual session into an
 auto-approving one. A resume's ``permission_callback`` reaches the adopted
 client, and a launch recorded as manual stays manual after a restart that has
 no callback to supply. This applies to every hosted session, including a
-same-machine command transport and a local copilot.
+same-machine command transport and a local copilot. A far-side recovery
+likewise keeps the runtime its launch was pinned to, and only for that
+launch.
 """
 
 from __future__ import annotations
@@ -300,6 +302,73 @@ async def test_a_far_side_recovery_keeps_a_stop_owed_only_to_the_same_launch(
     rec = await _recover(manager, monkeypatch, _far_side("container", nonce=nonce))
 
     assert rec is not None and rec.nonce == nonce and is_pending(rec) is owed
+
+
+# A launch-time runtime pin, and a reply that proves the pinned runtime gone.
+_PINS: dict[str, dict[str, Any]] = {
+    "container": {
+        "kind": "container", "engine_id": "ENGINE:ONE", "container_id": "a1b2c3d4e5f6" + "0" * 52,
+        "started_at": "2026-01-01T00:00:00.123456789Z", "pid_mode": "",
+    },
+    "codespace": {"kind": "codespace", "codespace_id": 4242, "owner_id": 77},
+}
+_GONE: dict[str, dict[str, Any]] = {
+    "container": {"name": "box", "status": "missing", "running": False, "container_id": None,
+                  "engine_id": "ENGINE:ONE"},
+    "codespace": {"id": 4242, "state": "Deleted", "owner": 77},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("locks")
+@pytest.mark.parametrize("kind", ["codespace", "container"])
+@pytest.mark.parametrize(("launched", "found"), [("nonce", "nonce"), ("nonce", "relaunched"), ("", "")],
+                         ids=["same launch", "another launch", "no nonce"])
+async def test_a_far_side_recovery_keeps_the_runtime_pin_only_for_the_same_launch(
+    tmp_db: Database, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    kind: str, launched: str, found: str,
+) -> None:
+    from agent_bridge.session_host import runtime_state
+    from agent_bridge.session_host.host_index import HostIndex
+
+    manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path / "hosts"))
+    _stopped(manager, tmp_db, _venue(kind)[0])
+    assert manager._host_index is not None
+    manager._host_index.register(_far_side(kind, nonce=launched, runtime_identity=dict(_PINS[kind])))
+
+    # The far side's record cannot know which runtime its launch was pinned to.
+    rec = await _recover(manager, monkeypatch, _far_side(kind, nonce=found, recovered_from_remote=True))
+
+    kept = found == "nonce"
+    durable = HostIndex(manager._host_index._path).get("s1")
+    classify = runtime_state.classify_container if kind == "container" else runtime_state.classify_codespace
+    for record in (rec, durable):
+        assert record is not None and record.nonce == found
+        assert record.extra.get("recovered_from_remote") is True
+        assert ("runtime_identity" in record.extra) is kept
+        state = classify(_GONE[kind], record.extra.get("runtime_identity"))
+        assert state.is_proof is kept and state.kind == ("removed" if kept else "unknown")
+
+
+@pytest.mark.parametrize(("launched", "found", "kept"), [
+    ("nonce", "nonce", True), ("nonce", "relaunched", False), ("", "", False),
+], ids=["same launch", "another launch", "no nonce"])
+def test_re_registering_keeps_the_runtime_pin_only_for_the_same_launch(
+    tmp_path: Path, launched: str, found: str, kept: bool,
+) -> None:
+    from agent_bridge.session_host.host_index import HostIndex
+
+    index = HostIndex(tmp_path / "hosts.json")
+    index.register(_far_side("container", nonce=launched, runtime_identity=dict(_PINS["container"])))
+    index.register(_far_side("container", nonce=found))
+    rec = index.get("s1")
+    assert rec is not None and (rec.extra.get("runtime_identity") == _PINS["container"]) is kept
+
+    # A pin the replacement states itself wins over the recorded one.
+    stated = {**_PINS["container"], "started_at": "2026-02-02T00:00:00Z"}
+    index.register(_far_side("container", nonce=found, runtime_identity=stated))
+    rec = index.get("s1")
+    assert rec is not None and rec.extra["runtime_identity"] == stated
 
 
 @pytest.mark.usefixtures("admitted")
