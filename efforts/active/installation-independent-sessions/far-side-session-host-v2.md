@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 3.5, approved. Two design critiques have been folded in
+Status: revision 3.6, approved. Two design critiques have been folded in
 (Appendix A and A.2), followed by an author consistency pass (A.3). The
 open questions in section 18 are decided. Revision 3.1 records those
 decisions. Revision 3.2 changes how the Host looks up the peer's uid
@@ -15,7 +15,9 @@ the landed note (Appendix A.5): a v1 launch that never reached readiness
 is released by P3 only when P3 also excludes delayed execution, and a v1
 record must settle before a resume starts v2 (sections 12 and 14).
 Revision 3.5 (Appendix A.6) keeps the provider's legacy reply fields for
-mixed-version deployments (sections 8.1 and 14). The design is otherwise
+mixed-version deployments (sections 8.1 and 14). Revision 3.6 (Appendix
+A.7) stops launch admission from treating an unreadable foreign entry as
+absent (sections 5.4, 6.1, 10.5 and 14). The design is otherwise
 unchanged from revision 3.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
 SSH afterwards) and the driver-core Session Host they run.
@@ -326,11 +328,22 @@ One bundle subcommand, `--list-registrations --session <sid>`, returns the
 It opens each entry relative to the held dir fd with
 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, requires a regular file owned by the
 current uid, caps the size at 4 KiB, decodes it with the strict decoder and
-validates the schema. Anything else is skipped: missing dir, unreadable
-entry, malformed entry, or a race with a concurrent rename or unlink each
-mean "no hint for that entry". The reader needs no TOCTOU hardening because
-none of its outcomes can release anything (I2). That removes the class of
-findings that dominated #15749 rounds 9 to 18.
+validates the schema. For rediscovery (`--list-registrations`, section
+10.3) anything else is skipped: missing dir, unreadable entry, malformed
+entry, or a race with a concurrent rename or unlink each mean "no hint for
+that entry". Skipping is safe there because none of its outcomes can
+release anything (I2), so that reader needs no TOCTOU hardening. That
+removes the class of findings that dominated #15749 rounds 9 to 18.
+
+Launch admission (`--prepare-launch`, section 6.1 step 3) must not skip,
+because there "absent" and "unreadable" lead to different decisions
+(section 10.5). It enumerates every entry name in the session dir and
+returns, besides the readable claims and hints, an `unreadable` list of
+launch ids whose `<launch_id>.json` or `<launch_id>.claim` exists but
+could not be opened, decoded or validated, and a `complete` flag. An entry
+whose name does not parse as a launch id or a reserved file, or a dir that
+cannot be fully listed, sets `complete` to false. Section 10.5 treats every
+unreadable id as a foreign launch and an incomplete enumeration as a block.
 
 ## 6. Launch
 
@@ -345,9 +358,10 @@ findings that dominated #15749 rounds 9 to 18.
    readings set `p3_eligible = false`. `--prepare-launch --session <sid>`
    creates the session dir
    and dir token if absent, and returns the `instance_check`, `uid`, and
-   the claims and hints already in the session dir (strict contract). The
-   bridge derives `instance_scope` (section 5.1) and runs the
-   unknown-launch check (section 10.5) on the claims and hints.
+   the claims and hints already in the session dir, plus the launch ids of
+   entries it could not read and whether the listing was complete (section
+   5.4; strict contract). The bridge derives `instance_scope` (section 5.1)
+   and runs the unknown-launch check (section 10.5) on all of them.
 4. The bridge generates `launch_id` (16 random bytes) and `launch_secret`
    (32 random bytes). It writes a HostRecord with `protocol_version=2`,
    `launch_state="launching"`, the launch id and secret, the
@@ -821,8 +835,9 @@ index nor in the index's per-session tombstones (section 11). That happens
 when the index is lost or restored from an older copy. Without the secret,
 the bridge can neither adopt nor stop such a launch, and there is no
 reservation to release. The danger is a second Host for the same session.
-Before a new launch, for each foreign launch id from the
-`--prepare-launch` reply:
+Before a new launch, an incomplete `--prepare-launch` enumeration (section
+5.4) blocks it. Otherwise, for each foreign launch id from the
+`--prepare-launch` reply, including the ids of entries it could not read:
 
 - `--fence-launch` for that id, on the same instance, with a token the
   bridge first stores durably in the session's index entry (so a retry
@@ -832,8 +847,13 @@ Before a new launch, for each foreign launch id from the
 - `claimed` with a `host` body whose instance fields match the current
   instance, and a census (F5) answering `empty` for that body: fine.
 - Anything else blocks the new launch: `unknown`, `claimed` without F5, a
-  claim body from another instance, or a census answering `occupied` or
-  `unknown`.
+  claim body from another instance, an unreadable claim body, or a census
+  answering `occupied` or `unknown`.
+
+This matters most on a shared home (T7). The session lock is a local
+`flock`, which an NFS `nolock` mount does not enforce across machines, so
+after index loss the admission check is what stops a second Host on another
+machine; it must never read an entry it could not see as absent.
 
 A block returns a value-free error that names the session and the operator
 action. The operator either stops the orphan Host on the target, or runs a
@@ -1042,12 +1062,12 @@ Estimates are changed lines including tests.
 |---|---|---|---|
 | F1a | driver-core: `host_auth.py` (canonical encoding, MACs, `C`/`R`/`V` frames); Host dispatch for v2 `inspect` and `attach`; pre-auth bounds; Linux peer-uid filter. The Host takes its key from an in-process argument; no launcher changes. | in-process Host over real loopback: good path, wrong key, replay, reflection, wrong port or PID in the bridge's expected values, truncated or oversized frames, wrong frame order, deadline, foreign-uid peer closed, v1 frames refused by a v2 Host, v2 frames refused by a v1 Host | ~550 |
 | F1b | driver-core: subreaper; the single shutdown routine under one deadline (7.1); `terminate`, `X` ack; drain-complete callback; terminate owns shutdown until `X` is sent | Linux: child plus `setsid` grandchild drained; `incomplete` at the deadline; a copilot whose `wait()` never completes (and, under the `cli` policy, a `terminate()` that never returns) still reaches the deadline and sends `X incomplete` counting it; an `X` write that never completes is closed at its bound; `X` delivered while copilot exits; drain-complete callback runs only on a complete drain; shutdown deadline plus `X` bound below the owner-stop bound | ~500 |
-| F2a | driver-core: `host_registration.py` (session dir, dir token via `link()`, `init_start` and `instance_check`, claim fence with body via `link()` decided by `st_nlink`, fence token, registration write and remove, reader); subcommands `--prepare-launch`, `--list-registrations`, `--fence-launch`, `--identity`; `strict_json.py`; bundle module list | fence race (two creators, one winner); fence retry with the same token answers `fenced`, a different token `claimed`; instance mismatch answers `unknown`; `init_start` `null` or the initial PID namespace yields weak scope inputs; malformed dir token is unreadable; malformed, oversized and symlinked entries skipped; no file is ever removed by these subcommands | ~600 |
+| F2a | driver-core: `host_registration.py` (session dir, dir token via `link()`, `init_start` and `instance_check`, claim fence with body via `link()` decided by `st_nlink`, fence token, registration write and remove, reader); subcommands `--prepare-launch`, `--list-registrations`, `--fence-launch`, `--identity`; `strict_json.py`; bundle module list | fence race (two creators, one winner); fence retry with the same token answers `fenced`, a different token `claimed`; instance mismatch answers `unknown`; `init_start` `null` or the initial PID namespace yields weak scope inputs; malformed dir token is unreadable; malformed, oversized and symlinked entries skipped by `--list-registrations` but reported by id as unreadable by `--prepare-launch`, and an unlistable dir or unparseable entry name reported as incomplete; no file is ever removed by these subcommands | ~600 |
 | F2b | driver-core: `--launch-v2` (instance check, bounded stdin secret, single fork and `setsid`, session lock, claim by the child, environment marker, registration, ready line); wires the drain-complete callback to file removal | survival after the launching process group and stdio close; `getsid(host_pid) == host_pid`; ready-line contract; a fenced launch never starts; a second launch while a Host holds `host.lock` reports `busy` without a claim; a delayed launch with a stale `init_start` or boot id refuses; a noisy startup file still yields the ready line; a stdin-consuming startup file fails with `bad-secret` | ~500 |
 | F3a | bridge: v2 client (`far_side_v2.py`: one strict parser per contract, handshake client); HostRecord v2 fields; selector; intent-before-effect launch in the spawner | end to end against the real bundle through a local subprocess transport (no ssh); the secret never in argv, environment, repr or logs; crash between intent and launch | ~750 |
 | F3b | bridge: reattach and rediscovery (10.2, and the live and launching adopt paths of 10.3) | drop the forward mid-session, then ATTACH replay; bridge restart from the index; a `launching` record adopted from a hint; a hint from another instance ignored | ~600 |
 | F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended additively (legacy `name`, `running` and `container_id` kept; `engine_id`, full `container_id`, `started_at`, `status` and `pid_mode` added) with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation; mixed versions: an older bridge's `is_running()` against the new provider reply still reports a running container, and a new bridge against an older provider reply gets `unknown` | ~600 |
-| F4b | bridge: `Decision` type, proofs P1 to P4, the settle flow (10.4), stop, abort and recovery v2 branches, `reap_far_side_host` v2 dispatch (same signature), tombstones, unknown-launch blocking (10.5) | per-proof release; a property test that injects every failure at every step and asserts no release without a proof; no registration plus an unreachable target stays pending; a weak-scope `launching` record needs P4; a record with `p3_eligible = false` is never released by P3; a `busy` launch is fenced and the session stays reserved and blocked | ~750 |
+| F4b | bridge: `Decision` type, proofs P1 to P4, the settle flow (10.4), stop, abort and recovery v2 branches, `reap_far_side_host` v2 dispatch (same signature), tombstones, unknown-launch blocking (10.5) | per-proof release; a property test that injects every failure at every step and asserts no release without a proof; no registration plus an unreachable target stays pending; a weak-scope `launching` record needs P4; a record with `p3_eligible = false` is never released by P3; a `busy` launch is fenced and the session stays reserved and blocked; shared home after index loss: an unreadable foreign claim or an incomplete listing blocks the new launch | ~750 |
 | F5 | driver-core: `host_census.py` and `--census`; bridge: settle step 4 and the 10.5 census case | zombie Host, exited-but-unreaped member, start-tick mismatch, environment-marker member, `hidepid` or `EACCES` gives `unknown`, disagreeing scans, instance mismatch | ~400 |
 | F6 | selector default becomes v2; delete the section 13 F6 items (v1 negative-release decisions only); legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3, and a never-ready v1 record only on CodeSpace `Deleted` (a v1 container launch failing before ready stays pending under `stopped`, `restarted` and `removed`); a pending v1 record blocks new launches for its session; lost TERMINATE: resume refused until P3 or `forget`; selector-1 launch test (launch, v1 readiness, v1 ATTACH, stop pending until P3) | deletion-heavy; added lines ~300 |
 | F7a | bridge: refuse new v1 far-side launches (selector `1` and the fallback for a far side without v2); `doctor` lists retained v1 records with their settlement route | a selector-1 launch is refused with no far-side effect; a far side without v2 is refused; a retained v1 record still reattaches, stops and settles by P3 or `forget`; migration with a lost TERMINATE: resume refused while the v1 record is pending, v2 launch only after settlement | ~200 |
@@ -1237,3 +1257,9 @@ declined.
 | # | Finding | Resolution | Sections |
 |---|---|---|---|
 | 6-1 | The extended `session-host-state` reply omitted `name` and `running`, which an older bridge deployed independently of the provider requires; a running container would look stopped. | Accepted. F4a extends the reply additively: `name`, `running` and `container_id` keep their meaning (the full 64-hex id still satisfies the older prefix match), and the new fields are added. A new bridge treats a reply without them as `unknown`. F4a tests both mixed-version directions. | 8.1, 14 |
+
+### A.7 Revision 3.6: fourth review of the landed note
+
+| # | Finding | Resolution | Sections |
+|---|---|---|---|
+| 7-1 | If `--prepare-launch` used the reader's skip policy, admission could not tell an unreadable foreign launch from an absent one. After index loss on a shared NFS home, that could hide a live Host, and a client-local lock on a `nolock` mount would not stop a second Host on another machine. | Accepted. Skipping is limited to rediscovery (`--list-registrations`). `--prepare-launch` reports unreadable entries by launch id and an incomplete listing; section 10.5 treats unreadable ids as foreign launches and an incomplete listing as a block. F2a tests the reporting; F4b's 10.5 validation adds a shared-home case. | 5.4, 6.1, 10.5, 14 |
