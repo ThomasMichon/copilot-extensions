@@ -571,13 +571,14 @@ deployed mechanism): `sweep` runs `worktree-manager update` once a day,
 independent of and in parallel with any `self-update` tiers. Declaring the
 resource controls both `agent-machines fleet-update run` and the machine-local
 scheduler presence reconciled by `agent-machines fleet-update install` (Windows
-Scheduled Tasks; Linux/WSL `systemd --user` timers). The registered command
-targets the stable `worktree-manager` binstub (`~/.local/bin/worktree-manager`
-on POSIX, `worktree-manager.cmd` on Windows) -- not the `agent-machines`
-binstub self-update uses -- so the fleet-wide plugin install/update
-orchestration the Worktree Manager already owns runs asynchronously on a
-schedule, rather than only inline during an interactive `worktree-manager
-update` invocation:
+Scheduled Tasks; Linux/WSL `systemd --user` timers). Existing scheduler actions
+invoke the standard `worktree-manager` binstub with `update --auto` directly;
+they do not call `fleet-update run`. Migration of those actions remains separate.
+Explicit `run` uses the
+[compatible execution boundary](architecture.md#compatible-manager-update-executor)
+for selected-Manager negotiation, automatic origin and an aggregate command
+budget. Those protections do not yet apply to the scheduled direct invocation.
+Manager still owns fleet-wide install/update orchestration:
 
 - `run` resolves the selected tier first and is a clean no-op when it is
   opted out.

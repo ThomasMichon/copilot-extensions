@@ -19,7 +19,7 @@ import pytest
 from agent_procutil import no_window_kwargs
 from agent_procutil.daemon_instances import TEST_CONTEXT_ENV
 
-from agent_machines.fleet_update import CommandResult
+from agent_machines.fleet_update import CommandResult, run_tier
 from agent_machines.manager_capability import negotiate_manager_capability
 
 pytestmark = [
@@ -67,8 +67,9 @@ def _matching_package(environment: Path) -> tuple[Path, str]:
     return package, versions[0]
 
 
+@pytest.mark.parametrize("entrypoint", ["observer", "fleet"])
 def test_actual_manager_observation_uses_nested_retained_runtime_without_update(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str,
 ) -> None:
     if sys.platform != "linux":
         pytest.skip("prepared Linux Manager runtime required")
@@ -134,16 +135,23 @@ def test_actual_manager_observation_uses_nested_retained_runtime_without_update(
         ["--version"], ["--help"], ["automatic-updates", "ownership", "--json"],
     ]
     calls: list[list[str]] = []
+    updates: list[list[str]] = []
     expected = [
         str(slot / ".venv/bin/python"), "-I", "-S", "-B", "-X", "utf8",
         str(slot / ".runtime-bootstrap/runtime_launcher.py"), "-m", "worktree_manager",
     ]
+    update_args = ["update", "--auto", "--automatic-trigger", "legacy-agent-machines"]
 
-    def run(argv: list[str], *, timeout: int) -> CommandResult:
+    def run(argv: list[str], *, timeout: float) -> CommandResult:
         assert argv[:len(expected)] == expected
         args = argv[len(expected):]
+        if args == update_args:
+            assert entrypoint == "fleet" and calls == allowed and not updates
+            assert 0 < timeout < 3600
+            updates.append(argv)
+            return CommandResult(argv, 0, "inert update boundary; no update executed")
         assert len(calls) < len(allowed) and args == allowed[len(calls)]
-        assert timeout == 60
+        assert 0 < timeout <= 60
         calls.append(args)
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
         started = time.perf_counter()
@@ -162,10 +170,32 @@ def test_actual_manager_observation_uses_nested_retained_runtime_without_update(
         }))
         return CommandResult(argv, result.returncode, result.stdout, result.stderr)
 
-    observed = negotiate_manager_capability(runner=run, home=home)
-    assert observed.mode == "guarded"
-    assert observed.selection.version == version
-    assert list(observed.selection.invocation) == expected
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    parent_before = resource.getrusage(resource.RUSAGE_SELF)
+    started = time.perf_counter()
+    if entrypoint == "observer":
+        observed = negotiate_manager_capability(runner=run, home=home)
+        assert observed.mode == "guarded"
+        assert observed.selection.version == version
+        assert list(observed.selection.invocation) == expected
+        assert updates == []
+    else:
+        result = run_tier("sweep", opted_in=True, runner=run, home=home)
+        assert result.status == "ok", result.detail
+        assert result.steps[0].command == [*expected, *update_args]
+        assert updates == [result.steps[0].command]
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    parent_after = resource.getrusage(resource.RUSAGE_SELF)
+    print(json.dumps({
+        "fixture": "actual-manager-readonly", "entrypoint": entrypoint,
+        "wall_seconds": time.perf_counter() - started,
+        "child_user_cpu_seconds": after.ru_utime - before.ru_utime,
+        "child_system_cpu_seconds": after.ru_stime - before.ru_stime,
+        "parent_user_cpu_seconds": parent_after.ru_utime - parent_before.ru_utime,
+        "parent_system_cpu_seconds": parent_after.ru_stime - parent_before.ru_stime,
+        "actual_probe_count": len(calls), "actual_update_count": 0,
+        "cache": "uncontrolled", "publication": "synthetic private fixture",
+    }))
     assert calls == allowed
     assert all(path.read_bytes() == content for path, content in unchanged.items())
     assert not (root / "automatic-updates.json").exists()

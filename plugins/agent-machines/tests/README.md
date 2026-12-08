@@ -61,11 +61,14 @@ bytes that differ from the current source fail before probing.
 The test copies that environment into a pytest-private nested `.venv`, uses
 the canonical retention/completion and global-binstub owners to construct a
 synthetic selection, and negotiates the actual Manager's version, help and
-automatic-update ownership through its retained interpreter. Exactly those
-three read-only forms are allowed. Selection/publication bytes and the absent
-ownership policy remain unchanged. Output records direct-child wall/user/system
-CPU samples with uncontrolled cache state, not latency thresholds or tail
-estimates. No update, enrollment, scheduler, service, host installation or
+automatic-update ownership through its retained interpreter. Both the direct
+observer and the fleet caller execute exactly those three read-only forms;
+the fleet case substitutes an inert update result after checking its command
+and remaining budget. Selection/publication bytes and the absent ownership
+policy remain unchanged. With `PYTEST_ADDOPTS=-s`, output records per-probe
+wall/child CPU and composed entrypoint wall/parent/child CPU samples with
+uncontrolled cache state, not latency thresholds or tail estimates.
+No actual update, enrollment, scheduler, service, host installation or
 Windows qualification occurs. This is a private observation fixture, not a
 canonical complete-application installation or adoption result.
 

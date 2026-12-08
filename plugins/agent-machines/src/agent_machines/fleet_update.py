@@ -1,13 +1,10 @@
-"""Unattended fleet-update for agent-machines.
+"""Explicit fleet-update execution for agent-machines.
 
-A single scheduled tier -- ``sweep`` -- that runs ``worktree-manager update``
-on a daily cadence, so the fleet's plugin install/update orchestration
-happens asynchronously on a schedule rather than inline during a session.
-Deliberately much simpler than ``self_update.py``'s tiers: the actual work
-here is a single subprocess call to a binstub the Worktree Manager already
-owns end-to-end -- this module only adds the opt-in/locking/scheduling
-envelope around that one call, the same envelope ``self_update.py`` uses for
-its own tiers.
+``fleet-update run`` executes the declared ``sweep`` tier. Existing scheduler
+actions still invoke Manager directly; their migration is separate.
+The existing Manager compatibility executor owns protocol selection and the
+single update invocation. This module owns opt-in, tier locking, status and
+one aggregate command budget around that execution.
 """
 
 from __future__ import annotations
@@ -19,12 +16,13 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
 
 from . import fleet_update_tasks as _tasks
-from .self_update_types import update_was_inhibited
+from .manager_compatibility import run_compatible_manager_update
 from .fleet_update_lock import TierLock, _iso_utc, _utc_now
 from .fleet_update_state import (
     SWEEP_TIER,
@@ -206,7 +204,7 @@ def default_command_runner(
     argv: list[str],
     *,
     cwd: Path | None = None,
-    timeout: int = 1800,
+    timeout: float = 1800,
 ) -> CommandResult:
     # See self_update_types.default_command_runner for why argv[0] is
     # resolved through PATH/PATHEXT before invoking (a `.cmd`/`.bat` binstub
@@ -297,6 +295,14 @@ def run_tier(
             opted_in=False,
             detail=f"tier {tier!r} is not opted in",
         )
+    deadline = monotonic() + 3600
+
+    def bounded_runner(argv: list[str], *, timeout: int) -> CommandResult:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("fleet-update deadline exhausted before dispatch")
+        return runner(argv, timeout=min(timeout, remaining))
+
     lock = TierLock(tier=tier, home=home)
     acquired, detail = lock.acquire()
     if not acquired:
@@ -323,23 +329,21 @@ def run_tier(
         # the branch is spelled out for symmetry with self_update.run_tier's
         # per-tier shape, so a second tier can be added the same way later.
         if tier == SWEEP_TIER:
-            update_result = runner(["worktree-manager", "update", "--auto"], timeout=3600)
-            update_output = update_result.output
-            inhibited = update_was_inhibited(update_result.returncode, update_output)
+            update_result = run_compatible_manager_update(runner=bounded_runner, home=home)
             steps = [
                 StepResult(
                     "update",
-                    "noop" if inhibited else "changed" if update_result.returncode == 0 else "error",
-                    update_output or "ran worktree-manager update",
-                    command=update_result.argv,
+                    "changed" if update_result.status == "ok" else update_result.status,
+                    update_result.detail,
+                    command=update_result.command,
                 )
             ]
-            if update_result.returncode != 0:
+            if update_result.status != "ok":
                 return RunResult(
                     tier=tier,
-                    status="noop" if inhibited else "error",
+                    status=update_result.status,
                     opted_in=True,
-                    detail=update_output or "worktree-manager update failed",
+                    detail=update_result.detail,
                     lock_reclaimed=lock.reclaimed,
                     attempted_at=attempted_at,
                     steps=steps,
