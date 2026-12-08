@@ -179,45 +179,6 @@ def _wrap_batch_for_windows(
     return args
 
 
-def _resolver_birth(proc: asyncio.subprocess.Process) -> str | None:
-    """POSIX: the resolver group leader's birth identity, taken at spawn.
-
-    A later group kill is verified against it (see
-    ``local_cache_refresh._kill_tree``). Windows uses a Job instead.
-    """
-    if sys.platform == "win32":
-        return None
-    try:
-        from .local_cache_refresh import _process_start_time
-
-        return _process_start_time(proc.pid)
-    except Exception:
-        return None
-
-
-async def _kill_resolver(
-    proc: asyncio.subprocess.Process, birth: str | None, job: Any | None,
-) -> None:
-    """Kill an unfinished ``agent-worktrees resolve`` and all its descendants.
-
-    Runs even when the direct child already exited: a descendant (e.g. git)
-    holding the output pipes keeps ``communicate()`` pending after that.
-    """
-    if sys.platform == "win32":
-        if job is not None:
-            job.close()  # kill-on-close: ends every process in the Job
-        elif proc.returncode is None:
-            # Never contained (e.g. a test double); best effort by PID.
-            await terminate_windows_tree(proc, grace=0.0)
-    else:
-        from .local_cache_refresh import _kill_tree as _kill_group
-
-        # Identity-verified group kill; the resolver leads its own group.
-        await _kill_group(proc, None, birth)
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(proc.wait(), 5)
-
-
 async def _resolve_worktree(
     target: SpawnTarget, env: dict[str, str],
 ) -> dict[str, Any]:
@@ -279,7 +240,7 @@ async def _resolve_worktree(
             with contextlib.suppress(Exception):
                 await asyncio.shield(asyncio.wait_for(p.wait(), 5))
             raise
-        birth = _resolver_birth(p)
+        birth = resolver_job.birth(p)
         from .startup_progress import current, preparation_output
         try:
             if current() is None:
@@ -296,7 +257,7 @@ async def _resolve_worktree(
             # resolver tree so a retry does not pile up behind a still-running
             # (possibly hung) earlier resolver.
             log.warning("Cleaning up unfinished worktree resolver pid=%s", p.pid)
-            await asyncio.shield(_kill_resolver(p, birth, job))
+            await asyncio.shield(resolver_job.kill(p, birth, job))
             raise
         if job is not None:
             resolver_job.release(job)

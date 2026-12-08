@@ -11,6 +11,7 @@ so descendants it meant to leave running are not affected.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import sys
@@ -85,3 +86,42 @@ def release(job: Any) -> None:
         _RETAINED.append(job)
         return
     job.close()
+
+
+def birth(proc: Any) -> str | None:
+    """POSIX: the resolver group leader's birth identity, taken at spawn.
+
+    A later group kill is verified against it (see
+    ``local_cache_refresh._kill_tree``). Windows uses a Job instead.
+    """
+    if sys.platform == "win32":
+        return None
+    try:
+        from .local_cache_refresh import _process_start_time
+
+        return _process_start_time(proc.pid)
+    except Exception:
+        return None
+
+
+async def kill(proc: Any, identity: str | None, job: Any | None) -> None:
+    """Kill an unfinished ``agent-worktrees resolve`` and all its descendants.
+
+    Runs even when the direct child already exited: a descendant (e.g. git)
+    holding the output pipes keeps ``communicate()`` pending after that.
+    """
+    if sys.platform == "win32":
+        if job is not None:
+            job.close()  # kill-on-close: ends every process in the Job
+        elif proc.returncode is None:
+            # Never contained (e.g. a test double); best effort by PID.
+            from .procgroup import terminate_windows_tree
+
+            await terminate_windows_tree(proc, grace=0.0)
+    else:
+        from .local_cache_refresh import _kill_tree as _kill_group
+
+        # Identity-verified group kill; the resolver leads its own group.
+        await _kill_group(proc, None, identity)
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(proc.wait(), 5)
