@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from base64 import b64encode
 
+_UTF8_OUTPUT = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)"
+
 
 _DEFINITION_FIELDS = {
     "present": "$true",
@@ -83,6 +85,7 @@ def windows_root_task_presence_script(task_name: str) -> str:
     task_path = "\\" + task_name
     return f"""
 $ErrorActionPreference = 'Stop'
+{_UTF8_OUTPUT}
 $scheduler = New-Object -ErrorAction Stop -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $root = $scheduler.GetFolder('\\')
@@ -262,6 +265,7 @@ $queriedTaskName = {_ps_literal(task_name)}
 
 def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
     return f"""
+{_UTF8_OUTPUT}
 & {{
 {_windows_task_definition_script(task_name, ambiguity_error=ambiguity_error)}
 }} | ConvertTo-Json -Compress
@@ -277,6 +281,7 @@ def windows_scheduler_observation_script(task_name: str) -> str:
     )
     return f"""
 $ErrorActionPreference = 'Stop'
+{_UTF8_OUTPUT}
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 if ([string]::IsNullOrWhiteSpace($currentUser)) {{
   throw 'Current scheduler principal cannot be verified'

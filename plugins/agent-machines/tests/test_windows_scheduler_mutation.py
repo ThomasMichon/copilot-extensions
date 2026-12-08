@@ -15,7 +15,11 @@ from agent_procutil import no_window_kwargs
 
 from agent_machines import fleet_update_state, fleet_update_tasks, self_update_state, self_update_tasks
 from agent_machines import scheduler_retirement as retirement
-from agent_machines.windows_scheduler_query import windows_scheduler_observation_script
+from agent_machines.windows_scheduler_query import (
+    windows_root_task_presence_script,
+    windows_scheduler_observation_script,
+    windows_task_query_script,
+)
 from agent_machines.windows_scheduler_registration import windows_registration_script
 
 from ._scheduler_safety_helpers import powershell_task_provider
@@ -149,7 +153,7 @@ $failureDetail = ''
 """
     result = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-Command", command],
-        capture_output=True, text=True, timeout=10, **no_window_kwargs(),
+        capture_output=True, encoding="utf-8", timeout=10, **no_window_kwargs(),
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     lines = result.stdout.splitlines()
@@ -290,3 +294,27 @@ function Get-ScheduledTask {
         assert json.loads(result["effects"][0])["task_path"] == "\\"
     else:
         assert result["effects"] == ["unregister"]
+
+
+@pytest.mark.parametrize("producer", ["presence", "definition", "observation"])
+def test_json_producers_preserve_unicode_under_a_non_utf8_console(
+    powershell: str, adapter: Any, producer: str,
+) -> None:
+    _kind, _tier, _tasks, snapshot, provider = adapter()
+    if producer == "presence":
+        name = "ce-fixture-caf\u00e9"
+        query = windows_root_task_presence_script(name)
+        expected = ("task_name", name)
+    else:
+        provider += "\n$fixture.working_directory = 'C:/Users/caf\u00e9'\n"
+        query = (
+            windows_task_query_script(snapshot.task_name, ambiguity_error="ambiguous")
+            if producer == "definition"
+            else windows_scheduler_observation_script(snapshot.task_name)
+        )
+        expected = ("working_directory", "C:/Users/caf\u00e9")
+    script = "[Console]::OutputEncoding = [Text.Encoding]::ASCII\n$observed = & {\n"
+    script += query + "\n}; $effects.Add($observed)"
+    result = execute(powershell, script, provider)
+    assert result["failure"] == ""
+    assert json.loads(result["effects"][0])[expected[0]] == expected[1]

@@ -44,7 +44,7 @@ def test_native_absent_root_task_retains_addressed_identity(
     started = time.perf_counter()
     result = subprocess.run(
         [binary, "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=20, **no_window_kwargs(),
+        capture_output=True, encoding="utf-8", timeout=20, **no_window_kwargs(),
     )
     elapsed = time.perf_counter() - started
     assert result.returncode == 0, (result.stdout, result.stderr)

@@ -507,6 +507,9 @@ presence with complete cmdlet definition evidence and an independently observed
 current Windows principal. Query errors become failed reconcile results, never
 false absence. Existing action renderers and fleet command ownership remain
 unchanged; matching retains the supported quoted terminal `--auto` spelling.
+The JSON producers select BOM-free UTF-8 output in their child shell, matching
+the reader without depending on the console code page for Unicode identities
+or paths.
 Lifecycle definition and present-guard cmdlet reads use the same explicit root
 folder as COM presence and mutations; a same-name task elsewhere cannot make
 the newly created root registration ambiguous.
