@@ -12,6 +12,7 @@ message names the field but never echoes the value.
 from __future__ import annotations
 
 import json
+import traceback
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -200,6 +201,8 @@ def test_malformed_mesh_endpoint_fields_are_inconclusive_and_value_free(
     assert isinstance(caught.value, ConnectionError)
     assert field in str(caught.value)
     assert _MARK not in str(caught.value)
+    # Nor in a chained parser error that rejected the value.
+    assert _MARK not in "".join(traceback.format_exception(caught.value))
 
 
 @pytest.mark.parametrize("endpoint", [None, "ssh", ["ssh"], {"kind": "codespace"}])

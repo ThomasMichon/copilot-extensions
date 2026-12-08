@@ -26,6 +26,7 @@ from .ssh_destination import (
 )
 from .ssh_probe import checked_remote_path
 from .ssh_transport import relay_spec_port
+from .unchained import raise_unchained
 
 
 def _malformed_field(name: str) -> SshEndpointError:
@@ -72,7 +73,7 @@ def validate_mesh_endpoint(endpoint: object) -> dict[str, Any]:
         if checked_remote_path(remote_dir) != remote_dir:
             raise ValueError
     except ValueError:
-        raise _malformed_field("remote_dir") from None
+        raise_unchained(_malformed_field("remote_dir"))
     mesh_host = endpoint.get("mesh_host")
     if mesh_host is not None and not profile_alias(mesh_host):
         raise _malformed_field("mesh_host")

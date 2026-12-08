@@ -713,6 +713,29 @@ def test_unparseable_output_is_unchained(output: str) -> None:
     _assert_value_free(caught.value)
 
 
+def test_unparseable_output_is_unchained_inside_a_callers_handler() -> None:
+    """The caller's own handled exception is never attached as context."""
+    try:
+        raise ValueError(_LEAK)
+    except ValueError:
+        with pytest.raises(ConnectionError) as caught:
+            parse_probe_output('{"boot_id": "' + _SECRET)
+
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_transport_failure_is_unchained_inside_a_callers_handler() -> None:
+    try:
+        raise ValueError(_LEAK)
+    except ValueError:
+        with pytest.raises(ConnectionError) as caught:
+            await probe_host(_ThrowingTransport(RuntimeError(_LEAK)), STATE, [100])
+
+    assert str(caught.value) == "far-side Session Host probe failed"
+    _assert_value_free(caught.value)
+
+
 def test_probe_output_is_parsed_as_received_not_stripped() -> None:
     """Whitespace around the JSON is tolerated by JSON itself."""
     probe = parse_probe_output(f"\n  {_raw_probe(boot_id='boot')}  \n")

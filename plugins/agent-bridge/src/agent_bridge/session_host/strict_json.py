@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 import math
 
+from .unchained import raise_unchained
+
 
 class StrictJsonError(ValueError):
     """Far-side output is not strict JSON; the message never echoes it."""
@@ -44,13 +46,20 @@ def _finite_float(text: str) -> float:
 
 
 def strict_loads(text: str) -> object:
-    """Decode ``text``; raise :class:`StrictJsonError` unless it is strict JSON."""
+    """Decode ``text``; raise :class:`StrictJsonError` unless it is strict JSON.
+
+    The error is a fresh one with no ``__cause__`` or ``__context__``, even
+    when the caller is handling another exception: the decoder's own error
+    keeps the whole reply in ``doc``, and a hook's error keeps the hook's
+    frames, so neither is chained or re-raised.
+    """
     try:
         return json.loads(
             text, object_pairs_hook=_unique,
             parse_constant=_invalid_constant, parse_float=_finite_float,
         )
-    except StrictJsonError:
-        raise
+    except StrictJsonError as error:
+        message = str(error)
     except (ValueError, RecursionError):
-        raise StrictJsonError("invalid JSON") from None
+        message = "invalid JSON"
+    raise_unchained(StrictJsonError(message))

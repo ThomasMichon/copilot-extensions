@@ -10,6 +10,8 @@ from pathlib import Path
 import stat
 from typing import TYPE_CHECKING
 
+from .unchained import raise_unchained
+
 if TYPE_CHECKING:
     from .host_index import HostRecord
 
@@ -102,8 +104,8 @@ def strict_index_hosts(wire: bytes) -> dict[str, object]:
             wire.decode("utf-8"), object_pairs_hook=_unique,
             parse_constant=_invalid_constant, parse_float=_finite_float,
         )
-    except (ValueError, UnicodeError, RecursionError) as exc:
-        raise HostInventoryError("Host inventory is not valid strict JSON") from exc
+    except (ValueError, UnicodeError, RecursionError):
+        raise_unchained(HostInventoryError("Host inventory is not valid strict JSON"))
     if (
         type(raw) is not dict or set(raw) != {"version", "hosts"}
         or type(raw["version"]) is not int or raw["version"] != 1

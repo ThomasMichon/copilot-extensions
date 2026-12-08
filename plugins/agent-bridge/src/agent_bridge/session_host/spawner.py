@@ -47,6 +47,7 @@ from .local_spawner import LocalSpawner as LocalSpawner
 from .remote_stop import parse_stop_verdict, remote_stop_command
 from .ssh_destination import checked_remote_path, remote_child_path
 from .strict_json import StrictJsonError, strict_loads
+from .unchained import raise_unchained
 
 if TYPE_CHECKING:
     from .host_index import HostRecord
@@ -746,9 +747,9 @@ class CodeSpaceSpawner:
             remote_port = int(state["port"])
             version = int(state.get("version", 0))
         except (KeyError, TypeError, ValueError, OverflowError):
-            raise ConnectionError(
+            raise_unchained(ConnectionError(
                 f"Remote Session Host authority record is invalid for {session_id}"
-            ) from None
+            ))
         state_name = str(state.get("state") or "")
         if (
             version != 2
@@ -840,11 +841,11 @@ class CodeSpaceSpawner:
                     state_remote if nonce else "", session_id, nonce,
                     pids=(host_pid, child_pid), boot_id=boot_id,
                 )
-            except ValueError as exc:
-                raise ConnectionError(
+            except ValueError:
+                raise_unchained(ConnectionError(
                     f"Remote Session Host authority for {session_id} cannot be "
                     "verified through its Host"
-                ) from exc
+                ))
             stop_rc, stop_out, _stop_err = await self._transport.run(
                 stop, timeout=30.0, raw_stdout=True,
             )
@@ -924,7 +925,7 @@ class CodeSpaceSpawner:
         try:
             command = authority_read_command(path)
         except ValueError:
-            raise ConnectionError("Remote Session Host authority path is invalid") from None
+            raise_unchained(ConnectionError("Remote Session Host authority path is invalid"))
         rc, out, _err = await self._transport.run(command, timeout=timeout, raw_stdout=True)
         return parse_authority_read(rc, out)
 

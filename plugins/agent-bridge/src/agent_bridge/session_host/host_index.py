@@ -41,6 +41,7 @@ from .host_inventory import (
     mesh_markers_disagree,
     strict_index_hosts,
 )
+from .unchained import raise_unchained
 
 __all__ = [
     "ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "is_retiring",
@@ -558,11 +559,11 @@ class HostIndex:
                 try:
                     type(self).provision_root(self._path.parent)
                 except (AlreadyRunningError, OSError, ValueError):
-                    raise HostIndexFenceError("flush") from None
+                    raise_unchained(HostIndexFenceError("flush"))
             try:
                 stack.enter_context(self._locked_index())
             except (AlreadyRunningError, OSError):
-                raise HostIndexFenceError("lock") from None
+                raise_unchained(HostIndexFenceError("lock"))
             self._fenced_apply(
                 session_id, expected, retire=retire, replacement=replacement,
                 allow_absent=allow_absent, apply=apply, owner=owner,
@@ -589,7 +590,7 @@ class HostIndex:
             else:
                 self._load_or_raise(require_file=True)
         except _READ_ERRORS:
-            raise HostIndexFenceError("read") from None
+            raise_unchained(HostIndexFenceError("read"))
         if self._unreadable(session_id):
             raise HostIndexFenceError("read")
         current = self._records.get(session_id)
@@ -628,7 +629,7 @@ class HostIndex:
             try:
                 self._flush(remaining)
             except (OSError, TypeError, ValueError):
-                raise HostIndexFenceError("flush") from None
+                raise_unchained(HostIndexFenceError("flush"))
             if replacement is not None and remaining.get(session_id) is not None:
                 # Committed: the caller's record now carries the same ownership.
                 replacement.owner_generation = stored.owner_generation
@@ -874,11 +875,11 @@ class HostIndex:
             try:
                 stack.enter_context(self._locked_index())
             except (AlreadyRunningError, OSError):
-                raise HostIndexFenceError("lock") from None
+                raise_unchained(HostIndexFenceError("lock"))
             try:
                 self._load_or_raise(require_file=True)
             except _READ_ERRORS:
-                raise HostIndexFenceError("read") from None
+                raise_unchained(HostIndexFenceError("read"))
             if self._unreadable(session_id):
                 raise HostIndexFenceError("read")
             return self._records.get(session_id)

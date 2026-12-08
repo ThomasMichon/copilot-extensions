@@ -36,6 +36,8 @@ from urllib.parse import quote
 from agent_procutil import no_window_flags
 from ssh_manager import CodespaceConfigSource, ConnectionManager, SSHConfig
 
+from .unchained import raise_unchained
+
 if TYPE_CHECKING:
     from .spawner import CodeSpaceSpawner, SpawnedHost
 
@@ -166,8 +168,9 @@ class CodeSpaceTransport:
                     encoding="utf-8", errors="replace",
                     timeout=remaining, env=env, creationflags=_creation_flags(),
                 )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise RuntimeError("CodeSpace availability lookup failed") from exc
+            except (OSError, subprocess.TimeoutExpired):
+                # TimeoutExpired keeps the partial reply; chain nothing.
+                raise_unchained(RuntimeError("CodeSpace availability lookup failed"))
 
         def query(env: dict[str, str]) -> str | None:
             result = run([
@@ -181,8 +184,8 @@ class CodeSpaceTransport:
                 raise RuntimeError("GitHub could not verify CodeSpace availability")
             try:
                 data = json.loads(result.stdout)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("CodeSpace availability returned invalid JSON") from exc
+            except json.JSONDecodeError:
+                raise_unchained(RuntimeError("CodeSpace availability returned invalid JSON"))
             if (
                 not isinstance(data, dict)
                 or data.get("name") != self._name

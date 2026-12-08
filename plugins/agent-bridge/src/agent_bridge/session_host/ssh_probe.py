@@ -32,6 +32,7 @@ from .ssh_destination import SshDestinationError, safe_token
 from .ssh_destination import checked_remote_path as checked_remote_path
 from .ssh_destination import remote_failure as remote_failure
 from .strict_json import StrictJsonError, strict_loads
+from .unchained import raise_unchained
 
 PROBE_MARKER = "__AGENT_BRIDGE_SSH_HOST_PROBE__"
 
@@ -235,8 +236,17 @@ def parse_probe_output(output: object) -> AuthorityProbe:
 
     ``output`` is parsed as received: JSON already tolerates surrounding
     whitespace, so nothing is stripped first. Errors name the failed field,
-    never a value, and carry no ``__cause__`` or ``__context__``.
+    never a value, and carry no ``__cause__`` or ``__context__``, even when
+    the caller is handling another exception.
     """
+    try:
+        return _parse_probe_output(output)
+    except ConnectionError as error:
+        failure = error
+    raise_unchained(failure)
+
+
+def _parse_probe_output(output: object) -> AuthorityProbe:
     data: object = None
     if isinstance(output, str):
         try:
@@ -286,7 +296,7 @@ async def probe_host(
     """Run one read-only probe; any transport or parse failure is inconclusive.
 
     Every failure is a value-free ``ConnectionError`` with no ``__cause__``
-    or ``__context__``, never a reading:
+    or ``__context__`` (even inside the caller's ``except``), never a reading:
 
     * an invalid ``path`` or process id (only a corrupt record produces one;
       it is never sent to the far side);
@@ -306,6 +316,19 @@ async def probe_host(
 
     ``CancelledError`` is a ``BaseException`` and always propagates.
     """
+    try:
+        return await _probe_host(transport, path, pids, timeout=timeout, cleanup=cleanup)
+    except SshDestinationError:
+        raise
+    except ConnectionError as error:
+        failure = error
+    raise_unchained(failure)
+
+
+async def _probe_host(
+    transport: ProbeTransport, path: str, pids: list[int] | tuple[int, ...],
+    *, timeout: float, cleanup: DeferredCleanup | None,
+) -> AuthorityProbe:
     command: str | None
     try:
         command = build_probe_command(path, pids)

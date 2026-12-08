@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 from agent_procutil import no_window_flags
 from ssh_manager import ConnectionManager, SSHConfig
 
+from .unchained import raise_unchained
+
 if TYPE_CHECKING:
     from .spawner import CodeSpaceSpawner
 
@@ -138,10 +140,10 @@ async def prepare_container_session_host(
         )
     try:
         result = json.loads(out.decode())
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise_unchained(RuntimeError(
             "agent-containers session-host preparation returned invalid JSON"
-        ) from exc
+        ))
     if (
         not isinstance(result, dict)
         or result.get("name") != name
@@ -208,10 +210,10 @@ async def container_state(target: dict[str, Any]) -> dict[str, Any]:
         )
     try:
         result = json.loads(out.decode())
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise_unchained(RuntimeError(
             "agent-containers returned invalid container state"
-        ) from exc
+        ))
     if not isinstance(result, dict):
         raise RuntimeError("agent-containers returned non-object container state")
     return result
@@ -262,10 +264,10 @@ async def recreate_container_for_parity(
         )
     try:
         result = json.loads(out.decode())
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError(
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise_unchained(RuntimeError(
             "agent-containers target recreation returned invalid JSON"
-        ) from exc
+        ))
     new_container_id = str(result.get("new_container_id") or "")
     if (
         not isinstance(result, dict)
@@ -446,10 +448,10 @@ class ContainerTransport:
             )
         try:
             state = json.loads(out.decode())
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise_unchained(RuntimeError(
                 "agent-containers session-host-state returned invalid JSON"
-            ) from exc
+            ))
         current_id = str(state.get("container_id") or "").lower()
         identity_matches = (
             self._container_id_prefix is None

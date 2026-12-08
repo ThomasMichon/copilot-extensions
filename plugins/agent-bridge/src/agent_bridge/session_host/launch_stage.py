@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import NoReturn
 
+from .unchained import raise_unchained
+
 
 #: Boundaries :class:`~.spawner.CodeSpaceSpawner` launches a far-side Host over.
 LAUNCH_BOUNDARIES = frozenset({"codespace", "container"})
@@ -32,15 +34,7 @@ class RemoteLaunchUnsupportedError(RuntimeError):
 def raise_launch_unsupported() -> NoReturn:
     """Raise :class:`RemoteLaunchUnsupportedError` with no cause or context.
 
-    A plain ``raise`` inside a caller's ``except`` block attaches the handled
-    exception as ``__context__``; clearing it and re-raising bare (which never
-    re-chains) keeps the caller's exception out of the refusal.
+    Raised through :func:`~.unchained.raise_unchained`, so an exception the
+    caller is handling stays out of the refusal.
     """
-    error = RemoteLaunchUnsupportedError()
-    try:
-        raise error
-    except RemoteLaunchUnsupportedError:
-        error.__cause__ = None
-        error.__context__ = None
-        error.__suppress_context__ = True
-        raise
+    raise_unchained(RemoteLaunchUnsupportedError())

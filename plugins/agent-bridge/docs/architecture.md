@@ -1766,6 +1766,14 @@ are still inspected and stopped as described above.
   through one strict loader (`strict_json.py`): a repeated object name at any
   depth or a non-finite number is unusable, never read as its last or
   nearest value. The far side's own reader applies the same rules.
+- **No exception chain.** A value-free Session Host error raised while a
+  decoder, parser or provider error is being handled goes through
+  `raise_unchained` (`unchained.py`), which clears `__cause__` and
+  `__context__` even inside the caller's own `except` block. `raise ... from
+  None` alone would leave the decoder's error, and with it the whole reply,
+  on `__context__`. A static test fails on any new chained, `from None` or
+  in-handler `raise` in `session_host/`; the kept diagnostic chains and the
+  same-host private IPC modules are listed there.
 - **Phase-exact stop verdicts.** Each stop reply must be one of the
   `(state, authority, reason)` triples allowed for its request: the first
   request of a failed launch accepts only `kept`, and the retiring request

@@ -1389,6 +1389,55 @@ async def test_a_launch_over_an_unsupported_boundary_touches_nothing(
     assert t.runs == [] and t.pushed == [] and not _FakeForward.instances
 
 
+_RECORD_SENTINEL = "RECORD-SENTINEL-2e8a"
+
+
+def _assert_unchained(error: BaseException) -> None:
+    """Neither a parser error naming a far-side value nor the caller's own
+    handled exception rides along on the value-free error."""
+    assert error.__cause__ is None and error.__context__ is None
+    rendered = "".join(traceback.format_exception(error))
+    assert _RECORD_SENTINEL not in rendered and "caller secret" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "message"), [
+    # ``int()`` names the far-side value it rejects.
+    ({"port": f"51000{_RECORD_SENTINEL}"}, "authority record is invalid"),
+    ({"child_pid": [_RECORD_SENTINEL]}, "authority record is invalid"),
+    # A recorded PID no stop command accepts.
+    ({"pid": 2**40}, "cannot be verified through its Host"),
+])
+async def test_recovery_refusals_are_unchained_inside_a_callers_handler(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], message: str,
+) -> None:
+    _patch_common(monkeypatch)
+    state = {
+        "version": 2, "session_id": "sess1", "pid": 111, "child_pid": 222, "port": 51000,
+        "nonce": "secure-nonce", "state": "running", "boot_id": "boot-one",
+        "host_start_ticks": "100", "child_start_ticks": "101", **overrides,
+    }
+    t = _FakeTransport(state, liveness="0:0")
+    try:
+        raise ValueError("caller secret")
+    except ValueError:
+        with pytest.raises(ConnectionError, match=message) as caught:
+            await sp.CodeSpaceSpawner(t).recover_record("sess1")
+    _assert_unchained(caught.value)
+    assert t.stops == []
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_authority_path_is_unchained_inside_a_callers_handler() -> None:
+    spawner = sp.CodeSpaceSpawner(_FakeTransport({}))
+    try:
+        raise ValueError("caller secret")
+    except ValueError:
+        with pytest.raises(ConnectionError, match="authority path is invalid") as caught:
+            await spawner._read_authority(f"relative/{_RECORD_SENTINEL}")
+    _assert_unchained(caught.value)
+
+
 # -- endpoint descriptor codec (reattach without a live Spawner) ----------
 def test_endpoint_roundtrip_rebuilds_forward() -> None:
     cfg = SSHConfig(host_alias="cs.box", user="vscode",
