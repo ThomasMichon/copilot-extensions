@@ -60,7 +60,7 @@ class ScheduledTaskReconcileResult:
 
     @property
     def ok(self) -> bool:
-        return self.status not in {"error", "deferred"}
+        return self.status not in {"error", "deferred", "blocked"}
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -172,7 +172,8 @@ def test_declared_owner_or_invalid_policy_never_calls_manager(
     assert result.steps[0].status == result.status
     assert result.steps[0].command is None
     assert runner.protocol.calls == []
-    assert result.attempted_at is not None and result.success_at is None
+    assert result.attempted_at is None and result.success_at is None
+    assert state.tier_status(installation.home, "sweep").last_attempt is None
     assert state.tier_status(installation.home, "sweep").last_success == previous
 
 

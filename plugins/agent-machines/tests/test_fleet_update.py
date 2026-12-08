@@ -11,6 +11,7 @@ import json
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, NoReturn, cast
@@ -459,6 +460,7 @@ def test_tier_lock_refuses_concurrent_holder_on_posix(tmp_path: Path) -> None:
 # Windows Scheduled Task register/reconcile/status
 # --------------------------------------------------------------------------- #
 def test_reconcile_task_registers_new_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(fleet_update, "suite_update_transaction", lambda home: nullcontext())
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -554,6 +556,7 @@ def test_task_definition_matches_its_own_generated_arguments(monkeypatch: pytest
 
 
 def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(fleet_update, "suite_update_transaction", lambda home: nullcontext())
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
