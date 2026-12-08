@@ -552,6 +552,8 @@ async def resolve_local_launch(
         copilot = _find_copilot(env, cwd=target.cwd, explicit_path=target.copilot_path)
         cmd = [copilot]
         work_dir = target.cwd
+        # Project launches receive this default from agent-worktrees' launch env.
+        env.setdefault("COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES", str(100 * 1024 * 1024))
 
     require_path_hosting(work_dir)
     native_args = target.copilot_args

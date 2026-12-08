@@ -2,10 +2,11 @@
 
 Mirrors ``self_update_tasks.py`` structurally (same Windows Scheduled Task /
 Linux systemd --user timer lifecycle: query / register / enable / unregister
-/ reconcile / status), but targets a different action entirely: instead of
-``agent-machines self-update run --tier <t>``, the scheduled task invokes
-``worktree-manager update`` -- the fleet-wide plugin install/update
-orchestrator. Kept as an
+/ reconcile / status). Linux timers invoke ``agent-machines fleet-update run``
+for selected-Manager negotiation and opt-in enforcement. Windows tasks retain
+the direct ``worktree-manager update --auto`` action pending their separate
+lifecycle integration. Manager remains the fleet-wide update orchestrator.
+Kept as an
 independent module rather than folding into ``self_update_tasks.py`` so a
 change to one subsystem's scheduling can never regress the other's
 already-deployed, live mechanism.
@@ -98,12 +99,7 @@ def runtime_root(home: Path | None = None) -> Path:
 
 
 def task_binstub_path(home: Path | None = None) -> str:
-    """The ``worktree-manager`` binstub the scheduled task invokes.
-
-    Deliberately a different binstub from ``self_update_tasks``'s own
-    ``agent-machines.cmd``/``agent-machines`` -- the fleet-update tier's job
-    is to run the Worktree Manager's own updater, not agent-machines itself.
-    """
+    """Locate the legacy direct Manager binstub retained by Windows tasks."""
     if sys.platform == "win32":
         raw_home = home if home is not None else Path.home()
         base = PureWindowsPath(str(raw_home))
@@ -114,12 +110,11 @@ def task_binstub_path(home: Path | None = None) -> str:
 
 
 def _task_command_parts(tier: str, *, home: Path | None = None) -> list[str]:
-    # tier is accepted (and validated against TIER_SPECS) for parity with
-    # self_update_tasks.py's shape and to leave room for a future
-    # project-scoped tier; today's single "sweep" tier runs a global update.
     if tier not in TIER_SPECS:
         raise ValueError(f"unknown fleet-update tier: {tier}")
-    return [task_binstub_path(home), "update", "--auto"]
+    if sys.platform == "win32":
+        return [task_binstub_path(home), "update", "--auto"]
+    return _linux_command_parts(tier, home=home)
 
 
 def task_description(tier: str) -> str:
@@ -135,8 +130,7 @@ def task_action_arguments(tier: str, *, home: Path | None = None) -> str:
     if sys.platform == "win32":
         command = subprocess.list2cmdline(_task_command_parts(tier, home=home))
         return f"--headless cmd.exe /c {command}"
-    command = " ".join(_systemd_quote(part) for part in _task_command_parts(tier, home=home))
-    return f"--headless {command}"
+    return f"--headless {_linux_exec_start(tier, home=home)}"
 
 
 def task_working_directory(home: Path | None = None) -> str:
@@ -429,9 +423,15 @@ def _systemd_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _linux_command_parts(tier: str, *, home: Path | None = None) -> list[str]:
+    if tier not in TIER_SPECS:
+        raise ValueError(f"unknown fleet-update tier: {tier}")
+    base = home if home is not None else Path.home()
+    return [str(base / ".local" / "bin" / "agent-machines"), "fleet-update", "run", "--tier", tier]
+
+
 def _linux_exec_start(tier: str, *, home: Path | None = None) -> str:
-    parts = _task_command_parts(tier, home=home)
-    return " ".join(_systemd_quote(part) for part in parts)
+    return " ".join(_systemd_quote(part) for part in _linux_command_parts(tier, home=home))
 
 
 def render_linux_service_unit(tier: str, *, home: Path | None = None) -> str:
@@ -445,14 +445,8 @@ def render_linux_service_unit(tier: str, *, home: Path | None = None) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"WorkingDirectory={task_working_directory(home)}\n"
-        # See self_update_tasks.py's identical comment: systemd --user's
-        # manager environment lacks `~/.local/bin`, where the
-        # `worktree-manager` binstub this sweep invokes -- and anything
-        # `worktree-manager update` itself shells out to by bare name --
-        # actually lives (confirmed live via the sibling self-update sweep's
-        # own multi-day FileNotFoundError failure, same root cause). Quoted
-        # as one token so a home directory containing whitespace doesn't
-        # split PATH= into invalid tokens.
+        # Keep user-local command exposure for the wrapper and its selected
+        # Manager's children, including homes containing whitespace.
         f"Environment={_systemd_quote(path_value)}\n"
         f"ExecStart={_linux_exec_start(tier, home=home)}\n"
     )

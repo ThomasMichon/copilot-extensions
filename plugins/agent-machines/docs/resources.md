@@ -571,13 +571,16 @@ deployed mechanism): `sweep` runs `worktree-manager update` once a day,
 independent of and in parallel with any `self-update` tiers. Declaring the
 resource controls both `agent-machines fleet-update run` and the machine-local
 scheduler presence reconciled by `agent-machines fleet-update install` (Windows
-Scheduled Tasks; Linux/WSL `systemd --user` timers). Existing scheduler actions
-invoke the standard `worktree-manager` binstub with `update --auto` directly;
-they do not call `fleet-update run`. Migration of those actions remains separate.
-Explicit `run` uses the
+Scheduled Tasks; Linux/WSL `systemd --user` timers). New or reconciled Linux
+timers call the user-local `agent-machines fleet-update run --tier sweep`.
+That command resolves the current machine's declarations again on every run;
+an opted-out tier is a no-op even if the wrapper timer remains registered.
+Explicit `run` and those Linux timers use the
 [compatible execution boundary](architecture.md#compatible-manager-update-executor)
 for selected-Manager negotiation, automatic origin and an aggregate command
-budget. Those protections do not yet apply to the scheduled direct invocation.
+budget. Existing Linux direct actions change only through explicit reconciliation;
+Windows tasks retain the direct `worktree-manager update --auto` action pending
+their separate lifecycle integration. Neither direct action reaches this caller.
 Manager still owns fleet-wide install/update orchestration:
 
 - `run` resolves the selected tier first and is a clean no-op when it is
@@ -589,6 +592,14 @@ Manager still owns fleet-wide install/update orchestration:
 The same [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle)
 applies to this independent tier, including non-loading observation and guarded
 manager-wide rebuilds.
+
+For a source rollback to a version that cannot recognize the new wrapper action,
+first use the current `fleet-update uninstall` lifecycle while the tier is idle.
+Then select the older source through its normal installation flow and use that
+version's `fleet-update install` if the tier is still desired. Do not select an
+older lifecycle and assume it can safely overwrite an unknown newer definition.
+These are explicit scheduling/installation operations, not automatic rollback
+or permission to change an installed host.
 
 The created Windows tasks run only when the user is logged on, matching the
 interactive credential/token needs of the dtssh watchdog and restore sweep.

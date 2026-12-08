@@ -1,7 +1,7 @@
-"""Explicit fleet-update execution for agent-machines.
+"""Opted-in fleet-update execution for agent-machines.
 
-``fleet-update run`` executes the declared ``sweep`` tier. Existing scheduler
-actions still invoke Manager directly; their migration is separate.
+``fleet-update run`` executes the declared ``sweep`` tier, explicitly or through
+a reconciled Linux timer. Windows tasks still invoke Manager directly.
 The existing Manager compatibility executor owns protocol selection and the
 single update invocation. This module owns opt-in, tier locking, status and
 one aggregate command budget around that execution.
