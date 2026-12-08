@@ -1,0 +1,9 @@
+{
+  "comment": "Fetch narrowly: every agent-worktrees fetch skips tags; the resident freshness sweep, status and worktree classification fetch only the default branch; anchor hygiene fetches the real upstream branch. The git-collaboration skill states the narrow-fetch rule.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -378,7 +378,7 @@ def push_changes(
     try:
         # 1. Fetch
         print(f"Fetching from {repo.remote}...")
-        git_ops.fetch(repo.remote, cwd=anchor)
+        git_ops.fetch(repo.remote, cwd=anchor, branch=repo.default_branch)
         # worktree-finality-and-obligations Phase 9: this fetch just made the
         # repo's remote-tracking refs current -- share that with every OTHER
         # worktree of this repo via the freshness ledger, instead of only
@@ -545,7 +545,7 @@ def push_changes(
                 return False
             if attempt < max_retries:
                 output.warn("Non-fast-forward -- fetching and retrying...")
-                git_ops.fetch(repo.remote, cwd=anchor)
+                git_ops.fetch(repo.remote, cwd=anchor, branch=repo.default_branch)
                 if record and record.repo:
                     tracking_session_registry.record_repo_fetch_confirmed(record.repo)
                 if not git_ops.rebase(upstream, cwd=anchor):
@@ -1381,7 +1381,7 @@ def validate_and_finalize(
         return False
     if not local_only:
         print(f"Fetching from {repo.remote}...")
-        git_ops.fetch(repo.remote, cwd=anchor)
+        finalize_landing.fetch_landing_refs(repo, record, cwd=anchor)
     if not local_only and record and record.repo:
         tracking_session_registry.record_repo_fetch_confirmed(record.repo)
 
