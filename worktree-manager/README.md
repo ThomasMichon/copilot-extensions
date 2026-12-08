@@ -250,7 +250,9 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
   they leave a `complete` notice there, unless another owner has entered
   maintenance in the meantime. Both records are private (`0600`) files.
 - Before copying, the drain waits up to `--drain-timeout` seconds (default
-  120) for every process running from a root being migrated to exit. If any
+  120) for every process running from a root being migrated to exit. A Bridge
+  or Index daemon running from a shared interpreter counts through the PIDs
+  its root records (Index: `active.json` and `run/endpoint.json`). If any
   remain, it stops with those processes listed and changes nothing. A
   state-writing process that hosts the migration itself, such as
   `agent-worktrees run`, refuses the plan (`hosted-by-state-writer`): run
@@ -296,8 +298,10 @@ The steps around the copy run through the Manager's own entry points:
   services through the new launchers. Rollback restores the launchers the
   applied migration recorded, ensures the legacy Manager daemon through
   `worktree-manager mux-daemon ensure`, retires the app-footprint one and
-  starts the services. Lifecycle verbs and setup run without the roots the
-  hosting session pinned. Their output goes to the journal's `services.log`.
+  starts the services. Lifecycle verbs and setup run without the roots and
+  runtime locations (routing, run, socket, pipe, PID and log paths) the
+  hosting session pinned; operator data-directory overrides are kept. Their
+  output goes to the journal's `services.log`.
 - A failure before the switch commits restarts what quiesce stopped through
   the outgoing launchers. A failed activation first stops the incoming
   services and waits (up to `--drain-timeout`) for every process running from
@@ -307,12 +311,17 @@ The steps around the copy run through the Manager's own entry points:
   is still selected; only then does the selector switch back, after which the
   Manager daemon is handed back under the outgoing selection (a failed
   hand-back is journaled as `handoffError` and named in the receipt). If that
-  restore or the switch back fails, the incoming footprint stays selected with
-  its own launchers and its services are started again; services it leaves
-  stopped are recorded in its journal (`restart`) and the rollback starts
+  restore, the comparison of the incoming state or the switch back fails, the
+  selector is read back: if it still names the incoming footprint, that
+  footprint stays selected with its own launchers and its services are
+  started again; services it leaves stopped are recorded in its journal
+  (`restart`) and the rollback starts
   them. If the rollback itself has to keep the legacy footprint, that roster
   stays in what it restarts and in its own journal, and the advised re-apply
-  starts what it still owes. Each start is
+  starts what it still owes. If the selector cannot be read back or names
+  neither side, the run fails closed (`uncertain`): services stay stopped,
+  maintenance stays held, and the result and receipt give the exact recovery
+  steps. Each start is
   attempted for every service, and the failures are
   reported together rather than stopping at the first. A stop that fails
   still reports the stops it confirmed.
@@ -327,9 +336,11 @@ writes `progress.log`, `state.json` and a `receipt.json` under
 selector read after the run and names what was stopped and started, the
 operator steps the drain waited for, and how to go back; its advice follows
 the recorded steps and selector, including a maintenance record that could not
-be released or services a timed-out drain could not restart. `--status` reads
-them (read-only). The runner's PID is recorded with its start time at spawn,
-so a reused PID is never taken for it. A second `--detach` refuses while a
+be released or services a timed-out drain could not restart. A progress-log
+write failure is reported (`progressError`) and never blocks recovery.
+`--status` reads these files (read-only). The runner's PID is recorded with
+its start time at spawn, so a reused PID is never taken for it. A second
+`--detach` refuses while a
 runner is active, including after a `launch-uncertain` launch whose child may
 have survived a failed spawn cleanup. When that launch never learned the
 child's PID, the reservation outlives the invoker until the child records its

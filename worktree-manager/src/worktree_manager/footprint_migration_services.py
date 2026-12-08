@@ -149,18 +149,49 @@ def _bridge_pids(roots: Iterable[Path]) -> set[int]:
     return pids
 
 
+def _recorded_pid(value: object) -> int | None:
+    if isinstance(value, dict):
+        value = value.get("pid")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _index_pids(roots: Iterable[Path]) -> set[int]:
+    """PIDs the Index services in ``roots`` published to their routing and endpoint records."""
+    pids: set[int] = set()
+    for root in roots:
+        if root.name.lstrip(".") != "agent-index":
+            continue
+        records: list[object] = []
+        for path in (root / "active.json", root / "run" / "endpoint.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                # The zdd routing table names its serving and previous cells.
+                records.extend([data, data.get("active"), data.get("previous")])
+        pids.update(pid for pid in map(_recorded_pid, records) if pid is not None)
+    return pids
+
+
 def state_writers(roots: Iterable[Path]) -> Callable[[ProcessInfo], bool]:
     """State writers the root scan cannot see, because their command lines name no root.
 
-    The bridge daemon runs a base interpreter with an inline bootstrap, so it is
-    attributed to a footprint through the pid and port-lock records it keeps in
-    its own root. Those records are read at each match, so a daemon started
-    during the drain is still found.
+    The bridge daemon runs a base interpreter with an inline bootstrap, and on
+    Windows the Index service can run ``-m agent_index`` from a shared base
+    interpreter, so each is attributed to a footprint through the PID records it
+    keeps in its own root (bridge pid and port-lock files; Index routing table
+    and endpoint rendezvous). Those records are read at each match, so a daemon
+    started during the drain is still found.
     """
     scoped = list(roots)
 
     def writes(process: ProcessInfo) -> bool:
-        return _bridge_daemon(_text(process)) and process.pid in _bridge_pids(scoped)
+        text = _text(process)
+        if _bridge_daemon(text):
+            return process.pid in _bridge_pids(scoped)
+        found = service_for(process)
+        return found is not None and found.app == "agent-index" and process.pid in _index_pids(scoped)
 
     return writes
 
@@ -212,16 +243,24 @@ def scrubbed_environment(environ: Mapping[str, str] | None = None) -> dict[str, 
 
     Lifecycle verbs run through global launchers, which select their own root;
     a pinned legacy root inherited from the hosting session would override it.
+    Installation-bound callers also pin each footprint's runtime locations
+    (routing, run, cache and log directories, socket, pipe, pid and log files,
+    service names), which applications prefer over their own root, so those go
+    too. Operator data overrides (``_DATA_DIR``, ``_STATE_DIR``, ...) stay.
     """
     prefixes = {
         app.upper().replace("-", "_") for app in APPLICATIONS if app not in SSH_CARRIERS
     }
     suffixes = (
         "_ROOT", "_HOME", "_INSTALL_DIR", "_INSTALLATION_ID", "_PINNED_CONTEXT",
-        "_ENGINE_HOME", "_ENGINE_ARGV",
+        "_ENGINE_HOME", "_ENGINE_ARGV", "_VALIDATED_CONTEXT",
+        "_ROUTING_DIR", "_RUN_DIR", "_CORE_RUN_DIR", "_WINDOWS_RUN_DIR", "_CACHE_DIR",
+        "_LOG_DIR", "_CONFIG_DIR", "_SOCKET", "_PIPE", "_PID", "_LOG", "_CONNECT_LOG",
+        "_SYSTEMD_UNIT", "_TASK_NAME",
     )
     dropped = {
         "COPILOT_EXTENSIONS_CONTEXT", "AGENT_CONFIGURATION_CONTEXT", "AGENT_HOME",
+        "AGENT_RT_ROOT", "AGENT_CONTAINERS_STATE_DIR",
         "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__",
         *(prefix + suffix for prefix in prefixes for suffix in suffixes),
     }

@@ -473,7 +473,11 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
     outcome = result.get("outcome")
     advice: list[str] = []
     maintenance = result.get("maintenance")
-    if isinstance(maintenance, dict) and maintenance.get("released") is False:
+    if result.get("uncertain"):
+        # Nothing was restarted and maintenance is held on purpose: only the recorded
+        # recovery is safe, whatever the selector reads now.
+        advice.append(str(result.get("recovery") or "inspect the journal"))
+    elif isinstance(maintenance, dict) and maintenance.get("released") is False:
         advice.append(
             f"maintenance was not released ({maintenance.get('error')}); "
             "~/.copilot-extensions/maintenance.json still holds agent work"
@@ -493,7 +497,7 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
             advice.append("nothing was copied or switched: end the listed holders, then retry")
     elif outcome == "refused":
         advice.append("nothing changed: resolve the refusals, then retry")
-    else:
+    elif not result.get("uncertain"):
         advice.append(_failed_advice(result, selector))
     return {
         "stopped": stopped, "started": started, "operatorSteps": waiting,

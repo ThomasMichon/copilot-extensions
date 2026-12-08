@@ -65,14 +65,25 @@ class Context:
     switch_committed: bool = False
     # Receives one line per step event; the detached runner appends them to its log.
     progress: Callable[[str], None] | None = None
+    # The first failure of ``progress``; the sink is then dropped, never a lifecycle action.
+    progress_error: str | None = None
+    # Set when the selected footprint cannot be read back: services stay stopped and
+    # maintenance stays held until the operator recovers to ``recover_to``.
+    uncertain: str | None = None
+    recover_to: str | None = None
 
     @property
     def suite(self) -> Path:
         return states.suite_root(self.home)
 
     def emit(self, message: str) -> None:
-        if self.progress is not None:
+        if self.progress is None:
+            return
+        try:
             self.progress(message)
+        except Exception as error:  # noqa: BLE001 - a log sink must never block recovery
+            self.progress = None
+            self.progress_error = f"{type(error).__name__}: {error}"
 
     def record(self, name: str, result: Any) -> None:
         self.steps.append({"step": name, "result": result})
@@ -213,6 +224,20 @@ class Maintenance:
         ):
             return {**report, "notice": "skipped-new-owner"}
         return {**report, "notice": "published", "sidecar": str(self.sidecar)}
+
+    def hold(self, reason: str, recovery: str) -> dict[str, Any]:
+        """Keep maintenance entered for the operator, naming the recovery in its notice."""
+        report: dict[str, Any] = {
+            "released": False, "held": reason, "marker": str(self.marker),
+            "sidecar": str(self.sidecar),
+        }
+        try:
+            record = json.loads(self.sidecar.read_text(encoding="utf-8"))
+            record.update(status="active", summary=f"{self.summary}: {reason}. {recovery}")
+            _atomic_json(self.sidecar, record)
+        except Exception as error:  # noqa: BLE001 - the marker alone still holds maintenance
+            report["noticeError"] = f"{type(error).__name__}: {error}"
+        return report
 
 
 def _staged_apps(home: Path) -> list[dict[str, Any]]:
@@ -365,7 +390,10 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
         result = {"outcome": "failed", "error": f"{type(error).__name__}: {error}"}
     finally:
         if context.quiesced and result.get("outcome") not in ("applied", "rolled-back"):
-            if context.switch_committed:
+            if context.uncertain is not None:
+                # Neither footprint is known to be selected: start neither.
+                result["resumeSkipped"] = context.uncertain
+            elif context.switch_committed:
                 # The incoming footprint is live; restarting the outgoing one would
                 # leave two writer sets on the same state.
                 result["resumeSkipped"] = "switch-committed"
@@ -374,12 +402,18 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
                     _run(context, "resume", lambda: steps.resume(context))
                 except Exception as error:  # noqa: BLE001 - reported; release still follows
                     result["resumeError"] = f"{type(error).__name__}: {error}"
-        if maintenance.token is not None:
+        if context.uncertain is not None:
+            recovery = _uncertain_recovery(context, maintenance)
+            result.update(uncertain=context.uncertain, recovery=recovery,
+                          maintenance=maintenance.hold(context.uncertain, recovery))
+        elif maintenance.token is not None:
             try:
                 result["maintenance"] = maintenance.release()
             except Exception as error:  # noqa: BLE001 - the marker stays; never fake a notice
                 result["maintenance"] = {"released": False, "error": str(error)}
                 result["outcome"] = "failed"
+        if context.progress_error is not None:
+            result["progressError"] = context.progress_error
     return {
         **base, "migrationId": context.migration_id, "ownerSessionId": owner,
         "startedAt": maintenance.started_at, "steps": context.steps, **result,
@@ -442,6 +476,33 @@ def _quiesced(context: Context) -> list[str]:
     } | set(context.restart))
 
 
+def _observed_selector(home: Path) -> tuple[str | None, str | None]:
+    """The selector as read now, or ``None`` and why it could not be read."""
+    try:
+        return read_selector(home), None
+    except (OSError, ValueError) as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+def _uncertain_recovery(context: Context, maintenance: Maintenance) -> str:
+    """The operator's steps once the selected footprint could not be read back."""
+    starts = []
+    for app in _quiesced(context):
+        try:
+            starts.append(f"'{app} {' '.join(services.service(app).start)}'")
+        except Exception:  # noqa: BLE001 - name it even without its start verb
+            starts.append(f"'{app}'")
+    side = context.recover_to or "legacy"
+    return (
+        f"the footprint selector {selector_path(context.home)} could not be read after it "
+        f"was reverted to '{side}', whose launchers are installed; services stay stopped "
+        f"and maintenance stays held. To recover: write '{side}' to that file, remove "
+        f"{maintenance.marker} and {maintenance.sidecar}, run 'worktree-manager mux-daemon "
+        "ensure', then start "
+        + (", ".join(starts) if starts else "nothing: no service was stopped")
+    )
+
+
 def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
     """The incoming side stays selected: start its services, recording any failure.
 
@@ -490,9 +551,21 @@ def _switch_and_verify(
             _keep(context, steps, journal)
             states.write_journal(home, journal)
             raise
-        written = states.changed_paths(
-            before, states.fingerprint(context.state, new_side=incoming),
-        )
+        try:
+            written = states.changed_paths(
+                before, states.fingerprint(context.state, new_side=incoming),
+            )
+        except Exception as scan:
+            # Without the comparison the switch cannot be undone safely: unswitch put
+            # the outgoing launchers back, so restore the incoming ones and stay switched.
+            journal.update(state="switched", error=f"{type(error).__name__}: {error}",
+                           fingerprintError=f"{type(scan).__name__}: {scan}")
+            _keep(context, steps, journal)
+            states.write_journal(home, journal)
+            raise RuntimeError(
+                "could not compare the incoming state after the failed switch; the "
+                f"incoming footprint stays selected: {type(scan).__name__}: {scan}"
+            ) from error
         if written:
             # Incoming services already wrote state the outgoing side lacks: reselecting
             # the outgoing footprint would strand those writes, so the switch stands.
@@ -508,12 +581,30 @@ def _switch_and_verify(
         try:
             write_selector(home, previous)
         except Exception as revert:
-            # unswitch already restored the outgoing launchers: put the incoming ones back.
-            journal.update(state="switched", error=f"{type(error).__name__}: {error}",
-                           selectorError=f"{type(revert).__name__}: {revert}")
-            _keep(context, steps, journal)
-            states.write_journal(home, journal)
-            raise
+            journal["selectorError"] = f"{type(revert).__name__}: {revert}"
+            # The write can fail after its rename lands: act on what is now selected.
+            observed, unreadable = _observed_selector(home)
+            if observed == selector:
+                # unswitch already restored the outgoing launchers: put the incoming
+                # ones back.
+                journal.update(state="switched", error=f"{type(error).__name__}: {error}")
+                _keep(context, steps, journal)
+                states.write_journal(home, journal)
+                raise
+            if observed != previous:
+                context.uncertain, context.recover_to = "selector-uncertain", previous
+                journal.update(state="selector-uncertain",
+                               error=f"{type(error).__name__}: {error}",
+                               restart=_quiesced(context))
+                journal["selectorReadError" if unreadable else "selectorObserved"] = (
+                    unreadable or observed
+                )
+                states.write_journal(home, journal)
+                raise RuntimeError(
+                    "the footprint selector could not be read back after it was reverted; "
+                    "services stay stopped and maintenance stays held"
+                ) from revert
+            journal["selectorObserved"] = observed
         context.switch_committed = False
         try:
             _run(context, "handoff", lambda: steps.restored(context))

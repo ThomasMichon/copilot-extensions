@@ -821,7 +821,10 @@ the Manager's own entry points.
   | `dispatch-supervisor` | stop its scheduled task or service, start it afterward |
 
   The bridge daemon names no root on its command line, so it is attributed
-  to a footprint through the pid and port-lock records in its root.
+  to a footprint through the pid and port-lock records in its root. On
+  Windows an Index daemon can run from a shared base interpreter the same
+  way, so it is attributed through the PIDs in its root's `active.json`
+  (active and previous) and `run/endpoint.json`.
 - **Switch** first snapshots every global launcher the staged applications
   publish (all suffix variants) into the journal's `launchers/`, then
   activates the staged applications (`install(stage=False)`, which runs each
@@ -833,7 +836,10 @@ the Manager's own entry points.
   the services. The legacy `runtime_install.py` is not needed: restoring the
   launchers is the legacy route back, and it is absent on the dogfood
   machine. Verbs and setup run with the hosting session's pinned roots and
-  interpreter removed, and log to the journal's `services.log`.
+  interpreter removed, together with the runtime locations installation-bound
+  callers pin (routing, run, socket, pipe, PID, log and task names, such as
+  `AGENT_DISPATCH_ROUTING_DIR`/`_RUN_DIR`); operator data-directory overrides
+  stay. They log to the journal's `services.log`.
 - **Unswitch** stops what the switch started, plus any incoming service found
   running, since activation can start services itself. A stop
   acknowledgement does not prove the writer exited (Dispatch acknowledges
@@ -851,7 +857,12 @@ the Manager's own entry points.
   restarts what quiesce stopped. **Keep** (switch committed, outgoing not
   resumed) starts the stopped services through the incoming launchers. Every
   start is attempted for every service; the failures are reported together.
-  A failed selector switch back also keeps the incoming selection. When keep
+  A failed comparison of the incoming state after the launchers are restored
+  also keeps the incoming selection. A failed selector switch back is read
+  back: still incoming keeps, already outgoing resumes, and an unreadable or
+  unknown selection fails closed (`uncertain`): services stay stopped,
+  maintenance stays held, the journal records the roster, and the result and
+  receipt give the exact recovery steps. When keep
   leaves services stopped, its journal records them (`restart`) and the
   advised rollback starts them too; if that rollback must keep the legacy
   footprint in turn, the roster stays in its keep start list and its own
@@ -874,7 +885,9 @@ the Manager's own entry points.
   back. Its advice is derived from the recorded steps and that selector (an
   unreleased maintenance record, a failed restart and a completed migration
   whose release failed are each reported as such; so is a drain timeout whose
-  restart failed, which leaves the services down). `--status` reads it. The
+  restart failed, which leaves the services down). A progress-log write
+  failure disables the sink and is reported (`progressError`); it never
+  stops recovery. `--status` reads it. The
   runner's PID is recorded with its start time at spawn, so a reused PID never
   reads as a live runner. A second `--detach` refuses while a runner is alive.
   A launch whose child may survive a failed spawn cleanup is reported as
@@ -928,6 +941,10 @@ Known gaps _(agent-recommended)_:
 - The runner's interpreter lives in the Manager slot it started from.
 - `--settle-launch` identifies a surviving child by the run ID on its command
   line, so it assumes same-user command lines are readable.
+- Index attribution reads only the root's default routing and run
+  locations; an operator-overridden `AGENT_INDEX_ROUTING_DIR` or
+  `AGENT_INDEX_RUN_DIR` is not followed.
+- An `uncertain` hold is recovered by hand from the printed steps.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.

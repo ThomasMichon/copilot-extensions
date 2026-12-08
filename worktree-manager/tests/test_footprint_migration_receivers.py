@@ -225,6 +225,9 @@ def test_round_trip_stops_starts_and_restores_launchers(
 ) -> None:
     dispatch_profile(home)
     monkeypatch.setenv("AGENT_DISPATCH_ROOT", str(home / ".agent-dispatch"))
+    # Installation-bound callers also pin the legacy routing and run directories.
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(home / ".agent-dispatch"))
+    monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(home / ".agent-dispatch" / "run"))
     legacy_bin = tree(services.bin_dir(home))
     apps = home / ".copilot-extensions" / "apps"
     world = World(home)
@@ -244,6 +247,10 @@ def test_round_trip_stops_starts_and_restores_launchers(
         ("agent-dispatch", ("_ensure-coordinator",), "new"),
     ]
     assert all("AGENT_DISPATCH_ROOT" not in env for env in world.environments)
+    pinned = ("AGENT_DISPATCH_ROUTING_DIR", "AGENT_DISPATCH_RUN_DIR")
+    assert world.environments and all(
+        name not in env for env in world.environments for name in pinned
+    )
     assert world.side("agent-dispatch") == "new"
     assert selector(home) == "new\n"
     assert rows(apps / "agent-dispatch" / "tasks.sqlite3") == ["first"]
@@ -580,6 +587,157 @@ def test_a_failed_selector_revert_puts_the_incoming_launchers_back(
     assert world.side("agent-dispatch") == "new"
 
 
+def test_a_selector_revert_that_lands_before_failing_resumes_the_outgoing_side(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    legacy_bin = tree(services.bin_dir(home))
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.once[("agent-dispatch", "_ensure-coordinator")] = 4
+    footprints = FakeFootprints(
+        home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
+    )
+    write_selector = migration.write_selector
+
+    def unsynced_revert(target: Path, value: str) -> None:
+        write_selector(target, value)
+        if value == "legacy":
+            # The rename landed; only the directory sync after it failed.
+            raise OSError(5, "directory sync failed")
+
+    monkeypatch.setattr(migration, "write_selector", unsynced_revert)
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert "resumeSkipped" not in result
+    recorded = journal(result)
+    assert recorded["state"] == "failed"
+    assert "directory sync failed" in recorded["selectorError"]
+    assert selector(home) == "legacy\n"
+    assert tree(services.bin_dir(home)) == legacy_bin
+    assert world.side("agent-dispatch") == "legacy"
+    assert world.retired == [home / ".worktree-manager"]
+    assert world.outcomes == ["no-other"]
+    assert not [step for step in result["steps"] if step["step"] == "keep"]
+
+
+def test_an_unreadable_selector_after_the_revert_holds_maintenance_and_services(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.once[("agent-dispatch", "_ensure-coordinator")] = 4
+    write_selector = migration.write_selector
+    path = home / ".copilot-extensions" / "install-footprint"
+
+    def corrupting_revert(target: Path, value: str) -> None:
+        if value != "legacy":
+            write_selector(target, value)
+            return
+        write(path, "garbage\n")
+        raise OSError(5, "directory sync failed")
+
+    monkeypatch.setattr(migration, "write_selector", corrupting_revert)
+
+    result = run(
+        migration.apply, home, world.steps(FakeFootprints(home, DISPATCH)),
+        enumerator=world.enumerate,
+    )
+
+    assert result["outcome"] == "failed", result
+    assert result["uncertain"] == result["resumeSkipped"] == "selector-uncertain"
+    # Neither side is started, and maintenance stays held for the operator.
+    assert world.side("agent-dispatch") is None
+    assert ("agent-dispatch", ("_ensure-coordinator",), "legacy") not in world.verbs
+    held = result["maintenance"]
+    assert held["released"] is False and held["held"] == "selector-uncertain"
+    assert Path(held["marker"]).exists()
+    notice = json.loads(Path(held["sidecar"]).read_text(encoding="utf-8"))
+    assert notice["status"] == "active" and "selector-uncertain" in notice["summary"]
+    recorded = journal(result)
+    assert recorded["state"] == "selector-uncertain"
+    assert recorded["restart"] == ["agent-dispatch"]
+    assert "directory sync failed" in recorded["selectorError"]
+    assert recorded["selectorReadError"]
+    assert not [step for step in result["steps"] if step["step"] in ("keep", "resume")]
+    recovery = result["recovery"]
+    assert str(path) in recovery and "'legacy'" in recovery
+    assert held["marker"] in recovery and "agent-dispatch _ensure-coordinator" in recovery
+    advice = detaching.summarize(result, None)["advice"]
+    assert advice == [recovery]
+
+
+def test_a_failed_state_comparison_after_the_unswitch_keeps_the_incoming_footprint(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.once[("agent-dispatch", "_ensure-coordinator")] = 4
+    fingerprint = states.fingerprint
+    calls: list[bool] = []
+
+    def unreadable(state: states.StateMap, *, new_side: bool) -> dict[str, str]:
+        calls.append(new_side)
+        if len(calls) > 1:
+            raise PermissionError(13, "state file unreadable")
+        return fingerprint(state, new_side=new_side)
+
+    monkeypatch.setattr(states, "fingerprint", unreadable)
+
+    result = run(
+        migration.apply, home, world.steps(FakeFootprints(home, DISPATCH)),
+        enumerator=world.enumerate,
+    )
+
+    assert result["outcome"] == "failed", result
+    assert "state file unreadable" in result["error"]
+    assert result["resumeSkipped"] == "switch-committed"
+    recorded = journal(result)
+    assert recorded["state"] == "switched"
+    assert "state file unreadable" in recorded["fingerprintError"]
+    # The comparison failed after the outgoing launchers were restored: they go back.
+    assert selector(home) == "new\n"
+    assert (services.bin_dir(home) / launcher_name("agent-dispatch")).read_text(
+        encoding="utf-8",
+    ) == "new agent-dispatch\n"
+    assert world.side("agent-dispatch") == "new"
+    kept = next(step["result"] for step in result["steps"] if step["step"] == "keep")
+    assert kept["started"] == ["agent-dispatch"]
+
+
+def test_a_failing_progress_log_never_keeps_stopped_services_down(home: Path) -> None:
+    dispatch_profile(home)
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    tool = home / ".agent-dispatch" / "tool.py"
+    world.running["holder"] = ProcessInfo(69999, None, world.python, f'"{world.python}" "{tool}"')
+    lines: list[str] = []
+
+    def progress(message: str) -> None:
+        if "quiesce: done" in lines:
+            raise OSError(28, "no space left for progress.log")
+        lines.append(message)
+
+    result = migration.apply(
+        home, world.steps(FakeFootprints(home, DISPATCH)), owner_session="session-1",
+        drain_timeout=0, enumerator=world.enumerate, progress=progress,
+    )
+
+    assert result["outcome"] == "stopped-before-copy", result
+    assert "resumeError" not in result
+    assert world.side("agent-dispatch") == "legacy"
+    assert "no space left for progress.log" in result["progressError"]
+    resumed = next(step for step in result["steps"] if step["step"] == "resume")
+    assert resumed["result"]["started"] == ["agent-dispatch"]
+    assert lines[-1] == "quiesce: done"
+
+
 def test_a_failed_activation_restores_launchers_and_the_outgoing_manager(home: Path) -> None:
     dispatch_profile(home)
     write(home / ".worktree-manager" / "current-version", "1.0\n")
@@ -894,6 +1052,55 @@ def test_a_bridge_daemon_holds_state_only_where_its_root_records_it(tmp_path: Pa
         [bridge], writers=writes, enumerator=lambda: [process(daemon, pid=4242)], self_pid=1,
     )
     assert [holder.pid for holder in found.holders] == [4242]
+
+
+@pytest.mark.parametrize("verb", ["start", "__cell-start"])
+def test_an_index_daemon_on_a_shared_interpreter_holds_state_its_root_records(
+    tmp_path: Path, verb: str,
+) -> None:
+    index = tmp_path / ".agent-index"
+    write(index / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 5, "pid": 4242},
+        "previous": {"bind": "127.0.0.1", "port": 6, "pid": 4343},
+    }))
+    write(index / "run" / "endpoint.json", json.dumps({"transport": "tcp", "pid": 4545}))
+    other = tmp_path / ".agent-dispatch"
+    # The Windows launch form names a shared base interpreter, never the root.
+    base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\pythonw.exe"
+    daemon = (
+        f'"{base}" -I -B -X utf8 -m agent_index {verb} '
+        "--host 127.0.0.1 --port 5 --passive"
+    )
+    assert services.classify(process(daemon, exe=base))["app"] == "agent-index"
+
+    writes = services.state_writers([index, other])
+
+    assert all(writes(process(daemon, exe=base, pid=pid)) for pid in (4242, 4343, 4545))
+    assert not writes(process(daemon, exe=base, pid=4444))
+    assert not services.state_writers([other])(process(daemon, exe=base, pid=4242))
+    found = processes.census(
+        [index], writers=writes, enumerator=lambda: [process(daemon, exe=base, pid=4242)],
+        self_pid=1,
+    )
+    assert [holder.pid for holder in found.holders] == [4242]
+
+
+def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:
+    legacy = r"C:\h\.agent-dispatch"
+    scrubbed = services.scrubbed_environment({
+        "AGENT_DISPATCH_ROUTING_DIR": legacy, "AGENT_DISPATCH_RUN_DIR": legacy + r"\run",
+        "AGENT_VAULT_SOCKET": "vault.sock", "AGENT_VAULT_PIPE": r"\\.\pipe\agent-vault-x",
+        "AGENT_VAULT_PID": "vault.pid", "AGENT_VAULT_CORE_RUN_DIR": "core",
+        "AGENT_VAULT_TASK_NAME": "AgentVault-x", "AGENT_INDEX_RUN_DIR": "run",
+        "AGENT_BRIDGE_CONFIG_DIR": "bridge", "AGENT_RT_ROOT": "rt",
+        "AGENT_DISPATCH_URL": "http://127.0.0.1:1", "AGENT_INDEX_DATA_DIR": "data",
+        "AGENT_VAULT_KEK_DIR": "kek", "PATH": "bin",
+    })
+
+    assert scrubbed == {
+        "AGENT_DISPATCH_URL": "http://127.0.0.1:1", "AGENT_INDEX_DATA_DIR": "data",
+        "AGENT_VAULT_KEK_DIR": "kek", "PATH": "bin",
+    }
 
 
 def test_setup_runs_without_the_hosting_sessions_pinned_roots(
