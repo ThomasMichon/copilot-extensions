@@ -594,8 +594,9 @@ class _SessionHostConnectionMixin(
                 try:
                     local_port = await fwd.establish()
                 except BaseException:
-                    with contextlib.suppress(Exception):
-                        await fwd.cancel()
+                    # Unpublished, so nothing else stops it: a cancellation
+                    # cutting the graceful cancel short kills it instead.
+                    await self._stop_launch_handles(sid, fwd, ())
                     raise
             await self._commit_forward(rec, endpoint, fwd, local_port, new=existing is None)
             relay_source = {**source, "local_port": local_port} if mesh else rec.endpoint
@@ -648,8 +649,7 @@ class _SessionHostConnectionMixin(
                 )
             except LaunchFencePendingError:
                 if new:
-                    with contextlib.suppress(Exception):
-                        await fwd.cancel()
+                    await self._stop_launch_handles(sid, fwd, ())
                 raise
         else:
             publish()
@@ -740,19 +740,14 @@ class _SessionHostConnectionMixin(
                             f"remote loopback port {relay_port}"
                         ) from exc
             except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await relay.stop()
-                for prior in started:
-                    with contextlib.suppress(Exception):
-                        await prior.stop()
+                # Not yet published, so nothing else stops them: a further
+                # cancellation cutting a graceful stop short kills them instead.
+                await self._stop_launch_handles(session_id, None, (relay, *started))
                 raise
             except Exception as exc:
-                with contextlib.suppress(Exception):
-                    await relay.stop()
+                await self._stop_launch_handles(session_id, None, (relay,))
                 if require_ready:
-                    for prior in started:
-                        with contextlib.suppress(Exception):
-                            await prior.stop()
+                    await self._stop_launch_handles(session_id, None, tuple(started))
                     if isinstance(exc, CredentialRelayReadinessError):
                         raise
                     raise CredentialRelayReadinessError(

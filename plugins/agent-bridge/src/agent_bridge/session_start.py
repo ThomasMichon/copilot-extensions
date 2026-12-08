@@ -371,12 +371,21 @@ class _SessionStartMixin:
         hosted: HostedLaunchCustody | None = None
 
         async def _cleanup_failed_process_launch() -> None:
-            """Reap a process-owned or locally hosted launch before terminal failure."""
+            """Reap a process-owned or locally hosted launch before terminal failure.
+
+            A cancellation landing in a step (a loop shutdown cancels this task
+            again) never skips the reap: the start then fails as cancelled.
+            """
+            from .committed_cleanup import run_held, step_held
+
+            if (hosted is None or hosted.spawned is None) and agent_proc is None:
+                return
+            cut = client is not None and await step_held(client.shutdown)
             if hosted is not None and hosted.spawned is not None:
-                if client is not None:
-                    with contextlib.suppress(Exception):
-                        await client.shutdown()
-                result = await hosted.reap(self, session_id, "session start failed")
+                try:
+                    result = await hosted.reap(self, session_id, "session start failed")
+                except asyncio.CancelledError:  # re-raised once the reap's worker ended
+                    result, cut = hosted.reaped, True
                 session.client = None
                 if result is not None:
                     assert session.event_log is not None
@@ -387,31 +396,29 @@ class _SessionStartMixin:
                             if k in result
                         },
                     })
-                return
-            if agent_proc is None:
-                return
-            pid = agent_proc.pid
-            if client is not None:
-                with contextlib.suppress(Exception):
-                    await client.shutdown()
-            # AcpClient.shutdown owns this same process, but retain the
-            # AgentProcess whole-tree kill as a fallback if shutdown failed or
-            # returned before a wrapper/SSH descendant exited.
-            if agent_proc.alive:
-                with contextlib.suppress(Exception):
-                    await agent_proc.kill()
-            session.client = None
-            assert session.event_log is not None
-            session.event_log.append("failed_launch_cleanup", {
-                "pid": pid,
-                "reaped": not agent_proc.alive,
-            })
-            log.info(
-                "Reaped failed process-owned launch for session %s (pid=%s, alive=%s)",
-                session_id,
-                pid,
-                agent_proc.alive,
-            )
+            elif agent_proc is not None:
+                pid = agent_proc.pid
+                # AcpClient.shutdown owns this same process, but retain the
+                # AgentProcess whole-tree kill as a fallback if shutdown failed
+                # or returned before a wrapper/SSH descendant exited.
+                if agent_proc.alive:
+                    _, killed_cut = await run_held(
+                        agent_proc.kill, f"Failed launch kill for {session_id}",
+                    )
+                    cut = killed_cut or cut
+                session.client = None
+                assert session.event_log is not None
+                session.event_log.append("failed_launch_cleanup", {
+                    "pid": pid, "reaped": not agent_proc.alive,
+                })
+                log.info(
+                    "Reaped failed process-owned launch for session %s (pid=%s, alive=%s)",
+                    session_id, pid, agent_proc.alive,
+                )
+            if cut:
+                if session.status is not SessionStatus.FAILED:
+                    self._mark_session_failed(session, trigger="start_cancelled")
+                raise asyncio.CancelledError
 
         owned_start = None
         try:

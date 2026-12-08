@@ -114,7 +114,7 @@ class _SessionHostLaunchCustodyMixin:
         ``retiring`` obligation), or like a failed start when none committed.
         Run to its end through a further cancellation (:func:`finish_owned`).
         """
-        from .committed_cleanup import finish_owned
+        from .committed_cleanup import finish_owned, step_held
 
         self = cast("SessionManager", self)
 
@@ -127,9 +127,12 @@ class _SessionHostLaunchCustodyMixin:
             try:
                 await self._reap_launch(record, "session start cancelled")
             finally:
-                for close in (streams.aclose, sock.close, spawned.aclose):
-                    with contextlib.suppress(Exception):
-                        await close()
+                # finish_owned re-raises once this ends: a cancellation landing
+                # in one close must not skip the next or the map removals.
+                for close in (
+                    lambda: streams.aclose(), lambda: sock.close(), lambda: spawned.aclose(),
+                ):
+                    await step_held(close)
                 self._forwards.pop(session_id, None)
                 self._relays.pop(session_id, None)
 
@@ -150,9 +153,12 @@ class _SessionHostLaunchCustodyMixin:
         which commits the durable intent (the retiring marker and the cleanup
         hold) before it signals the pinned Host; the Host is never asked to
         terminate over its socket first. Cleanup is confirmed only once every
-        member is seen to exit. A cancellation during that reap (which keeps
-        its outcome) still finishes this rollback before it is re-raised.
+        member is seen to exit. A cancellation landing anywhere -- the reap,
+        a close before it (a loop shutdown cancels this rollback's task as
+        well as its waiter) -- still finishes this rollback, its irreversible
+        reap included, before it is re-raised.
         """
+        from .committed_cleanup import run_held, step_held
         from .hosted_transport_launch import HostedLaunchCustody
 
         self = cast("SessionManager", self)
@@ -166,12 +172,9 @@ class _SessionHostLaunchCustodyMixin:
             except asyncio.CancelledError:
                 interrupted = True
         else:
-            with contextlib.suppress(Exception):
-                await sock.terminate()
-        with contextlib.suppress(Exception):
-            await streams.aclose()
-        with contextlib.suppress(Exception):
-            await sock.close()
+            interrupted |= await step_held(lambda: sock.terminate())
+        interrupted |= await step_held(lambda: streams.aclose())
+        interrupted |= await step_held(lambda: sock.close())
 
         remote = getattr(spawned, "boundary", "local") != "local"
         confirmed = bool(reaped and reaped.get("reaped")) if hosted else not remote
@@ -181,12 +184,13 @@ class _SessionHostLaunchCustodyMixin:
         if remote:
             abort = getattr(spawner, "abort_spawned", None)
             if callable(abort):
-                try:
-                    confirmed = bool(await abort(spawned, session_id))
-                except Exception:
-                    confirmed = False
-        with contextlib.suppress(Exception):
-            await spawned.aclose()
+                aborted, cut = await run_held(
+                    lambda: abort(spawned, session_id),
+                    f"Far-side stop of a failed Session Host launch for {session_id}",
+                )
+                confirmed = bool(aborted)
+                interrupted = interrupted or cut
+        interrupted |= await step_held(lambda: spawned.aclose())
         self._forwards.pop(session_id, None)
         self._relays.pop(session_id, None)
         if result is not None:
