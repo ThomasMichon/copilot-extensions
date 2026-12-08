@@ -63,9 +63,7 @@ python3 <skill-dir>/scripts/hoist_plugin_agents.py scan <repo-root>
   agent. Idempotent: a second `sync` with nothing changed writes nothing.
 - `scan` reports drift (out-of-date or stale copies) without writing, and
   exits non-zero on any finding -- wire it into your own repo's build/test
-  validation so a hand-edited or stale hoisted copy is a hard failure, the
-  same way `manage-instruction-projections.py scan` gates instruction
-  projections.
+  validation so a hand-edited or stale hoisted copy is a hard failure.
 - `--output-dir <path>` overrides the default `.github/agents` (repository-
   relative, POSIX-style).
 - `--json` emits a stable `{"operation", "changed", "stale"}` object for

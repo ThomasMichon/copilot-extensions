@@ -906,7 +906,8 @@ def cmd_knowledge_dispatch(argv: list[str]) -> int:
     )
     compose_p.add_argument(
         "--prepare-projections", action="store_true",
-        help="Copy declared instructions once, after the final plugin composition",
+        help="Compatibility flag: prepare launch tools and remove retired "
+        "instruction copies after composition; no instructions are copied",
     )
     try:
         args = p.parse_args(argv)

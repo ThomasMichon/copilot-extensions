@@ -282,8 +282,8 @@ installer. Know which kind you are changing.
    pipeline promotes it to `main` and an authorized local updater installs
    that promoted release. Running the updater immediately after a `dev` merge
    cannot install an unpromoted change. Manual instruction sync is not required
-   after merging or updating; permissionless local rendering delivers guidance
-   from the installed payload.
+   after merging or updating; plugin rules and session guidance load from the
+   installed payload.
    Respect explicit rollout authorization,
    safety/permission gates and each target's required deployment workflow;
    a merge alone never proves that the running system reflects the change.

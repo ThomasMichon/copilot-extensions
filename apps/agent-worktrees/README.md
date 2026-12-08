@@ -797,52 +797,28 @@ provisional current-owner check without reservation. Automatic recovery,
 startup enrollment and actual native seed-delivery qualification remain
 disabled/unresolved; Windows, macOS and container restart intents refuse.
 
-## Static instruction preparation
+## Retired instruction copies
 
-Startup copies every declared instruction unchanged in process, after applicable
-worktree allocation and complete paired-plugin composition. The outer launchers
-defer resolve-time copies and run
-`knowledge compose-plugins --prepare-projections` after maintenance, before
-starting Copilot. No packaged projection engine or authoring plugin is required.
-Resolve deferral uses a call-scoped environment hint, not a new mandatory
-argument, so an older runtime can still reach the launcher's update barrier.
-Direct CLI resolve calls retain preparation by default.
-The Manager's initial resolve also defers when it will hand off to those
-launchers. Direct consumers and explicit or persisted AHP sessions still
-prepare immediately. Final preparation targets the selected launch checkout,
-including knowledge-side launches, unless an explicit harness path was supplied.
-Generated instructions live under the ignored
-`.github/instructions/agent-worktrees-generated/` namespace; tracked and staged
-paths are protected before any batch copy or cleanup.
-Inputs must be regular files; a FIFO or other nonregular input fails before it
-can block the in-process publisher. On POSIX, foreground Git preflights retain
-the Manager's owned group. An operation timeout exits that preparation so the
-outer owner reaps remaining descendants before the launcher can continue.
-Bounded backup workers keep independent process-group ownership.
+Earlier releases copied declared plugin instruction templates into each
+checkout. Plugins now ship that policy as always-applied plugin rules, and
+computed facts stay in exact-session guidance files, so nothing is copied into
+a checkout any more.
 
-Failed paired allocation or composition retains a small pending marker in this
-worktree's existing Git-administrative guidance metadata. Both the final preflight and hook
-backup refuse partial publication until successful paired composition clears
-that marker. Explicit no-pair creation does not set it. Existing worktree
-identities and checked-in guidance remain usable; pair repair is separate from
-static copying.
+Worktree create and resume, SessionStart and the launch preparation step
+(`knowledge compose-plugins --prepare-projections`, kept as a compatibility
+flag) remove what the retired publisher left behind:
 
-Successful preparation is generation-bound and reused across create/resume,
-Bridge and SessionStart while settings, payload identity/inputs, generated
-outputs and Git protection evidence remain current. Unchanged reads do not
-rebuild or copy the set. An unavailable payload yields an explicit partial
-result while safe independent sources are copied; unresolved old outputs and
-reviewed fallback remain, and no complete-readiness receipt is issued.
-Partial ownership history also prevents a valid provider from overwriting an
-unresolved provider's existing slot. Proven healthy slots remain updateable;
-unknown legacy slots wait for a complete preparation rather than being guessed.
-SessionStart queues a bounded backup only when current preparation is absent.
-Its late completion is surfaced once through the next post-tool hook:
-refreshed files require restart/new context for discovery, not an assertion
-that the running model admitted them. Idle sessions are not awakened and no
-automatic restart or runtime update is introduced. See
-`docs/patterns/worktree-scoped-dynamic-guidance.md` in the source repository.
+- untracked regular files under `.github/instructions/agent-worktrees-generated/`
+  and the directories that become empty;
+- the exact `/.github/instructions/agent-worktrees-generated/` rule in the
+  repository's `info/exclude`, once no worktree still has that directory, with
+  every other byte preserved;
+- the retired publisher's own metadata in this worktree's Git administrative
+  directory.
 
+Cleanup never touches tracked or staged files, never follows links or reparse
+points and never acts outside that directory. It is bounded, idempotent and
+quiet. A failure is reported in the result and never blocks startup.
 ## PowerShell post-tool hook
 
 The legacy-context PowerShell `postToolUse` hook contacts an already-running

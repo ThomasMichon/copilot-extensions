@@ -81,7 +81,7 @@ After New prepares the actual checkout, a second owner observation checks that
 checkout's effective required roster before constructing a launch plan, retaining
 the original checked profile input. This covers differences introduced by the
 selected Git tree, local settings or paired preparation, including deferred
-instruction projection. Refusal preserves the allocated worktree and existing
+launch preparation. Refusal preserves the allocated worktree and existing
 recovery protocol rather than allocating another New identity. Each observation
 has its own bounded selection/read/cleanup budget; allocation and preparation
 are not claimed to fit inside either observation's deadline.

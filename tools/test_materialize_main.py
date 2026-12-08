@@ -726,7 +726,7 @@ def test_packaged_projection_assets_expand_into_own_payload(tmp_path: Path) -> N
     (consumer / "packaged-assets.json").write_text(json.dumps({
         "schema": "copilot-extensions.packaged-assets", "version": 1,
         "canonicalDir": "plugins/customizing-copilot/scripts",
-        "payloadDir": "scripts/instruction-projections", "files": ["render.py"],
+        "payloadDir": "scripts/vendored-engine", "files": ["render.py"],
     }), encoding="utf-8")
     dest = tmp_path / "release" / "plugins" / "agent-worktrees"
     dest.mkdir(parents=True)
@@ -735,7 +735,7 @@ def test_packaged_projection_assets_expand_into_own_payload(tmp_path: Path) -> N
         canonical_root=root, dest_root=tmp_path / "release",
     )
     assert len(report) == 1 and report[0].startswith("OK")
-    assert (dest / "scripts" / "instruction-projections" / "render.py").read_bytes() == source.read_bytes()
+    assert (dest / "scripts" / "vendored-engine" / "render.py").read_bytes() == source.read_bytes()
     assert not (dest.parent / "customizing-copilot").exists()
 
 

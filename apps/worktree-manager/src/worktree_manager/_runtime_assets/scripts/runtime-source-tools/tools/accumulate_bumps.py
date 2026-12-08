@@ -32,16 +32,18 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import json
 import re
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
-try:  # tomllib is stdlib on 3.11+; tomli backports it for this repo's
-    # 3.10 support floor -- see uv_editable_ref.py's own identical fallback.
+# tomllib is stdlib on 3.11+; tomli backports it for this repo's 3.10
+# support floor -- see uv_editable_ref.py's own identical fallback.
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
+else:  # pragma: no cover - exercised only on 3.10
     import tomli as tomllib
 
 REPO = Path(__file__).resolve().parent.parent
@@ -311,55 +313,6 @@ def _write_source_fallbacks(base_dir: Path, old_version: str, new_version: str) 
     return written
 
 
-def _write_instruction_projection_owners(plugin: str, old_version: str, new_version: str) -> int:
-    """Rewrite a literal ``[owner: <plugin>@<old_version>]`` tag to the new
-    version inside every instruction-projection TEMPLATE this plugin
-    declares (``instruction-projections.json``'s own ``template`` paths).
-
-    This is a source surface no other bump-application step here touches:
-    a projection's rendered destination is a derived copy of its template
-    (regenerated separately by
-    ``plugins/customizing-copilot/skills/reviewing-customizations/scripts/
-    manage-instruction-projections.py sync``), but the template itself is a
-    checked-in, hand-authored file whose body text embeds the owning
-    plugin's version verbatim -- nothing else keeps that string in lockstep
-    with plugin.json, so it silently drifted on every real bump until this
-    existed (confirmed live on `main`, ThomasMichon/copilot-extensions#3378
-    recurrence, 2026-09-25). Fixing the template here is what makes a
-    subsequent projection-sync pass (tools/promote_release.py) actually
-    correct -- sync alone only re-renders a destination FROM its template,
-    faithfully propagating whatever version string the template itself
-    still says."""
-    declaration_path = PLUGINS_DIR / plugin / "instruction-projections.json"
-    if not declaration_path.exists():
-        return 0
-    try:
-        declaration = json.loads(declaration_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return 0
-    projections = declaration.get("projections")
-    if not isinstance(projections, list):
-        return 0
-    old_tag = f"[owner: {plugin}@{old_version}]"
-    new_tag = f"[owner: {plugin}@{new_version}]"
-    written = 0
-    for entry in projections:
-        if not isinstance(entry, dict):
-            continue
-        template_rel = entry.get("template")
-        if not isinstance(template_rel, str):
-            continue
-        template_path = PLUGINS_DIR / plugin / template_rel
-        if not template_path.exists():
-            continue
-        text = template_path.read_text(encoding="utf-8")
-        if old_tag not in text:
-            continue
-        template_path.write_text(text.replace(old_tag, new_tag), encoding="utf-8", newline="\n")
-        written += 1
-    return written
-
-
 def _write_marketplace_entry(plugin: str, new_version: str, *, also_metadata: bool) -> bool:
     if not MARKETPLACE.exists():
         return False
@@ -463,8 +416,8 @@ def apply(result: dict[str, tuple[str, str]]) -> list[str]:
             continue
         if is_standalone_consumer(consumer):
             # A standalone consumer (e.g. `worktree-manager`) has no
-            # `plugin.json` and is never in the marketplace catalog or an
-            # instruction-projection owner -- only its own `pyproject.toml`
+            # `plugin.json` and is never in the marketplace catalog -- only
+            # its own `pyproject.toml`
             # [project].version and source `__version__` fallbacks apply.
             root = _consumer_root(consumer)
             ok_pp = _write_project_version(root / "pyproject.toml", new_version)
@@ -486,7 +439,6 @@ def apply(result: dict[str, tuple[str, str]]) -> list[str]:
             consumer, new_version, also_metadata=consumer in CATALOG_METADATA_PLUGINS
         )
         _write_source_fallbacks(PLUGINS_DIR / consumer, old, new_version)
-        _write_instruction_projection_owners(consumer, old, new_version)
         if ok_pj and ok_pp and ok_mkt:
             applied.append(consumer)
         else:
@@ -509,7 +461,7 @@ def _validate_version_destinations(result: dict[str, tuple[str, str]]) -> None:
         if not libraries and not is_standalone_consumer(consumer):
             _check_library_path(MARKETPLACE)
         for root in roots:
-            for name in ("plugin.json", "pyproject.toml", "src", "instruction-projections.json"):
+            for name in ("plugin.json", "pyproject.toml", "src"):
                 _check_library_path(root / name)
             source = root / "src"
             if source.is_dir():
@@ -518,23 +470,14 @@ def _validate_version_destinations(result: dict[str, tuple[str, str]]) -> None:
                     if package.is_dir():
                         for name in ("__init__.py", "_build_info.py"):
                             _check_library_path(package / name)
-            declaration = root / "instruction-projections.json"
-            if declaration.is_file():
-                try:
-                    entries = json.loads(declaration.read_text(encoding="utf-8")).get("projections", [])
-                except (OSError, json.JSONDecodeError):
-                    continue
-                if isinstance(entries, list):
-                    for entry in entries:
-                        if isinstance(entry, dict) and isinstance(entry.get("template"), str):
-                            _check_library_path(root / entry["template"])
 # --- --from-diff: derive the required bumps from the branch itself ----------
 
-def _version_bump_guard():
+def _version_bump_guard() -> ModuleType:
     """tools/check-version-bump.py, the single definition of what needs a bump."""
     spec = importlib.util.spec_from_file_location(
         "check_version_bump", Path(__file__).resolve().parent / "check-version-bump.py",
     )
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -677,7 +620,7 @@ def lib_bumps_from_diff(base: str, changed: list[str]) -> dict[Path, tuple[str, 
         )
         new = _next_after_base(current, base_version) if current else None
         for copy in copies:
-            if new:
+            if new and current:
                 result[copy] = (current, new)
     return result
 
@@ -699,12 +642,12 @@ def compute_from_diff(base: str) -> tuple[dict[str, tuple[str, str]], dict[Path,
         else:
             base_version = _version_at(base, f"plugins/{consumer}/plugin.json", _JSON_VERSION_RE)
         new = _next_after_base(current, base_version) if current else None
-        if new:
+        if new and current:
             plugins[consumer] = (current, new)
     return plugins, lib_bumps_from_diff(base, changed)
 
 
-def _consume_changefiles(pending: list[tuple[Path, dict]] | None = None) -> None:
+def _consume_changefiles(pending: list[tuple[Path, dict[str, Any]]] | None = None) -> None:
     for path, _data in read_changefiles() if pending is None else pending:
         path.unlink()
 

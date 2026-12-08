@@ -785,7 +785,7 @@ An edited or unstaged profile cannot silently activate a different roster after
 the application check.
 New also observes the actual prepared worktree before returning its launch plan,
 because its Git tree, local settings or paired preparation may enable different
-plugins from the anchor. This check also runs when instruction projection is
+plugins from the anchor. This check also runs when launch preparation is
 deferred. It uses the original checked profile input and a separate 60-second
 observation budget, not an unbounded extension of the pre-allocation read.
 If it refuses after allocation, the error retains the created worktree identity;

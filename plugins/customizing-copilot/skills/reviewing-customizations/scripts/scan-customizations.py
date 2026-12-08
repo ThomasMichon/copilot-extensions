@@ -32,11 +32,7 @@ Checks (all stdlib, no dependencies):
                             are classified by whether they are proven
                             output-free; ambiguous multi-output stacks are
                             rejected statically.
-  9. static projections  -- validate deterministic provenance-marked fallback
-                            instructions and their lock offline; with
-                            `--from-settings`, compare enabled plugin declarations
-                            and report source updates or migration work.
- 10. hook timeouts       -- invalid explicit native command timeouts block owned
+  9. hook timeouts       -- invalid explicit native command timeouts block owned
                             offline review; omitted timeouts and external findings
                             remain advisory. No hooks are executed.
 
@@ -89,11 +85,11 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
-import instruction_projections
 from scan_hooks import scan_hooks
 from context_budget import (
     ADDITIONAL_CONTEXT_EVENTS,
@@ -149,7 +145,6 @@ from scan_plugin_sources import (
     _repo_is_trusted,
     _sources_from_raw_dir,
     assemble_enabled_plugins,
-    resolve_pinned_commits,
 )
 from scan_session_context import (
     MCP_BRIDGE_SUFFIXES,
@@ -233,7 +228,6 @@ class Finding:
 @dataclass
 class Report:
     findings: list[Finding] = field(default_factory=list)
-    instruction_projections: dict | None = None
 
     def add(self, severity: str, check: str, path: Path | str, message: str) -> None:
         self.findings.append(Finding(severity, check, str(path), message))
@@ -351,7 +345,6 @@ __all__ = [
     "readme_documents_dependencies",
     "repo_owned_agent_files",
     "resolve_owned_agent_roots",
-    "resolve_pinned_commits",
     "run",
     "scan_agents",
     "scan_installed_mcp_bridge_collisions",
@@ -367,43 +360,16 @@ def run(
     root: Path,
     plugin_sources: list[PluginSource] | None = None,
     owned_agent_roots: tuple[Path, ...] = (),
-    *,
-    projection_sources: list[PluginSource] | None | object = ...,
-    projection_root: Path | None = None,
-    projection_settings_error: str | None = None,
 ) -> Report:
     report = Report()
     scan_skills(root, report, plugin_sources)
     scan_agents(root, report, plugin_sources, owned_agent_roots)
     scan_text_files(root, report, plugin_sources)
     scan_hooks(root, report, plugin_sources)
-    selected_projection_sources = (
-        plugin_sources if projection_sources is ... else projection_sources
-    )
-    projection_result = instruction_projections.scan_repository(
-        projection_root or root,
-        selected_projection_sources,
-        admission_sources=plugin_sources if projection_sources is not ... else None,
-    )
-    if projection_settings_error is not None:
-        projection_result.add(
-            BLOCKING,
-            "projection-settings",
-            projection_root or root,
-            projection_settings_error,
-        )
-    for finding in projection_result.findings:
-        report.add(
-            finding.severity,
-            finding.check,
-            finding.path,
-            finding.message,
-        )
-    report.instruction_projections = projection_result.to_dict()
     return report
 
 
-def _print_session_context(inventory: dict) -> None:
+def _print_session_context(inventory: dict[str, Any]) -> None:
     """Print the identity-and-role-only session-context inventory."""
     print(f"\nSession context: {inventory['disposition']}")
     for entry in inventory["plugins"]:
@@ -490,7 +456,6 @@ def main(argv: list[str] | None = None) -> int:
 
     sources: list[PluginSource] = []
     enabled_settings: dict[str, bool] = {}
-    projection_settings_error = None
     if args.from_settings:
         enabled_settings, _marketplaces = _merged_settings(root, require_trust=True)
         try:
@@ -501,25 +466,6 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        repository_projection_sources = []
-        try:
-            instruction_projections.validate_committed_settings(root)
-        except ValueError as exc:
-            projection_settings_error = str(exc)
-        else:
-            try:
-                repository_projection_sources = assemble_enabled_plugins(
-                    root,
-                    require_trust=False,
-                    include_user=False,
-                    include_local=False,
-                    agent_worktrees_command=args.agent_worktrees_path,
-                )
-            except ValueError as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                return 2
-    else:
-        repository_projection_sources = None
 
     plugin_dirs = list(args.include_plugins)
     if args.include_installed:
@@ -534,14 +480,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
-    report = run(
-        root,
-        sources,
-        owned_agent_roots,
-        projection_sources=repository_projection_sources,
-        projection_root=input_root,
-        projection_settings_error=projection_settings_error,
-    )
+    report = run(root, sources, owned_agent_roots)
     if args.from_settings:
         scan_installed_mcp_bridge_collisions(
             Path.home() / ".copilot" / "installed-plugins",
@@ -571,8 +510,6 @@ def main(argv: list[str] | None = None) -> int:
         }
         if session_context is not None:
             payload["session_context"] = session_context
-        if report.instruction_projections is not None:
-            payload["instruction_projections"] = report.instruction_projections
         if budget is not None:
             payload["context_budget"] = budget
         print(json.dumps(payload, indent=2))

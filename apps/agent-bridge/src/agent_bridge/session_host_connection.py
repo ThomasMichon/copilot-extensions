@@ -160,8 +160,8 @@ class _SessionHostConnectionMixin(
             require_path_hosting(work_dir)
             if work_dir and not target.cwd:
                 target.cwd = work_dir
-            # Final composition precedes publication; the owner reuses only
-            # current generation evidence, before the child can discover files.
+            # The owner removes retired instruction copies before the child can
+            # discover files.
             if work_dir and os.path.isdir(work_dir):
                 from .local_static_preparation import prepare_for_launch
 

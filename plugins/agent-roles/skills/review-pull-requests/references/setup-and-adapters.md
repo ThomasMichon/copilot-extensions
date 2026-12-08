@@ -142,13 +142,10 @@ Use this bounded read-only resolution pass before filling the charter:
    and selected agent/skill locations, not a broad filesystem or transcript
    scrape. Use `customizing-copilot:authoring-skills` for instruction/skill
    surfaces and `customizing-copilot:reviewing-customizations` for declared
-   plugin sources and instruction-source selection. For a projected source,
-   follow that owner's `resolve-source` procedure from the loaded skill base,
-   using enabled declarations and safe paths to select the applicable managed
-   copy before the offline reviewed fallback. This does not authenticate
-   instruction content. Read the full selected body unless it is already
-   directly visible in context; selection/copying alone does not prove model
-   admission or authorize effects.
+   plugin sources. Enabled plugins' static policy loads as plugin rules, and
+   computed facts arrive as exact-session guidance files. Read the full
+   applicable body unless it is already directly visible in context; loading
+   a file alone does not prove model admission or authorize effects.
 
 Record in the existing setup contract each role's selected owner/adapter,
 source location and revision/provenance where available, applicable scope,

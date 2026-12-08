@@ -33,8 +33,10 @@ live from config, not restated as static prose in the visitor contract.
 > to configure its own session-scoped behavior when operating **from** that
 > repo as its home base -- dynamic, plugin-computed guidance (the pattern
 > `dotfiles-harness`/`ai-attribution`/`agent-worktrees`'s own session-context
-> work already use via `instruction-projections.json` + a `sessionStart`
-> hook, per [`session-scoped-dynamic-guidance.md`](session-scoped-dynamic-guidance.md)).
+> work already use via a plugin-rule pointer + a `sessionStart` guidance
+> writer, per [`session-scoped-dynamic-guidance.md`](session-scoped-dynamic-guidance.md)).
+> Static plugin-owned policy ships as plugin rules, not as files copied into
+> the repository.
 
 The distinction is not "static vs. dynamic" by itself -- it is **who the
 guidance is for** and **whether it is resolvable at review time**:
@@ -61,7 +63,7 @@ For any paragraph of agent-facing guidance, ask:
    count, a currently-bound knowledge repo -- these drift independently of
    the document describing them. Restating them as static `AGENTS.md` prose
    creates exactly the fabrikam-harness incident's failure mode. Prefer a
-   dynamic, plugin-computed `.github/instructions` projection (or a pointer
+   dynamic, plugin-computed exact-session guidance file (or a pointer
    to the live command that resolves it) over a hardcoded restatement.
 3. **Is it a repo-owned policy decision that will not go stale on its own**
    (a review-count *rule*, not the review count itself; a stated safety
@@ -76,7 +78,7 @@ For any paragraph of agent-facing guidance, ask:
    claim is blocking finalize" or "a dispatched task is live but
    structurally blocked" is undiscoverable if it exists only behind a skill
    trigger. If yes, it needs an **ambient index row** in `AGENTS.md` or a
-   plugin's static `.github/instructions` projection -- naming the exact
+   plugin's always-applied rule -- naming the exact
    symptom and the command/skill/doc that resolves it -- not just a skill
    whose description happens to mention it. See
    `efforts/2026/10/02 ambient-guidance-navigability` (the audit that
@@ -88,17 +90,17 @@ For any paragraph of agent-facing guidance, ask:
 A misplacement in either direction is a defect:
 
 - **Static restatement of a derivable fact** (drift risk) -- move it to a
-  `sessionStart`-projected `.github/instructions` file, or replace it with a
+  `sessionStart`-written exact-session guidance file, or replace it with a
   pointer to the live command that resolves it.
 - **Harness-only guidance hidden from a universal visitor** (a rule that
   should apply to *any* agent touching the repo, but only appears in a
-  plugin's session-scoped projection reachable by one particular harness) --
+  plugin's session-scoped guidance reachable by one particular harness) --
   move or duplicate the durable statement into `AGENTS.md` so a visitor from
   any other home base still sees it.
 
 Not every subject needs both a static and a dynamic half. Many repos have
 only an `AGENTS.md` (no harness ever calls it home) or only harness-side
-projections layered on an otherwise-thin `AGENTS.md`. The heuristic above
+guidance layered on an otherwise-thin `AGENTS.md`. The heuristic above
 applies per-paragraph, not per-file.
 
 ## Worked precedent
