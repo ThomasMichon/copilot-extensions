@@ -176,6 +176,12 @@ class _SessionLifecycleMixin:
         returns with a ``cancelled`` stop reason, or raises) and lands the
         session IDLE with a terminal ``session_state_changed`` (the Phase-1
         guarantee), which flows to every consumer over the event stream.
+
+        Turn admission is fenced (:class:`teardown_fence`) until the cancel is
+        written, so a prompt admitted meanwhile is never sent after it: an
+        admission overlapping the interrupt is refused, or its prompt stays
+        queued. For an adopted Host turn the fence starts before the Host is
+        asked whether a turn is live, so it applies even when none is.
         """
         self = cast("SessionManager", self)
         session_id = self._resolve_ref(session_id) or session_id
@@ -187,10 +193,17 @@ class _SessionLifecycleMixin:
         if task is None or task.done():
             # A turn a reattached Host carried across a restart has no local
             # task; the Host's own turn state decides whether one is live.
-            if await self._hosted_turn_live(session):
+            if not is_adopted(session.client):
+                return session
+            with teardown_fence(session):
+                if not await self._hosted_turn_live(session) or (client := session.client) is None:
+                    return session
                 self._clear_pending_queue(session, reason="interrupted")
-                await self._cancel_adopted_turn(session)
-                log.info("Interrupted adopted Host turn for session %s", session_id)
+                drop_unsent_turn(session)
+                with contextlib.suppress(Exception):
+                    await client.cancel_prompt(force=True)
+            await self._await_adopted_settle(session, client)
+            log.info("Interrupted adopted Host turn for session %s", session_id)
             return session
         if session.status != SessionStatus.RUNNING:
             # Nothing live to interrupt -- return the session as-is.
@@ -207,10 +220,13 @@ class _SessionLifecycleMixin:
         # Ask the agent to cancel the active turn (ACP session/cancel). A
         # prompt not yet sent is dropped instead; the cancel is sent even when
         # the client saw no turn start, since it cannot precede a sent prompt.
-        drop_unsent_turn(session)
-        if session.client is not None:
-            with contextlib.suppress(Exception):
-                await session.client.cancel_prompt(force=True)
+        # Fenced until it is written: the dropped turn can settle meanwhile,
+        # and a turn admitted then would be cancelled by it.
+        with teardown_fence(session):
+            drop_unsent_turn(session)
+            if session.client is not None:
+                with contextlib.suppress(Exception):
+                    await session.client.cancel_prompt(force=True)
 
         # Give the runner a bounded moment to settle to a terminal state so the
         # caller sees idle promptly. `shield` so this wait never cancels the
@@ -312,27 +328,14 @@ class _SessionLifecycleMixin:
         """
         return await turn_live(cast("SessionManager", self), session)
 
-    async def _cancel_adopted_turn(self, session: Session) -> None:
-        """Cancel an adopted Host turn and wait (bounded) for the Host to confirm it.
-
-        Unconfirmed (no settle in time, or a Host that cannot report its turn
-        state) keeps the client adopted, so the Host stays non-reapable and the
-        turn's custody is retained rather than reported ended.
-        """
-        self = cast("SessionManager", self)
-        client = session.client
-        if client is None:
-            return
-        with contextlib.suppress(Exception):
-            await client.cancel_prompt(force=True)
-        await self._await_adopted_settle(session, client)
-
     async def _await_adopted_settle(self, session: Session, client: Any) -> None:
         """While ``client`` is adopted, poll its Host (bounded) until the turn ends.
 
         Only a Host with reliable turn tracking reporting no turn clears the
-        mark (:func:`adopted_turn.hosted_turn_state`); anything else leaves
-        the client adopted, and the Host non-reapable.
+        mark (:func:`adopted_turn.hosted_turn_state`); anything else (no
+        settle in time, or a Host that cannot report its turn state) leaves
+        the client adopted, so the Host stays non-reapable and the turn's
+        custody is retained rather than reported ended.
         """
         self = cast("SessionManager", self)
         if not is_adopted(client) or session.client is not client:

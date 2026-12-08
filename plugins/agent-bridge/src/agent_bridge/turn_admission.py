@@ -3,7 +3,9 @@
 Turn admission holds only a session's turn-start lock, while a non-exact
 stop, an end and a resync hold only its lifecycle lock. Each teardown enters
 :class:`teardown_fence` before its first await, which advances the session's
-teardown epoch. Admission captures the epoch on entry and calls
+teardown epoch. A turn interrupt (and an ACP cancel) is fenced the same way
+until its cancel is written; an adopted Host turn's interrupt from before it
+asks the Host whether a turn is live. Admission captures the epoch on entry and calls
 :func:`require_admissible` after every await; its last check runs with no
 await before the turn is committed. A turn is therefore never committed once
 a teardown has started, and a teardown that starts after the commit finds the

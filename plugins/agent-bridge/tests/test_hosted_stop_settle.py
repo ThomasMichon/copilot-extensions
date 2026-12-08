@@ -1236,3 +1236,143 @@ async def test_an_explicit_stop_retires_an_owed_queue_recovery(
     assert not queued_recovery.owed(session) and resumed == []
     assert session.status is SessionStatus.STOPPED
     mgr._db.close()
+
+
+# -- review round 8: the heartbeat gate, interrupt vs. admission --------------
+
+
+@pytest.mark.asyncio
+async def test_the_heartbeat_wakes_for_a_due_queue_recovery_with_no_client_or_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import hosting_policy
+    from agent_bridge.heartbeat_loop import HeartbeatHooks, run_heartbeat_loop
+
+    mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    mgr._db.enqueue_prompt("s1", "queued follow-up", time.time())
+    _host_exited(mgr, monkeypatch, client)
+    monkeypatch.setattr(
+        mgr, "_resume_via_new_remote_host", AsyncMock(side_effect=RuntimeError("spawn failed")),
+    )
+    now = [time.time()]
+    monkeypatch.setattr(queued_recovery, "_now", lambda: now[0])
+    await mgr.refresh_host_reapable()  # the real resume ladder fails
+    assert mgr._host_index is not None
+    mgr._host_index.remove("s1")
+    # Nothing but the owed recovery is left: no client, no Host record.
+    assert session.client is None and session.status is SessionStatus.STOPPED
+    assert mgr._host_index.get("s1") is None and queued_recovery.owed(session)
+    assert not mgr.heartbeat_work_pending()  # inside the backoff: stays idle
+
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    ran = _record_prompts(mgr, monkeypatch)
+    hooks = HeartbeatHooks(
+        interval=lambda: 0.0, idle_interval=lambda: 3_600.0,
+        backoff=AsyncMock(return_value=False), recover_cold=AsyncMock(),
+        maintenance_ready=lambda: True,
+    )
+    state = SimpleNamespace(cold_recovery_ready=True, cold_recovery_full_pass_at=time.monotonic())
+    loop = asyncio.create_task(run_heartbeat_loop(mgr, state, hooks))
+    try:
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert resumed == []  # still inside the backoff
+        owed_state = queued_recovery.state(session)
+        assert owed_state is not None
+        now[0] = owed_state[1]
+        assert mgr.heartbeat_work_pending()
+
+        async def delivered() -> None:
+            while session._prompt_task is None:
+                await asyncio.sleep(0)
+            await session._prompt_task
+
+        await asyncio.wait_for(delivered(), timeout=5.0)
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+    assert resumed == ["s1"] and ran == ["queued follow-up"]
+    assert not queued_recovery.owed(session) and mgr._db.count_pending_prompts("s1") == 0
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True], ids=["direct", "queued"])
+async def test_an_admission_during_an_adopted_interrupts_inspection_is_not_sent_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool,
+) -> None:
+    mgr, session, client, host = await _real_send(tmp_path, monkeypatch)
+    client.adopted_hosted_turn = True
+    release = asyncio.Event()
+
+    async def inspect(*, timeout: float = 1.0) -> dict[str, Any]:
+        host.inspected += 1
+        live = host.inspected == 1
+        if live:  # the interrupt's inspection answers late: its turn was live
+            await release.wait()
+        snapshot = {"turn_in_flight": live, "turn_tracking_reliable": True}
+        return {"state": "responsive", "snapshot": snapshot}
+
+    monkeypatch.setattr(host, "inspect", inspect)
+    interrupt = asyncio.ensure_future(mgr.interrupt_turn("s1"))
+    await _inspecting(host, 0)
+
+    # The admission finds the turn ended, while the interrupt still decides.
+    if queued:
+        result = await mgr.submit_or_queue_prompt("s1", "follow-up")
+        assert result["queued"] is True
+    else:
+        with pytest.raises(ValueError, match="stopping, not idle"):
+            await mgr.submit_prompt("s1", "follow-up")
+    await asyncio.sleep(0.05)
+    release.set()
+    assert await interrupt is session
+
+    # The interrupt's cancel is never followed by (or aimed at) a new prompt.
+    assert "prompt" not in host.order and host.order.count("cancel") == 1
+    assert session._prompt_task is None and session.status is SessionStatus.IDLE
+    assert mgr._db.count_pending_prompts("s1") == 0  # queue cleared if cancelled
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown", ["interrupt", "acp cancel"])
+async def test_a_turn_admitted_while_the_cancel_is_written_is_not_cancelled_by_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, teardown: str,
+) -> None:
+    mgr, session, client, host = await _real_send(tmp_path, monkeypatch)
+    conn, release, writing = client._connection, asyncio.Event(), asyncio.Event()
+
+    async def slow_cancel(**_kw: Any) -> None:
+        writing.set()
+        await release.wait()
+        host.order.append("cancel")
+        conn.cancelled.set()
+
+    conn.cancel = slow_cancel
+    await mgr.submit_prompt("s1", "dropped")  # committed, not yet sent
+    dropped = session._prompt_task
+    assert dropped is not None
+    cancel = asyncio.ensure_future(_tear_down(mgr, teardown))
+    await writing.wait()
+    await dropped  # the dropped turn settles while the cancel is written
+    assert session.status is SessionStatus.IDLE
+
+    with pytest.raises(ValueError, match="stopping, not idle"):
+        await mgr.submit_prompt("s1", "next")
+    release.set()
+    await cancel
+
+    assert host.order.count("prompt") == 0 and session._prompt_task is dropped
+    await mgr.submit_prompt("s1", "after")  # admitted once the cancel is written
+    while "prompt" not in host.order:
+        await asyncio.sleep(0)
+    assert [s for s in host.order if s in ("prompt", "cancel")] == ["cancel", "prompt"]
+    conn.cancelled.set()
+    assert session._prompt_task is not None
+    await session._prompt_task
+    mgr._db.close()

@@ -71,6 +71,19 @@ class TestHeartbeatWorkPending:
         book.note(SimpleNamespace(session_id="orphan", nonce="n", host_pid=1, child_pid=2))
         assert manager.heartbeat_work_pending()
 
+    @pytest.mark.parametrize(("retry_in", "enabled", "pending"), [
+        (-1.0, True, True),
+        (60.0, True, False),
+        (-1.0, False, False),
+    ], ids=["due", "backing-off", "recovery-disabled"])
+    def test_only_a_due_queue_recovery_without_a_client_is_pending(
+        self, retry_in: float, enabled: bool, pending: bool,
+    ) -> None:
+        stopped = _session(SessionStatus.STOPPED, running=None)
+        stopped._queue_recovery = (1, time.time() + retry_in)  # type: ignore[attr-defined]
+        stopped.background_recovery_enabled = enabled
+        assert _manager({"s": stopped}, records=[]).heartbeat_work_pending() is pending
+
 
 class _Sessions:
     def __init__(self) -> None:
