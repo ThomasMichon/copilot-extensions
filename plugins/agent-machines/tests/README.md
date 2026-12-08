@@ -49,6 +49,26 @@ resource collection, scheduling, service, network or credential operation.
 They do not qualify first-use installation, installed maintenance or daemon
 lifetime.
 
+## Prepared Manager read-only compatibility
+
+Set `MANAGER_PREPARED_READONLY_RUNTIME` to an absolute, already-prepared
+noneditable Linux Manager virtual environment, then run `tools/run-tests
+agent-machines --test-file tests/test_manager_capability_prepared.py
+--allow-explicit-tiers` from the repository root. This opt-in test never
+installs dependencies. Missing input skips; invalid input or Manager package
+bytes that differ from the current source fail before probing.
+
+The test copies that environment into a pytest-private nested `.venv`, uses
+the canonical retention/completion and global-binstub owners to construct a
+synthetic selection, and negotiates the actual Manager's version, help and
+automatic-update ownership through its retained interpreter. Exactly those
+three read-only forms are allowed. Selection/publication bytes and the absent
+ownership policy remain unchanged. Output records direct-child wall/user/system
+CPU samples with uncontrolled cache state, not latency thresholds or tail
+estimates. No update, enrollment, scheduler, service, host installation or
+Windows qualification occurs. This is a private observation fixture, not a
+canonical complete-application installation or adoption result.
+
 ## Non-loading systemd manager observations
 
 Run `tools/run-tests agent-machines --test-file tests/test_systemd_manager_reader.py
