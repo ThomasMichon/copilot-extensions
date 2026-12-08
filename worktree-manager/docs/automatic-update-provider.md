@@ -162,6 +162,10 @@ version 1, independently of package versions. Existing plan/policy/startup/
 worker fields and actual exit semantics are retained. A partial application
 reports its changed policy and blocked readiness, never convergence; original
 unsettled-cleanup resources still propagate instead of becoming retry permission.
+If startup or worker observation raises after consent, public error JSON retains
+the committed policy, completed startup result when available, and failing
+`stage`. It does not claim an unknown worker result. Private adapter output
+remains unchanged.
 Non-Windows receivers refuse before dispatching the private adapter. Capability
 and ownership observations remain pure on every platform.
 
@@ -173,6 +177,13 @@ Unknown/older providers, malformed or duplicate fields, nonzero exits and a
 selection change refuse before consent or startup; no effectful fallback is
 tried. The existing caller-owned process primitive bounds this explicit
 observation to 60 seconds including cleanup/response reserves and 64 KiB streams.
+After the Engine/Machines probes, admission acquires the installer's existing
+selector-publication lease without waiting and revalidates the observed
+selection. That same lease protects consent through startup/ensure settlement;
+a concurrent self-install or rollback cannot change the startup selection in
+that interval. It is not held during capability or peer probes and introduces
+no second publication owner. A busy publisher defers enrollment, not manual
+installation or updates.
 It runs once per applied Manager enrollment, not during previews, disable,
 manual updates, hooks or worker polling. Native cold/warm latency remains
 unmeasured; the timeout is a containment bound, not a passing latency budget.

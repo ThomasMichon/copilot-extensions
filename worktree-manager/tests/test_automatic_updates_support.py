@@ -37,7 +37,7 @@ def test_actual_provider_json_roundtrip_and_owned_process_budget(
         return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
 
     monkeypatch.setattr(support, "run_caller_owned", run)
-    support.require_windows_worker(tmp_path)
+    assert support.require_windows_worker(tmp_path) == selection
     assert len(calls) == 1
     argv, options = calls[0]
     assert argv == selection

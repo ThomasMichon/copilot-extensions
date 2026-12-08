@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
 from zdd.cutover_lock import CutoverLock, CutoverLockedError
@@ -20,6 +21,7 @@ from worktree_manager import automatic_updates_observation_cli as observation
 from worktree_manager import automatic_updates_policy as policy
 from worktree_manager import automatic_updates_process as process
 from worktree_manager import automatic_updates_support as support
+from worktree_manager.automatic_updates_support import hold_windows_selection
 
 
 def forbidden(*args: object, **kwargs: object) -> NoReturn:
@@ -38,6 +40,7 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(private, "require_registered_project", lambda name: None)
     monkeypatch.setattr(process, "selected_slot", lambda root: tmp_path / "selected")
     monkeypatch.setattr(support, "require_windows_worker", lambda root: None)
+    monkeypatch.setattr(support, "hold_windows_selection", lambda root, expected: nullcontext())
     monkeypatch.setattr(legacy, "require_engine_admission", lambda project: None)
     monkeypatch.setattr(legacy, "require_legacy_retired", lambda: None)
     monkeypatch.setattr(process, "worker_status", lambda root: {"running": False})
@@ -163,6 +166,89 @@ def test_disable_writes_preference_even_with_unverified_legacy_cleanup(
     reply = json.loads(capsys.readouterr().out)
     assert reply["state"] == "blocked" and reply["schema"] == cli.SCHEMA
     assert reply["policy"]["user_disabled"] and policy.load_policy(root).user_disabled
+
+
+def test_late_probe_selection_change_refuses_before_consent(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    selected = ["selected-python", "capabilities"]
+    monkeypatch.setattr(support, "require_windows_worker", lambda root: list(selected))
+    monkeypatch.setattr(support, "selected_command", lambda root, args: list(selected))
+    monkeypatch.setattr(support, "hold_windows_selection", hold_windows_selection)
+
+    def engine(project: str) -> None:
+        selected[0] = "replacement-python"
+
+    monkeypatch.setattr(legacy, "require_engine_admission", engine)
+    monkeypatch.setattr(startup, "register_autostart", forbidden)
+    assert manager.main(arguments("enable", root) + ["--apply"]) == 1
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["state"] == "blocked" and "changed" in reply["reason"]
+    assert "policy" not in reply
+    assert not (root / policy.POLICY_NAME).exists()
+
+
+def test_existing_publication_owner_is_held_from_consent_through_startup(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager.self_install import _runtime_installer
+
+    runtime = _runtime_installer().runtime
+    selected = ["selected-python", "capabilities"]
+    monkeypatch.setattr(support, "require_windows_worker", lambda root: list(selected))
+    monkeypatch.setattr(support, "selected_command", lambda root, args: list(selected))
+    monkeypatch.setattr(support, "hold_windows_selection", hold_windows_selection)
+    configure = policy.configure
+    checked = []
+
+    def held(stage: str) -> None:
+        with pytest.raises(TimeoutError):
+            with runtime._publication_lease(root, timeout=0):
+                pytest.fail("installation publication raced automatic enrollment")
+        checked.append(stage)
+
+    def commit(*args: Any, **kwargs: Any) -> policy.Policy:
+        held("consent")
+        return configure(*args, **kwargs)
+
+    def register(root: Path) -> dict[str, object]:
+        held("registration")
+        return {"registered": True}
+
+    def ensure(root: Path) -> dict[str, object]:
+        held("worker")
+        return {"running": True}
+
+    monkeypatch.setattr(private, "configure", commit)
+    monkeypatch.setattr(startup, "register_autostart", register)
+    monkeypatch.setattr(process, "ensure_worker", ensure)
+    assert manager.main(arguments("enable", root) + ["--apply"]) == 0
+    assert checked == ["consent", "registration", "worker"]
+    with runtime._publication_lease(root, timeout=0):
+        pass
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_raising_worker_preserves_committed_progress_only_in_public_response(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], public: bool,
+) -> None:
+    completed = {"registered": True, "activation": "pending", "blockers": []}
+    monkeypatch.setattr(startup, "register_autostart", lambda root: completed)
+
+    def ensure(root: Path) -> NoReturn:
+        raise policy.PolicyError("worker observation failed")
+
+    monkeypatch.setattr(process, "ensure_worker", ensure)
+    argv = arguments("enable", root) + ["--apply"]
+    assert (manager.main(argv) if public else private.main(argv[1:])) == 1
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["state"] == "blocked" and policy.load_policy(root).owner == "manager"
+    if public:
+        assert reply["policy"]["owner"] == "manager"
+        assert reply["startup"] == completed and reply["stage"] == "worker"
+        assert "worker" not in reply
+    else:
+        assert set(reply) == {"state", "reason", "root"}
 
 
 @pytest.mark.parametrize("argv", [

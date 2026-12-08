@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 
@@ -23,7 +25,7 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def require_windows_worker(root: Path) -> None:
+def require_windows_worker(root: Path) -> list[str]:
     command = selected_command(root, ["automatic-updates", "capabilities", "--json"])
     try:
         response = run_caller_owned(
@@ -59,3 +61,15 @@ def require_windows_worker(root: Path) -> None:
             "selected Manager lacks the Windows worker receiver; update it through the "
             "canonical installer before automatic enrollment"
         )
+    return command
+
+
+@contextmanager
+def hold_windows_selection(root: Path, expected: list[str]) -> Iterator[None]:
+    from .self_install import _runtime_installer
+
+    runtime = _runtime_installer().runtime
+    with runtime._publication_lease(root, timeout=0):
+        if selected_command(root, ["automatic-updates", "capabilities", "--json"]) != expected:
+            raise PolicyError("selected Manager changed before automatic-enrollment publication")
+        yield
