@@ -236,7 +236,7 @@ def test_two_engine_hybrid_without_fts_hits_reports_multi_vector() -> None:
     execution = engine.search_detailed("needle", mode="hybrid")
 
     assert execution.mode == "multi_vector"
-    assert execution.score_type == "cosine"
+    assert execution.score_type == "rrf_normalized"
     assert execution.degraded is True
     assert execution.degradation_reason == "fts_no_matches"
     assert store.search_all_calls == 1

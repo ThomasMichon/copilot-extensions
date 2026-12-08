@@ -345,7 +345,7 @@ class SearchEngine:
                         fts_hits=[],
                     )
                     actual_mode = "multi_vector"
-                    score_type = "cosine"
+                    score_type = "rrf_normalized"
                     degraded = True
                     degradation_reason = "fts_no_matches"
             if actual_mode == "hybrid":
