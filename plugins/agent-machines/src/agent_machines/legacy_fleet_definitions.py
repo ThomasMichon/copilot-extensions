@@ -30,9 +30,10 @@ def historical_manager_parts(
     return parts
 
 
-def _historical_manager_commands(
+def historical_manager_commands(
     tasks: Any, *, home: Path | None,
 ) -> tuple[tuple[str, list[str]], ...]:
+    """Render each supported historical action and its classification."""
     preflag = historical_manager_parts(tasks, home=home, marked=False)
     return (
         ("direct-manager-preflag", preflag),
@@ -46,7 +47,7 @@ def historical_windows_arguments(tasks: Any, *, home: Path | None) -> tuple[str,
     return tuple(
         "--headless cmd.exe /c "
         + subprocess.list2cmdline(command)
-        for _, command in _historical_manager_commands(tasks, home=home)
+        for _, command in historical_manager_commands(tasks, home=home)
     )
 
 
@@ -58,7 +59,7 @@ def historical_linux_bodies(tasks: Any, *, home: Path | None) -> set[str]:
         "/usr/sbin:/usr/bin:/sbin:/bin"
     )
     bodies: set[str] = set()
-    for _, parts in _historical_manager_commands(tasks, home=home):
+    for _, parts in historical_manager_commands(tasks, home=home):
         command = " ".join(
             tasks._systemd_quote(part) for part in parts
         )
@@ -96,7 +97,7 @@ def classify_fleet_trigger(
         if actual == windows_action_key(tasks.task_action_arguments("sweep", home=home)):
             return "am-wrapper"
         for (kind, _), arguments in zip(
-            _historical_manager_commands(tasks, home=home),
+            historical_manager_commands(tasks, home=home),
             historical_windows_arguments(tasks, home=home),
             strict=True,
         ):
@@ -112,7 +113,7 @@ def classify_fleet_trigger(
         return None
     if starts[0] == tasks._linux_exec_start("sweep", home=home):
         return "am-wrapper"
-    for kind, parts in _historical_manager_commands(tasks, home=home):
+    for kind, parts in historical_manager_commands(tasks, home=home):
         command = " ".join(
             tasks._systemd_quote(part) for part in parts
         )

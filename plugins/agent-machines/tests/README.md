@@ -72,6 +72,21 @@ No actual update, enrollment, scheduler, service, host installation or
 Windows qualification occurs. This is a private observation fixture, not a
 canonical complete-application installation or adoption result.
 
+## Linux fleet action migration
+
+`tools/run-tests agent-machines --test-file
+tests/test_fleet_scheduler_migration.py` exercises the rendered timer action,
+actual CLI parsing and declaration resolution, the compatible fleet caller and
+an inert Manager protocol. A private D-Bus manager fixture checks migration of
+the complete old direct action to the wrapper, retirement of that wrapper before
+rollback, restoration of the old action and preservation of unrelated state.
+The opted-out CLI case dispatches no Manager probes or update.
+
+These are source integration controls, not native systemd, Windows, installed
+adoption, end-to-end startup latency or real update qualification. They register
+no host timers and run no updater. Existing lifecycle refusal/control packets
+retain their separate coverage.
+
 ## Non-loading systemd manager observations
 
 Run `tools/run-tests agent-machines --test-file tests/test_systemd_manager_reader.py
