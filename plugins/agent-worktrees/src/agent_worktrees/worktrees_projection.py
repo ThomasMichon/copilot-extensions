@@ -287,6 +287,7 @@ class WorktreesProjection:
         self._activated = False
         self._schema_ensured = False
         self._incremental_vacuum = False
+        self._storage_maintenance_pending = False
 
     def _claim(self, conn: sqlite3.Connection, expected_generation: str | None) -> None:
         owner = conn.execute(
@@ -330,44 +331,86 @@ class WorktreesProjection:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn:
                 with conn:
+                    page_row = conn.execute("PRAGMA page_count").fetchone()
+                    if page_row and page_row[0] == 0:
+                        # Brand-new empty DB enables INCREMENTAL in O(1) with no VACUUM.
+                        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
                     conn.execute("BEGIN IMMEDIATE")
                     if authority_check is not None and not authority_check():
                         raise ProjectionUnavailable("projection publisher is no longer elected")
                     self._claim(conn, expected_generation)
-                self._maintain_storage_on_activate(conn, authority_check)
+                mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+                self._incremental_vacuum = bool(mode_row and mode_row[0] == 2)
+                self._storage_maintenance_pending = True
             self._activated = True
             self._schema_ensured = True
 
-    def _maintain_storage_on_activate(
-        self, conn: sqlite3.Connection, authority_check: Callable[[], bool] | None,
-    ) -> None:
-        """Enable incremental auto-vacuum and reclaim dead freelist pages after election."""
+    def maintain_storage(
+        self,
+        *,
+        authority_check: Callable[[], bool] | None = None,
+        vacuum_pages: int = 512,
+    ) -> bool:
+        """Best-effort freelist compaction run off promotion and runtime locks."""
+        if not self._storage_maintenance_pending:
+            return False
+        if not self._writer_lock.acquire(blocking=False):
+            return False
         try:
-            mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
-            auto_vacuum = mode_row[0] if mode_row else 0
-            page_row = conn.execute("PRAGMA page_count").fetchone()
-            free_row = conn.execute("PRAGMA freelist_count").fetchone()
-            page_count = page_row[0] if page_row else 0
-            freelist_count = free_row[0] if free_row else 0
-            if auto_vacuum == 0:
-                needs_upgrade = (
-                    page_count <= 32
-                    or freelist_count >= 1024
-                    or (page_count >= 512 and freelist_count * 4 >= page_count)
-                )
-                if needs_upgrade and (authority_check is None or authority_check()):
+            with self._publication_lock:
+                if self._closed:
+                    return False
+            if not self._activated or not self.db_path.exists():
+                return False
+            if authority_check is not None and not authority_check():
+                return False
+            with closing(sqlite3.connect(self.db_path, timeout=0.1)) as conn:
+                owner = conn.execute(
+                    "SELECT generation, writer_id FROM worktrees_projection_owner WHERE singleton=1",
+                ).fetchone()
+                if owner != (self.generation, self._writer_id):
+                    return False
+                mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+                auto_vacuum = mode_row[0] if mode_row else 0
+                page_row = conn.execute("PRAGMA page_count").fetchone()
+                free_row = conn.execute("PRAGMA freelist_count").fetchone()
+                page_count = page_row[0] if page_row else 0
+                freelist_count = free_row[0] if free_row else 0
+                if auto_vacuum == 0:
+                    needs_upgrade = (
+                        freelist_count >= 1024
+                        or (page_count >= 512 and freelist_count * 4 >= page_count)
+                    )
+                    if not needs_upgrade:
+                        self._storage_maintenance_pending = False
+                        return False
+                    if authority_check is not None and not authority_check():
+                        return False
                     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     conn.execute("VACUUM")
                     rechecked = conn.execute("PRAGMA auto_vacuum").fetchone()
-                    auto_vacuum = rechecked[0] if rechecked else 0
-            elif auto_vacuum == 2 and freelist_count >= 256:
-                if authority_check is None or authority_check():
-                    conn.execute("PRAGMA incremental_vacuum(2048)")
-            self._incremental_vacuum = auto_vacuum == 2
+                    self._incremental_vacuum = bool(rechecked and rechecked[0] == 2)
+                    self._storage_maintenance_pending = False
+                    return True
+                self._incremental_vacuum = auto_vacuum == 2
+                if auto_vacuum != 2 or freelist_count == 0:
+                    self._storage_maintenance_pending = False
+                    return False
+                if authority_check is not None and not authority_check():
+                    return False
+                budget = max(1, int(vacuum_pages))
+                # Python sqlite3's execute() stops after 1 step on 0-column PRAGMAs;
+                # executescript() runs sqlite3_exec() to SQLITE_DONE for the full budget.
+                conn.executescript(f"PRAGMA incremental_vacuum({budget});")
+                remaining = conn.execute("PRAGMA freelist_count").fetchone()
+                self._storage_maintenance_pending = bool(remaining and remaining[0] >= 64)
+                return True
         except sqlite3.OperationalError:
-            pass
+            return False
+        finally:
+            self._writer_lock.release()
 
     def publish(
         self, project: str, rows: Iterable[dict[str, Any]], *, observed_at: float,
@@ -503,32 +546,19 @@ class WorktreesProjection:
                 and self.db_path.exists()
                 and self.db_path.stat().st_size > 0
             )
-            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn:
-                with conn:
-                    reclaim_pages = self._commit(
-                        conn, prepared.project, prepared.previous, publication.rows,
-                        prepared.changed, prepared.observation_rows, publication.index,
-                        prepared.reuse_index, publication.revision, publication.observed_at,
-                        authority_check, ensure_schema=ensure_schema,
-                    )
-                if reclaim_pages:
-                    self._reclaim_freelist_pages(conn, check_mode=ensure_schema)
+            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
+                reclaim_pages = self._commit(
+                    conn, prepared.project, prepared.previous, publication.rows,
+                    prepared.changed, prepared.observation_rows, publication.index,
+                    prepared.reuse_index, publication.revision, publication.observed_at,
+                    authority_check, ensure_schema=ensure_schema,
+                )
+            if reclaim_pages:
+                self._storage_maintenance_pending = True
             self._activated = True
             self._schema_ensured = True
             with self._publication_lock:
                 self._projects[prepared.project] = publication
-
-    def _reclaim_freelist_pages(
-        self, conn: sqlite3.Connection, *, check_mode: bool = False,
-    ) -> None:
-        try:
-            if not self._incremental_vacuum and check_mode:
-                mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
-                self._incremental_vacuum = bool(mode_row and mode_row[0] == 2)
-            if self._incremental_vacuum:
-                conn.execute("PRAGMA incremental_vacuum(512)")
-        except sqlite3.OperationalError:
-            pass
 
     def _commit(
         self, conn: sqlite3.Connection, project: str, previous: _Publication | None,

@@ -369,6 +369,24 @@ def test_shared_common_dir_fetch_backoff_and_same_sweep_dedup(
                 default_branch="dev", active_paths=set(),
             )
             assert not res_next.fetch_failed and len(fetch_args) == 4
+
+        # 4. A sibling worktree with per-worktree config.worktree retains checkout-specific
+        # fetch scope so custom remote.origin.url overrides are never conflated with siblings.
+        (wt_b_git / "config.worktree").write_text("[remote \"origin\"]\n\turl = https://example.invalid/custom.git\n", encoding="utf-8")
+        assert git_classification_memo.fetch_scope_key(wt_a, "origin", "dev") != (
+            git_classification_memo.fetch_scope_key(wt_b, "origin", "dev")
+        )
+        with git_classification_memo.fetch_backoff_scope():
+            res_a2 = go.classify_worktree(
+                str(wt_a), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            res_b2 = go.classify_worktree(
+                str(wt_b), "worktree/x", fetch=True, remote="origin",
+                default_branch="dev", active_paths=set(),
+            )
+            assert not res_a2.fetch_failed and not res_b2.fetch_failed
+            assert len(fetch_args) == 6
     finally:
         git_classification_memo.clear()
 
