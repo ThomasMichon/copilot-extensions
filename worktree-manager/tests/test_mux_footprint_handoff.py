@@ -320,6 +320,7 @@ def test_a_peer_answering_as_another_process_is_never_retired(
     peers = [legacy]
     if case == "stale-route":
         successor = serving(profile[handoff.LEGACY], 999_904)
+        assert successor.port is not None
         mdc.publish_route(successor.port, root=profile[handoff.LEGACY], pid=LEGACY_PID, version=legacy.generation)
         peers.append(successor)
     else:
