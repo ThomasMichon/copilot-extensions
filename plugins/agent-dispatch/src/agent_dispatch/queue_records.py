@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
+from typing import Any
 
 
 class TaskError(RuntimeError):
@@ -154,7 +155,7 @@ class ScheduleRecord:
     """
 
     id: str
-    entry: dict
+    entry: dict[str, Any]
     paused: bool = False
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -251,8 +252,8 @@ class SpawnReservation:
     creating_host: str | None = None
     execution_machine: str | None = None
     driver: str | None = None
-    agent_info: dict | None = None
-    worktree_writer_requirement: dict | None = None
+    agent_info: dict[str, Any] | None = None
+    worktree_writer_requirement: dict[str, Any] | None = None
     allocation_project: str | None = None
     worktree_path: str | None = None
     creation_nonce: str | None = None
@@ -261,9 +262,9 @@ class SpawnReservation:
     allocation_revision: int = 1
     creation_key: str | None = None
     allocation_reservation_key: str | None = None
-    allocation_cohort: dict | None = None
+    allocation_cohort: dict[str, Any] | None = None
     allocation_cohort_transport: str | None = None
-    session_origin: dict | None = None
+    session_origin: dict[str, Any] | None = None
     session_origin_reservation_key: str | None = None
     session_origin_transport: str | None = None
     conversation_retired: bool = False

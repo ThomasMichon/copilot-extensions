@@ -34,14 +34,14 @@ from agent_dispatch.queue_spawn_reservations import (
 
 
 @pytest.mark.guard
-def test_task_queue_inherits_the_spawn_reservation_mixin():
+def test_task_queue_inherits_the_spawn_reservation_mixin() -> None:
     assert SpawnReservationMixin in TaskQueue.__mro__
     assert SpawnDeferralMixin in SpawnReservationMixin.__mro__
     assert TaskQueue.defer_spawn is SpawnDeferralMixin.defer_spawn
 
 
 @pytest.mark.guard
-def test_spawn_reservation_methods_are_directly_importable():
+def test_spawn_reservation_methods_are_directly_importable() -> None:
     assert callable(SpawnReservationMixin.reserve_spawn)
     assert callable(SpawnReservationMixin.record_spawn)
     assert callable(SpawnReservationMixin.record_spawn_worktree)
@@ -54,14 +54,14 @@ def test_spawn_reservation_methods_are_directly_importable():
 
 
 @pytest.mark.guard
-def test_module_level_helpers_are_directly_importable():
+def test_module_level_helpers_are_directly_importable() -> None:
     assert callable(spawn_key)
     assert callable(_validate_conclusion_claim)
     assert callable(_newer_worktree_reservation)
 
 
 @pytest.mark.guard
-def test_mixin_method_annotations_resolve_via_get_type_hints():
+def test_mixin_method_annotations_resolve_via_get_type_hints() -> None:
     """Regression guard mirroring the one added for
     ``queue_schedule_registry.py`` after that module's real
     ``get_type_hints`` finding -- confirms this extraction's ordinary

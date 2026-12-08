@@ -21,24 +21,24 @@ from agent_dispatch.queue_spawn_conclusion import SpawnConclusionMixin, _conclus
 
 
 @pytest.mark.guard
-def test_task_queue_inherits_the_spawn_conclusion_mixin():
+def test_task_queue_inherits_the_spawn_conclusion_mixin() -> None:
     assert SpawnConclusionMixin in TaskQueue.__mro__
 
 
 @pytest.mark.guard
-def test_spawn_conclusion_methods_are_directly_importable():
+def test_spawn_conclusion_methods_are_directly_importable() -> None:
     assert callable(SpawnConclusionMixin.record_spawn_conclusion)
     assert callable(SpawnConclusionMixin.claim_spawn_conclusion_retry)
     assert callable(SpawnConclusionMixin.validate_spawn_conclusion_claim)
 
 
 @pytest.mark.guard
-def test_module_level_helpers_are_directly_importable():
+def test_module_level_helpers_are_directly_importable() -> None:
     assert callable(_conclusion_payload)
 
 
 @pytest.mark.guard
-def test_mixin_method_annotations_resolve_via_get_type_hints():
+def test_mixin_method_annotations_resolve_via_get_type_hints() -> None:
     for name in (
         "record_spawn_conclusion",
         "claim_spawn_conclusion_retry",

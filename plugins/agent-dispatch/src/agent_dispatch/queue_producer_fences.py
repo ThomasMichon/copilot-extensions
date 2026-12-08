@@ -26,11 +26,10 @@ lazy-import/``TYPE_CHECKING`` trick.
 on ``self._connect()``/``self._now()`` from that class, ``TaskQueue._audit``
 (reached via ``cls._audit`` since ``cls`` resolves to the real ``TaskQueue``
 at call time through the mixin composition), and a lazy, function-local
-import of ``queue.py``'s ``_TASK_BULK_SELECT`` constant (a plain SQL-column
-string, not a type -- the lazy-import/``TYPE_CHECKING`` gotcha this effort's
-prior slice hit only applies to names used in type annotations, which
-``get_type_hints()`` must resolve; a runtime-only string constant has no such
-gap). It is not usable standalone.
+import of the ``_TASK_BULK_SELECT`` SQL-column constant from its defining
+module, ``queue_common``. Those host methods are declared under
+``TYPE_CHECKING`` only, so they never shadow the real ``TaskQueue``
+implementations at run time. It is not usable standalone.
 """
 
 from __future__ import annotations
@@ -44,6 +43,7 @@ import secrets
 import sqlite3
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .identity import canonicalize_remote
 from .queue_records import Status, TaskError
@@ -189,6 +189,25 @@ class ProducerScopeTransition:
 class ProducerFenceMixin:
     """Producer scope/fence validation and generation-handoff methods for
     :class:`agent_dispatch.queue.TaskQueue`."""
+
+    if TYPE_CHECKING:
+        def _connect(self) -> sqlite3.Connection: ...
+
+        @staticmethod
+        def _now(now: float | None) -> float: ...
+
+        @staticmethod
+        def _audit(
+            conn: sqlite3.Connection,
+            task_id: str,
+            *,
+            ts: float,
+            from_status: str | None,
+            to_status: str,
+            worker: str | None = None,
+            note: str | None = None,
+            unassigned_worker: str | None = None,
+        ) -> None: ...
 
     @staticmethod
     def _validate_producer_token(value: object, *, field: str, limit: int) -> str:
@@ -349,12 +368,13 @@ class ProducerFenceMixin:
     ) -> sqlite3.Row | None:
         if not source:
             return None
-        return conn.execute(
+        row: sqlite3.Row | None = conn.execute(
             "SELECT repo, source, required_label, current_generation, "
             "active_producer, capability_hash FROM producer_scopes "
             "WHERE repo = ? AND source = ?",
             (repo, source),
         ).fetchone()
+        return row
 
     @staticmethod
     def _required_label_scope_rows(
@@ -537,7 +557,7 @@ class ProducerFenceMixin:
         scope_exists: bool,
     ) -> dict[str, object] | None:
         """Summarize nonterminal label rows that are not accepted by this scope."""
-        from .queue import _TASK_BULK_SELECT
+        from .queue_common import _TASK_BULK_SELECT
 
         rows = conn.execute(
             f"SELECT {_TASK_BULK_SELECT}, producer_request_hash FROM tasks "

@@ -96,7 +96,7 @@ class PRObservationStore:
                 conn.execute("ALTER TABLE pr_observations ADD COLUMN last_commit_at REAL")
 
     @staticmethod
-    def _to_row(observation: PRObservation) -> dict[str, str]:
+    def _to_row(observation: PRObservation) -> dict[str, str | float | None]:
         return {
             "approval_status": observation.approval_status.value,
             "mergeability": observation.mergeability.value,
