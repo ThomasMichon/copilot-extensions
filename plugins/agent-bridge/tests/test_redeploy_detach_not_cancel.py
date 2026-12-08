@@ -11,18 +11,20 @@ cancel-then-Resume behavior is opt-in via ``cancel_turns_on_redeploy=True``.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from agent_bridge.db import Database
-from agent_bridge.models import SessionStatus
 from agent_bridge.session_host.host_index import HostRecord
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 
-def _mgr(tmp_path, *, cancel_on_redeploy: bool = False) -> SessionManager:
+def _mgr(tmp_path: Path, *, cancel_on_redeploy: bool = False) -> SessionManager:
     return SessionManager(
         Database(tmp_path / "r.db"),
         session_host_state_dir=str(tmp_path / "hosts"),
@@ -54,6 +56,16 @@ def _running_session(
     return s
 
 
+def _client(session: Session) -> MagicMock:
+    return cast("MagicMock", session.client)
+
+
+def _resume_flag(mgr: SessionManager, sid: str) -> object:
+    record = mgr._host_index.get(sid)
+    assert record is not None
+    return record.resume_on_reattach
+
+
 async def _never() -> None:
     await asyncio.Event().wait()
 
@@ -61,50 +73,50 @@ async def _never() -> None:
 # -- graceful_cancel_for_redeploy: detach-only default -----------------------
 
 @pytest.mark.asyncio
-async def test_redeploy_default_is_detach_only_no_cancel(tmp_path) -> None:
+async def test_redeploy_default_is_detach_only_no_cancel(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path)  # default: cancel_turns_on_redeploy=False
     s = _running_session(mgr, "s1", boundary="codespace")
     res = await mgr.graceful_cancel_for_redeploy()
-    s.client.cancel_prompt.assert_not_awaited()  # remote turn NOT cancelled
+    _client(s).cancel_prompt.assert_not_awaited()  # remote turn NOT cancelled
     assert res["mode"] == "detach-only"
     assert res["preserved"] == ["s1"]
     assert res["cancelled"] == []
     # No spurious Resume nudge is armed (nothing was cancelled).
-    assert mgr._host_index.get("s1").resume_on_reattach is False
+    assert _resume_flag(mgr, "s1") is False
 
 
 @pytest.mark.asyncio
-async def test_redeploy_optin_cancels_turns(tmp_path) -> None:
+async def test_redeploy_optin_cancels_turns(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path, cancel_on_redeploy=True)
     s = _running_session(mgr, "s1", boundary="codespace")
     res = await mgr.graceful_cancel_for_redeploy()
-    s.client.cancel_prompt.assert_awaited_once()  # legacy: cancels
+    _client(s).cancel_prompt.assert_awaited_once()  # legacy: cancels
     assert res["mode"] == "cancel"
     assert res["cancelled"] == ["s1"]
-    assert mgr._host_index.get("s1").resume_on_reattach is True
+    assert _resume_flag(mgr, "s1") is True
 
 
 @pytest.mark.asyncio
-async def test_redeploy_optin_excludes_self(tmp_path) -> None:
+async def test_redeploy_optin_excludes_self(tmp_path: Path) -> None:
     # The session updating its own bridge is never cancelled.
     mgr = _mgr(tmp_path, cancel_on_redeploy=True)
     s = _running_session(mgr, "self", boundary="codespace")
     res = await mgr.graceful_cancel_for_redeploy(exclude_session_id="self")
-    s.client.cancel_prompt.assert_not_awaited()
+    _client(s).cancel_prompt.assert_not_awaited()
     assert res["cancelled"] == []
 
 
 # -- _quiesce_session / stop_session: the cancel_turn gate -------------------
 
 @pytest.mark.asyncio
-async def test_quiesce_detach_does_not_cancel_turn(tmp_path, monkeypatch) -> None:
+async def test_quiesce_detach_does_not_cancel_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import agent_bridge.session_manager as sm
     monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
     mgr = _mgr(tmp_path)
     monkeypatch.setattr(mgr, "_detach_host", AsyncMock())
     s = _running_session(mgr, "s1")
     s._prompt_task = asyncio.create_task(_never())
-    client = s.client  # captured: _quiesce nulls session.client
+    client = _client(s)  # captured: _quiesce nulls session.client
 
     await mgr._quiesce_session(s, cancel_turn=False)
 
@@ -113,14 +125,14 @@ async def test_quiesce_detach_does_not_cancel_turn(tmp_path, monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_quiesce_explicit_cancels_turn(tmp_path, monkeypatch) -> None:
+async def test_quiesce_explicit_cancels_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import agent_bridge.session_manager as sm
     monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
     mgr = _mgr(tmp_path)
     monkeypatch.setattr(mgr, "_detach_host", AsyncMock())
     s = _running_session(mgr, "s1")
     s._prompt_task = asyncio.create_task(_never())
-    client = s.client
+    client = _client(s)
 
     await mgr._quiesce_session(s, cancel_turn=True)
 
@@ -128,14 +140,14 @@ async def test_quiesce_explicit_cancels_turn(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stop_session_detach_only(tmp_path, monkeypatch) -> None:
+async def test_stop_session_detach_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import agent_bridge.session_manager as sm
     monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
     mgr = _mgr(tmp_path)
     monkeypatch.setattr(mgr, "_detach_host", AsyncMock())
     s = _running_session(mgr, "s1")
     s._prompt_task = asyncio.create_task(_never())
-    client = s.client
+    client = _client(s)
 
     await mgr.stop_session("s1", cancel_turn=False)
 
@@ -144,7 +156,7 @@ async def test_stop_session_detach_only(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stop_session_explicit_default_cancels(tmp_path, monkeypatch) -> None:
+async def test_stop_session_explicit_default_cancels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import agent_bridge.session_lifecycle as lifecycle
     import agent_bridge.session_manager as sm
     monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
@@ -153,7 +165,7 @@ async def test_stop_session_explicit_default_cancels(tmp_path, monkeypatch) -> N
     monkeypatch.setattr(mgr, "_detach_host", AsyncMock())
     s = _running_session(mgr, "s1")
     s._prompt_task = asyncio.create_task(_never())
-    client = s.client
+    client = _client(s)
 
     await mgr.stop_session("s1")  # default cancel_turn=True
 
@@ -161,7 +173,7 @@ async def test_stop_session_explicit_default_cancels(tmp_path, monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_redeploy_optin_cancel_stays_recoverable(tmp_path, monkeypatch) -> None:
+async def test_redeploy_optin_cancel_stays_recoverable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The legacy opt-in redeploy path (``cancel_turns_on_redeploy=True``)
     passes ``cancel_turn=True`` to ``stop_session`` on shutdown -- but that
     must NOT derive dormancy from ``cancel_turn`` the way an explicit
@@ -190,7 +202,7 @@ async def test_redeploy_optin_cancel_stays_recoverable(tmp_path, monkeypatch) ->
 @pytest.mark.parametrize("status", [SessionStatus.IDLE, SessionStatus.RUNNING])
 @pytest.mark.parametrize("mode", ["explicit", "redeploy", "cancel-redeploy"])
 async def test_stop_preserves_host_only_for_recoverable_frontend_detach(
-    tmp_path, monkeypatch, status, mode,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: SessionStatus, mode: str,
 ) -> None:
     import agent_bridge.session_manager as sm
 
@@ -199,16 +211,16 @@ async def test_stop_preserves_host_only_for_recoverable_frontend_detach(
     mgr._db.create_session("s1", "s1", None, str(tmp_path), "local", status.value, 1)
     session = _running_session(mgr, "s1")
     session.status = status
-    client = session.client
+    client = _client(session)
     client.session_host_client.detach = AsyncMock()
     client.session_host_client.send_status = AsyncMock()
     client.shutdown.side_effect = mgr.refresh_host_reapable
-    options = {} if mode == "explicit" else {
-        "cancel_turn": mgr.cancel_turns_on_redeploy,
-        "allow_background_recovery": True,
-    }
-
-    await mgr.stop_session("s1", **options)
+    if mode == "explicit":
+        await mgr.stop_session("s1")
+    else:
+        await mgr.stop_session(
+            "s1", cancel_turn=mgr.cancel_turns_on_redeploy, allow_background_recovery=True,
+        )
 
     client.session_host_client.detach.assert_awaited_once_with(
         mode == "explicit" and status is SessionStatus.IDLE,
@@ -223,7 +235,7 @@ async def test_stop_preserves_host_only_for_recoverable_frontend_detach(
 # -- drain: preserves live-host-backed turns (detach-only) ------------------
 
 @pytest.mark.asyncio
-async def test_drain_preserves_host_backed_turns(tmp_path) -> None:
+async def test_drain_preserves_host_backed_turns(tmp_path: Path) -> None:
     mgr = _mgr(tmp_path)  # detach-only default
     _running_session(mgr, "hosted", boundary="codespace")
     res = await mgr.drain(timeout=0.5, poll=0.05)
@@ -234,7 +246,7 @@ async def test_drain_preserves_host_backed_turns(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_drain_optin_waits_on_running(tmp_path) -> None:
+async def test_drain_optin_waits_on_running(tmp_path: Path) -> None:
     # Legacy opt-in: nothing is preserved, so a RUNNING turn is waited on and
     # (never settling here) times out -- the pre-#1661 behavior.
     mgr = _mgr(tmp_path, cancel_on_redeploy=True)

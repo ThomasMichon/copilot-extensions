@@ -261,11 +261,13 @@ class _SessionLifecycleMixin:
         The cancel is written before the DETACH, so the child receives it.
         """
         self = cast("SessionManager", self)
-        task = session._prompt_task
-        if task is None or task.done() or self._session_host_client(session) is None:
+        task, client = session._prompt_task, session.client
+        if task is None or task.done() or client is None:
+            return
+        if self._session_host_client(session) is None:
             return
         with contextlib.suppress(Exception):
-            await session.client.cancel_prompt()
+            await client.cancel_prompt()
         await asyncio.wait([task], timeout=_STOP_SETTLE_SECONDS)
         if not task.done():
             log.warning(

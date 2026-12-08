@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -18,12 +20,20 @@ import pytest
 import agent_bridge.session_lifecycle as lifecycle
 import agent_bridge.session_manager as sm
 from agent_bridge.db import Database
-from agent_bridge.models import SessionStatus
 from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
+_HostedTurn = tuple[SessionManager, Session, MagicMock, list[str], list[str]]
 
-def _hosted_turn(tmp_path, monkeypatch, *, cancel_on_redeploy: bool = False, settles: bool = True):
+
+def _hosted_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancel_on_redeploy: bool = False,
+    settles: bool = True,
+) -> _HostedTurn:
     monkeypatch.setattr(sm, "_cleanup_worktree", AsyncMock())
     mgr = SessionManager(
         Database(tmp_path / "s.db"),
@@ -40,7 +50,7 @@ def _hosted_turn(tmp_path, monkeypatch, *, cancel_on_redeploy: bool = False, set
     cancelled = asyncio.Event()
     prompts: list[str] = []
 
-    async def send_prompt(prompt: str) -> dict:
+    async def send_prompt(prompt: str) -> dict[str, str]:
         prompts.append(prompt)
         await cancelled.wait()
         order.append("settled")
@@ -77,7 +87,7 @@ async def _started(prompts: list[str]) -> None:
 
 @pytest.mark.asyncio
 async def test_explicit_stop_cancels_and_settles_a_hosted_turn_before_detaching(
-    tmp_path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr, session, client, order, prompts = _hosted_turn(tmp_path, monkeypatch)
     await _started(prompts)
@@ -100,11 +110,11 @@ async def test_explicit_stop_cancels_and_settles_a_hosted_turn_before_detaching(
 
 @pytest.mark.asyncio
 async def test_a_prompt_racing_the_settled_stop_is_queued_not_started(
-    tmp_path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr, session, client, order, prompts = _hosted_turn(tmp_path, monkeypatch)
     await _started(prompts)
-    raced: list[object] = []
+    raced: list[Any] = []
 
     async def detach(reapable: bool) -> None:
         # The turn has settled to IDLE; the stop has not committed yet.
@@ -130,7 +140,7 @@ async def test_a_prompt_racing_the_settled_stop_is_queued_not_started(
 
 @pytest.mark.asyncio
 async def test_a_turn_that_does_not_settle_detaches_non_reapable(
-    tmp_path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(lifecycle, "_STOP_SETTLE_SECONDS", 0.05)
     mgr, session, _client, order, prompts = _hosted_turn(tmp_path, monkeypatch, settles=False)
@@ -139,7 +149,8 @@ async def test_a_turn_that_does_not_settle_detaches_non_reapable(
     await mgr.stop_session("s1")
 
     assert order == ["cancel", "detach:False"]
-    assert session._prompt_task.cancelled()
+    task = session._prompt_task
+    assert task is not None and task.cancelled()
     assert session.status is SessionStatus.STOPPED
     mgr._db.close()
 
@@ -147,7 +158,7 @@ async def test_a_turn_that_does_not_settle_detaches_non_reapable(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_on_redeploy", [False, True])
 async def test_redeploy_detach_stays_first_and_never_settles(
-    tmp_path, monkeypatch, cancel_on_redeploy: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_on_redeploy: bool,
 ) -> None:
     mgr, session, client, order, prompts = _hosted_turn(
         tmp_path, monkeypatch, cancel_on_redeploy=cancel_on_redeploy,
@@ -166,7 +177,7 @@ async def test_redeploy_detach_stays_first_and_never_settles(
 
 
 @pytest.mark.asyncio
-async def test_a_bridge_owned_turn_keeps_cancel_then_teardown(tmp_path, monkeypatch) -> None:
+async def test_a_bridge_owned_turn_keeps_cancel_then_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mgr, session, client, order, prompts = _hosted_turn(tmp_path, monkeypatch, settles=False)
     client.session_host_client = None
     await _started(prompts)
@@ -174,6 +185,7 @@ async def test_a_bridge_owned_turn_keeps_cancel_then_teardown(tmp_path, monkeypa
     await mgr.stop_session("s1")
 
     assert order == ["cancel"]
-    assert session._prompt_task.cancelled()
+    task = session._prompt_task
+    assert task is not None and task.cancelled()
     assert session.status is SessionStatus.STOPPED
     mgr._db.close()
