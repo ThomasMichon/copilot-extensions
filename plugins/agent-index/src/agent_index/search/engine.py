@@ -65,8 +65,8 @@ class SearchEngine:
         if hasattr(self._store, "fts_available"):
             if self._store.fts_available:
                 return True
-            content = getattr(self._store, "_content", None)
-            probe = getattr(content, "probe_existing_fts", None)
+            legacy_content = getattr(self._store, "_content", None)
+            probe = getattr(legacy_content, "probe_existing_fts", None)
             return bool(probe()) if callable(probe) else False
         # Compatibility with lightweight/legacy stores used by focused callers:
         # if a store exposes FTS retrieval but no availability property, it is
