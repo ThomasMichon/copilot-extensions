@@ -155,12 +155,11 @@ class SearchEngine:
                 raise EngineUnavailableError(
                     "No vector engines available for strict vector search"
                 )
-            candidate_limit = max(limit * 5, 50)
             result_lists = [
                 self._store.search(
                     model_id,
                     vector,
-                    limit=candidate_limit,
+                    limit=limit,
                     source=source,
                     language=language,
                     file_path_glob=file_path_glob,
@@ -183,6 +182,8 @@ class SearchEngine:
             )
 
         fts_available = self._fts_available()
+        degraded: bool = False
+        degradation_reason: str | None = None
 
         if not vectors:
             if fts_available and (unavailable or not target_models):
@@ -256,7 +257,7 @@ class SearchEngine:
                     hits = self._store.search(
                         model_id,
                         vector,
-                        limit=candidate_limit,
+                        limit=limit,
                         source=source,
                         language=language,
                         file_path_glob=file_path_glob,
@@ -269,10 +270,16 @@ class SearchEngine:
                     actual_mode = "vector"
                     score_type = "cosine"
             else:
-                hits = self._store.search_all(
-                    vectors,
+                fts_hits = self._store.fts_search(
                     query,
-                    limit=limit,
+                    limit=self._fts_candidate_limit(
+                        limit,
+                        source=source,
+                        repo=repo,
+                        labels=labels,
+                        camera=camera,
+                        voice=voice,
+                    ),
                     source=source,
                     language=language,
                     file_path_glob=file_path_glob,
@@ -281,19 +288,62 @@ class SearchEngine:
                     camera=camera,
                     voice=voice,
                 )
-                actual_mode = "hybrid"
-                score_type = "rrf_normalized"
-            degraded = bool(unavailable)
-            degradation_reason = (
-                "partial_engine_failure" if unavailable else None
-            )
+                if fts_hits:
+                    hits = self._store.search_all(
+                        vectors,
+                        query,
+                        limit=limit,
+                        source=source,
+                        language=language,
+                        file_path_glob=file_path_glob,
+                        repo=repo,
+                        labels=labels,
+                        camera=camera,
+                        voice=voice,
+                        fts_hits=[
+                            (hit.chunk_id, hit.score)
+                            for hit in fts_hits
+                        ],
+                    )
+                    actual_mode = "hybrid"
+                    score_type = "rrf_normalized"
+                else:
+                    result_lists = [
+                        self._store.search(
+                            model_id,
+                            vector,
+                            limit=limit,
+                            source=source,
+                            language=language,
+                            file_path_glob=file_path_glob,
+                            repo=repo,
+                            labels=labels,
+                            camera=camera,
+                            voice=voice,
+                        )
+                        for model_id, vector in vectors.items()
+                    ]
+                    hits = self._merge_vector_results(result_lists, limit)
+                    actual_mode = "multi_vector"
+                    score_type = "cosine"
+                    degraded = True
+                    degradation_reason = "fts_no_matches"
+            if actual_mode == "hybrid":
+                degraded = bool(unavailable)
+                degradation_reason = (
+                    "partial_engine_failure" if unavailable else None
+                )
+            elif actual_mode == "vector":
+                degraded = bool(unavailable)
+                degradation_reason = (
+                    "partial_engine_failure" if unavailable else None
+                )
         else:
-            candidate_limit = max(limit * 5, 50)
             result_lists = [
                 self._store.search(
                     model_id,
                     vector,
-                    limit=candidate_limit,
+                    limit=limit,
                     source=source,
                     language=language,
                     file_path_glob=file_path_glob,
