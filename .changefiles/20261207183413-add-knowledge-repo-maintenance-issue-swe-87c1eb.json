@@ -1,0 +1,9 @@
+{
+  "comment": "Add knowledge-repo maintenance-issue sweep for current machine and fleet to maintain-agent-infrastructure",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}
