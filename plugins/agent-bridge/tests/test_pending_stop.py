@@ -298,6 +298,37 @@ async def test_hanging_owed_stops_cost_one_pass_budget_and_are_never_doubled(
 
 
 @pytest.mark.asyncio
+async def test_a_pass_cancelled_while_it_waits_leaves_its_reaches_accounted_for(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import owned_passes
+
+    sids = await _owe_stops(restarted, 2)
+    gate, reached = asyncio.Event(), []
+
+    async def hang(sid: str, **_kw: Any) -> None:
+        reached.append(sid)
+        await gate.wait()
+
+    monkeypatch.setattr(restarted.mgr, "stop_session", hang)
+    # The startup or heartbeat pass is itself cancelled inside its budget wait.
+    pass_task = asyncio.create_task(retry_pending_stops(restarted.mgr, budget=3_600))
+    while sorted(reached) != sids:
+        await asyncio.sleep(0)
+    pass_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pass_task
+
+    # Its reaches keep running, and the daemon still counts them as work in flight.
+    reaches = {t for t in restarted.mgr._remote_reap_tasks if not t.done()}
+    assert len(reaches) == len(sids)
+    assert all(owned_passes.running(restarted.mgr, "pending_stop", sid) for sid in sids)
+    gate.set()
+    await asyncio.gather(*reaches)
+    assert not restarted.mgr._remote_reap_tasks
+
+
+@pytest.mark.asyncio
 async def test_hanging_owed_stops_never_hold_up_the_heartbeat_or_queued_delivery(
     restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

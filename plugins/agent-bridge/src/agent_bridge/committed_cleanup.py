@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import NoReturn
 
 log = logging.getLogger(__name__)
 
@@ -85,3 +86,32 @@ async def finish_committed(
         kill_once()
     if interrupted:
         raise asyncio.CancelledError
+
+
+async def run_owned(cleanup: Callable[[], Awaitable[object]], what: str) -> bool:
+    """Run the ``cleanup`` a launch's only holder owes to its end; whether it was cancelled.
+
+    Nothing else holds the launch, so a cancellation never abandons the
+    cleanup midway: it is held until the cleanup ends (each of its steps
+    bounds itself) and reported for the caller to re-raise. A failure is
+    logged.
+    """
+    task = asyncio.ensure_future(cleanup())
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            interrupted = True
+    if not task.cancelled() and task.exception() is not None:
+        log.warning("%s failed: %s", what, task.exception())
+    return interrupted
+
+
+async def finish_owned(cleanup: Callable[[], Awaitable[object]], what: str) -> NoReturn:
+    """Run the ``cleanup`` a cancelled caller owes to its end (:func:`run_owned`), then re-raise.
+
+    For a launch whose caller was cancelled before it could hand the launch on.
+    """
+    await run_owned(cleanup, what)
+    raise asyncio.CancelledError

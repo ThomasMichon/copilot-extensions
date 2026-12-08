@@ -189,3 +189,33 @@ async def test_a_session_without_an_indexed_launch_spawns_without_signalling(
 
     assert spawns.calls == [(None, [])]
     assert world.signals == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["launch policy", "receiving workspace"])
+async def test_a_relaunch_refused_before_its_spawn_leaves_the_hosted_launch_in_place(
+    session_manager: Any, world: _World, spawns: _Spawns, monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+) -> None:
+    from agent_bridge.acquisition_contract import AcquisitionRefused
+    from agent_bridge.venue_launch_policy import LaunchRefusedError
+
+    refused: Exception = (
+        LaunchRefusedError("cs-1", "outside the launch window") if refusal == "launch policy"
+        else AcquisitionRefused("allocation_conflict", "owner is unavailable")
+    )
+    path = (
+        "agent_bridge.venue_launch_policy.gate_raw_codespace_spawn" if refusal == "launch policy"
+        else "agent_bridge.session_resume.prepare_owned_workspace"
+    )
+    monkeypatch.setattr(path, AsyncMock(side_effect=refused))
+    session = _hosted_command(session_manager, status=SessionStatus.IDLE)
+    session.client = MagicMock(shutdown=AsyncMock())
+
+    with pytest.raises(type(refused)):
+        await session_manager.resync_session("s1")
+
+    # Refused before anything was retired: the launch stays live and indexed.
+    assert spawns.calls == [] and world.signals == [] and world.kills == []
+    stored = _stored(session_manager)
+    assert stored is not None and stored.nonce == "launch-1" and not is_retiring(stored)

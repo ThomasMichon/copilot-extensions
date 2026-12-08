@@ -7,7 +7,7 @@ import contextlib
 import functools
 import os
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 if TYPE_CHECKING:
     from .session_manager import SessionManager
@@ -66,6 +66,75 @@ class _SessionHostLaunchCustodyMixin:
             f"Session Host registration for {session_id}",
         )
 
+    async def _register_unowned_host_launch(
+        self, spawner: Any, spawned: Any, sock: Any, streams: Any, session_id: str,
+        extra: dict[str, Any], result: dict[str, Any] | None,
+    ) -> Any:
+        """:meth:`_register_host_launch_off_loop` for a launch no owner holds but its caller.
+
+        The caller receives the launch only once this returns. A cancellation
+        held through the index transaction means it never will, so the launch
+        is reaped first -- through the record if one committed (a stop left
+        unconfirmed keeps it as a ``retiring`` obligation), otherwise like a
+        failed start -- and only then is the cancellation re-raised. A failed
+        registration indexes nothing that could reap the Host later, so it is
+        rolled back like a failed start before the failure is raised.
+        """
+        from .committed_cleanup import run_owned
+        from .session_host_launch_fence import off_loop_outcome
+
+        self = cast("SessionManager", self)
+        work, interrupted = await off_loop_outcome(
+            functools.partial(self._register_host_launch, spawned, session_id, extra),
+        )
+        failed = work.cancelled() or work.exception() is not None
+        if not interrupted and not failed:
+            return work.result()
+        record = None if failed else work.result()
+        if not interrupted:
+            async def rollback() -> None:
+                await self._rollback_failed_host_launch(
+                    spawner, spawned, sock, streams, session_id, result,
+                )
+
+            if await run_owned(rollback, f"Unregistered Session Host rollback for {session_id}"):
+                raise asyncio.CancelledError
+            return work.result()
+        await self._abandon_unowned_launch(
+            record, spawner, spawned, sock, streams, session_id, result,
+        )
+
+    async def _abandon_unowned_launch(
+        self, record: Any, spawner: Any, spawned: Any, sock: Any, streams: Any,
+        session_id: str, result: dict[str, Any] | None,
+    ) -> NoReturn:
+        """Reap a launch whose only holder, its caller, was cancelled; then re-raise.
+
+        Through its committed ``record`` (a stop left unconfirmed keeps it as a
+        ``retiring`` obligation), or like a failed start when none committed.
+        Run to its end through a further cancellation (:func:`finish_owned`).
+        """
+        from .committed_cleanup import finish_owned
+
+        self = cast("SessionManager", self)
+
+        async def abandon() -> None:
+            if record is None:
+                await self._rollback_failed_host_launch(
+                    spawner, spawned, sock, streams, session_id, result,
+                )
+                return
+            try:
+                await self._reap_launch(record, "session start cancelled")
+            finally:
+                for close in (streams.aclose, sock.close, spawned.aclose):
+                    with contextlib.suppress(Exception):
+                        await close()
+                self._forwards.pop(session_id, None)
+                self._relays.pop(session_id, None)
+
+        await finish_owned(abandon, f"Cancelled Session Host start for {session_id}")
+
     async def _rollback_failed_host_launch(
         self,
         spawner: Any,
@@ -106,6 +175,9 @@ class _SessionHostLaunchCustodyMixin:
 
         remote = getattr(spawned, "boundary", "local") != "local"
         confirmed = bool(reaped and reaped.get("reaped")) if hosted else not remote
+        if not hosted and not remote:
+            confirmed, cut = await _reap_unindexed_local_launch(spawned)
+            interrupted = interrupted or cut
         if remote:
             abort = getattr(spawner, "abort_spawned", None)
             if callable(abort):
@@ -128,3 +200,28 @@ class _SessionHostLaunchCustodyMixin:
         if interrupted:
             raise asyncio.CancelledError
         return confirmed
+
+
+async def _reap_unindexed_local_launch(spawned: Any) -> tuple[bool, bool]:
+    """Kill a never-indexed local launch's pinned child, then Host; (gone, cancelled).
+
+    A ``TERMINATE`` over the socket reaps only the child: a Host outlives it
+    and the closed front, and nothing indexed will ever reap it. Each process
+    is signalled only by its creation pin (:func:`_kill_pinned`); a launch
+    with no pins is left to that ``TERMINATE``, as before. The kill holds a
+    cancellation until it returns, so the caller can finish and re-raise it.
+    """
+    from .session_host.pinned_host import pinned_identities
+    from .session_host_launch_fence import _kill_pinned, off_loop_outcome
+
+    host_start, child_start, _ = pinned_identities(spawned)
+    pins: list[tuple[int, str | None]] = [
+        (int(pid), str(token))
+        for pid, token in ((spawned.child_pid, child_start), (spawned.host_pid, host_start))
+        if pid and token is not None
+    ]
+    if not pins:
+        return True, False
+    work, interrupted = await off_loop_outcome(functools.partial(_kill_pinned, pins))
+    gone = not work.cancelled() and work.exception() is None and bool(work.result())
+    return gone, interrupted

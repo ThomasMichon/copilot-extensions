@@ -116,7 +116,7 @@ from .session_manager import RemoteHostRecoveryPendingError, log
 if TYPE_CHECKING:
     from .session_manager import SessionManager
 
-__all__ = ["LaunchFencePendingError", "is_retiring", "run_off_loop"]
+__all__ = ["LaunchFencePendingError", "is_retiring", "off_loop_outcome", "run_off_loop"]
 
 Apply = Callable[[], object]
 _T = TypeVar("_T")
@@ -140,6 +140,16 @@ async def _await_worker(fn: Callable[[], _T]) -> tuple[asyncio.Future[_T], bool]
         except asyncio.CancelledError:
             interrupted = True
     return work, interrupted
+
+
+async def off_loop_outcome(fn: Callable[[], _T]) -> tuple[asyncio.Future[_T], bool]:
+    """``fn()`` in a worker thread: its finished future and whether a cancellation was held.
+
+    For a caller that must settle the outcome -- say, reap what a committed
+    registration describes -- before it re-raises; :func:`run_off_loop`
+    discards it.
+    """
+    return await _await_worker(fn)
 
 
 async def run_off_loop(fn: Callable[[], _T], what: str) -> _T:
@@ -738,8 +748,15 @@ class _SessionHostLaunchFenceMixin:
         if not await self._finish_remote_retirement(rec):
             raise LaunchFencePendingError(rec.session_id, "exit")
 
-    async def _retire_before_owned_spawn(self, session: Any) -> None:
+    async def _retire_before_owned_spawn(self, session: Any, spawn_target: Any = None) -> None:
         """Retire ``session``'s still-indexed launch before a bridge-owned relaunch.
+
+        ``spawn_target`` (default ``session.target``) is what ``core.spawn``
+        will launch. Callers decide hosting under the lifecycle lock first; the
+        CodeSpace launch policy :func:`~.transport.spawn` also asks is asked
+        here before anything is retired, so a refused relaunch leaves the
+        launch in place. A spawn failing after the retirement is a failed
+        relaunch, not a refusal: nothing may spawn beside the old Host.
 
         A resume, recreate or resync that falls back to a bridge-owned child
         (``core.spawn``) runs only once no Session Host launch for the session
@@ -762,6 +779,9 @@ class _SessionHostLaunchFenceMixin:
         rec = await self._admit_relaunch(session)
         if rec is None:
             return
+        from .venue_launch_policy import gate_raw_codespace_spawn
+
+        await gate_raw_codespace_spawn(spawn_target or session.target)
         reason = "replaced by a bridge-owned relaunch"
         if getattr(rec, "boundary", "local") == "local":
             await self._reap_launch(rec, reason)

@@ -90,28 +90,60 @@ async def test_a_contended_index_never_stalls_the_event_loop(
         assert durable is not None and durable.nonce == "registered"
 
 
+class _Unowned:
+    """A launch only its starting caller holds: its front, and what reaped it."""
+
+    def __init__(self) -> None:
+        self.closed: list[str] = []
+        self.reaped: list[str] = []
+        self.spawned = _spawned()
+        self.spawned.aclose = self._closer("spawned")
+        self.sock = SimpleNamespace(close=self._closer("sock"))
+        self.streams = SimpleNamespace(aclose=self._closer("streams"))
+
+    def _closer(self, name: str) -> Callable[[], Awaitable[None]]:
+        async def close() -> None:
+            self.closed.append(name)
+
+        return close
+
+    async def reap(self, rec: HostRecord, reason: str) -> dict[str, Any]:
+        # The pins name this test process: record the reap, signal nothing.
+        self.reaped.append(rec.nonce)
+        return {"reaped": True}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["fenced commit", "registration"])
+@pytest.mark.parametrize("operation", [*_OPERATIONS, "unowned registration"])
 async def test_a_cancelled_transaction_commits_and_settles_before_the_cancellation(
     manager: SessionManager, contended_host_index: Any, operation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert manager._host_index is not None
     rec = _record()
     manager._host_index.register(rec)
     applied: list[bool] = []
+    unowned = _Unowned()
+    monkeypatch.setattr(manager, "_reap_launch", unowned.reap)
 
     async with contended_host_index(manager._host_index) as held:
+        pending: Awaitable[Any]
         if operation == "fenced commit":
             pending = manager._fence_launch_off_loop(
                 "s1", rec, replacement=_manual(rec), apply=lambda: applied.append(held.released),
             )
+        elif operation == "unowned registration":
+            pending = manager._register_unowned_host_launch(
+                None, unowned.spawned, unowned.sock, unowned.streams, "s1", {}, None,
+            )
         else:
-            pending = manager._register_host_launch_off_loop(_spawned(), "s1")
+            pending = _OPERATIONS[operation](manager, rec)
         task = asyncio.ensure_future(pending)
         await asyncio.sleep(0.03)  # the transaction is waiting for the lock
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=10)
+        # Held until the transaction finished, never abandoned mid-commit.
         assert held.released
 
     durable = _durable(manager)
@@ -119,9 +151,18 @@ async def test_a_cancelled_transaction_commits_and_settles_before_the_cancellati
         # ``apply`` ran once, after the commit and before the cancellation.
         assert applied == [True]
         assert durable is not None and durable.extra.get("manual_permissions") is True
-    else:
-        # A spawned Host is never left running unindexed.
+    elif operation == "retirement":
+        assert durable is None
+    elif operation == "strict read":
+        assert durable is not None and launch_identity(durable) == launch_identity(rec)
+    elif operation == "registration":
+        # An owner holds the launch: it is indexed, never left running unindexed.
         assert durable is not None and durable.nonce == "registered"
+    else:
+        # No caller will ever hold it: reaped through its committed record and
+        # its front closed before the cancellation was re-raised.
+        assert unowned.reaped == ["registered"]
+        assert sorted(unowned.closed) == ["sock", "spawned", "streams"]
 
 
 @pytest.mark.asyncio

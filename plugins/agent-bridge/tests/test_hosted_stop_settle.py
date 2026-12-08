@@ -933,6 +933,37 @@ async def test_a_stop_landing_before_a_prompts_resume_keeps_the_session_stopped(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["refused interrupt", "turn cancel"])
+async def test_a_teardown_that_stops_nothing_leaves_a_raced_prompts_session_resumable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool,
+) -> None:
+    from agent_bridge.turn_admission import teardown_fence
+
+    mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
+    _host_exited(mgr, monkeypatch, client)
+    ran = _record_prompts(mgr, monkeypatch)
+    entered, release, relaunched = _resume_waits_for_a_stop(mgr, monkeypatch)
+    admission = asyncio.ensure_future(mgr.submit_or_queue_prompt("s1", "follow-up"))
+    await entered.wait()
+    if cancel:  # an ACP cancel commits its fence on entry but stops nothing
+        with teardown_fence(session):
+            pass
+    else:  # the exited Host runs no turn: the interrupt's fence never commits
+        await mgr.interrupt_turn("s1")
+    release.set()
+
+    assert (await admission)["queued"] is True
+    # The refused resume undid its in-memory STOPPED mark; nothing was stopped.
+    assert relaunched == [] and ran == [] and session.status is SessionStatus.IDLE
+    resumed = _fenced_recovery(mgr, session, monkeypatch)
+    await mgr.refresh_host_reapable()  # the deferred kick recovers and delivers it
+    assert resumed == ["s1"] and session._prompt_task is not None
+    await session._prompt_task
+    assert ran == ["follow-up"] and mgr._db.count_pending_prompts("s1") == 0
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
 async def test_a_resume_pin_binds_only_the_task_that_set_it() -> None:
     from agent_bridge import turn_admission
 
@@ -1042,6 +1073,102 @@ async def test_a_dropped_turn_does_not_close_the_next_turns_gate(
     await session._prompt_task
 
     assert host.order.count("prompt") == 1 and session.status is SessionStatus.IDLE
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_resync_leaves_an_admitted_prompt_sendable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import hosting_policy
+    from agent_bridge import turn_admission as gates
+
+    mgr, session, _client, host = await _real_send(tmp_path, monkeypatch)
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
+    await mgr.submit_prompt("s1", "follow-up")  # committed; its prompt is not sent yet
+    task = session._prompt_task
+    assert task is not None and "prompt" not in host.order
+    epoch = gates.admission_epoch(session)
+
+    with pytest.raises(ValueError, match="running a live turn"):
+        await mgr.resync_session("s1")
+
+    # The refusal fenced nothing: the turn's own prompt still goes out.
+    assert gates.admission_epoch(session) == epoch and not gates.teardown_active(session)
+    while "prompt" not in host.order:
+        await asyncio.sleep(0)
+    assert not task.done() and session.status is SessionStatus.RUNNING
+    await mgr.interrupt_turn("s1")
+    mgr._db.close()
+
+
+async def _admitted(mgr: SessionManager, session: Session, host: _Host) -> asyncio.Task[Any]:
+    await mgr.submit_prompt("s1", "follow-up")  # committed; its prompt is not sent yet
+    task = session._prompt_task
+    assert task is not None and "prompt" not in host.order
+    return task
+
+
+async def _sent(host: _Host) -> None:
+    while "prompt" not in host.order:
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["discharged stop retry", "busy end", "pending end"])
+async def test_a_teardown_refused_after_its_fence_leaves_an_admitted_prompt_sendable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str,
+) -> None:
+    from agent_bridge import turn_admission as gates
+
+    mgr, session, _client, host = await _real_send(tmp_path, monkeypatch)
+    task = await _admitted(mgr, session, host)
+
+    if refusal == "discharged stop retry":
+        # A pending stop's retry whose debt a resume already discharged.
+        await mgr.stop_session("s1", force=True, _pending_retry=True)
+    elif refusal == "busy end":
+        with monkeypatch.context() as busy:
+            busy.setattr(Session, "has_active_background_tasks", property(lambda _s: True))
+            with pytest.raises(sm.SessionBusyError):
+                await mgr.end_session("s1")
+    else:
+        # Refused inside both the end's and its owned teardown's fences.
+        assert mgr._host_index is not None and mgr._host_index.remove("s1")
+        mgr._remote_recovery_inconclusive.add("s1")
+        monkeypatch.setattr(mgr, "_recover_remote_host_records", AsyncMock(side_effect=OSError))
+        with pytest.raises(sm.RemoteHostRecoveryPendingError):
+            await mgr.end_session("s1")
+
+    # The refusal committed nothing: the turn's own prompt still goes out.
+    assert not gates.teardown_active(session)
+    await _sent(host)
+    assert not task.done() and session.status is SessionStatus.RUNNING
+    assert "cancel" not in host.order
+    await mgr.interrupt_turn("s1")
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_waiting_on_the_lifecycle_lock_cancels_after_a_prompt_sent_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import turn_admission as gates
+
+    mgr, session, _client, host = await _real_send(tmp_path, monkeypatch)
+    await session._lifecycle_lock.acquire()  # another lifecycle operation is running
+    await _admitted(mgr, session, host)
+    stop = asyncio.create_task(mgr.stop_session("s1"))
+
+    await _sent(host)  # the undecided stop refuses admission but drops nothing
+    assert not stop.done() and gates.teardown_active(session)
+    session._lifecycle_lock.release()
+    await stop
+
+    # Once committed, the stop's cancel follows the prompt that went out.
+    sent = [step for step in host.order if not step.startswith("status:")]
+    assert sent == ["prompt", "cancel", "detach:True"]
+    assert session.status is SessionStatus.STOPPED
     mgr._db.close()
 
 

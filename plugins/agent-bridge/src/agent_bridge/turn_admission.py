@@ -17,9 +17,15 @@ so it never relaunches a session that a stop ended while the resume waited.
 
 A committed turn's prompt task still has awaits before its prompt reaches the
 agent. Its :class:`SendGate` is checked with no await before the prompt is
-enqueued (:func:`check_send_boundary`): a stop that advanced the epoch, or an
-interrupt that closed the gate (:func:`drop_unsent_turn`), before that point
-drops the prompt unsent, so the cancel that follows never precedes it.
+enqueued (:func:`check_send_boundary`): a teardown that committed to its
+effects, or an interrupt that closed the gate (:func:`drop_unsent_turn`),
+before that point drops the prompt unsent, so the cancel that follows never
+precedes it. Refusing admission and dropping an admitted prompt are separate
+steps: a fence refuses admission from entry, but a teardown that can still
+refuse after entering (an exact stop, an end) enters with ``defer_send`` and
+drops unsent prompts only at :meth:`teardown_fence.commit`, immediately
+before its first cancel or detach. A teardown that refuses instead leaves an
+admitted prompt sendable, so a refusal changes nothing it did not decide.
 """
 
 from __future__ import annotations
@@ -51,14 +57,16 @@ class SendGate:
 
     def __init__(self, session: Any, epoch: int) -> None:
         self.session = session
-        self.epoch = epoch
-        self.closed = False
+        self.epoch = send_epoch(session)
+        # Created with no await after admission's last check; a teardown
+        # entered since ``epoch`` was captured drops the prompt regardless.
+        self.closed = admission_epoch(session) != epoch
         self.spent = False
 
     def check(self) -> None:
         """Spend the gate on the turn's prompt: pass it, or raise :class:`PromptSendDropped`."""
         self.spent = True
-        if self.closed or admission_epoch(self.session) != self.epoch:
+        if self.closed or send_epoch(self.session) != self.epoch:
             self.closed = True
             raise PromptSendDropped(
                 f"Session {self.session.session_id} turn was stopped before its prompt was sent"
@@ -69,17 +77,35 @@ class teardown_fence:
     """Mark a session as being torn down for the duration of the block.
 
     Usable with ``with`` or ``async with``. Entering advances the teardown
-    epoch, so an admission that began earlier fails its next check.
+    epoch, so an admission that began earlier fails its next check. It also
+    drops every committed prompt not yet sent, unless ``defer_send`` is set:
+    a teardown that may still refuse then calls :meth:`commit` at its point
+    of no return instead, so a refusal leaves an admitted prompt sendable.
     """
 
-    def __init__(self, session: Any) -> None:
+    def __init__(self, session: Any, *, defer_send: bool = False) -> None:
         self._session = session
+        self._defer_send = defer_send
+        self._committed = False
 
     def __enter__(self) -> teardown_fence:
         session = self._session
         session._teardown_epoch = getattr(session, "_teardown_epoch", 0) + 1
         session._teardowns = getattr(session, "_teardowns", 0) + 1
+        if not self._defer_send:
+            self.commit()
         return self
+
+    def commit(self) -> None:
+        """Drop the prompts committed but not yet sent (once per fence).
+
+        Called with no await before the teardown's first cancel or detach,
+        so no prompt it drops can reach the agent after that effect.
+        """
+        if not self._committed:
+            self._committed = True
+            session = self._session
+            session._send_epoch = send_epoch(session) + 1
 
     def __exit__(self, *exc: object) -> None:
         self._session._teardowns -= 1
@@ -94,6 +120,11 @@ class teardown_fence:
 def admission_epoch(session: Any) -> int:
     """The teardown epoch an admission captures on entry."""
     return int(getattr(session, "_teardown_epoch", 0))
+
+
+def send_epoch(session: Any) -> int:
+    """The epoch a committed teardown advances to drop unsent prompts."""
+    return int(getattr(session, "_send_epoch", 0))
 
 
 def teardown_active(session: Any) -> bool:
@@ -155,10 +186,11 @@ def take_deferred_kick(session: Any) -> bool:
 
 @contextlib.contextmanager
 def send_gate(session: Any, epoch: int) -> Iterator[SendGate]:
-    """Give the prompt task created in the block a gate bound to ``epoch``.
+    """Give the prompt task created in the block a gate for the turn admitted at ``epoch``.
 
     The task copies the context, so its send checks this turn's gate; the
-    session keeps it for :func:`drop_unsent_turn`.
+    session keeps it for :func:`drop_unsent_turn`. The gate fails once a
+    teardown commits (:meth:`teardown_fence.commit`) after it was created.
     """
     gate = SendGate(session, epoch)
     session._send_gate = gate

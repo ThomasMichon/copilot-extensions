@@ -192,7 +192,7 @@ class _SessionPromptMixin:
                     ),
                 )
                 # Mark as STOPPED so resume_session accepts it
-                session.status = SessionStatus.STOPPED
+                prior, session.status = (session.status, session.client), SessionStatus.STOPPED
                 # A `send`/prompt must land a working session, so opt into the
                 # end+create last resort: if the stop->resume ladder is exhausted,
                 # recreate a fresh ACP session in place rather than failing the send
@@ -203,6 +203,14 @@ class _SessionPromptMixin:
                             session_id, drain=False,
                             allow_recreate=session.target.type != "remote-acp",
                         )
+                    except TeardownRacedError:
+                        # Refused before it acted: the mark was never persisted,
+                        # so undo it unless a stop since made STOPPED durable.
+                        row = self._db.get_session(session_id) or {"status": "stopped"}
+                        if (session.status is SessionStatus.STOPPED and session.client is prior[1]
+                                and row["status"] != SessionStatus.STOPPED.value):
+                            session.status = prior[0]
+                        raise
                     except ValueError:
                         # A concurrent resume attached it first: take that client.
                         attached = self._client_running(session)

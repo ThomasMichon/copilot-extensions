@@ -163,7 +163,8 @@ async def _owned_spawn(
         return rec
 
     monkeypatch.setattr(manager, "_admit_relaunch", admitted)
-    await manager._retire_before_owned_spawn(SimpleNamespace(session_id="s1"))
+    target = SpawnTarget(type="command", spawn_command=["provider", "--stdio"])
+    await manager._retire_before_owned_spawn(SimpleNamespace(session_id="s1", target=target))
 
 
 @pytest.mark.asyncio

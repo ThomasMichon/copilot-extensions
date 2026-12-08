@@ -376,6 +376,15 @@ class _SessionHostConnectionMixin(
                         ))
                         timing.add("session_new_total", time.monotonic() - step_started)
                     log.info("ACP launch timing: result=ok %s", timing.summary())
+                except asyncio.CancelledError:
+                    if hosted_launch is None and acquisition_launch is None and (
+                        recovery_operation is None
+                    ):  # No owner holds this launch but its cancelled caller.
+                        await self._abandon_unowned_launch(
+                            None, spawner, spawned, sock, streams, session_id,
+                            parity_fault_result,
+                        )
+                    raise
                 except (TimeoutError, asyncio.TimeoutError) as exc:
                     # Leave a queryable marker so a stalled session-host resume/launch
                     # is not a silent [starting]->[stopped] (#1468). A hosted
@@ -480,16 +489,22 @@ class _SessionHostConnectionMixin(
         elif recovery_operation is not None:
             record = recovery_operation.host_record
         else:
-            record = await self._register_host_launch_off_loop(
-                spawned, session_id,
-                {
-                    **({
-                        **spawn_identity, "hosted_transport": hosted_launch.boundary,
-                        **({"stderr_log": stderr_log} if stderr_log else {}),
-                    } if hosted_launch is not None else {}),
-                    # A later reattach (a restart has no callback) keeps this posture.
-                    **({"manual_permissions": True} if manual_permissions else {}),
-                },
+            extra: dict[str, Any] = {
+                **({
+                    **spawn_identity, "hosted_transport": hosted_launch.boundary,
+                    **({"stderr_log": stderr_log} if stderr_log else {}),
+                } if hosted_launch is not None else {}),
+                # A later reattach (a restart has no callback) keeps this posture.
+                **({"manual_permissions": True} if manual_permissions else {}),
+            }
+            # A hosted launch's custody reaps it on cancellation; any other has
+            # no holder but this caller, which a cancellation here never reaches.
+            record = await (
+                self._register_host_launch_off_loop(spawned, session_id, extra)
+                if hosted_launch is not None
+                else self._register_unowned_host_launch(
+                    spawner, spawned, sock, streams, session_id, extra, parity_fault_result,
+                )
             )
         if hosted_launch is not None:
             # A transport child is not a local copilot: no local privileged
@@ -506,9 +521,15 @@ class _SessionHostConnectionMixin(
         # effort: never breaks a launch.
         if getattr(spawned, "boundary", "local") == "local":
             from . import bridge_lock
-            with contextlib.suppress(Exception):
-                await bridge_lock.write(
-                    session_id, target.worktree_id, spawned.child_pid)
+            try:
+                with contextlib.suppress(Exception):
+                    await bridge_lock.write(session_id, target.worktree_id, spawned.child_pid)
+            except asyncio.CancelledError:
+                if acquisition_launch is None and recovery_operation is None:
+                    await self._abandon_unowned_launch(
+                        record, spawner, spawned, sock, streams, session_id, parity_fault_result,
+                    )
+                raise
         return client, acp_sid
 
     async def _ensure_forward(

@@ -5,8 +5,10 @@ stop, a queue recovery) runs each reach as an owned task and waits for them
 together under ONE pass budget, so hanging Hosts cost a pass its budget once,
 not a timeout each. A reach still running at the budget keeps running -- at
 most one per session and family -- and later passes skip that session until
-it ends. A reach that outlives its pass counts as remote work in flight
-(``_remote_reap_tasks``); shutdown cancels what is left (:func:`cancel_all`).
+it ends. Each reach counts as remote work in flight (``_remote_reap_tasks``)
+from the moment it is created, before the pass first awaits, so a pass that
+is itself cancelled while it waits never leaves a reach unaccounted for;
+shutdown cancels what is left (:func:`cancel_all`).
 """
 
 from __future__ import annotations
@@ -67,14 +69,15 @@ async def run_pass(
         task.set_name(f"{family}:{key}")
         tasks[key] = started[key] = task
         task.add_done_callback(functools.partial(_forget, manager, family, key))
+        # Owned before this pass's first await: cancelling the pass while it
+        # waits leaves the reach running, and accounted for, not orphaned.
+        manager._remote_reap_tasks.add(task)
+        task.add_done_callback(manager._remote_reap_tasks.discard)
     if started and budget > 0:
         await asyncio.wait(started.values(), timeout=budget)
     outcomes: dict[str, Any] = {}
     for key, task in started.items():
-        if not task.done():
-            manager._remote_reap_tasks.add(task)
-            task.add_done_callback(manager._remote_reap_tasks.discard)
-        elif not task.cancelled():
+        if task.done() and not task.cancelled():
             exc = task.exception()
             outcomes[key] = exc if exc is not None else task.result()
     return outcomes

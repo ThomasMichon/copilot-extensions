@@ -76,8 +76,8 @@ class _SessionLifecycleMixin:
                     raise SessionBusyError(session.session_id, session.active_background_tasks)
 
         require_exact_client()
-        # The caller's teardown fence already advanced the admission epoch, so
-        # a prompt not yet sent is never sent after this. A recoverable
+        # The caller's teardown fence already committed, so a prompt not yet
+        # sent is never sent after this. A recoverable
         # frontend detach must retain even an idle Host. An explicit stop
         # first cancels a hosted turn through the still-attached relay and
         # lets it settle, then detaches with the settled state.
@@ -200,11 +200,11 @@ class _SessionLifecycleMixin:
                 )
             if not is_adopted(session.client):
                 return session
-            with teardown_fence(session):
+            with teardown_fence(session, defer_send=True) as fence:
                 if not await self._hosted_turn_live(session) or (client := session.client) is None:
                     return session
                 self._clear_pending_queue(session, reason="interrupted")
-                drop_unsent_turn(session)
+                fence.commit()
                 with contextlib.suppress(Exception):
                     await client.cancel_prompt(force=True)
             await self._await_adopted_settle(session, client)
@@ -298,8 +298,8 @@ class _SessionLifecycleMixin:
         session reads STOPPED, since a Host keeps its child across a detach.
         The cancel is written before the DETACH, so the child receives it. It
         is always sent (it is idempotent): no local state decides there is
-        nothing to cancel. A prompt not yet sent is dropped instead (the stop
-        already advanced the admission epoch). A turn adopted across a bridge
+        nothing to cancel. A prompt not yet sent is dropped instead (the stop's
+        fence committed before this). A turn adopted across a bridge
         restart has no local task, so its settle is confirmed from the Host's
         own turn state instead.
         """
@@ -481,7 +481,8 @@ class _SessionLifecycleMixin:
                     await before_deadline(locks.enter_async_context(session._turn_start_lock))
                 # Fenced before the lifecycle wait: an admission holding only
                 # the turn-start lock re-checks after each await and refuses.
-                locks.enter_context(teardown_fence(session))
+                # An admitted prompt is dropped only once the stop commits.
+                fence = locks.enter_context(teardown_fence(session, defer_send=True))
                 await before_deadline(locks.enter_async_context(session._lifecycle_lock))
             except (TimeoutError, asyncio.TimeoutError) as exc:
                 if exact:
@@ -511,6 +512,8 @@ class _SessionLifecycleMixin:
                 )
             if _pending_retry and not pending_stop.still_due(session, rec):
                 return  # a resume or retirement discharged it meanwhile
+            # No refusal remains: drop unsent prompts before the first cancel.
+            fence.commit()
             if (
                 cancel_turn and not allow_background_recovery and not exact and not reap_host
                 and rec is not None and not pending_stop.attached(session)
@@ -663,7 +666,8 @@ class _SessionLifecycleMixin:
             return
         # The session launch lock is held for the whole end and taken before
         # CodeSpace ownership or the executor (the documented lock order).
-        async with teardown_fence(session), end_lock_scope(session):
+        # Unsent prompts are dropped only where the end commits (below).
+        async with teardown_fence(session, defer_send=True), end_lock_scope(session):
             if self._sessions.get(session_id) is not session:
                 return
             if (
@@ -737,13 +741,18 @@ class _SessionLifecycleMixin:
         # The whole end holds the session's launch lock (reusing an
         # end_session caller's hold), so no launch is indexed for it here
         # during any await below; the retirement commit is its one fence.
-        async with teardown_fence(session), end_lock_scope(session):
+        fence = teardown_fence(session, defer_send=True)
+        async with fence, end_lock_scope(session):
             if self._sessions.get(session_id) is not session:
                 raise KeyError(f"Session {session_id} not found")
-            await self._end_session_launch_locked(session)
+            await self._end_session_launch_locked(session, fence)
 
-    async def _end_session_launch_locked(self, session: Session) -> None:
-        """:meth:`_end_session_owned`'s teardown, under the session launch lock."""
+    async def _end_session_launch_locked(self, session: Session, fence: teardown_fence) -> None:
+        """:meth:`_end_session_owned`'s teardown, under the session launch lock.
+
+        ``fence`` is committed (dropping unsent prompts) only once no refusal
+        remains, immediately before the quiesce's first cancel or detach.
+        """
         self = cast("SessionManager", self)
         session_id = session.session_id
         container = (
@@ -791,6 +800,7 @@ class _SessionLifecycleMixin:
         # retirement commit compares it with durable state, so a launch
         # another bridge indexes meanwhile is never adopted (or reaped) here.
         rec = self._host_index.get(session_id) if self._host_index is not None else None
+        fence.commit()
         await self._quiesce_session(session)
         # Ending a session always retires its credential-relay supervisors,
         # even when no Session Host record remains (e.g. a failed session):

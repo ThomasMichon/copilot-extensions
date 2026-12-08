@@ -4790,6 +4790,97 @@ async def test_end_session_reaps_host(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage",
+    ["registration committed", "registration failed", "acp startup", "registration error"],
+)
+async def test_a_start_cancelled_before_its_caller_holds_the_host_reaps_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path, stage: str,
+) -> None:
+    """A cancelled ``start_session`` never leaves its local Host running.
+
+    Until ``_connect_via_session_host`` returns, nothing but its caller holds the
+    launch, and a cancellation means the caller never receives it. Whether the
+    cancellation lands during ACP startup, or while the index registration
+    (held until it commits) waits for a contended lock, the Host and its child
+    are reaped, the index keeps no live record and the session is FAILED. A
+    registration that fails with no cancellation (``registration error``)
+    indexes nothing that could reap the Host later, so it is reaped too.
+    """
+    from agent_bridge.acp_client import AcpClient
+    from agent_bridge.db import Database
+    from agent_bridge.session_host.local_spawner import LocalSpawner
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.transport import SpawnTarget
+
+    agent_script = tmp_path / "fake_agent.py"
+    agent_script.write_text(_FAKE_AGENT_SRC)
+
+    async def _fake_resolve(
+        target: SpawnTarget, *, tracker: Any = None, session_id: str = "",
+    ) -> tuple[list[str], str, dict[str, str]]:
+        return [sys.executable, str(agent_script)], str(tmp_path), dict(os.environ)
+
+    monkeypatch.setattr("agent_bridge.transport.resolve_local_launch", _fake_resolve)
+    entered, release = threading.Event(), threading.Event()
+    pids: list[int] = []
+    db = Database(tmp_path / "s.db")
+    mgr = SessionManager(db, session_host_state_dir=str(tmp_path / "hosts"))
+    register = mgr._register_host_launch
+
+    def _contended(spawned: Any, session_id: str, extra: Any = None) -> Any:
+        entered.set()
+        release.wait(10)
+        if stage in ("registration failed", "registration error"):
+            raise OSError("index unavailable")
+        return register(spawned, session_id, extra)
+
+    spawn = LocalSpawner.spawn
+
+    async def _recorded_spawn(self: LocalSpawner, *a: Any, **k: Any) -> Any:
+        spawned = await spawn(self, *a, **k)
+        pids.extend((spawned.host_pid, spawned.child_pid))
+        return spawned
+
+    async def _stalled_new_session(self: AcpClient, *_a: Any, **_k: Any) -> str:
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(LocalSpawner, "spawn", _recorded_spawn)
+    if stage == "acp startup":
+        monkeypatch.setattr(AcpClient, "new_session", _stalled_new_session)
+    else:
+        monkeypatch.setattr(mgr, "_register_host_launch", _contended)
+    try:
+        start = asyncio.ensure_future(
+            mgr.start_session(SpawnTarget(type="local", cwd=str(tmp_path))),
+        )
+        assert await asyncio.to_thread(entered.wait, 30)
+        if stage == "registration error":
+            release.set()
+            await asyncio.wait_for(start, timeout=30)  # Recorded on the session.
+        else:
+            start.cancel()
+            await asyncio.sleep(0.05)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(start, timeout=30)
+
+        host_pid, child_pid = pids[0], pids[1]
+        assert await _wait_dead(host_pid), "a cancelled start left its Host running"
+        assert await _wait_dead(child_pid), "a cancelled start left its child running"
+        assert mgr._host_index is not None and mgr._host_index.all() == []
+        (session,) = mgr._sessions.values()
+        assert session.status == SessionStatus.FAILED and session.client is None
+        assert session.session_id not in mgr._forwards and session.session_id not in mgr._relays
+    finally:
+        release.set()
+        _kill_pids(pids)
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_reattach_reaps_orphaned_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted_workspace: Path,
 ) -> None:

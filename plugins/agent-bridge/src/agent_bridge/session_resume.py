@@ -493,8 +493,8 @@ class _SessionResumeMixin:
                     client = host_result[0] if host_result is not None else None
                     if client is None:
                         with phase("process-preparation"):
-                            await self._retire_before_owned_spawn(session)
                             await prepare_owned_workspace(session, self._db)
+                            await self._retire_before_owned_spawn(session)
                             agent_proc = await core.spawn(session.target)
                         client = core.AcpClient(
                             on_event=on_acp_event,
@@ -725,8 +725,8 @@ class _SessionResumeMixin:
                     if host_result is not None:
                         recreate_client, new_acp = host_result
                     else:
-                        await self._retire_before_owned_spawn(session)
                         await prepare_owned_workspace(session, self._db)
+                        await self._retire_before_owned_spawn(session)
                         agent_proc = await core.spawn(session.target)
                         recreate_client = core.AcpClient(
                             on_event=on_acp_event,
@@ -894,108 +894,106 @@ class _SessionResumeMixin:
                 f"Session {session_id} has no ACP session ID -- cannot resync"
             )
 
-        async with session._lifecycle_lock, teardown_fence(session):
+        async with session._lifecycle_lock:
             from .hosting_policy import require_session_hosting
 
             await require_session_hosting(self, session, operation="resync", fence=hosting_fence)
             require_unassociated_session(self, session, operation="resync")
-            core = _core()
-            # A reattached Host's own turn is live too, though no local task owns it.
+            # A reattached Host's own turn is live too, though no local task owns
+            # it. Decided before the fence, with no await between the local check
+            # and it: a refusal leaves an admitted turn's unsent prompt sendable.
             if await self._hosted_turn_live(session) or (
                 session.status == SessionStatus.RUNNING
                 and session._prompt_task is not None and not session._prompt_task.done()
             ):
                 raise ValueError(f"Session {session_id} is running a live turn -- cannot resync")
-            if session.status == SessionStatus.RUNNING:
-                # Wedged RUNNING: no live turn to protect. Cancel any lingering
-                # (already-finished) task handle and heal the stuck state.
-                log.warning(
-                    "Resyncing wedged RUNNING session %s (no live turn)",
-                    session_id,
-                )
-                if session._prompt_task is not None:
+            with teardown_fence(session):
+                if session.status == SessionStatus.RUNNING:
+                    # Wedged RUNNING: no live turn to protect. Cancel any lingering
+                    # (already-finished) task handle and heal the stuck state.
+                    log.warning("Resyncing wedged RUNNING session %s (no live turn)", session_id)
+                    if session._prompt_task is not None:
+                        with contextlib.suppress(Exception):
+                            session._prompt_task.cancel()
+
+                # Tear down any live client so we can reattach cleanly.
+                if session.client:
                     with contextlib.suppress(Exception):
-                        session._prompt_task.cancel()
+                        await session.client.shutdown()
+                    session.client = None
 
-            # Tear down any live client so we can reattach cleanly.
-            if session.client:
-                with contextlib.suppress(Exception):
-                    await session.client.shutdown()
-                session.client = None
-
-            session.status = SessionStatus.STARTING
-            self._db.update_session_status(
-                session_id, SessionStatus.STARTING.value, time.time()
-            )
-
-            captured: list[tuple[str, dict[str, Any]]] = []
-
-            def on_capture(event_type: str, data: dict[str, Any]) -> None:
-                captured.append((event_type, data))
-                if event_type == "usage_update":
-                    self._handle_usage_update(session, data)
-
-            client: AcpClient | None = None
-            try:
-                core = _core()
-                await self._retire_before_owned_spawn(session)
-                await prepare_owned_workspace(session, self._db)
-                from .acp_permission_posture import preapproved_target
-                from .retained_session_recovery import permission_held
-
-                agent_proc = await core.spawn(preapproved_target(
-                    session.target,
-                    manual_permissions=permission_held(self._db, session.target),
-                ))
-                client = core.AcpClient(
-                    on_event=on_capture,
-                    model_override=session.model_override,
-                    effort_override=session.effort_override,
-                    **client_preferences(session.target, self._db, session_id),
-                )
-                await start_client(client, agent_proc.proc, session)
-                # suppress_replay=False -> the replayed history is captured.
-                await client.load_session(
-                    cwd=session.target.cwd or _default_cwd(session.target),
-                    session_id=session.acp_session_id,
-                    mcp_servers=session.mcp_servers,
-                    suppress_replay=False,
-                )
-
-                count = 0
-                if session.event_log:
-                    count = session.event_log.rebuild(captured)
-                    session.event_log.append("session_state_changed", {
-                        "status": SessionStatus.IDLE.value,
-                        "resynced": True,
-                        "acp_session_id": session.acp_session_id,
-                    })
-
-                session.client = client
-                session.status = SessionStatus.IDLE
+                session.status = SessionStatus.STARTING
                 self._db.update_session_status(
-                    session_id, SessionStatus.IDLE.value, time.time(),
-                    pid=session.pid,
+                    session_id, SessionStatus.STARTING.value, time.time()
                 )
-                log.info(
-                    "Session %s (%s) resynced: rebuilt %d events",
-                    session_id, session.name, count,
-                )
-            except Exception as exc:
-                if client:
-                    with contextlib.suppress(Exception):
-                        await client.shutdown()
-                session.client = None
-                session.status = SessionStatus.STOPPED
-                self._db.update_session_status(
-                    session_id, SessionStatus.STOPPED.value, time.time()
-                )
-                from .venue_launch_policy import LaunchRefusedError
 
-                if isinstance(exc, LaunchRefusedError):  # a resync refused like a resume
-                    _record_launch_refused(session, exc)
-                log.error("Failed to resync session %s: %s", session_id, exc)
-                raise
+                captured: list[tuple[str, dict[str, Any]]] = []
+
+                def on_capture(event_type: str, data: dict[str, Any]) -> None:
+                    captured.append((event_type, data))
+                    if event_type == "usage_update":
+                        self._handle_usage_update(session, data)
+
+                client: AcpClient | None = None
+                try:
+                    core = _core()
+                    await prepare_owned_workspace(session, self._db)
+                    from .acp_permission_posture import preapproved_target
+                    from .retained_session_recovery import permission_held
+
+                    held = permission_held(self._db, session.target)
+                    spawn_target = preapproved_target(session.target, manual_permissions=held)
+                    await self._retire_before_owned_spawn(session, spawn_target)
+                    agent_proc = await core.spawn(spawn_target)
+                    client = core.AcpClient(
+                        on_event=on_capture,
+                        model_override=session.model_override,
+                        effort_override=session.effort_override,
+                        **client_preferences(session.target, self._db, session_id),
+                    )
+                    await start_client(client, agent_proc.proc, session)
+                    # suppress_replay=False -> the replayed history is captured.
+                    await client.load_session(
+                        cwd=session.target.cwd or _default_cwd(session.target),
+                        session_id=session.acp_session_id,
+                        mcp_servers=session.mcp_servers,
+                        suppress_replay=False,
+                    )
+
+                    count = 0
+                    if session.event_log:
+                        count = session.event_log.rebuild(captured)
+                        session.event_log.append("session_state_changed", {
+                            "status": SessionStatus.IDLE.value,
+                            "resynced": True,
+                            "acp_session_id": session.acp_session_id,
+                        })
+
+                    session.client = client
+                    session.status = SessionStatus.IDLE
+                    self._db.update_session_status(
+                        session_id, SessionStatus.IDLE.value, time.time(),
+                        pid=session.pid,
+                    )
+                    log.info(
+                        "Session %s (%s) resynced: rebuilt %d events",
+                        session_id, session.name, count,
+                    )
+                except Exception as exc:
+                    if client:
+                        with contextlib.suppress(Exception):
+                            await client.shutdown()
+                    session.client = None
+                    session.status = SessionStatus.STOPPED
+                    self._db.update_session_status(
+                        session_id, SessionStatus.STOPPED.value, time.time()
+                    )
+                    from .venue_launch_policy import LaunchRefusedError
+
+                    if isinstance(exc, LaunchRefusedError):  # a resync refused like a resume
+                        _record_launch_refused(session, exc)
+                    log.error("Failed to resync session %s: %s", session_id, exc)
+                    raise
 
         session.touch()
         return count
