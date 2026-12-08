@@ -232,8 +232,8 @@ def plan(
     return tuple(applications[name] for name in ordered if name in wanted)
 
 
-def _selector_path() -> Path:
-    return Path.home() / ".copilot-extensions" / "install-footprint"
+def _selector_path(home: Path | None = None) -> Path:
+    return (Path.home() if home is None else home) / ".copilot-extensions" / "install-footprint"
 
 
 def _selector_member(path: Path, expected: Callable[[int], bool]) -> None:
@@ -242,13 +242,14 @@ def _selector_member(path: Path, expected: Callable[[int], bool]) -> None:
         raise ValueError(f"invalid install footprint selector: {path} must be an ordinary path")
 
 
-def install_footprint() -> str:
+def install_footprint(home: Path | None = None) -> str:
     """The profile's install-footprint selector: ``legacy`` unless it opts in with ``new``.
 
     A missing file selects ``legacy``; anything but exactly ``new`` or ``legacy`` (with an
-    optional newline) is refused rather than guessed.
+    optional newline) is refused rather than guessed. ``home`` defaults to the current
+    profile.
     """
-    path = _selector_path()
+    path = _selector_path(home)
     try:
         # Only the selector directory and file must be ordinary; the profile's own
         # ancestors (e.g. a symlinked /home) are the operator's, as in the bootstraps.

@@ -1628,6 +1628,9 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "update":
         from .update_driver_cli import cmd_update_request
         return cmd_update_request(args[1:])
+    if args and args[0] == "footprint":
+        from .footprint_migration import main as footprint
+        return footprint(args[1:])
     if args and args[0] == "--project":
         if len(args) != 2 or not args[1]:
             print("error: --project needs exactly one project name")

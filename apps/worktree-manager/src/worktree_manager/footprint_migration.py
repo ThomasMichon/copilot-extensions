@@ -1,0 +1,635 @@
+"""Manager-owned ``footprint migrate``: move durable state between install footprints.
+
+``--plan`` is read-only. ``--apply`` moves a legacy-footprint profile to the app
+footprint and ``--rollback`` returns it, each under one combined maintenance
+record: the install-contract marker and token, plus the standby notice that
+other sessions read. Every step is journaled; legacy files are never modified
+by apply, so legacy stays authoritative until the selector switches.
+
+Apply sequence: plan, enter maintenance, stage, quiesce, drain, copy, switch,
+verify, release. Steps a profile cannot perform yet refuse up front, before
+maintenance is entered, rather than being skipped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import secrets
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from . import application_footprints as footprints
+from . import footprint_migration_copy as copying
+from . import footprint_migration_processes as processes
+from . import footprint_migration_state as states
+
+FORWARD = "legacy-to-new"
+BACKWARD = "new-to-legacy"
+_REFUSED, _STOPPED, _FAILED = 2, 3, 1
+_FOREIGN_SHOWN = 20
+# Drain-and-rebuild rounds before a still-changing state map stops the migration.
+_SETTLE_ROUNDS = 3
+
+
+@dataclass
+class Context:
+    """What one migration knows; step hooks read it and may add details."""
+
+    home: Path
+    direction: str
+    state: states.StateMap
+    owner_session: str | None = None
+    drain_timeout: float = 120.0
+    source_tree: Path | None = None
+    enumerator: processes.Enumerator = processes.enumerate_processes
+    drain_interval: float = 0.5
+    migration_id: str = ""
+    holders: tuple[processes.ProcessInfo, ...] = ()
+    manager_daemons: tuple[processes.ProcessInfo, ...] = ()
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    quiesced: bool = False
+    # Set once the selector may point at the incoming footprint; cleared only after
+    # a completed compensating switch. While set, the outgoing side is never resumed.
+    switch_committed: bool = False
+
+    @property
+    def suite(self) -> Path:
+        return states.suite_root(self.home)
+
+    def census_roots(self) -> list[Path]:
+        roots = self.state.legacy_roots() if self.direction == FORWARD else self.state.new_roots()
+        # The suite root also holds this migration's journal and maintenance record;
+        # its legacy project state is written only by agent-worktrees processes.
+        suite = os.path.normcase(str(self.suite))
+        return [root for root in roots if os.path.normcase(str(root)) != suite]
+
+    def census_options(self) -> dict[str, Any]:
+        roots = self.census_roots()
+        return {
+            "protected": [self.home / f".{app}" for app in states.SSH_CARRIERS],
+            "session_hosts": [root / "psmux" for root in roots],
+            "manager_daemon_roots": [
+                self.home / ".worktree-manager", self.suite / "apps" / "worktree-manager",
+            ],
+            "enumerator": self.enumerator,
+        }
+
+
+class Steps(Protocol):
+    """The steps that act on services, launchers and installations."""
+
+    def preflight(self, context: Context) -> list[dict[str, Any]]:
+        """Refusals for steps this profile cannot perform; must not change anything."""
+
+    def stage(self, context: Context) -> dict[str, Any]:
+        """Step 3: stage every app into ``apps/`` (forward only)."""
+
+    def quiesce(self, context: Context) -> dict[str, Any]:
+        """Step 4: stop the outgoing footprint's services, except the SSH carriers."""
+
+    def switch(self, context: Context) -> dict[str, Any]:
+        """Step 7, after the selector is written: setup, launchers, Manager retirement."""
+
+    def unswitch(self, context: Context) -> dict[str, Any]:
+        """Undo a partial or failed switch so the outgoing footprint can resume; raise if not."""
+
+    def resume(self, context: Context) -> dict[str, Any]:
+        """Restart what quiesce stopped when the migration ends before the switch commits."""
+
+    def verify(self, context: Context) -> list[dict[str, Any]]:
+        """Step 8: footprint-specific verification problems."""
+
+
+class RealSteps:
+    """Steps backed by existing Manager and app entry points.
+
+    Steps without a qualified implementation refuse in preflight with the
+    missing capability named, so ``--apply`` never silently skips one.
+    """
+
+    def __init__(self, source_tree: Path | None = None) -> None:
+        self.source_tree = source_tree
+
+    def preflight(self, context: Context) -> list[dict[str, Any]]:
+        refusals: list[dict[str, Any]] = []
+        running = [
+            {"pid": p.pid, "exe": p.exe, "cmdline": p.cmdline} for p in context.holders
+        ]
+        if context.direction == FORWARD:
+            if self.source_tree is None:
+                refusals.append({"step": "stage", "reason": "source-tree-required"})
+            else:
+                refusals.append({
+                    "step": "stage", "reason": "stage-opt-in-gate",
+                    "detail": "worktree-manager-install --source --stage refuses while the "
+                    "selector is legacy; staging under the migration's maintenance token is "
+                    "not yet supported",
+                })
+            refusals.append({
+                "step": "switch", "reason": "setup-unwired",
+                "detail": "source-form app activation is stage-only; full setup of global "
+                "launchers and services from apps/<app> is not yet available",
+            })
+            if context.manager_daemons and importlib.util.find_spec(
+                "worktree_manager.mux_footprint_handoff"
+            ) is None:
+                refusals.append({
+                    "step": "switch", "reason": "manager-retirement-unavailable",
+                    "detail": "retiring the running legacy Manager daemon needs #15681",
+                    "processes": [
+                        {"pid": p.pid, "exe": p.exe, "cmdline": p.cmdline}
+                        for p in context.manager_daemons
+                    ],
+                })
+        else:
+            refusals.append({
+                "step": "switch", "reason": "restart-unwired",
+                "detail": "restoring legacy launchers and restarting legacy services has no "
+                "declared receiver",
+            })
+        if running:
+            refusals.append({
+                "step": "quiesce", "reason": "quiesce-unwired",
+                "detail": "applications declare no service stop receiver",
+                "processes": running,
+            })
+        return refusals
+
+    def stage(self, context: Context) -> dict[str, Any]:
+        raise RuntimeError("stage is not available: see preflight refusal stage-opt-in-gate")
+
+    def quiesce(self, context: Context) -> dict[str, Any]:
+        if context.holders:
+            raise RuntimeError("quiesce is not available: see preflight refusal quiesce-unwired")
+        return {"status": "nothing-running"}
+
+    def switch(self, context: Context) -> dict[str, Any]:
+        raise RuntimeError("switch is not available: see preflight refusals")
+
+    def unswitch(self, context: Context) -> dict[str, Any]:
+        # switch refuses before acting, so there is nothing to undo.
+        return {"status": "nothing-switched"}
+
+    def resume(self, context: Context) -> dict[str, Any]:
+        if context.holders:
+            raise RuntimeError("resume is not available: see preflight refusal quiesce-unwired")
+        return {"status": "nothing-stopped"}
+
+    def verify(self, context: Context) -> list[dict[str, Any]]:
+        return []
+
+
+def _atomic_json(path: Path, value: dict[str, Any]) -> None:
+    copying.write_json_private(path, value)
+
+
+def selector_path(home: Path) -> Path:
+    return footprints._selector_path(home)
+
+
+def read_selector(home: Path) -> str:
+    """The selector exactly as the installers read it, so both agree on every value."""
+    return footprints.install_footprint(home)
+
+
+def write_selector(home: Path, value: str) -> None:
+    copying.write_private(selector_path(home), f"{value}\n".encode("ascii"))
+
+
+def _installation_context() -> Any:
+    # The canonical facade assembles its API from fragments at import time.
+    from . import _installation_context as facade
+
+    return facade
+
+
+class Maintenance:
+    """The combined record: install-contract token plus the conduct standby notice."""
+
+    def __init__(self, home: Path, owner_session: str, summary: str) -> None:
+        self.home = home
+        self.owner_session = owner_session
+        self.summary = summary
+        self.token: str | None = None
+        self.started_at: str | None = None
+        self.sidecar = states.suite_root(home) / "maintenance.json"
+        self.marker = states.suite_root(home) / "maintenance"
+
+    def enter(self, expected_seconds: int) -> None:
+        """Enter maintenance; ``token`` is set as soon as it is held, even if enrichment fails."""
+        result = _installation_context().enter_maintenance(
+            scope="user", owner=f"worktree-manager footprint migrate:{self.owner_session}",
+            reason=self.summary, expected_duration_seconds=expected_seconds,
+            os_profile=self.home,
+        )
+        self.token = result["token"]
+        self.sidecar = Path(result["sidecar"])
+        self.marker = Path(result.get("marker") or self.marker)
+        record = json.loads(self.sidecar.read_text(encoding="utf-8"))
+        self.started_at = record["enteredAt"]
+        record.update(
+            status="active", ownerSessionId=self.owner_session, summary=self.summary,
+            startedAt=self.started_at,
+        )
+        _atomic_json(self.sidecar, record)
+
+    def release(self) -> dict[str, Any]:
+        """Release, then publish the completion notice only where no new owner has entered."""
+        token, self.token = self.token, None
+        if token is None:
+            return {"released": False, "reason": "not-entered"}
+        result = _installation_context().release_maintenance(
+            scope="user", maintenance_token=token, os_profile=self.home,
+        )
+        report: dict[str, Any] = {"released": bool(result.get("released"))}
+        if not report["released"]:
+            # The record is not ours to replace: someone else holds or cleared it.
+            return {**report, "reason": result.get("reason"), "notice": "skipped-not-released"}
+        notice = copying.json_bytes({
+            "version": 1, "status": "complete", "ownerSessionId": self.owner_session,
+            "startedAt": self.started_at, "summary": self.summary,
+        })
+        # Release removed both files; a marker or sidecar now belongs to a new owner,
+        # and an exclusive create never replaces its active notice.
+        if os.path.lexists(self.marker) or not copying.create_private_exclusive(
+            self.sidecar, notice,
+        ):
+            return {**report, "notice": "skipped-new-owner"}
+        return {**report, "notice": "published", "sidecar": str(self.sidecar)}
+
+
+def _staged_apps(home: Path) -> list[dict[str, Any]]:
+    apps = states.suite_root(home) / "apps"
+    result = []
+    if apps.is_dir():
+        for entry in sorted(apps.iterdir()):
+            current = entry / "current-version"
+            if current.is_file():
+                version = current.read_text(encoding="utf-8", errors="replace").strip()
+                result.append({"app": entry.name, "currentVersion": version})
+    return result
+
+
+def _process_record(process: processes.ProcessInfo) -> dict[str, Any]:
+    return {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
+
+
+def _expected_selector(direction: str) -> str:
+    """The footprint a migration in ``direction`` starts from."""
+    return "legacy" if direction == FORWARD else "new"
+
+
+def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read-only assessment shared by plan, apply and rollback."""
+    home = context.home
+    refusals = [dict(refusal, step="plan") for refusal in context.state.refusals]
+    selector = read_selector(home)
+    expected = _expected_selector(context.direction)
+    if selector != expected:
+        refusals.append({
+            "step": "plan", "reason": f"selector-not-{expected}", "selector": selector,
+        })
+    applied: dict[str, Any] | None = None
+    journals: list[dict[str, Any]] = []
+    state_summary: dict[str, Any] = {}
+    try:
+        journals = states.read_journals(home)
+        applied = states.latest_applied(home)
+        state_summary = states.summary(context.state)
+        foreign = (
+            states.foreign_state(home, context.state) if context.direction == FORWARD else []
+        )
+    except (OSError, ValueError) as error:
+        # An unreadable tree is never treated as empty: that would miss state to move.
+        refusals.append({"step": "plan", "reason": "state-scan-failed",
+                         "detail": f"{type(error).__name__}: {error}"})
+    else:
+        if foreign:
+            refusals.append({
+                "step": "plan", "reason": "target-has-foreign-state", "count": len(foreign),
+                "paths": foreign[:_FOREIGN_SHOWN],
+            })
+        if context.direction == BACKWARD and applied is None:
+            refusals.append({"step": "plan", "reason": "no-applied-migration"})
+    if os.path.lexists(states.suite_root(home) / "maintenance"):
+        refusals.append({"step": "maintenance", "reason": "maintenance-active"})
+    found = processes.census(context.census_roots(), **context.census_options())
+    context.holders = found.holders
+    context.manager_daemons = tuple(
+        process for reason, process in found.excluded if reason == "manager-daemon"
+    )
+    if found.hosting:
+        refusals.append({
+            "step": "drain", "reason": "hosted-by-state-writer",
+            "detail": "an ancestor of this process writes migrated state and cannot exit "
+            "while migrate runs; run migrate outside it (for example not under "
+            "'agent-worktrees run')",
+            "processes": [_process_record(process) for process in found.hosting],
+        })
+    report = {
+        "direction": context.direction, "home": str(home), "selector": selector,
+        "staged": _staged_apps(home), "stateMap": state_summary,
+        "processes": found.report(),
+        "journals": [
+            {key: journal.get(key) for key in ("migrationId", "direction", "state", "createdAt")}
+            for journal in journals
+        ],
+        "revertible": applied["migrationId"] if applied else None,
+    }
+    refusals += steps.preflight(context)
+    return report, refusals
+
+
+def _context(home: Path, direction: str, **options: Any) -> Context:
+    return Context(home=home, direction=direction, state=states.build_map(home), **options)
+
+
+def plan(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
+    """Strictly read-only: the state map, selector, running processes and refusals."""
+    direction = FORWARD if read_selector(home) == "legacy" else BACKWARD
+    context = _context(home, direction, **options)
+    report, refusals = _assess(context, steps)
+    return {"action": "footprint-migrate", "mode": "plan", **report,
+            "refusals": refusals, "ready": not refusals}
+
+
+def _run(context: Context, name: str, action: Callable[[], Any]) -> Any:
+    result = action()
+    context.steps.append({"step": name, "result": result})
+    return result
+
+
+def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[str, Any]],
+             mode: str) -> dict[str, Any]:
+    report, refusals = _assess(context, steps)
+    owner = context.owner_session or os.environ.get("COPILOT_AGENT_SESSION_ID", "")
+    if not owner.strip():
+        refusals.append({"step": "maintenance", "reason": "owner-session-required"})
+    base = {"action": "footprint-migrate", "mode": mode, **report}
+    if refusals:
+        return {**base, "outcome": "refused", "refusals": refusals}
+    context.owner_session = owner
+    context.migration_id = (
+        states.utc_now().replace(":", "").replace("-", "") + "-" + secrets.token_hex(4)
+    )
+    summary = f"footprint migrate {context.direction} ({context.migration_id})"
+    maintenance = Maintenance(context.home, owner, summary)
+    result: dict[str, Any] = {"outcome": "failed"}
+    try:
+        try:
+            maintenance.enter(int(context.drain_timeout) + 7200)
+        except ValueError as error:
+            if maintenance.token is not None:
+                raise
+            # Nothing was entered: another owner holds maintenance.
+            refusals.append({"step": "maintenance", "reason": "maintenance-enter-failed",
+                             "detail": str(error)})
+            return {**base, "outcome": "refused", "refusals": refusals}
+        selector = read_selector(context.home)
+        if selector != _expected_selector(context.direction):
+            # Another migration finished between assessment and maintenance.
+            refusals.append({"step": "maintenance", "reason": "selector-changed",
+                             "selector": selector})
+            result = {"outcome": "refused", "refusals": refusals}
+        else:
+            result = body(maintenance)
+    except Exception as error:  # noqa: BLE001 - reported with the failing step
+        result = {"outcome": "failed", "error": f"{type(error).__name__}: {error}"}
+    finally:
+        if context.quiesced and result.get("outcome") not in ("applied", "rolled-back"):
+            if context.switch_committed:
+                # The incoming footprint is live; restarting the outgoing one would
+                # leave two writer sets on the same state.
+                result["resumeSkipped"] = "switch-committed"
+            else:
+                try:
+                    _run(context, "resume", lambda: steps.resume(context))
+                except Exception as error:  # noqa: BLE001 - reported; release still follows
+                    result["resumeError"] = f"{type(error).__name__}: {error}"
+        if maintenance.token is not None:
+            try:
+                result["maintenance"] = maintenance.release()
+            except Exception as error:  # noqa: BLE001 - the marker stays; never fake a notice
+                result["maintenance"] = {"released": False, "error": str(error)}
+                result["outcome"] = "failed"
+    return {
+        **base, "migrationId": context.migration_id, "ownerSessionId": owner,
+        "startedAt": maintenance.started_at, "steps": context.steps, **result,
+    }
+
+
+def _drain(context: Context) -> processes.Census:
+    return processes.drain(
+        context.census_roots(), timeout=context.drain_timeout,
+        interval=context.drain_interval, **context.census_options(),
+    )
+
+
+def _stopped(found: processes.Census) -> dict[str, Any]:
+    return {
+        "outcome": "stopped-before-copy", "reason": "writers-still-running",
+        "holders": [_process_record(process) for process in found.holders],
+    }
+
+
+def _root_keys(state: states.StateMap) -> set[tuple[str, str, str]]:
+    return {
+        (root.kind, os.path.normcase(str(root.legacy)), os.path.normcase(str(root.new)))
+        for root in state.roots
+    }
+
+
+def _settle(context: Context) -> dict[str, Any] | None:
+    """Drain writers, then rebuild the state map from what they left behind.
+
+    A project registered during quiesce or the drain adds roots the plan's map
+    lacked. The map is rebuilt after the drain, and any new roots are drained
+    too, so a copied registry never points at project state that was not copied.
+    Returns a stop result, or ``None`` once the map is stable and writers are gone.
+    """
+    for _round in range(_SETTLE_ROUNDS):
+        found = _drain(context)
+        context.steps.append({"step": "drain", "result": found.report()})
+        if found.holders:
+            return _stopped(found)
+        rebuilt = states.build_map(context.home)
+        if rebuilt.refusals:
+            return {"outcome": "stopped-before-copy", "reason": "state-map-refused",
+                    "refusals": rebuilt.refusals}
+        stable = _root_keys(rebuilt) == _root_keys(context.state)
+        context.state = rebuilt
+        if stable:
+            return None
+    return {"outcome": "stopped-before-copy", "reason": "state-map-unstable"}
+
+
+def _switch_and_verify(
+    context: Context, steps: Steps, journal: dict[str, Any], selector: str, previous: str,
+) -> dict[str, Any]:
+    home = context.home
+    # Check the copy before anything starts: once services run they change their state.
+    changed = [{"reason": "target-changed", "path": path} for path in states.verify(journal)]
+    if changed:
+        journal.update(state="failed", problems=changed)
+        states.write_journal(home, journal)
+        raise RuntimeError(f"copy verification failed: {json.dumps(changed)}")
+    incoming = context.direction == FORWARD
+    before = states.fingerprint(context.state, new_side=incoming)
+    context.switch_committed = True
+    try:
+        write_selector(home, selector)
+        _run(context, "switch", lambda: steps.switch(context))
+        journal["state"] = "switched"
+        states.write_journal(home, journal)
+        problems: list[dict[str, Any]] = []
+        if read_selector(home) != selector:
+            problems.append({"reason": "selector-not-written", "expected": selector})
+        problems += _run(context, "verify", lambda: steps.verify(context))
+        if problems:
+            raise RuntimeError(f"verification failed: {json.dumps(problems)}")
+    except Exception as error:
+        try:
+            _run(context, "unswitch", lambda: steps.unswitch(context))
+        except Exception as compensation:
+            # The incoming footprint may still be live: keep the selector and stay switched.
+            journal.update(state="switched", error=f"{type(error).__name__}: {error}",
+                           compensationError=f"{type(compensation).__name__}: {compensation}")
+            states.write_journal(home, journal)
+            raise
+        written = states.changed_paths(
+            before, states.fingerprint(context.state, new_side=incoming),
+        )
+        if written:
+            # Incoming services already wrote state the outgoing side lacks: reselecting
+            # the outgoing footprint would strand those writes, so the switch stands.
+            journal.update(state="switched", error=f"{type(error).__name__}: {error}",
+                           incomingWrites=written[:50])
+            states.write_journal(home, journal)
+            raise RuntimeError(
+                "incoming services wrote state during the failed switch; the incoming "
+                f"footprint stays selected: {len(written)} files"
+            ) from error
+        # The copy left the outgoing side intact, so it stays authoritative.
+        write_selector(home, previous)
+        context.switch_committed = False
+        journal.update(state="failed", error=f"{type(error).__name__}: {error}")
+        states.write_journal(home, journal)
+        raise
+    return journal
+
+
+def apply(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
+    """Legacy to app footprint: stage, quiesce, drain, copy, switch, verify."""
+    context = _context(home, FORWARD, **options)
+
+    def body(_maintenance: Maintenance) -> dict[str, Any]:
+        _run(context, "stage", lambda: steps.stage(context))
+        context.quiesced = True
+        _run(context, "quiesce", lambda: steps.quiesce(context))
+        stopped = _settle(context)
+        if stopped is not None:
+            return stopped
+        journal = states.new_journal(home, FORWARD, context.migration_id)
+        states.copy_forward(home, context.state, journal)
+        context.steps.append({"step": "copy", "result": {"files": len(journal["entries"])}})
+        _switch_and_verify(context, steps, journal, "new", "legacy")
+        journal["state"] = "applied"
+        states.write_journal(home, journal)
+        return _receipt(context, journal, "applied")
+
+    return _migrate(context, steps, body, "apply")
+
+
+def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
+    """App footprint back to legacy, keeping work done on the new side."""
+    context = _context(home, BACKWARD, **options)
+
+    def body(_maintenance: Maintenance) -> dict[str, Any]:
+        applied = states.latest_applied(home)
+        if applied is None:
+            raise RuntimeError("no applied migration to roll back")
+        context.quiesced = True
+        _run(context, "quiesce", lambda: steps.quiesce(context))
+        stopped = _settle(context)
+        if stopped is not None:
+            return stopped
+        journal = states.new_journal(home, BACKWARD, context.migration_id)
+        states.copy_back(home, context.state, applied, journal)
+        context.steps.append({"step": "copy", "result": {
+            "files": len(journal["entries"]), "unchanged": journal["unchanged"],
+            "deletedOnNew": journal["deletedOnNew"], "narrowed": len(journal["narrowed"]),
+        }})
+        _switch_and_verify(context, steps, journal, "legacy", "new")
+        journal["state"] = "rolled-back"
+        states.write_journal(home, journal)
+        return _receipt(context, journal, "rolled-back")
+
+    return _migrate(context, steps, body, "rollback")
+
+
+def _receipt(context: Context, journal: dict[str, Any], outcome: str) -> dict[str, Any]:
+    receipt = {
+        "schema": "copilot-extensions.footprint-migration-receipt", "version": 1,
+        "migrationId": context.migration_id, "direction": context.direction,
+        "outcome": outcome, "completedAt": states.utc_now(),
+        "files": len(journal["entries"]), "selector": read_selector(context.home),
+    }
+    path = states.journal_root(context.home) / context.migration_id / "receipt.json"
+    _atomic_json(path, receipt)
+    return {"outcome": outcome, "journal": str(path.with_name("journal.json")),
+            "receipt": str(path)}
+
+
+def _exit_code(result: dict[str, Any]) -> int:
+    outcome = result.get("outcome")
+    if result.get("mode") == "plan" or outcome in ("applied", "rolled-back"):
+        return 0
+    return {"refused": _REFUSED, "stopped-before-copy": _STOPPED}.get(str(outcome), _FAILED)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="worktree-manager footprint", allow_abbrev=False,
+        description="Move durable state between the legacy and app install footprints.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    migrate = commands.add_parser("migrate", allow_abbrev=False, help=(
+        "plan, apply or roll back the legacy to app-footprint migration (JSON output)"
+    ))
+    mode = migrate.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan", action="store_true", help="read-only state map and refusals")
+    mode.add_argument("--apply", action="store_true", help="migrate legacy to the app footprint")
+    mode.add_argument("--rollback", action="store_true", help="return to the legacy footprint")
+    migrate.add_argument("--owner-session", help=(
+        "session that owns the maintenance record (default: COPILOT_AGENT_SESSION_ID)"
+    ))
+    migrate.add_argument("--drain-timeout", type=float, default=120.0, help=(
+        "seconds to wait for processes holding migrated state to exit (default: 120)"
+    ))
+    migrate.add_argument("--source-tree", type=Path, help="promoted tree to stage apps from")
+    args = parser.parse_args(argv)
+    if not 0 <= args.drain_timeout <= 3600:
+        parser.error("--drain-timeout must be seconds in [0, 3600]")
+    home = Path.home()
+    steps = RealSteps(args.source_tree)
+    options: dict[str, Any] = {"source_tree": args.source_tree}
+    try:
+        if args.plan:
+            result = plan(home, steps, **options)
+        else:
+            options.update(owner_session=args.owner_session, drain_timeout=args.drain_timeout)
+            result = (apply if args.apply else rollback)(home, steps, **options)
+    except (OSError, ValueError) as error:
+        result = {"action": "footprint-migrate", "outcome": "failed", "error": str(error)}
+    print(json.dumps(result, indent=2))
+    return _exit_code(result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
