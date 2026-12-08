@@ -239,6 +239,22 @@ def test_unconfirmed_update_retains_attempted_command_without_replay(
     assert result.returncode is None and result.mode == ("guarded" if guarded else "legacy")
 
 
+@pytest.mark.parametrize("guarded", [False, True])
+def test_returned_timeout_retains_uncertain_outcome_and_actual_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guarded: bool,
+) -> None:
+    installation = installed_manager(tmp_path, monkeypatch, retained=guarded)
+    runner = ManagerProtocol(
+        installation, guarded,
+        update=lambda argv: CommandResult(argv, 124, "partial update output", "bounded call timed out"),
+    )
+    result = compatibility.run_compatible_manager_update(runner=runner, home=installation.home)
+    assert result.status == "error" and "unconfirmed" in result.detail
+    assert "partial update output" in result.detail and "bounded call timed out" in result.detail
+    assert result.returncode == 124 and result.command == runner.updates[0]
+    assert result.mode == ("guarded" if guarded else "legacy") and len(runner.updates) == 1
+
+
 @pytest.mark.parametrize("code,text,status", [
     (0, "updated", "ok"),
     (3, "automatic-update KillSwitch active; nothing ran", "noop"),

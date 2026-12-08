@@ -22,7 +22,7 @@ from .manager_selection import (
     ManagerSelectionRefused,
     require_same_selection,
 )
-from .self_update_types import update_was_inhibited
+from .self_update_types import TIMEOUT_RETURNCODE, update_was_inhibited
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,11 @@ def _execute(
     output = "\n".join(
         part.rstrip() for part in (outcome.stdout, outcome.stderr) if part and part.strip()
     ).strip()
+    if outcome.returncode == TIMEOUT_RETURNCODE:
+        return ManagerUpdateResult(
+            "error", f"Manager update outcome unconfirmed (timeout {outcome.returncode}): {output}",
+            mode=observation.mode, command=command, returncode=outcome.returncode,
+        )
     status = (
         "ok" if outcome.returncode == 0 else
         "noop" if update_was_inhibited(outcome.returncode, output) else

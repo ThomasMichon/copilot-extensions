@@ -731,7 +731,9 @@ The supplied runner owns execution and capture containment. Probes retain the
 observer's existing timeout; the update receives a 3,600-second limit. A returned
 exit code is preserved, including contention deferral and the canonical
 no-work inhibition marker. Transport failure or timeout after dispatch retains
-the attempted command/mode and reports an unconfirmed outcome. No failure
+the attempted command/mode and reports an unconfirmed outcome. This includes
+the bounded runners' returned timeout code 124, which is preserved rather than
+mistaken for a confirmed ordinary update exit. No failure
 causes a second update, alternate runtime or unflagged retry.
 
 The explicit compatibility packets cover fake old/new receivers, real
