@@ -395,3 +395,20 @@ async def test_a_wedged_session_owed_a_stop_is_never_resynced(
     assert await restarted.mgr.reconcile_wedged_running(now=time.time() + 10_000) == 0
 
     resync.assert_not_awaited()
+
+
+def test_the_cli_reports_a_stop_the_daemon_could_not_confirm_as_unconfirmed() -> None:
+    from agent_bridge import session_stop
+    from agent_bridge.client import BridgeClientError
+
+    class _Daemon:
+        def get_session(self, _sid: str) -> dict[str, Any]:
+            return {"status": "idle", "turn_count": 1}
+
+        def stop_session(self, _sid: str, **_kw: Any) -> None:
+            raise BridgeClientError(409, "stop_unconfirmed: s1: its Session Host did not answer")
+
+    doc = session_stop.run_stop(_Daemon(), "s1")
+
+    # Owed and retried by the daemon: not the busy refusal (exit 75).
+    assert doc["outcome"] == "unconfirmed" and "did not answer" in doc["error"]

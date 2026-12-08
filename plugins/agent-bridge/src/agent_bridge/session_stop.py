@@ -106,12 +106,13 @@ def run_stop(
                 f"the running agent-bridge daemon predates cooperative stop (HTTP protocol "
                 f"{COOPERATIVE_STOP_PROTOCOL_VERSION}); restart it, or stop without --grace"))
             return result
-        session_id = _cooperate(client, session_id, session, grace, result, phase,
+        cooperated = _cooperate(client, session_id, session, grace, result, phase,
                                 clock=clock, sleep=sleep, poll=poll)
-        if session_id is None:  # a concurrent stop got there first
+        if cooperated is None:  # a concurrent stop got there first
             phase("confirmed")
             result["outcome"] = "already_stopped"
             return result
+        session_id = cooperated
 
     try:
         client.stop_session(session_id, force=force, reap_host=reap_host)
@@ -141,7 +142,11 @@ def run_stop(
         sleep(poll)
 
 
-def _cooperate(client, session_id, session, grace, result, phase, *, clock, sleep, poll) -> str | None:
+def _cooperate(
+    client: Any, session_id: str, session: dict[str, Any], grace: float,
+    result: dict[str, Any], phase: Callable[[str], None], *,
+    clock: Callable[[], float], sleep: Callable[[float], None], poll: float,
+) -> str | None:
     """Submit the notice and wait up to ``grace`` for its turn to settle; returns
     the session id to stop, or ``None`` when a concurrent stop already stopped it.
     The notice is ``no_resume``: the daemon never hands it off, resumes or
@@ -178,11 +183,11 @@ def _cooperate(client, session_id, session, grace, result, phase, *, clock, slee
             if exc.status != 404:
                 raise
             break  # the session disappeared during the grace window
-        session = _status(client, session_id)
-        if session is None:
+        current = _status(client, session_id)
+        if current is None:
             break
-        if (dequeued_before and session.get("status") == "idle"
-                and int(session.get("turn_count") or 0) > baseline):
+        if (dequeued_before and current.get("status") == "idle"
+                and int(current.get("turn_count") or 0) > baseline):
             result["acknowledged"] = True
             phase("acknowledged")
             return session_id
