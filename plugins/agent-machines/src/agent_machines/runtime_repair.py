@@ -119,13 +119,27 @@ def settle_transport_cleanup(error: Exception) -> None:
             )
 
 
-def repair_command(
-    selection: EngineSelection, name: str, *, runner: CommandRunner,
-) -> list[str]:
+def run_command(
+    argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> resources.RunOutcome:
+    """Run the retained receiver with explicit routing and bounded custody."""
+    if environment is None:
+        raise ValueError("selected Engine execution requires its explicit environment")
+    result = run_caller_owned(
+        argv, env=environment, cwd=cwd, timeout=timeout,
+        max_stdout_bytes=INVENTORY_LIMIT, max_stderr_bytes=INVENTORY_LIMIT,
+    )
+    return resources.RunOutcome(result.returncode, result.stdout or "", result.stderr or "")
+
+
+def qualify_engine(
+    selection: EngineSelection, *, runner: CommandRunner, timeout: int = 60,
+) -> None:
     """Require actual receiver support before sending automatic update intent."""
     result = runner(
         [*selection.prefix, "update", "--inventory", "--json"],
-        timeout=60, environment=selection.environment,
+        timeout=timeout, environment=selection.environment,
     )
     if result.returncode:
         raise ValueError(
@@ -159,6 +173,13 @@ def repair_command(
         or delegation.get("isolated_runtime_phase") is not True
     ):
         raise ValueError("selected Engine lacks isolated runtime repair support")
+
+
+def repair_command(
+    selection: EngineSelection, name: str, *, runner: CommandRunner,
+) -> list[str]:
+    """Select the existing same-version repair form only after qualification."""
+    qualify_engine(selection, runner=runner)
     return [
         *selection.prefix, "update", "--phase", "runtimes", "--plugin", name,
         "--force-runtime", name, "--auto", "--no-manager",

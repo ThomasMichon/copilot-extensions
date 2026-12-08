@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_kwargs
-from agent_procutil.owned_process import run_caller_owned
 
 from . import fleet_update as _fleet_update
 from . import fleet_update_state as _fleet_update_state
@@ -118,12 +117,9 @@ def _runtime_command_runner(
     argv: list[str], *, timeout: int, environment: dict[str, str] | None = None,
 ) -> _resources.RunOutcome:
     if environment is not None:
-        result = run_caller_owned(
-            argv, env=environment, timeout=timeout,
-            max_stdout_bytes=_runtime_repair.INVENTORY_LIMIT,
-            max_stderr_bytes=_runtime_repair.INVENTORY_LIMIT,
+        return _runtime_repair.run_command(
+            argv, environment=environment, timeout=timeout,
         )
-        return _resources.RunOutcome(result.returncode, result.stdout or "", result.stderr or "")
     # Same PATHEXT-resolution fix as self_update.default_command_runner: a
     # bare plugin binstub name (e.g. "agent-machines") is really a `.cmd`
     # shim on Windows, and CreateProcess (shell=False) does not search

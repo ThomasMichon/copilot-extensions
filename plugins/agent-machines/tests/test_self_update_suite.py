@@ -1,0 +1,295 @@
+"""Suite ownership does not disable independent machine maintenance."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from agent_procutil.owned_process import OwnedCleanupError
+
+from agent_machines import automatic_update_ownership as ownership
+from agent_machines import runtime_repair, self_update, self_update_state, self_update_suite
+from agent_machines import self_update_types
+from agent_machines.self_update_types import CommandResult, StepResult
+
+
+@pytest.fixture(autouse=True)
+def isolated_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    monkeypatch.setattr(
+        self_update, "sweep_repo_paths",
+        lambda *args, **kwargs: [StepResult("git-pull", "ok", "sync preserved")],
+    )
+
+
+def _write_policy(home: Path, owner: str) -> Path:
+    path = ownership.ownership_policy_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}" if owner == "refused" else json.dumps({
+        "schema": "copilot-extensions.automatic-updates", "version": 1,
+        "owner": owner, "provenance": "explicit-user", "user_disabled": owner == "disabled",
+        "interval_seconds": 3600, "project": "example" if owner == "manager" else None,
+        "external_controller": "example-controller" if owner == "external" else None,
+    }), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("owner", [None, "manager", "external", "disabled", "refused"])
+def test_sweep_keeps_sync_and_restore_independent(
+    tmp_path: Path, owner: str | None,
+) -> None:
+    path = _write_policy(tmp_path, owner) if owner else None
+    before = path.read_bytes() if path else None
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(argv, 0, "ok")
+
+    result = self_update.run_tier("sweep", opted_in=True, home=tmp_path, runner=runner)
+    assert result.steps[0].name == "git-pull"
+    assert calls[-1][:2] == ["agent-machines", "restore"]
+    assert any(call[0] == "agent-worktrees" for call in calls) is (owner is None)
+    assert result.status == ("error" if owner == "refused" else "ok")
+    if path:
+        assert path.read_bytes() == before
+        step = next(step for step in result.steps if step.name == "suite-update-ownership")
+        assert step.status == ("error" if owner == "refused" else "skipped")
+    if owner == "refused":
+        assert result.success_at is None
+
+
+@pytest.mark.parametrize("restore_code", [0, 5, 2])
+def test_invalid_policy_error_survives_restore_result(
+    tmp_path: Path, restore_code: int,
+) -> None:
+    _write_policy(tmp_path, "refused")
+    previous = "2026-01-01T00:00:00+00:00"
+    self_update_state.write_status(tmp_path, "sweep", success=previous)
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        assert argv[:2] == ["agent-machines", "restore"]
+        return CommandResult(argv, restore_code, "fixture restore outcome")
+
+    result = self_update.run_tier("sweep", opted_in=True, home=tmp_path, runner=runner)
+    assert result.status == "error" and result.success_at is None
+    assert "policy refused" in result.detail
+    if restore_code:
+        assert "fixture restore outcome" in result.detail
+    assert self_update_state.tier_status(tmp_path, "sweep").last_success == previous
+
+
+@pytest.mark.parametrize("failure", ["error", "inhibited", "exception"])
+def test_attempted_suite_failure_stops_restore(tmp_path: Path, failure: str) -> None:
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        if failure == "exception":
+            raise OSError("fixture outcome unavailable")
+        if failure == "inhibited":
+            return CommandResult(argv, 3, "automatic-update KillSwitch active; nothing ran")
+        return CommandResult(argv, 3, "invalid ownership; nothing ran")
+
+    result = self_update.run_tier("sweep", opted_in=True, home=tmp_path, runner=runner)
+    assert result.status == ("noop" if failure == "inhibited" else "error")
+    assert result.success_at is None and len(calls) == 1
+    assert not any(step.name == "restore" for step in result.steps)
+
+
+def test_later_exception_keeps_completed_project_steps(tmp_path: Path) -> None:
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        if argv[2] == "second":
+            raise RuntimeError("fixture later outcome unavailable")
+        return CommandResult(argv, 0)
+
+    result = self_update_suite.run_suite_updates(
+        ["second", "first"], runner=runner, home=tmp_path,
+    )
+    assert result.status == "error" and result.blocks_restore
+    assert [(step.name, step.status) for step in result.steps] == [
+        ("update:first", "changed"), ("suite-update", "error"),
+    ]
+
+
+def _inventory(selection: runtime_repair.EngineSelection) -> str:
+    return json.dumps({
+        "contract": 1, "execution_source": str(selection.root),
+        "automatic_update_capabilities": sorted(runtime_repair.REQUIRED_CAPABILITIES),
+        "project_controller_delegation": {
+            "schema": runtime_repair.DELEGATION_SCHEMA, "version": 1, "isolated_runtime_phase": True,
+        },
+    })
+
+
+@pytest.mark.parametrize("outcome", ["success", "unsupported", "timeout", "new-owner"])
+def test_production_automatic_transport_qualifies_and_retains_receiver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    selected = runtime_repair.EngineSelection(
+        ["retained-engine"], tmp_path / "engine", {"SELECTED": "receiver"},
+    )
+    monkeypatch.setattr(runtime_repair, "select_engine", lambda home: selected)
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        assert kwargs["env"] == selected.environment
+        assert kwargs["cwd"] == tmp_path
+        if "--inventory" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, "{}" if outcome == "unsupported" else _inventory(selected), "",
+            )
+        assert argv == [
+            "retained-engine", "-p", "example", "update", "--auto", "--no-manager",
+        ]
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if outcome == "new-owner":
+            return subprocess.CompletedProcess(
+                argv, 3, "", "automatic suite updates belong to the manager owner; nothing ran",
+            )
+        return subprocess.CompletedProcess(argv, 0, "updated", "")
+
+    monkeypatch.setattr(runtime_repair, "run_caller_owned", run)
+    monkeypatch.setattr(shutil, "which", lambda *args: pytest.fail("no PATH receiver selection"))
+    logical = ["agent-worktrees", "-p", "example", "update", "--auto", "--no-manager"]
+    result = self_update_types.default_command_runner(logical, cwd=tmp_path, timeout=10)
+    assert result.argv == logical
+    assert len(calls) == (1 if outcome == "unsupported" else 2)
+    assert result.dispatch_attempted is (outcome != "unsupported")
+    assert result.returncode == {
+        "success": 0, "unsupported": 1, "timeout": 124, "new-owner": 3,
+    }[outcome]
+    if outcome == "timeout":
+        assert "outcome unconfirmed" in result.stderr
+
+
+def test_predispatch_refusal_keeps_independent_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = runtime_repair.EngineSelection(["retained"], tmp_path / "engine", {})
+    monkeypatch.setattr(runtime_repair, "select_engine", lambda home: selected)
+    monkeypatch.setattr(runtime_repair, "run_caller_owned", lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 0, "{}", ""))
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        if argv[0] == "agent-worktrees":
+            return self_update_types.default_command_runner(argv, **kwargs)
+        assert argv[:2] == ["agent-machines", "restore"]
+        return CommandResult(argv, 0, "restore preserved")
+
+    result = self_update.run_tier("sweep", opted_in=True, home=tmp_path, runner=runner)
+    assert result.status == "error" and result.success_at is None
+    assert len(calls) == 2 and calls[-1][:2] == ["agent-machines", "restore"]
+
+
+@pytest.mark.parametrize("phase", ["selection", "inventory", "dispatch"])
+def test_unsettled_cleanup_propagates_through_sweep_without_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    attempts: list[float] = []
+
+    def unsettled(deadline: float) -> None:
+        attempts.append(deadline)
+        raise RuntimeError("fixture cleanup remains unsettled")
+
+    retained = OwnedCleanupError(None, cleanup_retry=unsettled)
+    selected = runtime_repair.EngineSelection(["retained"], tmp_path / "engine", {})
+
+    def select(home: Path) -> runtime_repair.EngineSelection:
+        if phase == "selection":
+            raise ValueError("translated resolver error") from retained
+        return selected
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if ("--inventory" in argv) == (phase == "inventory"):
+            raise retained
+        return subprocess.CompletedProcess(argv, 0, _inventory(selected), "")
+
+    monkeypatch.setattr(runtime_repair, "select_engine", select)
+    monkeypatch.setattr(runtime_repair, "run_caller_owned", run)
+    with pytest.raises(OwnedCleanupError) as caught:
+        self_update.run_tier(
+            "sweep", opted_in=True, home=tmp_path,
+            runner=self_update_types.default_command_runner,
+        )
+    assert caught.value is retained and len(attempts) == 1
+
+
+def test_watchdog_does_not_consult_suite_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        self_update_suite, "read_update_ownership",
+        lambda *args: pytest.fail("watchdog does not depend on suite ownership"),
+    )
+    monkeypatch.setattr(
+        self_update, "ensure_watchdog", lambda **kwargs: [StepResult("dtssh-launcher", "ok")],
+    )
+    result = self_update.run_tier(
+        "watchdog", opted_in=True, home=tmp_path,
+        process_lister=lambda: [], launcher_starter=lambda config: False,
+        host_healer=lambda: StepResult("dtssh-host-health", "ok"),
+        mesh_refresher=lambda: StepResult("mesh", "ok"),
+    )
+    assert result.ok
+
+
+def test_manual_update_keeps_existing_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runtime_repair, "select_engine", lambda home:
+                        pytest.fail("manual updates do not depend on automatic support"))
+    calls: list[list[str]] = []
+
+    def spawn(argv: list[str], **kwargs: Any) -> tuple[SimpleNamespace, None]:
+        calls.append(argv)
+        return SimpleNamespace(
+            returncode=0, communicate=lambda **kwargs: ("manual result", ""),
+        ), None
+
+    monkeypatch.setattr(shutil, "which", lambda binary: None)
+    monkeypatch.setattr(self_update_types, "spawn_sync_in_kill_on_close_job", spawn)
+    command = ["agent-worktrees", "-p", "example", "update", "--no-manager"]
+    result = self_update_types.default_command_runner(command)
+    assert calls == [command] and result.stdout == "manual result"
+    assert result.dispatch_attempted is None
+
+
+@pytest.mark.parametrize("expires", [False, True])
+def test_qualification_consumes_execution_budget_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expires: bool,
+) -> None:
+    clock = {"now": 100.0}
+    monkeypatch.setattr(self_update_suite, "monotonic", lambda: clock["now"])
+    selected = runtime_repair.EngineSelection(["retained"], tmp_path / "engine", {})
+
+    def select(home: Path) -> runtime_repair.EngineSelection:
+        clock["now"] += 2
+        return selected
+
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if "--inventory" in argv:
+            assert kwargs["timeout"] == 8
+            clock["now"] += 9 if expires else 3
+            return subprocess.CompletedProcess(argv, 0, _inventory(selected), "")
+        assert not expires and kwargs["timeout"] == 5
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(runtime_repair, "select_engine", select)
+    monkeypatch.setattr(runtime_repair, "run_caller_owned", run)
+    result = self_update_types.default_command_runner(
+        ["agent-worktrees", "update", "--auto"], timeout=10,
+    )
+    assert len(calls) == (1 if expires else 2)
+    assert result.returncode == (124 if expires else 0)
+    assert result.dispatch_attempted is (not expires)

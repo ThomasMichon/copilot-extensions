@@ -269,7 +269,7 @@ def test_default_runner_keeps_selected_environment(
         assert kwargs["max_stdout_bytes"] == runtime_repair.INVENTORY_LIMIT
         return subprocess.CompletedProcess(argv, 3, "real result", "diagnostic")
 
-    monkeypatch.setattr(reconcile, "run_caller_owned", run)
+    monkeypatch.setattr(runtime_repair, "run_caller_owned", run)
     monkeypatch.setattr(shutil, "which", lambda *args: pytest.fail("no PATH selection"))
     result = reconcile._runtime_command_runner(
         ["retained-engine", "update"], timeout=10, environment=environment,
