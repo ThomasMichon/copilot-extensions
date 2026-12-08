@@ -1728,31 +1728,37 @@ launched mesh Host is a later change.
 - **Per-user directory.** The bundle and Host logs live under
   `$HOME/.cache/agent-bridge/session-host`, resolved over SSH, rather than a
   shared temporary directory where another account's files could collide or
-  be read. Every copy and every reuse check first requires that directory to
-  be a real directory the account owns (not a symlink) and makes it `0700`.
+  be read. Every copy and every reuse check first requires that no account
+  but root and this one can replace the directory or any existing ancestor
+  (both the logical and the symlink-resolved path), that the directory is a
+  real directory the account owns and nobody else can write, and then makes
+  it `0700`. A directory others can write is refused, never repaired. A file
+  directly below `/` is refused before any command runs.
 - **Durable admission.** A detached launch outlives the bridge, so the
-  caller passes `launch_admission(session_id, nonce)`. It durably records the
-  submission before the launch command is sent and raises while an earlier
-  submission for the session is unresolved. Without it, or when it fails,
-  `MeshSshSpawner.spawn` raises `RemoteSpawnCleanupPendingError` and sends
-  nothing.
-- **Refuse unless provably gone** (`ssh_relaunch_gate.py`). Before it
-  launches, the spawner inspects the earlier Host read-only and requires:
-  - usable Linux boot and process evidence, even for a session never launched;
-  - for an indexed launch (`expect_record`, or `build_ssh_spawner(record=...)`),
-    a transport rebuilt from and bound to the recorded endpoint, and an
-    authority whose nonce and both PIDs match the record; a record without an
-    authority needs both recorded PIDs;
-  - a read-only census (`remote_stop.py`, `inspect_only`) showing the old
-    launch's Host, child and session are gone, or that the machine rebooted.
-  An unreachable machine, a drifted destination, unparseable output or a Host
-  that may still run raises `RemoteSpawnCleanupPendingError`, so the caller
-  keeps the session's ownership.
+  caller holds the session's launch lock from the probe until the Host is
+  indexed and passes `launch_admission(session_id, nonce)`. Through the launch
+  fence it verifies that the session has no index row and an unchanged owner
+  generation, durably records the submission before the launch command is
+  sent, and raises while an earlier submission for the session is
+  unresolved. Without it, or when it fails, `MeshSshSpawner.spawn` raises
+  `RemoteSpawnCleanupPendingError` and sends nothing.
+- **Fresh launch only.** Before it launches, the spawner runs one read-only
+  probe and requires a Linux boot id, a readable pid 1, the full `/proc` view
+  the verified stop needs (`remote_stop.procfs_view_command`), and no earlier
+  launch's authority file for the session. The launch command never deletes
+  an authority file: one that appeared after the probe makes it exit
+  `STATE_EXISTS_EXIT` without starting anything. Relaunching over an earlier
+  launch is a later change. An unreachable machine, a drifted destination,
+  unparseable output, a timeout or any earlier launch raises
+  `RemoteSpawnCleanupPendingError`, so the caller keeps the session's
+  ownership.
 - **Ready means this launch.** The ready poll accepts only a state file that
   parses as a full authority for this session, carries this launch's nonce
   and the Host protocol version, and reports `running`.
 - **Verified bundle.** A bundle already on the far side is reused only when
-  its size and SHA-256 match the local one; a symlink is never followed.
+  it is a regular file the account owns, not a symlink or hard link and not
+  writable by others, and its size and SHA-256 match the local one. Anything
+  else is replaced.
 - **Value-free errors.** Preflight and launch errors carry the exit status and
   whether stderr was present, never far-side output. Any other error becomes a
   generic one of the same allowed type. Every error is raised detached from
@@ -1761,8 +1767,9 @@ launched mesh Host is a later change.
   redacted policy above. Launch-time relay serving probes run over the mesh
   transport, whose errors never chain far-side detail. The base spawner
   exposes these as overridable seams (`redact_ssh_diagnostics`,
-  `_ensure_bundle`, `_remote_failure_detail`, `_admit_launch`), so CodeSpace
-  and container launches keep their existing behavior.
+  `_ensure_bundle`, `_remote_failure_detail`, `_admit_launch`,
+  `replace_launch_state`), so CodeSpace and container launches keep their
+  existing behavior.
 - **Inherited stop.** Cleanup of a launch that failed after the Host started
   uses the Host-owned verified stop (`remote_stop.py`); the bridge sends no
   signal of its own.

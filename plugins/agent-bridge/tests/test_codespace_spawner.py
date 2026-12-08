@@ -672,6 +672,35 @@ def test_build_remote_launch_threads_reap_bounds() -> None:
     assert "--active-reap-seconds 1800.0" in cmd
 
 
+@pytest.mark.skipif(shutil.which("bash") is None or os.name != "posix", reason="POSIX shell")
+@pytest.mark.parametrize("existing", ["file", "dangling-symlink"])
+def test_a_launch_that_keeps_state_starts_nothing_over_an_existing_authority(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: str,
+) -> None:
+    monkeypatch.setattr(sp, "wrap_login_shell", lambda command: command)
+    state = tmp_path / "hosts" / "host-s1.json"
+    state.parent.mkdir()
+    if existing == "file":
+        state.write_text("earlier launch", encoding="utf-8")
+    else:
+        state.symlink_to(tmp_path / "missing")
+    log = tmp_path / "host-s1.log"
+    cmd = sp.build_remote_launch(
+        str(tmp_path / "missing-bundle.pyz"), str(state), str(log),
+        ["copilot", "--acp", "--stdio"], replace_state=False,
+    )
+    assert "rm -f" not in cmd
+
+    result = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == sp.STATE_EXISTS_EXIT
+    assert "launched" not in result.stdout
+    assert state.is_symlink() == (existing == "dangling-symlink")
+    if existing == "file":
+        assert state.read_text(encoding="utf-8") == "earlier launch"
+    assert not log.exists()
+
+
 # -- spawn happy path -----------------------------------------------------
 @pytest.mark.asyncio
 async def test_codespace_spawner_ships_launches_forwards(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -850,8 +879,7 @@ async def test_remote_authority_without_a_nonce_never_stops_a_survivor(
     # the recorded processes and the Host's whole session are gone.
     assert t.stops == ([{
         "marker": STOP_MARKER, "path": "", "session_id": "sess1", "nonce_sha256": "",
-        "pids": [111, 222], "wait": 10.0, "retire": False, "inspect": False,
-        "boot": "boot-one",
+        "pids": [111, 222], "wait": 10.0, "retire": False, "boot": "boot-one",
     }] if checked else [])
 
 

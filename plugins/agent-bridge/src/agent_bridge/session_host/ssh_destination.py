@@ -124,6 +124,16 @@ class SshTransportError(SshDestinationError):
     """
 
 
+class SshTransportTimeout(SshTransportError):
+    """A far-side SSH operation outlived its deadline (inconclusive, never dead).
+
+    Deliberately not a ``TimeoutError``: it stays a value-free
+    :class:`SshTransportError` (a ``ConnectionError``) for callers that only
+    know that type, while callers that treat a slow far side differently from
+    a failed one can tell the two apart.
+    """
+
+
 class SshEndpointError(SshDestinationError, ValueError):
     """A recorded ``kind="ssh"`` endpoint is malformed.
 

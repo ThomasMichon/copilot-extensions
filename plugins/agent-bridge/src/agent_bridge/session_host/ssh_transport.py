@@ -62,7 +62,6 @@ closing this master -- or restarting the bridge -- never ends a Host.
 from __future__ import annotations
 
 import asyncio
-import posixpath
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -85,6 +84,7 @@ from .ssh_destination import (
     SshDestinationError,
     SshEndpointError,
     SshTransportError,
+    SshTransportTimeout,
     checked_pin_options,
     checked_profile_name,
     checked_remote_path,
@@ -112,6 +112,7 @@ from .ssh_remote_scripts import (
     is_home,
     is_remote_path,
     parse_home_reply,
+    private_file_path,
     read_and_digest,
     sh_command,
     verify_script,
@@ -208,11 +209,6 @@ class MeshSshTransport:
     @property
     def host_alias(self) -> str:
         return self._config.host_alias
-
-    @property
-    def expected_destination(self) -> dict[str, str] | None:
-        """The recorded destination this transport is pinned to, if rebuilt."""
-        return dict(self._expected) if self._expected is not None else None
 
     async def run(
         self,
@@ -441,10 +437,7 @@ class MeshSshTransport:
         copy is never replayed. One ``timeout`` covers reading and hashing the
         local file and the copy.
         """
-        path = checked_remote_path(remote_path)
-        directory = posixpath.dirname(path)
-        if directory == "/":
-            raise ValueError("refusing to install a Session Host file directly below /")
+        path = private_file_path(remote_path)
 
         async def body(deadline: float) -> tuple[int, str, str]:
             payload, size, digest = await asyncio.to_thread(read_and_digest, local_path)
@@ -479,9 +472,10 @@ class MeshSshTransport:
         the file is absent or differs. A far side without a SHA-256 tool or a
         malformed reply raises a value-free :class:`SshRemoteError`; a
         connection failure raises :class:`SshTransportError` and is never read
-        as "absent".
+        as "absent". ``remote_path`` is checked as :meth:`push_file` checks it,
+        before anything is sent: its directory is made private too.
         """
-        path = checked_remote_path(remote_path)
+        path = private_file_path(remote_path)
 
         async def body(deadline: float) -> tuple[int, str, str]:
             _payload, size, digest = await asyncio.to_thread(read_and_digest, local_path)
@@ -565,7 +559,9 @@ class MeshSshTransport:
         original (whose message can hold the login user, host or raw ``ssh``
         output). The caller gets control back at the deadline even while
         ssh-manager is still reaping a cancelled ``ssh`` process; that cleanup
-        is tracked for :meth:`aclose`. ``CancelledError`` is a
+        is tracked for :meth:`aclose`. A timeout (the deadline, or a command
+        ssh-manager reports as timed out) is the :class:`SshTransportTimeout`
+        subtype. ``CancelledError`` is a
         ``BaseException`` and always propagates.
         """
         budget = max(timeout, 0.0)
@@ -581,6 +577,8 @@ class MeshSshTransport:
             outcome = "timed out"
         except Exception:  # noqa: BLE001 -- normalized below, never chained
             pass
+        if outcome == "timed out":
+            raise SshTransportTimeout(f"the mesh SSH Session Host {what} timed out")
         raise SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
 
 
@@ -815,10 +813,7 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
 
 
 def ssh_transport_from_endpoint(
-    endpoint: object,
-    *,
-    manager: ConnectionManager | None = None,
-    reverse_forwards: Iterable[str] | None = None,
+    endpoint: object, *, manager: ConnectionManager | None = None,
 ) -> MeshSshTransport:
     """Rebuild the mesh transport recorded in a ``kind="ssh"`` endpoint.
 
@@ -832,15 +827,12 @@ def ssh_transport_from_endpoint(
     The transport only connects to the destination the endpoint recorded and
     derives its pins from that record; a missing Host directory or any drift
     surfaces as :class:`SshDestinationError` on first use, so recovery
-    classifies it as inconclusive too. ``reverse_forwards`` replaces the
-    recorded relay specs (a relaunch carries the new launch's credential
-    relays); ``None`` keeps the recorded ones.
+    classifies it as inconclusive too.
     """
     fields = _endpoint_fields(endpoint)
-    forwards = fields["reverse_forwards"] if reverse_forwards is None else list(reverse_forwards)
     transport = MeshSshTransport(
         fields["host_alias"],
-        reverse_forwards=forwards,
+        reverse_forwards=fields["reverse_forwards"],
         manager=manager,
         expected_destination=fields["expected_destination"],
     )

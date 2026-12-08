@@ -1,20 +1,21 @@
 """Launch contract and diagnostic seams for far-side mesh SSH Session Hosts.
 
-Every far-side observation the bridge can make about an earlier Host before
-it launches -- a live or exited Host, a reboot, a missing or foreign
-authority, malformed probe output, missing boot or process evidence, a
-surviving session member, an unreachable machine, a probe timeout,
-destination drift, an unresolvable profile -- is one row of :data:`ROWS`.
-Each row states whether a launch proceeds (``launch``) or is refused
-(:class:`RemoteSpawnCleanupPendingError`), both for a fresh session and for
-one whose indexed launch was registered (:meth:`MeshSshSpawner.expect_record`).
-A row's ``census`` is what the verified stop's read-only session census
-(:mod:`.remote_stop`, ``inspect_only``) reports for that far side.
+Every far-side observation the bridge can make before a fresh launch -- an
+earlier launch's authority file (live, exited, foreign or unusable), missing
+boot or process evidence, a filtered or unreadable ``/proc`` view, malformed
+probe output, an unreachable machine, a probe timeout, destination drift, an
+unresolvable profile -- is one row of :data:`ROWS`. Each row states whether
+the launch proceeds (``launch``) or is refused
+(:class:`RemoteSpawnCleanupPendingError`). A row's ``procfs`` is what the
+verified stop's ``/proc`` view check (:func:`.remote_stop.procfs_view_command`)
+reports for that far side.
 
-The table is the spec: every non-definitive observation refuses. The fuzz
-cases mutate each probe field to every wrong JSON shape and check that no
-shape turns a live Host into a launchable one. Far-side commands are asserted
-read-only throughout.
+The table is the spec: a launch proceeds only over a far side with no earlier
+authority file, a usable boot id and pid 1, and the full ``/proc`` view;
+relaunching over an earlier launch is refused. The fuzz cases mutate each
+probe field to every wrong JSON shape and check that no shape turns an
+earlier launch, or missing evidence, into a launchable far side. Far-side
+commands are asserted read-only throughout.
 
 The seam tests then run the real launch against a scripted far side and check
 that the mesh spawner's errors, forward and relays never carry far-side text.
@@ -22,10 +23,8 @@ that the mesh spawner's errors, forward and relays never carry far-side text.
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import copy
-import hashlib
 import json
 import logging
 import shlex
@@ -43,9 +42,9 @@ from agent_bridge.session_host import endpoints as endpoints_mod
 from agent_bridge.session_host import ssh_transport as ssh_transport_module
 from agent_bridge.session_host import spawner as spawner_module
 from agent_bridge.session_host import ssh_spawner as ssh_spawner_module
-from agent_bridge.session_host.host_index import HostRecord
-from agent_bridge.session_host.remote_stop import STOP_MARKER
+from agent_bridge.session_host.remote_stop import PROCFS_VIEW_MARKER, STOP_MARKER
 from agent_bridge.session_host.spawner import (
+    STATE_EXISTS_EXIT,
     CodeSpaceSpawner,
     RemoteLaunchStageError,
     RemoteSpawnCleanupPendingError,
@@ -53,7 +52,7 @@ from agent_bridge.session_host.spawner import (
 from agent_bridge.session_host.ssh_destination import (
     SshDestinationError,
     SshTransportError,
-    pinned_config,
+    SshTransportTimeout,
 )
 from agent_bridge.session_host.ssh_probe import PROBE_MARKER
 from agent_bridge.session_host.ssh_spawner import (
@@ -65,10 +64,6 @@ from agent_bridge.spawn_target import SpawnTarget
 
 STATE = "/home/u/.agent-bridge/session-hosts/host-s1.json"
 REMOTE_DIR = "/home/u/.cache/agent-bridge/session-host"
-MACHINE_ID = "0123456789abcdef0123456789abcdef"
-DESTINATION = {
-    "hostname": "machine-a.example", "port": "22", "user": "u", "machine_id": MACHINE_ID,
-}
 _FORBIDDEN = ("kill", "unlink", "remove(", "rm ")
 #: Far-side text a redacted mesh error or log must never carry.
 SECRET = "u@machine-a.example:/home/u/private"
@@ -118,15 +113,12 @@ def _out(
     )
 
 
-def _verdict(state: str, reason: str) -> str:
-    verdict = {"state": state, "reason": reason, "authority": "kept"}
-    return STOP_MARKER + json.dumps(verdict)
+def _view(view: str) -> str:
+    return f"{PROCFS_VIEW_MARKER}{view}\n"
 
 
-#: The census verdicts a row can script (see :mod:`.remote_stop`).
-EMPTY = _verdict("gone", "host exited")
-REBOOTED = _verdict("gone", "far side rebooted")
-MEMBERS = _verdict("pending", "session members outlived the host")
+#: The ``/proc`` view readings a row can script (see :mod:`.remote_stop`).
+FULL = _view("full")
 
 
 LIVE = {100: ("present", "1"), 101: ("present", "2")}
@@ -139,78 +131,48 @@ EXITED = _out(GONE)
 
 @dataclass(frozen=True)
 class Row:
-    """One far-side observation and whether each launch proceeds."""
+    """One far-side observation and whether a fresh launch proceeds."""
 
     id: str
     outputs: tuple[Output, ...]
-    spawn_fresh: str
-    spawn_expected: str
-    census: Output = EMPTY
+    spawn: str
+    procfs: Output = FULL
 
 
-def _held(
-    id: str, *outputs: Output, spawn_fresh: str = "refuse", census: Output = EMPTY,
-) -> Row:
-    """A non-definitive observation: refuse an indexed launch."""
-    return Row(id, outputs, spawn_fresh, "refuse", census)
+def _held(id: str, *outputs: Output, procfs: Output = FULL) -> Row:
+    """An observation a fresh launch must not proceed over."""
+    return Row(id, outputs, "refuse", procfs)
 
 
 #: The earlier launch's authority with other processes, all gone.
 OTHER_PIDS = _out(
     {200: ("absent", ""), 201: ("zombie", "2")}, pid=200, host_pid=200, child_pid=201,
 )
+#: No earlier authority file, a usable boot id and pid 1.
+CLEAN = _out(GONE, absent=True)
 
 
 ROWS: tuple[Row, ...] = (
-    # Definitive: a live Host for this launch.
-    Row("live", (_out(LIVE), EXITED), "refuse", "refuse"),
-    Row(
+    # No earlier launch: the fresh launch proceeds. Processes the probe was
+    # not asked about (an earlier launch's pids, alive or not) change nothing.
+    Row("no-authority-pids-gone", (CLEAN,), "launch"),
+    Row("no-authority-pids-live", (_out(LIVE, absent=True),), "launch"),
+    Row("no-authority-pids-unlisted", (json.dumps(_probe({})),), "launch"),
+    # An earlier launch's authority file: relaunching over it is refused,
+    # whether its Host is live or provably gone.
+    _held("live", _out(LIVE), EXITED),
+    _held(
         "live-child-exited",
-        (_out(HOST_ONLY, state="child_exited"), _out(BOTH_ABSENT, state="child_exited")),
-        "refuse", "refuse",
+        _out(HOST_ONLY, state="child_exited"), _out(BOTH_ABSENT, state="child_exited"),
     ),
-    Row("live-other-nonce", (_out(LIVE, nonce="m"),), "refuse", "refuse"),
-    Row("live-bad-relay-spec", (_out(LIVE, reverse_forwards=["0.0.0.0:1:2"]),), "refuse", "refuse"),
-    # Definitive: every recorded process is proven gone.
-    Row("dead", (_out(GONE),), "launch", "launch"),
-    Row("dead-zombies", (_out({100: ("zombie", "1"), 101: ("zombie", "2")}),), "launch", "launch"),
-    Row("dead-rebooted", (_out(LIVE, probe_boot="new-boot"),), "launch", "launch", REBOOTED),
-    Row("dead-after-child-exited", (_out(BOTH_ABSENT, state="child_exited"),), "launch", "launch"),
-    # Both processes gone, but the old session is not proven empty.
-    _held("dead-session-members", _out(GONE), census=MEMBERS),
-    _held(
-        "dead-census-unsettled", _out(GONE),
-        census=_verdict("pending", "session census unsettled"),
-    ),
-    _held(
-        "dead-process-view-filtered", _out(GONE),
-        census=_verdict("pending", "process view filtered"),
-    ),
-    _held("dead-census-failed", _out(GONE), census=ConnectionError("no route to host")),
-    _held("dead-census-garbled", _out(GONE), census="not a verdict"),
-    # An authority that is dead but names another launch than the index.
-    _held("dead-other-nonce", _out(GONE, nonce="m"), spawn_fresh="launch"),
-    _held("dead-other-pids", OTHER_PIDS, spawn_fresh="launch"),
-    # No authority: an indexed launch proceeds only once its session is empty.
-    Row("no-authority-pids-gone", (_out(GONE, absent=True),), "launch", "launch"),
-    _held(
-        "no-authority-pids-live", _out(LIVE, absent=True), spawn_fresh="launch",
-        census=_verdict("pending", "a recorded pid is present without an authority"),
-    ),
-    _held(
-        "no-authority-session-members", _out(GONE, absent=True), spawn_fresh="launch",
-        census=MEMBERS,
-    ),
-    _held(
-        "no-authority-pids-unlisted", json.dumps(_probe({})), spawn_fresh="launch",
-        census=_verdict("pending", "process evidence unreadable"),
-    ),
-    # No usable boot id or process table: nothing could ever be proven gone.
-    _held("no-authority-no-boot-id", _out(GONE, absent=True, probe_boot="")),
-    _held("no-authority-no-pid-1", _out(GONE, absent=True, init=None)),
-    _held("no-authority-pid-1-unreadable", _out(GONE, absent=True, init=("unreadable", ""))),
-    _held("no-authority-pid-1-absent", _out(GONE, absent=True, init=("absent", ""))),
-    # Authority present but not this session's, or unusable.
+    _held("live-other-nonce", _out(LIVE, nonce="m")),
+    _held("live-bad-relay-spec", _out(LIVE, reverse_forwards=["0.0.0.0:1:2"])),
+    _held("dead", _out(GONE)),
+    _held("dead-zombies", _out({100: ("zombie", "1"), 101: ("zombie", "2")})),
+    _held("dead-rebooted", _out(LIVE, probe_boot="new-boot")),
+    _held("dead-after-child-exited", _out(BOTH_ABSENT, state="child_exited")),
+    _held("dead-other-nonce", _out(GONE, nonce="m")),
+    _held("dead-other-pids", OTHER_PIDS),
     _held("foreign-session", _out(LIVE, session_id="s2")),
     _held("authority-malformed", _out(LIVE, status="malformed")),
     _held("authority-unreadable", _out(LIVE, status="unreadable")),
@@ -218,18 +180,28 @@ ROWS: tuple[Row, ...] = (
     _held("authority-host-pid-text", _out(LIVE, host_pid="100")),
     _held("authority-empty-boot-id", _out(LIVE, boot_id="")),
     _held("authority-stopped-but-running", _out(LIVE, state="stopped")),
-    # Process evidence that proves neither life nor death.
     _held("start-time-mismatch", _out({100: ("present", "9"), 101: ("present", "2")})),
-    _held("no-boot-id-processes-live", _out(LIVE, probe_boot="")),
-    _held("no-boot-id-processes-gone", _out(GONE, probe_boot="")),
     _held("lone-host-survivor", _out(HOST_ONLY)),
     _held("lone-child-survivor", _out(CHILD_ONLY)),
     _held("pids-unlisted", _out({})),
     _held("pids-unreadable", _out({100: ("unreadable", ""), 101: ("unreadable", "")})),
+    # No usable boot id or process table: nothing could ever be proven gone.
+    _held("no-authority-no-boot-id", _out(GONE, absent=True, probe_boot="")),
+    _held("no-authority-no-pid-1", _out(GONE, absent=True, init=None)),
+    _held("no-authority-pid-1-unreadable", _out(GONE, absent=True, init=("unreadable", ""))),
+    _held("no-authority-pid-1-absent", _out(GONE, absent=True, init=("absent", ""))),
+    _held("no-boot-id-processes-live", _out(LIVE, probe_boot="")),
+    # A /proc view the verified stop could not confirm an exit through.
+    _held("procfs-filtered", CLEAN, procfs=_view("filtered")),
+    _held("procfs-unreadable", CLEAN, procfs=_view("unreadable")),
+    _held("procfs-garbled", CLEAN, procfs="full"),
+    _held("procfs-unknown-view", CLEAN, procfs=_view("partial")),
+    _held("procfs-failed", CLEAN, procfs=ConnectionError("no route to host")),
+    _held("procfs-timeout", CLEAN, procfs=SshTransportTimeout("timed out")),
     # Probe output that cannot be read.
     _held("output-not-json", "not json"),
     _held("output-foreign-marker", json.dumps({"marker": "other"})),
-    _held("output-truncated", EXITED[: len(EXITED) // 2]),
+    _held("output-truncated", CLEAN[: len(CLEAN) // 2]),
     # The machine itself cannot be inspected.
     _held("unreachable", ConnectionError("no route to host")),
     _held(
@@ -237,6 +209,7 @@ ROWS: tuple[Row, ...] = (
         SshTransportError("the mesh SSH Session Host probe lost its SSH connection"),
     ),
     _held("probe-timeout", asyncio.TimeoutError()),
+    _held("transport-timeout", SshTransportTimeout("timed out")),
     _held("destination-drift", SshDestinationError("alias now resolves elsewhere")),
     _held("profile-unresolvable", SSHProfileResolutionError("profile removed")),
 )
@@ -250,36 +223,26 @@ def _fresh(outputs: tuple[Output, ...]) -> list[Output]:
     ]
 
 
-def stop_args(command: str) -> dict[str, Any]:
-    """The JSON arguments a :func:`.remote_stop.remote_stop_command` carries."""
-    script = shlex.split(command)[-1]
-    first = script.splitlines()[0]
-    assert first.startswith("ARGS = "), first
-    args: dict[str, Any] = json.loads(ast.literal_eval(first[len("ARGS = "):]))
-    return args
-
-
 class _FakeTransport:
     """Far-side double answering each probe from a scripted sequence.
 
-    A session census (a :mod:`.remote_stop` command) is answered with
-    ``census``; it must be the read-only ``inspect_only`` form.
+    The ``/proc`` view check (:func:`.remote_stop.procfs_view_command`) is
+    answered with ``procfs``.
     """
 
     boundary = "ssh"
     host_alias = "mesh-a"
 
-    def __init__(self, outputs: tuple[Output, ...], census: Output = EMPTY) -> None:
+    def __init__(self, outputs: tuple[Output, ...], procfs: Output = FULL) -> None:
         self.outputs = _fresh(outputs)
-        self.census = _fresh((census,))[0]
+        self.procfs = _fresh((procfs,))[0]
         self.commands: list[str] = []
         self.remote_dir = REMOTE_DIR
-        self.expected_destination: dict[str, str] | None = dict(DESTINATION)
 
     async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         self.commands.append(command)
-        if STOP_MARKER in command:
-            output = self.census
+        if PROCFS_VIEW_MARKER in command:
+            output = self.procfs
         else:
             output = self.outputs.pop(0) if len(self.outputs) > 1 else self.outputs[0]
         if isinstance(output, BaseException):
@@ -298,15 +261,9 @@ class _FakeTransport:
     def reverse_forwards(self) -> list[str]:
         return []
 
-    def censuses(self) -> list[dict[str, Any]]:
-        return [stop_args(command) for command in self.commands if STOP_MARKER in command]
-
     def assert_read_only(self) -> None:
         for command in self.commands:
-            if STOP_MARKER in command:
-                args = stop_args(command)
-                assert args["inspect"] is True and args["retire"] is False, args
-                continue
+            assert STOP_MARKER not in command, "a fresh launch never asks a Host to stop"
             assert not any(word in command for word in _FORBIDDEN), command
 
 
@@ -333,44 +290,18 @@ def _spawner(transport: Any, **kwargs: Any) -> MeshSshSpawner:
     return MeshSshSpawner(cast(Any, transport), remote_dir=REMOTE_DIR, **kwargs)
 
 
-def _endpoint() -> dict[str, Any]:
-    config = pinned_config(SSHConfig(host_alias="mesh-a"), DESTINATION)
-    endpoint = endpoints_mod.endpoint_from_ssh_config(
-        config, 4242, 0, kind="ssh", reverse_forwards=[],
-        extra={
-            "mesh_host": "mesh-a", "remote_dir": REMOTE_DIR,
-            "ssh_destination": dict(DESTINATION),
-        },
-    )
-    loaded: dict[str, Any] = json.loads(json.dumps(endpoint))
-    return loaded
-
-
-def _indexed(**overrides: Any) -> HostRecord:
-    values: dict[str, Any] = {
-        "session_id": "s1", "port": 4242, "host_pid": 100, "child_pid": 101,
-        "state_file": STATE, "nonce": "n", "boundary": "ssh", "endpoint": _endpoint(),
-        "extra": {"remote_authority_v2": True},
-    }
-    values.update(overrides)
-    return HostRecord(**values)
-
-
 _LAUNCHED = object()
 
 
 async def _spawn_outcome(
-    outputs: tuple[Output, ...], monkeypatch: pytest.MonkeyPatch, *, expected: bool,
-    census: Output = EMPTY,
+    outputs: tuple[Output, ...], monkeypatch: pytest.MonkeyPatch, *, procfs: Output = FULL,
 ) -> str:
     async def fake_spawn(self: Any, child_argv: list[str], **kwargs: Any) -> object:
         return _LAUNCHED
 
     monkeypatch.setattr(CodeSpaceSpawner, "spawn", fake_spawn)
-    transport = _FakeTransport(outputs, census)
+    transport = _FakeTransport(outputs, procfs)
     spawner = _spawner(transport)
-    if expected:
-        spawner.expect_record(_indexed())
     try:
         result: object = await spawner.spawn(["copilot"], session_id="s1")
     except RemoteSpawnCleanupPendingError as exc:
@@ -383,14 +314,10 @@ async def _spawn_outcome(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expected", [False, True], ids=["fresh", "indexed"])
 @pytest.mark.parametrize("row", ROWS, ids=_IDS)
-async def test_spawn_follows_the_contract(
-    row: Row, expected: bool, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    want = row.spawn_expected if expected else row.spawn_fresh
-    outcome = await _spawn_outcome(row.outputs, monkeypatch, expected=expected, census=row.census)
-    assert outcome == want
+async def test_spawn_follows_the_contract(row: Row, monkeypatch: pytest.MonkeyPatch) -> None:
+    outcome = await _spawn_outcome(row.outputs, monkeypatch, procfs=row.procfs)
+    assert outcome == row.spawn
 
 
 # -- probe-output fuzz ------------------------------------------------------
@@ -412,7 +339,13 @@ _PATHS: tuple[tuple[str, ...], ...] = (
 _BASES: dict[str, Callable[[], dict[str, Any]]] = {
     "live": lambda: _probe(LIVE, record=_authority()),
     "dead": lambda: _probe(GONE, record=_authority()),
+    "clean": lambda: _probe(GONE),
 }
+#: Probe fields of a launchable far side that must hold their exact value.
+_CLEAN_REQUIRED: tuple[tuple[str, ...], ...] = (
+    ("marker",), ("authority",), ("boot_id",), ("procs",), ("procs", "1"),
+    ("procs", "1", "status"),
+)
 
 
 def _mutated(base: dict[str, Any], path: tuple[str, ...], value: object) -> str:
@@ -427,19 +360,29 @@ def _mutated(base: dict[str, Any], path: tuple[str, ...], value: object) -> str:
     return json.dumps(data)
 
 
+#: Every (base, field) pair; a clean far side has no authority record fields.
+_FUZZ = [
+    (base, path)
+    for base in _BASES
+    for path in (*_PATHS, *_CLEAN_REQUIRED[-2:])
+    if not (base == "clean" and path[0] == "record" and len(path) > 1)
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", _PATHS, ids=[".".join(path) for path in _PATHS])
-@pytest.mark.parametrize("base", list(_BASES))
-async def test_wrong_shaped_probe_fields_never_launch_over_a_live_host(
+@pytest.mark.parametrize(
+    ("base", "path"), _FUZZ, ids=[f"{base}-{'.'.join(path)}" for base, path in _FUZZ],
+)
+async def test_wrong_shaped_probe_fields_never_launch_over_an_earlier_launch(
     base: str, path: tuple[str, ...], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for value in _WRONG_SHAPES:
         shape = "missing" if value is _MISSING else json.dumps(value)
         outputs: tuple[Output, ...] = (_mutated(_BASES[base](), path, value),)
         # Any other exception type escapes _spawn_outcome and fails the case.
-        spawn = await _spawn_outcome(outputs, monkeypatch, expected=True)
+        spawn = await _spawn_outcome(outputs, monkeypatch)
         case = f"{base} {'.'.join(path)}={shape}: spawn={spawn}"
-        if base == "live":
+        if base != "clean" or path in _CLEAN_REQUIRED:
             assert spawn == "refuse", case
         else:
             assert spawn in ("launch", "refuse"), case
@@ -514,7 +457,6 @@ class _MeshFarSide:
         self.pushed: list[str] = []
         self.verify_calls = 0
         self.remote_dir: str | None = None
-        self.expected_destination: dict[str, str] | None = None
 
     def launched(self) -> bool:
         return any("setsid nohup" in command for command in self.commands)
@@ -531,6 +473,8 @@ class _MeshFarSide:
 
     async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         self.commands.append(command)
+        if PROCFS_VIEW_MARKER in command:
+            return 0, FULL, ""
         if PROBE_MARKER in command:
             return 0, json.dumps(_probe({}, record=None)), ""
         if STOP_MARKER in command:
@@ -619,6 +563,29 @@ async def test_mesh_launch_errors_carry_no_far_side_output(stage: str) -> None:
     assert "rc=1, stderr present" in str(caught.value)
 
 
+@pytest.mark.parametrize(("fields", "text"), [
+    ({"stage": "launch", "returncode": 1, "stderr_present": True},
+     "remote Session Host launch failed (rc=1, stderr present)"),
+    ({"stage": "preflight", "returncode": 2, "stderr_present": False},
+     "remote Session Host bundle preflight failed (rc=2, stderr empty)"),
+    ({"stage": "launch"}, "remote Session Host launch failed"),
+    ({"stage": "launch", "returncode": True, "stderr_present": 1},
+     "remote Session Host launch failed"),
+    ({"stage": SECRET, "returncode": 1, "stderr_present": True},
+     "remote Session Host launch stage failed"),
+    ({}, "remote Session Host launch stage failed"),
+])
+def test_stage_errors_render_only_their_validated_fields(
+    fields: dict[str, Any], text: str,
+) -> None:
+    error = RemoteLaunchStageError(f"remote Session Host launch failed: {SECRET}", **fields)
+
+    rendered = error.value_free()
+
+    assert str(rendered) == text
+    assert SECRET not in repr(vars(rendered))
+
+
 async def _failing_callback(argv: list[str]) -> list[str]:
     raise RuntimeError(f"remote Session Host launch failed: {SECRET}")
 
@@ -641,6 +608,27 @@ async def test_mesh_redacts_foreign_errors_whatever_their_wording(source: str) -
 
     assert type(caught.value) is RuntimeError
     assert str(caught.value) == "the mesh SSH Session Host launch failed (RuntimeError)"
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+async def test_mesh_renders_a_propagated_stage_error_from_its_fields() -> None:
+    # A stage error raised outside the redacted boundary (here by a callback)
+    # still carries raw output in its message; only its fields cross.
+    async def raise_stage_error(argv: list[str]) -> list[str]:
+        raise RemoteLaunchStageError(
+            f"remote Session Host launch failed: {SECRET}",
+            stage="launch", returncode=1, stderr_present=True,
+        )
+
+    spawner = _spawner(_MeshFarSide(state=_READY), ready_timeout=5)
+    spawner.prepare_child = raise_stage_error
+
+    with pytest.raises(RemoteLaunchStageError) as caught:
+        await spawner.spawn(["copilot"], session_id="s1")
+
+    assert str(caught.value) == "remote Session Host launch failed (rc=1, stderr present)"
     _assert_value_free(caught.value)
 
 
@@ -782,88 +770,35 @@ async def test_mesh_refuses_to_launch_without_or_against_its_admission() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unbound", [
-    {"expected_destination": None},
-    {"expected_destination": {**DESTINATION, "machine_id": "f" * 32}},
-    {"host_alias": "mesh-b"},
-    {"remote_dir": "/home/u/elsewhere"},
-])
-async def test_mesh_indexed_launch_refuses_an_unbound_transport(
-    unbound: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.usefixtures("_launchable")
+async def test_mesh_launch_starts_nothing_over_an_authority_that_appeared(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Only a transport rebuilt from the record is pinned to its machine; any
-    # other would inspect (and relaunch on) whatever the alias resolves to now.
-    async def fake_spawn(self: Any, child_argv: list[str], **kwargs: Any) -> object:
-        return _LAUNCHED
+    # The probe found no authority, but one appeared before the launch command
+    # ran: the command leaves it in place and starts nothing, and the bridge
+    # neither stops nor cleans up a launch it does not own.
+    far = _MeshFarSide(launch=(STATE_EXISTS_EXIT, SECRET, SECRET), state=_READY)
 
-    monkeypatch.setattr(CodeSpaceSpawner, "spawn", fake_spawn)
-    transport = _FakeTransport((_out(GONE),))
-    for name, value in unbound.items():
-        setattr(transport, name, value)
-    spawner = _spawner(transport)
-    spawner.expect_record(_indexed())
+    with caplog.at_level(logging.DEBUG), pytest.raises(
+        RemoteSpawnCleanupPendingError, match="nothing was launched",
+    ) as caught:
+        await _spawner(far, ready_timeout=5).spawn(["copilot"], session_id="s1")
 
-    with pytest.raises(RemoteSpawnCleanupPendingError, match="not bound"):
-        await spawner.spawn(["copilot"], session_id="s1")
-    assert transport.commands == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("record", [
-    {"endpoint": {"kind": "ssh", "remote_dir": REMOTE_DIR}},
-    {"boundary": "codespace"},
-    {"nonce": ""},
-    {"host_pid": True},
-    {"child_pid": -1},
-])
-async def test_mesh_expect_record_rejects_an_invalid_launch(record: dict[str, Any]) -> None:
-    with pytest.raises(ValueError, match="mesh"):
-        _spawner(_FakeTransport((EXITED,))).expect_record(_indexed(**record))
+    _assert_value_free(caught.value)
+    assert SECRET not in caplog.text
+    [launch] = [command for command in far.commands if "setsid nohup" in command]
+    assert f"exit {STATE_EXISTS_EXIT}" in launch
+    assert f"rm -f {shlex.quote(STATE)}" not in launch and "rm -f" not in launch
+    after = far.commands[far.commands.index(launch) + 1:]
+    assert after == [], "nothing runs on the far side after a refused launch"
+    assert _Forward.instances == []
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("pids", [(100, 0), (0, 101), (0, 0)])
-async def test_mesh_indexed_launch_without_authority_needs_both_pids(
-    pids: tuple[int, int], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_spawn(self: Any, child_argv: list[str], **kwargs: Any) -> object:
-        return _LAUNCHED
+def _probe_reply(output: str) -> Callable[..., Any]:
+    async def run(command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+        return 0, output, ""
 
-    monkeypatch.setattr(CodeSpaceSpawner, "spawn", fake_spawn)
-    transport = _FakeTransport((_out(GONE, absent=True),))
-    spawner = _spawner(transport)
-    spawner.expect_record(_indexed(host_pid=pids[0], child_pid=pids[1]))
-
-    with pytest.raises(RemoteSpawnCleanupPendingError, match="incomplete process pair"):
-        await spawner.spawn(["copilot"], session_id="s1")
-    assert transport.censuses() == []
-
-
-@pytest.mark.asyncio
-async def test_mesh_census_inspects_the_indexed_or_recorded_launch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def fake_spawn(self: Any, child_argv: list[str], **kwargs: Any) -> object:
-        return _LAUNCHED
-
-    monkeypatch.setattr(CodeSpaceSpawner, "spawn", fake_spawn)
-    without = _FakeTransport((_out(GONE, absent=True),))
-    spawner = _spawner(without)
-    spawner.expect_record(_indexed())
-    assert await spawner.spawn(["copilot"], session_id="s1") is _LAUNCHED
-    [census] = without.censuses()
-    assert (census["pids"], census["nonce_sha256"], census["path"], census["boot"]) == (
-        [100, 101], "", "", "",
-    )
-
-    recorded = _FakeTransport((_out(GONE),))
-    spawner = _spawner(recorded)
-    spawner.expect_record(_indexed())
-    assert await spawner.spawn(["copilot"], session_id="s1") is _LAUNCHED
-    [census] = recorded.censuses()
-    assert (census["pids"], census["nonce_sha256"], census["path"], census["boot"]) == (
-        [100, 101], hashlib.sha256(b"n").hexdigest(), STATE, "boot",
-    )
+    return run
 
 
 async def _under_a_handled_error(call: Callable[[], Any]) -> BaseException:
@@ -893,50 +828,44 @@ async def test_mesh_errors_stay_detached_inside_a_callers_handler() -> None:
         target = SpawnTarget(type="ssh", host="mesh-a", project="p", cwd="/w", elevated=True)
         return build_ssh_spawner(target, transport=cast(Any, _MeshFarSide()))
 
-    for call in (failed_stage, unadmitted, unsupported):
+    def refused() -> Any:
+        far = _MeshFarSide()
+        far.run = _probe_reply(_out(LIVE))  # type: ignore[method-assign]
+        return _spawner(far).spawn(["copilot"], session_id="s1")
+
+    def unrecoverable() -> Any:
+        return _spawner(_MeshFarSide()).recover_record("s1")
+
+    for call in (failed_stage, unadmitted, unsupported, refused, unrecoverable):
         error = await _under_a_handled_error(call)
         _assert_value_free(error)
         assert error.__suppress_context__
 
 
 @pytest.mark.asyncio
-async def test_build_ssh_spawner_binds_a_relaunch_to_its_record() -> None:
+@pytest.mark.parametrize("alias", ["mesh-b", None])
+async def test_build_ssh_spawner_refuses_a_transport_for_another_profile(
+    alias: str | None,
+) -> None:
     target = SpawnTarget(type="ssh", host="mesh-a", project="proj", cwd="/w")
-    admission = _Admissions()
+    far = _MeshFarSide()
+    far.host_alias = cast(Any, alias)
 
-    spawner = await build_ssh_spawner(
-        target, record=_indexed(), launch_admission=admission,
-        reverse_forwards=["4100:127.0.0.1:4100"],
+    error = await _under_a_handled_error(
+        lambda: build_ssh_spawner(target, transport=cast(Any, far)),
     )
 
-    transport = cast(Any, spawner.transport)
-    assert isinstance(transport, ssh_transport_module.MeshSshTransport)
-    assert transport.host_alias == "mesh-a"
-    assert transport.expected_destination == DESTINATION
-    assert transport.remote_dir == REMOTE_DIR == spawner._remote_dir
-    assert transport.reverse_forwards() == ["4100:127.0.0.1:4100"]
-    assert spawner._indexed["s1"].binds(transport, spawner._remote_dir)
-    assert spawner._launch_admission is admission
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("host", "record"), [
-    ("mesh-b", {}),
-    ("mesh-a", {"endpoint": {"kind": "ssh"}}),
-    ("mesh-a", {"nonce": ""}),
-])
-async def test_build_ssh_spawner_refuses_a_record_for_another_launch(
-    host: str, record: dict[str, Any],
-) -> None:
-    target = SpawnTarget(type="ssh", host=host, project="proj", cwd="/w")
-
-    with pytest.raises(RemoteSpawnCleanupPendingError, match="does not name") as caught:
-        await build_ssh_spawner(target, record=_indexed(**record))
-    _assert_value_free(caught.value)
+    assert type(error) is ValueError
+    assert str(error) == "the supplied transport does not reach this target's SSH profile"
+    _assert_value_free(error)
+    assert error.__suppress_context__
+    assert far.commands == [] and far.remote_dir is None
 
 
 class _Home:
     """A launch transport whose far-side home resolves to ``reply``."""
+
+    host_alias = "mesh-a"
 
     def __init__(self, reply: str | Exception) -> None:
         self.reply = reply
@@ -956,6 +885,7 @@ class _Home:
     ("relative/home", ConnectionError),
     ("", ConnectionError),
     (TimeoutError(SECRET), TimeoutError),
+    (SshTransportTimeout(SECRET), TimeoutError),
     (SshDestinationError("the mesh SSH destination drifted"), SshDestinationError),
 ])
 async def test_build_ssh_spawner_normalizes_an_unusable_home(

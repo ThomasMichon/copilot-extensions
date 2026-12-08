@@ -34,10 +34,14 @@ from agent_procutil import no_window_flags
 
 from agent_bridge.session_host.remote_stop import (
     CENSUS_SCANS,
+    PROCFS_VIEW_MARKER,
+    PROCFS_VIEWS,
     REASONS,
     STOP_MARKER,
     StopVerdict,
+    parse_procfs_view,
     parse_stop_verdict,
+    procfs_view_command,
     remote_stop_command,
 )
 
@@ -196,12 +200,11 @@ class _Host:
         self.state.write_text(json.dumps({**self.authority, **changes}), encoding="utf-8")
 
     def stop(self, *, nonce: str = NONCE, path: str | None = None, wait: float = 10.0,
-             retire: bool = False, pids: tuple[int, ...] | None = None,
-             inspect: bool = False) -> StopVerdict:
+             retire: bool = False, pids: tuple[int, ...] | None = None) -> StopVerdict:
         return _run(remote_stop_command(
             str(self.state) if path is None else path, "s1", nonce,
             pids=self.pids if pids is None else pids, wait_seconds=wait,
-            retire_authority=retire, inspect_only=inspect,
+            retire_authority=retire,
         ))
 
     def kill(self) -> None:
@@ -271,31 +274,6 @@ def test_a_session_member_outliving_the_host_stays_pending_on_every_retry(
     assert (first.gone, first.reason) == (False, "session members outlived the host")
     assert (again.gone, again.reason) == (False, "session members outlived the host")
     assert launch.stop() == StopVerdict(True, "host exited", "kept")
-
-
-@linux_only
-def test_an_inspection_reports_a_running_host_without_asking_it_to_stop(
-    host_factory: Any,
-) -> None:
-    launch = host_factory()
-
-    verdict = launch.stop(inspect=True)
-
-    assert verdict == StopVerdict(False, "host is running", "kept")
-    assert launch.noted() == []
-    assert launch.process.poll() is None
-    assert launch.state.exists()
-
-
-@linux_only
-def test_an_inspection_confirms_an_exited_launch_and_its_empty_session(
-    host_factory: Any,
-) -> None:
-    launch = host_factory()
-    launch.kill()
-
-    assert launch.stop(inspect=True) == StopVerdict(True, "host exited", "kept")
-    assert launch.state.exists()
 
 
 @linux_only
@@ -502,6 +480,39 @@ def _arguments(command: str) -> dict[str, Any]:
     return parsed
 
 
+@linux_only
+def test_the_procfs_view_command_reports_the_stop_scripts_own_reading() -> None:
+    words = shlex.split(procfs_view_command())
+    assert words[:4] == ["python3", "-I", "-S", "-c"]
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", words[4]],
+        capture_output=True, text=True, timeout=30, creationflags=no_window_flags(),
+    )
+
+    assert result.returncode == 0
+    assert result.stdout.startswith(PROCFS_VIEW_MARKER)
+    assert parse_procfs_view(result.returncode, result.stdout) in PROCFS_VIEWS
+
+
+@pytest.mark.parametrize(("returncode", "output", "view"), [
+    (0, f"{PROCFS_VIEW_MARKER}full\n", "full"),
+    (0, f"{PROCFS_VIEW_MARKER}filtered\n", "filtered"),
+    (0, f"noise {PROCFS_VIEW_MARKER}full\n{PROCFS_VIEW_MARKER}filtered\n", "filtered"),
+    (0, f"{PROCFS_VIEW_MARKER}unreadable\n", "unreadable"),
+    (1, f"{PROCFS_VIEW_MARKER}full\n", "unreadable"),
+    (None, f"{PROCFS_VIEW_MARKER}full\n", "unreadable"),
+    (0, "full\n", "unreadable"),
+    (0, f"{PROCFS_VIEW_MARKER} full\n", "unreadable"),
+    (0, f"{PROCFS_VIEW_MARKER}FULL\n", "unreadable"),
+    (0, f"{PROCFS_VIEW_MARKER}", "unreadable"),
+    (0, None, "unreadable"),
+])
+def test_only_a_well_formed_procfs_view_reading_is_trusted(
+    returncode: int | None, output: str | None, view: str,
+) -> None:
+    assert parse_procfs_view(returncode, output) == view
+
+
 def test_the_command_carries_only_the_nonce_digest() -> None:
     command = remote_stop_command(
         "/home/u/.agent-bridge/session-hosts/host-s1.json", "s1", "secret-nonce",
@@ -512,7 +523,7 @@ def test_the_command_carries_only_the_nonce_digest() -> None:
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": "/home/u/.agent-bridge/session-hosts/host-s1.json",
         "session_id": "s1", "nonce_sha256": hashlib.sha256(b"secret-nonce").hexdigest(),
-        "pids": [900, 901], "wait": 5.0, "retire": True, "inspect": False, "boot": "",
+        "pids": [900, 901], "wait": 5.0, "retire": True, "boot": "",
     }
 
 
@@ -530,7 +541,6 @@ def test_the_command_carries_only_the_nonce_digest() -> None:
     (("", "s1", ""), {"pids": (900,), "retire_authority": True}),
     (("", "s1", "n"), {"pids": (900,)}),
     (("", "s1", ""), {"pids": (900,), "boot_id": 7}),
-    (("/state.json", "s1", "n"), {"inspect_only": True, "retire_authority": True}),
 ])
 def test_invalid_stop_arguments_raise_without_naming_values(
     args: tuple[str, str, str], kwargs: dict[str, Any],
@@ -1087,7 +1097,7 @@ async def test_remote_reap_asks_the_records_own_host(
     assert _arguments(command) == {
         "marker": STOP_MARKER, "path": _STATE_FILE, "session_id": "s1",
         "nonce_sha256": hashlib.sha256(NONCE.encode()).hexdigest(),
-        "pids": [900, 901], "wait": 10.0, "retire": False, "inspect": False, "boot": "",
+        "pids": [900, 901], "wait": 10.0, "retire": False, "boot": "",
     }
     # Only the caller's admitted retirement may release the launch's targets.
     released.assert_not_called()

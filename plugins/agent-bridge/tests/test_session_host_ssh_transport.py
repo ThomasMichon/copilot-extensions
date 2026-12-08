@@ -38,6 +38,7 @@ from agent_bridge.session_host.ssh_destination import (
     SshDestinationError,
     SshEndpointError,
     SshTransportError,
+    SshTransportTimeout,
     changed_fields,
     forced_options,
     machine_id_of,
@@ -67,6 +68,7 @@ from agent_bridge.session_host.ssh_transport import (
     ssh_transport_from_endpoint,
 )
 from agent_bridge.session_host.ssh_endpoint import validate_mesh_endpoint
+from agent_bridge.session_host.ssh_spawner import MeshReadyTimeout, build_ssh_spawner
 from agent_bridge.spawn_target import SpawnTarget
 
 RELAY = "git-credential-relay"
@@ -520,8 +522,8 @@ async def test_remote_paths_are_shell_quoted() -> None:
     # The directory is made private before the cached bundle is trusted.
     assert "mkdir -p '/home/u/odd dir/$(touch x)'" in verify
     assert "[ ! -O '/home/u/odd dir/$(touch x)' ]" in verify
-    # -L, -f, -r, wc and each of the three hash tools.
-    assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 7
+    # -L, -f, -r, the owner/link check, wc and each of the three hash tools.
+    assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 8
 
 
 @pytest.mark.parametrize(
@@ -1254,7 +1256,37 @@ async def test_a_timed_out_command_is_inconclusive_and_value_free(tmp_path: Path
     for operation in await _operations(transport, tmp_path):
         with pytest.raises(SshTransportError, match="timed out") as caught:
             await operation()
+        assert type(caught.value) is SshTransportTimeout
         _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_home_check_builds_no_spawner() -> None:
+    transport = _transport(_FailingManager(timed_out=True))
+
+    with pytest.raises(TimeoutError, match="timed out") as caught:
+        await build_ssh_spawner(_ssh_target(), transport=transport)
+    assert type(caught.value) is TimeoutError
+    _assert_value_free(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_state_read_keeps_waiting_for_the_ready_deadline() -> None:
+    manager = _FailingManager()
+    spawner = await build_ssh_spawner(_ssh_target(), transport=_transport(manager),
+                                      ready_timeout=0.6)
+    manager.timed_out = True
+    reads_before = len(manager.exec_timeouts)
+
+    with pytest.raises(MeshReadyTimeout):
+        await spawner._poll_state(
+            "/home/u/.cache/agent-bridge/session-host/s.json",
+            "/home/u/.cache/agent-bridge/session-host/s.log",
+            session_id="s1", nonce="n" * 32,
+        )
+    reads = len(manager.exec_timeouts) - reads_before
+    # Retried, but at the poll interval rather than in a tight loop.
+    assert 2 <= reads <= 10
 
 
 class _SlowProfile:
@@ -1286,6 +1318,7 @@ async def test_one_deadline_bounds_the_whole_operation(
         with pytest.raises(SshTransportError, match="timed out") as caught:
             await asyncio.wait_for(operation(), 10)
         assert loop.time() - started < 0.5
+        assert type(caught.value) is SshTransportTimeout
         _assert_value_free(caught.value)
     # Each command gets only what is left of its operation's budget.
     assert bool(manager.exec_timeouts) is (stall == "exec")
@@ -2054,11 +2087,139 @@ async def test_a_symlinked_bundle_directory_is_refused(tmp_path: Path) -> None:
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="root owns every directory",
 )
 async def test_a_bundle_directory_owned_by_another_account_is_refused() -> None:
-    # "/" exists and belongs to root: the check only reads it.
+    # The directory holding ``sh`` exists and normally belongs to root; the
+    # check only reads it.
+    sh = shutil.which("sh")
+    assert sh is not None
+    directory = os.path.dirname(os.path.realpath(sh))
+    if os.stat(directory).st_uid != 0:
+        pytest.skip("the system binary directory is not root-owned here")
     transport = _transport(_LocalShellManager())
 
     with pytest.raises(SshRemoteError, match="not private to this account"):
-        await transport.verify_file(__file__, "/agent-bridge-never-created.pyz")
+        await transport.verify_file(__file__, f"{directory}/agent-bridge-never-created.pyz")
+    with pytest.raises(SshRemoteError, match="not private to this account"):
+        await transport.push_file(__file__, f"{directory}/agent-bridge-never-created.pyz")
+    assert not os.path.exists(f"{directory}/agent-bridge-never-created.pyz")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/b.pyz", "/x/../b.pyz", "relative/b.pyz"])
+async def test_verify_file_refuses_an_unsafe_path_before_any_command(path: str) -> None:
+    manager = _ScriptedManager()
+    transport = _transport(manager)
+
+    with pytest.raises(ValueError):
+        await transport.verify_file(__file__, path)
+    assert manager.commands == []
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.parametrize(("mode", "accepted"), [
+    (0o777, False), (0o775, False), (0o757, False), (0o1777, True), (0o755, True),
+])
+async def test_a_bundle_directory_another_account_could_replace_is_refused(
+    tmp_path: Path, mode: int, accepted: bool,
+) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(mode)
+    dest = shared / "cache" / "session-host" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+
+    try:
+        if accepted:
+            await transport.push_file(str(payload), str(dest))
+            assert await transport.verify_file(str(payload), str(dest)) is True
+            assert stat.S_IMODE(dest.parent.stat().st_mode) == 0o700
+        else:
+            with pytest.raises(SshRemoteError, match="not private to this account"):
+                await transport.verify_file(str(payload), str(dest))
+            with pytest.raises(SshRemoteError, match="not private to this account"):
+                await transport.push_file(str(payload), str(dest))
+            # Nothing is created below a directory another account controls.
+            assert list(shared.iterdir()) == []
+    finally:
+        shared.chmod(0o700)
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.parametrize("into_shared", [False, True], ids=["safe", "shared"])
+async def test_a_symlinked_ancestor_is_judged_by_where_it_leads(
+    tmp_path: Path, into_shared: bool,
+) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    if into_shared:
+        real.chmod(0o777)
+    (tmp_path / "home").symlink_to(real, target_is_directory=True)
+    dest = tmp_path / "home" / "cache" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+
+    try:
+        if into_shared:
+            with pytest.raises(SshRemoteError, match="not private to this account"):
+                await transport.push_file(str(payload), str(dest))
+            assert list(real.iterdir()) == []
+        else:
+            await transport.push_file(str(payload), str(dest))
+            assert await transport.verify_file(str(payload), str(dest)) is True
+    finally:
+        real.chmod(0o700)
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+# A sticky world-writable cache passes the ancestor check, which trusts /tmp-style
+# directories; only the cache's own privacy check refuses it.
+@pytest.mark.parametrize("mode", [0o775, 0o1777], ids=["group-writable", "sticky-shared"])
+async def test_a_cache_others_can_write_is_refused_not_repaired(
+    tmp_path: Path, mode: int,
+) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+    await transport.push_file(str(payload), str(dest))
+    dest.parent.chmod(mode)
+    try:
+        with pytest.raises(SshRemoteError, match="not private to this account"):
+            await transport.verify_file(str(payload), str(dest))
+        with pytest.raises(SshRemoteError, match="not private to this account"):
+            await transport.push_file(str(payload), str(dest))
+        assert stat.S_IMODE(dest.parent.stat().st_mode) == mode
+    finally:
+        dest.parent.chmod(0o700)
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.parametrize("damage", ["group-writable", "world-writable", "hard-linked"])
+async def test_a_cached_bundle_others_could_change_is_replaced(
+    tmp_path: Path, damage: str,
+) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
+    transport = _transport(_LocalShellManager())
+    await transport.push_file(str(payload), str(dest))
+    if damage == "hard-linked":
+        os.link(dest, tmp_path / "other-name.pyz")
+    else:
+        dest.chmod(0o620 if damage == "group-writable" else 0o602)
+
+    # Identical bytes, but another account (or another name) could change them.
+    assert await transport.verify_file(str(payload), str(dest)) is False
+    await transport.push_file(str(payload), str(dest))
+    assert await transport.verify_file(str(payload), str(dest)) is True
+    assert dest.stat().st_nlink == 1
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
 
 
 @pytest.mark.asyncio
@@ -2070,6 +2231,10 @@ async def test_an_unsafe_bundle_directory_reply_is_an_error() -> None:
     with pytest.raises(SshRemoteError, match="not private to this account") as caught:
         await transport.verify_file(__file__, "/home/u/b.pyz")
     _assert_value_free(caught.value)
+
+
+#: The utilities the copy and check scripts use besides a hash tool.
+_CORE_TOOLS = ("sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr", "id", "find")
 
 
 @pytest.mark.asyncio
@@ -2084,7 +2249,7 @@ async def test_every_far_side_hash_tool_agrees(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     # Only the chosen hash tool and the core utilities the scripts use.
-    for name in (tool, "sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr"):
+    for name in (tool, *_CORE_TOOLS):
         found = shutil.which(name)
         assert found is not None
         (bin_dir / name).symlink_to(found)
@@ -2106,7 +2271,7 @@ async def test_a_far_side_without_a_hash_tool_installs_and_trusts_nothing(
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr"):
+    for name in _CORE_TOOLS:
         found = shutil.which(name)
         assert found is not None
         (bin_dir / name).symlink_to(found)
@@ -2120,6 +2285,7 @@ async def test_a_far_side_without_a_hash_tool_installs_and_trusts_nothing(
         await transport.push_file(str(payload), str(dest))
     assert list(dest.parent.iterdir()) == []
     dest.write_bytes(b"bundle-bytes")
+    dest.chmod(0o600)  # A private bundle, so only the missing tool is in question.
     with pytest.raises(SshRemoteError, match="no SHA-256 tool"):
         await transport.verify_file(str(payload), str(dest))
 

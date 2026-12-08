@@ -39,6 +39,10 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
+from .launch_stage import LAUNCH_STAGES as LAUNCH_STAGES
+from .launch_stage import STAGE_TEXT as _STAGE_TEXT
+from .launch_stage import STATE_EXISTS_EXIT as STATE_EXISTS_EXIT
+from .launch_stage import RemoteLaunchStageError as RemoteLaunchStageError
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
 from .remote_stop import parse_stop_verdict, remote_stop_command
@@ -55,15 +59,6 @@ class RemoteHostDeadError(RuntimeError):
 
 class RemoteSpawnCleanupPendingError(RuntimeError):
     """A launched far-side Host could not be confirmed dead after failure."""
-
-
-class RemoteLaunchStageError(RuntimeError):
-    """A launch stage the far side refused (bundle preflight or launch command).
-
-    Its message is written here: the stage, plus whatever
-    :meth:`CodeSpaceSpawner._remote_failure_detail` adds, so a subclass that
-    keeps that detail value-free can keep the message too.
-    """
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -245,6 +240,7 @@ def build_remote_launch(
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
     policy_context: str | None = None,
+    replace_state: bool = True,
 ) -> str:
     """Assemble the far-side bash command that launches a survivable Host.
 
@@ -252,7 +248,11 @@ def build_remote_launch(
     so it **outlives the channel closing** (the POSIX survival seam, validated in
     the #145 live proof), while ``PR_SET_PDEATHSIG`` inside the Host still ties
     the copilot child's life to the Host. The nonce rides in via the env (off the
-    command line). Fresh hosts use ACP lifetime: disconnect is not a stop
+    command line). By default an earlier state file is removed first; with
+    ``replace_state=False`` the command instead exits
+    :data:`STATE_EXISTS_EXIT`, starting nothing, while any file (or symlink)
+    exists at ``state_remote``, so a launch never deletes another launch's
+    authority. Fresh hosts use ACP lifetime: disconnect is not a stop
     request, and unqualified idle evidence cannot expire the child. The reap
     options remain accepted by the core but apply only to legacy lifetime.
     Paths are POSIX (the far side is Linux).
@@ -273,9 +273,11 @@ def build_remote_launch(
             + " || exit 1; "
         )
     if state_dir:
+        state = shlex.quote(state_remote)
+        prep += f"chmod 700 {shlex.quote(state_dir)} || exit 1; "
         prep += (
-            f"chmod 700 {shlex.quote(state_dir)} || exit 1; "
-            f"rm -f {shlex.quote(state_remote)} || exit 1; "
+            f"rm -f {state} || exit 1; " if replace_state
+            else f"if [ -e {state} ] || [ -L {state} ]; then exit {STATE_EXISTS_EXIT}; fi; "
         )
     host_cmd = (
         f"python3 -I -S {shlex.quote(bundle_remote)} --port 0 "
@@ -322,6 +324,10 @@ class CodeSpaceSpawner:
     #: Opt-in for boundaries whose ssh diagnostics must stay out of logs and
     #: errors: forwards and relays then log and raise value-free.
     redact_ssh_diagnostics: bool = False
+    #: Whether a launch removes an earlier state file at its path (see
+    #: :func:`build_remote_launch`); a boundary whose Hosts outlive the bridge
+    #: refuses instead.
+    replace_launch_state: bool = True
 
     def __init__(
         self,
@@ -431,8 +437,10 @@ class CodeSpaceSpawner:
         )
         if preflight_rc != 0:
             raise RemoteLaunchStageError(
-                "remote Session Host bundle preflight failed "
-                + self._remote_failure_detail(preflight_rc, preflight_out, preflight_err)
+                _STAGE_TEXT["preflight"] + " "
+                + self._remote_failure_detail(preflight_rc, preflight_out, preflight_err),
+                stage="preflight", returncode=preflight_rc,
+                stderr_present=bool(preflight_err),
             )
         try:
             support = json.loads(preflight_out)
@@ -452,9 +460,7 @@ class CodeSpaceSpawner:
                 )
             )
         ):
-            raise RemoteLaunchStageError(
-                "remote Session Host bundle lacks required native ACP support"
-            )
+            raise RemoteLaunchStageError(_STAGE_TEXT["support"], stage="support")
 
         # Deploy helpers without running checkout-creating hooks before auth.
         hooks = None
@@ -505,16 +511,28 @@ class CodeSpaceSpawner:
             unexpected_reap_seconds=self._unexpected_reap_seconds,
             active_reap_seconds=self._active_reap_seconds,
             policy_context=policy_context,
+            replace_state=self.replace_launch_state,
         )
         await self._admit_launch(session_id, nonce)
         try:
             rc, out, err = await self._transport.run(
                 launch, timeout=self._launch_timeout,
             )
+        except BaseException as exc:
+            await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
+            raise
+        if rc == STATE_EXISTS_EXIT and not self.replace_launch_state:
+            # Another launch's authority file is in place and nothing was
+            # started; that launch, not this one, owns any cleanup.
+            raise RemoteSpawnCleanupPendingError(
+                f"an earlier remote Session Host launch for {session_id} still "
+                "has an authority file; nothing was launched"
+            )
+        try:
             if rc != 0:
                 raise RemoteLaunchStageError(
-                    "remote Session Host launch failed "
-                    + self._remote_failure_detail(rc, out, err)
+                    _STAGE_TEXT["launch"] + " " + self._remote_failure_detail(rc, out, err),
+                    stage="launch", returncode=rc, stderr_present=bool(err),
                 )
             state = await self._poll_state(
                 state_remote,

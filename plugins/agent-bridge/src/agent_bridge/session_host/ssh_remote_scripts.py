@@ -145,17 +145,77 @@ def _digest_lines(source: str, unavailable: str) -> str:
     )
 
 
-def _private_directory(parent: str, refuse: str) -> str:
-    """Create ``parent`` (a quoted shell word) private to this account.
+#: Shell helpers for :func:`_private_directory`. ``shared D`` is true when
+#: ``D`` belongs to an account other than root and this one, when another
+#: account could rename or replace entries in it (group or world writable
+#: without the sticky bit), or when it cannot be read. ``ancestors P`` fails
+#: when any existing directory from ``/`` down to ``P`` is shared. ``find -H``
+#: judges a symlink named on its command line by the directory it names; the
+#: link itself is an entry of the directory above it, which is checked too.
+_ANCESTOR_CHECK = (
+    "uid=$(id -u) || exit $?\n"
+    "shared() {\n"
+    '  o=$(find -H "$1" -prune ! -user 0 ! -user "$uid" -print) || return 0\n'
+    '  [ -n "$o" ] && return 0\n'
+    '  o=$(find -H "$1" -prune \\( -perm -0020 -o -perm -0002 \\) ! -perm -1000 -print)'
+    " || return 0\n"
+    '  [ -n "$o" ]\n'
+    "}\n"
+    "ancestors() {\n"
+    "  p=$1\n"
+    "  while :; do\n"
+    '    if [ -e "$p" ] || [ -L "$p" ]; then shared "$p" && return 1; fi\n'
+    '    [ "$p" = / ] && return 0\n'
+    "    p=${p%/*}\n"
+    '    [ -n "$p" ] || p=/\n'
+    "  done\n"
+    "}\n"
+)
 
-    ``refuse`` runs when it is a symlink or another account owns it: making
-    such a directory ``0700`` would follow the link or change nothing the
-    account controls, so whatever is placed there could not be kept private.
+
+def private_file_path(path: object) -> str:
+    """``path`` if :func:`checked_remote_path` accepts it and its directory is not ``/``.
+
+    Its directory is created and made ``0700`` (see :func:`_private_directory`);
+    doing that to ``/`` would lock every other account out of the filesystem.
     """
+    checked = checked_remote_path(path)
+    if posixpath.dirname(checked) == "/":
+        raise ValueError("refusing to place a far-side Session Host file directly below /")
+    return checked
+
+
+def _private_directory(path: str, refuse: str) -> str:
+    """Create ``path``'s directory private to this account, or run ``refuse``.
+
+    No account but root and this one may be able to replace the directory or
+    anything on the way to it, so every existing ancestor must be owned by
+    root or this account and not writable by others unless sticky (where only
+    an entry's owner can rename it). Both spellings are checked: the logical
+    path (each symlink on it is an entry of a checked directory) and, before
+    anything is created and again afterwards, the physical one the symlinks
+    resolve to. The directory itself must be a real directory this account
+    owns that nobody else can write: a cache another account could write may
+    hold files it can still change, so it is refused, never repaired. It is
+    then made ``0700``. ``path`` is checked by :func:`private_file_path`.
+    """
+    directory = posixpath.dirname(private_file_path(path))
+    quoted = shlex.quote(directory)
     return (
-        f"umask 077 && mkdir -p {parent} || exit $?\n"
-        f"if [ -L {parent} ] || [ ! -O {parent} ]; then {refuse}; fi\n"
-        f"chmod 700 {parent} || exit $?\n"
+        "umask 077\n"
+        + _ANCESTOR_CHECK
+        + f"d={quoted}\n"
+        'while [ ! -d "$d" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done\n'
+        'real=$(cd -P "$d" && pwd -P) || exit $?\n'
+        f'ancestors "$real" && ancestors {shlex.quote(posixpath.dirname(directory))}'
+        f" || {refuse}\n"
+        f"mkdir -p {quoted} || exit $?\n"
+        f"if [ -L {quoted} ] || [ ! -O {quoted} ]; then {refuse}; fi\n"
+        f"o=$(find {quoted} -prune \\( -perm -0020 -o -perm -0002 \\) -print) || exit $?\n"
+        f'[ -z "$o" ] || {refuse}\n'
+        f"real=$(cd -P {quoted} && pwd -P) || exit $?\n"
+        f'ancestors "$real" || {refuse}\n'
+        f"chmod 700 {quoted} || exit $?\n"
     )
 
 
@@ -173,11 +233,9 @@ def install_script(path: str, size: int, digest: str) -> str:
     symlinked or foreign directory) :data:`COPY_DESTINATION_EXIT`, anything
     else with its own status.
     """
-    checked_remote_path(path)
-    parent = shlex.quote(posixpath.dirname(path))
-    target = shlex.quote(path)
+    target = shlex.quote(private_file_path(path))
     return (
-        _private_directory(parent, f"exit {COPY_DESTINATION_EXIT}")
+        _private_directory(path, f"exit {COPY_DESTINATION_EXIT}")
         + f"tmp={shlex.quote(f'{path}.tmp.')}$$\n"
         'fail() { rm -f "$tmp"; exit "$1"; }\n'
         'cat > "$tmp" || fail $?\n'
@@ -204,13 +262,14 @@ def verify_script(path: str, size: int, digest: str) -> str:
     ``0700`` before anything is compared. A symlink at ``path`` is never
     followed; it reads as a mismatch, which the copy then refuses to replace.
     """
-    checked_remote_path(path)
-    parent = shlex.quote(posixpath.dirname(path))
-    target = shlex.quote(path)
+    target = shlex.quote(private_file_path(path))
     return (
-        _private_directory(parent, f"{{ echo {VERIFY_UNSAFE}; exit 0; }}")
+        _private_directory(path, f"{{ echo {VERIFY_UNSAFE}; exit 0; }}")
         + f"[ -L {target} ] && {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
         f"[ -f {target} ] && [ -r {target} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
+        f'o=$(find {target} -prune -type f -user "$uid" -links 1 '
+        f"! -perm -0020 ! -perm -0002 -print) || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
+        f'[ -n "$o" ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n'
         f"size=$(wc -c < {target} | tr -d '[:space:]')\n"
         f'[ "$size" = {int(size)} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n'
         + _digest_lines(target, f"{{ echo {VERIFY_UNVERIFIABLE}; exit 0; }}")
