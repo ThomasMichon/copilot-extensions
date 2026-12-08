@@ -642,7 +642,7 @@ class _SessionStartMixin:
                 async with codespace_launch_ownership(
                     self, session_id, cs_target, claim_owner or "", core,
                     holder_ref=getattr(target, "caller_owner_ref", None),
-                    replace_session_id=replace_session_id, retain_on_error=parity_fault,
+                    replace_session_id=replace_session_id, retain_on_error=parity_fault is not None,
                     claim_metadata=target.venue[_REQUEST_OVERRIDES_KEY],
                     persist_claim_metadata=lambda: self._db.update_session_target(
                         session_id, target.to_json(), target.cwd,

@@ -54,6 +54,8 @@ def contain(proc: Any) -> Any | None:
 
 def release(job: Any) -> None:
     """Close the Job without killing processes still in it."""
+    if sys.platform != "win32":
+        return
     try:
         import ctypes
 

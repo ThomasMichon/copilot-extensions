@@ -237,7 +237,7 @@ async def _resolve_worktree(
     # inside the target repo, so without --project it fails "could not resolve a
     # project".
     base_args = list(prefix)
-    if target.uses_worktree_owner:
+    if target.project and target.uses_worktree_owner:
         base_args += ["--project", target.project]
     base_args += ["resolve", "--json", "--no-resume"]
     if target.native_resume_id:
@@ -773,7 +773,7 @@ def _unguarded_remote_cmd(
     copilot = target.copilot_path or "copilot"
     breadcrumb = _breadcrumb_prelude(session_id)
 
-    if target.uses_worktree_owner:
+    if target.project and target.uses_worktree_owner:
         # ``--json`` marks the launch as non-interactive: it forces the
         # binstub's ``resolve`` step to skip the TTY picker and resolve the
         # worktree deterministically (by ``--worktree-id`` or ``--new``).
