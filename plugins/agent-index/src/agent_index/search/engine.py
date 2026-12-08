@@ -170,6 +170,7 @@ class SearchEngine:
                     camera=camera,
                     voice=voice,
                     fts_hits=[],
+                    strict_vector=True,
                 )
                 return SearchExecution(
                     hits=hits,
@@ -193,6 +194,7 @@ class SearchEngine:
                     camera=camera,
                     voice=voice,
                     deduplicate=True,
+                    strict_vector=True,
                 )
                 for model_id, vector in vectors.items()
             ]
@@ -270,6 +272,7 @@ class SearchEngine:
                 camera=camera,
                 voice=voice,
                 fts_hits=[(hit.chunk_id, hit.score) for hit in fts_hits],
+                strict_vector=True,
             )
             actual_mode = "hybrid" if fts_hits else (
                 "multi_vector" if len(vectors) > 1 else "vector"
@@ -292,6 +295,7 @@ class SearchEngine:
                 camera=camera,
                 voice=voice,
                 fts_hits=[],
+                strict_vector=True,
             )
             score_type = "rrf_normalized" if len(vectors) > 1 else "vector_normalized"
             actual_mode = "multi_vector" if len(vectors) > 1 else "vector"
