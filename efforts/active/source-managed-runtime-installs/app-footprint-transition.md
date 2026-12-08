@@ -679,9 +679,15 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    new roots, for rollback). App commands run an interpreter from a version
    slot under their root, so the scan needs no cooperation from app code and
    also sees commands that started before the migration. It excludes, and
-   reports, the migration's own process tree and the session hosting it, the
-   SSH carriers, terminal-multiplexer session hosts under an app root, and
-   the outgoing Manager daemon, which the switch retires. A process that
+   reports, the migration's own descendants, the launcher that started it,
+   the SSH carriers, terminal-multiplexer session hosts under an app root,
+   and the outgoing Manager daemon, which the switch retires. Any other
+   ancestor under a migrated root, such as an `agent-worktrees run` that
+   saves its owner record after its child exits, is a writer that cannot
+   exit while migrate runs, so the plan refuses (`hosted-by-state-writer`)
+   and the operator runs migrate outside it. A parent link counts only when
+   the parent started no later than the child, so a reused process ID never
+   hides a live writer as part of the migration's own tree. A process that
    outlives the wait, such as a `run` hosting a long child, makes apply stop
    before copying and report it (pid, executable, command line); apply then
    resumes what it quiesced and releases maintenance, with nothing changed.
@@ -695,27 +701,50 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    suite root. Legacy files stay in place, unchanged. Details
    _(agent-recommended)_:
    - SQLite files, detected by their `SQLite format 3` header, copy through
-     the online backup API from a read-only connection; other files copy
+     the online backup API from a read-only connection, which includes
+     pages a crash left in the source's write-ahead log; other files copy
      byte for byte. Each source is hashed before and after its copy and the
-     copy refuses if it changed; each target is staged, then renamed.
+     copy refuses if it changed; each target is staged in a private file,
+     given the source's permission bits, then renamed. Created directories
+     take their source directory's mode, so `0600`/`0700` secrets stay
+     private in both directions.
+   - A replaced database's own `-wal`, `-shm` and `-journal` files are moved
+     into the journal directory before the rename, so stale log pages can
+     never replay over the new copy and remain recoverable.
    - The journal is
-     `<suite>/footprint-migration/<migration-id>/journal.json`. It records
-     each pair (source, target, kind, SHA-256 before and after) and the
-     new-side files the copy did not overwrite. A `receipt.json` sits beside
-     it.
+     `<suite>/footprint-migration/<migration-id>/journal.json`, written
+     privately. It records each pair (source, target, kind, SHA-256 before
+     and after), anything moved aside, and skipped links. A `receipt.json`
+     sits beside it.
    - Excluded as non-state: version slots, `current-version`,
      `last-known-good`, launcher and script directories, the psmux host,
      caches, logs, run, pid, lock, token and temporary files, backups,
      SQLite `-wal`, `-shm` and `-journal` sidecars (the backup already holds
      committed pages), virtual environments, installer lease directories and
-     `*.d` directories.
+     the generated per-session registries (`status-monitor*.d`). Other
+     drop-in directories, such as agent-bridge's `providers.d` and
+     agent-worktrees' `config.d`, are durable configuration and move.
+   - Mappings cover every app and every project named by either footprint's
+     registry or present under `<suite>/repos`, even when the legacy
+     destination does not exist yet, so state first created on the new side
+     is checked and can roll back.
+   - A destination root, or any directory above it, that is a symlink or
+     junction refuses the plan (`destination-indirect`), as do linked legacy
+     app and project roots (`legacy-root-indirect`,
+     `project-root-indirect`). Links nested inside a root are never followed
+     and are listed in the plan. A directory that cannot be read refuses
+     (`state-scan-failed`) rather than reading as empty.
    - The Manager daemon's own files (mux mapping and routing, picker
      sessions, update check) are not copied; the incoming daemon writes its
      own. agent-worktrees' `accounts.yaml` stays in place, because both
      footprints read it there.
    - A target-root state file that no earlier journal of this migration
      recorded, as source or target, is foreign state and refuses the plan.
-7. **Switch.** Write the selector `new`, run each app's full setup (global
+     On a re-apply, a new-side file an earlier journal recorded but legacy
+     no longer has (deleted on legacy since the rollback) is moved into the
+     journal's `quarantine/` directory instead of surviving the switch.
+7. **Switch.** Verify the copy against the journal first, then write the
+   selector `new`, run each app's full setup (global
    launchers and services) except the SSH carriers, and route both legacy
    launcher kinds to the new root while the selector is `new`. The SSH
    carriers (`agent-ssh` and `agent-ssh-service`) keep their legacy
@@ -726,6 +755,12 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
    a protected-connectivity exception that update and the launchers honor.
    They move only through their own qualified non-disruptive path, validated
    in both directions with a held SSH stream and a fresh connection.
+   _(agent-recommended:)_ Once the switch has started the incoming services,
+   a later failure never resumes the outgoing ones, which would leave two
+   writer sets. A failed verify first runs the compensating switch back;
+   only when that succeeds are the selector restored and the outgoing
+   services resumed. If compensation fails, the journal stays `switched`
+   with the error and nothing is resumed.
 8. **Verify** each app's status and the session command catalog against the
    new roots, release maintenance and write a receipt.
 
@@ -734,6 +769,12 @@ Releasing maintenance removes the install-contract marker but does not delete
 change and stay paused. Release rewrites it as the matching completion notice
 (`status: complete` with the same `ownerSessionId` and `startedAt`) after both
 apply and rollback, and the next entry into maintenance overwrites it.
+_(agent-recommended:)_ The enriched record and the notice are written as
+private (`0600`) files. Release runs whenever a token was acquired, including
+when enriching the record fails. The notice is published only if no other
+owner entered in the meantime: if the marker is back, or the notice cannot be
+created exclusively, the new owner's record is left alone and the result
+reports `skipped-new-owner`.
 
 Rollback reverses steps 7 and 6: enter maintenance, quiesce new services,
 drain writers in the new footprint as in step 5, copy changed durable

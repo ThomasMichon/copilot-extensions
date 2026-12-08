@@ -1,146 +1,33 @@
 """footprint migrate moves durable state between footprints, journaled and reversible."""
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import signal
-import sqlite3
-import subprocess
-import sys
-import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _footprint_migration_fixtures import (
+    FakeSteps,
+    assert_completion_notice,
+    database,
+    detached_from_test,
+    isolate_home,
+    legacy_profile,
+    nothing_running,
+    rows,
+    run,
+    start_holder,
+    stop_holder,
+    tree,
+    write,
+)
 
 from worktree_manager import footprint_migration as migration
-from worktree_manager import footprint_migration_processes as processes
 
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    root = tmp_path / "home"
-    root.mkdir()
-    monkeypatch.setenv("HOME", str(root))
-    monkeypatch.setenv("USERPROFILE", str(root))
-    monkeypatch.delenv("COPILOT_EXTENSIONS_DURABLE_HOME", raising=False)
-    monkeypatch.delenv("COPILOT_AGENT_SESSION_ID", raising=False)
-    return root
-
-
-def write(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline="\n")
-    return path
-
-
-def database(path: Path, *rows: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute("create table if not exists items (name text)")
-        connection.executemany("insert into items values (?)", [(row,) for row in rows])
-        connection.commit()
-    finally:
-        connection.close()
-    return path
-
-
-def rows(path: Path) -> list[str]:
-    connection = sqlite3.connect(path)
-    try:
-        return [row[0] for row in connection.execute("select name from items order by rowid")]
-    finally:
-        connection.close()
-
-
-def tree(root: Path, *, skip: tuple[str, ...] = ()) -> dict[str, str]:
-    result = {}
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root).as_posix()
-        if path.is_file() and rel not in skip:
-            result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return result
-
-
-def legacy_profile(home: Path) -> None:
-    dispatch = home / ".agent-dispatch"
-    database(dispatch / "tasks.sqlite3", "first")
-    write(dispatch / "config.yaml", "mode: queue\n")
-    write(dispatch / "versions" / "0.1.0" / "app.py", "slot\n")
-    write(dispatch / "current-version", "0.1.0\n")
-    write(dispatch / "logs" / "dispatch.log", "noise\n")
-    worktrees = home / ".agent-worktrees"
-    write(worktrees / "repos.yaml", "repos:\n  demo:\n    class: worktree\n")
-    write(worktrees / "projects.yaml", "projects:\n  demo:\n    config_dir: ~/.demo\n")
-    write(worktrees / "config.yaml", "default: demo\n")
-    write(worktrees / "accounts.yaml", "accounts: {}\n")
-    write(worktrees / "sessions" / "one.json", "{}\n")
-    write(worktrees / "psmux" / "psmux.exe", "host\n")
-    database(worktrees / "worktrees-current.sqlite3", "wt-1")
-    write(home / ".demo" / "config.yaml", "project: demo\n")
-    write(home / ".demo" / "worktrees" / "abc.json", '{"id": "abc"}\n')
-    write(home / ".worktree-manager" / "toolchain.conf", "python=3.11\n")
-    write(home / ".worktree-manager" / "mux-mapping.json", "{}\n")
-    write(home / ".agent-ssh" / "config.json", '{"relay": true}\n')
-    database(home / ".agent-ssh-service" / "state.sqlite3", "carrier")
-
-
-class FakeSteps:
-    def __init__(self, home: Path) -> None:
-        self.home = home
-        self.calls: list[str] = []
-        self.active: dict[str, Any] | None = None
-
-    def preflight(self, context: migration.Context) -> list[dict[str, Any]]:
-        self.calls.append("preflight")
-        return []
-
-    def stage(self, context: migration.Context) -> dict[str, Any]:
-        self.calls.append("stage")
-        return {}
-
-    def quiesce(self, context: migration.Context) -> dict[str, Any]:
-        self.calls.append("quiesce")
-        suite = self.home / ".copilot-extensions"
-        assert (suite / "maintenance").exists()
-        self.active = json.loads((suite / "maintenance.json").read_text(encoding="utf-8"))
-        return {}
-
-    def switch(self, context: migration.Context) -> dict[str, Any]:
-        self.calls.append("switch")
-        return {}
-
-    def resume(self, context: migration.Context) -> dict[str, Any]:
-        self.calls.append("resume")
-        return {}
-
-    def verify(self, context: migration.Context) -> list[dict[str, Any]]:
-        self.calls.append("verify")
-        return []
-
-
-def nothing_running() -> list[processes.ProcessInfo]:
-    return []
-
-
-def assert_completion_notice(home: Path, result: dict[str, Any], owner: str) -> None:
-    suite = home / ".copilot-extensions"
-    assert not (suite / "maintenance").exists()
-    notice = json.loads((suite / "maintenance.json").read_text(encoding="utf-8"))
-    assert notice == {
-        "version": 1, "status": "complete", "ownerSessionId": owner,
-        "startedAt": result["startedAt"], "summary": notice["summary"],
-    }
-    assert result["migrationId"] in notice["summary"]
-
-
-def run(action: Callable[..., dict[str, Any]], home: Path, steps: FakeSteps, owner: str = "session-1") -> dict[str, Any]:
-    return action(
-        home, steps, owner_session=owner, drain_timeout=0, enumerator=nothing_running,
-    )
+    return isolate_home(tmp_path, monkeypatch)
 
 
 def test_round_trip_keeps_soak_work_and_leaves_completion_notices(home: Path) -> None:
@@ -217,56 +104,22 @@ def test_ssh_carriers_are_never_copied_or_switched(home: Path) -> None:
     assert not (apps / "agent-ssh").exists() and not (apps / "agent-ssh-service").exists()
 
 
-def start_detached_holder(path: Path) -> int:
-    """A process outside this test's process tree whose command line names ``path``."""
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-    )
-    launcher = (
-        "import subprocess, sys\n"
-        "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
-        "python = getattr(sys, '_base_executable', sys.executable)\n"
-        "child = subprocess.Popen([python, '-c', 'import time; time.sleep(120)',"
-        " sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
-        " stderr=subprocess.DEVNULL, creationflags=flags, start_new_session=True)\n"
-        "print(child.pid)\n"
-    )
-    if os.name != "nt":
-        launcher = launcher.replace(", creationflags=flags", "")
-    completed = subprocess.run(
-        [sys.executable, "-c", launcher, str(path)], capture_output=True, text=True,
-        check=True, timeout=60, creationflags=flags,
-    )
-    pid = int(completed.stdout.strip())
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        found = {process.pid: process for process in processes.enumerate_processes()}
-        if pid in found and str(path.name) in (found[pid].cmdline or ""):
-            return pid
-        time.sleep(0.1)
-    raise AssertionError(f"holder {pid} never appeared")
-
-
 def test_held_writer_stops_apply_before_copy_with_nothing_changed(home: Path) -> None:
     legacy_profile(home)
     suite = home / ".copilot-extensions"
     before = tree(home)
     steps = FakeSteps(home)
-    pid = start_detached_holder(home / ".agent-dispatch" / "tasks.sqlite3")
-    result: dict[str, Any] = {}
+    holder = start_holder(home / ".agent-dispatch" / "tasks.sqlite3")
     try:
-        result = migration.apply(
+        result: dict[str, Any] = migration.apply(
             home, steps, owner_session="session-1", drain_timeout=1.0, drain_interval=0.1,
+            enumerator=detached_from_test(holder),
         )
     finally:
-        for holder in {pid, *(found["pid"] for found in result.get("holders", []))}:
-            try:
-                os.kill(holder, signal.SIGTERM)
-            except OSError:
-                pass
+        stop_holder(holder)
 
     assert result["outcome"] == "stopped-before-copy", result
-    assert pid in [holder["pid"] for holder in result["holders"]]
+    assert holder.pid in [found["pid"] for found in result["holders"]]
     assert steps.calls == ["preflight", "stage", "quiesce", "resume"]
     assert_completion_notice(home, result, "session-1")
     assert tree(home, skip=(".copilot-extensions/maintenance.json",)) == before
@@ -281,21 +134,17 @@ def test_held_writer_stops_rollback_before_copy_back(home: Path) -> None:
     database(suite / "apps" / "agent-dispatch" / "tasks.sqlite3", "soak")
     before = tree(home, skip=(".copilot-extensions/maintenance.json",))
     steps = FakeSteps(home)
-    pid = start_detached_holder(suite / "apps" / "agent-dispatch" / "tasks.sqlite3")
-    result: dict[str, Any] = {}
+    holder = start_holder(suite / "apps" / "agent-dispatch" / "tasks.sqlite3")
     try:
-        result = migration.rollback(
+        result: dict[str, Any] = migration.rollback(
             home, steps, owner_session="session-2", drain_timeout=1.0, drain_interval=0.1,
+            enumerator=detached_from_test(holder),
         )
     finally:
-        for holder in {pid, *(found["pid"] for found in result.get("holders", []))}:
-            try:
-                os.kill(holder, signal.SIGTERM)
-            except OSError:
-                pass
+        stop_holder(holder)
 
     assert result["outcome"] == "stopped-before-copy", result
-    assert pid in [holder["pid"] for holder in result["holders"]]
+    assert holder.pid in [found["pid"] for found in result["holders"]]
     assert steps.calls == ["preflight", "quiesce", "resume"]
     assert_completion_notice(home, result, "session-2")
     assert tree(home, skip=(".copilot-extensions/maintenance.json",)) == before

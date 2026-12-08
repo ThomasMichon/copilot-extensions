@@ -24,6 +24,8 @@ class ProcessInfo:
     parent: int | None
     exe: str | None
     cmdline: str | None
+    # Platform start-time ticks, comparable only within one enumeration.
+    started: int | None = None
 
 
 Enumerator = Callable[[], list[ProcessInfo]]
@@ -77,6 +79,15 @@ def _windows_image(pid: int) -> str | None:
         return None
 
 
+def _windows_started(pid: int) -> int | None:
+    from .windows_daemon_observation import process_start_time
+
+    try:
+        return int(process_start_time(pid))
+    except (OSError, ValueError):
+        return None
+
+
 def _windows_processes() -> list[ProcessInfo]:
     from .windows_daemon_observation import process_command_line
 
@@ -88,7 +99,9 @@ def _windows_processes() -> list[ProcessInfo]:
             command: str | None = process_command_line(pid)
         except OSError:
             command = None
-        result.append(ProcessInfo(pid, parent, _windows_image(pid), command))
+        result.append(
+            ProcessInfo(pid, parent, _windows_image(pid), command, _windows_started(pid))
+        )
     return result
 
 
@@ -100,7 +113,9 @@ def _linux_processes() -> list[ProcessInfo]:
         pid = int(entry.name)
         try:
             stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-            parent = int(stat_text[stat_text.rindex(")") + 2:].split()[1])
+            fields = stat_text[stat_text.rindex(")") + 2:].split()
+            # Fields after the command start at stat(5) field 3: ppid is 4, starttime 22.
+            parent, started = int(fields[1]), int(fields[19])
         except (OSError, ValueError, IndexError):
             continue
         try:
@@ -112,7 +127,7 @@ def _linux_processes() -> list[ProcessInfo]:
             command: str | None = raw.replace(b"\0", b" ").decode("utf-8", "replace").strip() or None
         except OSError:
             command = None
-        result.append(ProcessInfo(pid, parent, exe, command))
+        result.append(ProcessInfo(pid, parent, exe, command, started))
     return result
 
 
@@ -161,33 +176,105 @@ def _under(value: str | None, patterns: Iterable[re.Pattern[str]]) -> bool:
     return any(pattern.search(text) for pattern in patterns)
 
 
-def _family(processes: list[ProcessInfo], pid: int) -> tuple[set[int], set[int]]:
-    parents = {process.pid: process.parent for process in processes}
-    ancestors: set[int] = set()
-    current = parents.get(pid)
-    while current and current not in ancestors and current != pid:
-        ancestors.add(current)
-        current = parents.get(current)
+def _linked(parent: ProcessInfo | None, child: ProcessInfo) -> bool:
+    """Whether ``child.parent`` still names ``parent``, not a reused PID.
+
+    Windows keeps a dead parent's PID in its children, and that PID can be
+    reused; a parent started after its child is a different process.
+    """
+    if parent is None:
+        return False
+    if parent.started is None and child.started is None:
+        return True
+    return (
+        parent.started is not None and child.started is not None
+        and parent.started <= child.started
+    )
+
+
+def _family(processes: list[ProcessInfo], pid: int) -> tuple[list[int], set[int]]:
+    """This process's verified ancestor chain (nearest first) and its descendants."""
+    by_pid = {process.pid: process for process in processes}
+    ancestors: list[int] = []
+    current = by_pid.get(pid)
+    while current is not None and current.parent:
+        parent = by_pid.get(current.parent)
+        if parent is None or parent.pid == pid or parent.pid in ancestors:
+            break
+        if not _linked(parent, current):
+            break
+        ancestors.append(parent.pid)
+        current = parent
     descendants = {pid}
     changed = True
     while changed:
         changed = False
         for process in processes:
-            if process.parent in descendants and process.pid not in descendants:
+            if process.pid in descendants or process.parent not in descendants:
+                continue
+            if process.parent == pid and pid not in by_pid:
+                linked = True
+            else:
+                linked = _linked(by_pid.get(process.parent or -1), process)
+            if linked:
                 descendants.add(process.pid)
                 changed = True
     return ancestors, descendants
+
+
+_LAUNCHER = "worktree-manager-footprint"
+_LAUNCHER_MODULE = "worktree_manager.footprint_migration"
+_TOKEN = re.compile(r'"[^"]*"|\S+')
+
+
+def _stem(token: str) -> str:
+    name = token.strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    for suffix in ("-script.py", ".exe", ".py"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def launches_migration(process: ProcessInfo) -> bool:
+    """Whether the program this process runs is the migrate command itself.
+
+    Only the program position counts: ``agent-worktrees run -- worktree-manager-footprint``
+    names the command as an argument but is itself a state writer.
+    """
+    if process.exe and _stem(process.exe) == _LAUNCHER:
+        return True
+    tokens = [token.strip("\"'") for token in _TOKEN.findall(process.cmdline or "")]
+    if not tokens:
+        return False
+    if _stem(tokens[0]) == _LAUNCHER:
+        return True
+    rest = iter(tokens[1:])
+    for token in rest:
+        if token == "-m":
+            return next(rest, "") == _LAUNCHER_MODULE
+        if token in ("-X", "-W"):
+            next(rest, "")
+            continue
+        if token == "-c":
+            return False
+        if token.startswith("-"):
+            continue
+        return _stem(token) in (_LAUNCHER, "footprint_migration")
+    return False
 
 
 @dataclass(frozen=True)
 class Census:
     holders: tuple[ProcessInfo, ...]
     excluded: tuple[tuple[str, ProcessInfo], ...]
+    # Ancestors of this process that hold a root: waiting cannot drain them.
+    hosting: tuple[ProcessInfo, ...] = ()
 
     def report(self) -> dict[str, object]:
         return {
             "holders": [asdict(process) for process in self.holders],
             "excluded": [{"reason": reason, **asdict(process)} for reason, process in self.excluded],
+            "hosting": [asdict(process) for process in self.hosting],
         }
 
 
@@ -198,10 +285,13 @@ def census(
 ) -> Census:
     """Processes whose image or command line is under ``roots``.
 
-    This process, its descendants and its ancestors (the hosting session) are
-    excluded, as are protected SSH carriers, terminal-multiplexer session hosts
-    (they host sessions and write no migrated state) and the Manager's own mux
-    daemon, which the switch step retires. Each exclusion is reported.
+    This process and its descendants are excluded, and so are ancestors that
+    only launch the migrate command. Other ancestors under a root, such as
+    ``agent-worktrees run`` (which writes its owner record when its child
+    exits), are holders reported in ``hosting``. Protected SSH carriers,
+    terminal-multiplexer session hosts (they host sessions and write no
+    migrated state) and the Manager's own mux daemon, which the switch step
+    retires, are excluded too. Each exclusion is reported.
     """
     from .mux_daemon_cutover import _is_mux_daemon_cmdline
 
@@ -211,16 +301,18 @@ def census(
     managers = [_root_pattern(root) for root in manager_daemon_roots]
     processes = enumerator()
     me = os.getpid() if self_pid is None else self_pid
-    ancestors, descendants = _family(processes, me)
+    chain, descendants = _family(processes, me)
+    ancestors = set(chain)
     holders: list[ProcessInfo] = []
+    hosting: list[ProcessInfo] = []
     excluded: list[tuple[str, ProcessInfo]] = []
     for process in processes:
         if not (_under(process.exe, patterns) or _under(process.cmdline, patterns)):
             continue
         if process.pid in descendants:
             reason = "migration"
-        elif process.pid in ancestors:
-            reason = "hosting-session"
+        elif process.pid in ancestors and launches_migration(process):
+            reason = "migration-launcher"
         elif _under(process.exe, carrier) or _under(process.cmdline, carrier):
             reason = "protected-ssh-carrier"
         elif _under(process.exe, hosts):
@@ -231,9 +323,11 @@ def census(
             reason = "manager-daemon"
         else:
             holders.append(process)
+            if process.pid in ancestors:
+                hosting.append(process)
             continue
         excluded.append((reason, process))
-    return Census(tuple(holders), tuple(excluded))
+    return Census(tuple(holders), tuple(excluded), tuple(hosting))
 
 
 def drain(
@@ -251,6 +345,7 @@ def drain(
             roots, protected=protected, session_hosts=session_hosts,
             manager_daemon_roots=manager_daemon_roots, enumerator=enumerator,
         )
-        if not result.holders or monotonic() >= deadline:
+        # An ancestor never exits while this process waits on it.
+        if not result.holders or result.hosting or monotonic() >= deadline:
             return result
         sleep(min(interval, max(0.0, deadline - monotonic())))

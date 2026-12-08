@@ -1,30 +1,33 @@
-"""State map, copy and journal for the legacy-to-app-footprint migration.
+"""State map, copy plan and journal for the legacy-to-app-footprint migration.
 
 Legacy per-application roots (``~/.<app>``) map to ``~/.copilot-extensions/apps/<app>``
 with the same relative layout. agent-worktrees splits: its coupled registry goes
 to ``<suite>/registry``, its projection database to ``apps/agent-worktrees/state``,
 and each registered project's legacy state root to ``<suite>/repos/<project>``.
-Version slots, installer infrastructure, caches, logs and run/lock files are
-never state. Legacy files are only read; rollback copies back by journal.
+Version slots, installer infrastructure, caches, logs, run/lock files and
+generated registries are never state. Every application root is mapped even
+when one side is absent, so state created during the soak is rolled back too.
+Legacy files are only read by apply; rollback copies back by journal, and
+anything either direction would discard is moved into the journal instead.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
-import sqlite3
-import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .footprint_migration_copy import (
+    classify, copy_file, first_indirect, indirect, move_aside, sha256, write_json_private,
+)
+
 SUITE_NAME = ".copilot-extensions"
 JOURNAL_SCHEMA = "copilot-extensions.footprint-migration-journal"
-SQLITE_HEADER = b"SQLite format 3\0"
 
 APPLICATIONS = (
     "fleet-manager", "agent-bridge", "agent-codespaces", "agent-containers", "agent-dispatch",
@@ -43,12 +46,12 @@ SUITE_OWNED = frozenset({
     "install-footprint", "update", "update-driver", "installer-diagnostics", "bin", "logs",
 })
 WORKTREES_REGISTRY = frozenset({
-    "config.yaml", "projects.yaml", "repos.yaml", "forks.yaml", "allow-edits.json",
+    "config.yaml", "config.d", "projects.yaml", "repos.yaml", "forks.yaml", "allow-edits.json",
     "repo-freshness.json", "guarded-anchors", "pr-remediation",
 })
 WORKTREES_STATE = frozenset({"worktrees-current.sqlite3"})
-# Read in place by both footprints, so it is neither copied nor switched.
-WORKTREES_IN_PLACE = frozenset({"accounts.yaml"})
+# Machine-global, read in place by both footprints, so neither copied nor switched.
+WORKTREES_IN_PLACE = frozenset({"accounts.yaml", "control-plane-providers.d"})
 # The Manager daemon's own runtime files; the incoming daemon writes its own.
 MANAGER_DAEMON_OWNED = frozenset({
     "mux-mapping.json", "mux-daemon-routing", "picker-sessions", "update-check.json",
@@ -60,10 +63,13 @@ _EXCLUDED_NAMES = frozenset({
     "__pycache__", "binstub-receipts", "deploy-manifest.json", "runtime-references.json",
     ".construction-leases", ".install-stage", ".installer-inputs", ".publication-leases",
     ".reference-transaction-leases", ".retention-leases", ".session-context",
+    # Generated per-session registries, rebuilt by their writers.
+    "status-monitor.d", "status-monitor-handoffs.d", "status-monitor-roots.d",
+    ".payload-provision.lock.d",
 })
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
-    "-locks", "-routing", "-leases", ".d",
+    "-locks", "-routing", "-leases", ".migrating",
 )
 _PROJECT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
 _PROJECT_MARKERS = ("config.yaml", "worktrees", "reserved-worktree-ids")
@@ -78,12 +84,16 @@ def journal_root(home: Path) -> Path:
     return suite_root(home) / "footprint-migration"
 
 
+def migration_dir(home: Path, migration_id: str) -> Path:
+    return journal_root(home) / migration_id
+
+
 def excluded(name: str) -> bool:
     """Whether one path component is runtime, installer or cache data, never state."""
     folded = name.casefold()
     return (
         folded in _EXCLUDED_NAMES or "cache" in folded or ".bak" in folded
-        or folded.startswith("mux-daemon")
+        or ".tmp-" in folded or folded.startswith("mux-daemon")
         or folded.endswith(_EXCLUDED_SUFFIXES)
     )
 
@@ -117,6 +127,7 @@ class StateRoot:
     def report(self) -> dict[str, Any]:
         return {
             "app": self.app, "kind": self.kind, "legacy": str(self.legacy), "new": str(self.new),
+            "legacyExists": classify(self.legacy) == "directory",
             **({"only": sorted(self.only)} if self.only is not None else {}),
             **({"skip": sorted(self.skip)} if self.skip else {}),
         }
@@ -143,73 +154,133 @@ def _unique(paths: Any) -> list[Path]:
     return list(seen.values())
 
 
-def _indirect(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
-
-
-def _is_dir(path: Path) -> bool:
-    return path.is_dir() and not _indirect(path)
+def _same(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left)) == os.path.normcase(str(right))
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
     import yaml
 
     try:
-        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
+    try:
+        value = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        raise ValueError(f"unreadable registry {path}: {error}") from error
     return value if isinstance(value, dict) else {}
 
 
-def _project_roots(home: Path, state: StateMap, claimed: set[str]) -> None:
-    registry = home / ".agent-worktrees"
+def _expand(configured: str, home: Path) -> Path:
+    if configured == "~" or configured.startswith(("~/", "~\\")):
+        return home / configured[2:]
+    return Path(os.path.expanduser(configured))
+
+
+def _registered(registry: Path, home: Path) -> dict[str, Path]:
+    """Project names a registry declares, with their legacy state roots."""
     projects = _read_yaml(registry / "projects.yaml").get("projects") or {}
     repos = _read_yaml(registry / "repos.yaml").get("repos") or {}
+    namespaced = suite_root(home) / "repos"
     names: dict[str, Path] = {}
     if isinstance(projects, dict):
         for name, entry in projects.items():
             configured = entry.get("config_dir") if isinstance(entry, dict) else None
-            names[str(name)] = (
-                Path(os.path.expanduser(configured)) if isinstance(configured, str)
-                else home / f".{name}"
-            )
+            legacy = home / f".{name}"
+            if isinstance(configured, str):
+                path = _expand(configured, home)
+                # The app footprint records its own namespaced root; its legacy root is ~/.<name>.
+                if not _same(path.parent, namespaced):
+                    legacy = path
+            names[str(name)] = legacy
     if isinstance(repos, dict):
         for name, entry in repos.items():
             if isinstance(entry, dict) and entry.get("class") in ("worktree", "knowledge"):
                 names.setdefault(str(name), home / f".{name}")
+    return names
+
+
+def _project_names(home: Path, state: StateMap) -> dict[str, Path]:
+    """Projects from both registries and existing ``<suite>/repos`` roots.
+
+    The app-footprint side counts too: a project registered during the soak
+    has no legacy root yet, and rollback must still carry its state back.
+    """
     suite = suite_root(home)
-    for name, legacy in sorted(names.items()):
+    names: dict[str, Path] = {}
+    for registry in (home / ".agent-worktrees", suite / "registry"):
+        try:
+            for name, legacy in _registered(registry, home).items():
+                names.setdefault(name, legacy)
+        except (OSError, ValueError) as error:
+            state.refusals.append({
+                "reason": "registry-unreadable", "registry": str(registry), "detail": str(error),
+            })
+    repos = suite / "repos"
+    if classify(repos) == "directory":
+        with os.scandir(repos) as entries:
+            for entry in entries:
+                if classify(Path(entry.path)) in ("directory", "indirect"):
+                    names.setdefault(entry.name, home / f".{entry.name}")
+    return names
+
+
+def _project_roots(home: Path, state: StateMap, claimed: set[str]) -> None:
+    suite = suite_root(home)
+    for name, legacy in sorted(_project_names(home, state).items()):
         if not _PROJECT.fullmatch(name) or name.endswith(".") or _RESERVED.match(name):
             state.refusals.append({"reason": "project-name-invalid", "project": name})
             continue
-        if not _is_dir(legacy):
+        new = suite / "repos" / name
+        old_kind, new_kind = classify(legacy), classify(new)
+        detail = {"project": name, "legacy": str(legacy), "new": str(new)}
+        if old_kind == "indirect":
+            state.refusals.append({"reason": "project-root-indirect", **detail})
             continue
-        if os.path.normcase(str(legacy.parent)) != os.path.normcase(str(home)):
-            state.refusals.append({
-                "reason": "project-root-unsupported", "project": name, "legacy": str(legacy),
-            })
+        if new_kind == "indirect":
+            state.refusals.append({"reason": "destination-indirect", "path": str(new)})
+            continue
+        if old_kind != "directory" and new_kind != "directory":
+            if old_kind == "other":
+                state.notes.append({"reason": "not-project-state", **detail})
+            continue
+        if old_kind == "other":
+            state.refusals.append({"reason": "project-root-not-directory", **detail})
+            continue
+        if not _same(legacy.parent, home):
+            state.refusals.append({"reason": "project-root-unsupported", **detail})
             continue
         if os.path.normcase(str(legacy)) in claimed:
             state.notes.append({"reason": "project-root-is-application-root", "project": name})
             continue
-        if not any((legacy / marker).exists() for marker in _PROJECT_MARKERS):
-            state.notes.append({
-                "reason": "not-project-state", "project": name, "legacy": str(legacy),
-            })
+        if old_kind == "directory" and not any(
+            (legacy / marker).exists() for marker in _PROJECT_MARKERS
+        ):
+            # An unrelated dot-directory must not receive rolled-back project state.
+            reason = "project-root-ambiguous" if new_kind == "directory" else None
+            if reason:
+                state.refusals.append({"reason": reason, **detail})
+            else:
+                state.notes.append({"reason": "not-project-state", **detail})
             continue
-        is_suite = os.path.normcase(str(legacy)) == os.path.normcase(str(suite))
         state.roots.append(StateRoot(
-            name, "project", legacy, suite / "repos" / name,
-            skip=SUITE_OWNED if is_suite else frozenset(),
+            name, "project", legacy, new, skip=SUITE_OWNED if _same(legacy, suite) else frozenset(),
         ))
 
 
+def _check_destinations(home: Path, state: StateMap) -> None:
+    """Refuse destinations whose path passes through a symlink or junction."""
+    seen: set[str] = set()
+    for path in [journal_root(home), *state.new_roots()]:
+        link = first_indirect(home, path)
+        if link is not None and os.path.normcase(str(link)) not in seen:
+            seen.add(os.path.normcase(str(link)))
+            state.refusals.append({"reason": "destination-indirect", "path": str(link)})
+
+
 def build_map(home: Path) -> StateMap:
-    """Every existing legacy state root and its app-footprint destination."""
+    """Every application and project state root and its app-footprint destination."""
     state = StateMap()
     suite = suite_root(home)
     apps = suite / "apps"
@@ -223,12 +294,10 @@ def build_map(home: Path) -> StateMap:
         if app in SHARED_ROOTS:
             state.notes.append({"reason": "shared-root", "app": app, "with": SHARED_ROOTS[app]})
             continue
-        if not legacy.exists():
-            continue
-        if not _is_dir(legacy):
-            state.refusals.append({
-                "reason": "legacy-root-indirect", "app": app, "legacy": str(legacy),
-            })
+        kind = classify(legacy)
+        if kind in ("indirect", "other"):
+            reason = "legacy-root-indirect" if kind == "indirect" else "legacy-root-not-directory"
+            state.refusals.append({"reason": reason, "app": app, "legacy": str(legacy)})
             continue
         claimed.add(os.path.normcase(str(legacy)))
         if app == "agent-worktrees":
@@ -249,26 +318,39 @@ def build_map(home: Path) -> StateMap:
         else:
             state.roots.append(StateRoot(app, "app", legacy, apps / app))
     _project_roots(home, state, claimed)
+    _check_destinations(home, state)
     return state
 
 
-def walk(directory: Path, accept: Any) -> Iterator[tuple[tuple[str, ...], Path]]:
-    """Regular state files below ``directory`` whose relative path ``accept`` admits."""
-    if not _is_dir(directory):
+def walk(
+    directory: Path, accept: Any, skipped: list[str] | None = None,
+) -> Iterator[tuple[tuple[str, ...], Path]]:
+    """Regular state files below ``directory`` whose relative path ``accept`` admits.
+
+    Symlinks and junctions are never followed; they are added to ``skipped``.
+    A directory that cannot be read raises rather than reading as empty.
+    """
+    kind = classify(directory)
+    if kind == "indirect" and skipped is not None:
+        skipped.append(str(directory))
+    if kind != "directory":
         return
     stack: list[tuple[tuple[str, ...], Path]] = [((), directory)]
     while stack:
         prefix, current = stack.pop()
         try:
-            entries = sorted(os.scandir(current), key=lambda entry: entry.name)
-        except OSError:
+            with os.scandir(current) as listing:
+                entries = sorted(listing, key=lambda entry: entry.name)
+        except FileNotFoundError:
             continue
         for entry in entries:
             rel = (*prefix, entry.name)
             if excluded(entry.name) or not accept(rel):
                 continue
             path = Path(entry.path)
-            if _indirect(path):
+            if indirect(path):
+                if skipped is not None:
+                    skipped.append(str(path))
                 continue
             if entry.is_dir(follow_symlinks=False):
                 stack.append((rel, path))
@@ -276,77 +358,30 @@ def walk(directory: Path, accept: Any) -> Iterator[tuple[tuple[str, ...], Path]]
                 yield rel, path
 
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def kind_of(path: Path) -> str:
-    with path.open("rb") as stream:
-        return "sqlite" if stream.read(len(SQLITE_HEADER)) == SQLITE_HEADER else "file"
-
-
-def _staged(target: Path) -> Path:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    return target.with_name(f".{target.name}.{os.getpid()}.migrating")
-
-
-def copy_file(source: Path, target: Path) -> dict[str, Any]:
-    """Copy one state file, SQLite through the online backup API; return hashes."""
-    kind = kind_of(source)
-    before = sha256(source)
-    staged = _staged(target)
-    staged.unlink(missing_ok=True)
-    try:
-        if kind == "sqlite":
-            reader = sqlite3.connect(source.absolute().as_uri() + "?mode=ro", uri=True)
-            try:
-                writer = sqlite3.connect(staged)
-                try:
-                    reader.backup(writer)
-                finally:
-                    writer.close()
-            finally:
-                reader.close()
-        else:
-            with source.open("rb") as stream, staged.open("wb") as output:
-                for block in iter(lambda: stream.read(1 << 20), b""):
-                    output.write(block)
-                output.flush()
-                os.fsync(output.fileno())
-        if sha256(source) != before:
-            raise RuntimeError(f"state changed while it was copied: {source}")
-        os.replace(staged, target)
-    finally:
-        staged.unlink(missing_ok=True)
-    return {"kind": kind, "sha256Before": before, "sha256After": sha256(target)}
-
-
 def read_journals(home: Path) -> list[dict[str, Any]]:
+    """Every journal, oldest first; an unreadable journal raises rather than vanishing."""
     root = journal_root(home)
     result: list[dict[str, Any]] = []
-    if not _is_dir(root):
+    if classify(root) != "directory":
         return result
     for directory in sorted(root.iterdir()):
+        if classify(directory) != "directory":
+            continue
         path = directory / "journal.json"
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             continue
-        if isinstance(value, dict) and value.get("schema") == JOURNAL_SCHEMA:
-            result.append(value)
+        value = json.loads(text)
+        if not isinstance(value, dict) or value.get("schema") != JOURNAL_SCHEMA:
+            raise ValueError(f"unrecognized footprint migration journal: {path}")
+        result.append(value)
     return result
 
 
 def write_journal(home: Path, journal: dict[str, Any]) -> Path:
-    path: Path = journal_root(home) / str(journal["migrationId"]) / "journal.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_name(f"journal.json.{os.getpid()}.tmp")
-    staged.write_text(json.dumps(journal, indent=2) + "\n", encoding="utf-8", newline="\n")
-    os.replace(staged, path)
+    path = migration_dir(home, str(journal["migrationId"])) / "journal.json"
+    write_json_private(path, journal)
     return path
 
 
@@ -366,51 +401,80 @@ def _key(path: Path | str) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
-def forward_pairs(state: StateMap) -> list[tuple[StateRoot, Path, Path]]:
+def forward_pairs(
+    state: StateMap, skipped: list[str] | None = None,
+) -> list[tuple[StateRoot, Path, Path]]:
     pairs = []
     for root in state.roots:
-        for rel, source in walk(root.legacy, root.forward):
+        for rel, source in walk(root.legacy, root.forward, skipped):
             pairs.append((root, source, root.new.joinpath(*rel)))
     return pairs
 
 
-def foreign_state(home: Path, state: StateMap) -> list[str]:
-    """New-side state files that no earlier journal of this migration accounts for."""
-    known = {
+def _known(home: Path) -> set[str]:
+    return {
         _key(entry[side]) for journal in read_journals(home)
         for entry in journal.get("entries", []) for side in ("source", "target")
         if isinstance(entry, dict) and isinstance(entry.get(side), str)
     }
-    foreign = []
-    for root in state.roots:
-        for _rel, path in walk(root.new, root.reverse):
-            if _key(path) not in known:
-                foreign.append(str(path))
-    return sorted(set(foreign))
 
 
-def _new_side(state: StateMap) -> Iterator[tuple[StateRoot, tuple[str, ...], Path]]:
+def _new_side(
+    state: StateMap, skipped: list[str] | None = None,
+) -> Iterator[tuple[StateRoot, tuple[str, ...], Path]]:
     for root in state.roots:
-        for rel, path in walk(root.new, root.reverse):
+        for rel, path in walk(root.new, root.reverse, skipped):
             yield root, rel, path
 
 
+def foreign_state(home: Path, state: StateMap) -> list[str]:
+    """New-side state files that no earlier journal of this migration accounts for."""
+    known = _known(home)
+    return sorted({str(path) for _root, _rel, path in _new_side(state) if _key(path) not in known})
+
+
+def _refuse_indirect_targets(pairs: list[tuple[Path, Path]]) -> None:
+    """Refuse before anything moves when a destination passes through a link."""
+    links = sorted({
+        str(link) for target_root, target in pairs
+        if (link := first_indirect(target_root.parent, target)) is not None
+    })
+    if links:
+        raise RuntimeError(f"destination passes through a symlink or junction: {links[:20]}")
+
+
 def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[str, Any]:
-    pairs = forward_pairs(state)
+    """Copy legacy state forward; earlier-cycle files legacy no longer has are quarantined."""
+    folder = migration_dir(home, str(journal["migrationId"]))
+    skipped: list[str] = []
+    pairs = forward_pairs(state, skipped)
+    _refuse_indirect_targets([(root.new, target) for root, _source, target in pairs])
+    targets = {_key(target) for _root, _source, target in pairs}
+    stale = [path for _root, _rel, path in _new_side(state, skipped) if _key(path) not in targets]
+    known = _known(home)
+    unknown = [str(path) for path in stale if _key(path) not in known]
+    if unknown:
+        raise RuntimeError(f"new side holds state no journal accounts for: {unknown[:20]}")
     journal["entries"] = [
-        {"app": root.app, "rootKind": root.kind, "source": str(source), "target": str(target)}
+        {"app": root.app, "rootKind": root.kind, "source": str(source), "target": str(target),
+         "sourceRoot": str(root.legacy), "targetRoot": str(root.new)}
         for root, source, target in pairs
     ]
-    targets = {_key(target) for _root, _source, target in pairs}
-    # Earlier-cycle files this copy does not overwrite; rollback must not resurrect them.
-    journal["preexisting"] = {
-        str(path): sha256(path) for _root, _rel, path in _new_side(state)
-        if _key(path) not in targets
-    }
+    # Deleted on legacy since an earlier cycle; moving them keeps them out of the new side.
+    journal["quarantined"] = [
+        {"path": str(path), "movedTo": str(folder / "quarantine" / str(index) / path.name)}
+        for index, path in enumerate(stale)
+    ]
+    journal["skippedIndirect"] = sorted(set(skipped))
     journal["state"] = "copying"
     write_journal(home, journal)
-    for entry, (_root, source, target) in zip(journal["entries"], pairs):
-        entry.update(copy_file(source, target))
+    for record, path in zip(journal["quarantined"], stale):
+        record.update(move_aside(path, Path(record["movedTo"])))
+    for index, (entry, (root, source, target)) in enumerate(zip(journal["entries"], pairs)):
+        entry.update(copy_file(
+            source, target, source_root=root.legacy, target_root=root.new,
+            aside=folder / "displaced" / str(index),
+        ))
     journal["state"] = "copied"
     write_journal(home, journal)
     return journal
@@ -431,40 +495,54 @@ def latest_applied(home: Path) -> dict[str, Any] | None:
     return applied[-1] if applied else None
 
 
+def _root_of(entry: dict[str, Any], side: str) -> Path:
+    value = entry.get(f"{side}Root")
+    return Path(value) if isinstance(value, str) else Path(entry[side]).parent
+
+
 def copy_back(
     home: Path, state: StateMap, applied: dict[str, Any], journal: dict[str, Any],
 ) -> dict[str, Any]:
     """Copy back new-side edits and new files; legacy was never modified by apply."""
+    folder = migration_dir(home, str(journal["migrationId"]))
     recorded = {_key(entry["target"]) for entry in applied.get("entries", [])}
-    preexisting = {
-        _key(path): digest for path, digest in (applied.get("preexisting") or {}).items()
-    }
-    pairs: list[tuple[str, Path, Path]] = []
+    pairs: list[tuple[str, Path, Path, Path, Path, bool]] = []
     deleted: list[str] = []
     for entry in applied.get("entries", []):
-        target = Path(entry["target"])
+        target, legacy = Path(entry["target"]), Path(entry["source"])
         if not target.is_file():
             deleted.append(str(target))
         elif _changed(entry):
-            pairs.append(("changed", target, Path(entry["source"])))
-    for root, rel, path in _new_side(state):
-        key = _key(path)
-        if key in recorded or preexisting.get(key) == sha256(path):
-            continue
-        pairs.append(("created", path, root.legacy.joinpath(*rel)))
+            # A legacy file changed since apply is kept in the journal, not overwritten.
+            moved = legacy.is_file() and sha256(legacy) != entry.get("sha256Before")
+            pairs.append((
+                "changed", target, legacy, _root_of(entry, "target"), _root_of(entry, "source"),
+                moved,
+            ))
+    skipped: list[str] = []
+    for root, rel, path in _new_side(state, skipped):
+        if _key(path) not in recorded:
+            pairs.append(("created", path, root.legacy.joinpath(*rel), root.new, root.legacy, True))
+    _refuse_indirect_targets([(pair[4], pair[2]) for pair in pairs])
     journal["entries"] = [
-        {"change": change, "source": str(source), "target": str(target)}
-        for change, source, target in pairs
+        {"change": change, "source": str(source), "target": str(target),
+         "sourceRoot": str(source_root), "targetRoot": str(target_root)}
+        for change, source, target, source_root, target_root, _moved in pairs
     ]
     journal["revertsMigrationId"] = applied["migrationId"]
     # A file deleted on the new side is reported, never deleted from legacy.
     journal["deletedOnNew"] = deleted
+    journal["skippedIndirect"] = sorted(set(skipped))
     journal["state"] = "copying"
     write_journal(home, journal)
-    for entry, (_change, source, target) in zip(journal["entries"], pairs):
-        entry.update(copy_file(source, target))
+    for index, (entry, pair) in enumerate(zip(journal["entries"], pairs)):
+        _change, source, target, source_root, target_root, moved = pair
+        entry.update(copy_file(
+            source, target, source_root=source_root, target_root=target_root,
+            aside=folder / "displaced" / str(index), displace_target=moved,
+        ))
     journal["unchanged"] = len(applied.get("entries", [])) - len(deleted) - sum(
-        1 for change, _source, _target in pairs if change == "changed"
+        1 for pair in pairs if pair[0] == "changed"
     )
     journal["state"] = "copied"
     write_journal(home, journal)
@@ -491,9 +569,13 @@ def _changed(entry: dict[str, Any]) -> bool:
 def summary(state: StateMap) -> dict[str, Any]:
     roots = []
     for root in state.roots:
-        files = list(walk(root.legacy, root.forward))
+        skipped: list[str] = []
+        files = list(walk(root.legacy, root.forward, skipped))
+        for _item in walk(root.new, root.reverse, skipped):
+            pass
         roots.append({
             **root.report(), "files": len(files),
             "bytes": sum(path.stat().st_size for _rel, path in files),
+            **({"indirect": sorted(set(skipped))} if skipped else {}),
         })
     return {"roots": roots, "protected": state.protected, "notes": state.notes}

@@ -1,0 +1,241 @@
+"""footprint migrate: maintenance ownership, switch commitment and drain census safety."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _footprint_migration_fixtures import (
+    FakeSteps,
+    assert_completion_notice,
+    database,
+    isolate_home,
+    journal,
+    legacy_profile,
+    mode,
+    rows,
+    run,
+    selector,
+    tree,
+)
+
+from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_processes as processes
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return isolate_home(tmp_path, monkeypatch)
+
+
+@posix_only
+def test_maintenance_sidecar_journal_and_selector_are_private(home: Path) -> None:
+    legacy_profile(home)
+    previous = os.umask(0o022)
+    try:
+        steps = FakeSteps(home)
+        result = run(migration.apply, home, steps)
+    finally:
+        os.umask(previous)
+
+    assert result["outcome"] == "applied", result
+    # The active record carries the maintenance token.
+    assert steps.active_mode == 0o600
+    suite = home / ".copilot-extensions"
+    assert mode(suite / "footprint-migration" / result["migrationId"] / "journal.json") == 0o600
+    assert mode(suite / "install-footprint") == 0o600
+    assert mode(suite / "maintenance.json") == 0o600
+
+
+def test_completion_notice_never_replaces_a_new_owners_record(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    facade = migration._installation_context()
+    release = facade.release_maintenance
+    other: dict[str, Any] = {}
+
+    def release_then_another_owner_enters(**kwargs: Any) -> dict[str, Any]:
+        result: dict[str, Any] = release(**kwargs)
+        other.update(facade.enter_maintenance(
+            scope="user", owner="someone-else", reason="their maintenance",
+            expected_duration_seconds=60, os_profile=home,
+        ))
+        return result
+
+    monkeypatch.setattr(facade, "release_maintenance", release_then_another_owner_enters)
+    result = run(migration.apply, home, FakeSteps(home))
+
+    assert result["outcome"] == "applied", result
+    assert result["maintenance"] == {"released": True, "notice": "skipped-new-owner"}
+    suite = home / ".copilot-extensions"
+    assert (suite / "maintenance").exists()
+    record = json.loads((suite / "maintenance.json").read_text(encoding="utf-8"))
+    assert record["token"] == other["token"]
+    assert record.get("status") != "complete"
+
+
+def test_failed_maintenance_enrichment_releases_the_acquired_token(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    before = tree(home)
+    write_json = migration._atomic_json
+
+    def refuse_sidecar(path: Path, value: dict[str, Any]) -> None:
+        if path.name == "maintenance.json":
+            raise PermissionError(5, "Access is denied", str(path))
+        write_json(path, value)
+
+    monkeypatch.setattr(migration, "_atomic_json", refuse_sidecar)
+    steps = FakeSteps(home)
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert "PermissionError" in result["error"]
+    assert steps.calls == ["preflight"]
+    assert result["maintenance"]["released"] is True
+    assert_completion_notice(home, result, "session-1")
+    assert tree(home, skip=(".copilot-extensions/maintenance.json",)) == before
+
+
+def test_failure_after_committed_switch_does_not_resume_outgoing_services(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+
+    def fail_receipt(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(migration, "_receipt", fail_receipt)
+    steps = FakeSteps(home)
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert result["resumeSkipped"] == "switch-committed"
+    assert steps.calls == ["preflight", "stage", "quiesce", "switch", "verify"]
+    assert selector(home) == "new\n"
+    assert_completion_notice(home, result, "session-1")
+
+
+def test_failed_verify_compensates_the_switch_before_resuming(home: Path) -> None:
+    legacy_profile(home)
+    steps = FakeSteps(home, problems=({"reason": "launcher-missing"},))
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert "resumeSkipped" not in result
+    assert steps.calls == [
+        "preflight", "stage", "quiesce", "switch", "verify", "unswitch", "resume",
+    ]
+    assert selector(home) == "legacy\n"
+    assert journal(result)["state"] == "failed"
+    assert_completion_notice(home, result, "session-1")
+
+
+def test_failed_compensation_keeps_the_switch_and_skips_resume(home: Path) -> None:
+    legacy_profile(home)
+    steps = FakeSteps(
+        home, problems=({"reason": "launcher-missing"},),
+        unswitch_error=RuntimeError("service would not stop"),
+    )
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert result["resumeSkipped"] == "switch-committed"
+    assert steps.calls == ["preflight", "stage", "quiesce", "switch", "verify", "unswitch"]
+    assert selector(home) == "new\n"
+    recorded = journal(result)
+    assert recorded["state"] == "switched"
+    assert "service would not stop" in recorded["compensationError"]
+
+
+def test_services_writing_during_switch_do_not_fail_the_copy_check(home: Path) -> None:
+    legacy_profile(home)
+    target = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "tasks.sqlite3"
+    steps = FakeSteps(home, on_switch=lambda: database(target, "started"))
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "applied", result
+    assert rows(target) == ["first", "started"]
+    assert selector(home) == "new\n"
+
+
+def _fake(*found: processes.ProcessInfo) -> processes.Enumerator:
+    return lambda: list(found)
+
+
+def test_state_writing_ancestor_refuses_instead_of_escaping_the_drain(home: Path) -> None:
+    legacy_profile(home)
+    before = tree(home)
+    host = home / ".agent-worktrees" / "bin" / "agent-worktrees.exe"
+    enumerator = _fake(
+        processes.ProcessInfo(
+            4242, None, str(host),
+            f'"{host}" run -- worktree-manager-footprint migrate --apply', started=1,
+        ),
+        processes.ProcessInfo(os.getpid(), 4242, sys.executable, "python -m pytest", started=2),
+    )
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps, enumerator=enumerator)
+
+    assert result["outcome"] == "refused", result
+    hosted = [r for r in result["refusals"] if r["reason"] == "hosted-by-state-writer"]
+    assert [entry["pid"] for entry in hosted[0]["processes"]] == [4242]
+    assert steps.calls == ["preflight"]
+    assert tree(home) == before
+
+
+def test_migrate_launcher_ancestor_is_exempt(home: Path) -> None:
+    legacy_profile(home)
+    launcher = home / ".worktree-manager" / "bin" / "worktree-manager-footprint.exe"
+    enumerator = _fake(
+        processes.ProcessInfo(4242, None, str(launcher), f'"{launcher}" migrate --apply',
+                              started=1),
+        processes.ProcessInfo(os.getpid(), 4242, sys.executable, "python", started=2),
+    )
+
+    result = run(migration.apply, home, FakeSteps(home), enumerator=enumerator)
+
+    assert result["outcome"] == "applied", result
+    excluded = result["processes"]["excluded"]
+    assert [(entry["reason"], entry["pid"]) for entry in excluded] == [
+        ("migration-launcher", 4242),
+    ]
+
+
+@pytest.mark.parametrize("relation", ["reused-parent-pid", "reused-ancestor-pid"])
+def test_reused_pid_never_hides_a_live_writer(home: Path, relation: str) -> None:
+    legacy_profile(home)
+    daemon = home / ".agent-dispatch" / "bin" / "agent-dispatch.exe"
+    me = os.getpid()
+    if relation == "reused-parent-pid":
+        # A detached daemon whose dead launcher's PID now belongs to this process.
+        found = (
+            processes.ProcessInfo(me, None, sys.executable, "python", started=500),
+            processes.ProcessInfo(777, me, str(daemon), "agent-dispatch serve", started=100),
+        )
+    else:
+        # This process's dead parent's PID now belongs to a daemon started later.
+        found = (
+            processes.ProcessInfo(me, 777, sys.executable, "python", started=500),
+            processes.ProcessInfo(777, None, str(daemon), "agent-dispatch serve", started=900),
+        )
+    before = tree(home)
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps, enumerator=_fake(*found))
+
+    assert result["outcome"] == "stopped-before-copy", result
+    assert [holder["pid"] for holder in result["holders"]] == [777]
+    assert steps.calls == ["preflight", "stage", "quiesce", "resume"]
+    assert tree(home, skip=(".copilot-extensions/maintenance.json",)) == before

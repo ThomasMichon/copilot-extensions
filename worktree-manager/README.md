@@ -247,15 +247,27 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
 - `--apply` and `--rollback` work under the canonical user maintenance marker.
   They add the standby fields (`status`, `ownerSessionId`, `summary`,
   `startedAt`) to `~/.copilot-extensions/maintenance.json`, and on release
-  they leave a `complete` notice there.
+  they leave a `complete` notice there, unless another owner has entered
+  maintenance in the meantime. Both records are private (`0600`) files.
 - Before copying, the drain waits up to `--drain-timeout` seconds (default
   120) for every process running from a root being migrated to exit. If any
-  remain, it stops with those processes listed and changes nothing.
+  remain, it stops with those processes listed and changes nothing. A
+  state-writing process that hosts the migration itself, such as
+  `agent-worktrees run`, refuses the plan (`hosted-by-state-writer`): run
+  migrate outside it.
 - Copying never modifies the source files. SQLite databases are copied with
   the online backup API; other files are copied and verified by SHA-256.
+  Copies keep the source's permission bits. A replaced database's own
+  `-wal`/`-shm` files are moved into the journal directory first.
 - Each run writes a journal under
   `~/.copilot-extensions/footprint-migration/<migration-id>/`. Rollback uses
-  it to copy back only files that changed or were created on the new side.
+  it to copy back only files that changed or were created on the new side. A
+  re-apply quarantines new-side files that legacy deleted since the rollback.
+- Destination roots reached through a symlink or junction, linked legacy
+  roots and unreadable state directories refuse rather than being skipped.
+- The copy is verified before the selector changes. Once the incoming
+  services start, a failure never resumes the outgoing ones unless the
+  compensating switch back succeeded.
 - The SSH carriers `agent-ssh` and `agent-ssh-service` are never stopped,
   copied or switched.
 

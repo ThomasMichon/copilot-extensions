@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import footprint_migration_copy as copying
 from . import footprint_migration_processes as processes
 from . import footprint_migration_state as states
 
@@ -52,6 +53,9 @@ class Context:
     manager_daemons: tuple[processes.ProcessInfo, ...] = ()
     steps: list[dict[str, Any]] = field(default_factory=list)
     quiesced: bool = False
+    # Set once the selector may point at the incoming footprint; cleared only after
+    # a completed compensating switch. While set, the outgoing side is never resumed.
+    switch_committed: bool = False
 
     @property
     def suite(self) -> Path:
@@ -91,8 +95,11 @@ class Steps(Protocol):
     def switch(self, context: Context) -> dict[str, Any]:
         """Step 7, after the selector is written: setup, launchers, Manager retirement."""
 
+    def unswitch(self, context: Context) -> dict[str, Any]:
+        """Undo a partial or failed switch so the outgoing footprint can resume; raise if not."""
+
     def resume(self, context: Context) -> dict[str, Any]:
-        """Restart what quiesce stopped when the migration ends before switching."""
+        """Restart what quiesce stopped when the migration ends before the switch commits."""
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         """Step 8: footprint-specific verification problems."""
@@ -164,6 +171,10 @@ class RealSteps:
     def switch(self, context: Context) -> dict[str, Any]:
         raise RuntimeError("switch is not available: see preflight refusals")
 
+    def unswitch(self, context: Context) -> dict[str, Any]:
+        # switch refuses before acting, so there is nothing to undo.
+        return {"status": "nothing-switched"}
+
     def resume(self, context: Context) -> dict[str, Any]:
         if context.holders:
             raise RuntimeError("resume is not available: see preflight refusal quiesce-unwired")
@@ -174,10 +185,7 @@ class RealSteps:
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    staged.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8", newline="\n")
-    os.replace(staged, path)
+    copying.write_json_private(path, value)
 
 
 def selector_path(home: Path) -> Path:
@@ -200,11 +208,7 @@ def read_selector(home: Path) -> str:
 
 
 def write_selector(home: Path, value: str) -> None:
-    path = selector_path(home)
-    staged = path.with_name(f".{_SELECTOR}.{os.getpid()}.tmp")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged.write_bytes(f"{value}\n".encode("ascii"))
-    os.replace(staged, path)
+    copying.write_private(selector_path(home), f"{value}\n".encode("ascii"))
 
 
 def _installation_context() -> Any:
@@ -224,8 +228,10 @@ class Maintenance:
         self.token: str | None = None
         self.started_at: str | None = None
         self.sidecar = states.suite_root(home) / "maintenance.json"
+        self.marker = states.suite_root(home) / "maintenance"
 
     def enter(self, expected_seconds: int) -> None:
+        """Enter maintenance; ``token`` is set as soon as it is held, even if enrichment fails."""
         result = _installation_context().enter_maintenance(
             scope="user", owner=f"worktree-manager-footprint:{self.owner_session}",
             reason=self.summary, expected_duration_seconds=expected_seconds,
@@ -233,6 +239,7 @@ class Maintenance:
         )
         self.token = result["token"]
         self.sidecar = Path(result["sidecar"])
+        self.marker = Path(result.get("marker") or self.marker)
         record = json.loads(self.sidecar.read_text(encoding="utf-8"))
         self.started_at = record["enteredAt"]
         record.update(
@@ -242,18 +249,28 @@ class Maintenance:
         _atomic_json(self.sidecar, record)
 
     def release(self) -> dict[str, Any]:
-        if self.token is None:
+        """Release, then publish the completion notice only where no new owner has entered."""
+        token, self.token = self.token, None
+        if token is None:
             return {"released": False, "reason": "not-entered"}
         result = _installation_context().release_maintenance(
-            scope="user", maintenance_token=self.token, os_profile=self.home,
+            scope="user", maintenance_token=token, os_profile=self.home,
         )
-        self.token = None
-        # Standby sessions treat a missing notice as no change; leave the completion notice.
-        _atomic_json(self.sidecar, {
+        report: dict[str, Any] = {"released": bool(result.get("released"))}
+        if not report["released"]:
+            # The record is not ours to replace: someone else holds or cleared it.
+            return {**report, "reason": result.get("reason"), "notice": "skipped-not-released"}
+        notice = copying.json_bytes({
             "version": 1, "status": "complete", "ownerSessionId": self.owner_session,
             "startedAt": self.started_at, "summary": self.summary,
         })
-        return {"released": bool(result.get("released")), "notice": str(self.sidecar)}
+        # Release removed both files; a marker or sidecar now belongs to a new owner,
+        # and an exclusive create never replaces its active notice.
+        if os.path.lexists(self.marker) or not copying.create_private_exclusive(
+            self.sidecar, notice,
+        ):
+            return {**report, "notice": "skipped-new-owner"}
+        return {**report, "notice": "published", "sidecar": str(self.sidecar)}
 
 
 def _staged_apps(home: Path) -> list[dict[str, Any]]:
@@ -282,16 +299,28 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
         refusals.append({
             "step": "plan", "reason": f"selector-not-{expected}", "selector": selector,
         })
-    applied = states.latest_applied(home)
-    if context.direction == FORWARD:
-        foreign = states.foreign_state(home, context.state)
+    applied: dict[str, Any] | None = None
+    journals: list[dict[str, Any]] = []
+    state_summary: dict[str, Any] = {}
+    try:
+        journals = states.read_journals(home)
+        applied = states.latest_applied(home)
+        state_summary = states.summary(context.state)
+        foreign = (
+            states.foreign_state(home, context.state) if context.direction == FORWARD else []
+        )
+    except (OSError, ValueError) as error:
+        # An unreadable tree is never treated as empty: that would miss state to move.
+        refusals.append({"step": "plan", "reason": "state-scan-failed",
+                         "detail": f"{type(error).__name__}: {error}"})
+    else:
         if foreign:
             refusals.append({
                 "step": "plan", "reason": "target-has-foreign-state", "count": len(foreign),
                 "paths": foreign[:_FOREIGN_SHOWN],
             })
-    elif applied is None:
-        refusals.append({"step": "plan", "reason": "no-applied-migration"})
+        if context.direction == BACKWARD and applied is None:
+            refusals.append({"step": "plan", "reason": "no-applied-migration"})
     if os.path.lexists(states.suite_root(home) / "maintenance"):
         refusals.append({"step": "maintenance", "reason": "maintenance-active"})
     found = processes.census(context.census_roots(), **context.census_options())
@@ -299,13 +328,21 @@ def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[s
     context.manager_daemons = tuple(
         process for reason, process in found.excluded if reason == "manager-daemon"
     )
+    if found.hosting:
+        refusals.append({
+            "step": "drain", "reason": "hosted-by-state-writer",
+            "detail": "an ancestor of this process writes migrated state and cannot exit "
+            "while migrate runs; run migrate outside it (for example not under "
+            "'agent-worktrees run')",
+            "processes": [_process_record(process) for process in found.hosting],
+        })
     report = {
         "direction": context.direction, "home": str(home), "selector": selector,
-        "staged": _staged_apps(home), "stateMap": states.summary(context.state),
+        "staged": _staged_apps(home), "stateMap": state_summary,
         "processes": found.report(),
         "journals": [
             {key: journal.get(key) for key in ("migrationId", "direction", "state", "createdAt")}
-            for journal in states.read_journals(home)
+            for journal in journals
         ],
         "revertible": applied["migrationId"] if applied else None,
     }
@@ -347,28 +384,37 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
     )
     summary = f"footprint migrate {context.direction} ({context.migration_id})"
     maintenance = Maintenance(context.home, owner, summary)
-    try:
-        maintenance.enter(int(context.drain_timeout) + 7200)
-    except ValueError as error:
-        refusals.append({"step": "maintenance", "reason": "maintenance-enter-failed",
-                         "detail": str(error)})
-        return {**base, "outcome": "refused", "refusals": refusals}
     result: dict[str, Any] = {"outcome": "failed"}
     try:
+        try:
+            maintenance.enter(int(context.drain_timeout) + 7200)
+        except ValueError as error:
+            if maintenance.token is not None:
+                raise
+            # Nothing was entered: another owner holds maintenance.
+            refusals.append({"step": "maintenance", "reason": "maintenance-enter-failed",
+                             "detail": str(error)})
+            return {**base, "outcome": "refused", "refusals": refusals}
         result = body(maintenance)
     except Exception as error:  # noqa: BLE001 - reported with the failing step
         result = {"outcome": "failed", "error": f"{type(error).__name__}: {error}"}
     finally:
         if context.quiesced and result.get("outcome") not in ("applied", "rolled-back"):
+            if context.switch_committed:
+                # The incoming footprint is live; restarting the outgoing one would
+                # leave two writer sets on the same state.
+                result["resumeSkipped"] = "switch-committed"
+            else:
+                try:
+                    _run(context, "resume", lambda: steps.resume(context))
+                except Exception as error:  # noqa: BLE001 - reported; release still follows
+                    result["resumeError"] = f"{type(error).__name__}: {error}"
+        if maintenance.token is not None:
             try:
-                _run(context, "resume", lambda: steps.resume(context))
-            except Exception as error:  # noqa: BLE001 - reported; release still follows
-                result["resumeError"] = f"{type(error).__name__}: {error}"
-        try:
-            result["maintenance"] = maintenance.release()
-        except Exception as error:  # noqa: BLE001 - the marker stays; never fake a notice
-            result["maintenance"] = {"released": False, "error": str(error)}
-            result["outcome"] = "failed"
+                result["maintenance"] = maintenance.release()
+            except Exception as error:  # noqa: BLE001 - the marker stays; never fake a notice
+                result["maintenance"] = {"released": False, "error": str(error)}
+                result["outcome"] = "failed"
     return {
         **base, "migrationId": context.migration_id, "ownerSessionId": owner,
         "startedAt": maintenance.started_at, "steps": context.steps, **result,
@@ -393,23 +439,37 @@ def _switch_and_verify(
     context: Context, steps: Steps, journal: dict[str, Any], selector: str, previous: str,
 ) -> dict[str, Any]:
     home = context.home
+    # Check the copy before anything starts: once services run they change their state.
+    changed = [{"reason": "target-changed", "path": path} for path in states.verify(journal)]
+    if changed:
+        journal.update(state="failed", problems=changed)
+        states.write_journal(home, journal)
+        raise RuntimeError(f"copy verification failed: {json.dumps(changed)}")
+    context.switch_committed = True
     try:
         write_selector(home, selector)
         _run(context, "switch", lambda: steps.switch(context))
         journal["state"] = "switched"
         states.write_journal(home, journal)
-        problems: list[dict[str, Any]] = [
-            {"reason": "target-changed", "path": path} for path in states.verify(journal)
-        ]
+        problems: list[dict[str, Any]] = []
         if read_selector(home) != selector:
             problems.append({"reason": "selector-not-written", "expected": selector})
         problems += _run(context, "verify", lambda: steps.verify(context))
         if problems:
             raise RuntimeError(f"verification failed: {json.dumps(problems)}")
-    except Exception:
+    except Exception as error:
+        try:
+            _run(context, "unswitch", lambda: steps.unswitch(context))
+        except Exception as compensation:
+            # The incoming footprint may still be live: keep the selector and stay switched.
+            journal.update(state="switched", error=f"{type(error).__name__}: {error}",
+                           compensationError=f"{type(compensation).__name__}: {compensation}")
+            states.write_journal(home, journal)
+            raise
         # The copy left the outgoing side intact, so it stays authoritative.
         write_selector(home, previous)
-        journal["state"] = "failed"
+        context.switch_committed = False
+        journal.update(state="failed", error=f"{type(error).__name__}: {error}")
         states.write_journal(home, journal)
         raise
     return journal

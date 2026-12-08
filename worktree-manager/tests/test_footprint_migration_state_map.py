@@ -1,0 +1,245 @@
+"""footprint migrate: what the state map covers, and how files are copied and reconciled."""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _footprint_migration_fixtures import (
+    FakeSteps,
+    crash_leave_wal,
+    database,
+    isolate_home,
+    journal,
+    legacy_profile,
+    link_directory,
+    mode,
+    nothing_running,
+    rows,
+    run,
+    tree,
+    write,
+)
+
+from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_copy as copying
+from worktree_manager import footprint_migration_state as states
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return isolate_home(tmp_path, monkeypatch)
+
+
+def _apps(home: Path) -> Path:
+    return home / ".copilot-extensions" / "apps"
+
+
+def test_durable_drop_in_directories_move_and_generated_registries_do_not(home: Path) -> None:
+    legacy_profile(home)
+    write(home / ".agent-bridge" / "providers.d" / "relay.yaml", "relay: on\n")
+    write(home / ".agent-logger" / "cold-store-providers.d" / "blob.yaml", "blob: on\n")
+    write(home / ".agent-worktrees" / "config.d" / "local.yaml", "local: on\n")
+    write(home / ".agent-worktrees" / "control-plane-providers.d" / "p.yaml", "p: on\n")
+    write(home / ".agent-worktrees" / "status-monitor.d" / "s.json", "{}\n")
+
+    result = run(migration.apply, home, FakeSteps(home))
+
+    assert result["outcome"] == "applied", result
+    apps = _apps(home)
+    assert (apps / "agent-bridge" / "providers.d" / "relay.yaml").is_file()
+    assert (apps / "agent-logger" / "cold-store-providers.d" / "blob.yaml").is_file()
+    registry = home / ".copilot-extensions" / "registry"
+    assert (registry / "config.d" / "local.yaml").read_text(encoding="utf-8") == "local: on\n"
+    assert not (apps / "agent-worktrees" / "control-plane-providers.d").exists()
+    assert not (apps / "agent-worktrees" / "status-monitor.d").exists()
+
+
+def test_rollback_carries_back_a_project_registered_during_the_soak(home: Path) -> None:
+    legacy_profile(home)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    suite = home / ".copilot-extensions"
+    write(suite / "registry" / "projects.yaml", (
+        "projects:\n  demo:\n    config_dir: ~/.demo\n"
+        f"  fresh:\n    config_dir: {(suite / 'repos' / 'fresh').as_posix()}\n"
+    ))
+    write(suite / "repos" / "fresh" / "config.yaml", "project: fresh\n")
+    write(suite / "repos" / "fresh" / "worktrees" / "x.json", '{"id": "x"}\n')
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert (home / ".fresh" / "config.yaml").read_text(encoding="utf-8") == "project: fresh\n"
+    assert (home / ".fresh" / "worktrees" / "x.json").is_file()
+    assert "fresh:" in (home / ".agent-worktrees" / "projects.yaml").read_text(encoding="utf-8")
+
+
+def test_rollback_carries_back_state_of_an_app_without_a_legacy_root(home: Path) -> None:
+    legacy_profile(home)
+    assert not (home / ".agent-index").exists()
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    write(_apps(home) / "agent-index" / "x.json", "{}\n")
+
+    result = run(migration.rollback, home, FakeSteps(home))
+
+    assert result["outcome"] == "rolled-back", result
+    assert (home / ".agent-index" / "x.json").is_file()
+
+
+def test_unreadable_state_directory_refuses_instead_of_reading_as_empty(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    before = tree(home)
+    blocked = os.path.normcase(str(home / ".agent-dispatch"))
+    scandir = os.scandir
+
+    def denying_scandir(path: Any = ".") -> Any:
+        if os.path.normcase(os.fspath(path)) == blocked:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return scandir(path)
+
+    steps = FakeSteps(home)
+    with monkeypatch.context() as patch:
+        patch.setattr(states.os, "scandir", denying_scandir)
+        result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "refused", result
+    assert any(r["reason"] == "state-scan-failed" for r in result["refusals"])
+    assert steps.calls == ["preflight"]
+    assert tree(home) == before
+
+
+@posix_only
+def test_private_files_and_directories_keep_their_modes_both_ways(home: Path) -> None:
+    legacy_profile(home)
+    auth = write(home / ".agent-bridge" / "auth.yaml", "token: secret\n")
+    secrets_dir = home / ".agent-bridge" / "secrets"
+    write(secrets_dir / "key", "k\n")
+    os.chmod(auth, 0o600)
+    os.chmod(secrets_dir / "key", 0o600)
+    os.chmod(secrets_dir, 0o700)
+    previous = os.umask(0o022)
+    try:
+        assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+        bridge = _apps(home) / "agent-bridge"
+        assert mode(bridge / "auth.yaml") == 0o600
+        assert mode(bridge / "secrets") == 0o700
+        assert mode(bridge / "secrets" / "key") == 0o600
+        write(bridge / "auth.yaml", "token: rotated\n")
+        vault = bridge / "vault"
+        write(vault / "entry", "e\n")
+        os.chmod(vault / "entry", 0o600)
+        os.chmod(vault, 0o700)
+        assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"
+    finally:
+        os.umask(previous)
+
+    assert auth.read_text(encoding="utf-8") == "token: rotated\n"
+    assert mode(auth) == 0o600
+    assert mode(home / ".agent-bridge" / "vault") == 0o700
+    assert mode(home / ".agent-bridge" / "vault" / "entry") == 0o600
+
+
+def test_copy_moves_aside_a_crash_left_wal_beside_the_replaced_database(tmp_path: Path) -> None:
+    source = database(tmp_path / "source" / "tasks.sqlite3", "fresh")
+    target = database(tmp_path / "target" / "tasks.sqlite3", "stale")
+    crash_leave_wal(target, "stale-in-wal")
+    aside = tmp_path / "aside"
+
+    result = copying.copy_file(
+        source, target, source_root=source.parent, target_root=target.parent, aside=aside,
+    )
+
+    assert not Path(f"{target}-wal").exists()
+    assert (aside / "tasks.sqlite3-wal").is_file()
+    assert "tasks.sqlite3-wal" in [Path(entry["movedTo"]).name for entry in result["displaced"]]
+    assert rows(target) == ["fresh"]
+
+
+def test_crash_left_wal_survives_apply_soak_rollback_and_reapply(home: Path) -> None:
+    legacy_profile(home)
+    legacy = home / ".agent-dispatch" / "tasks.sqlite3"
+    crash_leave_wal(legacy, "crash")
+    legacy_main = copying.sha256(legacy)
+
+    applied = run(migration.apply, home, FakeSteps(home))
+
+    assert applied["outcome"] == "applied", applied
+    assert copying.sha256(legacy) == legacy_main
+    new = _apps(home) / "agent-dispatch" / "tasks.sqlite3"
+    assert rows(new) == ["first", "crash"]
+    database(new, "soak")
+    crash_leave_wal(new, "late")
+
+    rolled = run(migration.rollback, home, FakeSteps(home))
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert rows(legacy) == ["first", "crash", "soak", "late"]
+
+    again = run(migration.apply, home, FakeSteps(home))
+
+    assert again["outcome"] == "applied", again
+    assert rows(new) == ["first", "crash", "soak", "late"]
+
+
+def test_destination_through_a_link_refuses_before_anything_moves(
+    home: Path, tmp_path: Path,
+) -> None:
+    legacy_profile(home)
+    outside = tmp_path / "outside"
+    link_directory(_apps(home) / "agent-dispatch", outside)
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "refused", result
+    linked = [r for r in result["refusals"] if r["reason"] == "destination-indirect"]
+    assert linked and Path(linked[0]["path"]) == _apps(home) / "agent-dispatch"
+    assert steps.calls == ["preflight"]
+    assert list(outside.iterdir()) == []
+
+
+def test_linked_project_root_refuses_and_nested_links_are_reported(
+    home: Path, tmp_path: Path,
+) -> None:
+    legacy_profile(home)
+    demo = home / ".demo"
+    shutil.rmtree(demo)
+    write(tmp_path / "elsewhere" / "config.yaml", "project: demo\n")
+    link_directory(demo, tmp_path / "elsewhere")
+    nested = home / ".agent-dispatch" / "linked"
+    write(tmp_path / "shared" / "data.json", "{}\n")
+    link_directory(nested, tmp_path / "shared")
+
+    plan = migration.plan(home, FakeSteps(home), enumerator=nothing_running)
+
+    refusals = [r for r in plan["refusals"] if r["reason"] == "project-root-indirect"]
+    assert [r["project"] for r in refusals] == ["demo"]
+    dispatch = [
+        root for root in plan["stateMap"]["roots"]
+        if root["app"] == "agent-dispatch" and root["kind"] == "app"
+    ]
+    assert dispatch[0]["indirect"] == [str(nested)]
+
+
+def test_reapply_quarantines_files_deleted_on_legacy_since_rollback(home: Path) -> None:
+    legacy_profile(home)
+    assert run(migration.apply, home, FakeSteps(home))["outcome"] == "applied"
+    assert run(migration.rollback, home, FakeSteps(home))["outcome"] == "rolled-back"
+    (home / ".agent-dispatch" / "config.yaml").unlink()
+
+    result = run(migration.apply, home, FakeSteps(home))
+
+    assert result["outcome"] == "applied", result
+    stale = _apps(home) / "agent-dispatch" / "config.yaml"
+    assert not stale.exists()
+    quarantined = journal(result)["quarantined"]
+    assert [entry["path"] for entry in quarantined] == [str(stale)]
+    moved = Path(quarantined[0]["movedTo"])
+    assert moved.read_text(encoding="utf-8") == "mode: queue\n"
