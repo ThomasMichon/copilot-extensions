@@ -244,17 +244,27 @@ def test_configured_target_is_enqueued_before_handoff(
 def test_configured_manager_target_remains_visible_in_durable_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from worktree_manager import installation_updates
+    from worktree_manager import agent_plugin_runtime, installation_updates
 
     log = tmp_path / "request.log"
     log.write_bytes(b"configured target\n")
+    engine_root = tmp_path / "selected-engine"
+    context = (("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager")),)
     request = SimpleNamespace(
-        spec=SimpleNamespace(backend="manager", source="fixture-source", argv=("--target", "agent-index")),
+        spec=update_driver.RequestSpec(
+            "manager", ("--target", "agent-index"), source="fixture-source", context=context,
+        ),
         id="fixture-request", state="completed", error=None, exit_code=0, log_path=log,
     )
+
+    def resolve(plugin: str, *, environment: dict[str, str]) -> tuple[list[str], Path]:
+        assert plugin == "agent-worktrees" and environment == dict(context)
+        return ["fixture-engine"], engine_root
+
+    monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_invocation", resolve)
     monkeypatch.setattr(update_driver, "status", lambda: (request,))
     monkeypatch.setattr(update_driver_cli, "_source_key", lambda: "fixture-source")
-    operation = installation_updates._operations()["agent-index"]
+    operation = installation_updates._operations(engine_source=str(engine_root))["agent-index"]
     assert operation["state"] == "succeeded"
     assert operation["request_id"] == request.id
     assert operation["progress"] == "configured target\n"

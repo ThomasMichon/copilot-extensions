@@ -60,6 +60,9 @@ controller values refuse rather than silently changing the request's meaning.
 Targeted and project-controller routes share the same admission boundary and
 consume Manager-only flags before forwarding the supported engine arguments.
 Admission custody is released before an engine can call Manager back.
+Explicit `--unattended`, ambient unattended intent and legacy `--auto` requests
+all enter the durable Manager receiver before either immediate-engine shortcut,
+even when no toolchain configuration is selected.
 
 Absence of the new trigger retains manual intent. Existing `--auto`, update
 observation/recovery modes and targeted engine syntax remain supported with
@@ -73,6 +76,10 @@ existing telemetry ownership. Completion publishes the shared `schedule` trigger
 with automatic origin as a separate event; it does not invent a new telemetry
 enum. Automatic completion never publishes persistent Python PATH, including
 the split and equals forms of the trigger option.
+Targeted history resolves each distinct saved context once per refresh, not once
+per historical request. A saved engine command override without a retained
+installation identity is reported as unknown rather than attributed to the
+default installation; this does not change update execution or its override.
 
 Existing consumers must continue their supported baseline until the selected
 executing generation can positively establish the later enrollment/ownership

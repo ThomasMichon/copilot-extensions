@@ -185,7 +185,7 @@ def engine_cells(
         "entries": [dict(inventory)],
     })
     select("cell-a")
-    return SimpleNamespace(select=select, contexts=contexts, resolutions=resolutions)
+    return SimpleNamespace(select=select, contexts=contexts, resolutions=resolutions, roots=roots)
 
 
 @pytest.fixture
@@ -297,6 +297,54 @@ def test_same_automatic_plugin_submissions_refresh_only_their_addressed_engine_c
     request.state, request.exit_code = "completed", 0
     engine_cells.select("cell-b")
     assert next(row for row in ui.inventory()["entries"] if row["id"] == "guide")["activity"] == "succeeded"
+
+
+@pytest.mark.parametrize("key,value", [
+    ("WORKTREE_MANAGER_ENGINE_CMD", "alternate-engine"),
+    ("WORKTREE_MANAGER_ENGINE_ARGV", '["alternate-engine"]'),
+])
+def test_saved_engine_override_is_not_attributed_to_the_default_installation(
+    manager_request: tuple[SimpleNamespace, list[RequestSpec]], engine_cells: SimpleNamespace,
+    key: str, value: str,
+) -> None:
+    request, calls = manager_request
+    assert _submit_automatic("guide") == 0
+    request.spec = replace(calls[0], context=tuple({**dict(calls[0].context), key: value}.items()))
+    request.state, request.exit_code = "completed", 0
+    request.log_path.write_text("override completion", encoding="utf-8")
+    row = next(row for row in ui.inventory()["entries"] if row["id"] == "guide")
+    assert row["activity"] == "unknown"
+    assert "override" in row["card"]["body"]
+    assert "override completion" not in row["card"]["body"]
+    assert not engine_cells.resolutions
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_history_resolves_each_distinct_saved_context_once_per_refresh(
+    manager_request: tuple[SimpleNamespace, list[RequestSpec]], engine_cells: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch, valid: bool,
+) -> None:
+    import update_driver
+
+    request, calls = manager_request
+    assert _submit_automatic("guide") == 0
+    requests = tuple(
+        SimpleNamespace(
+            **{**vars(request), "id": f"request-{index}", "state": "completed", "exit_code": 0,
+               "spec": replace(
+                   calls[0], argv=("--target", f"guide-{index}"),
+                   context=calls[0].context if valid else (),
+               )},
+        )
+        for index in range(3)
+    )
+    monkeypatch.setattr(update_driver, "status", lambda: requests)
+    root = str(engine_cells.roots["cell-a"])
+    for refresh in (1, 2):
+        operations = READ_OPERATIONS(engine_source=root)
+        assert len(operations) == 3
+        assert all(row["state"] == ("succeeded" if valid else "unknown") for row in operations.values())
+        assert len(engine_cells.resolutions) == refresh
 
 
 @pytest.mark.parametrize("context", [

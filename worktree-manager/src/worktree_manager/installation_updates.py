@@ -125,6 +125,7 @@ def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]
     from .update_driver_cli import _source_key
 
     operations: dict[str, dict[str, Any]] = {}
+    resolutions: dict[tuple[tuple[str, str], ...], tuple[str | None, str | None]] = {}
     source = _source_key()
     requests = update_driver.status()
     if not isinstance(requests, tuple):
@@ -143,12 +144,27 @@ def _operations(*, engine_source: str | None = None) -> dict[str, dict[str, Any]
             try:
                 if not engine_source:
                     raise ValueError("selected engine did not report its installation identity")
-                invocation = resolve_installed_plugin_invocation(
-                    "agent-worktrees", environment=dict(request.spec.context),
-                )
-                if invocation is None:
-                    raise ValueError("saved engine installation context is unavailable or invalid")
-                if str(invocation[1].resolve()) != engine_source:
+                context = dict(request.spec.context)
+                key = tuple(sorted(context.items()))
+                if key not in resolutions:
+                    try:
+                        if (
+                            context.get(engine_client.ENGINE_CMD_ENV, "").strip()
+                            or context.get(engine_client.ENGINE_ARGV_ENV)
+                        ):
+                            raise ValueError("saved engine command override has no retained installation identity")
+                        invocation = resolve_installed_plugin_invocation(
+                            "agent-worktrees", environment=context,
+                        )
+                        if invocation is None:
+                            raise ValueError("saved engine installation context is unavailable or invalid")
+                        resolutions[key] = (str(invocation[1].resolve()), None)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        resolutions[key] = (None, str(error))
+                execution_source, resolution_error = resolutions[key]
+                if resolution_error is not None:
+                    raise ValueError(resolution_error)
+                if execution_source != engine_source:
                     continue
             except (OSError, ValueError, RuntimeError) as error:
                 operations[target] = {

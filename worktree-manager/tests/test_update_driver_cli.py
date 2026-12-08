@@ -100,6 +100,32 @@ def test_unattended_execution_sanitizes_the_current_executor_and_restores_it(mon
     assert dict(os.environ) == original
 
 
+@pytest.mark.parametrize("route", [
+    ["--project", "example"], ["--target", "agent-bridge"],
+])
+@pytest.mark.parametrize("intent", ["explicit", "ambient", "auto"])
+def test_unattended_forms_queue_before_any_immediate_engine_shortcut(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, route: list[str], intent: str,
+) -> None:
+    from worktree_manager import engine_client
+
+    seen, _request = queued
+    monkeypatch.delenv("CE_UPDATE_UNATTENDED", raising=False)
+    if intent == "ambient":
+        monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
+    flags = ["--unattended"] if intent == "explicit" else (["--auto"] if intent == "auto" else [])
+
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("unattended update reached an immediate engine shortcut")
+
+    monkeypatch.setattr(engine_client, "get_value", forbidden)
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", forbidden)
+    assert driver.cmd_update_request([*route, *flags]) == 6
+    assert seen["spec"].backend == "manager"
+    assert seen["spec"].argv == (*route, "--auto" if intent == "auto" else "--unattended")
+    assert "CE_UPDATE_UNATTENDED" in seen["runner"].context_keys
+
+
 @pytest.mark.parametrize("observer", [[], ["--detach"], ["--supervised-debug"]])
 def test_bootstrap_repair_prefix_survives_durable_observer_normalization(observer: list[str]) -> None:
     arguments = ["--repair-engine", "/fresh/source with spaces", "--project", "example"]
@@ -680,10 +706,11 @@ def test_automatic_controller_handoff_refuses_before_engine_execution(
     queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refusal: str, code: int,
 ) -> None:
     from contextlib import nullcontext
+    import update_driver
     from worktree_manager import automatic_updates_policy as policy, engine_client
     from zdd.cutover_lock import CutoverLock
 
-    seen, _request = queued
+    seen, request = queued
     root = tmp_path / "manager"
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
     monkeypatch.setenv("COPILOT_EXTENSIONS_UPDATE_HOME", str(tmp_path / "telemetry"))
@@ -696,14 +723,33 @@ def test_automatic_controller_handoff_refuses_before_engine_execution(
         engine_client, "run_engine_passthrough",
         lambda *_args, **_kwargs: pytest.fail("refused automatic trigger reached engine"),
     )
+    arguments = [
+        "--automatic-trigger", "external", "--controller",
+        "other" if refusal == "wrong-controller" else "selected",
+        "--project", "example",
+    ]
+    assert driver.cmd_update_request([*arguments, "--detach"]) == 0
+    assert seen["spec"].backend == "manager"
+
+    class Custody:
+        request_id = request.id
+        root = tmp_path
+
+        def __enter__(self) -> Custody:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+    request.state = "running"
+    monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
+    monkeypatch.setattr(update_driver, "status", lambda *_args, **_kwargs: request)
     guard = CutoverLock(policy.state_dir(root) / "update-transaction")
     with guard if refusal == "locked" else nullcontext():
-        assert driver.cmd_update_request([
-            "--automatic-trigger", "external", "--controller",
-            "other" if refusal == "wrong-controller" else "selected",
-            "--project", "example",
-        ]) == code
-    assert "spec" not in seen
+        assert driver.cmd_update_request(list(request.spec.argv)) == code
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -803,7 +849,6 @@ def test_project_controller_handoff_freezes_manager_policy_root(
     queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, root_form: str,
 ) -> None:
     import os
-    from update_driver import RequestSpec
     from update_driver.core import automatic_update_refusal
     from worktree_manager import engine_client
 
@@ -824,25 +869,17 @@ def test_project_controller_handoff_freezes_manager_policy_root(
         monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
     else:
         monkeypatch.setenv("WORKTREE_MANAGER_ROOT", "manager")
-    seen: list[tuple[dict[str, str], str | None]] = []
-    monkeypatch.setattr(engine_client, "get_value", lambda *_args: "tools/update.py")
+    seen, _request = queued
 
-    def execute(_project: str | None, arguments: list[str], **_kwargs: object) -> int:
-        context = {
-            "WORKTREE_MANAGER_ROOT": os.environ.get("WORKTREE_MANAGER_ROOT", ""),
-            "COPILOT_EXTENSIONS_CONTEXT": os.environ["COPILOT_EXTENSIONS_CONTEXT"],
-        }
-        request = RequestSpec(
-            backend="engine", argv=tuple(arguments[1:]), cwd=str(caller),
-            context=tuple(context.items()),
-        )
-        seen.append((context, automatic_update_refusal(request)))
-        return 0
+    def forbidden(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("automatic update bypassed the durable receiver")
 
-    monkeypatch.setattr(engine_client, "run_engine_passthrough", execute)
-    assert driver.cmd_update_request(["--project", "example", "--auto"]) == 0
-    assert seen[0][0]["WORKTREE_MANAGER_ROOT"] == str(root.resolve())
-    assert seen[0][1] is not None and "maintenance.automatic is false" in seen[0][1]
+    monkeypatch.setattr(engine_client, "get_value", forbidden)
+    monkeypatch.setattr(engine_client, "run_engine_passthrough", forbidden)
+    assert driver.cmd_update_request(["--project", "example", "--auto"]) == 6
+    assert dict(seen["spec"].context)["WORKTREE_MANAGER_ROOT"] == str(root.resolve())
+    refusal = automatic_update_refusal(seen["spec"])
+    assert refusal is not None and "maintenance.automatic is false" in refusal
     assert os.environ.get("WORKTREE_MANAGER_ROOT") == (
         None if root_form == "default" else "manager"
     )

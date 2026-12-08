@@ -635,32 +635,35 @@ def cmd_update_request(rest: list[str]) -> int:
             if "--no-project-controller" not in forwarded:
                 forwarded = [*forwarded, "--no-project-controller"]
         configured = context.get(_TOOLCHAIN_REQUEST_KEY) == "1"
-        if not configured:
+        requires_queue = (
+            configured or options.unattended or os.environ.get(_UNATTENDED) == "1"
+            or _automatic_arguments(forwarded)
+        )
+        if not requires_queue:
             with _request_environment(context):
                 controlled = handoff(
                     forwarded, observer=observer, authority=selected, defer_automatic=True,
                 )
             if controlled is not None:
                 return controlled
-        if not configured and options.target is not None and options.target != "worktree-manager":
+        if not requires_queue and options.target is not None and options.target != "worktree-manager":
             from .runtime_source_config import require_marketplace
 
             require_marketplace()
-            if not _automatic_arguments(forwarded):
-                from . import engine_client
+            from . import engine_client
 
-                project, arguments = extract_project(forwarded)
-                observer = [
-                    "--" + name.replace("_", "-")
-                    for name in ("detach", "wait", "supervised_debug", "json")
-                    if getattr(options, name)
-                ]
-                launch_options: _EngineLaunchOptions = {"headless": True} if options.detach else {}
-                with _request_environment(context):
-                    return engine_client.run_engine_passthrough(
-                        project, ["update", "--no-manager", *arguments, *observer],
-                        **launch_options,
-                    )
+            project, arguments = extract_project(forwarded)
+            observer = [
+                "--" + name.replace("_", "-")
+                for name in ("detach", "wait", "supervised_debug", "json")
+                if getattr(options, name)
+            ]
+            launch_options: _EngineLaunchOptions = {"headless": True} if options.detach else {}
+            with _request_environment(context):
+                return engine_client.run_engine_passthrough(
+                    project, ["update", "--no-manager", *arguments, *observer],
+                    **launch_options,
+                )
         project, _args = extract_project(forwarded)
         if selected.configured and selected.mode == "project":
             project = selected.project
