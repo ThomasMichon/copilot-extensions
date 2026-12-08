@@ -586,6 +586,7 @@ def create_new_record(
     codename: str | None = None,
     codename_source: str | None = None,
     bound_agent: str | None = None,
+    model_selection: Any = None,
     pending_seed: str | None = None,
     machine_identity: WorktreeMachineIdentity | None = None,
     receiving_allocation: ReceivingAllocation | None = None,
@@ -645,6 +646,7 @@ def create_new_record(
         codename=codename or None,
         codename_source=codename_source or None,
         bound_agent=normalized_bound_agent,
+        model_selection=model_selection,
         pending_seed=pending_seed or None,
         creation_nonce=creation_nonce if creation_nonce is not None else secrets.token_hex(8),
     )

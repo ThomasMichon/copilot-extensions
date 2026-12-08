@@ -37,6 +37,7 @@ from . import record_machine_identity
 from .worktree_machine_identity import WorktreeMachineIdentity
 from .tracking_session_activations import SessionActivation as SessionActivation
 from . import tracking_session_activations as session_activations
+from . import session_model_state as _session_model_state
 from . import tracking_pr_attribution as _pr_attribution
 
 _load_record_uncached = load_record_uncached
@@ -250,6 +251,7 @@ class SessionEntry:
     relation_revision: int = 0
     pruned_sources: list[str] = field(default_factory=list)
     source_history_saturated: bool = False
+    model_selection: _session_model_state.SessionModelSelection | None = None
 
 
 @dataclass
@@ -794,6 +796,7 @@ class WorktreeRecord(record_machine_identity.RecordMachineIdentityView, _RecordR
     # resuming a session here, instead of the venue's bare default. Absent =
     # no charter bound (the common case; the venue's default agent drives).
     bound_agent: str | None = None
+    model_selection: _session_model_state.SessionModelSelection | None = None
     pending_seed: str | None = None  # queued first-turn prompt; see create --seed
     # Monotonic counter, bumped on every claim/restore (pending_seed.py) --
     # lets _save_record_unlocked merge like effort_revision/lifecycle_revision:
@@ -1606,6 +1609,7 @@ def parse_record_data(
                         activations=activations,
                         pruned_sources=pruned_sources,
                         source_history_saturated=saturated,
+                        model_selection=_session_model_state.from_mapping(entry),
                         relation_revision=_bounded_nonnegative_int(
                             entry.get("relation_revision", 0),
                             field="session relation_revision",
@@ -2047,6 +2051,7 @@ def parse_record_data(
         last_finalize_released=last_finalize_released_list,
         bound_agent=(str(data["bound_agent"]) if data.get("bound_agent")
                      and str(data["bound_agent"]).strip() else None),
+        model_selection=_session_model_state.from_mapping(data),
         pending_seed=(str(data["pending_seed"]) if data.get("pending_seed") else None),
         pending_seed_revision=int(data.get("pending_seed_revision", 0) or 0),
         follow_up=bool(data.get("follow_up", False)),
@@ -2472,6 +2477,7 @@ def _save_record_contents_unlocked(
     if current is not None:
         _merge_pr_attribution_state(record, current)
         pr_publication_state.advance_authority_revisions(record, current)
+        _session_model_state.merge_selection_into_target(record, current)
     from .resource_producer import preserve_claims
     preserve_claims(record, current, path)
 
@@ -2479,6 +2485,7 @@ def _save_record_contents_unlocked(
     for session in record.sessions or ():
         if session.session_id in current_sessions:
             session_activations.merge_pruning_fence(session, current_sessions[session.session_id])
+            _session_model_state.merge_selection_into_target(session, current_sessions[session.session_id])
         if len(session.activations) > _MAX_SESSION_ACTIVATIONS:
             session_activations.prune_activations(session, _MAX_SESSION_ACTIVATIONS)
     if len(record.head_transitions) > _MAX_HEAD_TRANSITIONS:
@@ -2809,6 +2816,7 @@ def _save_record_contents_unlocked(
     # when set, so an unbound worktree's YAML stays byte-identical.
     if record.bound_agent:
         content += yaml.safe_dump({"bound_agent": record.bound_agent}, sort_keys=False)
+    content += _session_model_state.serialize_record_fields(record, _yaml_scalar)
     if record.pending_seed:
         # yaml.safe_dump (not the hand-rolled _yaml_scalar, which only
         # quotes a leading reserved-indicator char) so arbitrary, possibly
@@ -2912,6 +2920,7 @@ def _save_record_contents_unlocked(
                     if s.relation_revision else {}
                 ),
                 **session_activations.activation_fields(s),
+                **_session_model_state.yaml_fields(s.model_selection),
             }
             for s in record.sessions
         ]

@@ -124,6 +124,16 @@ def apply_session_deregister(args: dict) -> dict:
                     end_reason=end_reason,
                 )
                 if changed:
+                    try:
+                        from . import session_model_state
+
+                        observed = session_model_state.read_session_model_selection(session_id)
+                        if not observed.is_empty():
+                            entry.model_selection = observed
+                            if retires_current:
+                                record.model_selection = observed
+                    except Exception:
+                        pass
                     tracking._next_lifecycle_revision(record, session_id)
                     if retires_current:
                         from .session_self_claims import self_claims

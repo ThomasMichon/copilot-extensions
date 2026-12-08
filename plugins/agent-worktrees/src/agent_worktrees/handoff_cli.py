@@ -362,6 +362,9 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         resume_target = (
             None if already else embody_resume.resume_target(args, record, seed, make_new=make_new)
         )
+        from . import session_model_state
+
+        persisted_model = session_model_state.record_selection(record, resume_target)
         launch_cmd = _build_launch_cmd(
             config,
             args,
@@ -369,6 +372,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             profile=selection.profile,
             preflight=launch_preflight,
             resume_session=resume_target,
+            **({"session_model": persisted_model} if persisted_model is not None else {}),
         )
         launch_cmd = embody_resume.with_resume(launch_cmd, resume_target)
         output._json_output(
@@ -397,6 +401,9 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             cfg=cfg, sessions=sessions, output=output, tracking_write=tracking_write,
         )
 
+    from . import session_model_state
+
+    persisted_model = session_model_state.record_selection(record, profile_resume)
     launch_cmd = _build_launch_cmd(
         config,
         args,
@@ -404,6 +411,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         profile=selection.profile,
         preflight=launch_preflight,
         resume_session=profile_resume,
+        **({"session_model": persisted_model} if persisted_model is not None else {}),
     )
     env = _apply_assignment_env(
         _build_env(

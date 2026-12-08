@@ -1,0 +1,309 @@
+"""Tests for session model-selection tracking and Resume preservation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from agent_worktrees import copilot_launch_prefs as prefs
+from agent_worktrees import session_model_state as sms
+from agent_worktrees import tracking
+from agent_worktrees.tracking_session_deregistration_write import apply_session_deregister
+
+_SESSION_ID = "e6c876a0-aa10-4b72-ad95-28fdabb5a256"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_copilot_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    copilot_dir = tmp_path / "copilot-home"
+    copilot_dir.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_dir))
+    return copilot_dir
+
+
+def _write_events(copilot_home: Path, session_id: str, events: list[dict[str, Any]]) -> Path:
+    sdir = copilot_home / "session-state" / session_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    path = sdir / "events.jsonl"
+    path.write_text("".join(json.dumps(ev) + "\n" for ev in events), encoding="utf-8")
+    return path
+
+
+def _write_settings(copilot_home: Path, data: dict[str, object]) -> None:
+    (copilot_home / "settings.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_reads_mid_session_model_switch_and_ignores_subagents(
+    _isolated_copilot_home: Path,
+) -> None:
+    _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {
+                "type": "session.start",
+                "data": {"selectedModel": "auto", "contextTier": "long_context"},
+            },
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "startup",
+                    "newModel": "auto",
+                    "previousModel": "auto",
+                    "reasoningEffort": None,
+                    "contextTier": None,
+                },
+            },
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "model_picker",
+                    "newModel": "gpt-6.2-astra",
+                    "previousModel": "auto",
+                    "reasoningEffort": "high",
+                    "contextTier": "long_context",
+                },
+            },
+            # Subagent model_change events must never overwrite main session state.
+            {
+                "type": "session.model_change",
+                "agentId": "subagent-1234",
+                "data": {
+                    "source": "agent",
+                    "newModel": "gpt-6-luna",
+                    "reasoningEffort": "low",
+                    "contextTier": None,
+                },
+            },
+        ],
+    )
+
+    sel = sms.read_session_model_selection(_SESSION_ID)
+    assert sel == sms.SessionModelSelection(
+        model="gpt-6.2-astra",
+        reasoning_effort="high",
+        fusion_tier=None,
+        context_tier="long_context",
+    )
+
+
+def test_incremental_sidecar_updates_on_appended_model_switch(
+    _isolated_copilot_home: Path,
+) -> None:
+    ev_path = _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {
+                "type": "session.start",
+                "data": {
+                    "selectedModel": "gpt-6.2-astra",
+                    "reasoningEffort": "high",
+                    "contextTier": "long_context",
+                },
+            },
+        ],
+    )
+    first = sms.read_session_model_selection(_SESSION_ID)
+    assert first.model == "gpt-6.2-astra"
+    assert first.reasoning_effort == "high"
+
+    # Switch to a different model without effort: stale effort clears, context stays.
+    with ev_path.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "type": "session.model_change",
+                    "data": {
+                        "source": "model_picker",
+                        "newModel": "auto",
+                        "previousModel": "gpt-6.2-astra",
+                        "reasoningEffort": None,
+                        "fusionTier": "max",
+                        "contextTier": None,
+                    },
+                }
+            )
+            + "\n"
+        )
+
+    second = sms.read_session_model_selection(_SESSION_ID)
+    assert second == sms.SessionModelSelection(
+        model="auto",
+        reasoning_effort=None,
+        fusion_tier="max",
+        context_tier="long_context",
+    )
+    # Re-reading at unchanged size hits the sidecar cache.
+    assert sms.read_session_model_selection(_SESSION_ID) == second
+
+
+def test_resume_reexpresses_last_known_model_over_ambient_defaults(
+    _isolated_copilot_home: Path,
+) -> None:
+    _write_settings(
+        _isolated_copilot_home,
+        {
+            "model": "gpt-6.1-sol",
+            "effortLevel": "medium",
+            "fusionTier": "high",
+            "contextTier": "long_context",
+        },
+    )
+    _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "model_picker",
+                    "newModel": "gpt-6.2-astra",
+                    "reasoningEffort": "high",
+                    "contextTier": "long_context",
+                },
+            }
+        ],
+    )
+
+    flags = prefs.resolve_launch_pref_flags([], resuming=True, resume_session=_SESSION_ID)
+    assert flags == [
+        "--model", "gpt-6.2-astra",
+        "--reasoning-effort", "high",
+        "--context", "long_context",
+    ]
+
+    # Explicit caller --model override wins and does not carry old model's effort.
+    overridden = prefs.resolve_launch_pref_flags(
+        ["--model", "claude-opus-5.5"], resuming=True, resume_session=_SESSION_ID,
+    )
+    assert overridden == ["--context", "long_context"]
+
+
+def test_resume_extracts_session_id_from_passthrough_resume_flag(
+    _isolated_copilot_home: Path,
+) -> None:
+    _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "model_picker",
+                    "newModel": "gemini-4-neon",
+                    "reasoningEffort": "high",
+                    "contextTier": "long_context",
+                },
+            }
+        ],
+    )
+
+    flags = prefs.resolve_launch_pref_flags([f"--resume={_SESSION_ID}"], resuming=True)
+    assert flags == [
+        "--model", "gemini-4-neon",
+        "--reasoning-effort", "high",
+        "--context", "long_context",
+    ]
+
+
+def test_persisted_selection_seeds_cold_start_and_resume_fallback(
+    _isolated_copilot_home: Path,
+) -> None:
+    _write_settings(
+        _isolated_copilot_home,
+        {"model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "default"},
+    )
+    seeded = sms.SessionModelSelection(
+        model="gpt-6.2-astra",
+        reasoning_effort="high",
+        context_tier="long_context",
+    )
+    # Cold start prefers seeded selection over ambient defaults.
+    cold = prefs.resolve_launch_pref_flags([], resuming=False, persisted_selection=seeded)
+    assert "--model" in cold and cold[cold.index("--model") + 1] == "gpt-6.2-astra"
+    assert "--reasoning-effort" in cold and cold[cold.index("--reasoning-effort") + 1] == "high"
+    assert "--context" in cold and cold[cold.index("--context") + 1] == "long_context"
+    # Resume without events.jsonl falls back to persisted selection.
+    resumed = prefs.resolve_launch_pref_flags(
+        [], resuming=True, resume_session=_SESSION_ID, persisted_selection=seeded,
+    )
+    assert resumed == [
+        "--model", "gpt-6.2-astra",
+        "--reasoning-effort", "high",
+        "--context", "long_context",
+    ]
+
+
+def test_tracking_record_round_trips_and_deregister_captures_model(
+    tmp_path: Path, _isolated_copilot_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "model_picker",
+                    "newModel": "gpt-6.2-astra",
+                    "reasoningEffort": "high",
+                    "contextTier": "long_context",
+                },
+            }
+        ],
+    )
+    yaml_path = tmp_path / "wt-model-test.yaml"
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-model-test",
+        branch="worktree/wt-model-test",
+        worktree_path=str(tmp_path / "wt"),
+        repo="demo",
+        machine="host",
+        platform="linux",
+        started_at="2026-12-07T00:00:00",
+        last_resumed_at="2026-12-07T00:00:00",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+        sessions=[tracking.SessionEntry(session_id=_SESSION_ID, started_at="2026-12-07T00:00:00")],
+        model_selection=sms.SessionModelSelection(model="gpt-6.1-sol", reasoning_effort="medium"),
+    )
+    tracking.save_record(rec, yaml_path)
+    loaded = tracking.load_record(yaml_path)
+    assert loaded.model_selection == sms.SessionModelSelection(
+        model="gpt-6.1-sol", reasoning_effort="medium",
+    )
+
+    monkeypatch.setattr(
+        "agent_worktrees.tracking_session_deregistration_write.require_project_record_mutation",
+        lambda _rec: None,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.tracking_session_deregistration_write.stop_fsmonitor_daemon",
+        lambda _path: None,
+    )
+    result = apply_session_deregister({"yaml_path": str(yaml_path), "session_id": _SESSION_ID})
+    assert result.get("ok") is True
+
+    after = tracking.load_record(yaml_path)
+    expected = sms.SessionModelSelection(
+        model="gpt-6.2-astra", reasoning_effort="high", context_tier="long_context",
+    )
+    assert after.model_selection == expected
+    assert after.sessions is not None and after.sessions[0].model_selection == expected
+
+
+def test_selection_from_cli_args_extracts_both_forms() -> None:
+    sel = sms.selection_from_cli_args([
+        "--model", "auto",
+        "--fusion-tier=max",
+        "--reasoning-effort", "high",
+        "--context=long_context",
+    ])
+    assert sel == sms.SessionModelSelection(
+        model="auto", reasoning_effort="high", fusion_tier="max", context_tier="long_context",
+    )

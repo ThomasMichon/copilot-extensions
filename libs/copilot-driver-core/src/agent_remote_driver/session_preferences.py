@@ -166,13 +166,15 @@ def client_preferences(target: Any, db: Any = None, session_id: str = "") -> dic
             getattr(target, "copilot_args", []) or [], env,
         )
         options["provider_intent"] = native_provider_requested(env)
-        if db is not None and session_id:
-            db.flush()
-            rows = db.execute_read(
-                "SELECT data_json FROM events WHERE session_id=? "
-                "AND event_type='preference_selected' ORDER BY event_id DESC LIMIT 1",
-                (session_id,),
-            )
-            if rows:
-                options["confirmed_preferences"] = json.loads(rows[0]["data_json"])
+    if db is not None and session_id:
+        db.flush()
+        rows = db.execute_read(
+            "SELECT data_json FROM events WHERE session_id=? "
+            "AND event_type='preference_selected' ORDER BY event_id DESC LIMIT 1",
+            (session_id,),
+        )
+        if rows:
+            loaded = json.loads(rows[0]["data_json"])
+            if isinstance(loaded, dict):
+                options["confirmed_preferences"] = loaded
     return options

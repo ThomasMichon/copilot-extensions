@@ -109,11 +109,13 @@ def _build_launch_cmd(
     profile: cfg.CopilotProfile | None = None, *, preflight: LaunchPreflight | None = None,
     fallback_copilot_path: str | None = None,
     resume_session: str | None = None,
+    session_model: object = None,
 ) -> list[str]:
     return _core_helper("_build_launch_cmd", _build_launch_cmd)(
         config, args, work_dir, profile, preflight=preflight,
         fallback_copilot_path=fallback_copilot_path,
         resume_session=resume_session,
+        session_model=session_model,
     )
 
 
@@ -138,6 +140,7 @@ def _create_worktree_core(
     creation_intent: Callable[[dict[str, object]], None] | None = None,
     identity_mode: IdentityMode = "legacy", build_launch_plan: bool = True,
     receiving_allocation: ReceivingAllocation | None = None,
+    copilot_args: list[str] | None = None,
 ) -> dict[str, object]:
     return _core_helper("_create_worktree_core", _create_worktree_core)(
         config, profile=profile, profile_is_explicit=profile_is_explicit, no_mux=no_mux,
@@ -150,6 +153,7 @@ def _create_worktree_core(
         admitted_allocation=admitted_allocation, creation_key=creation_key,
         creation_intent=creation_intent, identity_mode=identity_mode,
         build_launch_plan=build_launch_plan, receiving_allocation=receiving_allocation,
+        **({"copilot_args": copilot_args} if copilot_args else {}),
     )
 
 
@@ -671,13 +675,18 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
     if args.dry_run and (warning := getattr(selection, "warning", "")):
         output.warn(warning)
 
+    from . import session_model_state
+
+    effective_resume = native_resume or (None if bare_resume else resume_target)
+    persisted_model = session_model_state.record_selection(record, effective_resume)
     launch_cmd = _build_launch_cmd(
         config,
         args,
         record.worktree_path,
         profile=selection.profile,
         preflight=launch_preflight,
-        resume_session=native_resume or (None if bare_resume else resume_target),
+        resume_session=effective_resume,
+        **({"session_model": persisted_model} if persisted_model is not None else {}),
     )
     merged_env = _dispatch_apply_assignment_env(
         _build_env(
@@ -892,6 +901,7 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
             pending_seed=getattr(args, "seed", None),
             defer_projections=getattr(args, "defer_projections", False),
             identity_mode="tuple-v1",
+            copilot_args=getattr(args, "copilot_args", None) or None,
         )
     except LaunchSeedStagingFailure as exc:
         output.err(str(exc))

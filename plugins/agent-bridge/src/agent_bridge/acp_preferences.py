@@ -111,6 +111,7 @@ class AcpPreferencesMixin:
             self._preferences_ready = False
             self._verified_options = config_options
         preserving = target_mode and (resuming or bool(self.confirmed_preferences))
+        caller_preserving = not target_mode and resuming and bool(self.confirmed_preferences)
         if target_mode:
             receipt = self.target_preferences or {}
             self._emit("preference_resolution", {
@@ -143,6 +144,8 @@ class AcpPreferencesMixin:
                         if sources.get(key) != "launch-profile":
                             desired[key] = value
                 desired.update(self.launch_preferences)
+        elif caller_preserving:
+            desired = dict(self.confirmed_preferences)
         else:
             try:
                 desired = (
@@ -153,13 +156,18 @@ class AcpPreferencesMixin:
                 log.debug("ACP model-config resolution failed: %s", exc)
                 desired = {}
         # Explicit requests precede inherited defaults and profile selections.
-        if self.model_override and not preserving:
+        if self.model_override and not preserving and not caller_preserving:
             desired[_ACP_MODEL_CONFIG_ID] = self.model_override
-        if self.effort_override and not preserving:
+        if self.effort_override and not preserving and not caller_preserving:
             desired[_ACP_EFFORT_CONFIG_ID] = self.effort_override
         if target_mode and self.context_override and not preserving:
             desired["context"] = self.context_override
         if not desired and not target_mode:
+            if resuming:
+                selected = self._selected_preferences(config_options)
+                if selected.get("model"):
+                    self.confirmed_preferences = selected
+                    self._emit("preference_selected", dict(selected))
             return
 
         # Index the advertised options by id -> (current_value, {allowed values}).
@@ -182,11 +190,11 @@ class AcpPreferencesMixin:
         unconfirmed: set[str] = set()
         readback_confirmed = True
         config_ids = [_ACP_MODEL_CONFIG_ID, _ACP_EFFORT_CONFIG_ID]
-        if target_mode:
+        if target_mode or (caller_preserving and "context" in desired):
             config_ids.append("context")
         for config_id in config_ids:
             key = config_id
-            if target_mode and key == "context":
+            if (target_mode or caller_preserving) and key == "context":
                 config_id = "context" if "context" in advertised else "context_tier"
             value = desired.get(key)
             if not value:
@@ -313,6 +321,21 @@ class AcpPreferencesMixin:
                 "applied": dict(applied),
                 "fallbacks": fallbacks,
             })
+        if (
+            not target_mode and readback_confirmed
+            and not unconfirmed and not fallbacks and applied
+        ):
+            effective_caller: dict[str, str] = {}
+            for option_key in ("model", "reasoning_effort", "context", "context_tier"):
+                entry = advertised.get(option_key)
+                if entry is not None:
+                    current_val = clean(entry[0])
+                    if current_val:
+                        norm_key = "context" if option_key == "context_tier" else option_key
+                        effective_caller[norm_key] = current_val
+            if effective_caller.get("model"):
+                self.confirmed_preferences = effective_caller
+                self._emit("preference_selected", dict(effective_caller))
         if target_mode:
             required_failures = [
                 item for item in fallbacks

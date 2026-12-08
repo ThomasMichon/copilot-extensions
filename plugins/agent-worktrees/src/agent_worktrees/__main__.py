@@ -2162,6 +2162,7 @@ def _build_launch_cmd(
     preflight: LaunchPreflight | None = None,
     fallback_copilot_path: str | None = None,
     resume_session: str | None = None,
+    session_model: Any = None,
 ) -> list[str]:
     """Build the launch command from config or fallback convention.
 
@@ -2376,7 +2377,10 @@ def _build_launch_cmd(
         resuming = bool(resume_session) or any(
             flag in native_options for flag in ("--resume", "-r", "--continue")
         )
-        generated.extend(resolve_launch_pref_flags(native_options, resuming=resuming))
+        generated.extend(resolve_launch_pref_flags(
+            native_options, resuming=resuming, resume_session=resume_session,
+            persisted_selection=session_model,
+        ))
         cmd = bind_execution_directory(cmd, work_dir, LaunchPreflightError,
             passthrough_start=passthrough_start, native_suffix=generated)
     else:
