@@ -18,10 +18,11 @@ import asyncio
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
-from textual.app import App, ComposeResult
-from textual.events import Key
-from textual.widgets import Button, DataTable, Footer, Header, Static, Tab, Tabs
+from textual.app import App, ComposeResult  # type: ignore[import-not-found]
+from textual.events import Key  # type: ignore[import-not-found]
+from textual.widgets import Button, DataTable, Footer, Header, Static, Tab, Tabs  # type: ignore[import-not-found]
 
 from . import demo, demo_engine
 from . import engine_client as ec
@@ -151,6 +152,8 @@ class LaunchRequest:
     seed_prompt: str | None = None
     new_window: bool = False
     attempt_id: str | None = None
+    model_slot: str | None = None
+    copilot_args: tuple[str, ...] = ()
 
 
 def _state_cell(w: Worktree) -> str:
@@ -198,7 +201,7 @@ def rows_to_text(worktrees: list[Worktree], *, project: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-class WorktreeManagerApp(App):
+class WorktreeManagerApp(App):  # type: ignore[misc]
     """A Picker over worktrees plus Manager-owned plugin contributions."""
 
     TITLE = "Worktree Manager"
@@ -270,7 +273,7 @@ class WorktreeManagerApp(App):
             id="pivots",
         )
         yield Static("", id="status")
-        from textual.containers import Horizontal
+        from textual.containers import Horizontal  # type: ignore[import-not-found]
         yield Horizontal(*(
             PickerButton(action.label, id=f"view-{descriptor.key}-{action.key}")
             for descriptor in self._pivots for action in descriptor.pivot.view_actions
@@ -318,7 +321,7 @@ class WorktreeManagerApp(App):
         fallback = {
             descriptor.key
             for descriptor in contributed
-            if descriptor.contribution.pivot.after.casefold() not in by_label
+            if descriptor.pivot.after.casefold() not in by_label
         }
         # A pivot anchored to an unresolved pivot belongs in the same fallback
         # tail, rather than jumping ahead of its missing parent.
@@ -329,7 +332,7 @@ class WorktreeManagerApp(App):
                 if descriptor.key in fallback:
                     continue
                 anchor = by_label[
-                    descriptor.contribution.pivot.after.casefold()
+                    descriptor.pivot.after.casefold()
                 ]
                 if anchor.key in fallback:
                     fallback.add(descriptor.key)
@@ -340,7 +343,7 @@ class WorktreeManagerApp(App):
             if descriptor.key not in fallback
         ]
         nodes = [worktrees, *ordered_candidates]
-        edges = {descriptor.key: set() for descriptor in nodes}
+        edges: dict[str, set[str]] = {descriptor.key: set() for descriptor in nodes}
         indegree = {descriptor.key: 0 for descriptor in nodes}
 
         def add_edge(before: _PivotDescriptor, after: _PivotDescriptor) -> None:
@@ -351,7 +354,7 @@ class WorktreeManagerApp(App):
         siblings: dict[str, _PivotDescriptor] = {}
         for descriptor in ordered_candidates:
             add_edge(worktrees, descriptor)
-            anchor_label = descriptor.contribution.pivot.after.casefold()
+            anchor_label = descriptor.pivot.after.casefold()
             anchor = by_label[anchor_label]
             add_edge(anchor, descriptor)
             if prior := siblings.get(anchor_label):
@@ -527,7 +530,7 @@ class WorktreeManagerApp(App):
         self._set_status(self._status_text(descriptor, state))
         self._render_view_actions(descriptor)
 
-    def _render_view_actions(self, descriptor):
+    def _render_view_actions(self, descriptor: _PivotDescriptor) -> None:
         from .production_picker.picker_tui.pivot_actions import entry_matches
         from textual.containers import Horizontal
 
@@ -543,7 +546,7 @@ class WorktreeManagerApp(App):
         for button in container.query(Button):
             button.display = button.id in visible
 
-    def on_button_pressed(self, event: Button.Pressed):
+    def on_button_pressed(self, event: Button.Pressed) -> None:
         from .pivot_progress import PivotProgressScreen
         from .production_picker.picker_tui.pivot_actions import entry_matches
         from .production_picker.picker_tui.tasks import RegisteredPivotRuntime
@@ -560,8 +563,8 @@ class WorktreeManagerApp(App):
         if action is None:
             return
         event.stop()
-        runtime = RegisteredPivotRuntime(descriptor.pivot)
-        confirm_then(self, action, lambda: self.push_screen(PivotProgressScreen(
+        runtime = RegisteredPivotRuntime(cast(Any, descriptor.pivot))
+        confirm_then(self, action, lambda: self.push_screen(cast(Any, PivotProgressScreen)(
                 runtime, action, state.summary,
                 completed=lambda: self._start_load(descriptor, force=True),
                 close_runtime=True,
@@ -653,7 +656,7 @@ class WorktreeManagerApp(App):
         worktrees = self._worktrees_by_pivot.get(self._active_key, [])
         if idx is None or idx < 0 or idx >= len(worktrees):
             return None
-        return worktrees[idx]
+        return worktrees[int(idx)]
 
     def _request_launch(self, mode: str) -> None:
         """Record the operator's launch choice and quit so the runner can act."""
@@ -682,7 +685,7 @@ class WorktreeManagerApp(App):
 
         from .launch_confirmation import confirm_before_effect
 
-        def saved(decision):
+        def saved(decision: dict[str, Any]) -> None:
             self.pending_launch = replace(request, attempt_id=decision["attempt_id"])
             self.exit()
 
@@ -700,7 +703,7 @@ class WorktreeManagerApp(App):
         except Exception:
             pass
 
-    def on_data_table_row_selected(self, event) -> None:  # Enter on a row
+    def on_data_table_row_selected(self, event: Any) -> None:  # Enter on a row
         if self.screen is not self.screen_stack[0]:
             return
         descriptor = self._active_pivot()
@@ -744,7 +747,7 @@ def demo_source() -> Source:
 async def _render_svg(app: WorktreeManagerApp, size: tuple[int, int]) -> str:
     async with app.run_test(size=size):
         await app.workers.wait_for_complete()
-        return app.export_screenshot()
+        return str(app.export_screenshot())
 
 
 def capture_svg(
@@ -811,7 +814,7 @@ def _format_summary(pivot: PivotContract, summary: Mapping[str, object]) -> str:
 
 
 def _format_template(template: str, values: Mapping[str, object]) -> str:
-    class _Default(dict):
+    class _Default(dict[str, str]):
         def __missing__(self, key: str) -> str:
             return ""
 
