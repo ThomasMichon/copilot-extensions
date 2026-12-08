@@ -1,0 +1,363 @@
+"""The index writer: one thread that runs Host index and ledger jobs off the loop.
+
+Jobs are data (a named compare-and-set operation with plain arguments), run in
+submission order on one dedicated thread per event loop. A cancelled caller
+waits for its job to finish; shutdown cancels only jobs that have not started.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_bridge import hosted_cleanup_pending, hosted_transport_launch
+from agent_bridge.hosted_cleanup_pending import HostedCleanupPendingError
+from agent_bridge.session_host import host_index as host_index_module
+from agent_bridge.session_host import index_writer
+from agent_bridge.session_host.host_index import HostIndex, HostRecord
+from agent_bridge.session_host.index_writer import (
+    IndexJob,
+    LedgerJob,
+    held_wait,
+    run_index_job,
+    shutdown_index_writer,
+    warn_if_on_loop,
+)
+
+
+class _Index:
+    """Records each ``register`` and the thread that ran it; blocks while ``gate`` is clear."""
+
+    def __init__(self) -> None:
+        self.ran: list[tuple[Any, str]] = []
+        self.entered = threading.Event()
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def register(self, value: Any) -> Any:
+        self.entered.set()
+        assert self.gate.wait(10)
+        self.ran.append((value, threading.current_thread().name))
+        return value
+
+
+def _job(index: _Index, value: Any) -> IndexJob:
+    return IndexJob(index, "register", (value,))
+
+
+async def _until(event: threading.Event) -> None:
+    for _ in range(500):
+        if event.is_set():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the writer never started the job")
+
+
+@pytest.mark.parametrize(
+    "code", [lambda: None, len, functools.partial(len, ()), _Index().register],
+)
+def test_a_job_takes_data_never_code(code: Any) -> None:
+    with pytest.raises(TypeError):
+        IndexJob(_Index(), "register", (code,))
+    with pytest.raises(TypeError):
+        IndexJob(_Index(), "register", kwargs={"record": code})
+
+
+def test_unknown_operations_and_an_off_loop_apply_are_refused() -> None:
+    with pytest.raises(ValueError):
+        IndexJob(_Index(), "prune_dead")
+    with pytest.raises(ValueError):
+        LedgerJob("release", "s1")
+    with pytest.raises(TypeError):
+        IndexJob(_Index(), "fenced_launch", kwargs={"apply": print})
+    IndexJob(_Index(), "fenced_launch", kwargs={"apply": None})
+
+
+@pytest.mark.asyncio
+async def test_jobs_run_in_submission_order_on_one_writer_thread() -> None:
+    index = _Index()
+    results = await asyncio.gather(*(run_index_job(_job(index, n), "job") for n in range(8)))
+
+    assert results == list(range(8))
+    assert [value for value, _ in index.ran] == list(range(8))
+    threads = {name for _, name in index.ran}
+    assert len(threads) == 1
+    assert threads.pop().startswith("agent-bridge-index-writer")
+    assert threading.current_thread().name not in {name for _, name in index.ran}
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_waits_for_its_job_then_raises() -> None:
+    index = _Index()
+    index.gate.clear()
+    task = asyncio.ensure_future(run_index_job(_job(index, "x"), "job"))
+    await _until(index.entered)
+
+    task.cancel()
+    await asyncio.sleep(0.05)
+    # Never abandoned mid-transaction: the caller is still waiting.
+    assert not task.done()
+
+    index.gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=10)
+    assert [value for value, _ in index.ran] == ["x"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_unstarted_jobs_and_a_later_job_gets_a_fresh_writer() -> None:
+    loop = asyncio.get_running_loop()
+    index = _Index()
+    index.gate.clear()
+    running = asyncio.ensure_future(run_index_job(_job(index, "running"), "job"))
+    await _until(index.entered)
+    queued = asyncio.ensure_future(run_index_job(_job(index, "queued"), "queued job"))
+    await asyncio.sleep(0.02)
+
+    stopping = loop.run_in_executor(None, shutdown_index_writer, loop)
+    with pytest.raises(RuntimeError, match="queued job was not run"):
+        await asyncio.wait_for(queued, timeout=10)
+    # The running job is joined, never cancelled.
+    assert not stopping.done()
+    index.gate.set()
+    await asyncio.wait_for(stopping, timeout=10)
+    assert await running == "running"
+
+    assert await run_index_job(_job(index, "later"), "job") == "later"
+    assert [value for value, _ in index.ran] == ["running", "later"]
+    await loop.run_in_executor(None, shutdown_index_writer, loop)
+
+
+@pytest.mark.asyncio
+async def test_a_shut_down_executor_yields_a_failed_future() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    executor.shutdown(wait=True)
+
+    work, interrupted = await held_wait(lambda: "never", executor)
+
+    assert not interrupted
+    assert isinstance(work.exception(), RuntimeError)
+
+
+def test_a_lock_wait_off_any_loop_is_not_flagged(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="agent-bridge"):
+        warn_if_on_loop("Host index")
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+async def test_a_lock_wait_on_the_loop_warns_once_per_call_site(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(index_writer, "_warned", set())
+    monkeypatch.delenv(index_writer.STRICT_ENV, raising=False)
+
+    with caplog.at_level(logging.WARNING, logger="agent-bridge"):
+        for _ in range(3):
+            warn_if_on_loop("Host index")
+        warn_if_on_loop("Host index")
+
+    flagged = [r for r in caplog.records if "lock wait on the event loop thread" in r.getMessage()]
+    assert len(flagged) == 2
+    assert all(__file__ in r.getMessage() for r in flagged)
+
+
+
+
+def _bridge_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count this test module as bridge code for the strict on-loop check."""
+    monkeypatch.setattr(index_writer, "_PACKAGE", os.path.dirname(os.path.abspath(__file__)))
+    monkeypatch.setattr(index_writer, "_warned", set())
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_a_new_bridge_lock_wait_on_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _bridge_tests(monkeypatch)
+    with pytest.raises(RuntimeError, match="test_index_writer:test_strict_mode_refuses"):
+        hosted_cleanup_pending.require_settled("s1")
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_only_warns_for_a_legacy_bridge_lock_wait(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _bridge_tests(monkeypatch)
+    monkeypatch.setattr(index_writer, "LEGACY_ON_LOOP", frozenset({
+        "test_index_writer:test_strict_mode_only_warns_for_a_legacy_bridge_lock_wait",
+    }))
+    with caplog.at_level(logging.WARNING, logger="agent-bridge"):
+        hosted_cleanup_pending.require_settled("s1")
+    assert any("lock wait on the event loop thread" in r.getMessage() for r in caplog.records)
+
+
+def test_every_legacy_on_loop_caller_still_exists() -> None:
+    import importlib
+
+    for entry in index_writer.LEGACY_ON_LOOP:
+        module, qualname = entry.split(":")
+        target: Any = importlib.import_module(f"agent_bridge.{module}")
+        parts = qualname.split(".")
+        for part in parts[:-1] if "<locals>" in parts else parts:
+            if part == "<locals>":
+                break
+            target = getattr(target, part)
+        assert callable(target), entry
+
+
+def test_a_subprocess_inside_a_transaction_is_refused(tmp_path: Path) -> None:
+    index = HostIndex(tmp_path / "hosts.json")
+    record = HostRecord(session_id="s1", port=9000, host_pid=111, child_pid=222)
+
+    def spawn() -> None:
+        subprocess.run([sys.executable, "-c", "pass"], check=True, timeout=10)
+
+    with pytest.raises(RuntimeError, match="subprocess.Popen inside an index or ledger transaction"):
+        index.fenced_launch("s1", None, replacement=record, apply=spawn)
+
+
+def test_production_leaves_the_transaction_guard_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(index_writer.STRICT_ENV, raising=False)
+    index = HostIndex(tmp_path / "hosts.json")
+    with index._locked_index():
+        subprocess.run([sys.executable, "-c", "pass"], check=True, timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_a_job_that_would_await_is_refused() -> None:
+    class _AsyncIndex:
+        async def register(self, value: Any) -> Any:
+            return value
+
+    with pytest.raises(TypeError, match="never awaits"):
+        await run_index_job(IndexJob(_AsyncIndex(), "register", (1,)), "test job")
+
+
+def test_two_loops_in_two_threads_never_lose_a_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each loop has its own writer; the process lock queues them, so no
+    registration is lost and the lease never has to poll in-process."""
+    polls = 0
+
+    class _Clock:
+        monotonic = staticmethod(time.monotonic)
+
+        @staticmethod
+        def sleep(seconds: float) -> None:
+            nonlocal polls
+            polls += 1
+            time.sleep(seconds)
+
+    monkeypatch.setattr(host_index_module, "time", _Clock)
+    path = tmp_path / "hosts.json"
+    per_loop = 25
+    start = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def writer(tag: str) -> None:
+        async def main() -> None:
+            index = HostIndex(path)
+            start.wait(10)
+            await asyncio.gather(*(
+                run_index_job(IndexJob(index, "register", (HostRecord(
+                    session_id=f"{tag}{i}", port=9000 + i, host_pid=111, child_pid=222,
+                ),)), f"register {tag}{i}")
+                for i in range(per_loop)
+            ))
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(main())
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            shutdown_index_writer(loop)
+            loop.close()
+
+    threads = [threading.Thread(target=writer, args=(tag,)) for tag in "ab"]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+
+    assert not errors
+    assert {r.session_id for r in HostIndex(path).all()} == {
+        f"{tag}{i}" for tag in "ab" for i in range(per_loop)
+    }
+    assert polls == 0
+
+
+class _Members:
+    """Which pinned pids the settle step sees as exited."""
+
+    def __init__(self) -> None:
+        self.alive: set[int] = set()
+
+    def exited(self, pid: int, start: str | None) -> bool:
+        return pid not in self.alive
+
+
+@pytest.fixture
+def members(monkeypatch: pytest.MonkeyPatch) -> _Members:
+    m = _Members()
+    monkeypatch.setattr(hosted_cleanup_pending, "exited", m.exited)
+    monkeypatch.setattr(hosted_transport_launch, "_REAP_GRACE_S", 0.1)
+    monkeypatch.setattr(hosted_transport_launch, "ELEVATED_EXIT_GRACE_S", 0.1)
+    return m
+
+
+@pytest.mark.asyncio
+async def test_the_async_settle_check_matches_the_blocking_one(members: _Members) -> None:
+    hosted_cleanup_pending.hold("s1", "n1", [(4242, "t")])
+    hosted_cleanup_pending.hold("other", "n2", [(4343, "t")])
+    members.alive = {4242}
+
+    with pytest.raises(HostedCleanupPendingError):
+        await hosted_cleanup_pending.require_settled_async("s1")
+    # The sweep removed the other session's exited entry; this one is held.
+    assert hosted_cleanup_pending._path("s1", "n1").exists()
+    assert not hosted_cleanup_pending._path("other", "n2").exists()
+
+    members.alive = set()
+    await hosted_cleanup_pending.require_settled_async("s1")
+    assert not hosted_cleanup_pending._path("s1", "n1").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_busy_ledger_never_stalls_the_loop(members: _Members) -> None:
+    hosted_cleanup_pending.hold("s1", "n1", [(4242, "t")])
+    ticks = 0
+
+    async def release_after_ticks() -> None:
+        nonlocal ticks
+        try:
+            while ticks < 5:
+                await asyncio.sleep(0.02)
+                ticks += 1
+        finally:
+            hosted_cleanup_pending._LOCK.release()
+
+    # Held in this thread until another coroutine has run: a settle check
+    # waiting for it on the loop would never let that coroutine run.
+    assert hosted_cleanup_pending._LOCK.acquire(timeout=5)
+    releaser = asyncio.ensure_future(release_after_ticks())
+    await asyncio.wait_for(hosted_cleanup_pending.require_settled_async("s1"), timeout=10)
+
+    assert releaser.done() and ticks == 5
+    assert not hosted_cleanup_pending._path("s1", "n1").exists()

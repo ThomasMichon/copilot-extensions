@@ -1,0 +1,9 @@
+{
+  "comment": "Session Host index and hosted cleanup ledger transactions awaited by async code run on one dedicated index writer thread per event loop, as data-only jobs, so a contended cross-process lock never blocks the event loop; a lock wait taken on the loop is logged once per call site (or refused with AGENT_BRIDGE_STRICT_INDEX_IO=1), and bridge shutdown stops the writer before closing the database.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

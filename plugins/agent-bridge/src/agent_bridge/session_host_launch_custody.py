@@ -17,6 +17,21 @@ class _SessionHostLaunchCustodyMixin:
     def _register_host_launch(
         self, spawned: Any, session_id: str, extra: dict[str, Any] | None = None,
     ) -> Any:
+        """Index ``spawned`` for ``session_id`` synchronously; its record, or ``None``.
+
+        For a synchronous caller; an async caller awaits
+        :meth:`_register_host_launch_off_loop`.
+        """
+        self = cast("SessionManager", self)
+        record = self._host_record(spawned, session_id, extra)
+        if record is not None:
+            cast(Any, self._host_index).register(record)
+        return record
+
+    def _host_record(
+        self, spawned: Any, session_id: str, extra: dict[str, Any] | None = None,
+    ) -> Any:
+        """The record that indexes ``spawned``, without writing it (``None``: no index)."""
         self = cast("SessionManager", self)
         from . import __version__
         from .session_host.host_index import HostRecord
@@ -25,7 +40,7 @@ class _SessionHostLaunchCustodyMixin:
 
         if self._host_index is not None:
             identity = getattr(spawned, "runtime_identity", None)
-            record = HostRecord(
+            return HostRecord(
                 session_id=session_id,
                 port=spawned.local_port,
                 host_pid=spawned.host_pid,
@@ -55,24 +70,34 @@ class _SessionHostLaunchCustodyMixin:
                     **(extra or {}),
                 },
             )
-            self._host_index.register(record)
-            return record
         return None
+
+    def _registration_job(
+        self, spawned: Any, session_id: str, extra: dict[str, Any] | None,
+    ) -> tuple[Any, Any]:
+        """The record for ``spawned`` and the index writer job that registers it."""
+        from .session_host.index_writer import IndexJob
+
+        self = cast("SessionManager", self)
+        record = self._host_record(spawned, session_id, extra)
+        if record is None:
+            return None, None
+        return record, IndexJob(self._host_index, "register", (record,))
 
     async def _register_host_launch_off_loop(
         self, spawned: Any, session_id: str, extra: dict[str, Any] | None = None,
     ) -> Any:
-        """:meth:`_register_host_launch` with its index transaction in a worker thread.
+        """:meth:`_register_host_launch` with its index transaction on the index writer.
 
         A cancellation is held until the launch is indexed and then re-raised,
         so a spawned Host is never left running unindexed by this bridge.
         """
-        from .session_host_launch_fence import run_off_loop
+        from .session_host.index_writer import run_index_job
 
-        return await run_off_loop(
-            functools.partial(self._register_host_launch, spawned, session_id, extra),
-            f"Session Host registration for {session_id}",
-        )
+        record, job = self._registration_job(spawned, session_id, extra)
+        if job is not None:
+            await run_index_job(job, f"Session Host registration for {session_id}")
+        return record
 
     async def _register_unowned_host_launch(
         self, spawner: Any, spawned: Any, sock: Any, streams: Any, session_id: str,
@@ -89,16 +114,25 @@ class _SessionHostLaunchCustodyMixin:
         rolled back like a failed start before the failure is raised.
         """
         from .committed_cleanup import run_owned
-        from .session_host_launch_fence import off_loop_outcome
+        from .session_host.index_writer import index_job_outcome
 
         self = cast("SessionManager", self)
-        work, interrupted = await off_loop_outcome(
-            functools.partial(self._register_host_launch, spawned, session_id, extra),
-        )
+        try:
+            record, job = self._registration_job(spawned, session_id, extra)
+        except Exception as unbuilt:
+            # A record that cannot be built indexes nothing: roll back below.
+            record, job, interrupted = None, None, False
+            work: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+            work.set_exception(unbuilt)
+        else:
+            if job is None:
+                return None
+            work, interrupted = await index_job_outcome(job)
         failed = work.cancelled() or work.exception() is not None
         if not interrupted and not failed:
-            return work.result()
-        record = None if failed else work.result()
+            return record
+        if failed:
+            record = None
         if not interrupted:
             async def rollback() -> None:
                 await self._rollback_failed_host_launch(
@@ -107,6 +141,11 @@ class _SessionHostLaunchCustodyMixin:
 
             if await run_owned(rollback, f"Unregistered Session Host rollback for {session_id}"):
                 raise asyncio.CancelledError
+            if work.cancelled():
+                raise RuntimeError(
+                    f"Session Host registration for {session_id} was not run: "
+                    "the index writer shut down",
+                )
             return work.result()
         await self._abandon_unowned_launch(
             record, spawner, spawned, sock, streams, session_id, result,

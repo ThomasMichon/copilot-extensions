@@ -42,6 +42,7 @@ from .host_inventory import (
     mesh_markers_disagree,
     strict_index_hosts,
 )
+from .index_writer import critical_section, process_lock, warn_if_on_loop
 
 __all__ = [
     "ClaimConflict", "HostIndex", "HostIndexFenceError", "HostRecord", "is_retiring",
@@ -384,30 +385,44 @@ class HostIndex(_IndexCache):
 
     @contextmanager
     def _locked_index(self, *, create_parent: bool = True) -> Iterator[None]:
-        """Share the existing native mutex between mutation and strict reads."""
+        """Share the existing native mutex between mutation and strict reads.
+
+        This process's threads queue on :func:`.index_writer.process_lock`
+        first; the native lease then excludes other processes. Both waits
+        share one bound. The lease wait sleep-polls, so an async caller
+        awaits the transaction on the index writer (:mod:`.index_writer`).
+        """
+        warn_if_on_loop("Session Host index")
         if create_parent:
             self._path.parent.mkdir(parents=True, exist_ok=True)
         else:
             from .host_inventory import plain_parents
 
             plain_parents(self._path.absolute())
-        lease = SingleInstance(
-            self._path.parent, service="agent-bridge-host-index",
-            lock_name=self._path.name + ".lock",
-        )
+        lock_name = self._path.name + ".lock"
         deadline = time.monotonic() + self._LOCK_TIMEOUT_S
-        while True:
-            try:
-                lease.acquire()
-                break
-            except AlreadyRunningError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(self._LOCK_POLL_S)
+        gate = process_lock(self._path.parent / lock_name)
+        if not gate.acquire(timeout=self._LOCK_TIMEOUT_S):
+            raise AlreadyRunningError(self._path.parent / lock_name, os.getpid())
         try:
-            yield
+            lease = SingleInstance(
+                self._path.parent, service="agent-bridge-host-index", lock_name=lock_name,
+            )
+            while True:
+                try:
+                    lease.acquire()
+                    break
+                except AlreadyRunningError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(self._LOCK_POLL_S)
+            try:
+                with critical_section():
+                    yield
+            finally:
+                lease.release()
         finally:
-            lease.release()
+            gate.release()
 
     @contextmanager
     def _locked_records(self, *, strict: bool = False) -> Iterator[_Txn]:

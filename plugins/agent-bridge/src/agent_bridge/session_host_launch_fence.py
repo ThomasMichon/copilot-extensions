@@ -17,10 +17,10 @@ makes that interleaving impossible:
    Lock order: turn start, session launch lock, CodeSpace ownership, then the
    index mutation lock. The index lock is synchronous and never held across
    an await. Its wait (up to the index lock timeout), fresh read and flush
-   block, so an async operation runs that transaction in a worker thread
-   (:meth:`_fence_launch_off_loop`, :func:`run_off_loop`) while its launch
-   lock stays held, and settles it on the loop right after with no await
-   between.
+   block, so an async operation runs that transaction on the index writer
+   thread (:mod:`.session_host.index_writer`, via
+   :meth:`_fence_launch_off_loop`) while its launch lock stays held, and
+   settles it on the loop right after with no await between.
 2. **One commit-time compare-and-set.** Another bridge replaces a launch only
    by adopting its claim from a proven-dead owner generation. Each operation
    commits its durable mutation once, through :meth:`_fence_launch` (or its
@@ -99,7 +99,6 @@ detached under the fence (an in-memory swap) and stopped after it.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import functools
 import sys
 import time
@@ -111,6 +110,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 from .committed_cleanup import CommitWatch
 from .hosted_transport_launch import is_hosted_transport, retire_hosted_record
 from .session_host.host_index import is_retiring
+from .session_host.index_writer import IndexJob, held_wait, index_job_outcome, run_index_job
 from .session_host_recovery_outcomes import capture_launch_handles, reserve_retiring_target
 from .session_manager import RemoteHostRecoveryPendingError, log
 
@@ -124,23 +124,8 @@ _T = TypeVar("_T")
 
 
 async def _await_worker(fn: Callable[[], _T]) -> tuple[asyncio.Future[_T], bool]:
-    """Run blocking ``fn`` in a worker thread and wait for it even when cancelled.
-
-    Returns the finished future and whether a cancellation arrived meanwhile;
-    the caller settles the outcome, then re-raises it. A bare executor future,
-    never a Task: shutdown cancels every Task, and a cancelled wrapper reads
-    as done while its thread can still signal and commit. Nothing cancels
-    this future; it completes only when the thread returns.
-    """
-    loop = asyncio.get_running_loop()
-    work = loop.run_in_executor(None, functools.partial(contextvars.copy_context().run, fn))
-    interrupted = False
-    while not work.done():
-        try:
-            await asyncio.wait({work})
-        except asyncio.CancelledError:
-            interrupted = True
-    return work, interrupted
+    """Run blocking ``fn`` in a default worker thread, holding any cancellation (:func:`held_wait`)."""
+    return await held_wait(fn)
 
 
 async def off_loop_outcome(fn: Callable[[], _T]) -> tuple[asyncio.Future[_T], bool]:
@@ -154,7 +139,10 @@ async def off_loop_outcome(fn: Callable[[], _T]) -> tuple[asyncio.Future[_T], bo
 
 
 async def run_off_loop(fn: Callable[[], _T], what: str) -> _T:
-    """``fn()`` in a worker thread, for an index transaction or reap an async caller awaits.
+    """``fn()`` in a worker thread, for a blocking reap an async caller awaits.
+
+    An index or ledger transaction goes through the index writer
+    (:func:`~.session_host.index_writer.run_index_job`) instead.
 
     The event loop keeps serving other sessions while it blocks. A
     cancellation is held until ``fn`` returns, so a caller's launch lock is
@@ -374,14 +362,14 @@ class _SessionHostLaunchFenceMixin:
         """:meth:`_fence_launch` for an async operation holding the session's launch lock.
 
         Only the index transaction -- its cross-process lock wait, fresh read,
-        compare-and-set and flush -- runs in a worker thread
-        (:func:`_await_worker`), so a contended index never stalls the event
-        loop. The rest stays on the loop: the venue reservation before the
-        commit, and ``apply`` with the refusal or settlement bookkeeping right
-        after it, with no await between. ``apply`` thus runs just after the
-        index lock is released rather than under it; the caller's launch lock
-        still excludes every other operation on the session's launch (module
-        rule 1). A cancellation is held until the transaction finishes, its
+        compare-and-set and flush -- runs on the index writer thread, as a
+        data-only :class:`~.session_host.index_writer.IndexJob`, so a
+        contended index never stalls the event loop. The rest stays on the
+        loop: the venue reservation before the commit, and ``apply`` with the
+        refusal or settlement bookkeeping right after it, with no await
+        between. ``apply`` thus runs just after the index lock is released
+        rather than under it; the caller's launch lock still excludes every
+        other operation on the session's launch (module rule 1). A cancellation is held until the transaction finishes, its
         outcome is settled exactly as without one (``apply`` runs if it
         committed), and only then is the cancellation re-raised.
         """
@@ -393,13 +381,14 @@ class _SessionHostLaunchFenceMixin:
             return
         from .session_host.host_index import HostIndexFenceError
 
-        work, interrupted = await _await_worker(functools.partial(
-            fence.fenced, session_id, expected, retire=retire, replacement=replacement,
-            allow_absent=allow_absent, apply=None,
-            owner=getattr(self, "_generation_id", "") or None,
-            confirmed_stop=confirmed_stop,
+        work, interrupted = await index_job_outcome(IndexJob(
+            fence.index, "fenced_launch", (session_id, expected), {
+                "retire": retire, "replacement": replacement, "allow_absent": allow_absent,
+                "apply": None, "owner": getattr(self, "_generation_id", "") or None,
+                "confirmed_stop": confirmed_stop,
+            },
         ))
-        failure = work.exception()
+        failure = LaunchFencePendingError(session_id, "lock") if work.cancelled() else work.exception()
         try:
             if isinstance(failure, HostIndexFenceError):
                 raise self._fence_refused(session_id, fence, failure) from None
@@ -576,11 +565,21 @@ class _SessionHostLaunchFenceMixin:
         return True
 
     async def _admitted_record_off_loop(self, session_id: str) -> Any:
-        """:meth:`_admitted_record`, its strict read (and lock wait) in a worker thread."""
-        return await run_off_loop(
-            functools.partial(self._admitted_record, session_id),
-            f"Session Host launch read for {session_id}",
-        )
+        """:meth:`_admitted_record`, its strict read (and lock wait) on the index writer."""
+        self = cast("SessionManager", self)
+        index = self._host_index
+        if index is None:
+            return None
+        if not callable(getattr(index, "admit", None)):
+            raise LaunchFencePendingError(session_id, "read")
+        from .session_host.host_index import HostIndexFenceError
+
+        try:
+            return await run_index_job(
+                IndexJob(index, "admit", (session_id,)), f"Session Host launch read for {session_id}",
+            )
+        except HostIndexFenceError as exc:
+            raise LaunchFencePendingError(session_id, exc.reason) from None
 
     def _retire_reaped_record(self, rec: Any, also: Apply | None = None) -> None:
         """Retire exactly a confirmed-reaped record, then settle its launch state.

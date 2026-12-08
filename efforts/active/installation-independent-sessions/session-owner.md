@@ -2,12 +2,12 @@
 
 Back to the [canonical effort](README.md).
 
-Status: accepted. R0, the interleaving harness and characterization suite, is
-implemented; R1, R2 and the owner slices are not. Scope: `plugins/agent-bridge`.
-This is a prerequisite for the remaining Session Host slices: S6a-2 (hosted
-relaunch) and S6b (removal of the process-owned path), and builds on S6a-1
-(#15750), which has landed. Section 9 records how the design changed in review
-and implementation.
+Status: accepted. R0, the interleaving harness and characterization suite,
+and R1, the index writer (3.6), are implemented; R2 and the owner slices are
+not. Scope: `plugins/agent-bridge`. This is a prerequisite for the remaining
+Session Host slices: S6a-2 (hosted relaunch) and S6b (removal of the
+process-owned path), and builds on S6a-1 (#15750), which has landed. Section 9
+records how the design changed in review and implementation.
 
 ## 1. Why
 
@@ -445,28 +445,56 @@ tasks, which is undefined.
 
 ### 3.6 Host-index and cleanup-ledger I/O
 
-**Chosen: one writer thread per process, over the existing JSON file.** A single
-dedicated thread runs every index and cleanup-ledger transaction: wait for the
-lease, read strictly, compare-and-swap, then atomically replace the file. The
-lease is a byte-range file lock, so this works the same way on Windows.
+**Chosen: one writer thread per event loop, over the existing JSON files.** In
+production the bridge has one loop, so this is one writer per process. The
+writer runs every index and cleanup-ledger transaction that async code awaits:
+wait for the locks, read strictly, compare-and-swap, then atomically replace the
+file. The file lease is a byte-range lock, so this works the same way on
+Windows.
 
-- **The async API takes data, not code:** `await index.apply(Txn(...))`. A
-  `Txn` is a data-only compare-and-swap spec: expected nonces or generations per
-  launch, plus the upserts and removals. The writer evaluates it under the lease
-  and returns the result. The new in-memory snapshot is published on the loop,
-  so cache publication and transactions can't race. That race is the S6a-1
-  round-14 register-versus-refresh finding. `transact(fn)` with an arbitrary
-  callable is not offered, because a callable can capture loop-owned state.
-- **Reads:** the unlocked `refresh()` and `_load()` reads go through the writer
-  as read-only jobs, or read an immutable snapshot that the loop publishes. Both
-  options are covered.
-- **Shutdown:** queued jobs that haven't started are cancelled and reported to
+- **Serialization.** Every transaction on a store, from any writer, any
+  synchronous caller's thread and any bridge process, takes two locks in this
+  order. First, a process-wide `threading.Lock` per store path
+  (`process_lock`) queues this process's threads without polling, including
+  the writers of two event loops in one process. Second, the store's file
+  lease excludes other bridge processes and generations. Both waits share the
+  existing bound, and past it the transaction fails as busy, as before.
+- **Jobs are data, not code.** An `IndexJob` names one of the index's own
+  compare-and-set methods (`admit`, `fenced_launch`, `register`,
+  `set_resume_flag`) with plain arguments. A `LedgerJob` names one ledger step
+  (`settle` or `sweep`). Closures, bound methods and partials are refused, and
+  so is a fenced commit's `apply` callback, which stays on the loop. Each named
+  method already is the store's compare-and-swap, so a generic `Txn` spec isn't
+  needed. The writer never touches a session, a client or a manager map. The
+  caller publishes the outcome on the loop, so cache publication and
+  transactions can't race. That race is the S6a-1 round-14
+  register-versus-refresh finding.
+- **Purity.** A critical section (`critical_section`) does only its store's
+  read, compare-and-set and flush, plus bounded local process-identity probes
+  (`/proc`, native process queries, a signal-0 check). It never awaits: an
+  operation that returns an awaitable is refused. It never starts a subprocess
+  or opens a network connection: with `AGENT_BRIDGE_STRICT_INDEX_IO=1`, an
+  audit hook refuses either inside a critical section on any thread.
+- **Cancellation.** A caller's cancellation is held until its job finishes,
+  then re-raised. A caller holding a session's launch lock therefore never
+  releases it while its transaction may still commit.
+- **Reads.** The unlocked `refresh()` and `_load()` reads are unchanged. They
+  take no lock and never wait: writes are atomic replaces, and a read that a
+  mutation's publication overtook is discarded.
+- **Cleanup ledger.** `require_settled_async` runs each sweep and settle step
+  as a writer job and waits between steps on the loop, so neither the loop nor
+  the writer is held for the exit grace.
+- **Shutdown.** Queued jobs that haven't started are cancelled and reported to
   their callers. The writer finishes its current transaction and is joined.
-- **Enforcement:** `_locked_index` and the cleanup ledger's `_exclusive` and
-  `settled` raise if the calling thread has a running event loop. That runtime
-  assertion replaces a static contract test and catches indirect callers.
-  Synchronous callers outside the loop, such as the CLI, keep the synchronous
-  API.
+- **Enforcement.** `_locked_index` and the ledger's `_exclusive` flag a lock
+  wait taken on an event loop thread. In production this warns once per call
+  site. Raising there would turn every unconverted call site into an outage.
+  With `AGENT_BRIDGE_STRICT_INDEX_IO=1`, which the agent-bridge test suite
+  sets, it raises for bridge code that isn't listed in `LEGACY_ON_LOOP`, so
+  CI catches a new on-loop caller. The list names the synchronous call sites
+  that predate the writer. The family slices convert them and remove each
+  entry, and R10 empties the list. Synchronous callers outside any loop, such
+  as the CLI, keep the synchronous API.
 
 **Deferred indefinitely: SQLite in WAL mode.** It would change the format.
 During a zero-downtime cutover, two bridge generations would then need a
@@ -615,7 +643,7 @@ handlers can't interleave, because the owner still runs one step at a time.
 | # | PR | Behaviour change | Notes |
 |---|---|---|---|
 | R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (`interleave_points`, a no-op in production) pause one operation while another runs; R0 places `interrupt.fenced` and `stop.fenced`, and later slices add checkpoints where a scenario needs one. A pinned inventory classifies every call one per-session method makes to another through `self` (same session, other session, or a background task or manager pass), so a new call fails until it is classified. Recorded flows show which same-session calls run nested in the caller's task. Scenarios cover Interrupt and Stop queue behaviour and a Stop during an implicit resume, and the read-time status inputs (3.2) are characterized. S6a-1's findings keep the regressions that landed with each fix. The suite runs once, on the one code path. |
-| R1 | Writer thread for the Host index and cleanup ledger; `Txn` API; runtime loop assertion | none (latency only) | Replaces `run_off_loop`, `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers, plus the cleanup ledger's polling. |
+| R1 | Writer thread per event loop for the Host index and cleanup ledger; data-only jobs; on-loop lock-wait check (warns in production, strict in tests) | none (latency only) | `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers run their transactions as writer jobs, and the cleanup ledger's settle wait polls on the loop between writer steps. `run_off_loop` remains only for blocking reaps. Existing on-loop call sites are listed in `LEGACY_ON_LOOP`. |
 | R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules. Adds an assertion, in warn mode, that writes happen on the owner's task or one of its registered effects. |
 | R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures and effect registry | none (not wired) | Unit-tested on its own. |
 | R3b | Step 1: split each per-session method into an external entrypoint and an owner-local `_handle_*` body, then route the entrypoints through the owner | operations on one session serialize | The risk PR. Same-session nested calls use the `_handle_*` bodies, and the self-send guard (3.3) fails loudly on any that were missed. It runs the full R0 suite. Background turn tasks register with the owner. |
@@ -625,7 +653,7 @@ handlers can't interleave, because the owner still runs one step at a time.
 | R7 | Resume family: Resume, Resync, recreate, retire-then-launch | per family | S6a-2's hosted relaunch becomes this family's effect body (section 5). |
 | R8a/b/c | Recovery and start: Inspect and the heartbeat pass; `RECOVERING` and `RECOVERING_CANCEL`; Start, remote attach, CodeSpace and container | per family | Subsumes `owned_passes` and the `queued_recovery` polling. |
 | R9 | Handoff and runtime transfer, borrowed and maintenance-refresh status | per family | |
-| R10+ | Deletion: turn_admission epochs, launch-lock call sites, stop flags, mixin bodies the owner replaced; the R2 assertion goes strict | deletion only | Several small PRs. |
+| R10+ | Deletion: turn_admission epochs, launch-lock call sites, stop flags, mixin bodies the owner replaced; the R2 assertion goes strict, and `LEGACY_ON_LOOP` is empty | deletion only | Several small PRs. |
 
 Ordering notes:
 
@@ -842,6 +870,18 @@ Implementing R0 changed the characterization plan in two ways:
 - **S6a-1 findings are not restated.** Each finding already has the regression
   that landed with its fix. R0 adds the checkpoint mechanism, and a later slice
   places a checkpoint where it needs to restate one.
+
+Implementing R1 changed 3.6 in three ways:
+
+- **Named operations instead of a generic `Txn`.** Each job names one of the
+  store's existing compare-and-set methods with plain arguments, so the
+  writer runs data, never code, without a new transaction language.
+- **One writer per event loop, not per process.** A process-wide lock per
+  store serializes two loops' writers and every synchronous caller before the
+  file lease, which still excludes other processes.
+- **The on-loop check warns in production and raises only in strict mode.**
+  The test suite runs strict, so a new on-loop caller fails in CI, while
+  existing call sites are listed until their family slices convert them.
 
 ## 10. Decisions on the open questions
 

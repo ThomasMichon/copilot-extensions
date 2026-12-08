@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import Callable
 import contextlib
 import dataclasses
-import functools
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -262,14 +261,14 @@ class _SessionHostReattachMixin:
         return True
 
     async def _clear_resume_flag(self, session_id: str) -> None:
-        """Clear a launch's 'Resume' nudge mark, its index transaction off the loop."""
+        """Clear a launch's 'Resume' nudge mark, its index transaction on the index writer."""
         self = cast("SessionManager", self)
-        from .session_host_launch_fence import run_off_loop
+        from .session_host.index_writer import IndexJob, run_index_job
 
         index = self._host_index
         if index is not None:
-            await run_off_loop(
-                functools.partial(index.set_resume_flag, session_id, False),
+            await run_index_job(
+                IndexJob(index, "set_resume_flag", (session_id, False)),
                 f"Session Host resume mark for {session_id}",
             )
 

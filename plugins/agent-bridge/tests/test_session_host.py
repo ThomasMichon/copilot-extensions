@@ -4826,14 +4826,15 @@ async def test_a_start_cancelled_before_its_caller_holds_the_host_reaps_it(
     pids: list[int] = []
     db = Database(tmp_path / "s.db")
     mgr = SessionManager(db, session_host_state_dir=str(tmp_path / "hosts"))
-    register = mgr._register_host_launch
+    assert mgr._host_index is not None
+    register = mgr._host_index.register
 
-    def _contended(spawned: Any, session_id: str, extra: Any = None) -> Any:
+    def _contended(record: Any) -> Any:
         entered.set()
         release.wait(10)
         if stage in ("registration failed", "registration error"):
             raise OSError("index unavailable")
-        return register(spawned, session_id, extra)
+        return register(record)
 
     spawn = LocalSpawner.spawn
 
@@ -4851,7 +4852,7 @@ async def test_a_start_cancelled_before_its_caller_holds_the_host_reaps_it(
     if stage == "acp startup":
         monkeypatch.setattr(AcpClient, "new_session", _stalled_new_session)
     else:
-        monkeypatch.setattr(mgr, "_register_host_launch", _contended)
+        monkeypatch.setattr(mgr._host_index, "register", _contended)
     try:
         start = asyncio.ensure_future(
             mgr.start_session(SpawnTarget(type="local", cwd=str(tmp_path))),
