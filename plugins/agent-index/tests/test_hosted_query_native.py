@@ -295,6 +295,30 @@ def test_reopened_legacy_fts_is_read_without_rehydrating_lexical_hits(
     } == versions
 
 
+@pytest.mark.parametrize("mode", ["fts", "hybrid"])
+def test_reopened_legacy_fts_probe_surfaces_metadata_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    store.register_model(ModelProfile("first", "fixture", table_name="vectors_first", dim=2))
+    store.upsert("first", [_chunk("first")], np.array([[1.0, 0.0]], dtype=np.float32))
+    content = store.content_store
+
+    class BrokenMetadata:
+        def list_indices(self) -> None:
+            raise RuntimeError("index metadata failed")
+
+    assert not content._durable_fts_index_exists(BrokenMetadata())
+    monkeypatch.setattr(content.db, "open_table", lambda *args, **kwargs: BrokenMetadata())
+    engine = SearchEngine(
+        {"first": EngineClient(base_url="http://fixture.invalid", model_id="first")},
+        store,
+    )
+    with pytest.raises(RuntimeError, match="index metadata failed"):
+        engine.search_detailed("searchable", mode=mode)
+
+
 def test_hybrid_without_fts_reuses_bounded_cross_model_fusion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
