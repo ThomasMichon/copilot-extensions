@@ -645,7 +645,7 @@ class ScopeDlgScreen(ModalScreen[bool]):  # type: ignore[misc]
     CSS = """
     ScopeDlgScreen { align: center middle; background: $background 55%; }
     ScopeDlgScreen > #scope-frame {
-        width: 68; height: auto; max-height: 90%;
+        width: 68; height: auto; max-height: 90%; overflow-y: auto;
         border: round #ffaf00; background: $surface; padding: 1 2;
     }
     ScopeDlgScreen SelectionList {

@@ -650,6 +650,7 @@ def resolve_launch_plan(
                 base=base, target_machine=target_machine,
                 target_environment=target_environment,
                 target_no_mux=target_no_mux, seed=seed,
+                model_slot=model_slot, copilot_args=copilot_args,
                 launch_attempt_id=launch_attempt_id,
                 defer_new_seed=defer_new_seed,
                 defer_projections=defer_projections,
@@ -659,9 +660,12 @@ def resolve_launch_plan(
             or "--json requires --worktree-id or --new" in detail
         ):
             admit_owner()
+            base_args = ["resolve", "--base", "--no-mux"]
+            if resolved_copilot_args:
+                base_args += ["--", *resolved_copilot_args]
             obj = run_json(
                 project,
-                ["resolve", "--base", "--no-mux"],
+                base_args,
                 timeout=timeout,
                 stream_progress=True,
             )

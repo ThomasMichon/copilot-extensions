@@ -226,3 +226,29 @@ def test_relocated_mux_launch_preserves_model_pins(
         "--", "--model", "gpt-6.2-astra", "--reasoning-effort", "high", "--context", "long_context",
     ]
 
+
+def test_resolve_launch_plan_base_retry_preserves_model_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_json(_project: str, args: list[str], **_kwargs: Any) -> dict[str, Any]:
+        calls.append(list(args))
+        if "--json" in args:
+            raise engine_client.EngineError("--json requires --worktree-id or --new")
+        return {"action": "exec", "cmd": ["copilot"], "work_dir": "/tmp/anchor", "env": {}}
+
+    monkeypatch.setattr(engine_client, "run_json", fake_run_json)
+    monkeypatch.setattr(
+        "worktree_manager.hosting_admission.require_owner_hosting",
+        lambda *_a, **_kw: None,
+    )
+
+    plan = engine_client.resolve_launch_plan("demo", base=True, model_slot="gpt-sol-medium")
+    assert plan.is_exec
+    assert calls[-1] == [
+        "resolve", "--base", "--no-mux", "--",
+        "--model", "gpt-6.1-sol", "--reasoning-effort", "medium", "--context", "long_context",
+    ]
+
+
