@@ -1456,7 +1456,8 @@ function Get-SignedBasePython {
     <# Return a SAC-trusted (Authenticode-signed) base Python (>=3.11), or $null.
        Smart App Control blocks the unsigned uv-managed Python and console-script
        trampoline; a venv built from a signed base with `--copies` has a signed
-       python.exe that SAC allows. #>
+       python.exe that SAC allows. On ARM64 Windows, native ARM64 interpreters
+       are preferred over x64/x86 emulation. #>
     if ($env:OS -ne 'Windows_NT') { return $null }
     $cached = Get-Variable -Name BridgeSignedBasePython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($cached -and (Test-Path -LiteralPath $cached)) {
@@ -1465,28 +1466,66 @@ function Get-SignedBasePython {
         } catch { Write-Verbose "Cached Python signature probe failed: $_" }
     }
     $script:BridgeSignedBasePython = $null
+    $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (-not $hostArch) { $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    $isArm64 = ($hostArch -eq 'ARM64')
+    $getPeArch = {
+        param([string]$Path)
+        $fs = $null
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            $hdr = New-Object byte[] 64
+            if ($fs.Read($hdr, 0, 64) -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { return '' }
+            $peOffset = [BitConverter]::ToInt32($hdr, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset -gt ($fs.Length - 6)) { return '' }
+            [void]$fs.Seek($peOffset, [IO.SeekOrigin]::Begin)
+            $sig = New-Object byte[] 6
+            if ($fs.Read($sig, 0, 6) -lt 6 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0 -or $sig[3] -ne 0) { return '' }
+            switch ([BitConverter]::ToUInt16($sig, 4)) {
+                0xAA64 { return 'ARM64' }
+                0x8664 { return 'AMD64' }
+                0x014C { return 'X86' }
+                default { return '' }
+            }
+        } catch { return '' } finally { if ($null -ne $fs) { $fs.Dispose() } }
+    }
     $seen = @{}
+    $emulatedFallback = $null
     if (Get-Command py -ErrorAction SilentlyContinue) {
         $launcher = (Get-Command py -ErrorAction Stop).Source
         foreach ($v in '3.13', '3.12', '3.11', '3.10') {
-            $probeError = ''
-            $output = Invoke-Hidden -FilePath $launcher -ArgList @("-$v", '-c', 'import sys;print(sys.executable)') -ErrorOutput ([ref]$probeError)
-            if ($LASTEXITCODE -eq 0 -and $output) {
-                $candidate = $output.Trim()
-                if ($seen.ContainsKey($candidate)) { continue }
-                $seen[$candidate] = $true
-                if (Test-Path -LiteralPath $candidate) {
-                    try {
-                        if ((Get-AuthenticodeSignature $candidate).Status -eq 'Valid') {
-                            $script:BridgeSignedBasePython = $candidate
-                            return $candidate
-                        }
-                    } catch { Write-Verbose "Python signature probe failed: $_" }
+            $selectors = if ($isArm64) { @("-$v-arm64", "-$v") } else { @("-$v") }
+            foreach ($sel in $selectors) {
+                $probeError = ''
+                $output = Invoke-Hidden -FilePath $launcher -ArgList @($sel, '-c', 'import sys;print(sys.executable)') -ErrorOutput ([ref]$probeError)
+                if ($LASTEXITCODE -eq 0 -and $output) {
+                    $candidate = $output.Trim()
+                    if ($seen.ContainsKey($candidate)) { continue }
+                    $seen[$candidate] = $true
+                    if (Test-Path -LiteralPath $candidate) {
+                        try {
+                            if ((Get-AuthenticodeSignature $candidate).Status -eq 'Valid') {
+                                if ($isArm64) {
+                                    $peArch = & $getPeArch $candidate
+                                    if ($peArch -eq 'AMD64' -or $peArch -eq 'X86') {
+                                        if (-not $emulatedFallback) { $emulatedFallback = $candidate }
+                                        continue
+                                    }
+                                }
+                                $script:BridgeSignedBasePython = $candidate
+                                return $candidate
+                            }
+                        } catch { Write-Verbose "Python signature probe failed: $_" }
+                    }
+                } elseif ($probeError) {
+                    Write-Verbose $probeError
                 }
-            } elseif ($probeError) {
-                Write-Verbose $probeError
             }
         }
+    }
+    if ($emulatedFallback) {
+        $script:BridgeSignedBasePython = $emulatedFallback
+        return $emulatedFallback
     }
     return $null
 }
