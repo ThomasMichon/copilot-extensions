@@ -833,23 +833,34 @@ the Manager's own entry points.
   machine. Verbs and setup run with the hosting session's pinned roots and
   interpreter removed, and log to the journal's `services.log`.
 - **Unswitch** stops what the switch started, plus any incoming service found
-  running, since activation can start services itself. **Resume** restores
-  the outgoing launchers and Manager daemon when activation had begun, then
+  running, since activation can start services itself. When activation had
+  begun, it then restores the outgoing launchers and Manager daemon while the
+  incoming footprint is still selected, so a failed restore lands in the
+  compensation-failure path (the incoming selection is kept, its launchers
+  are put back and **Keep** starts its services) instead of leaving the
+  outgoing selection routed through incoming launchers. **Resume** then only
   restarts what quiesce stopped. **Keep** (switch committed, outgoing not
-  resumed) starts the stopped services through the incoming launchers.
+  resumed) starts the stopped services through the incoming launchers. Every
+  start is attempted for every service; the failures are reported together.
+  A failed selector switch back also keeps the incoming selection.
 - **Detached runner.** Quiesce and the drain end processes the invoking
   session depends on, and a hosting session's own host holds migrated state.
   `--apply --detach` (or `--rollback --detach`) runs the plan's checks in
   the invoker, ignoring only its own `hosted-by-state-writer` refusal, then
-  starts the same command as a durable detached runner (`spawn_daemon`: the
-  Windows WMI launch, `setsid` on POSIX) with the hosting session's roots
+  starts the same command as a durable detached runner (a resident
+  `spawn_daemon` launch admitted as `worktree-manager-footprint-migrate`:
+  the Windows WMI launch, `setsid` on POSIX, so a caller's tree kill or outer
+  Job does not end it) with the hosting session's roots
   removed. The runner waits for its invoker to exit, migrates, and writes
   `progress.log`, `state.json` and `receipt.json` under
   `<suite>/footprint-migration/runner/` (an earlier run's files move to
-  `runner/history/`). The receipt names what was stopped and started, the
-  operator steps the drain waited for, notes such as the vault restarting
-  locked, and the command that goes back. `--status` reads it. A second
-  `--detach` refuses while a runner is alive.
+  `runner/history/`). The receipt records the selector read after the run and
+  names what was stopped and started, the operator steps the drain waited
+  for, notes such as the vault restarting locked, and the command that goes
+  back. Its advice is derived from the recorded steps and that selector (an
+  unreleased maintenance record, a failed restart and a completed migration
+  whose release failed are each reported as such). `--status` reads it. A
+  second `--detach` refuses while a runner is alive.
 
 Runbook _(agent-recommended)_, one machine at a time:
 

@@ -9,8 +9,11 @@ applications (setup rewrites the launchers, and Manager activation retires the
 outgoing Manager daemon) and starts the stopped services through the incoming
 launchers. A rollback restores the launchers the applied migration recorded,
 ensures the legacy Manager daemon, retires the app-footprint one and starts the
-services. Undo after a failed switch stops what the switch started, and resume
-puts the outgoing launchers and Manager daemon back before restarting services.
+services. Undo after a failed switch stops what the switch started and puts the
+outgoing launchers and Manager daemon back while the incoming side is still
+selected, so a failure there keeps the incoming footprint whole; resume then only
+restarts services. Starting services always tries every one and reports every
+failure together, so one failing service never leaves the others stopped.
 """
 
 from __future__ import annotations
@@ -41,6 +44,19 @@ _TIMED_OUT, _UNLAUNCHABLE = 124, 127
 
 Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
 Retire = Callable[[Path], dict[str, Any]]
+
+
+class StepFailed(RuntimeError):
+    """A step that kept going past failures: every failure, and what it did do."""
+
+    def __init__(self, failures: list[str], partial: dict[str, Any]) -> None:
+        super().__init__("; ".join(failures))
+        self.failures = failures
+        self.partial = partial
+
+
+def _failure(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
 
 
 @dataclass(frozen=True)
@@ -198,6 +214,7 @@ class ReceiverSteps:
         self.stopped: list[str] = []
         self.started: list[str] = []
         self.activated = False
+        self.incoming_snapshot: Path | None = None
 
     # -- planning -------------------------------------------------------------
 
@@ -287,16 +304,23 @@ class ReceiverSteps:
             done.append(app)
         return done
 
-    def _start(self, context: Context, apps: Sequence[str]) -> list[str]:
-        done = []
+    def _attempt_start(self, context: Context, apps: Sequence[str]) -> tuple[list[str], list[str]]:
+        """Start every app, continuing past failures: ``(started, failures)``."""
+        done: list[str] = []
+        failures: list[str] = []
         order = [service.app for service in services.SERVICES]
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
-            code = self._verb(context, app, services.service(app).start)
+            try:
+                code = self._verb(context, app, services.service(app).start)
+            except Exception as error:  # noqa: BLE001 - every later service still starts
+                failures.append(f"{app} start failed: {_failure(error)}")
+                continue
             if code != 0:
-                raise RuntimeError(f"{app} start exited {code}")
+                failures.append(f"{app} start exited {code}")
+                continue
             done.append(app)
-        return done
+        return done, failures
 
     def _running(self, context: Context, roots: list[Path]) -> list[str]:
         found = processes.census(roots, **context.census_options())
@@ -375,9 +399,17 @@ class ReceiverSteps:
             self.activated = True
             result = {"launchers": services.restore(home, record, source),
                       "manager": self._hand_off(context, home / ".worktree-manager")}
-        result["started"] = self._start(context, self.stopped)
+        result["started"], failures = self._attempt_start(context, self.stopped)
         result["notes"] = self._notes(result["started"])
+        if failures:
+            raise StepFailed(failures, result)
         return result
+
+    def _manager_root(self, context: Context, *, outgoing: bool) -> Path:
+        """The Manager root of the outgoing (or incoming) side of this migration."""
+        if (context.direction == FORWARD) == outgoing:
+            return context.home / ".worktree-manager"
+        return states.suite_root(context.home) / "apps" / "worktree-manager"
 
     def _hand_off(self, context: Context, manager: Path) -> dict[str, Any]:
         """Ensure ``manager``'s daemon through its launcher, then retire the other one.
@@ -394,32 +426,73 @@ class ReceiverSteps:
         return {"ensured": str(manager), "retired": self.retire(manager)}
 
     def unswitch(self, context: Context) -> dict[str, Any]:
+        """Put the outgoing footprint back whole before the selector returns to it.
+
+        Stops the incoming services, then restores the outgoing launchers and hands
+        the Manager daemon back. Any failure raises while the incoming side is still
+        selected, so the caller keeps it rather than pairing the outgoing selector
+        with incoming launchers.
+        """
         if not self.activated:
             return {"status": "nothing-switched"}
+        home = context.home
         # Activation may itself start services, so stop every incoming one found running.
         running = set(self.started) | set(self._running(context, self._incoming_roots(context)))
-        return {"stopped": self._stop(context, sorted(running))}
+        result: dict[str, Any] = {"stopped": self._stop(context, sorted(running))}
+        folder = self._snapshot_dir(home, context.migration_id)
+        record = services.read_snapshot(folder)
+        if record is None:
+            raise RuntimeError(f"launcher snapshot is missing: {folder}")
+        # Recorded first, so keeping the incoming side can put its launchers back.
+        incoming = states.migration_dir(home, context.migration_id) / "launchers-incoming"
+        services.snapshot(home, record["commands"], incoming)
+        self.incoming_snapshot = incoming
+        result["launchers"] = services.restore(home, record, folder)
+        result["manager"] = self._hand_off(context, self._manager_root(context, outgoing=True))
+        self.activated = False
+        return result
 
     def keep(self, context: Context) -> dict[str, Any]:
-        """The incoming footprint stays selected after a failed switch: run its services."""
-        return {"started": self._start(context, self.stopped)}
+        """The incoming footprint stays selected after a failed switch: run its services.
+
+        A partial unswitch may have restored outgoing launchers or Manager first, so
+        those are put back on the incoming side before anything starts.
+        """
+        result: dict[str, Any] = {}
+        failures: list[str] = []
+        if self.incoming_snapshot is not None:
+            try:
+                record = services.read_snapshot(self.incoming_snapshot)
+                if record is None:
+                    raise RuntimeError(f"launcher snapshot is missing: {self.incoming_snapshot}")
+                result["launchers"] = services.restore(
+                    context.home, record, self.incoming_snapshot,
+                )
+            except Exception as error:  # noqa: BLE001 - nothing may start on mixed launchers
+                raise StepFailed(
+                    [_failure(error), "services not started: the incoming launchers could "
+                     "not be restored"], result,
+                ) from error
+            try:
+                result["manager"] = self._hand_off(
+                    context, self._manager_root(context, outgoing=False),
+                )
+            except Exception as error:  # noqa: BLE001 - the services still start
+                failures.append(f"manager hand-off failed: {_failure(error)}")
+        result["started"], started_failures = self._attempt_start(context, self.stopped)
+        failures += started_failures
+        if failures:
+            raise StepFailed(failures, result)
+        return result
 
     def resume(self, context: Context) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        home = context.home
+        """Restart what quiesce stopped; ``unswitch`` already restored the launchers."""
         if self.activated:
-            folder = self._snapshot_dir(home, context.migration_id)
-            record = services.read_snapshot(folder)
-            if record is None:
-                raise RuntimeError(f"launcher snapshot is missing: {folder}")
-            result["launchers"] = services.restore(home, record, folder)
-            outgoing = (
-                home / ".worktree-manager" if context.direction == FORWARD
-                else states.suite_root(home) / "apps" / "worktree-manager"
-            )
-            result["manager"] = self._hand_off(context, outgoing)
-        result["started"] = self._start(context, self.stopped)
-        return result
+            raise RuntimeError("the incoming launchers are still in place; services not started")
+        started, failures = self._attempt_start(context, self.stopped)
+        if failures:
+            raise StepFailed(failures, {"started": started})
+        return {"started": started}
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         home = context.home

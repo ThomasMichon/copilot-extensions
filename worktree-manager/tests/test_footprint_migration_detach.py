@@ -174,8 +174,10 @@ def test_runner_waits_for_its_invoker_and_records_a_crashed_migration(home: Path
     assert slept
     receipt = json.loads((detaching.runner_dir(home) / "receipt.json").read_text(encoding="utf-8"))
     assert receipt["result"]["outcome"] == "failed"
+    assert receipt["selector"] == "legacy"
     assert receipt["summary"]["advice"] == [
-        "the outgoing footprint stays selected and its services were restarted",
+        "the migration failed; the 'legacy' footprint is selected: inspect the progress log "
+        "and journal",
     ]
     report = detaching.status(home, lambda: [invoker])
     assert report["outcome"] == "failed"
@@ -196,6 +198,109 @@ def test_receipt_advice_names_the_way_back(result: dict[str, Any], advice: str) 
     assert advice in summary["advice"][0]
     if result.get("steps"):
         assert summary["started"] == ["agent-dispatch"]
+
+
+RESUMED = {"step": "resume", "result": {"started": ["agent-dispatch"]}}
+
+
+@pytest.mark.parametrize(("result", "selector", "present", "absent"), [
+    # A release failure after a completed apply: the new footprint is selected and live.
+    ({"outcome": "failed", "mode": "apply", "receipt": {"migrationId": "m"},
+      "maintenance": {"released": False, "error": "PermissionError: in use"}},
+     "new", ["maintenance was not released (PermissionError: in use)",
+             "the migration completed; the 'new' footprint is selected",
+             "migrate --rollback --detach"], ["services were restarted"]),
+    ({"outcome": "failed", "mode": "apply", "resumeError": "RuntimeError: vault start exited 5",
+      "steps": [{"step": "resume", "result": {"started": []}, "error": "vault start exited 5"}]},
+     "legacy", ["restarting its services failed: RuntimeError: vault start exited 5"],
+     ["services were restarted"]),
+    ({"outcome": "failed", "mode": "apply", "steps": [RESUMED]},
+     "legacy", ["the outgoing footprint stays selected and its services were restarted"], []),
+    ({"outcome": "failed", "mode": "rollback", "steps": [RESUMED]},
+     "new", ["the outgoing footprint stays selected and its services were restarted"], []),
+    ({"outcome": "failed", "mode": "apply"},
+     "legacy", ["the outgoing footprint stays selected; no services were stopped"],
+     ["services were restarted"]),
+    ({"outcome": "failed", "mode": "apply", "steps": [RESUMED]},
+     "new", ["the 'new' footprint is selected", "inspect the journal"],
+     ["services were restarted"]),
+    ({"outcome": "failed", "mode": "apply", "steps": [RESUMED]},
+     None, ["the selector could not be read", "inspect the journal"],
+     ["services were restarted"]),
+    ({"outcome": "failed", "resumeSkipped": "switch-committed", "steps": [
+        {"step": "keep", "result": {"started": []},
+         "error": "StepFailed: agent-vault start exited 5"}]},
+     "new", ["incoming footprint stays", "starting its services failed"], []),
+])
+def test_receipt_advice_follows_what_actually_happened(
+    result: dict[str, Any], selector: str | None, present: list[str], absent: list[str],
+) -> None:
+    advice = " | ".join(detaching.summarize(result, selector)["advice"])
+
+    for text in present:
+        assert text in advice
+    for text in absent:
+        assert text not in advice
+
+
+def test_the_runner_is_a_resident_durable_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_procutil
+    from agent_procutil import daemon_instances
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class Spawned:
+        pid = 4321
+
+    def recorder(name: str) -> Any:
+        def spawn(argv: list[str], **kwargs: Any) -> Spawned:
+            calls.append((name, kwargs))
+            return Spawned()
+        return spawn
+
+    # Neither recorder launches anything.
+    monkeypatch.setattr(agent_procutil, "spawn_daemon", recorder("spawn_daemon"))
+    monkeypatch.setattr(daemon_instances, "spawn_finite_worker", recorder("spawn_finite_worker"))
+
+    pid = detaching.spawn_runner(["python", "-c", "pass"], {}, tmp_path, tmp_path / "runner.log")
+
+    assert pid == 4321
+    assert [name for name, _kwargs in calls] == ["spawn_daemon"]
+    kwargs = calls[0][1]
+    assert kwargs["instance"].lifecycle == "resident"
+    assert kwargs["instance"].service == "worktree-manager-footprint-migrate"
+    assert kwargs["breakaway"] is True and kwargs["contained_fallback"] is False
+    assert kwargs["console_children"] is True
+
+
+def test_the_runner_admits_its_daemon_instance_before_migrating(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    events: list[str] = []
+
+    @contextmanager
+    def admit(service: str, **kwargs: Any) -> Any:
+        events.append(f"admit {service} {kwargs['purpose']}")
+        yield None
+        events.append("release")
+
+    def run(home: Path, invoker: int, migrate: Any, **kwargs: Any) -> dict[str, Any]:
+        events.append(f"run {invoker}")
+        return {"outcome": "applied"}
+
+    monkeypatch.setattr(detaching, "admit_daemon_instance", admit)
+    monkeypatch.setattr(detaching, "run", run)
+
+    result = detaching.runner_entry(home, 4242, lambda progress: {})
+
+    assert result == {"outcome": "applied"}
+    assert events == [
+        "admit worktree-manager-footprint-migrate production", "run 4242", "release",
+    ]
 
 
 def test_runner_command_runs_the_same_manager_without_pinned_roots(

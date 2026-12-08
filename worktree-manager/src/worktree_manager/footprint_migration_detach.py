@@ -21,6 +21,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from agent_procutil.daemon_instances import admit_daemon_instance
+
 from . import footprint_migration_processes as processes
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
@@ -28,6 +30,7 @@ from .footprint_migration_copy import write_json_private
 
 SCHEMA = "copilot-extensions.footprint-migration-runner"
 RECEIPT_SCHEMA = "copilot-extensions.footprint-migration-runner-receipt"
+RUNNER_SERVICE = "worktree-manager-footprint-migrate"
 INVOKER_WAIT_S = 60.0
 _TAIL = 20
 
@@ -131,14 +134,19 @@ def runner_command(arguments: Sequence[str]) -> tuple[list[str], dict[str, str]]
 
 
 def spawn_runner(command: list[str], env: dict[str, str], cwd: Path, log: Path) -> int:
-    from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_finite_worker
+    """Launch the runner as a resident durable daemon that outlives its invoker.
 
-    process = spawn_finite_worker(
+    Its purpose is to keep running after the operator ends the invoking session,
+    so it takes the durable launch (WMI on Windows, ``setsid`` on POSIX) rather
+    than a finite worker that a caller's tree kill or outer Job would end.
+    """
+    from agent_procutil import spawn_daemon
+    from agent_procutil.daemon_instances import DaemonInstanceSpec
+
+    process = spawn_daemon(
         command, cwd=cwd, log_path=log, env=env, console_children=True,
-        instance=DaemonInstanceSpec(
-            "worktree-manager-footprint-migrate", cwd, Path(__file__).resolve(),
-            lifecycle="finite-worker",
-        ),
+        breakaway=True, contained_fallback=False, display="footprint migrate runner",
+        instance=DaemonInstanceSpec(RUNNER_SERVICE, cwd, Path(__file__).resolve()),
     )
     return int(process.pid)
 
@@ -214,8 +222,58 @@ def _step_results(result: dict[str, Any], name: str) -> list[dict[str, Any]]:
     ]
 
 
-def summarize(result: dict[str, Any]) -> dict[str, Any]:
-    """What was stopped and started, the operator steps left, and how to go back."""
+def _step_error(result: dict[str, Any], name: str) -> str | None:
+    for step in result.get("steps", ()):
+        if step.get("step") == name and step.get("error"):
+            return str(step["error"])
+    return None
+
+
+_ROLLBACK = "worktree-manager footprint migrate --rollback --detach"
+_APPLY = "worktree-manager footprint migrate --apply --detach"
+
+
+def _failed_advice(result: dict[str, Any], selector: str | None) -> str:
+    """Advice for a failed run, from what the result and the selector actually show."""
+    named = "the selector could not be read" if selector is None else (
+        f"the '{selector}' footprint is selected"
+    )
+    if "receipt" in result:
+        # The migration finished; only something after it, such as the release, failed.
+        back = _ROLLBACK if result.get("mode") == "apply" else _APPLY
+        return f"the migration completed; {named}: to go back, run '{back}'"
+    if result.get("resumeSkipped") or _step_results(result, "keep"):
+        kept = _step_error(result, "keep")
+        failure = f"; starting its services failed: {kept}" if kept else ""
+        return (
+            f"the incoming footprint stays selected{failure}: inspect the journal, then run "
+            f"'{_ROLLBACK}' or the apply again"
+        )
+    mode = result.get("mode")
+    if mode not in ("apply", "rollback"):
+        return f"the migration failed; {named}: inspect the progress log and journal"
+    outgoing = "legacy" if mode == "apply" else "new"
+    if selector != outgoing:
+        return f"the migration failed and {named}, not the outgoing one: inspect the journal"
+    if result.get("resumeError"):
+        return (
+            "the outgoing footprint stays selected but restarting its services failed: "
+            f"{result['resumeError']}"
+        )
+    resumed = any(
+        step.get("step") == "resume" and "error" not in step for step in result.get("steps", ())
+    )
+    if resumed:
+        return "the outgoing footprint stays selected and its services were restarted"
+    return "the outgoing footprint stays selected; no services were stopped"
+
+
+def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, Any]:
+    """What was stopped and started, the operator steps left, and how to go back.
+
+    ``selector`` is the install-footprint selector read after the migration; the
+    advice for a failed run follows it and the recorded steps, never an assumption.
+    """
     stopped = [app for entry in _step_results(result, "quiesce") for app in entry.get("stopped", ())]
     started = [
         app for name in ("switch", "keep", "resume") for entry in _step_results(result, name)
@@ -230,26 +288,36 @@ def summarize(result: dict[str, Any]) -> dict[str, Any]:
         for holder in entry.get("waitingFor", ())
     ]
     outcome = result.get("outcome")
-    rollback = "worktree-manager footprint migrate --rollback --detach"
+    advice: list[str] = []
+    maintenance = result.get("maintenance")
+    if isinstance(maintenance, dict) and maintenance.get("released") is False:
+        advice.append(
+            f"maintenance was not released ({maintenance.get('error')}); "
+            "~/.copilot-extensions/maintenance.json still holds agent work"
+        )
     if outcome == "applied":
-        advice = [f"to return to the legacy footprint: {rollback}"]
+        advice.append(f"to return to the legacy footprint: {_ROLLBACK}")
     elif outcome == "rolled-back":
-        advice = ["to migrate again: worktree-manager footprint migrate --apply --detach"]
+        advice.append(f"to migrate again: {_APPLY}")
     elif outcome == "stopped-before-copy":
-        advice = ["nothing was copied or switched: end the listed holders, then retry"]
+        advice.append("nothing was copied or switched: end the listed holders, then retry")
     elif outcome == "refused":
-        advice = ["nothing changed: resolve the refusals, then retry"]
-    elif result.get("resumeSkipped") or _step_results(result, "keep"):
-        advice = [
-            "the incoming footprint stays selected: inspect the journal, then run "
-            f"'{rollback}' or the apply again"
-        ]
+        advice.append("nothing changed: resolve the refusals, then retry")
     else:
-        advice = ["the outgoing footprint stays selected and its services were restarted"]
+        advice.append(_failed_advice(result, selector))
     return {
         "stopped": stopped, "started": started, "operatorSteps": waiting,
         "notes": notes, "advice": advice,
     }
+
+
+def _selector(home: Path) -> str | None:
+    from .application_footprints import install_footprint
+
+    try:
+        return install_footprint(home)
+    except (OSError, ValueError):
+        return None
 
 
 def run(
@@ -277,14 +345,26 @@ def run(
     except Exception as error:  # noqa: BLE001 - the receipt must still be written
         result = {"action": "footprint-migrate", "outcome": "failed",
                   "error": f"{type(error).__name__}: {error}"}
+    selector = _selector(home)
     receipt = {
         "schema": RECEIPT_SCHEMA, "version": 1, "finishedAt": states.utc_now(),
-        "summary": summarize(result), "result": result,
+        "selector": selector, "summary": summarize(result, selector), "result": result,
     }
     write_json_private(runner_dir(home) / "receipt.json", receipt)
     _update(home, status="finished", outcome=result.get("outcome"), finishedAt=receipt["finishedAt"])
     progress(f"finished: {result.get('outcome')}")
     return result
+
+
+def runner_entry(
+    home: Path, invoker: int, migrate: Callable[[Progress], dict[str, Any]],
+) -> dict[str, Any]:
+    """The detached runner process: admit its daemon instance, then run."""
+    with admit_daemon_instance(
+        "worktree-manager-footprint-migrate", source=Path(__file__).resolve(),
+        runtime_root=runner_dir(home), purpose="production",
+    ):
+        return run(home, invoker, migrate)
 
 
 def status(

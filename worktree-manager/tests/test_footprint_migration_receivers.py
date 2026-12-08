@@ -10,7 +10,8 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from _footprint_migration_fixtures import (
@@ -302,6 +303,132 @@ def test_a_failed_stop_restarts_what_quiesce_stopped_and_copies_nothing(home: Pa
     assert world.side("agent-dispatch") == "legacy"
     assert migration.read_selector(home) == "legacy"
     assert not (home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml").exists()
+
+
+def test_resume_starts_every_stopped_service_when_one_start_fails(home: Path) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    world.failures[("agent-vault", "stop")] = 3
+    world.failures[("agent-vault", "start")] = 5
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert "agent-vault start exited 5" in result["resumeError"]
+    # The vault's failure does not leave the services after it stopped.
+    assert world.side("agent-dispatch") == "legacy"
+    resumed = next(step for step in result["steps"] if step["step"] == "resume")
+    assert resumed["result"]["started"] == ["agent-dispatch"]
+    assert "agent-vault start exited 5" in resumed["error"]
+
+
+def test_keep_starts_every_stopped_service_when_one_start_fails(home: Path) -> None:
+    install_launcher(home, "agent-vault", "new agent-vault\n")
+    install_launcher(home, "agent-dispatch", "new agent-dispatch\n")
+    world = World(home)
+    world.failures[("agent-vault", "start")] = 5
+    steps = world.steps(FakeFootprints(home, {}))
+    steps.stopped = ["agent-vault", "agent-dispatch"]
+    context = cast("migration.Context", SimpleNamespace(
+        home=home, migration_id="m1", direction=migration.FORWARD, manager_daemons=[],
+    ))
+
+    with pytest.raises(RuntimeError, match="agent-vault start exited 5") as raised:
+        steps.keep(context)
+
+    assert world.side("agent-dispatch") == "new"
+    assert getattr(raised.value, "partial", None) == {"started": ["agent-dispatch"]}
+
+
+def test_a_failed_launcher_restore_keeps_the_incoming_footprint_whole(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.start("worktree-manager", "legacy")
+    footprints = FakeFootprints(
+        home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
+        unactivated=("worktree-manager",),
+    )
+    restore = services.restore
+    incoming: dict[str, Any] = {}
+
+    def locked_restore(
+        target: Path, record: dict[str, Any], directory: Path,
+    ) -> dict[str, Any]:
+        if incoming:
+            return restore(target, record, directory)
+        # Windows refuses to replace a launcher in use after the first was deleted.
+        incoming.update(tree(services.bin_dir(home)))
+        (services.bin_dir(home) / launcher_name("agent-dispatch")).unlink()
+        raise PermissionError(13, "launcher in use")
+
+    monkeypatch.setattr(services, "restore", locked_restore)
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert "resumeError" not in result
+    assert result["resumeSkipped"] == "switch-committed"
+    recorded = journal(result)
+    assert recorded["state"] == "switched"
+    assert "launcher in use" in recorded["compensationError"]
+    # The selector, the launchers and the services all stay on the incoming side.
+    assert selector(home) == "new\n"
+    assert tree(services.bin_dir(home)) == incoming
+    assert world.side("agent-dispatch") == "new"
+    assert world.retired[-1] == home / ".copilot-extensions" / "apps" / "worktree-manager"
+    kept = next(step["result"] for step in result["steps"] if step["step"] == "keep")
+    assert kept["started"] == ["agent-dispatch"]
+
+
+def test_a_failed_selector_revert_puts_the_incoming_launchers_back(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    footprints = FakeFootprints(
+        home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
+        unactivated=("worktree-manager",),
+    )
+    write_selector = migration.write_selector
+    incoming: dict[str, Any] = {}
+
+    def failing_revert(target: Path, value: str) -> None:
+        if value == "legacy":
+            raise OSError(28, "no space left")
+        write_selector(target, value)
+
+    restore = services.restore
+
+    def recording_restore(target: Path, record: dict[str, Any], directory: Path) -> Any:
+        if not incoming:
+            incoming.update(tree(services.bin_dir(home)))
+        return restore(target, record, directory)
+
+    monkeypatch.setattr(migration, "write_selector", failing_revert)
+    monkeypatch.setattr(services, "restore", recording_restore)
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert result["resumeSkipped"] == "switch-committed"
+    recorded = journal(result)
+    assert recorded["state"] == "switched" and "no space left" in recorded["selectorError"]
+    assert selector(home) == "new\n"
+    assert tree(services.bin_dir(home)) == incoming
+    assert world.side("agent-dispatch") == "new"
 
 
 def test_a_failed_activation_restores_launchers_and_the_outgoing_manager(home: Path) -> None:

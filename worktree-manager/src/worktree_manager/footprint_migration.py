@@ -111,7 +111,11 @@ class Steps(Protocol):
         """Step 7, after the selector is written: setup, launchers, Manager retirement."""
 
     def unswitch(self, context: Context) -> dict[str, Any]:
-        """Undo a partial or failed switch so the outgoing footprint can resume; raise if not."""
+        """Undo a partial or failed switch while the incoming side is still selected.
+
+        Stops the incoming services and restores the outgoing launchers and Manager
+        daemon; raise if the outgoing footprint cannot be made whole.
+        """
 
     def keep(self, context: Context) -> dict[str, Any]:
         """Run the incoming services when a failed switch leaves the incoming side selected."""
@@ -303,6 +307,11 @@ def _run(context: Context, name: str, action: Callable[[], Any]) -> Any:
     try:
         result = action()
     except Exception as error:
+        partial = getattr(error, "partial", None)
+        if isinstance(partial, dict):
+            # The step kept going past failures: keep what it did do.
+            context.steps.append({"step": name, "result": partial,
+                                  "error": f"{type(error).__name__}: {error}"})
         context.emit(f"{name}: failed: {type(error).__name__}: {error}")
         raise
     context.record(name, result)
@@ -471,7 +480,15 @@ def _switch_and_verify(
                 f"footprint stays selected: {len(written)} files"
             ) from error
         # The copy left the outgoing side intact, so it stays authoritative.
-        write_selector(home, previous)
+        try:
+            write_selector(home, previous)
+        except Exception as revert:
+            # unswitch already restored the outgoing launchers: put the incoming ones back.
+            journal.update(state="switched", error=f"{type(error).__name__}: {error}",
+                           selectorError=f"{type(revert).__name__}: {revert}")
+            _keep(context, steps, journal)
+            states.write_journal(home, journal)
+            raise
         context.switch_committed = False
         journal.update(state="failed", error=f"{type(error).__name__}: {error}")
         states.write_journal(home, journal)
@@ -644,7 +661,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.detach:
                 result = _detach(home, args, steps, options)
             elif args.runner_of is not None:
-                result = detaching.run(
+                result = detaching.runner_entry(
                     home, args.runner_of,
                     lambda progress: migrate(home, steps, progress=progress, **options),
                 )

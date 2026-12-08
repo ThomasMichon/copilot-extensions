@@ -296,18 +296,26 @@ The steps around the copy run through the Manager's own entry points:
   starts the services. Lifecycle verbs and setup run without the roots the
   hosting session pinned. Their output goes to the journal's `services.log`.
 - A failure before the switch commits restarts what quiesce stopped through
-  the outgoing launchers. A failed activation first restores the launchers
-  and the outgoing Manager daemon.
+  the outgoing launchers. A failed activation first stops the incoming
+  services and restores the outgoing launchers and Manager daemon while the
+  incoming footprint is still selected; only then does the selector switch
+  back. If that restore or the switch back fails, the incoming footprint stays
+  selected with its own launchers and its services are started again. Each
+  start is attempted for every service, and the failures are reported
+  together rather than stopping at the first.
 
 Because quiesce and the drain end processes the invoking session depends on,
 run `--apply` and `--rollback` with `--detach`: the plan's checks run in the
-invoking process, then a durable detached runner (the Windows WMI launch,
-`setsid` on POSIX) waits for the invoker to exit and migrates. The runner
+invoking process, then a durable detached runner (a resident `spawn_daemon`
+launch: the Windows WMI launch, `setsid` on POSIX, outside the invoker's Job)
+waits for the invoker to exit and migrates. The runner
 writes `progress.log`, `state.json` and a `receipt.json` under
-`~/.copilot-extensions/footprint-migration/runner/`. The receipt names what
-was stopped and started, the operator steps the drain waited for, and how to
-go back. `--status` reads them (read-only). A second `--detach` refuses while a
-runner is active.
+`~/.copilot-extensions/footprint-migration/runner/`. The receipt records the
+selector read after the run and names what was stopped and started, the
+operator steps the drain waited for, and how to go back; its advice follows
+the recorded steps and selector, including a maintenance record that could not
+be released. `--status` reads them (read-only). A second `--detach` refuses
+while a runner is active.
 
 The procedure (plan, detached apply, verify, rollback drill, re-apply, soak,
 then the fleet one machine at a time) and the remaining gaps are in the
