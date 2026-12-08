@@ -206,7 +206,8 @@ async def _kill_resolver(
     if sys.platform == "win32":
         if job is not None:
             job.close()  # kill-on-close: ends every process in the Job
-        if proc.returncode is None:
+        elif proc.returncode is None:
+            # Never contained (e.g. a test double); best effort by PID.
             await terminate_windows_tree(proc, grace=0.0)
     else:
         from .local_cache_refresh import _kill_tree as _kill_group
@@ -272,7 +273,12 @@ async def _resolve_worktree(
             # whole resolver tree (git included), not just the direct child.
             start_new_session=sys.platform != "win32",
         )
-        job = resolver_job.contain(p)
+        try:
+            job = resolver_job.contain(p)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(asyncio.wait_for(p.wait(), 5))
+            raise
         birth = _resolver_birth(p)
         from .startup_progress import current, preparation_output
         try:

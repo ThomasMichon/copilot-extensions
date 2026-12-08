@@ -2,7 +2,8 @@
 
 The resolver is spawned suspended, put in a kill-on-close Job, then resumed,
 so every descendant (wrapper shells, Python, git) is in the Job from the
-start. Cancelling a resolve closes the Job, which kills the whole tree even
+start (a resolver that can't be contained is not run). Cancelling a
+resolve closes the Job, which kills the whole tree even
 after the direct child (or an intermediate wrapper) has already exited. A
 resolve that finishes normally releases the Job without killing anything,
 so descendants it meant to leave running are not affected.
@@ -34,8 +35,10 @@ def suspended_flag() -> int:
 def contain(proc: Any) -> Any | None:
     """Assign a suspended resolver to a kill-on-close Job, then resume it.
 
-    Returns the Job handle, or None off Windows or when assignment failed
-    (the child is still resumed; cleanup then falls back to a tree kill).
+    Returns the Job handle (None off Windows). Containment is mandatory: if
+    the Job can't be assigned, the never-resumed child is killed and this
+    raises, because an uncontained resolver's descendants could not be
+    cleaned up after cancellation. The caller must reap the child.
     """
     pid = getattr(proc, "pid", None)
     if sys.platform != "win32" or type(pid) is not int:
@@ -43,11 +46,16 @@ def contain(proc: Any) -> Any | None:
     import agent_procutil
 
     job = agent_procutil._assign_suspended_to_kill_on_close_job(pid)
+    if job is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        raise RuntimeError(
+            f"Windows Job containment unavailable for worktree resolver pid={pid}"
+        )
     if not agent_procutil._resume_suspended_process(pid):
         with contextlib.suppress(ProcessLookupError, OSError):
             proc.kill()
-        if job is not None:
-            job.close()
+        job.close()
         raise RuntimeError(f"failed to resume worktree resolver pid={pid}")
     return job
 

@@ -1538,6 +1538,35 @@ class TestLocalResolveBridgeFallback:
         resolver.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job containment")
+    async def test_resolver_is_not_run_without_job_containment(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        import agent_procutil
+
+        marker = tmp_path / "ran"
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).touch()"],
+        )
+        monkeypatch.setattr(agent_procutil, "_assign_suspended_to_kill_on_close_job", lambda pid: None)
+        spawned: list[Any] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def capture(*argv: Any, **kw: Any) -> Any:
+            proc = await real_exec(*argv, **kw)
+            spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", capture)
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        with pytest.raises(RuntimeError, match="containment unavailable"):
+            await _resolve_worktree(target, dict(os.environ))
+        assert spawned[0].returncode is not None
+        await asyncio.sleep(0.5)
+        assert not marker.exists()
+
+    @pytest.mark.asyncio
     async def test_finished_resolve_leaves_its_descendants_running(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     ) -> None:

@@ -34,6 +34,7 @@ tracked separately.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -429,8 +430,9 @@ def _health_state(port: int | None = None, timeout: float = 1.0) -> str:
     """Probe ``/health``: ``"up"``, ``"busy"`` or ``"down"``.
 
     ``"busy"`` means something accepted the connection but did not answer
-    healthy in time (slow or still starting). Only ``"down"`` (nothing
-    listening) is evidence that the daemon is gone.
+    healthy (slow, still starting, or dropped the connection). Only
+    ``"down"`` (connection refused: nothing listening) is evidence that the
+    daemon is gone.
     """
     if port is None:
         port = discovered_port()
@@ -442,11 +444,16 @@ def _health_state(port: int | None = None, timeout: float = 1.0) -> str:
     except urllib.error.HTTPError:
         return "busy"
     except urllib.error.URLError as exc:
+        # Connect-phase failures arrive wrapped. Only a refused connection
+        # proves nothing is listening; a timeout or reset means a listener.
         reason = exc.reason
-        if isinstance(reason, (TimeoutError, socket.timeout)):
+        if isinstance(reason, ConnectionRefusedError):
+            return "down"
+        if isinstance(reason, (TimeoutError, socket.timeout, ConnectionError)):
             return "busy"
         return "down"
-    except (TimeoutError, socket.timeout):
+    except (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException):
+        # Accepted, then timed out, reset or closed before a status line.
         return "busy"
     except OSError:
         return "down"

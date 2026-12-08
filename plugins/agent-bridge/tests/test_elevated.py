@@ -525,3 +525,26 @@ def test_seed_config_disables_credential_relay(monkeypatch: pytest.MonkeyPatch, 
     data = _yaml.safe_load((ed / "config.yaml").read_text())
     assert data["enable_credential_relay"] is False
     assert data["port"] == elevated.ELEVATED_PORT
+
+
+def test_health_state_reports_busy_when_listener_drops_the_connection() -> None:
+    # Accepted then closed before a status line: a live listener, not "down".
+    import threading
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _accept_and_drop() -> None:
+        conn, _ = srv.accept()
+        conn.recv(1024)
+        conn.close()
+
+    worker = threading.Thread(target=_accept_and_drop, daemon=True)
+    worker.start()
+    try:
+        assert elevated._health_state(port, timeout=elevated._HEALTH_TIMEOUT) == "busy"
+    finally:
+        worker.join(5)
+        srv.close()
