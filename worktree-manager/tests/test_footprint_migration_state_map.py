@@ -618,3 +618,48 @@ def test_rollback_after_a_same_second_retry_uses_the_apply_that_succeeded(
     assert result["outcome"] == "rolled-back", result
     assert journal(result)["revertsMigrationId"] == retried["migrationId"]
     assert config.read_text(encoding="utf-8") == "mode: queue\n"
+
+
+def test_copy_makes_the_file_and_every_directory_it_created_durable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = write(tmp_path / "legacy" / "state" / "tasks.json", "{}\n")
+    target_root = tmp_path / "home" / "apps" / "agent-dispatch"
+    target = target_root / "state" / "tasks.json"
+    synced: list[Path] = []
+    monkeypatch.setattr(copying, "_sync_directory", synced.append)
+
+    copying.copy_file(
+        source, target, source_root=source.parent.parent, target_root=target_root,
+        aside=tmp_path / "aside",
+    )
+
+    # The file's own entry, and the entry of each directory created on the way to it.
+    assert set(synced) == {
+        target.parent, target_root, target_root.parent, tmp_path / "home", tmp_path,
+    }
+
+
+def test_copied_state_is_durable_before_the_selector_switches(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    synced: list[Path] = []
+    monkeypatch.setattr(copying, "_sync_directory", synced.append)
+    at_switch: list[set[Path]] = []
+    real = migration.write_selector
+
+    def recording(target_home: Path, value: str) -> None:
+        at_switch.append(set(synced))
+        real(target_home, value)
+
+    monkeypatch.setattr(migration, "write_selector", recording)
+
+    result = run(migration.apply, home, FakeSteps(home))
+
+    assert result["outcome"] == "applied", result
+    targets = [Path(entry["target"]) for entry in journal(result)["entries"]]
+    assert targets
+    durable = at_switch[0]
+    assert {target.parent for target in targets} <= durable
+    assert _apps(home).parent in durable

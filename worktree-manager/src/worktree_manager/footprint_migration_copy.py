@@ -6,6 +6,8 @@ directions. A destination path that passes through a symlink or junction is
 refused, never followed. SQLite files are copied through the online backup API,
 and a destination's leftover ``-wal``/``-shm``/``-journal`` is moved aside
 before the copy replaces it, so stale frames never replay over the new file.
+On POSIX, a copy returns only after its file, its name and every directory created
+for it are flushed to disk, so a later selector switch never outruns the state.
 """
 
 from __future__ import annotations
@@ -88,8 +90,25 @@ def _sync_directory(directory: Path) -> None:
             os.close(descriptor)
 
 
+def _create_directories(directory: Path) -> list[Path]:
+    """Create ``directory`` and any missing parents; return those it created."""
+    missing: list[Path] = []
+    current = directory
+    while not current.exists() and current.parent != current:
+        missing.append(current)
+        current = current.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    return missing
+
+
+def _sync_new_entries(created: list[Path]) -> None:
+    """Make each newly created directory's own entry durable in its parent."""
+    for parent in dict.fromkeys(directory.parent for directory in created):
+        _sync_directory(parent)
+
+
 def _write_staged(path: Path, data: bytes) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _sync_new_entries(_create_directories(path.parent))
     staged = path.with_name(f".{path.name}.tmp-{secrets.token_hex(8)}")
     with os.fdopen(_private(staged), "wb") as stream:
         stream.write(data)
@@ -142,9 +161,10 @@ def create_private_exclusive(path: Path, data: bytes) -> bool:
 
 def private_directory(directory: Path) -> None:
     """Create ``directory`` (and missing parents) and make it owner-only."""
-    directory.mkdir(parents=True, exist_ok=True)
+    created = _create_directories(directory)
     if _POSIX:
         os.chmod(directory, 0o700)
+    _sync_new_entries(created)
 
 
 def move_aside(path: Path, destination: Path) -> dict[str, Any]:
@@ -152,6 +172,8 @@ def move_aside(path: Path, destination: Path) -> dict[str, Any]:
     record = {"path": str(path), "movedTo": str(destination), "sha256": sha256(path)}
     private_directory(destination.parent)
     shutil.move(str(path), str(destination))
+    _sync_directory(destination.parent)
+    _sync_directory(path.parent)
     return record
 
 
@@ -162,13 +184,14 @@ def _source_mode(source_dir: Path) -> int:
         return 0o700
 
 
-def _make_directories(source_root: Path, target_root: Path, target: Path) -> None:
+def _make_directories(source_root: Path, target_root: Path, target: Path) -> list[Path]:
     """Create ``target`` below ``target_root``, mirroring the source directory modes.
 
     An existing destination directory is never left more open to group or other
     users than its source directory, so a private legacy root stays private.
+    Returns every directory created, so their entries can be made durable.
     """
-    target_root.parent.mkdir(parents=True, exist_ok=True)
+    created = _create_directories(target_root.parent)
     rel = [part for part in Path(os.path.relpath(target, target_root)).parts if part != os.curdir]
     pairs = [(source_root, target_root)]
     for part in rel:
@@ -176,6 +199,7 @@ def _make_directories(source_root: Path, target_root: Path, target: Path) -> Non
     for source_dir, target_dir in pairs:
         if not target_dir.exists():
             target_dir.mkdir()
+            created.append(target_dir)
             if _POSIX:
                 os.chmod(target_dir, _source_mode(source_dir))
         elif _POSIX:
@@ -183,6 +207,7 @@ def _make_directories(source_root: Path, target_root: Path, target: Path) -> Non
             narrowed = current & (_source_mode(source_dir) | 0o700)
             if narrowed != current:
                 os.chmod(target_dir, narrowed)
+    return created
 
 
 def copy_file(
@@ -199,7 +224,7 @@ def copy_file(
         raise RuntimeError(f"destination passes through a symlink or junction: {link}")
     kind = kind_of(source)
     before = sha256(source)
-    _make_directories(source_root, target_root, target.parent)
+    created = _make_directories(source_root, target_root, target.parent)
     staged = target.with_name(f".{target.name}.{secrets.token_hex(8)}.migrating")
     descriptor = _private(staged)
     owned = True
@@ -217,6 +242,8 @@ def copy_file(
                     writer.close()
             finally:
                 reader.close()
+            with staged.open("r+b") as written:
+                os.fsync(written.fileno())
         else:
             output = os.fdopen(descriptor, "wb")
             owned = False
@@ -248,6 +275,10 @@ def copy_file(
         if owned:
             os.close(descriptor)
         staged.unlink(missing_ok=True)
+    # The copy only counts once its name and every directory created for it survive
+    # a power loss; the selector switch that follows relies on that.
+    _sync_directory(target.parent)
+    _sync_new_entries(created)
     result = {"kind": kind, "sha256Before": before, "sha256After": after}
     return {**result, "displaced": displaced} if displaced else result
 
