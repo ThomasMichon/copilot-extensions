@@ -329,6 +329,7 @@ class VectorTable:
         *,
         limit: int = 10,
         chunk_ids: list[str] | None = None,
+        strict: bool = False,
     ) -> list[VectorHit]:
         """Cosine-similarity search. Returns (chunk_id, score) hits.
 
@@ -354,6 +355,8 @@ class VectorTable:
         try:
             results = query.to_list()
         except Exception:
+            if strict:
+                raise
             return []
 
         return [

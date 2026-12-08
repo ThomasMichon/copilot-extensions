@@ -429,13 +429,17 @@ class MultiModelStore(_ItemRepresentationMixin):
         camera: list[str] | None = None,
         voice: list[str] | None = None,
         deduplicate: bool = False,
+        strict_vector: bool = False,
     ) -> list[SearchResult]:
         """Pure vector search using one model, hydrated from content store."""
         vt = self.get_vector_table(model_id)
         candidate_limit = max(limit * 3, 30)
         if source or repo or labels or camera or voice:
             candidate_limit *= _FILTER_CANDIDATE_BOOST
-        hits = vt.search(vector, limit=candidate_limit)
+        if strict_vector:
+            hits = vt.search(vector, limit=candidate_limit, strict=True)
+        else:
+            hits = vt.search(vector, limit=candidate_limit)
 
         if not hits:
             return []
@@ -639,6 +643,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         vector_weight: float = _DEFAULT_VECTOR_WEIGHT,
         fts_weight: float = _DEFAULT_FTS_WEIGHT,
         fts_hits: list[tuple[str, float]] | None = None,
+        strict_vector: bool = False,
     ) -> list[SearchResult]:
         """Cross-model search: fan out to all models, fuse with RRF.
 
@@ -660,7 +665,10 @@ class MultiModelStore(_ItemRepresentationMixin):
         # Vector search per model
         for model_id, vector in vectors_by_model.items():
             vt = self.get_vector_table(model_id)
-            hits = vt.search(vector, limit=candidate_limit)
+            if strict_vector:
+                hits = vt.search(vector, limit=candidate_limit, strict=True)
+            else:
+                hits = vt.search(vector, limit=candidate_limit)
             results = self._hydrate_hits(hits)
             # Post-filter by metadata if requested
             results = _apply_filters(

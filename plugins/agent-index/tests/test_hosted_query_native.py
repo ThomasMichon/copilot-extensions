@@ -277,3 +277,44 @@ def test_strict_vector_deduplicates_before_the_final_limit(
     result = engine.search_detailed("fixture", mode="vector", limit=2)
     assert len(result.hits) == 2
     assert distinct.chunk_id in {hit.chunk_id for hit in result.hits}
+
+
+@pytest.mark.parametrize("model_count", [1, 2])
+@pytest.mark.parametrize("mode", ["vector", "hybrid"])
+def test_detailed_search_propagates_native_vector_read_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_count: int, mode: str,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    models = ("first", "second")[:model_count]
+    for model in models:
+        store.register_model(ModelProfile(model, "fixture", table_name=f"vectors_{model}", dim=2))
+        store.upsert(model, [_chunk(model)], np.array([[1.0, 0.0]], dtype=np.float32))
+    vector = np.array([1.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr(EngineClient, "embed_query", lambda self, query: vector)
+
+    class BrokenQuery:
+        def metric(self, metric: str) -> BrokenQuery:
+            return self
+
+        def limit(self, limit: int) -> BrokenQuery:
+            return self
+
+        def to_list(self) -> list[dict[str, Any]]:
+            raise RuntimeError("vector backend failed")
+
+    class BrokenTable:
+        def search(self, value: list[float]) -> BrokenQuery:
+            return BrokenQuery()
+
+    monkeypatch.setattr(
+        store.get_vector_table("first"), "_get_or_create_table", lambda: BrokenTable()
+    )
+    assert store.search("first", vector) == []
+    engine = SearchEngine(
+        {model: EngineClient(base_url="http://fixture.invalid", model_id=model)
+         for model in models},
+        store,
+    )
+    with pytest.raises(RuntimeError, match="vector backend failed"):
+        engine.search_detailed("fixture", mode=mode)
