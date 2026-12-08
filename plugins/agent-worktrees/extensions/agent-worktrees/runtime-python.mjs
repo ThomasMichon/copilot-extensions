@@ -30,6 +30,8 @@ function runtimeRoot(environment, platform) {
   for (let ancestor = pointer; ancestor !== dirname(ancestor); ancestor = dirname(ancestor)) {
     if (linked(ancestor)) return null;
   }
+  try { if (!lstatSync(pointer).isFile()) return null; }
+  catch { return null; }
   return root;
 }
 

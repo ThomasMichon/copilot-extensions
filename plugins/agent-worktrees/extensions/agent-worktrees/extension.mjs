@@ -233,8 +233,13 @@ function maybeNudgeDisposition(longTurn = false) {
 const scriptsRoot = fileURLToPath(new URL("../../scripts/", import.meta.url));
 // Resident selection resolves the owning installation's slot interpreter when no
 // explicit interpreter is given, so the launch-time selection is version-free.
-const residentPython = process.env.AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION === "resident"
-  ? resolveResidentPython() : process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON;
+// Resolution reads the installation, so it waits for the first hook or event after
+// joinSession(); admission, policy and elevation probing share its one result.
+let residentPythonResolution;
+const residentPython = () => (residentPythonResolution ??= {
+  value: process.env.AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION === "resident"
+    ? resolveResidentPython() : process.env.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON,
+}).value;
 const admitSession = createManagedSessionAdmission({ scriptsRoot, python: residentPython });
 const sessionInput = () => ({
   sessionId: state.sessionId,
@@ -245,7 +250,7 @@ const residentPreHooks = selectResidentPreToolHooks({
   createHook: () => createResidentPreToolHook({
     scriptsRoot, admit: admitSession, python: residentPython,
     invokePolicy: payload => {
-      pythonPolicy ??= createPythonPolicy({ scriptsRoot, python: residentPython });
+      pythonPolicy ??= createPythonPolicy({ scriptsRoot, python: residentPython() });
       return pythonPolicy(payload);
     },
   }),

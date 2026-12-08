@@ -140,7 +140,9 @@ console.log(JSON.stringify(resolveResidentPython({ environment: JSON.parse(envir
         **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    return json.loads(result.stdout)
+    resolved: object = json.loads(result.stdout)
+    assert resolved is None or isinstance(resolved, str)
+    return resolved
 
 
 def _home(tmp_path: Path) -> tuple[Path, dict[str, str]]:
@@ -186,6 +188,12 @@ def test_resident_python_uses_the_context_pointer_runtime(tmp_path: Path) -> Non
     (root / "install.json").write_text("{}", encoding="utf-8")
     pointer = str(root / "install.json")
     assert _resolve({**environment, "COPILOT_EXTENSIONS_CONTEXT": pointer}) == str(python)
+    (root / "install.json").unlink()
+    assert _resolve({**environment, "COPILOT_EXTENSIONS_CONTEXT": pointer}) is None, \
+        "a missing pointer is not an installation"
+    (root / "install.json").mkdir()
+    assert _resolve({**environment, "COPILOT_EXTENSIONS_CONTEXT": pointer}) is None, \
+        "a directory pointer is not an installation"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs privilege on Windows")
@@ -202,7 +210,7 @@ def test_resident_python_refuses_a_linked_environment(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the fixture interpreter is a POSIX shell script")
-def test_resident_mode_admits_through_the_resolved_slot_interpreter(tmp_path: Path) -> None:
+def test_resident_mode_resolves_the_slot_interpreter_after_join(tmp_path: Path) -> None:
     node = shutil.which("node")
     assert node, "resident selection requires Node"
     extension, sdk = _extension_fixture(tmp_path, True)
@@ -211,7 +219,18 @@ def test_resident_mode_admits_through_the_resolved_slot_interpreter(tmp_path: Pa
     marker = tmp_path / "resolved-interpreter-ran"
     python.write_text(f"#!/bin/sh\n: > '{marker}'\necho '{{\"admitted\": false, \"inputs\": {{}}}}'\n",
                       encoding="utf-8")
-    (root / "current-version").write_text("1.0.0", encoding="utf-8")
+    # The selector appears only during joinSession(), so an interpreter resolved
+    # before the readiness handshake would miss the slot.
+    (sdk / "mock.mjs").write_text(f"""
+import {{ writeFileSync }} from "node:fs";
+export const calls = [];
+export const approveAll = () => {{}};
+export async function joinSession(options) {{
+  writeFileSync({json.dumps(str(root / "current-version"))}, "1.0.0");
+  calls.push(options);
+  return {{ sessionId: "fixture-session", on: () => {{}} }};
+}}
+""", encoding="utf-8")
     script = r"""
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
@@ -232,7 +251,7 @@ assert.deepEqual(await hooks.onPreToolUse({
         **no_window_kwargs(), env=env, cwd=tmp_path,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert marker.exists(), "admission must use the owning installation's slot interpreter"
+    assert marker.exists(), "admission must resolve the owning slot interpreter after joinSession()"
 
 
 @pytest.mark.parametrize("mode", MODES)
