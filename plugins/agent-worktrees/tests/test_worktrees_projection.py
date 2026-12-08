@@ -548,3 +548,54 @@ def test_maintain_storage_reclaims_freelist_atomically_and_stops_on_supersession
     assert legacy.maintain_storage(authority_check=lambda: True) is False
     with sqlite3.connect(legacy_path) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+
+def test_differential_index_persist_matches_full_rebuild_across_add_move_and_remove(
+    tmp_path: Path,
+) -> None:
+    diff_path = tmp_path / "diff.sqlite3"
+    full_path = tmp_path / "full.sqlite3"
+    diff_store = projection.WorktreesProjection(diff_path, wire_platform="windows")
+    diff_store.activate()
+
+    base_rows = [
+        _row(id=f"wt-shared-suffix-{i:02d}", codename=f"code-{i:02d}", status="active",
+             platform="windows", checkout_present=True)
+        for i in range(6)
+    ]
+    diff_store.publish("project", base_rows, observed_at=1)
+
+    # Step 1: move one row active->finalized, checkout_present True->False, add a new archived row,
+    # remove one row, and change a codename (exercises every diff branch).
+    mutated_rows = [
+        {**base_rows[0], "status": "finalized", "checkout_present": False},
+        {**base_rows[1], "codename": "renamed-code"},
+        *base_rows[2:5],
+        _row(id="wt-shared-suffix-99", codename="code-99", status="archived",
+             platform="windows", checkout_present=False),
+    ]
+    prepared = diff_store.prepare("project", mutated_rows, observed_at=2)
+    assert prepared.index_diff is not None
+    diff_store.publish_prepared(prepared)
+
+    # Compare every durable index table against a fresh full-replace publication of mutated_rows.
+    full_store = projection.WorktreesProjection(full_path, wire_platform="windows")
+    full_store.activate()
+    full_store.publish("project", mutated_rows, observed_at=2)
+
+    with sqlite3.connect(diff_path) as dconn, sqlite3.connect(full_path) as fconn:
+        for table, order in (
+            ("worktrees_projection_scope", "project, scope"),
+            ("worktrees_projection_member", "project, scope, worktree_id"),
+            ("worktrees_projection_selector", "project, scope, selector"),
+        ):
+            assert dconn.execute(f"SELECT * FROM {table} ORDER BY {order}").fetchall() == (
+                fconn.execute(f"SELECT * FROM {table} ORDER BY {order}").fetchall()
+            )
+
+    # Verify unchanged-row fast path preserves exact v1/v2 observations and semantic revisions.
+    rev_before = diff_store.read("project", worktree_id="wt-shared-suffix-02", contract_version=2)
+    diff_store.publish("project", mutated_rows, observed_at=3)
+    rev_after = diff_store.read("project", worktree_id="wt-shared-suffix-02", contract_version=2)
+    assert rev_after["worktrees"] == rev_before["worktrees"]
+    assert rev_after["observations"] == rev_before["observations"]

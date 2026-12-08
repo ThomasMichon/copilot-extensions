@@ -422,3 +422,31 @@ def test_oversized_record_cache_omission_logs_concise_warning_without_traceback(
         assert not any("Record cache warming failed" in rec.getMessage() for rec in cache_logs)
     finally:
         record_cache.clear()
+
+
+def test_legacy_wsl_locality_warning_throttle_suppresses_identical_repeats(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from agent_worktrees import legacy_wsl_record_locality as locality
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    locality.clear_warning_throttle()
+    try:
+        caplog.clear()
+        err = ValueError("record tuple conflicts with its registered execution identity")
+        locality._warn_throttled("record-locality", "proj/wt-1/host", "Cannot establish legacy WSL record locality: %s", err)
+        locality._warn_throttled("record-locality", "proj/wt-1/host", "Cannot establish legacy WSL record locality: %s", err)
+        locality._warn_throttled("record-locality", "proj/wt-2/host", "Cannot establish legacy WSL record locality: %s", err)
+        recs = [r for r in caplog.records if r.name == locality.__name__]
+        assert len(recs) == 2
+
+        # After cooldown elapses, the warning logs again.
+        now[0] += locality._WARNING_COOLDOWN_SECONDS + 1.0
+        locality._warn_throttled("record-locality", "proj/wt-1/host", "Cannot establish legacy WSL record locality: %s", err)
+        recs = [r for r in caplog.records if r.name == locality.__name__]
+        assert len(recs) == 3
+    finally:
+        locality.clear_warning_throttle()
