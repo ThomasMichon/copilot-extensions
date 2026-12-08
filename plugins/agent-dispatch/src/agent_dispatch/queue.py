@@ -109,7 +109,6 @@ from .queue_records import (  # noqa: F401 -- re-exported for existing call site
     TaskError,
 )
 from .queue_agent_backed_repo import AgentBackedRepoMixin
-from .queue_routing_assignments import RoutingAssignmentMixin
 from .queue_schema_migrations import run_queue_schema_migrations
 from .queue_pool_catalog import QueuePoolCatalogMixin
 from .queue_pool_decline import PoolDeclineMixin
@@ -143,17 +142,6 @@ from .registrations import (  # noqa: F401 -- re-exported for existing call site
     RegistrationStatus,
     derive_registration_id,
     validate_registration,
-)
-from .routing_provenance import (  # noqa: F401 -- re-exported for existing call sites/tests
-    ACTOR_ROLES,
-    ROUTING_SCHEMA_VERSION,
-    TERMINAL_DISPOSITIONS,
-    RoutingAssignment,
-    RoutingProvenanceError,
-    normalize_assignment,
-)
-from .routing_provenance import (  # noqa: F401 -- re-exported for existing call sites/tests
-    token as routing_token,
 )
 
 
@@ -191,7 +179,6 @@ class TaskQueue(
     QueueExecutionHandoffMixin,
     CategoryQueueMixin,
     ScheduleRegistrationMixin,
-    RoutingAssignmentMixin,
     SpawnReservationMixin,
     SpawnConclusionMixin,
     SpawnRearmMixin,

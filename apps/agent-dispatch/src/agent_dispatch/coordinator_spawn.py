@@ -1,4 +1,4 @@
-"""Coordinator spawn-reservation and routing-assignment routes."""
+"""Coordinator spawn-reservation routes."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, FiniteFloat, Field
 
 from .control_authority import ControlTokenLike
+from .coordinator_routing_retired import register_retired_routing_routes
 from .events import EventBus
 from .queue import TaskQueue
 from .queue_placement_audit import record_placement_decision as _record_placement
 from .queue_records import SpawnReservation, TaskError, WorkerAdmissionInhibited
-from .routing_provenance import RoutingAssignment
 from .queue_pool_placement import (
     ConfiguredPoolPlacementRequired, POOL_PLACEMENT_PROTOCOL, POOL_PLACEMENT_VERSION,
     pool_placement_contract,
@@ -54,41 +54,6 @@ class PoolPlacementBody(BaseModel):
     session_origin_transport: Literal["baseline", "origin-v1", "prefer-origin-v1"] | None = None
     expected_instance: PoolInstanceBody | None = None
     startup_timeout: FiniteFloat = Field(default=600, gt=0)
-
-
-class RoutingAssignmentBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    purpose: str
-    selected_model: str
-    eligibility_state: str
-    selection_reason: str
-    execution_surface: str
-    decision_ref: str
-    parent_assignment_id: str | None = None
-    containment_profile_ref: str | None = None
-    trial_ref: str | None = None
-    coordinator_session_ref: str | None = None
-
-
-class RoutingTransitionBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    event_type: str
-    actor_role: str
-    terminal_disposition: str | None = None
-    reason_code: str | None = None
-    worker_session_ref: str | None = None
-
-
-class RoutingBillingRefBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    event_id: str
-    provider: str
-    provider_billing_event_ref: str
-    actor_role: str
-    occurred_at: FiniteFloat | None = None
 
 
 class RecordSpawnBody(BaseModel):
@@ -300,14 +265,6 @@ def register_spawn_routes(
             status = 404 if msg.startswith("no such reservation") else 409
             raise HTTPException(status_code=status, detail=msg) from exc
 
-    def _routing_guard(op: Callable[[], tuple[RoutingAssignment, bool]]) -> tuple[RoutingAssignment, bool]:
-        try:
-            return op()
-        except TaskError as exc:
-            msg = str(exc)
-            status = 404 if msg.startswith("no such") else 409
-            raise HTTPException(status_code=status, detail=msg) from exc
-
     pool_control = _make_control_auth(
         control_token or None, rejected, operation="pool-placement",
         code_prefix="pool_placement_control",
@@ -482,88 +439,7 @@ def register_spawn_routes(
             bus.publish({"type": "spawn.reserved", "reservation": result})
         return {"reserved": reserved, "reservation": result}
 
-    @app.post("/spawn-reservations/{key}/routing-assignment")
-    def record_routing_assignment(key: str, body: RoutingAssignmentBody) -> Json:
-        assignment, created = _routing_guard(
-            lambda: queue.record_routing_assignment(key, body.model_dump())
-        )
-        result = asdict(assignment)
-        if created:
-            bus.publish({"type": "routing.assigned", "assignment": result})
-        return {"created": created, "assignment": result}
-
-    @app.post("/routing-assignments/{assignment_id}/transition")
-    def transition_routing_assignment(
-        assignment_id: str,
-        body: RoutingTransitionBody,
-    ) -> Json:
-        assignment, changed = _routing_guard(
-            lambda: queue.transition_routing_assignment(
-                assignment_id,
-                body.event_type,
-                body.actor_role,
-                terminal_disposition=body.terminal_disposition,
-                reason_code=body.reason_code,
-                worker_session_ref=body.worker_session_ref,
-            )
-        )
-        result = asdict(assignment)
-        if changed:
-            bus.publish({"type": "routing.transitioned", "assignment": result})
-        return {"changed": changed, "assignment": result}
-
-    @app.post("/routing-assignments/{assignment_id}/billing-ref")
-    def record_routing_billing_ref(
-        assignment_id: str,
-        body: RoutingBillingRefBody,
-    ) -> Json:
-        try:
-            created = queue.record_routing_billing_ref(
-                assignment_id,
-                body.event_id,
-                body.provider,
-                body.provider_billing_event_ref,
-                body.actor_role,
-                occurred_at=body.occurred_at,
-            )
-        except TaskError as exc:
-            msg = str(exc)
-            status = 404 if msg.startswith("no such") else 409
-            raise HTTPException(status_code=status, detail=msg) from exc
-        if created:
-            bus.publish({
-                "type": "routing.billing_linked",
-                "assignment_id": assignment_id,
-                "event_id": body.event_id,
-            })
-        return {"created": created, "assignment_id": assignment_id}
-
-    @app.get("/routing-assignments")
-    def list_routing_assignments(
-        task_id: str | None = None,
-        limit: int = 100,
-    ) -> list[Json]:
-        return [
-            asdict(assignment)
-            for assignment in queue.list_routing_assignments(
-                task_id=task_id,
-                limit=limit,
-            )
-        ]
-
-    @app.get("/routing-assignments/{assignment_id}/events")
-    def get_routing_assignment_events(assignment_id: str) -> list[Json]:
-        try:
-            return queue.routing_assignment_events(assignment_id)
-        except TaskError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    @app.get("/routing-assignments/{assignment_id}")
-    def get_routing_assignment(assignment_id: str) -> Json:
-        assignment = queue.get_routing_assignment(assignment_id)
-        if assignment is None:
-            raise HTTPException(status_code=404, detail="no such routing assignment")
-        return asdict(assignment)
+    register_retired_routing_routes(app)
 
     @app.post("/spawn-reservations/{key}/spawned")
     def record_spawn(key: str, body: RecordSpawnBody) -> Json:

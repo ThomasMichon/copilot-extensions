@@ -104,10 +104,9 @@
   injection-shaped data, complete JSON control escaping, missing-script
   fallback, setup-skill structure, exact JSON and context size, and live
   Bash/PowerShell parity when `pwsh` is available.
-- **agent-conduct-guidance:** scoped conduct and projection tests, explicit
-  assignment discovery, and inert optional model resolver contracts. Actual
-  projection consumers omit the retired ambient delegation strategy; model
-  lookup remains independent of budget information.
+- **agent-conduct-guidance:** scoped conduct and projection tests and explicit
+  assignment discovery. Actual projection consumers omit the retired ambient
+  delegation strategy.
 - **budget-guidance:** current usage/quota attribution, field freshness and
   contradictions, monthly pace estimates, optional economy suggestions and
   real CLI/session-cue consumers. Budget information neither selects models

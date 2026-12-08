@@ -1,10 +1,9 @@
 # Session-owned Copilot quota
 
-The quota reader is the first acquisition slice of the
-[budget-aware routing effort](../../../efforts/active/budget-aware-model-routing/README.md).
-It reads the existing requesting SDK session, not a newly created client or the
-machine's global account. It does not resume sessions, refresh provider state,
-consume pending warnings, change authentication, or stop a client.
+The quota reader reads the existing requesting SDK session, not a newly created
+client or the machine's global account. It does not resume sessions, refresh
+provider state, consume pending warnings, change authentication, or stop a
+client.
 
 ## Foreground extension tool
 

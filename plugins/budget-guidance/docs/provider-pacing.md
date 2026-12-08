@@ -64,6 +64,6 @@ operator-directed work, launches or changes workers, sleeps, suspends,
 qualifies a model, clears a hold, or weakens a product/review/safety gate.
 No lookup is required before honoring a request. An optional suggestion to
 reuse valid results or bound a prolonged speculative detour is not an
-enforcement gate. This helper offers no worker-control or model-routing interface.
+enforcement gate. This helper offers no worker-control or model-selection interface.
 
 See [budget-guidance](../README.md) for offline/manual posture support.

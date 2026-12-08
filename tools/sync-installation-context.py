@@ -10,9 +10,6 @@ Dispatch, CodeSpaces, Containers, and Logger peer launchers consume the Python p
 inside their wheels. They must bootstrap validation from their own installed bytes,
 not import a validator from an as-yet-unvalidated receipt's payload pointer.
 
-Conduct vendors only the Python primitive for read-only configuration-owner
-qualification; it has no runtime or lifecycle assets.
-
 Worktree Manager -- a standalone, non-plugin payload outside ``plugins/`` --
 vendors the same primitive for its own read-only ``agent_plugin_runtime.py``
 resolver (worktree-manager-control-plane effort): it never provisions or
@@ -88,7 +85,7 @@ ADOPTERS = (
     "budget-guidance",
 )
 LEGACY_ENTRYPOINT_ADOPTERS = ("agent-machines", "agent-index")
-PAYLOAD_PYTHON_ADOPTERS = ("agent-conduct-guidance",)
+PAYLOAD_PYTHON_ADOPTERS: tuple[str, ...] = ()
 
 #: Standalone, non-plugin payloads (outside ``plugins/``) that vendor the
 #: Python primitive the same way agent-dispatch/codespaces/containers do:
