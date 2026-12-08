@@ -549,10 +549,17 @@ The explicit native observation selection is
 `test_windows_scheduler_presence.py` and `test_scheduler_lock_observation.py`
 controls. It requires Windows and
 `AGENT_MACHINES_NATIVE_SCHEDULER_OBSERVATION=1` under the venue's supervised
-test runner. Both Windows PowerShell and Core must be available. The native
-cases query fresh nonexistent root-task names and measure twenty real
-recorded-lock observations per updater against private fixture files.
-They register no task, run no updater and modify no installed configuration.
+test runner, retaining properties with `--junit-dir <private-evidence-directory>`.
+Both Windows PowerShell and Core must be available. The ten native cases query
+fresh nonexistent root-task names and measure twenty real recorded-lock
+observations per updater. They also exercise the actual updater's mutex against
+the generated PowerShell wrapper using a private kernel-object name, and verify
+that the generated guard holds private-file sharing through its body and
+releases it before returning. The file case retains a genuinely exited owned
+PowerShell child rather than inventing a dead PID.
+They register no task, run no updater, acquire no production mutex and modify
+no installed configuration. Fixture processes and handles retain ordinary
+bounded cleanup; no worker or allocation is created.
 The controlled denial cases remain inert method-boundary tests, not evidence
 that a live service denied this caller. Native measurements and acceptance
 must be recorded separately; this selection is not the Manager handover or
