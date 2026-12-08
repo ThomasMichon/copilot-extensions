@@ -112,7 +112,7 @@ def handoff_launch_options(
 
 
 def parse_options(
-    rest: list[str], *, allow_automatic_trigger: bool = False,
+    rest: list[str], *, allow_receiver_options: bool = False,
 ) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(prog="worktree-manager update", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
@@ -159,8 +159,14 @@ def parse_options(
     )
     canonical.add_argument("--controller")
     parsed = canonical.parse_args(forwarded)
-    if parsed.automatic_trigger is not None and not allow_automatic_trigger:
-        parser.error("automatic triggers require an installed Manager update receiver")
+    unattended_submission = (
+        os.environ.get(_UNATTENDED) == "1" and not parsed.auto
+        and options.request_status is None and not recovery and not parsed.auth_report
+    )
+    if not allow_receiver_options and (
+        parsed.automatic_trigger is not None or options.unattended or unattended_submission
+    ):
+        parser.error("automatic or unattended intent requires an installed Manager update receiver")
     options.auto = parsed.auto or parsed.automatic_trigger is not None
     options.automatic_trigger = parsed.automatic_trigger
     options.controller = parsed.controller
@@ -344,10 +350,10 @@ def _unattended_request(request: Request) -> bool:
 def _retained_automatic_trigger(arguments: list[str], spec: RequestSpec) -> list[str]:
     if spec.backend != "manager":
         return arguments
-    retained, _ = parse_options(list(spec.argv), allow_automatic_trigger=True)
+    retained, _ = parse_options(list(spec.argv), allow_receiver_options=True)
     if not retained.automatic_trigger:
         return arguments
-    current, _ = parse_options(arguments, allow_automatic_trigger=True)
+    current, _ = parse_options(arguments, allow_receiver_options=True)
     if current.automatic_trigger:
         if (current.automatic_trigger, current.controller) != (
             retained.automatic_trigger, retained.controller,
@@ -528,7 +534,7 @@ def cmd_update_request(rest: list[str]) -> int:
     from .engine_client import EngineError
     from .update_orchestration import extract_project
 
-    options, forwarded = parse_options(rest, allow_automatic_trigger=True)
+    options, forwarded = parse_options(rest, allow_receiver_options=True)
     request: Request | None = None
     try:
         if options.recovery_status:

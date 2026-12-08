@@ -15,16 +15,18 @@ from _manager_engine_fixtures import runtime_installer
 from worktree_manager import update_driver_cli
 
 
-@pytest.mark.parametrize("arguments", [
-    ["--automatic-trigger", "manager"],
-    ["--automatic-trigger=manager"],
-    ["--automatic-trigger", "external", "--controller", "selected"],
-    ["--automatic-trigger", "legacy-agent-machines"],
+@pytest.mark.parametrize("arguments,ambient", [
+    (["--automatic-trigger", "manager"], False),
+    (["--automatic-trigger=manager"], False),
+    (["--automatic-trigger", "external", "--controller", "selected"], False),
+    (["--automatic-trigger", "legacy-agent-machines"], False),
+    (["--unattended"], False),
+    ([], True),
 ])
 @pytest.mark.parametrize("entry", ["hold", "foreground", "queued", "main"])
-def test_bootstrap_refuses_new_trigger_before_hold_bypass_or_repair(
+def test_bootstrap_refuses_receiver_only_intent_before_hold_bypass_or_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    arguments: list[str], entry: str,
+    arguments: list[str], ambient: bool, entry: str,
 ) -> None:
     installer = runtime_installer()
     scripts = Path(__file__).resolve().parents[1] / "scripts"
@@ -37,6 +39,9 @@ def test_bootstrap_refuses_new_trigger_before_hold_bypass_or_repair(
     root.mkdir()
     (root / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    monkeypatch.delenv("CE_UPDATE_UNATTENDED", raising=False)
+    if ambient:
+        monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
     monkeypatch.setattr(update_driver_cli, "_source_key", lambda: "fixture-source")
     monkeypatch.setattr(
         update_driver_cli, "_current_authority", lambda *a, **k: SimpleNamespace(configured=False),
@@ -47,7 +52,7 @@ def test_bootstrap_refuses_new_trigger_before_hold_bypass_or_repair(
     )
 
     def forbidden(*args: object, **kwargs: object) -> NoReturn:
-        pytest.fail("unsupported automatic bootstrap reached retention, queue or recovery")
+        pytest.fail("unsupported receiver-only bootstrap reached retention, queue or recovery")
 
     monkeypatch.setattr(installer, "_source_digest", forbidden)
     monkeypatch.setattr(installer, "_execution_driver", forbidden)
@@ -72,3 +77,21 @@ def test_bootstrap_refuses_new_trigger_before_hold_bypass_or_repair(
             installer.main(["--root", str(root), "--", *args.command])
     assert failure.value.code == 2
     assert "installed Manager update receiver" in capsys.readouterr().err
+
+
+def test_legacy_auto_retains_bootstrap_hold_under_ambient_unattended_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import core
+
+    installer = runtime_installer()
+    root = tmp_path / "manager"
+    root.mkdir()
+    (root / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
+    monkeypatch.setattr(installer, "_execution_driver", lambda payload: core)
+    refusal = installer._automatic_bootstrap_refusal(
+        SimpleNamespace(command=["update", "--auto"], root=root),
+    )
+    assert refusal is not None and "maintenance.automatic is false" in refusal

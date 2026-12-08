@@ -133,6 +133,17 @@ def test_bootstrap_repair_prefix_survives_durable_observer_normalization(observe
     assert forwarded == arguments
 
 
+@pytest.mark.parametrize("arguments", [
+    ["--request-status", "known"], ["--recovery-status"], ["--auth-report"],
+])
+def test_shared_parser_keeps_control_queries_available_under_ambient_unattended_intent(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str],
+) -> None:
+    monkeypatch.setenv("CE_UPDATE_UNATTENDED", "1")
+    options, _forwarded = driver.parse_options(arguments)
+    assert options.unattended is False
+
+
 @pytest.mark.parametrize("state", ["disabled", "wrong-controller", "allowed"])
 def test_toolchain_preparation_requires_retained_automatic_admission(
     queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str,
@@ -643,7 +654,7 @@ def test_automatic_controller_handoff_admits_owner_and_normalizes_engine_flags(
     assert seen["spec"].project == project
     assert seen["spec"].authority == ("project" if configured else "")
     assert dict(seen["spec"].context)["WORKTREE_MANAGER_ROOT"] == str(root)
-    retained, _ = driver.parse_options(list(seen["spec"].argv), allow_automatic_trigger=True)
+    retained, _ = driver.parse_options(list(seen["spec"].argv), allow_receiver_options=True)
     assert retained.auto is True
     assert retained.automatic_trigger == ("legacy-agent-machines" if owner is None else owner)
     assert retained.controller == ("example" if owner == "external" else None)

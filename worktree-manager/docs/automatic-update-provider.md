@@ -52,11 +52,13 @@ external policy. The installation-local policy contract remains
 `copilot-extensions.automatic-updates`, version 1. This expands the receiver;
 it does not migrate any independently installed caller or advertise enrollment
 support through the global help marker yet.
-Shared option parsing refuses the new trigger unless the installed update
-receiver explicitly opts into its admission contract. Fresh bootstrap callers
-therefore reject this form before retention, repair recovery or installation;
-their existing manual and legacy `--auto` routes are unchanged. Supporting
-automatic intent through fresh construction remains later integration.
+Shared option parsing refuses receiver-only automatic triggers and explicit
+`--unattended` unless the installed receiver opts into its admission contract.
+Ambient unattended-only bootstrap submissions also refuse instead of losing
+their intent. Fresh construction does not gain these forms merely by sharing
+the parser. Existing manual/control handling and the retained legacy `--auto`
+baseline remain supported, including its automatic hold. Supporting the new
+intent through fresh construction remains later integration.
 
 The durable request retains the original automatic intent, normalizes it to
 noninteractive `--auto` execution and marks it as non-repair. A borrowed

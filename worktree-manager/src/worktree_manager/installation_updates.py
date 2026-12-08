@@ -70,7 +70,7 @@ def run_targeted_update(
     from .update_driver_cli import parse_options
     from .update_events import UpdateRun
 
-    _options, forwarded = parse_options(rest)
+    _options, forwarded = parse_options(rest, allow_receiver_options=True)
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--auto", action="store_true")
     parser.add_argument("--target", required=True)
