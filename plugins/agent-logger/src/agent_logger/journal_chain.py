@@ -12,8 +12,9 @@ oldest surviving segment, as in the runtime's own journal reader.
 from __future__ import annotations
 
 import json
+import stat
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
 HEAD_SEGMENT = "events.jsonl"
@@ -40,68 +41,104 @@ def _json_object(line: str) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
-def _read_prefix(lines: Iterator[str]) -> tuple[str | None, int]:
-    """Return the predecessor name and the number of prefix lines to skip."""
+def _read_prefix(lines: Iterator[str]) -> tuple[str | None, int, list[str]]:
+    """Return the predecessor name, the prefix line count, and read-ahead lines.
+
+    The read-ahead lines were consumed from ``lines`` but belong to the history,
+    so a caller replaying the same stream yields them before the rest.
+    """
     count = 0
+    consumed: list[str] = []
     first = ""
     for line in lines:
         count += 1
+        consumed.append(line)
         first = line.strip().strip("\0")
         if first:
             break
     if not first:
-        return None, 0
+        return None, 0, consumed
     link = _json_object(first)
     if link is None or link.get("type") != "session.journal_link" or link.get("checkpoint") is True:
-        return None, 0
+        return None, 0, consumed
     data = link.get("data")
     previous = data.get("previousFile") if isinstance(data, dict) else None
     if not isinstance(previous, str) or segment_number(previous) is None:
-        return None, 0
+        return None, 0, consumed
     skip = count
     for line in lines:
         event = _json_object(line.strip())
         if event is None or event.get("checkpoint") is not True:
-            break
+            return previous, skip, [line]
         skip += 1
-    return previous, skip
+    return previous, skip, []
 
 
 def iter_history_lines(open_segment: OpenSegment) -> Iterator[str]:
     """Yield the original history lines of a possibly rotated journal.
 
     ``open_segment(name)`` returns a context manager yielding that segment's
-    text lines, or ``None`` when the segment does not exist.
+    text lines, or ``None`` when the segment does not exist. The head stays
+    open from discovery through replay, so a rotation that replaces
+    ``events.jsonl`` meanwhile cannot pair this chain with a different head.
     """
-    plan: list[tuple[str, int]] = []
-    name = HEAD_SEGMENT
-    current: int | None = None
-    while len(plan) < _MAX_SEGMENTS:
-        with open_segment(name) as lines:
-            if lines is None:
+    with ExitStack() as stack:
+        head = stack.enter_context(open_segment(HEAD_SEGMENT))
+        if head is None:
+            return
+        head_lines = iter(head)
+        previous, _, pending = _read_prefix(head_lines)
+        plan: list[tuple[str, int]] = []
+        current: int | None = None
+        while previous is not None and len(plan) < _MAX_SEGMENTS:
+            number = segment_number(previous)
+            if number is None or (current is not None and number >= current):
                 break
-            previous, skip = _read_prefix(iter(lines))
-        plan.append((name, skip))
-        number = segment_number(previous) if previous else None
-        if previous is None or number is None or (current is not None and number >= current):
-            break
-        current, name = number, previous
-    for name, skip in reversed(plan):
-        with open_segment(name) as lines:
-            if lines is None:
-                continue
-            for index, line in enumerate(lines):
-                if index >= skip:
-                    yield line
+            current, name = number, previous
+            with open_segment(name) as lines:
+                if lines is None:
+                    break
+                previous, skip, _ = _read_prefix(iter(lines))
+            plan.append((name, skip))
+        for name, skip in reversed(plan):
+            with open_segment(name) as lines:
+                if lines is None:
+                    continue
+                for index, line in enumerate(lines):
+                    if index >= skip:
+                        yield line
+        yield from pending
+        yield from head_lines
+
+
+def is_plain_segment(path: Path) -> bool:
+    """Whether ``path`` is a regular file, or absent, rather than a link or reparse point."""
+    from agent_logger.sync.provenance import is_link_or_reparse
+
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(mode) and not is_link_or_reparse(path, mode)
 
 
 def live_segment_opener(session_dir: Path) -> OpenSegment:
-    """Open segments of a live session directory as UTF-8 text."""
+    """Open segments of a live session directory as UTF-8 text.
+
+    A rotated segment that is a symlink or reparse point reads as absent, so a
+    journal link can never redirect the reader outside the session directory.
+    """
 
     @contextmanager
     def opener(name: str) -> Iterator[Iterable[str] | None]:
+        path = session_dir / name
+        if name != HEAD_SEGMENT and not is_plain_segment(path):
+            yield None
+            return
         try:
-            fh = open(session_dir / name, encoding="utf-8", errors="replace", newline="\n")
+            fh = open(path, encoding="utf-8", errors="replace", newline="\n")
         except FileNotFoundError:
             yield None
             return

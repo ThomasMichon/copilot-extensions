@@ -253,6 +253,32 @@ class _ProcessTree:
             return proc
         return subprocess.Popen(args, start_new_session=True, **kwargs)
 
+    def wait_exit(self, proc: subprocess.Popen[bytes], timeout: float) -> None:
+        """Wait up to ``timeout`` for ``proc`` to exit without reaping it on POSIX.
+
+        Reaping the group leader before :meth:`kill` would free its PID, which
+        is also the process-group ID, so ``killpg`` could reach a reused group.
+        ``WNOWAIT`` keeps the leader a zombie until :meth:`kill` reaps it.
+        """
+        if sys.platform == "win32":
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=timeout)
+            return
+        waitid = getattr(os, "waitid", None)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if waitid is not None:
+                try:
+                    status = waitid(
+                        getattr(os, "P_PID"), proc.pid,
+                        getattr(os, "WEXITED") | getattr(os, "WNOHANG") | getattr(os, "WNOWAIT"),
+                    )
+                except ChildProcessError:
+                    return
+                if status is not None:
+                    return
+            time.sleep(0.05)
+
     def kill(self, proc: subprocess.Popen[bytes]) -> None:
         """Terminate ``proc`` and every remaining descendant."""
         if sys.platform == "win32":
@@ -262,6 +288,7 @@ class _ProcessTree:
             with contextlib.suppress(OSError):
                 proc.kill()
         else:
+            # The leader is still unreaped here, so its PID still names our group.
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -499,8 +526,7 @@ def _drive_acp(
                 proc.stdin.close()
         except OSError:
             pass
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=max(5.0, min(30.0, deadline - time.monotonic())))
+        tree.wait_exit(proc, max(5.0, min(30.0, deadline - time.monotonic())))
         tree.kill(proc)
 
 

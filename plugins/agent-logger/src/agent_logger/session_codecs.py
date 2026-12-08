@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 from abc import ABC, abstractmethod
 from bisect import bisect_left
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -175,6 +175,23 @@ class Codec(ABC):
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
         """Safely extract every member of ``archive`` under ``dest_dir``."""
 
+    def extract_members(
+        self, archive: Path, dest_dir: Path, wanted: Callable[[str], bool],
+    ) -> None:
+        """Extract the top-level members whose names satisfy ``wanted`` into ``dest_dir``.
+
+        The first entry for a name wins. Built-in streaming codecs override this
+        to read the archive once.
+        """
+        for name in self.list_members(archive):
+            out = _wanted_member_path(dest_dir, name, wanted)
+            if out is None:
+                continue
+            with self.open_member(archive, name) as source:
+                if source is not None:
+                    with open(out, "wb") as dst:
+                        shutil.copyfileobj(source, dst)
+
     @abstractmethod
     def list_members(self, archive: Path) -> list[str]:
         """Return the archive's member names (files only)."""
@@ -224,6 +241,20 @@ def _validate_source_member_name(name: str) -> str:
     if normalized != name:
         raise ValueError(f"noncanonical archive source member: {name!r}")
     return name
+
+
+def _wanted_member_path(
+    dest_dir: Path, name: str, wanted: Callable[[str], bool],
+) -> Path | None:
+    """Return the new top-level output path for a wanted member, else ``None``."""
+    try:
+        rel = _validate_member_name(name)
+    except ValueError:
+        return None
+    if "/" in rel or not wanted(rel):
+        return None
+    out = dest_dir / rel
+    return None if out.exists() else out
 
 
 class TarGzCodec(Codec):
@@ -283,6 +314,22 @@ class TarGzCodec(Codec):
             else:
                 with fh:
                     yield fh
+
+    def extract_members(
+        self, archive: Path, dest_dir: Path, wanted: Callable[[str], bool],
+    ) -> None:
+        with tarfile.open(archive, "r:gz") as tar:
+            for info in tar:
+                if not info.isfile():
+                    continue
+                out = _wanted_member_path(dest_dir, info.name, wanted)
+                if out is None:
+                    continue
+                fh = tar.extractfile(info)
+                if fh is None:
+                    continue
+                with fh, open(out, "wb") as dst:
+                    shutil.copyfileobj(fh, dst)
 
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
         dest_dir.mkdir(parents=True, exist_ok=True)

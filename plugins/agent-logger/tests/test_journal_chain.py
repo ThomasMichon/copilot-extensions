@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
+import tarfile
+from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
-from agent_logger.journal_chain import iter_session_history
+import pytest
+
+from agent_logger.journal_chain import iter_history_lines, iter_session_history, live_segment_opener
 from agent_logger.segmenter.turn_stream import TurnStream
+from agent_logger.sessions import SessionRef, TarGzCodec, open_events_stream
+
+_SESSION_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
 
 def _line(event_type: str, data: dict[str, Any], **extra: Any) -> str:
@@ -62,3 +70,65 @@ def test_unrotated_journal_is_read_whole(tmp_path: Path) -> None:
     _write(tmp_path / "events.jsonl", _line("user.message", {"content": "only"}))
 
     assert len(list(iter_session_history(tmp_path))) == 1
+
+
+def _contents(lines: Iterable[str]) -> list[str]:
+    return [json.loads(line)["data"]["content"] for line in lines]
+
+
+def test_linked_predecessor_segment_reads_as_absent(tmp_path: Path) -> None:
+    d = _rotated_session(tmp_path)
+    outside = tmp_path / "outside.jsonl"
+    _write(outside, _line("user.message", {"content": "secret"}))
+    (d / "events.1.jsonl").unlink()
+    try:
+        (d / "events.1.jsonl").symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+
+    assert _contents(iter_session_history(d)) == ["second", "third"]
+    ref = SessionRef(_SESSION_ID, "live", d)
+    with open_events_stream(ref) as lines:
+        assert lines is not None
+        assert _contents(lines) == ["second", "third"]
+
+
+def test_head_is_opened_once_from_discovery_through_replay(tmp_path: Path) -> None:
+    d = _rotated_session(tmp_path)
+    live = live_segment_opener(d)
+    opened: list[str] = []
+
+    def opener(name: str) -> AbstractContextManager[Iterable[str] | None]:
+        opened.append(name)
+        return live(name)
+
+    assert _contents(iter_history_lines(opener)) == ["first", "second", "third"]
+    # Reopening the head for replay could pair the chain with a rotated head.
+    assert opened.count("events.jsonl") == 1
+
+
+def test_archive_segments_are_read_in_one_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    d = _rotated_session(tmp_path)
+    for n in range(3, 6):
+        (d / f"events.{n}.jsonl").write_text("", encoding="utf-8")
+    store = tmp_path / "store"
+    store.mkdir()
+    archive = store / f"{_SESSION_ID}.tar.gz"
+    TarGzCodec().archive_dir(d, archive)
+    opens = 0
+    real_open = tarfile.open
+
+    def counting_open(*args: Any, **kwargs: Any) -> Any:
+        nonlocal opens
+        opens += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(tarfile, "open", counting_open)
+    ref = SessionRef(_SESSION_ID, "archive", archive, store)
+    with open_events_stream(ref) as lines:
+        assert lines is not None
+        assert _contents(lines) == ["first", "second", "third"]
+
+    assert opens <= 2

@@ -44,13 +44,19 @@ import tempfile
 import zipfile
 import zlib
 from collections.abc import Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, TextIO
 
-from agent_logger.journal_chain import iter_history_lines
+from agent_logger.journal_chain import (
+    HEAD_SEGMENT,
+    OpenSegment,
+    iter_history_lines,
+    live_segment_opener,
+    segment_number,
+)
 from agent_logger.session_codecs import (
     ArchiveMemberDigest,
     _validate_member_name,
@@ -786,13 +792,32 @@ def open_events_stream(ref: SessionRef) -> Iterator[Iterator[str] | None]:
     lines are the session's original history. ``None`` means the session has
     no ``events.jsonl``.
     """
-    with open_member_stream(ref, EVENTS_MEMBER) as raw:
-        present = raw is not None
-    if not present:
-        yield None
-        return
+    with ExitStack() as stack:
+        head = stack.enter_context(_open_text_member(ref, EVENTS_MEMBER))
+        if head is None:
+            yield None
+            return
+        segments: list[OpenSegment] = []
 
-    def opener(name: str) -> AbstractContextManager[Iterable[str] | None]:
-        return _open_text_member(ref, name)
+        def segment_opener() -> OpenSegment:
+            if not segments:
+                if ref.kind == "live":
+                    segments.append(live_segment_opener(ref.path))
+                else:
+                    # Extract every rotated segment in one archive pass rather
+                    # than re-decompressing the archive for each segment.
+                    tmp = Path(stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="agent-logger-segments-")
+                    ))
+                    _codec_for_archive(ref.path).extract_members(
+                        ref.path, tmp, lambda name: segment_number(name) is not None,
+                    )
+                    segments.append(live_segment_opener(tmp))
+            return segments[0]
 
-    yield iter_history_lines(opener)
+        def opener(name: str) -> AbstractContextManager[Iterable[str] | None]:
+            if name == HEAD_SEGMENT:
+                return nullcontext(head)
+            return segment_opener()(name)
+
+        yield iter_history_lines(opener)

@@ -218,6 +218,32 @@ def test_process_tree_kill_terminates_descendants() -> None:
     proc.stdout.close()
 
 
+_LEADER_EXITS = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+print(child.pid, flush=True)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group retirement")
+def test_process_tree_keeps_exited_leader_unreaped_until_group_kill() -> None:
+    tree = events_rotate._ProcessTree()
+    proc = tree.popen([sys.executable, "-c", _LEADER_EXITS], stdout=subprocess.PIPE)
+    assert proc.stdout is not None
+    child_pid = int(proc.stdout.readline())
+
+    tree.wait_exit(proc, 10.0)
+
+    # The exited leader stays a zombie, so its PID still names our group.
+    assert proc.returncode is None
+    assert getattr(os, "getpgid")(child_pid) == proc.pid
+    tree.kill(proc)
+
+    assert proc.returncode is not None
+    _wait_until(lambda: not events_rotate._pid_alive(child_pid))
+    proc.stdout.close()
+
+
 def _wait_until(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
     end = time.monotonic() + timeout
     while not predicate():
