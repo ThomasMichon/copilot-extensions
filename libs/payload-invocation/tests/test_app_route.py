@@ -225,6 +225,58 @@ def test_matching_root_environment_still_routes(tmp_path: Path, host: str) -> No
     assert result.returncode == ROUTED_EXIT, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("capable", [True, False])
+def test_piped_input_routes_only_to_a_forwarding_slot(tmp_path: Path, host: str, capable: bool) -> None:
+    command = _command(host)
+    if not command:
+        pytest.skip(f"{host} unavailable")
+    manifest = _manifest(tmp_path, powershellPipelineInput=True)
+    (manifest.parent / "scripts" / "dispatch.ps1").write_text(
+        "'LEGACY'\n$input\nexit 23\n", encoding="utf-8",
+    )
+    generator.process_manifest(manifest, check=False)
+    home = _home(tmp_path)
+    slot = home / ".copilot-extensions" / "apps" / "agent-example" / "versions" / "1.0.0"
+    # An older installed slot that predates pipeline forwarding never sees $input,
+    # so a newer payload must keep piped calls on the legacy path.
+    (slot / "agent-example.ps1").write_text(
+        (rendering.SLOT_PIPELINE_INPUT_CAPABILITY + "\n" if capable else "")
+        + "'ROUTED'\n$input\nexit 31\n",
+        encoding="utf-8",
+    )
+    launcher = str(manifest.parent / "bin" / "agent-example.ps1").replace("'", "''")
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"AGENT_HOME", "COPILOT_EXTENSIONS_CONTEXT", "AGENT_EXAMPLE_HOME"}
+    }
+    env.update({"HOME": str(home), "USERPROFILE": str(home), "EXAMPLE_NO_PROVISION": "1"})
+
+    def run(script: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [command, "-NoProfile", "-NonInteractive", "-Command", script],
+            env=env, capture_output=True, text=True, timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    piped = run(f"'a', 'b c' | & '{launcher}'; exit $LASTEXITCODE")
+    expected = ("ROUTED", ROUTED_EXIT) if capable else ("LEGACY", LEGACY_EXIT)
+    assert piped.returncode == expected[1], piped.stdout + piped.stderr
+    assert piped.stdout.splitlines() == [expected[0], "a", "b c"]
+    direct = run(f"& '{launcher}'; exit $LASTEXITCODE")
+    assert direct.returncode == ROUTED_EXIT, direct.stdout + direct.stderr
+    assert direct.stdout.splitlines() == ["ROUTED"]
+
+
+def test_pipeline_capability_mirrors_slot_launchers() -> None:
+    binstubs = _load(
+        "app_route_binstubs", ROOT / "libs" / "installer-engine" / "runtime_application_binstubs.py",
+    )
+    assert rendering.SLOT_PIPELINE_INPUT_CAPABILITY == binstubs.PIPELINE_INPUT_CAPABILITY
+    launcher = binstubs.slot_binstubs("agent-example", "agent_example")["agent-example.ps1"]
+    assert rendering.SLOT_PIPELINE_INPUT_CAPABILITY + "\n" in launcher
+
+
 def test_protected_connectivity_never_routes(tmp_path: Path) -> None:
     manifest = _manifest(tmp_path, protectedConnectivity=True)
     data = generator.load_manifest(manifest)

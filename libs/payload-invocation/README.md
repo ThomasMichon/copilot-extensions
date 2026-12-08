@@ -146,9 +146,12 @@ selector file rolls launchers back. POSIX launchers check the selector and
 version markers with shell-builtin reads, so a launch starts no helper process;
 those reads cannot observe NUL bytes. The hand-off clears `payloadRootEnv`,
 binds the app's root variable to the app root (a PowerShell hand-off restores
-the caller's prior value afterwards), preserves arguments and exit status, and
-forwards PowerShell object input
-when `powershellPipelineInput` is set. `protectedConnectivity: true` opts a
+the caller's prior value afterwards), and preserves arguments and exit status.
+When `powershellPipelineInput` is set, a PowerShell launcher that receives
+piped object input hands off only to a slot launcher carrying the
+`# launcher-capability: pipeline-input/v1` marker and forwards the input to it;
+piped input to an older slot launcher without that marker stays on the legacy
+path so it is never dropped. `protectedConnectivity: true` opts a
 payload out of the hand-off; `agent-ssh` uses it so SSH access never depends
 on a footprint migration.
 

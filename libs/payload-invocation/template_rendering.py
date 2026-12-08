@@ -24,7 +24,18 @@ _APPLICATION_ROOT_ENVIRONMENTS = {
 # Legacy payload launchers hand off to the selected new-footprint slot only when
 # ~/.copilot-extensions/install-footprint says exactly "new", no installation
 # context or foreign root is in force, and the slot launcher already exists.
+# Piped PowerShell input additionally requires a slot launcher that declares it
+# forwards that input; an older slot keeps the call on the legacy path.
 # Anything unexpected falls through to the unchanged legacy path.
+# Mirrors PIPELINE_INPUT_CAPABILITY in libs/installer-engine/runtime_application_binstubs.py;
+# a test keeps them equal.
+SLOT_PIPELINE_INPUT_CAPABILITY = "# launcher-capability: pipeline-input/v1"
+_APP_ROUTE_PIPELINE_GUARD = (
+    " -and\n"
+    "                        (-not ($MyInvocation.ExpectingInput -and $MyInvocation.Line) -or\n"
+    "                            [IO.File]::ReadAllText($_appCandidate).Contains(\n"
+    f"                                '{SLOT_PIPELINE_INPUT_CAPABILITY}'))"
+)
 _APP_ROUTE_POWERSHELL = r"""$_appRoute = ''
 try {
     $_appTrim = [char[]]@('\', '/')
@@ -65,7 +76,7 @@ try {
                     $_appPayload = $_payloadRoot.TrimEnd($_appTrim) + [IO.Path]::DirectorySeparatorChar
                     $_appPrefix = $_appApps + [IO.Path]::DirectorySeparatorChar
                     if ([IO.File]::Exists($_appCandidate) -and
-                        -not $_appPayload.StartsWith($_appPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        -not $_appPayload.StartsWith($_appPrefix, [StringComparison]::OrdinalIgnoreCase)<<PIPELINE_GUARD>>) {
                         $_appRoute = $_appCandidate
                     }
                 }
@@ -193,6 +204,7 @@ def _app_route(data: dict[str, Any], *, powershell: bool) -> str:
     if application is None:
         return ""
     payload_env = str(data.get("payloadRootEnv") or "")
+    pipeline = bool(data.get("powershellPipelineInput"))
     if powershell:
         clear = (
             f"    Remove-Item Env:{payload_env} -ErrorAction SilentlyContinue\n"
@@ -204,7 +216,7 @@ def _app_route(data: dict[str, Any], *, powershell: bool) -> str:
             "        } else {\n"
             "            & $_appRoute @args\n"
             "        }\n"
-            if data.get("powershellPipelineInput")
+            if pipeline
             else "        & $_appRoute @args\n"
         )
         block = _APP_ROUTE_POWERSHELL
@@ -217,6 +229,7 @@ def _app_route(data: dict[str, Any], *, powershell: bool) -> str:
         .replace("<<ROOT_ENV>>", application_root_environment(application))
         .replace("<<CLEAR_PAYLOAD_ENV>>", clear)
         .replace("<<INVOKE>>", invoke)
+        .replace("<<PIPELINE_GUARD>>", _APP_ROUTE_PIPELINE_GUARD if pipeline else "")
     )
 
 

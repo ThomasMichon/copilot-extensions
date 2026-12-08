@@ -3276,12 +3276,26 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
     host = shutil.which(host_name)
     if host is None:
         pytest.skip(f"{host_name} is unavailable")
-    slot = tmp_path / "root" / "apps" / "fixture-app"
+    app_root = tmp_path / "root" / "apps" / "fixture-app"
+    slot = app_root / "versions" / "1.0.0"
     (slot / ".venv" / "Scripts").mkdir(parents=True)
     for name in ("uv.lock", ".venv/pyvenv.cfg", ".venv/Scripts/python.exe"):
         (slot / name).write_text("", encoding="utf-8")
+    (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
     launcher = slot / "fixture-app.ps1"
     launcher.write_text(slot_binstubs("fixture-app", "fixture_app")["fixture-app.ps1"], encoding="utf-8", newline="")
+    removal = tmp_path / "removal" / "fixture-app.ps1"
+    removal.parent.mkdir()
+    removal.write_text(
+        slot_binstubs("fixture-app", "fixture_app", removal=True)["fixture-app.ps1"],
+        encoding="utf-8", newline="",
+    )
+    public = tmp_path / "global" / "fixture-app.ps1"
+    public.parent.mkdir()
+    public.write_text(
+        global_binstubs("fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=app_root)["fixture-app.ps1"],
+        encoding="utf-8", newline="",
+    )
     fake = tmp_path / "bin"
     fake.mkdir()
     (fake / "fake_uv.py").write_text(
@@ -3299,34 +3313,55 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
         (fake / "uv").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/fake_uv.py" "$@"\n', encoding="utf-8")
         (fake / "uv").chmod(0o700)
     environment = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""))
-    quoted = "'" + str(launcher).replace("'", "''") + "'"
+    environment.pop("FIXTURE_APP_HOME", None)
 
-    def run(script: str) -> tuple[int, dict[str, Any]]:
+    def quote(path: Path) -> str:
+        return "'" + str(path).replace("'", "''") + "'"
+
+    def run(script: str, env: dict[str, str] = environment) -> tuple[int, list[str], str]:
         result = subprocess.run(
             [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
              base64.b64encode(script.encode("utf-16-le")).decode("ascii")],
-            cwd=tmp_path, env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             encoding="utf-8", timeout=60,
             creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
         )
         lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
-        assert len(lines) == 1, result.stdout + result.stderr
-        return result.returncode, json.loads(lines[0])
+        return result.returncode, lines, result.stdout + result.stderr
 
-    # Legacy argument passing must keep literal quotes and trailing backslashes, the
-    # pipeline must stay UTF-8, and redirected native stderr must not end the call.
-    arguments = ["status", "x y", 'say "hi there"', '{"k": "v w"}', "dir name\\", ""]
+    def record(script: str) -> tuple[int, dict[str, Any]]:
+        code, lines, output = run(script)
+        assert len(lines) == 1, output
+        return code, json.loads(lines[0])
+
+    # Legacy argument passing must keep literal quotes, trailing backslashes and a
+    # literal stop-parsing marker, the pipeline must stay UTF-8 through both the
+    # global and slot launchers, and redirected native stderr must not end the call.
+    arguments = ["status", "x y", "--%", 'say "hi there"', '{"k": "v w"}', "dir name\\", ""]
     quoted_arguments = " ".join("'" + argument.replace("'", "''") + "'" for argument in arguments)
-    code, record = run(
-        f"'a', 'b c', '\u03b1\u2192\u03b2' | & {quoted} {quoted_arguments} 2>$null; exit $LASTEXITCODE"
-    )
-    assert code == 37
-    assert record["stdin"] == ["a", "b c", "\u03b1\u2192\u03b2"]
-    assert record["args"][-len(arguments):] == arguments
-    code, record = run(f"& {quoted} status 2>$null; exit $LASTEXITCODE")
-    assert code == 37
-    assert record["stdin"] == []
-    assert record["args"][-1] == "status"
+    for entry in (launcher, public):
+        code, facts = record(
+            f"'a', 'b c', '\u03b1\u2192\u03b2' | & {quote(entry)} {quoted_arguments} 2>$null; exit $LASTEXITCODE"
+        )
+        assert code == 37
+        assert facts["stdin"] == ["a", "b c", "\u03b1\u2192\u03b2"]
+        assert facts["args"][-len(arguments):] == arguments
+        code, facts = record(f"& {quote(entry)} status 2>$null; exit $LASTEXITCODE")
+        assert code == 37
+        assert facts["stdin"] == []
+        assert facts["args"][-1] == "status"
+
+    # Without uv the launcher must fail explicitly rather than report the caller's
+    # prior success, for both the application and its removal branch.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    missing = dict(environment, PATH=str(empty))
+    for entry, argument in ((launcher, "status"), (removal, "uninstall")):
+        code, lines, output = run(
+            f"$global:LASTEXITCODE = 0; & {quote(entry)} {argument} 2>$null; exit $LASTEXITCODE", missing,
+        )
+        assert code == 127, output
+        assert not lines, output
 
 
 def test_existing_launcher_is_not_partially_overwritten(tmp_path: Path) -> None:

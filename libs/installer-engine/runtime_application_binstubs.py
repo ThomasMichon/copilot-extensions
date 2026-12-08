@@ -23,7 +23,22 @@ _PS_LEGACY_ARGUMENTS = r"""} else {
         else { '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', $quote), '(\\+)$', '$1$1') + '"' }
     })
 }
+# Keep a literal stop-parsing marker as data, including when arguments are splatted.
+for ($index = 0; $index -lt $forwarded.Count; $index++) {
+    if ($forwarded[$index] -ceq '--%') { $forwarded[$index] = [Text.StringBuilder]::new('--%') }
+}
+# Resolve uv while errors still stop the launcher, so a missing command can
+# never fall through to a relaxed native call that reports a stale status.
+$uv = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1 -ExpandProperty Source
+if (-not $uv) {
+    [Console]::Error.WriteLine('uv is unavailable; prepare the command prerequisites before launch.')
+    exit 127
+}
 """
+# Legacy payload launchers hand piped PowerShell input only to slots carrying
+# this line; libs/payload-invocation/template_rendering.py mirrors it.
+PIPELINE_INPUT_CAPABILITY = "# launcher-capability: pipeline-input/v1"
 
 
 def setup_binstubs() -> dict[str, str]:
@@ -83,7 +98,7 @@ def slot_binstubs(
             if source_project:
                 ps_prepare = (
                     "if (-not (Test-Path -LiteralPath (Join-Path $slot 'uv.lock'))) {\n"
-                    "    & uv lock --managed-python --project $slot\n"
+                    "    & $uv lock --managed-python --project $slot\n"
                     "    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
                     "}\n"
                 )
@@ -132,7 +147,7 @@ def slot_binstubs(
             ps_removal = (
                 "if ($args.Count -gt 0 -and $args[0] -ceq 'uninstall') {\n"
                 "    $ErrorActionPreference = 'Continue'\n"
-                f"    & uv {external_flags} python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded\n"
+                f"    & $uv {external_flags} python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded\n"
                 "    exit $LASTEXITCODE\n"
                 "}\n"
             )
@@ -166,11 +181,12 @@ def slot_binstubs(
             # Native stderr must not terminate a caller that redirects it; the
             # application's exit status is the contract.
             + "$ErrorActionPreference = 'Continue'\n"
+            + PIPELINE_INPUT_CAPABILITY + "\n"
             "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
             "    $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-            f"    (Get-Variable input -ValueOnly) | & uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
+            f"    (Get-Variable input -ValueOnly) | & $uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
             "} else {\n"
-            f"    & uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
+            f"    & $uv {selected_flags} --project $slot python {ps_target} @forwarded\n"
             "}\n"
             "exit $LASTEXITCODE\n"
         )
@@ -306,7 +322,11 @@ def global_binstubs(
             f"$priorRoot = $env:{root_environment}\n"
             f"$env:{root_environment} = $root\n"
             "try {\n"
-            f"    & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+            f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "    } else {\n"
+            f"        & (Join-Path $slot '{windows_command}.ps1') @args\n"
+            "    }\n"
             "} finally {\n"
             f"    $env:{root_environment} = $priorRoot\n"
             "}\n"
