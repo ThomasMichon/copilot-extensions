@@ -280,7 +280,7 @@ def test_real_mesh_loader_checks_delivered_cell_against_actual_owner(
     assert calls
 
 
-@pytest.mark.parametrize("folder", [".agent-worktrees", "config", ".github"])
+@pytest.mark.parametrize("folder", [".agent-worktrees", "config"])
 @pytest.mark.parametrize("git_root", [False, True])
 def test_native_mesh_loader_keeps_repository_root_for_nested_conventional_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, git_root: bool,
@@ -325,6 +325,23 @@ def test_native_mesh_loader_keeps_repository_root_for_nested_conventional_source
         pytest.fail("an explicit source must not trigger repository preference selection")
 
     monkeypatch.setattr(mesh, "_find_machines_source", no_selection)
+    assert mesh.load_mesh(path, strict=True).machines[0].description == "native"
+
+
+def test_preference_loader_does_not_select_retired_github_machines_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    base = tmp_path / "repository"
+    path = base / ".github" / "machines.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text("machines: {worker: {description: native}}\n", encoding="utf-8")
+    monkeypatch.chdir(base)
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 0, str(base), ""))
+    with pytest.raises(ValueError, match="selected topology repository root"):
+        mesh.load_mesh(path, strict=True, preferences=True)
     assert mesh.load_mesh(path, strict=True).machines[0].description == "native"
 
 

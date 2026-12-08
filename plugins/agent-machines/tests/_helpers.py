@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -10,7 +11,7 @@ import yaml
 def write_package(
     repo_root: Path,
     filename: str,
-    data: dict,
+    data: dict[str, Any],
     *,
     machine: str | None = None,
     retired: bool = False,
@@ -42,8 +43,8 @@ def enable_plugin(repo_root: Path) -> None:
     )
 
 
-def base_package(name: str = "acme/copilot-defaults", **over) -> dict:
-    data = {
+def base_package(name: str = "acme/copilot-defaults", **over: Any) -> dict[str, Any]:
+    data: dict[str, Any] = {
         "schema_version": 2,
         "package": name,
         "gate": ["box-1"],

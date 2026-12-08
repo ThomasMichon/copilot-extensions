@@ -214,13 +214,13 @@ def _conflict_notice(
     return "conflict notice reconciled"
 
 
-def reconcile(client: GitHubEvidence, number: int, config: Settings, *, apply: bool) -> dict:
+def reconcile(client: GitHubEvidence, number: int, config: Settings, *, apply: bool) -> dict[str, object]:
     client.write_attempted = False
     if config.mode == "disabled":
         return {"pr": number, "action": "disabled", "applied": False}
     observed = client.snapshot(number, config.policy)
     decision = decide(observed, config.policy)
-    result = {
+    result: dict[str, object] = {
         "pr": number, "head": observed.head_sha, "base": observed.base_sha,
         "action": decision.action, "reason": decision.reason, "applied": False,
     }
@@ -306,7 +306,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.pr is not None and args.pr <= 0:
         parser.error("--pr must be a positive PR number")
-    results: list[dict] = []
+    results: list[dict[str, object]] = []
     current: int | None = None
     try:
         config = settings()

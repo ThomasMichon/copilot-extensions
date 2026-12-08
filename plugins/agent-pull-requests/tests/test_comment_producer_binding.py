@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -18,8 +20,11 @@ from test_workspace_selection import selection_workspace as selection_workspace
 
 @pytest.fixture
 def producer(
-    environment: tuple, comment_preparer: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> tuple:
+    environment: tuple[Any, ...],
+    comment_preparer: tuple[Any, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, ...]:
     from agent_worktrees import config as cfg
     from comment_producer import CommentProducer
 
@@ -59,7 +64,10 @@ def producer(
 
 @pytest.mark.parametrize("environment", [True], indirect=True)
 def test_actual_resolver_precedes_commit_and_original_preview_survives_source_profile_loss(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, producer: tuple,
+    environment: tuple[Any, ...],
+    prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...],
+    producer: tuple[Any, ...],
 ) -> None:
     from agent_pull_requests.review_selection_store import ReviewSelectionStore
 
@@ -77,6 +85,7 @@ def test_actual_resolver_precedes_commit_and_original_preview_survives_source_pr
         "codename": "bolted-circuit",
     }
     retained = ReviewSelectionStore(store).recover(draft, expires_at=native.expires_at())
+    assert retained is not None
     assert retained["intent"] == preview["intent"]
     profile.write_text("invalid-profile", encoding="utf-8")
     record_path.write_text("invalid-record", encoding="utf-8")
@@ -86,7 +95,7 @@ def test_actual_resolver_precedes_commit_and_original_preview_survives_source_pr
 
 @pytest.mark.parametrize("environment", [True], indirect=True)
 def test_resolved_composer_is_pure_and_detached_from_later_owner_changes(
-    environment: tuple, producer: tuple, monkeypatch: pytest.MonkeyPatch,
+    environment: tuple[Any, ...], producer: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import comment_producer
     from agent_worktrees import tracking
@@ -122,8 +131,10 @@ def test_resolved_composer_is_pure_and_detached_from_later_owner_changes(
 @pytest.mark.parametrize("environment", [True], indirect=True)
 @pytest.mark.parametrize("failure", ["profile", "record", "nested", "scope", "old-owner"])
 def test_missing_or_differently_bound_owner_never_creates_a_selection(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple,
-    producer: tuple, failure: str, monkeypatch: pytest.MonkeyPatch,
+    environment: tuple[Any, ...],
+    prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...],
+    producer: tuple[Any, ...], failure: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dataclasses import replace
 
@@ -167,14 +178,25 @@ def test_missing_or_differently_bound_owner_never_creates_a_selection(
 @pytest.mark.parametrize("transport", ["native", "gateway"])
 @pytest.mark.parametrize("lost", [False, True])
 def test_actual_preparation_only_cli_keeps_original_preview_without_a_writer(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, producer: tuple,
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], transport: str, lost: bool,
+    environment: tuple[Any, ...],
+    prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...],
+    producer: tuple[Any, ...],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    transport: str,
+    lost: bool,
 ) -> None:
     from agent_pull_requests.generation_cache import GenerationCache
     from agent_pull_requests.watch_replay_store import ReplayStore
     from agent_pull_requests.workspace_operations import WorkspaceUnavailable
     from agent_pull_requests.workspace_tools import WorkspaceTools
-    from test_workspace_tools import invoke_cli
+    from test_workspace_tools import invoke_cli as untyped_invoke_cli
+
+    invoke_cli = cast(Callable[
+        [WorkspaceTools, str, dict[str, Any], pytest.MonkeyPatch, pytest.CaptureFixture[str]],
+        tuple[int, Any],
+    ], untyped_invoke_cli)
 
     store, _, _, attachment, backend, _ = environment
     gateway, client, native, _, _, _ = prepared_workspace
@@ -194,8 +216,8 @@ def test_actual_preparation_only_cli_keeps_original_preview_without_a_writer(
     request = {"number": 42, "intent": draft, "source_attachment": attachment, "budget_seconds": 60}
     execute = operations.execute
     if lost:
-        def drop(operation: str, payload: dict, **kwargs: object) -> dict:
-            result = execute(operation, payload, **kwargs)
+        def drop(operation: str, payload: dict[str, Any], **kwargs: object) -> dict[str, Any]:
+            result: dict[str, Any] = execute(operation, payload, **kwargs)
             if operation == "allocate":
                 raise RuntimeError("synthetic lost preparation-only preview")
             return result

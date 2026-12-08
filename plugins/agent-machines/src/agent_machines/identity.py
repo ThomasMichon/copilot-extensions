@@ -104,22 +104,22 @@ def resolve_machine(
             continue
         try:
             parsed = normalize_machine_entries(parse_machines_yaml(document))
-            for key, entry in parsed.items():
+            for key, declared in parsed.items():
                 prior_key = next((k for k in entries if k.casefold() == key.casefold()), None)
                 if prior_key is not None:
                     prior = entries[prior_key]
                     if (
-                        prior.execution_platform != entry.execution_platform
-                        or prior.physical_host != entry.physical_host
+                        prior.execution_platform != declared.execution_platform
+                        or prior.physical_host != declared.physical_host
                     ):
                         raise ValueError(f"conflicting topology declarations for machine {key!r}")
                     entries[prior_key] = replace(
                         prior, compatibility_aliases=_dedupe((
-                            *prior.compatibility_aliases, *machine_identity_names(entry),
+                            *prior.compatibility_aliases, *machine_identity_names(declared),
                         )),
                     )
                 else:
-                    entries[key] = entry
+                    entries[key] = declared
                     entry_paths[key] = path
         except ValueError as exc:
             raise ManifestError(str(exc)) from exc
@@ -127,16 +127,16 @@ def resolve_machine(
     try:
         entries = normalize_machine_entries(entries)
         name = raw.casefold() if value is None else raw
-        selected = resolve_machine_selection(
+        selection = resolve_machine_selection(
             entries, name, context, allow_physical_context=value is None,
         )
-        entry = selected.entry
-        name = selected.target.logical_machine if entry is None else entry.key
+        entry = selection.entry
+        name = selection.target.logical_machine if entry is None else entry.key
         if context == "wsl" and (entry is None or not entry.execution_platform):
             native = entry
             name = qualify_guest(native.key if native else name)
             entry = find_machine_entry(entries, name, reject_ambiguous=True)
-            if entry is not None and selected.target.environment != "wsl":
+            if entry is not None and selection.target.environment != "wsl":
                 raise ValueError(
                     f"guest identity {name!r} collides with native machine {entry.key!r}; "
                     "configure a separate guest identity"

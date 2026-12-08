@@ -22,13 +22,14 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import yaml
 
 from ._predicate import validate_predicate
 from .config_routing import RoutingSpec as RoutingSpec, _deep_merge, _parse_routing
 from .home import default_home_dir
+from .repository_bridges import select_repository_bridge
 
 # Transport kinds (mirror MCP server-launch ``type`` values, plus ``cli`` --
 # the local CLI->MCP responder that has no upstream MCP at all).
@@ -74,13 +75,6 @@ DECORATOR_TYPES = ("filter", "rename", "defer", "code-mode", "storage", "transfo
                     "gate", "input_gate")
 
 BRIDGES_DIR = default_home_dir() / "bridges"
-
-# In-repo bridge declarations live with the plugin's other repository-owned
-# configuration. ``.github/agents`` is a deprecated location kept as a fallback.
-REPO_BRIDGES_DIR = Path(".copilot-extensions") / "agent-mcp" / "agents"
-LEGACY_REPO_BRIDGES_DIR = Path(".github") / "agents"
-_REPORTED_NOTICES: set[str] = set()
-
 
 def _marketplace_roots() -> list[Path]:
     """Return explicit same-marketplace payload roots, when provided."""
@@ -484,52 +478,6 @@ def discover_plugin_bridges() -> dict[str, Path]:
     return found
 
 
-def _report_notice(notice: str) -> None:
-    """Write a configuration notice to stderr once per process.
-
-    Stdout may carry the MCP protocol, so notices never go there.
-    """
-    if notice in _REPORTED_NOTICES:
-        return
-    _REPORTED_NOTICES.add(notice)
-    print(f"[agent-mcp] {notice}", file=sys.stderr)
-
-
-def _repository_bridge_locations(path: Path) -> tuple[Path, Path, bool] | None:
-    """Return ``(canonical, legacy, named_legacy)`` for an in-repo bridge path."""
-    if path.suffix.casefold() not in {".yaml", ".yml", ".json"}:
-        return None
-    parent = path.parent
-    if parent.name != "agents":
-        return None
-    if parent.parent.name == LEGACY_REPO_BRIDGES_DIR.parts[0]:
-        root, named_legacy = parent.parent.parent, True
-    elif (parent.parent.name == REPO_BRIDGES_DIR.parts[1]
-          and parent.parent.parent.name == REPO_BRIDGES_DIR.parts[0]):
-        root, named_legacy = parent.parent.parent.parent, False
-    else:
-        return None
-    return root / REPO_BRIDGES_DIR / path.name, root / LEGACY_REPO_BRIDGES_DIR / path.name, named_legacy
-
-
-def _select_repository_bridge(path: Path) -> Path:
-    """Prefer the canonical in-repo bridge location over the legacy one."""
-    locations = _repository_bridge_locations(path)
-    if locations is None:
-        return path
-    canonical, legacy, named_legacy = locations
-    canonical_name = (REPO_BRIDGES_DIR / path.name).as_posix()
-    legacy_name = (LEGACY_REPO_BRIDGES_DIR / path.name).as_posix()
-    if os.path.lexists(canonical):
-        if named_legacy:
-            _report_notice(f"deprecated --config {legacy_name}; using {canonical_name}")
-        return canonical
-    if os.path.lexists(legacy):
-        _report_notice(f"deprecated {legacy_name}; move it to {canonical_name}")
-        return legacy
-    return path
-
-
 def resolve_config_path(name_or_path: str, *, repository_root: Path | None = None) -> Path:
     """Resolve a ``--config`` value or a bare bridge name to a file path.
 
@@ -547,7 +495,7 @@ def resolve_config_path(name_or_path: str, *, repository_root: Path | None = Non
     candidate = Path(name_or_path).expanduser()
     if candidate.suffix or os.sep in name_or_path or "/" in name_or_path:
         path = candidate if repository_root is None else repository_root / candidate
-        return _select_repository_bridge(path)
+        return select_repository_bridge(path)
     for ext in (".yaml", ".yml", ".json"):
         p = BRIDGES_DIR / f"{name_or_path}{ext}"
         if p.exists():
@@ -877,7 +825,8 @@ def _apply_overlay(data: dict[str, Any], path: Path) -> dict[str, Any]:
     config so a single host can vary any field without editing the shared file
     or exporting an environment variable. No overlay file -> ``data`` unchanged.
     """
-    return _deep_merge(data, _machine_overlay(data, path))
+    # Both arguments are mappings, so the recursive merge always yields a mapping.
+    return cast(dict[str, Any], _deep_merge(data, _machine_overlay(data, path)))
 
 
 def load_config(name_or_path: str, *, repository_root: Path | None = None) -> BridgeConfig:
@@ -1103,7 +1052,7 @@ def _validate_input_gate_position(decorators: list[DecoratorSpec]) -> list[str]:
     return errors
 
 
-def _validate_gate(opts: dict, label: str) -> list[str]:
+def _validate_gate(opts: dict[str, Any], label: str) -> list[str]:
     """Validate a gate decorator (match_tools + preflight + allow_when + actions)."""
     errors: list[str] = []
     match_tools = opts.get("match_tools")
@@ -1132,7 +1081,7 @@ def _validate_gate(opts: dict, label: str) -> list[str]:
     return errors
 
 
-def _validate_input_gate(opts: dict, label: str) -> list[str]:
+def _validate_input_gate(opts: dict[str, Any], label: str) -> list[str]:
     """Validate an input_gate decorator (match_tools + deny_when + on_deny)."""
     errors: list[str] = []
     match_tools = opts.get("match_tools")
@@ -1148,7 +1097,7 @@ def _validate_input_gate(opts: dict, label: str) -> list[str]:
     return errors
 
 
-def _validate_transform_rules(opts: dict, label: str) -> list[str]:
+def _validate_transform_rules(opts: dict[str, Any], label: str) -> list[str]:
     """Validate a transform decorator's rules (a ``rules`` list or inline rule)."""
     raw = opts.get("rules")
     if raw is None:

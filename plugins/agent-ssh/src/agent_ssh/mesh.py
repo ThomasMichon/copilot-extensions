@@ -31,8 +31,10 @@ from typing import Any
 from agent_procutil import no_window_flags
 
 for _s in (sys.stdout, sys.stderr):
+    _reconfigure = getattr(_s, "reconfigure", None)
     try:
-        _s.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        if callable(_reconfigure):
+            _reconfigure(encoding="utf-8")
     except Exception:
         pass
 
@@ -72,7 +74,7 @@ class Mesh:
     source: str = ""
     machines: list[MeshMachine] = field(default_factory=list)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -219,8 +221,10 @@ def load_mesh(
         for key, entry in raw_machines.items():
             if not isinstance(entry, dict):
                 continue
-            ssh = entry.get("ssh") if isinstance(entry.get("ssh"), dict) else {}
-            dtssh = entry.get("dtssh") if isinstance(entry.get("dtssh"), dict) else {}
+            ssh_raw = entry.get("ssh")
+            ssh: dict[str, Any] = ssh_raw if isinstance(ssh_raw, dict) else {}
+            dtssh_raw = entry.get("dtssh")
+            dtssh: dict[str, Any] = dtssh_raw if isinstance(dtssh_raw, dict) else {}
             envs: list[MeshEnv] = []
             for env in ssh.get("environments", []) or []:
                 if isinstance(env, dict):

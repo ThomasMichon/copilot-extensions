@@ -12,11 +12,13 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 from agent_procutil import no_window_kwargs
 
 from agent_ssh import __main__ as cli
+from agent_ssh import fragment_registry
 from agent_ssh import mesh as mesh_mod
 
 SAMPLE = """
@@ -97,10 +99,11 @@ def test_json_projection_includes_machine_metadata(machines_file: Path) -> None:
 
 
 def test_mesh_status_json_includes_machine_metadata(
-    machines_file: Path, tmp_path: Path, monkeypatch, capsys,
+    machines_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(
-        cli.fragment_registry.FragmentRegistry,
+        fragment_registry.FragmentRegistry,
         "refresh",
         lambda _self: None,
     )
@@ -235,7 +238,9 @@ def test_discovery_stops_at_git_boundary(tmp_path: Path) -> None:
     assert mesh_mod.find_machines_file(sub) is None
 
 
-def test_inherited_git_directory_cannot_select_another_repo(tmp_path: Path, monkeypatch) -> None:
+def test_inherited_git_directory_cannot_select_another_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repos = [tmp_path / name for name in ("caller", "other")]
     for repo in repos:
         repo.mkdir()
@@ -248,20 +253,22 @@ def test_inherited_git_directory_cannot_select_another_repo(tmp_path: Path, monk
     assert mesh_mod.find_machines_file(caller) == caller / "machines.yaml"
 
 
-def test_git_lookup_timeout_does_not_fall_back(tmp_path: Path, monkeypatch) -> None:
+def test_git_lookup_timeout_does_not_fall_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     (tmp_path / "machines.yaml").write_text(SAMPLE, encoding="utf-8")
 
-    def timeout(argv, **kwargs):
+    def timeout(argv: list[str], **kwargs: Any) -> NoReturn:
         assert kwargs["timeout"] == 10
         raise subprocess.TimeoutExpired(argv, 10)
 
-    monkeypatch.setattr(mesh_mod.subprocess, "run", timeout)
+    monkeypatch.setattr(subprocess, "run", timeout)
     with pytest.raises(ValueError, match="timed out"):
         mesh_mod.find_machines_file(tmp_path)
 
 
 def test_discovery_without_git_stops_at_worktree_gitfile(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "machines.yaml").write_text(SAMPLE, encoding="utf-8")
     repo = tmp_path / "repo"
@@ -270,10 +277,10 @@ def test_discovery_without_git_stops_at_worktree_gitfile(
     sub = repo / "nested"
     sub.mkdir()
 
-    def unavailable(*_args, **_kwargs):
+    def unavailable(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise FileNotFoundError("git unavailable")
 
-    monkeypatch.setattr(mesh_mod.subprocess, "run", unavailable)
+    monkeypatch.setattr(subprocess, "run", unavailable)
     assert mesh_mod.find_machines_file(sub) is None
 
 
@@ -332,7 +339,8 @@ def test_explicit_fifo_source_fails_without_blocking(
     tmp_path: Path, via_symlink: bool, command: str,
 ) -> None:
     source = tmp_path / "machines.yaml"
-    os.mkfifo(source)
+    if sys.platform != "win32":  # skipped above; narrows os.mkfifo for type checking
+        os.mkfifo(source)
     if via_symlink:
         link = tmp_path / "linked.yaml"
         link.symlink_to(source)
@@ -348,9 +356,10 @@ def test_explicit_fifo_source_fails_without_blocking(
 
 @pytest.mark.parametrize("json_output", [False, True])
 def test_mesh_status_explicit_missing_source_is_failure(
-    tmp_path: Path, monkeypatch, capsys, json_output: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], json_output: bool,
 ) -> None:
-    monkeypatch.setattr(cli.fragment_registry.FragmentRegistry, "refresh", lambda _self: None)
+    monkeypatch.setattr(fragment_registry.FragmentRegistry, "refresh", lambda _self: None)
     args = argparse.Namespace(
         config_d=tmp_path, path=tmp_path / "absent.yaml",
         json=json_output, summary=False,

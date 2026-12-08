@@ -107,7 +107,9 @@ class RepoCandidate:
         return bool(self.required_by)
 
 
-def resolve_repo_path(name: str, entry: dict, srcroot: dict, plat: str) -> Path | None:
+def resolve_repo_path(
+    name: str, entry: dict[str, Any], srcroot: dict[str, Any], plat: str,
+) -> Path | None:
     """Resolve a repo's checkout path on ``plat`` from its registry entry.
 
     Paths in ``repos.yaml`` may be written with a ``~`` home shorthand (e.g. a
@@ -124,7 +126,7 @@ def resolve_repo_path(name: str, entry: dict, srcroot: dict, plat: str) -> Path 
     return None
 
 
-def read_registry(path: Path | None = None) -> dict:
+def read_registry(path: Path | None = None) -> dict[str, Any]:
     """Read ``repos.yaml`` (graceful): return ``{}`` when it is missing/unreadable."""
     path = path or registry_path()
     if not path.exists():
@@ -135,7 +137,7 @@ def read_registry(path: Path | None = None) -> dict:
         return {}
 
 
-def read_projects(path: Path | None = None) -> dict:
+def read_projects(path: Path | None = None) -> dict[str, Any]:
     """Read ``projects.yaml`` (graceful): return ``{}`` when missing/unreadable."""
     path = path or projects_path()
     if not path.exists():
@@ -146,7 +148,7 @@ def read_projects(path: Path | None = None) -> dict:
         return {}
 
 
-def read_global_config(path: Path | None = None) -> dict:
+def read_global_config(path: Path | None = None) -> dict[str, Any]:
     """Read the machine-wide agent-worktrees config, gracefully when absent."""
     path = path or global_config_path()
     if not path.is_file():
@@ -158,7 +160,7 @@ def read_global_config(path: Path | None = None) -> dict:
     return config if isinstance(config, dict) else {}
 
 
-def _project_config(project: Any) -> dict:
+def _project_config(project: Any) -> dict[str, Any]:
     """Read one adopted project's machine-local config without requiring agent-worktrees."""
     if not isinstance(project, dict) or not project.get("config_dir"):
         return {}
@@ -172,7 +174,9 @@ def _project_config(project: Any) -> dict:
     return config if isinstance(config, dict) else {}
 
 
-def _registered_repo_entry(repos: dict, name: str) -> tuple[str, dict] | None:
+def _registered_repo_entry(
+    repos: dict[str, Any], name: str,
+) -> tuple[str, dict[str, Any]] | None:
     """Return a canonical registry entry, matching repository names case-insensitively."""
     folded = name.casefold()
     for registered_name, entry in repos.items():
@@ -201,8 +205,8 @@ def _repo_requires_external_state(repo_path: Path) -> bool:
 
 
 def adopted_project_repos(
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> list[RepoCandidate]:
     """Resolve adopted project roots without evaluating supplemental bindings."""
     proj = projects if projects is not None else read_projects()
@@ -239,9 +243,9 @@ def _bound_supplement(
     project: Any,
     project_path: Path,
     *,
-    repos: dict,
-    srcroot: dict,
-    global_config: dict,
+    repos: dict[str, Any],
+    srcroot: dict[str, Any],
+    global_config: dict[str, Any],
     platform_name: str,
 ) -> RepoCandidate | None:
     """Resolve one project's active direct supplemental repository."""
@@ -289,7 +293,7 @@ def _bound_supplement(
 
 def resolve_registered_repo(
     name: str,
-    registry: dict | None = None,
+    registry: dict[str, Any] | None = None,
 ) -> tuple[str, Path] | None:
     """Resolve one canonical repos.yaml entry without requiring project adoption."""
     reg = registry if registry is not None else read_registry()
@@ -309,7 +313,7 @@ def resolve_registered_repo(
     return (canonical_name, path) if path is not None else None
 
 
-def registered_repos(registry: dict | None = None) -> list[RepoCandidate]:
+def registered_repos(registry: dict[str, Any] | None = None) -> list[RepoCandidate]:
     """Resolve every canonical repos.yaml entry without relationship evaluation."""
     reg = registry if registry is not None else read_registry()
     if not isinstance(reg, dict):
@@ -332,8 +336,8 @@ def registered_repos(registry: dict | None = None) -> list[RepoCandidate]:
 
 
 def candidate_repos(
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> list[RepoCandidate]:
     """Resolve adopted projects plus their declared supplemental package repositories.
 
@@ -397,9 +401,9 @@ def project_scope_repos(
     project_name: str,
     project_path: Path,
     project_anchor: Path | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
-    global_config: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
+    global_config: dict[str, Any] | None = None,
 ) -> list[RepoCandidate] | None:
     """Resolve one adopted project plus its direct required supplement.
 
@@ -736,8 +740,8 @@ def user_scoped_packages(
 
 def discover(
     machine: str | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
     require_enable: bool = False,
     accepted_machines: tuple[str, ...] | None = None,
 ) -> list[DiscoveredRepo]:

@@ -270,16 +270,16 @@ def inspect_repo_layout(
 
 
 def _adopted_repos(
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> list[discover.RepoCandidate]:
     return discover.candidate_repos(registry, projects)
 
 
 def resolve_repo(
     value: str,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> tuple[str, Path]:
     for candidate in _adopted_repos(registry, projects):
         if candidate.name.casefold() == value.casefold():
@@ -287,9 +287,9 @@ def resolve_repo(
             if not path.is_dir():
                 raise ManifestError(f"registered repo {name!r} is unavailable at {path}")
             return name, path
-    candidate = Path(value).expanduser()
-    if candidate.is_dir():
-        return candidate.resolve().name, candidate.resolve()
+    directory = Path(value).expanduser()
+    if directory.is_dir():
+        return directory.resolve().name, directory.resolve()
     raise ManifestError(
         f"repo {value!r} is neither a directory nor an adopted project name"
     )
@@ -318,8 +318,8 @@ def _git_path(repo_path: Path, argument: str) -> Path | None:
 
 def resolve_cwd_repo(
     cwd: Path | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
 ) -> tuple[str, Path, Path]:
     """Resolve the package-owning repository containing ``cwd``.
 
@@ -357,8 +357,8 @@ def resolve_cwd_repo(
 def inspect_layouts(
     machine: str,
     repo: str | None = None,
-    registry: dict | None = None,
-    projects: dict | None = None,
+    registry: dict[str, Any] | None = None,
+    projects: dict[str, Any] | None = None,
     accepted_machines: tuple[str, ...] | None = None,
 ) -> list[LayoutReport]:
     if repo:
