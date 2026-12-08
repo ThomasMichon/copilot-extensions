@@ -378,7 +378,7 @@ def test_native_and_resident_share_file_only_decisions_and_live_controls(tmp_pat
     monkeypatch.setattr(repos, "read_registry", lambda **k: pytest.fail("hook read registry"))
     monkeypatch.setattr(related, "installed_plugin_related_anchors", lambda: pytest.fail("hook read plugins"))
     monkeypatch.setattr(related, "list_related_grafted", lambda *a: pytest.fail("hook read topology"))
-    policy = main._ResidentHookPolicy(SimpleNamespace(
+    policy = main._ResidentHookPolicy(SimpleNamespace(  # type: ignore[arg-type]
         _merge_pre_decisions=lambda before, decision: {**before, **decision},
     ))
     monkeypatch.setattr(policy, "_module", lambda name: guard if name == "cross_repo_guard.py" else None)
