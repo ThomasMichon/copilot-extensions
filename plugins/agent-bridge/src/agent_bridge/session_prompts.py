@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import json
 import time
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 from . import queued_recovery
 from .adopted_turn import AdoptedTurnBusyError, host_gone, inspect_due, is_adopted
 from .db_events import PendingPromptRemovedError
+from .owned_passes import run_pass
 from .session_status import SessionStatus
 from .session_manager import DaemonDrainingError, Session, log
 from .session_stop import SESSION_NOT_RUNNING, SESSION_STOPPED
@@ -968,8 +970,11 @@ class _SessionPromptMixin:
             if (not session._lifecycle_lock.locked()
                     and self._db.count_pending_prompts(session.session_id) > 0):
                 await self._kick_pending_drain(session, allow_resume=False)
-        for session in sessions:
-            await self._kick_held_queue(session)
+        # A held queue's recovery may relaunch: each runs owned, under one budget.
+        await run_pass(self, "held_queue", {
+            session.session_id: functools.partial(self._kick_held_queue, session)
+            for session in sessions
+        })
         for session in sessions:
             await self._notify_host_reapable(session)
         from .managed_messages import drain_ready

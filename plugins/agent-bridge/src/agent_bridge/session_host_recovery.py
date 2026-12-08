@@ -352,9 +352,13 @@ class _SessionHostRecoveryMixin:
         if reattached:
             log.info("Reattached %d session(s) to surviving Session Hosts", reattached)
         if claim_hosts:
+            from .owned_passes import PASS_BUDGET_S
             from .pending_stop import retry_pending_stops
 
-            await retry_pending_stops(self)
+            # Owed stops reach their launches within what is left of the startup budget.
+            await retry_pending_stops(
+                self, budget=min(PASS_BUDGET_S, max(0.0, deadline - loop.time())),
+            )
         if claim_hosts and recover_cold:
             from .cold_outages import recover
 

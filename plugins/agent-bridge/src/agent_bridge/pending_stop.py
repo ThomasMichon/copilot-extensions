@@ -8,19 +8,22 @@ before it commits STOPPED. When the launch cannot be reached in time the stop
 is reported unconfirmed (:class:`StopUnconfirmedError`) and nothing is
 committed. The stop owed is recorded on the launch's index record
 (``pending_stop``), which a same-launch recovery keeps, and finished by
-:func:`retry_pending_stops` from the startup pass and the heartbeat. A resume
-of the session reattaches the launch and cancels the turn the stop was owed
-(:func:`honor_on_reattach`) instead of resuming it.
+:func:`retry_pending_stops` from the startup pass and the heartbeat, which
+reach every owed launch at once under one pass budget (:mod:`owned_passes`).
+A resume of the session reattaches the launch and cancels the turn the stop
+was owed (:func:`honor_on_reattach`) instead of resuming it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from . import owned_passes
 from .session_host.host_index import is_retiring, launch_identity
 from .session_status import SessionStatus
 
@@ -222,16 +225,36 @@ async def honor_on_reattach(manager: SessionManager, session: Session, rec: Any)
     return True
 
 
-async def retry_pending_stops(manager: SessionManager) -> int:
-    """Finish explicit stops reported unconfirmed; returns how many committed."""
+async def _retry(manager: SessionManager, sid: str) -> None:
+    retry: dict[str, tuple[int, float]] = manager.__dict__.setdefault("_pending_stop_retry", {})
+    try:
+        await manager.stop_session(sid, force=True, _pending_retry=True)
+    except Exception as exc:
+        failures = retry.get(sid, (0, 0.0))[0] + 1
+        delay = min(_RETRY_MAX_SECONDS, _RETRY_BASE_SECONDS * 2 ** min(failures - 1, 8))
+        retry[sid] = (failures, time.monotonic() + delay)
+        log.warning("Pending stop of session %s is still unconfirmed (%s); retrying in %.0fs",
+                    sid, exc, delay)
+        raise
+    retry.pop(sid, None)
+
+
+async def retry_pending_stops(manager: SessionManager, *, budget: float | None = None) -> int:
+    """Finish explicit stops reported unconfirmed; returns how many committed in ``budget``.
+
+    Every due stop reaches its launch at once as an owned task (one per
+    session) under the one pass ``budget``, so unreachable Hosts never hold up
+    the heartbeat or the startup pass (``budget`` defaults to
+    :data:`owned_passes.PASS_BUDGET_S`). A reach still running at the budget
+    finishes in the background; a failed one backs off, and either way the
+    ``pending_stop`` mark stays until a stop is confirmed.
+    """
     index = manager._host_index
     if index is None:
         return 0
-    retry: dict[str, tuple[int, float]] = manager.__dict__.setdefault(
-        "_pending_stop_retry", {},
-    )
+    retry: dict[str, tuple[int, float]] = manager.__dict__.setdefault("_pending_stop_retry", {})
     now = time.monotonic()
-    done = 0
+    due: dict[str, Any] = {}
     for rec in list(index.all()):
         sid = rec.session_id
         session = manager._sessions.get(sid)
@@ -240,15 +263,6 @@ async def retry_pending_stops(manager: SessionManager) -> int:
             or session._lifecycle_lock.locked() or retry.get(sid, (0, 0.0))[1] > now
         ):
             continue
-        try:
-            await manager.stop_session(sid, force=True, _pending_retry=True)
-        except Exception as exc:
-            failures = retry.get(sid, (0, 0.0))[0] + 1
-            delay = min(_RETRY_MAX_SECONDS, _RETRY_BASE_SECONDS * 2 ** min(failures - 1, 8))
-            retry[sid] = (failures, time.monotonic() + delay)
-            log.warning("Pending stop of session %s is still unconfirmed (%s); retrying in %.0fs",
-                        sid, exc, delay)
-            continue
-        retry.pop(sid, None)
-        done += 1
-    return done
+        due[sid] = functools.partial(_retry, manager, sid)
+    outcomes = await owned_passes.run_pass(manager, _KEY, due, budget=budget)
+    return sum(1 for outcome in outcomes.values() if not isinstance(outcome, BaseException))

@@ -221,6 +221,181 @@ async def test_a_failing_retry_backs_off_and_keeps_the_stop_owed(
     assert is_pending(restarted.indexed()) and restarted.order == []
 
 
+
+# -- review round 10: owed stops reach their launches under one pass budget ----
+
+
+def _more_sessions(world: _Restarted, count: int) -> list[str]:
+    """Add live stopped launches until ``count`` sessions (``s1`` first) exist."""
+    import dataclasses
+
+    sids = [f"s{i}" for i in range(1, count + 1)]
+    index = world.mgr._host_index
+    assert index is not None
+    for i, sid in enumerate(sids[1:], start=2):
+        session = Session(sid, sid, world.session.target)
+        session.status, session.acp_session_id, session.turn_count = (
+            SessionStatus.STOPPED, f"native-{i}", 1,
+        )
+        world.mgr._sessions[sid] = session
+        world.mgr._db.create_session(
+            session_id=sid, name=sid, agent_name=None, caller_id=None, target_dir=None,
+            target_type="command", status="stopped", now=1,
+            target_json=world.session.target.to_json(),
+        )
+        index.register(dataclasses.replace(
+            world.rec, session_id=sid, port=world.rec.port - i, nonce=f"nonce-{i}",
+        ))
+    return sids
+
+
+async def _owe_stops(world: _Restarted, count: int) -> list[str]:
+    """Leave an unconfirmed stop owed to ``count`` live launches (``s1`` first)."""
+    sids = _more_sessions(world, count)
+    index = world.mgr._host_index
+    assert index is not None
+    world.reachable = False
+    for sid in sids:
+        with pytest.raises(StopUnconfirmedError):
+            await world.mgr.stop_session(sid)
+    world.reachable = True
+    assert all(is_pending(index.get(sid)) for sid in sids)
+    return sids
+
+
+@pytest.mark.asyncio
+async def test_hanging_owed_stops_cost_one_pass_budget_and_are_never_doubled(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import owned_passes
+
+    sids = await _owe_stops(restarted, 3)
+    gate, reached = asyncio.Event(), []
+
+    async def hang(sid: str, **_kw: Any) -> None:
+        reached.append(sid)
+        await gate.wait()
+
+    monkeypatch.setattr(restarted.mgr, "stop_session", hang)
+    started = time.monotonic()
+    assert await asyncio.wait_for(retry_pending_stops(restarted.mgr, budget=0.05), 2.0) == 0
+    assert time.monotonic() - started < 1.0
+    assert sorted(reached) == sids  # every launch reached at once, not one by one
+
+    # A later pass leaves the reaches still running alone: never two per launch.
+    assert await retry_pending_stops(restarted.mgr, budget=0.05) == 0
+    assert sorted(reached) == sids
+    assert all(owned_passes.running(restarted.mgr, "pending_stop", sid) for sid in sids)
+    assert restarted.mgr._remote_reap_tasks  # the daemon is not idle while they run
+
+    # Shutdown cancels them; each stop stays owed to its launch.
+    assert await owned_passes.cancel_all(restarted.mgr) == 3
+    assert not any(owned_passes.running(restarted.mgr, "pending_stop", sid) for sid in sids)
+    index = restarted.mgr._host_index
+    assert index is not None and all(is_pending(index.get(sid)) for sid in sids)
+    assert not restarted.mgr._remote_reap_tasks
+
+
+@pytest.mark.asyncio
+async def test_hanging_owed_stops_never_hold_up_the_heartbeat_or_queued_delivery(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    from agent_bridge import owned_passes
+    from agent_bridge.heartbeat_loop import HeartbeatHooks, run_heartbeat_loop
+
+    sids = await _owe_stops(restarted, 3)
+    monkeypatch.setattr(owned_passes, "PASS_BUDGET_S", 0.05)
+    reached: list[str] = []
+
+    async def hang(_rec: Any, session: Session, **_kw: Any) -> bool:
+        reached.append(session.session_id)  # each reach waits out _REACH_SECONDS (20s)
+        await asyncio.sleep(3_600)
+        return True
+
+    monkeypatch.setattr(restarted.mgr, "_reattach_one", hang)
+    delivered = asyncio.Event()
+    # The step after recovery: queued delivery and the reapable refresh.
+    monkeypatch.setattr(
+        restarted.mgr, "refresh_host_reapable", AsyncMock(side_effect=lambda: delivered.set()),
+    )
+    hooks = HeartbeatHooks(
+        interval=lambda: 0.0, idle_interval=lambda: 3_600.0,
+        backoff=AsyncMock(return_value=False), recover_cold=AsyncMock(),
+        maintenance_ready=lambda: True,
+    )
+    state = SimpleNamespace(cold_recovery_ready=False)
+    loop = asyncio.create_task(run_heartbeat_loop(restarted.mgr, state, hooks))
+    try:
+        await asyncio.wait_for(delivered.wait(), timeout=2.0)
+        await asyncio.sleep(0.2)  # later ticks start no second reach
+        assert sorted(reached) == sids
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+        await owned_passes.cancel_all(restarted.mgr)
+    index = restarted.mgr._host_index
+    assert index is not None and all(is_pending(index.get(sid)) for sid in sids)
+    restarted.committed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_startup_pass_reaches_owed_stops_within_its_budget(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import owned_passes
+
+    sids = await _owe_stops(restarted, 3)
+    reached: list[str] = []
+
+    async def hang(sid: str, **_kw: Any) -> None:
+        reached.append(sid)
+        await asyncio.sleep(3_600)
+
+    monkeypatch.setattr(restarted.mgr, "stop_session", hang)
+    started = time.monotonic()
+    await asyncio.wait_for(
+        restarted.mgr.reattach_session_hosts(remote_recovery_timeout=0.2, recover_cold=False),
+        timeout=2.0,
+    )
+    assert time.monotonic() - started < 1.0
+    assert sorted(reached) == sids
+    await owned_passes.cancel_all(restarted.mgr)
+    index = restarted.mgr._host_index
+    assert index is not None and all(is_pending(index.get(sid)) for sid in sids)
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_held_queue_recovery_never_holds_up_the_others(
+    restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import owned_passes
+
+    sids = _more_sessions(restarted, 3)
+    monkeypatch.setattr(owned_passes, "PASS_BUDGET_S", 0.05)
+    kicked: list[str] = []
+    notified: list[str] = []
+
+    async def kick(session: Session) -> None:
+        kicked.append(session.session_id)
+        if session.session_id == "s1":  # its recovery relaunch hangs
+            await asyncio.sleep(3_600)
+
+    async def notify(session: Session) -> None:
+        notified.append(session.session_id)
+
+    monkeypatch.setattr(restarted.mgr, "_kick_held_queue", kick)
+    monkeypatch.setattr(restarted.mgr, "_notify_host_reapable", notify)
+
+    await asyncio.wait_for(restarted.mgr.refresh_host_reapable(), timeout=2.0)
+    assert sorted(kicked) == sids and sorted(notified) == sids
+    await asyncio.wait_for(restarted.mgr.refresh_host_reapable(), timeout=2.0)
+    assert kicked.count("s1") == 1 and kicked.count("s2") == 2  # never two per session
+    assert await owned_passes.cancel_all(restarted.mgr) == 1
+
+
 @pytest.mark.asyncio
 async def test_a_resume_cancels_the_owed_turn_instead_of_resuming_it(
     restarted: _Restarted, monkeypatch: pytest.MonkeyPatch,
