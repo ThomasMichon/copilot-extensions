@@ -96,6 +96,28 @@ def test_application_selection_is_read_only_and_pins_the_nested_interpreter(
     assert {path: path.read_bytes() for path in home.rglob("*") if path.is_file()} == before
 
 
+@pytest.mark.parametrize("separator", [".", "+"])
+@pytest.mark.parametrize("completion_current", [False, True])
+def test_repaired_application_keeps_its_original_construction_identity(
+    installed: tuple[Path, Path, Path], separator: str, completion_current: bool,
+) -> None:
+    home, original, _ = installed
+    repaired = original.with_name(original.name + separator + "repair." + "e" * 32)
+    original.rename(repaired)
+    (repaired.parent.parent / "current-version").write_text(repaired.name + "\n", encoding="utf-8")
+    if completion_current:
+        marker = repaired / ".install-complete.json"
+        record = json.loads(marker.read_bytes())
+        record["version"] = repaired.name
+        marker.write_text(json.dumps(record), encoding="utf-8")
+        observed = selection.read_manager_selection(home)
+        assert observed.version == "1.2.3"
+        assert Path(observed.invocation[0]).is_relative_to(repaired)
+    else:
+        with pytest.raises(selection.ManagerSelectionRefused, match="completion refused"):
+            selection.read_manager_selection(home)
+
+
 @pytest.mark.parametrize("part", [
     "application.json", "pyproject.toml", ".venv/pyvenv.cfg",
     ".runtime-bootstrap/runtime_launcher.py", "interpreter", "command",

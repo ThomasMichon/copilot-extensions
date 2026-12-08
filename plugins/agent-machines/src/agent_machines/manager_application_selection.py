@@ -58,7 +58,9 @@ def validate_application(content: bytes, generation: str) -> str:
         )
         or len(set(commands)) != len(commands) or "worktree-manager" not in commands
         or not isinstance(construction, dict)
-        or construction.get("runtime_version") != generation
+        or construction.get("runtime_version") not in (
+            generation, re.sub(r"[.+]repair\.[0-9a-f]{32}$", "", generation),
+        )
         or not isinstance(construction.get("payload_hash"), str)
         or re.fullmatch(r"[0-9a-f]{64}", construction["payload_hash"]) is None
     ):

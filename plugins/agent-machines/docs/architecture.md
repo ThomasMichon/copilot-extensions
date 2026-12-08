@@ -666,6 +666,8 @@ Current application slots instead use their root `pyproject.toml`,
 `application.json` and nested `.venv` interpreter/configuration, without requiring
 the old payload source tree. The declaration must identify Manager, its root
 binding and the selected construction; its payload hash must match completion.
+The owner's optional repair suffix may extend that construction's original
+runtime version, while completion must still name the exact selected generation.
 The reader recognizes the root-bound global selector's known POSIX/Windows
 renderings without importing a selected renderer or running the selector.
 Only the literal installation-root binding is normalized for recognition.
