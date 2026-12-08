@@ -63,6 +63,17 @@ Scoped GraphQL errors invalidate that member; unscoped errors invalidate the
 response. Head/base and PR mutation evidence must remain equal across pages,
 but this is not an atomic multi-page provider snapshot.
 
+Scoped error reasons use `provider-member-error:<kind>:<area>`. Kind is one of
+`forbidden`, `not-found`, `internal`, `service-unavailable`, `unprocessable`,
+`node-limit` or `other`, derived only from an allowlisted provider error type.
+Area is `candidate`, `labels`, `reviews`, `checks` or `other`, derived from the
+fixed query's field path. Multiple errors that disagree use `mixed` for that
+component. Raw messages, paths, extension values and unknown type names are
+never emitted. These categories are diagnostic only: they neither prove a
+credential problem nor authorize retries, access changes or a partial snapshot.
+Older providers can return the generic `provider-member-error`; callers must
+continue treating every unavailable member as unavailable regardless of reason.
+
 The envelope identifies `schema`, version, provider, API, GraphQL endpoint and
 repository. It includes the last validated `quota` (`cost`, `remaining`,
 `reset_at`), optional `backoff` (`resource`, Unix-seconds `not_before`,
