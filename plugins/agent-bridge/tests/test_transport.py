@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1465,6 +1467,62 @@ class TestLocalResolveBridgeFallback:
         _args, _cwd, env = await resolve_local_launch(target)
 
         assert env["COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"] == expected
+
+    @pytest.mark.asyncio
+    async def test_native_resume_without_worktree_reuses_explicit_cwd(self, tmp_path: Path) -> None:
+        # A session created in an explicit directory never had a worktree.
+        # Resuming it must relaunch in that directory, not `resolve --new`.
+        executable = tmp_path / "copilot.exe"
+        executable.touch()
+        target = SpawnTarget(
+            type="local", cwd=str(tmp_path), project="test-chamber",
+            explicit_cwd=True, native_resume_id="native-1",
+            copilot_path=str(executable),
+        )
+        with patch(
+            "agent_bridge.transport._resolve_worktree",
+            new=AsyncMock(side_effect=AssertionError("resume must not create a worktree")),
+        ):
+            args, cwd, _env = await resolve_local_launch(target)
+        assert args[0] == str(executable)
+        assert cwd == str(tmp_path)
+        assert target.worktree_id is None
+
+    @pytest.mark.asyncio
+    async def test_native_resume_of_bound_worktree_uses_owner(self, tmp_path: Path) -> None:
+        target = SpawnTarget(
+            type="local", cwd=str(tmp_path), project="test-chamber",
+            worktree_id="wt-bound", explicit_cwd=True, native_resume_id="native-1",
+        )
+        plan = {"launch": {"worktree_id": "wt-bound", "work_dir": str(tmp_path), "cmd": ["owner-copilot"]}}
+        resolver = AsyncMock(return_value=plan)
+        with patch("agent_bridge.transport._resolve_worktree", new=resolver):
+            await resolve_local_launch(target)
+        resolver.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_timed_out_resolve_kills_resolver_child(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A caller timeout cancels the resolve; the hung resolver child must be
+        # killed so retries do not pile up behind it.
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", "import time; time.sleep(120)"],
+        )
+        spawned: list[Any] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def capture(*argv: Any, **kw: Any) -> Any:
+            proc = await real_exec(*argv, **kw)
+            if argv and argv[0] == sys.executable:
+                spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", capture)
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(_resolve_worktree(target, dict(os.environ)), 3)
+        assert len(spawned) == 1
+        assert spawned[0].returncode is not None
 
     @pytest.mark.asyncio
     async def test_local_new_sends_bridge(self) -> None:

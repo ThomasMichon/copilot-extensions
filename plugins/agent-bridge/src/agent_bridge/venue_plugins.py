@@ -85,7 +85,7 @@ async def prepare_local_plugins(
 
     def prepare_checkout():
         check_cancelled()
-        direct_launch = not target.project or (target.explicit_cwd and not target.native_resume_id)
+        direct_launch = not target.uses_worktree_owner
         # Managed plans may run opaque setup wrappers. Their selected environment
         # supplies the packaging CLI, not proof of the wrapper's eventual backend.
         executable = _find_copilot(

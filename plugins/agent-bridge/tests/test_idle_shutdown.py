@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import pytest
+
 from agent_bridge.app import _count_active_sessions
 from agent_bridge.models import SessionStatus
 
@@ -47,3 +49,38 @@ def test_zero_when_all_terminal():
 
 def test_empty_is_zero():
     assert _count_active_sessions(_FakeMgr([])) == 0
+
+async def _launch_blocked_in_preparation(session_manager, monkeypatch, start):
+    """Hold a create/resume inside preparation; return (task, release)."""
+    import asyncio
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked(*_a, **_k):
+        entered.set()
+        await release.wait()
+        raise RuntimeError("preparation failed")
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", blocked)
+    task = asyncio.create_task(start())
+    await asyncio.wait_for(entered.wait(), 5)
+    return task, release
+
+
+@pytest.mark.asyncio
+async def test_in_flight_create_counts_as_active(session_manager, monkeypatch):
+    # A create spends its preparation (worktree resolve, slow Copilot start)
+    # before the session is registered; idle shutdown must not fire meanwhile.
+    from agent_bridge.transport import SpawnTarget
+
+    task, release = await _launch_blocked_in_preparation(
+        session_manager, monkeypatch,
+        lambda: session_manager.start_session(SpawnTarget(type="local", cwd=".")),
+    )
+    assert session_manager.list_sessions() == []
+    assert _count_active_sessions(session_manager) == 1
+    release.set()
+    with pytest.raises(RuntimeError, match="preparation failed"):
+        await task
+    assert _count_active_sessions(session_manager) == 0

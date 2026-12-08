@@ -17,6 +17,7 @@ from .acp_call_log import acp_call, launch_stall_details
 from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
+from .launch_activity import tracked as _launch_tracked
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .owned_workspace import acquire_start, prepare_session
@@ -81,6 +82,7 @@ class _SessionStartMixin:
                 return s
         return None
 
+    @_launch_tracked
     async def start_session(
         self,
         target: SpawnTarget,

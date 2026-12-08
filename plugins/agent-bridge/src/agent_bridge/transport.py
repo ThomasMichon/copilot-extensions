@@ -177,6 +177,23 @@ def _wrap_batch_for_windows(
     return args
 
 
+async def _kill_resolver(proc: asyncio.subprocess.Process) -> None:
+    """Kill an unfinished ``agent-worktrees resolve`` child and its tree."""
+    if proc.returncode is not None:
+        return
+    if sys.platform == "win32":
+        await terminate_windows_tree(proc, grace=0.0)
+    elif not safe_killpg(proc.pid, signal.SIGKILL):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), 5)
+    except (asyncio.TimeoutError, TimeoutError, ProcessLookupError):
+        pass
+
+
 async def _resolve_worktree(
     target: SpawnTarget, env: dict[str, str],
 ) -> dict[str, Any]:
@@ -197,7 +214,7 @@ async def _resolve_worktree(
     # inside the target repo, so without --project it fails "could not resolve a
     # project".
     base_args = list(prefix)
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.uses_worktree_owner:
         base_args += ["--project", target.project]
     base_args += ["resolve", "--json", "--no-resume"]
     if target.native_resume_id:
@@ -230,15 +247,24 @@ async def _resolve_worktree(
             creationflags=_creation_flags(),
         )
         from .startup_progress import current, preparation_output
-        if current() is None:
-            out, err = await p.communicate()
-        else:
-            from agent_procutil.streaming import communicate_progress
-            out, err = await communicate_progress(
-                p, on_output=lambda name, chunk: preparation_output(
-                    chunk, parse_phase=name == "stderr",
-                ),
-            )
+        try:
+            if current() is None:
+                out, err = await p.communicate()
+            else:
+                from agent_procutil.streaming import communicate_progress
+                out, err = await communicate_progress(
+                    p, on_output=lambda name, chunk: preparation_output(
+                        chunk, parse_phase=name == "stderr",
+                    ),
+                )
+        except BaseException:
+            # A caller timeout cancels this await but not the child. Kill the
+            # resolver tree so a retry does not pile up behind a still-running
+            # (possibly hung) earlier resolver.
+            if p.returncode is None:
+                log.warning("Killing unfinished worktree resolver pid=%s", p.pid)
+                await asyncio.shield(_kill_resolver(p))
+            raise
         if p.returncode is None:  # communicate() has always reaped the child
             raise RuntimeError("Worktree resolve exited without a status")
         return p.returncode, out, err
@@ -522,7 +548,7 @@ async def resolve_local_launch(
     env.update(target.env)
     record_path = None
 
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.uses_worktree_owner:
         # Stage 6: create/resume the worktree. Failures propagate (no retry).
         with tracker.stage(ConnectStage.WORKTREE, f"project={target.project}"):
             plan = await _resolve_worktree(target, env)
@@ -718,7 +744,7 @@ def _unguarded_remote_cmd(
     copilot = target.copilot_path or "copilot"
     breadcrumb = _breadcrumb_prelude(session_id)
 
-    if target.project and (not target.explicit_cwd or target.native_resume_id):
+    if target.uses_worktree_owner:
         # ``--json`` marks the launch as non-interactive: it forces the
         # binstub's ``resolve`` step to skip the TTY picker and resolve the
         # worktree deterministically (by ``--worktree-id`` or ``--new``).
@@ -976,8 +1002,7 @@ async def prepare_ssh_launch(
     # The plan's ``worktree_id``/``work_dir`` override any configured cwd.
     plan_environment = {}
     if (
-        target.project
-        and (not target.explicit_cwd or target.native_resume_id)
+        target.uses_worktree_owner
         and (
             not target.worktree_id or not target.cwd
             or target.static_plugin_args is not None
@@ -1051,7 +1076,7 @@ async def prepare_ssh_launch(
 
         environment = {**target.env, **plan_environment}
         if target.copilot_path and (
-            not target.project or (target.explicit_cwd and not target.native_resume_id)
+            not target.uses_worktree_owner
         ):
             environment["COPILOT_PATH"] = target.copilot_path
         with tracker.stage(ConnectStage.TARGET_BINSTUB, "prepare receiver repository plugins"):
