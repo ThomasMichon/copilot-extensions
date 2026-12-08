@@ -88,7 +88,6 @@ class SearchEngine:
             candidate_limit *= _FILTER_CANDIDATE_BOOST
         return candidate_limit
 
-    @source_read
     def search_detailed(
         self,
         query: str,
@@ -110,28 +109,15 @@ class SearchEngine:
         if mode not in ("vector", "fts", "hybrid"):
             raise ValueError("invalid search mode")
 
+        self._detailed_preflight(mode)
+        filters: dict[str, Any] = {
+            "limit": limit, "source": source, "language": language,
+            "file_path_glob": file_path_glob, "repo": repo, "labels": labels,
+            "camera": camera, "voice": voice,
+        }
         if mode == "fts":
-            if not self._fts_available():
-                raise RuntimeError("FTS index is not available")
-            hits = self._store.fts_search(
-                query,
-                limit=limit,
-                source=source,
-                language=language,
-                file_path_glob=file_path_glob,
-                repo=repo,
-                labels=labels,
-                camera=camera,
-                voice=voice,
-                strict=True,
-            )
-            return SearchExecution(
-                hits=hits,
-                mode="fts",
-                score_type="bm25",
-            )
+            return self._finish_detailed(query, mode, {}, [], [], **filters)
 
-        fts_available = self._fts_available() if mode == "hybrid" else False
         target_models = [model] if model else list(self._engine_clients)
         unknown = [model_id for model_id in target_models
                    if model_id not in self._engine_clients]
@@ -155,6 +141,48 @@ class SearchEngine:
                 logger.warning("Engine for model '%s' unavailable", model_id)
                 unavailable.append(model_id)
 
+        return self._finish_detailed(
+            query, mode, vectors, target_models, unavailable, **filters,
+        )
+
+    @source_read
+    def _detailed_preflight(self, mode: str) -> None:
+        if mode in ("fts", "hybrid"):
+            available = self._fts_available()
+            if mode == "fts" and not available:
+                raise RuntimeError("FTS index is not available")
+
+    @source_read
+    def _finish_detailed(
+        self,
+        query: str,
+        mode: str,
+        vectors: dict[str, Any],
+        target_models: list[str],
+        unavailable: list[str],
+        *,
+        limit: int,
+        source: str | None,
+        language: str | None,
+        file_path_glob: str | None,
+        repo: str | None,
+        labels: list[str] | None,
+        camera: list[str] | None,
+        voice: list[str] | None,
+    ) -> SearchExecution:
+        from agent_index.engine.client import EngineUnavailableError
+
+        if mode == "fts":
+            if not self._fts_available():
+                raise RuntimeError("FTS index is not available")
+            hits = self._store.fts_search(
+                query, limit=limit, source=source, language=language,
+                file_path_glob=file_path_glob, repo=repo, labels=labels,
+                camera=camera, voice=voice, strict=True,
+            )
+            return SearchExecution(hits=hits, mode="fts", score_type="bm25")
+
+        fts_available = self._fts_available() if mode == "hybrid" else False
         used = list(vectors)
         if mode == "vector":
             if not vectors:
