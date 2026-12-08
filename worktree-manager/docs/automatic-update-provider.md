@@ -64,13 +64,22 @@ Successful observations return exit 0. Unknown verbs/options return syntax
 exit 2 before policy observation. Without `--json`, successful output is the
 same object formatted for reading.
 
-The capabilities are `ownership-v1`, `automatic-trigger-receiver-v1` and
-`unattended-receiver-v1`; `automatic_triggers` lists the three supported origins.
+The capabilities are `ownership-v1`, `automatic-trigger-receiver-v1`,
+`unattended-receiver-v1` and `queued-automatic-ownership/v1`;
+`automatic_triggers` lists the three supported origins.
 These declare the installed update receiver's syntax and admission behavior,
 not policy consent, worker readiness, enrollment, fresh-bootstrap support or
 native lifetime qualification. Observations do not acquire locks, register
 startup, start workers, submit updates or change policy. Mutation and lifecycle
 verbs (including `enable`, `enroll`, `disable`, `ensure` and `run`) are not public.
+
+`queued-automatic-ownership/v1` projects the executing Manager's shared update
+driver support: raw automatic engine work rechecks ownership under the queue
+executor's existing execution lock, and this Manager's policy writer shares
+that lock. It does not declare support for a separately selected engine or an
+already-running older queue worker. A consumer must retain its compatible
+baseline unless the actual effect owner supports the needed boundary; a newer
+payload, observation or package version does not upgrade another executor.
 
 Consumers must query the exact immutable Manager generation they would execute,
 not an ambient command or newer payload. Version-1 JSON readers may ignore
