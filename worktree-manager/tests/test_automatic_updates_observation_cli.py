@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import pytest
+from update_driver import QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY
 
 from worktree_manager import __main__ as manager
 from worktree_manager import automatic_updates_observation_cli as cli
@@ -44,6 +45,7 @@ def test_capability_discovery_does_not_resolve_or_read_policy(
     report = json.loads(capsys.readouterr().out)
     assert report["schema"] == cli.SCHEMA and report["version"] == 1
     assert "automatic-trigger-receiver-v1" in report["capabilities"]
+    assert QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY in report["capabilities"]
     assert set(report["automatic_triggers"]) == {"manager", "external", "legacy-agent-machines"}
 
 
@@ -142,4 +144,5 @@ def test_real_dispatcher_reports_selected_receiver_without_creating_installation
     assert report["policy"]["owner"] == "disabled"
     assert "automatic-trigger-receiver-v1" in report["capabilities"]
     assert "unattended-receiver-v1" in report["capabilities"]
+    assert QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY in report["capabilities"]
     assert report["root"] == str(root) and not root.exists()

@@ -47,11 +47,35 @@ def test_positive_protocol_is_generation_bound_and_read_only(
     result = capability.negotiate_manager_capability(runner=runner, home=manager_home)
     assert result.selection == selected
     assert result.mode == mode
+    assert not result.queued_automatic_ownership
     assert runner.calls == (
         [["--version"], ["--help"], ["automatic-updates", "ownership", "--json"]]
         if mode == "guarded" else [["--version"], ["--help"]]
     )
     assert {path: path.read_bytes() for path in manager_home.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("declared,expected", [
+    ([], False),
+    (["queued-automatic-ownership/v1"], True),
+    (["queued-automatic-ownership/v2"], False),
+    (["future-capability", "queued-automatic-ownership/v1"], True),
+])
+def test_queued_ownership_support_comes_from_selected_receiver_not_package_version(
+    manager_home: Path, declared: list[str], expected: bool,
+) -> None:
+    install(manager_home, retained=True)
+    selected = manager_selection.read_manager_selection(manager_home)
+    runner = ProtocolRunner(selected, CURRENT_HELP)
+    reply = ownership_reply(selected.root)
+    reply["capabilities"].extend(declared)
+    runner.replies[("automatic-updates", "ownership", "--json")] = Reply(stdout=json.dumps(reply))
+    result = capability.negotiate_manager_capability(runner=runner, home=manager_home)
+    assert result.selection == selected and result.mode == "guarded"
+    assert result.queued_automatic_ownership is expected
+    assert runner.calls == [
+        ["--version"], ["--help"], ["automatic-updates", "ownership", "--json"],
+    ]
 
 
 def test_guarded_protocol_requires_fixed_retained_invocation(manager_home: Path) -> None:
