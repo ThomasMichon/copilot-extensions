@@ -582,3 +582,73 @@ def test_creation_replay_facts_distinguish_conflicting_model_seeds(
     assert {**base_facts, "model_selection": seed_a} != {**base_facts, "model_selection": seed_b}
 
 
+def test_bare_resume_flag_does_not_consume_following_option(
+    _isolated_copilot_home: Path,
+) -> None:
+    _write_settings(
+        _isolated_copilot_home,
+        {"model": "auto", "effortLevel": "high", "contextTier": "long_context"},
+    )
+    flags = prefs.resolve_launch_pref_flags(
+        ["--resume", "--context", "default"], resuming=True,
+    )
+    assert flags == []
+    assert sms.selection_from_cli_args(["-r", "--model", "gpt-6.2-astra"]) == (
+        sms.SessionModelSelection(model="gpt-6.2-astra")
+    )
+
+
+def test_deregister_preserves_persisted_context_when_events_omit_context_tier(
+    tmp_path: Path, _isolated_copilot_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_events(
+        _isolated_copilot_home,
+        _SESSION_ID,
+        [
+            {
+                "type": "session.model_change",
+                "data": {
+                    "source": "model_picker",
+                    "newModel": "gpt-6.2-astra",
+                    "reasoningEffort": "high",
+                    "contextTier": None,
+                },
+            }
+        ],
+    )
+    yaml_path = tmp_path / "wt-ctx-keep.yaml"
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-ctx-keep",
+        branch="worktree/wt-ctx-keep",
+        worktree_path=str(tmp_path / "wt"),
+        repo="demo",
+        machine="host",
+        platform="linux",
+        started_at="2026-12-07T00:00:00",
+        last_resumed_at="2026-12-07T00:00:00",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+        sessions=[tracking.SessionEntry(session_id=_SESSION_ID, started_at="2026-12-07T00:00:00")],
+        model_selection=sms.SessionModelSelection(
+            model="gpt-6.1-sol", reasoning_effort="medium", context_tier="long_context",
+        ),
+    )
+    tracking.save_record(rec, yaml_path)
+    monkeypatch.setattr(
+        "agent_worktrees.tracking_session_deregistration_write.require_project_record_mutation",
+        lambda _rec: None,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.tracking_session_deregistration_write.stop_fsmonitor_daemon",
+        lambda _path: None,
+    )
+    apply_session_deregister({"yaml_path": str(yaml_path), "session_id": _SESSION_ID})
+    reloaded = tracking.load_record(yaml_path)
+    assert reloaded.model_selection == sms.SessionModelSelection(
+        model="gpt-6.2-astra", reasoning_effort="high", context_tier="long_context",
+    )
+
+
+

@@ -130,9 +130,13 @@ def apply_session_deregister(args: dict[str, Any]) -> dict[str, Any]:
 
                         observed = session_model_state.read_session_model_selection(session_id)
                         if not observed.is_empty():
-                            entry.model_selection = observed
+                            prior_entry = session_model_state.record_selection(record, session_id)
+                            merged = session_model_state.combine_observed_and_persisted(
+                                observed, prior_entry,
+                            )
+                            entry.model_selection = merged
                             if retires_current:
-                                record.model_selection = observed
+                                record.model_selection = merged
                     except Exception:
                         pass
                     cast(Any, tracking)._next_lifecycle_revision(record, session_id)

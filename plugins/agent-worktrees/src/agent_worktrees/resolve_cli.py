@@ -748,9 +748,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
         profile = _resolve_profile(config, state.args)
         try:
             result = _create_worktree_core(
-                config,
-                profile=profile,
-                no_mux=True,
+                config, profile=profile, no_mux=True,
                 kind="bridge" if getattr(state.args, "bridge", False) else "session",
                 parent_session=getattr(state.args, "parent_session", None),
                 caller_worktree=getattr(state.args, "caller_worktree", None),
@@ -759,6 +757,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
                 pending_seed=getattr(state.args, "seed", None),
                 defer_projections=getattr(state.args, "defer_projections", False),
                 identity_mode="tuple-v1",
+                copilot_args=getattr(state.args, "copilot_args", None) or None,
             )
         except getattr(_core(), "CoordinationReadinessFailure") as exc:
             return cast(int, _core()._emit_coordination_rejection(exc.readiness, json_out=True))

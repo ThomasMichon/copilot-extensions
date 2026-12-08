@@ -73,7 +73,8 @@ def _iter_native_flags(args: Sequence[str]) -> list[tuple[str, str | None]]:
     """Parse native Copilot options operand-aware, skipping values of other options."""
     from agent_remote_driver.native_arguments import VALUE_OPTIONS
 
-    value_flags = VALUE_OPTIONS | {"-C", "--resume", "-r"}
+    value_flags = VALUE_OPTIONS | {"-C"}
+    optional_value_flags = {"--resume", "-r"}
     parsed: list[tuple[str, str | None]] = []
     idx = 0
     while idx < len(args):
@@ -87,6 +88,14 @@ def _iter_native_flags(args: Sequence[str]) -> list[tuple[str, str | None]]:
         if sep:
             parsed.append((flag, _clean(rest)))
             idx += 1
+            continue
+        if flag in optional_value_flags:
+            if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                parsed.append((flag, _clean(args[idx + 1])))
+                idx += 2
+            else:
+                parsed.append((flag, None))
+                idx += 1
             continue
         if flag in value_flags:
             val = _clean(args[idx + 1]) if idx + 1 < len(args) else None
@@ -571,6 +580,25 @@ def record_selection(
     return wt_sel
 
 
+def combine_observed_and_persisted(
+    observed: SessionModelSelection,
+    persisted: SessionModelSelection | None,
+) -> SessionModelSelection:
+    """Merge an authoritative live observation with persisted fallback.
+
+    When *observed* carries a model, its effort and Fusion tier are authoritative
+    (preserving explicit clears) while ``context_tier`` falls back to *persisted*.
+    """
+    if observed.model is not None:
+        return SessionModelSelection(
+            model=observed.model,
+            reasoning_effort=observed.reasoning_effort,
+            fusion_tier=observed.fusion_tier,
+            context_tier=observed.context_tier or (persisted.context_tier if persisted else None),
+        )
+    return observed.merge_fallback(persisted)
+
+
 def resolve_resume_selection(
     resume_session: str | None,
     *,
@@ -592,15 +620,7 @@ def resolve_resume_selection(
     )
     if observation.uncertain:
         return SessionModelSelection()
-    observed = observation.selection
-    if observed.model is not None:
-        return SessionModelSelection(
-            model=observed.model,
-            reasoning_effort=observed.reasoning_effort,
-            fusion_tier=observed.fusion_tier,
-            context_tier=observed.context_tier or (persisted.context_tier if persisted else None),
-        )
-    return observed.merge_fallback(persisted)
+    return combine_observed_and_persisted(observation.selection, persisted)
 
 
 def merge_selection_into_target(target: Any, current: Any) -> None:
