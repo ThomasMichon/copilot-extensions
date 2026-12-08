@@ -428,6 +428,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         labels: list[str] | None = None,
         camera: list[str] | None = None,
         voice: list[str] | None = None,
+        deduplicate: bool = False,
     ) -> list[SearchResult]:
         """Pure vector search using one model, hydrated from content store."""
         vt = self.get_vector_table(model_id)
@@ -445,8 +446,9 @@ class MultiModelStore(_ItemRepresentationMixin):
             file_path_glob=file_path_glob, repo=repo, labels=labels,
             camera=camera, voice=voice, repo_matcher=self._repo_matcher,
         )
-        deduped = _deduplicate_by_content(results)
-        return deduped[:limit]
+        if deduplicate:
+            results = _deduplicate_by_content(results)
+        return results[:limit]
 
     def _vector_table_for_chunk(
         self, chunk_id: str,
@@ -620,7 +622,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         normalized = _normalize_scores(deduped)
         return normalized[:limit]
 
-    @source_fts_read
+    @source_read
     def search_all(
         self,
         vectors_by_model: dict[str, np.ndarray[Any, Any]],
@@ -643,7 +645,12 @@ class MultiModelStore(_ItemRepresentationMixin):
         Embeds the query with each model's engine (done upstream), runs
         vector search on each model's table, adds FTS if available, and
         fuses all ranked lists with weighted RRF.
+
+        An explicitly empty ``fts_hits`` selects vector-only fusion. Other
+        calls retain the source-aware FTS coverage gate.
         """
+        if fts_hits != [] and self._source_domain is not None:
+            self._source_domain.require_fts(self._content)
         candidate_limit = max(limit * 5, 50)
         if source or repo or labels or camera or voice:
             candidate_limit *= _FILTER_CANDIDATE_BOOST
@@ -717,12 +724,14 @@ class MultiModelStore(_ItemRepresentationMixin):
         labels: list[str] | None = None,
         camera: list[str] | None = None,
         voice: list[str] | None = None,
+        strict: bool = False,
     ) -> list[SearchResult]:
         """Pure BM25 full-text search via the shared content store."""
         fts_hits = self._content.fts_search(
             query_text, limit=limit,
             source=source, language=language,
             file_path_glob=file_path_glob, repo=repo,
+            strict=strict,
         )
         if not fts_hits:
             return []
