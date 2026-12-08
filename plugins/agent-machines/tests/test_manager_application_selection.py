@@ -96,6 +96,32 @@ def test_application_selection_is_read_only_and_pins_the_nested_interpreter(
     assert {path: path.read_bytes() for path in home.rglob("*") if path.is_file()} == before
 
 
+@pytest.mark.parametrize("ambient", ["different", "missing"])
+def test_root_bound_application_does_not_depend_on_ambient_home(
+    installed: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, ambient: str,
+) -> None:
+    home, slot, _ = installed
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
+    for key in ("HOME", "USERPROFILE"):
+        if ambient == "missing":
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, str(home.parent / "other-home"))
+    observed = selection.read_manager_selection(home)
+    assert observed.root == slot.parent.parent and observed.version == "1.2.3"
+
+
+@pytest.mark.parametrize("override", ["relative", "~/.worktree-manager", "other-root"])
+def test_application_override_still_must_name_the_observed_root(
+    installed: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, override: str,
+) -> None:
+    home, _, _ = installed
+    value = str(home / override) if override == "other-root" else override
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", value)
+    with pytest.raises(selection.ManagerSelectionRefused, match="root"):
+        selection.read_manager_selection(home)
+
+
 @pytest.mark.parametrize("separator", [".", "+"])
 @pytest.mark.parametrize("completion_current", [False, True])
 def test_repaired_application_keeps_its_original_construction_identity(

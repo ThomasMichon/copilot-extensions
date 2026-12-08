@@ -658,7 +658,7 @@ from the declared package version. Unknown stubs/layouts, custom roots,
 linked/reparse inputs and incomplete selections refuse recognition. A POSIX
 retained interpreter may itself be a link; its parent and payload may not.
 The literal launcher root must be absolute and agree with the policy root:
-an override containing unexpanded `~` is refused. Without an override, the
+an override containing unexpanded `~` is refused. Without an override, a legacy
 launcher uses `HOME` on POSIX and `USERPROFILE` on Windows; a conflicting
 policy/supplied home is not evidence that the launcher selects that installation.
 
@@ -671,6 +671,8 @@ runtime version, while completion must still name the exact selected generation.
 The reader recognizes the root-bound global selector's known POSIX/Windows
 renderings without importing a selected renderer or running the selector.
 Only the literal installation-root binding is normalized for recognition.
+Without an override, that verified embedded root applies independently of
+ambient `HOME`/`USERPROFILE`; an override must still name the observed root.
 Application declarations retain the install owner's four-MiB byte bound.
 Missing or malformed application metadata never falls back to another layout.
 This remains limited to the standard user-local root; it does not select or

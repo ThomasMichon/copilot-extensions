@@ -209,13 +209,7 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
             "legacy compatibility requires the standard user-local Manager root"
         )
     override = os.environ.get("WORKTREE_MANAGER_ROOT")
-    if override:
-        launcher_root = Path(override)
-    elif native_home:
-        launcher_root = Path(native_home) / ".worktree-manager"
-    else:
-        raise ManagerSelectionRefused("Manager launcher root environment is unavailable")
-    if not launcher_root.is_absolute() or launcher_root != root:
+    if override and (not Path(override).is_absolute() or Path(override) != root):
         raise ManagerSelectionRefused("literal Manager launcher root differs from observed policy root")
     try:
         _regular_bytes(root, directory=True)
@@ -234,6 +228,14 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
         )
         digest = hashlib.sha256()
         application = os.path.lexists(slot / "application.json")
+        if not application and not override:
+            if not native_home:
+                raise ManagerSelectionRefused("Manager launcher root environment is unavailable")
+            launcher_root = Path(native_home) / ".worktree-manager"
+            if not launcher_root.is_absolute() or launcher_root != root:
+                raise ManagerSelectionRefused(
+                    "literal Manager launcher root differs from observed policy root"
+                )
         retained = application or (slot / ".runtime-bootstrap").exists() or (slot / "payload").exists()
         payload = slot / "payload" if retained and not application else slot
         files = [
