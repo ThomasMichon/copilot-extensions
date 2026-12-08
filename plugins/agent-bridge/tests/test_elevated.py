@@ -399,6 +399,37 @@ def test_launch_not_yet_picked_up_by_task_is_still_starting(monkeypatch: pytest.
     assert elevated._startup_in_progress(now=10_005.0) is False
 
 
+@pytest.mark.parametrize("registered", [True, False])
+def test_failed_dispatch_does_not_block_an_immediate_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, registered: bool,
+) -> None:
+    # A launch that never started must not leave a stamp that makes the next
+    # caller wait out the startup grace.
+    state = _stub_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(elevated, "_task_registered", lambda: registered)
+    monkeypatch.setattr(elevated, "_task_state", lambda: None)  # unknown
+    monkeypatch.setattr(
+        elevated, "_write_bootstrap", lambda ed, launcher, action: tmp_path / "bootstrap.cmd",
+    )
+    rc = {"value": 1}
+    launches: list[str] = []
+
+    def _launch(*_a: Any) -> int:
+        launches.append("launch")
+        if rc["value"] == 0:
+            state["up"] = True
+        return rc["value"]
+
+    monkeypatch.setattr(elevated, "_run_task", _launch)
+    monkeypatch.setattr(elevated, "_run_elevated", _launch)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        elevated.ensure_running(wait=2.0)
+    assert elevated._read_launch_stamp() == {}
+    rc["value"] = 0
+    assert elevated.ensure_running(wait=2.0) == "subtok"
+    assert launches == ["launch", "launch"]
+
+
 def test_concurrent_callers_start_the_daemon_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import threading
 

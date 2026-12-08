@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from .connect import ConnectError, ConnectStage, ConnectTracker
 from .local_launch_arguments import append_local_launch_arguments as _append_local_launch_arguments
 from .posix_fd_state import POWERSHELL_SCRUB, scrub_posix_fd_state
 from .procgroup import safe_killpg, terminate_windows_tree
+from . import resolver_job
 from .relay_state import get_live_relay_port
 from .resolver_diagnostics import (
     can_retry_legacy_resolve,
@@ -177,21 +179,42 @@ def _wrap_batch_for_windows(
     return args
 
 
-async def _kill_resolver(proc: asyncio.subprocess.Process) -> None:
-    """Kill an unfinished ``agent-worktrees resolve`` child and its tree."""
-    if proc.returncode is not None:
-        return
+def _resolver_birth(proc: asyncio.subprocess.Process) -> str | None:
+    """POSIX: the resolver group leader's birth identity, taken at spawn.
+
+    A later group kill is verified against it (see
+    ``local_cache_refresh._kill_tree``). Windows uses a Job instead.
+    """
     if sys.platform == "win32":
-        await terminate_windows_tree(proc, grace=0.0)
-    elif not safe_killpg(proc.pid, signal.SIGKILL):
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+        return None
     try:
+        from .local_cache_refresh import _process_start_time
+
+        return _process_start_time(proc.pid)
+    except Exception:
+        return None
+
+
+async def _kill_resolver(
+    proc: asyncio.subprocess.Process, birth: str | None, job: Any | None,
+) -> None:
+    """Kill an unfinished ``agent-worktrees resolve`` and all its descendants.
+
+    Runs even when the direct child already exited: a descendant (e.g. git)
+    holding the output pipes keeps ``communicate()`` pending after that.
+    """
+    if sys.platform == "win32":
+        if job is not None:
+            job.close()  # kill-on-close: ends every process in the Job
+        if proc.returncode is None:
+            await terminate_windows_tree(proc, grace=0.0)
+    else:
+        from .local_cache_refresh import _kill_tree as _kill_group
+
+        # Identity-verified group kill; the resolver leads its own group.
+        await _kill_group(proc, None, birth)
+    with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), 5)
-    except (asyncio.TimeoutError, TimeoutError, ProcessLookupError):
-        pass
 
 
 async def _resolve_worktree(
@@ -244,11 +267,13 @@ async def _resolve_worktree(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
-            creationflags=_creation_flags(),
+            creationflags=_creation_flags() | resolver_job.suspended_flag(),
             # Own process group on POSIX so a cancelled resolve can kill the
             # whole resolver tree (git included), not just the direct child.
             start_new_session=sys.platform != "win32",
         )
+        job = resolver_job.contain(p)
+        birth = _resolver_birth(p)
         from .startup_progress import current, preparation_output
         try:
             if current() is None:
@@ -264,10 +289,11 @@ async def _resolve_worktree(
             # A caller timeout cancels this await but not the child. Kill the
             # resolver tree so a retry does not pile up behind a still-running
             # (possibly hung) earlier resolver.
-            if p.returncode is None:
-                log.warning("Killing unfinished worktree resolver pid=%s", p.pid)
-                await asyncio.shield(_kill_resolver(p))
+            log.warning("Cleaning up unfinished worktree resolver pid=%s", p.pid)
+            await asyncio.shield(_kill_resolver(p, birth, job))
             raise
+        if job is not None:
+            resolver_job.release(job)
         if p.returncode is None:  # communicate() has always reaped the child
             raise RuntimeError("Worktree resolve exited without a status")
         return p.returncode, out, err

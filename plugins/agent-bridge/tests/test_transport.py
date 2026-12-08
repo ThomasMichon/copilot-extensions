@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -1525,6 +1526,83 @@ class TestLocalResolveBridgeFallback:
         with patch("agent_bridge.transport._resolve_worktree", new=resolver):
             await resolve_local_launch(target)
         resolver.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_finished_resolve_leaves_its_descendants_running(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        # Cleanup containment only applies to an unfinished resolve.
+        pid_file = tmp_path / "descendant.pid"
+        plan = json.dumps({"launch": {"worktree_id": "wt-1", "work_dir": "/d"}})
+        script = (
+            "import pathlib, subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); print({plan!r})"
+        )
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", script],
+        )
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        out = await asyncio.wait_for(_resolve_worktree(target, dict(os.environ)), 60)
+        assert out["launch"]["worktree_id"] == "wt-1"
+        descendant = int(pid_file.read_text())
+        try:
+            await asyncio.sleep(0.5)
+            assert _pid_alive(descendant)
+        finally:
+            with contextlib.suppress(OSError):
+                if sys.platform == "win32":
+                    import subprocess
+
+                    subprocess.run(["taskkill", "/PID", str(descendant), "/F"], capture_output=True)
+                else:
+                    os.kill(descendant, 9)
+
+    @pytest.mark.asyncio
+    async def test_cancel_after_resolver_exit_kills_surviving_descendant(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        # The resolver exits but a descendant keeps its output pipes open, so
+        # communicate() stays pending; cancelling must still kill it.
+        pid_file = tmp_path / "descendant.pid"
+        script = (
+            "import pathlib, subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+            "stdout=sys.stdout, stderr=sys.stderr, close_fds=False); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))"
+        )
+        monkeypatch.setattr(
+            "agent_bridge.transport._agent_worktrees_launch_prefix",
+            lambda: [sys.executable, "-c", script],
+        )
+        spawned: list[Any] = []
+        real_exec = asyncio.create_subprocess_exec
+
+        async def capture(*argv: Any, **kw: Any) -> Any:
+            proc = await real_exec(*argv, **kw)
+            if argv and argv[0] == sys.executable:
+                spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", capture)
+        target = SpawnTarget(type="local", cwd="/c", project="proj")
+        task = asyncio.ensure_future(_resolve_worktree(target, dict(os.environ)))
+        for _ in range(300):
+            if spawned and spawned[0].returncode is not None and pid_file.exists():
+                break
+            await asyncio.sleep(0.1)
+        descendant = int(pid_file.read_text())
+        assert spawned[0].returncode is not None and not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(50):
+            if not _pid_alive(descendant):
+                break
+            await asyncio.sleep(0.1)
+        assert not _pid_alive(descendant)
 
     @pytest.mark.asyncio
     async def test_timed_out_resolve_kills_resolver_tree(

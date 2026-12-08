@@ -498,6 +498,34 @@ def _record_launch(now: float | None = None) -> None:
     _write_launch_stamp({"launched_at": now, "longest_startup_seconds": longest})
 
 
+def _dispatch_launch(launch: Any, what: str) -> None:
+    """Stamp a launch, run it, and undo the stamp if it did not start.
+
+    A stamp left by a failed dispatch would make the next caller wait out the
+    whole startup grace for a daemon that was never started.
+    """
+    previous = _read_launch_stamp()
+    _record_launch()
+    try:
+        rc = launch()
+    except BaseException:
+        _restore_launch_stamp(previous)
+        raise
+    if rc != 0:
+        _restore_launch_stamp(previous)
+        raise RuntimeError(f"Elevated sub-daemon launch failed: {what} exit {rc}")
+
+
+def _restore_launch_stamp(previous: dict[str, Any]) -> None:
+    if previous:
+        _write_launch_stamp(previous)
+        return
+    try:
+        (elevated_dir() / _LAUNCH_STAMP).unlink()
+    except OSError:
+        pass
+
+
 def _write_launch_stamp(stamp: dict[str, Any]) -> None:
     try:
         (elevated_dir() / _LAUNCH_STAMP).write_text(json.dumps(stamp))
@@ -609,10 +637,9 @@ def _start_or_wait() -> Path:
 
     Caller holds ``_START_LOCK``. Returns the elevated config dir.
     """
-    if is_up(timeout=_HEALTH_TIMEOUT):
-        state = "busy"  # serving (token may not be readable yet): never end it
-    else:
-        state = _health_state(timeout=_HEALTH_TIMEOUT)
+    # One probe: "up" or "busy" (alive, token may not be readable yet) both
+    # mean never end it.
+    state = _health_state(timeout=_HEALTH_TIMEOUT)
 
     ed = _seed_config(0)
     launcher = _write_launcher(ed, 0)
@@ -640,8 +667,7 @@ def _start_or_wait() -> Path:
             "Starting elevated sub-daemon headlessly via scheduled task "
             "(dynamic loopback port)",
         )
-        _record_launch()
-        _run_task()
+        _dispatch_launch(_run_task, "schtasks /run")
     else:
         # No task yet, OR a task registered before the #933 fix whose action runs
         # launcher.cmd directly and flashes a cmd console in the interactive
@@ -659,8 +685,7 @@ def _start_or_wait() -> Path:
             "Registering elevated sub-daemon task (dynamic loopback port; "
             "expect one UAC prompt -- subsequent starts are headless)",
         )
-        _record_launch()
-        _run_elevated(bootstrap)
+        _dispatch_launch(lambda: _run_elevated(bootstrap), "elevated task registration")
     return ed
 
 
