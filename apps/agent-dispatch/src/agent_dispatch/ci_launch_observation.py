@@ -132,8 +132,7 @@ def _defer_unattempted(queue: TaskQueue, task: Task, reservation: SpawnReservati
                 " UNION ALL SELECT 1 FROM acquisition_receipts WHERE reservation_key=:key"
                 " UNION ALL SELECT 1 FROM acquisition_markers WHERE reservation_key=:key"
                 " UNION ALL SELECT 1 FROM pool_reservation_bindings WHERE reservation_key=:key"
-                " UNION ALL SELECT 1 FROM routing_assignments WHERE task_id=:task AND attempt=:n"
-                " LIMIT 1", {"key": key, "task": task.id, "n": reservation.attempt},
+                " LIMIT 1", {"key": key},
             ).fetchone()
             if (
                 SpawnReservation._from_row(row) != reservation or reservation.task_id != task.id

@@ -486,61 +486,6 @@ def run_queue_schema_migrations(
         "  updated_at REAL NOT NULL"
         ")"
     )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS routing_assignments ("
-        "  schema_version INTEGER NOT NULL,"
-        "  assignment_id TEXT PRIMARY KEY,"
-        "  task_id TEXT NOT NULL,"
-        "  attempt INTEGER NOT NULL,"
-        "  parent_assignment_id TEXT,"
-        "  purpose TEXT NOT NULL,"
-        "  selected_model TEXT NOT NULL,"
-        "  eligibility_state TEXT NOT NULL,"
-        "  selection_reason TEXT NOT NULL,"
-        "  execution_surface TEXT NOT NULL,"
-        "  containment_profile_ref TEXT,"
-        "  trial_ref TEXT,"
-        "  decision_ref TEXT NOT NULL,"
-        "  coordinator_session_ref TEXT,"
-        "  worker_session_ref TEXT,"
-        "  state TEXT NOT NULL,"
-        "  terminal_disposition TEXT,"
-        "  reason_code TEXT,"
-        "  created_at REAL NOT NULL,"
-        "  updated_at REAL NOT NULL,"
-        "  UNIQUE(task_id, attempt)"
-        ")"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_routing_assignments_task "
-        "ON routing_assignments(task_id, attempt)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS routing_assignment_events ("
-        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        "  event_id TEXT NOT NULL UNIQUE,"
-        "  assignment_id TEXT NOT NULL,"
-        "  event_type TEXT NOT NULL,"
-        "  occurred_at REAL NOT NULL,"
-        "  from_state TEXT,"
-        "  to_state TEXT NOT NULL,"
-        "  actor_role TEXT NOT NULL,"
-        "  reason_code TEXT,"
-        "  worker_session_ref TEXT,"
-        "  provider TEXT,"
-        "  provider_billing_event_ref TEXT"
-        ")"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_routing_events_assignment "
-        "ON routing_assignment_events(assignment_id, occurred_at)"
-    )
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_routing_billing_ref "
-        "ON routing_assignment_events(provider, provider_billing_event_ref) "
-        "WHERE provider IS NOT NULL "
-        "AND provider_billing_event_ref IS NOT NULL"
-    )
     reservation_columns = {
         row["name"]
         for row in conn.execute("PRAGMA table_info(spawn_reservations)").fetchall()

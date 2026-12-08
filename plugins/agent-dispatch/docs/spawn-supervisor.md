@@ -440,8 +440,6 @@ atomic-under-concurrency guarantee with no new locking. HTTP surface:
 
 ```
 POST /spawn-reservations               {task_id, reserved_by} -> {reserved, reservation}
-POST /spawn-reservations/{key}/routing-assignment {purpose, selected_model, eligibility_state, selection_reason, execution_surface, decision_ref, ...}
-POST /routing-assignments/{assignment_id}/transition {event_type, actor_role, ...}
 POST /spawn-reservations/{key}/worktree {worktree, ownership, creating_host, driver}
 POST /spawn-reservations/{key}/spawned  {session_handle, worktree, startup_complete?, startup_revision?}
 POST /spawn-reservations/{key}/startup-fence {startup_revision}
@@ -473,32 +471,41 @@ Conclusion calls include `claimant_machine` only when explicitly supplied.
 An unbound legacy claim remains a bodyless POST; a host-bound supervisor sends
 its resolved identity through claim, validation, and outcome publication.
 
-### Routing assignment provenance
+### Retired routing-assignment provenance (deprecated)
 
-A caller may attach one immutable routing assignment to the reservation key
-after reserving and before launch:
+The routing-assignment contract (`routing-assignment-provenance/v1`) is
+retired. It was deprecated on 2026-12-08. Its sunset date is 2027-03-08.
+Until then, the coordinator keeps these routes as compatibility no-ops for
+older installed clients:
 
 ```text
-POST /spawn-reservations/{key}/routing-assignment
-POST /routing-assignments/{id}/transition
-POST /routing-assignments/{id}/billing-ref
-GET  /routing-assignments/{id}
-GET  /routing-assignments/{id}/events
-GET  /routing-assignments?task_id=<id>&limit=<n>
+POST /spawn-reservations/{key}/routing-assignment -> {created: false, assignment: null, retired: true, deprecation}
+POST /routing-assignments/{id}/transition         -> {changed: false, assignment: null, retired: true, deprecation}
+POST /routing-assignments/{id}/billing-ref        -> {created: false, assignment_id, retired: true, deprecation}
+GET  /routing-assignments?task_id=<id>&limit=<n>  -> []
+GET  /routing-assignments/{id}/events             -> []
+GET  /routing-assignments/{id}                    -> {assignment_id, retired: true, deprecation}
 ```
 
-The assignment ID is the reservation key
-`dispatch-task:<task_id>:<attempt>`. Repeating an identical assignment is
-idempotent; changing its immutable routing facts is rejected. Lifecycle events
-are append-only and terminal transition is compare-and-set. Retry or repair
-work receives a new assignment linked through `parent_assignment_id` rather
-than rewriting the original attempt.
+- Each response is a 200 with `Deprecation` (RFC 9745) and `Sunset`
+  (RFC 8594) headers. The `deprecation` object names the contract, the dates
+  and the migration.
+- The routes still validate the earlier request bodies. Unknown or missing
+  fields return 422.
+- The routes store nothing and publish no `routing.*` events. List and event
+  reads return empty lists. A single-assignment read returns only the retired
+  marker. No response claims that a record exists.
+- `DispatchClient` no longer has the routing-assignment methods. A current
+  client never calls these routes, so it also works with an earlier
+  coordinator.
+- Fresh databases do not get the routing tables. An upgraded database keeps
+  its existing tables and rows unchanged. A rolled-back coordinator creates
+  any missing tables and reads its earlier rows again.
 
-The optional provider billing-event reference is opaque and unique per provider.
-Agent-dispatch stores no monetary value and no raw prompt/source content.
-Existing reservations with no routing assignment remain valid and readable;
-candidate admission and container enforcement are a separate follow-up
-boundary.
+**Consumer migration:** stop calling these routes. There is no replacement.
+Remove the compatibility routes (`coordinator_routing_retired.py`) only after
+the sunset date and after the supported rollback window closes. That removal is
+a breaking contract change and needs its own changefile.
 
 ### How `create --spawn` uses it (the bug fix)
 

@@ -1,6 +1,0 @@
-{
-  "schema": "copilot-extensions.readiness-isolation",
-  "version": 1,
-  "plugin": "agent-conduct-guidance",
-  "module": "model_configuration"
-}

@@ -589,6 +589,35 @@ Manager still owns fleet-wide install/update orchestration:
   Scheduled Task registration only for tiers whose resolved state is `present`.
 - `status` / `uninstall` mirror `self-update`'s equivalents.
 
+`fleet-update inventory --json` is a separate, read-only provider for legacy
+handover inspection. It does not resolve or validate requirement packages and
+never stops, loads, unregisters or rewrites a scheduler artifact. Its stable
+response contract is `copilot-extensions.legacy-update-inventory`, version `1`,
+independent of the package version. It includes both `fleet` and `self` sweep
+observations and the optional automatic-update policy's state. Consumers may
+ignore additive fields, but must check `ok`, `adoption_ready` and each artifact's
+`inspection_complete`, `present`, `in_flight`, `retirement_required` and
+`blocks_adoption` before interpreting readiness. Unknowns are JSON `null`,
+not absence.
+
+On Linux/WSL, inventory uses non-loading account-manager observations and
+captured exact owned definitions. An unloaded fleet definition still requires
+explicit retirement, including the current wrapper. A loaded pair or orphaned
+activation link is incomplete, not proof of inactivity or ownership; enablement
+of a present definition remains unknown. Legacy recorded live processes are
+reported independently of scheduler files. `arguments` carries the captured
+Linux service body, not a parsed command; `execute` remains unknown. Windows and
+other unqualified platforms return incomplete observations without probing their
+scheduler. Exit `0` means observation completed (not necessarily adoption-ready);
+exit `2` means policy or scheduler evidence is incomplete/refused.
+
+This expands the provider only: it neither exposes Manager enrollment nor gates
+incoming installation/update readiness. Older providers lack this command and
+cannot supply this optional contract; consumers must retain a documented safe
+baseline or explain the missing inventory before handover. Rollback does not
+silently convert unsupported inventory into readiness. Existing `status`, `run`,
+`install` and `uninstall` syntax and behavior are unchanged.
+
 The same [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle)
 applies to this independent tier, including non-loading observation and guarded
 manager-wide rebuilds.
