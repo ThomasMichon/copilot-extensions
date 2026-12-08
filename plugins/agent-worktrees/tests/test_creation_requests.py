@@ -70,6 +70,26 @@ def test_completed_creation_replays_original_generated_identity(allocation: Allo
     assert len(calls) == 2
 
 
+def test_creation_insert_tolerates_additive_journal_columns(allocation: Allocation) -> None:
+    config, facts, allocate, calls, records = allocation
+    journal = records.parent / "workspace-creation.sqlite3"
+    with sqlite3.connect(journal) as connection:
+        connection.execute(
+            "CREATE TABLE creations ("
+            "key_digest TEXT PRIMARY KEY, version INTEGER NOT NULL, facts TEXT NOT NULL, "
+            "status TEXT NOT NULL, worktree TEXT, owner_pid INTEGER, owner_birth TEXT)"
+        )
+
+    created = requests.create(config, "logical:additive-schema", facts, allocate)
+
+    assert created["creation"]["status"] == "complete"
+    assert len(calls) == 1
+    with sqlite3.connect(journal) as connection:
+        assert connection.execute(
+            "SELECT owner_pid, owner_birth FROM creations"
+        ).fetchone() == (None, None)
+
+
 @pytest.mark.guard
 def test_distinct_creation_key_preserves_finalized_predecessor_and_replays_replacement(
     allocation: Allocation,
