@@ -431,12 +431,14 @@ class MeshSshTransport:
         ``remote_path`` must be absolute and normalized, below a directory
         other than ``/`` (that directory is created and made ``0700``). The
         bytes land in a temporary file whose size and SHA-256 must match the
-        local file before it is renamed into place; ``cat`` succeeds on a
-        stream cut short, so without that check a truncated copy would be
-        installed (and later reused as cached). A mismatch removes the
-        temporary file and raises a value-free :class:`SshRemoteError`; the
-        copy is never replayed. One ``timeout`` covers reading and hashing the
-        local file and the copy.
+        local file before it is renamed into place; a stream cut short would
+        otherwise install a truncated copy (and later be reused as cached). A
+        mismatch removes the temporary file and raises a value-free
+        :class:`SshRemoteError`; the copy is never replayed. The far side
+        does this with ``python3`` (which the Session Host needs anyway), one
+        directory file descriptor at a time (see
+        :mod:`~.ssh_remote_scripts`). One ``timeout`` covers reading and
+        hashing the local file and the copy.
         """
         path = private_file_path(remote_path)
 
@@ -451,7 +453,7 @@ class MeshSshTransport:
         if rc == COPY_UNVERIFIABLE_EXIT:
             raise SshRemoteError(
                 "mesh Session Host bundle copy could not be verified: the far side "
-                "has no SHA-256 tool"
+                "has no python3"
             )
         if rc == COPY_DESTINATION_EXIT:
             raise SshRemoteError(
@@ -470,7 +472,7 @@ class MeshSshTransport:
 
         Compares size and SHA-256 on the far side, so a cached bundle left
         truncated or altered is replaced rather than trusted. ``False`` when
-        the file is absent or differs. A far side without a SHA-256 tool or a
+        the file is absent or differs. A far side without ``python3`` or a
         malformed reply raises a value-free :class:`SshRemoteError`; a
         connection failure raises :class:`SshTransportError` and is never read
         as "absent". ``remote_path`` is checked as :meth:`push_file` checks it,
@@ -494,7 +496,7 @@ class MeshSshTransport:
         if reply == VERIFY_UNVERIFIABLE:
             raise SshRemoteError(
                 "mesh Session Host bundle check is impossible: the far side has no "
-                "SHA-256 tool"
+                "python3"
             )
         if reply == VERIFY_UNSAFE:
             raise SshRemoteError(

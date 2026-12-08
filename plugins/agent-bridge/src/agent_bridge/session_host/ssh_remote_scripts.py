@@ -1,4 +1,4 @@
-"""POSIX shell scripts the far-side mesh SSH transport runs, and their replies.
+"""Commands the bridge runs on a mesh SSH far side, and their replies.
 
 Everything here is pure text: building a script never touches a connection.
 
@@ -10,10 +10,12 @@ Everything here is pure text: building a script never touches a connection.
   arrives intact (size and SHA-256), never into a directory or through a
   symlink, and check a cached copy before reuse.
 * :func:`private_directory_check` / :func:`private_directory_script` -- check
-  (read-only) or create a directory private to this account, walking every
-  symlink on the way to it.
+  (read-only) or create a directory private to this account.
 
-Every far-side path is absolute and normalized
+The last four run one small ``python3`` helper (:data:`_FS_HELPER`) instead
+of shell path tests: it walks the path one component at a time through
+directory file descriptors, so what it checks is what it then uses. Every
+far-side path is absolute and normalized
 (:func:`~.ssh_destination.checked_remote_path`) and shell-quoted.
 """
 
@@ -106,17 +108,21 @@ def identity_mismatch(rc: int, err: str) -> bool:
 
 #: ``push_file`` exit status: the copy's size or SHA-256 differs from the source.
 COPY_CORRUPT_EXIT = 97
-#: ``push_file`` exit status: the far side has no tool to compute a SHA-256.
+#: ``push_file`` exit status: the far side has no ``python3`` to check the copy.
 COPY_UNVERIFIABLE_EXIT = 98
-#: ``push_file`` exit status: the destination is a directory or a symlink.
+#: ``push_file`` exit status: the destination is a directory or a symlink, or
+#: its directory is not private to this account.
 COPY_DESTINATION_EXIT = 99
 #: ``verify_file`` replies (exactly one line).
 VERIFY_MATCH = "__AGENT_BRIDGE_FILE_MATCH__"
 VERIFY_MISMATCH = "__AGENT_BRIDGE_FILE_MISMATCH__"
 VERIFY_UNVERIFIABLE = "__AGENT_BRIDGE_FILE_UNVERIFIABLE__"
-#: The file's directory is a symlink or belongs to another account.
+#: The file's directory, or something on the way to it, is not private to
+#: this account.
 VERIFY_UNSAFE = "__AGENT_BRIDGE_FILE_UNSAFE__"
-_PY_SHA256 = "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"
+#: :func:`private_directory_check` / :func:`private_directory_script` replies.
+DIRECTORY_SAFE = "__AGENT_BRIDGE_DIRECTORY_SAFE__"
+DIRECTORY_UNSAFE = "__AGENT_BRIDGE_DIRECTORY_UNSAFE__"
 
 
 def read_and_digest(local_path: str) -> tuple[bytes, int, str]:
@@ -129,88 +135,291 @@ def sh_command(script: str) -> str:
     return f"sh -c {shlex.quote(script)}"
 
 
-def _digest_lines(source: str, unavailable: str) -> str:
-    """Set ``digest`` to the SHA-256 of ``source`` (a quoted shell word).
+#: The far-side filesystem helper (run as ``python3 -I -S -c``). Every path
+#: the bridge creates or reads below the far-side home goes through it, one
+#: directory file descriptor at a time, so nothing is ever looked up by name
+#: twice:
+#:
+#: * ``walk`` resolves a directory from ``/`` as the kernel would, component
+#:   by component with ``lstat``/``open(O_DIRECTORY|O_NOFOLLOW)`` (``O_PATH``
+#:   where available, so only search permission is needed) relative to the
+#:   directory already opened. A directory it passes through must belong
+#:   to root or this account and, if group or world writable, be sticky
+#:   (otherwise another account could rename or replace its entries); an
+#:   opened directory must be the one ``lstat`` saw. A symlink on the way
+#:   must belong to root or this account before its target is read and
+#:   followed (relative to the directory holding it; at most 40 links); an
+#:   empty target is refused, and so is a symlink as the last component (the
+#:   directory itself is never a symlink).
+#:   A missing component ends a read-only walk -- unless what remains climbs
+#:   with ``.``/``..`` -- or, when creating, is made ``0700`` with ``mkdir``
+#:   below the checked directory and then checked like any other (one that
+#:   appears first is checked instead, never trusted). A symlink whose target
+#:   is missing is refused, never created through. Anything else, including
+#:   a component that cannot be read, is refused.
+#: * The directory reached must be a real directory other than ``/`` that
+#:   this account owns and nobody else can write; it is refused, never
+#:   repaired, otherwise, and made ``0700`` (``fchmod``) when creating.
+#: * ``verify`` opens the file with ``O_NOFOLLOW`` below that directory: only
+#:   a regular file this account owns, with one link and no group or world
+#:   write, of the expected size and SHA-256 matches.
+#: * ``install`` streams stdin into an exclusive ``0600`` temporary file in
+#:   that directory, checks size and SHA-256, and renames it into place
+#:   (``rename`` relative to the directory file descriptor) unless the
+#:   destination is a directory or a symlink.
+_FS_HELPER = """
+import hashlib
+import os
+import stat
+import sys
 
-    Uses ``sha256sum``, ``shasum -a 256`` or ``python3`` (which the Session
-    Host itself requires), first found wins; ``unavailable`` runs when none
-    exists or the tool fails.
+UID = os.getuid()
+# A directory is walked through with an O_PATH descriptor where the kernel
+# has one: like the kernel's own lookup it needs only search permission.
+DIR = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY
+
+
+class Unsafe(Exception):
+    pass
+
+
+def shared(st):
+    if st.st_uid not in (0, UID):
+        return True
+    return bool(st.st_mode & 0o022) and not st.st_mode & stat.S_ISVTX
+
+
+def close_all(fds):
+    while fds:
+        os.close(fds.pop())
+
+
+def walk(path, create):
+    stack = [os.open("/", DIR)]
+    try:
+        if shared(os.fstat(stack[0])):
+            raise Unsafe
+        parts = path.split("/")
+        # How many leading entries of ``parts`` came from a symlink's target.
+        linked = 0
+        hops = 0
+        while parts:
+            name = parts.pop(0)
+            from_link = linked > 0
+            linked = max(linked - 1, 0)
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                continue
+            cur = stack[-1]
+            st = None
+            for _attempt in range(3):
+                try:
+                    st = os.lstat(name, dir_fd=cur)
+                    break
+                except FileNotFoundError:
+                    # A dangling symlink is refused, never created through.
+                    if from_link:
+                        raise Unsafe
+                    if not create:
+                        if "." in parts or ".." in parts:
+                            raise Unsafe
+                        return None
+                    try:
+                        os.mkdir(name, 0o700, dir_fd=cur)
+                    except FileExistsError:
+                        pass
+                    except OSError:
+                        raise Unsafe
+                except OSError:
+                    raise Unsafe
+            if st is None:
+                raise Unsafe
+            if stat.S_ISLNK(st.st_mode):
+                hops += 1
+                # The directory itself is never a symlink, only the way to it.
+                if not parts or hops > 40 or st.st_uid not in (0, UID):
+                    raise Unsafe
+                try:
+                    target = os.readlink(name, dir_fd=cur)
+                except OSError:
+                    raise Unsafe
+                if not target:
+                    raise Unsafe
+                if target.startswith("/"):
+                    close_all(stack[1:])
+                    del stack[1:]
+                added = target.split("/")
+                parts = added + parts
+                linked += len(added)
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                raise Unsafe
+            try:
+                fd = os.open(name, DIR | os.O_NOFOLLOW, dir_fd=cur)
+            except OSError:
+                raise Unsafe
+            stack.append(fd)
+            got = os.fstat(fd)
+            if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino) or shared(got):
+                raise Unsafe
+        if len(stack) < 2:
+            raise Unsafe
+        got = os.fstat(stack[-1])
+        if got.st_uid != UID or got.st_mode & 0o022:
+            raise Unsafe
+        if create:
+            fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=stack[-1])
+            try:
+                opened = os.fstat(fd)
+                if (opened.st_dev, opened.st_ino) != (got.st_dev, got.st_ino):
+                    raise Unsafe
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        return stack.pop()
+    finally:
+        close_all(stack)
+
+
+def blocked(directory, name):
+    try:
+        st = os.lstat(name, dir_fd=directory)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)
+
+
+def verify(directory, name, size, digest):
+    try:
+        st = os.lstat(name, dir_fd=directory)
+        if (
+            not stat.S_ISREG(st.st_mode) or st.st_uid != UID or st.st_nlink != 1
+            or st.st_mode & 0o022 or st.st_size != size
+        ):
+            return VERIFY_MISMATCH
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as handle:
+            got = os.fstat(handle.fileno())
+            if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
+                return VERIFY_MISMATCH
+            hasher = hashlib.sha256()
+            count = 0
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                hasher.update(chunk)
+                count += len(chunk)
+    except OSError:
+        return VERIFY_MISMATCH
+    if count == size and hasher.hexdigest() == digest:
+        return VERIFY_MATCH
+    return VERIFY_MISMATCH
+
+
+def install(directory, name, size, digest):
+    if blocked(directory, name):
+        return COPY_DESTINATION_EXIT
+    tmp = "%s.tmp.%d" % (name, os.getpid())
+    try:
+        os.unlink(tmp, dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600, dir_fd=directory)
+    try:
+        hasher = hashlib.sha256()
+        count = 0
+        with os.fdopen(fd, "wb") as out:
+            for chunk in iter(lambda: sys.stdin.buffer.read(1 << 20), b""):
+                hasher.update(chunk)
+                count += len(chunk)
+                out.write(chunk)
+            os.fchmod(out.fileno(), 0o600)
+        if count != size or hasher.hexdigest() != digest:
+            code = COPY_CORRUPT_EXIT
+        elif blocked(directory, name):
+            code = COPY_DESTINATION_EXIT
+        else:
+            os.rename(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+            return 0
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=directory)
+        except OSError:
+            pass
+        raise
+    os.unlink(tmp, dir_fd=directory)
+    return code
+
+
+def main(argv):
+    mode, path = argv[0], argv[1]
+    create = mode != "check"
+    try:
+        directory = walk(path, create)
+    except Unsafe:
+        if mode == "install":
+            return COPY_DESTINATION_EXIT
+        print(VERIFY_UNSAFE if mode == "verify" else DIRECTORY_UNSAFE)
+        return 0
+    if mode in ("check", "create"):
+        if directory is not None:
+            os.close(directory)
+        print(DIRECTORY_SAFE)
+        return 0
+    try:
+        name, size, digest = argv[2], int(argv[3]), argv[4]
+        if mode == "verify":
+            print(verify(directory, name, size, digest))
+            return 0
+        return install(directory, name, size, digest)
+    finally:
+        os.close(directory)
+
+
+try:
+    sys.exit(main(sys.argv[1:]))
+except OSError:
+    sys.exit(1)
+"""
+
+
+def _helper(mode: str, path: str, *args: str, missing: str) -> str:
+    """POSIX script running :data:`_FS_HELPER` in ``mode`` for ``path``'s directory.
+
+    ``missing`` runs when the far side has no ``python3`` (which the Session
+    Host itself requires). The helper inherits stdin and runs under ``umask
+    077``. ``path`` is checked by :func:`private_file_path`; the helper gets
+    its directory and, for ``verify``/``install``, its file name.
     """
-    return (
-        "if command -v sha256sum >/dev/null 2>&1; then\n"
-        f"  digest=$(sha256sum < {source}) || {unavailable}\n"
-        "elif command -v shasum >/dev/null 2>&1; then\n"
-        f"  digest=$(shasum -a 256 < {source}) || {unavailable}\n"
-        "elif command -v python3 >/dev/null 2>&1; then\n"
-        f"  digest=$(python3 -I -S -c {shlex.quote(_PY_SHA256)} < {source}) || {unavailable}\n"
-        f"else\n  {unavailable}\nfi\n"
-        'digest=${digest%% *}\n'
+    checked = private_file_path(path)
+    words = [mode, posixpath.dirname(checked)]
+    if args:
+        words += [posixpath.basename(checked), *args]
+    constants = "".join(
+        f"{name} = {value!r}\n" for name, value in (
+            ("COPY_CORRUPT_EXIT", COPY_CORRUPT_EXIT),
+            ("COPY_DESTINATION_EXIT", COPY_DESTINATION_EXIT),
+            ("VERIFY_MATCH", VERIFY_MATCH),
+            ("VERIFY_MISMATCH", VERIFY_MISMATCH),
+            ("VERIFY_UNSAFE", VERIFY_UNSAFE),
+            ("DIRECTORY_SAFE", DIRECTORY_SAFE),
+            ("DIRECTORY_UNSAFE", DIRECTORY_UNSAFE),
+        )
     )
-
-
-#: Shell helpers for :func:`_private_directory`. ``foreign P`` is true when
-#: ``P`` itself (never what a symlink names) belongs to an account other than
-#: root and this one, or cannot be inspected. ``shared P`` is also true when
-#: another account could rename or replace entries in ``P`` (group or world
-#: writable without the sticky bit). ``walk P`` follows ``P`` from ``/`` one
-#: component at a time, as the kernel resolves it: every directory it passes
-#: through must not be shared, and every symlink must not be foreign before
-#: its target is read and followed (relative to the directory holding it, at
-#: most 40 links). Links ``pwd -P`` would resolve silently are judged on the
-#: way, so a link in a sticky directory that another account owns is refused
-#: even when it leads somewhere safe. A missing tail ends the walk (a later
-#: ``mkdir -p`` creates it below the checked directory) unless it climbs with
-#: ``..``. ``walk`` fails on anything unsafe or unreadable.
-_PATH_CHECK = (
-    "uid=$(id -u) || exit $?\n"
-    "foreign() {\n"
-    '  o=$(find "$1" -prune ! -user 0 ! -user "$uid" -print) || return 0\n'
-    '  [ -n "$o" ]\n'
-    "}\n"
-    "shared() {\n"
-    '  foreign "$1" && return 0\n'
-    '  o=$(find "$1" -prune \\( -perm -0020 -o -perm -0002 \\) ! -perm -1000 -print)'
-    " || return 0\n"
-    '  [ -n "$o" ]\n'
-    "}\n"
-    "walk() {\n"
-    "  rest=$1 cur= hops=0\n"
-    "  shared / && return 1\n"
-    "  while :; do\n"
-    "    case $rest in\n"
-    "      /*) rest=${rest#/}; continue ;;\n"
-    "      '') return 0 ;;\n"
-    "    esac\n"
-    '    c=${rest%%/*}; rest=${rest#"$c"}\n'
-    "    case $c in\n"
-    "      .) continue ;;\n"
-    "      ..) cur=${cur%/*}; continue ;;\n"
-    "    esac\n"
-    "    p=$cur/$c\n"
-    '    if [ -L "$p" ]; then\n'
-    "      hops=$((hops + 1)); [ \"$hops\" -le 40 ] || return 1\n"
-    '      foreign "$p" && return 1\n'
-    '      t=$(readlink "$p" && printf x) || return 1\n'
-    "      t=${t%x}; t=${t%?}\n"
-    '      [ -n "$t" ] || return 1\n'
-    "      case $t in /*) cur= ;; esac\n"
-    "      rest=$t$rest\n"
-    '    elif [ -e "$p" ]; then\n'
-    '      shared "$p" && return 1\n'
-    "      cur=$p\n"
-    "    else\n"
-    '      case "$rest/" in */./*|*/../*) return 1 ;; esac\n'
-    "      return 0\n"
-    "    fi\n"
-    "  done\n"
-    "}\n"
-)
+    return (
+        f"command -v python3 >/dev/null 2>&1 || {missing}\n"
+        "umask 077\n"
+        f"exec python3 -I -S -c {shlex.quote(constants + _FS_HELPER)} "
+        + " ".join(shlex.quote(word) for word in words) + "\n"
+    )
 
 
 def private_file_path(path: object) -> str:
     """``path`` if :func:`checked_remote_path` accepts it and its directory is not ``/``.
 
-    Its directory is created and made ``0700`` (see :func:`_private_directory`);
+    Its directory is created and made ``0700`` (see :data:`_FS_HELPER`);
     doing that to ``/`` would lock every other account out of the filesystem.
     """
     checked = checked_remote_path(path)
@@ -219,104 +428,45 @@ def private_file_path(path: object) -> str:
     return checked
 
 
-def _directory_checks(quoted: str, refuse: str) -> str:
-    """Refuse unless an existing ``quoted`` is a real directory only this account can write."""
-    return (
-        f"if [ -L {quoted} ] || [ ! -d {quoted} ] || [ ! -O {quoted} ]; then {refuse}; fi\n"
-        f"o=$(find {quoted} -prune \\( -perm -0020 -o -perm -0002 \\) -print) || exit $?\n"
-        f'[ -z "$o" ] || {refuse}\n'
-    )
-
-
-def _private_directory(path: str, refuse: str) -> str:
-    """Create ``path``'s directory private to this account, or run ``refuse``.
-
-    No account but root and this one may be able to replace the directory or
-    anything on the way to it: the path is walked link by link (``walk`` in
-    :data:`_PATH_CHECK`) before anything is created and again afterwards. The
-    directory itself must be a real directory, not a symlink, that this
-    account owns and nobody else can write: a cache another account could
-    write may hold files it can still change, so it is refused, never
-    repaired. It is then made ``0700``. ``path`` is checked by
-    :func:`private_file_path`.
-    """
-    directory = posixpath.dirname(private_file_path(path))
-    quoted = shlex.quote(directory)
-    return (
-        "umask 077\n"
-        + _PATH_CHECK
-        + f"walk {quoted} || {refuse}\n"
-        f"mkdir -p {quoted} || exit $?\n"
-        f"walk {quoted} || {refuse}\n"
-        + _directory_checks(quoted, refuse)
-        + f"chmod 700 {quoted} || exit $?\n"
-    )
-
-
-#: :func:`private_directory_check` / :func:`private_directory_script` replies.
-DIRECTORY_SAFE = "__AGENT_BRIDGE_DIRECTORY_SAFE__"
-DIRECTORY_UNSAFE = "__AGENT_BRIDGE_DIRECTORY_UNSAFE__"
-
-
 def private_directory_check(path: str) -> str:
     """Read-only POSIX script: may ``path``'s directory hold this account's private files?
 
     Prints :data:`DIRECTORY_SAFE` when the walk to the directory (see
-    :data:`_PATH_CHECK`) finds nothing another account could replace and the
-    directory, if it exists, passes :func:`_private_directory`'s own checks;
-    otherwise :data:`DIRECTORY_UNSAFE`. Creates and changes nothing.
+    :data:`_FS_HELPER`) finds nothing another account could replace and the
+    directory, if it exists, is a real directory this account owns and
+    nobody else can write; otherwise :data:`DIRECTORY_UNSAFE`. Creates and
+    changes nothing. Without ``python3`` or on an unexpected error it exits
+    non-zero with no reply.
     """
-    directory = posixpath.dirname(private_file_path(path))
-    quoted = shlex.quote(directory)
-    refuse = f"{{ echo {DIRECTORY_UNSAFE}; exit 0; }}"
-    return (
-        _PATH_CHECK
-        + f"walk {quoted} || {refuse}\n"
-        + f"if [ -e {quoted} ] || [ -L {quoted} ]; then\n"
-        + _directory_checks(quoted, refuse)
-        + f"fi\necho {DIRECTORY_SAFE}\n"
-    )
+    return _helper("check", path, missing=f"exit {COPY_UNVERIFIABLE_EXIT}")
 
 
 def private_directory_script(path: str) -> str:
-    """POSIX script creating ``path``'s directory as :func:`_private_directory` does.
+    """POSIX script creating ``path``'s directory private to this account.
 
-    Prints :data:`DIRECTORY_SAFE` once the directory is private, else
-    :data:`DIRECTORY_UNSAFE` (nothing is created below an unsafe ancestor).
+    Prints :data:`DIRECTORY_SAFE` once the directory is a private ``0700``
+    directory (see :data:`_FS_HELPER`), else :data:`DIRECTORY_UNSAFE`
+    (nothing is created below an unsafe ancestor). Without ``python3`` or on
+    an unexpected error it exits non-zero with no reply.
     """
-    return (
-        _private_directory(path, f"{{ echo {DIRECTORY_UNSAFE}; exit 0; }}")
-        + f"echo {DIRECTORY_SAFE}\n"
-    )
+    return _helper("create", path, missing=f"exit {COPY_UNVERIFIABLE_EXIT}")
 
 
 def install_script(path: str, size: int, digest: str) -> str:
     """POSIX script installing stdin at ``path`` only if it arrives intact.
 
-    The bytes go to a private temporary file next to ``path``; its size and
-    SHA-256 must equal ``size``/``digest`` before ``mv`` renames it into
-    place. ``path`` must not be a directory or a symlink: ``mv`` would move
-    the file *into* a directory (or the directory a symlink names) and still
-    succeed. Its directory must be a real directory this account owns; it is
-    made ``0700``. Any failure removes the temporary file: a size or digest
-    mismatch exits :data:`COPY_CORRUPT_EXIT`, a missing hash tool
-    :data:`COPY_UNVERIFIABLE_EXIT`, a directory or symlink destination (or a
-    symlinked or foreign directory) :data:`COPY_DESTINATION_EXIT`, anything
-    else with its own status.
+    The bytes go to an exclusive ``0600`` temporary file next to ``path``;
+    its size and SHA-256 must equal ``size``/``digest`` before it is renamed
+    into place. ``path`` must not be a directory or a symlink. Its directory
+    is made private first (see :data:`_FS_HELPER`). Any failure removes the
+    temporary file: a size or digest mismatch exits :data:`COPY_CORRUPT_EXIT`,
+    a missing ``python3`` :data:`COPY_UNVERIFIABLE_EXIT`, a directory or
+    symlink destination (or a directory, or anything on the way to it, that
+    is not private) :data:`COPY_DESTINATION_EXIT`, anything else non-zero.
     """
-    target = shlex.quote(private_file_path(path))
-    return (
-        _private_directory(path, f"exit {COPY_DESTINATION_EXIT}")
-        + f"tmp={shlex.quote(f'{path}.tmp.')}$$\n"
-        'fail() { rm -f "$tmp"; exit "$1"; }\n'
-        'cat > "$tmp" || fail $?\n'
-        'chmod 600 "$tmp" || fail $?\n'
-        "size=$(wc -c < \"$tmp\" | tr -d '[:space:]')\n"
-        f'[ "$size" = {int(size)} ] || fail {COPY_CORRUPT_EXIT}\n'
-        + _digest_lines('"$tmp"', f"fail {COPY_UNVERIFIABLE_EXIT}")
-        + f'[ "$digest" = {shlex.quote(digest)} ] || fail {COPY_CORRUPT_EXIT}\n'
-        f"if [ -d {target} ] || [ -L {target} ]; then fail {COPY_DESTINATION_EXIT}; fi\n"
-        f'mv -f "$tmp" {target} || fail $?\n'
+    return _helper(
+        "install", path, str(int(size)), digest,
+        missing=f"exit {COPY_UNVERIFIABLE_EXIT}",
     )
 
 
@@ -324,28 +474,17 @@ def verify_script(path: str, size: int, digest: str) -> str:
     """POSIX script printing whether ``path`` has ``size`` bytes and ``digest``.
 
     Prints exactly one of :data:`VERIFY_MATCH`, :data:`VERIFY_MISMATCH` (also
-    for a missing, non-regular, symlinked or unreadable file),
-    :data:`VERIFY_UNVERIFIABLE` or :data:`VERIFY_UNSAFE`.
+    for a missing, non-regular, symlinked, shared or unreadable file),
+    :data:`VERIFY_UNVERIFIABLE` (no ``python3``) or :data:`VERIFY_UNSAFE`.
 
     A cached file is reused without being copied again, so this is also where
-    its directory is made private: it is created if missing, must be a real
-    directory this account owns (else :data:`VERIFY_UNSAFE`), and is made
-    ``0700`` before anything is compared. A symlink at ``path`` is never
-    followed; it reads as a mismatch, which the copy then refuses to replace.
+    its directory is made private (see :data:`_FS_HELPER`) before anything is
+    compared. A symlink at ``path`` is never followed; it reads as a
+    mismatch, which the copy then refuses to replace.
     """
-    target = shlex.quote(private_file_path(path))
-    return (
-        _private_directory(path, f"{{ echo {VERIFY_UNSAFE}; exit 0; }}")
-        + f"[ -L {target} ] && {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
-        f"[ -f {target} ] && [ -r {target} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
-        f'o=$(find {target} -prune -type f -user "$uid" -links 1 '
-        f"! -perm -0020 ! -perm -0002 -print) || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
-        f'[ -n "$o" ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n'
-        f"size=$(wc -c < {target} | tr -d '[:space:]')\n"
-        f'[ "$size" = {int(size)} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n'
-        + _digest_lines(target, f"{{ echo {VERIFY_UNVERIFIABLE}; exit 0; }}")
-        + f'if [ "$digest" = {shlex.quote(digest)} ]; then echo {VERIFY_MATCH}; '
-        f"else echo {VERIFY_MISMATCH}; fi\n"
+    return _helper(
+        "verify", path, str(int(size)), digest,
+        missing=f"{{ echo {VERIFY_UNVERIFIABLE}; exit 0; }}",
     )
 
 

@@ -1725,8 +1725,9 @@ alias, not elevated, no CodeSpace or container, and only environment-only
 auth hooks. A target it refuses has no local-Host fallback. Session start does
 not call it yet; recovery of a launched mesh Host is a later change.
 
-- **Login shell.** The launch command runs under the target's own validated
-  POSIX login shell (`sh`, `bash` or `zsh`, as `<shell> -lc`). CodeSpace and
+- **Login shell.** The launch command and the support check that precedes it
+  both run under the target's own validated POSIX login shell (`sh`, `bash` or
+  `zsh`, as `<shell> -lc`), so both resolve the same `python3`. CodeSpace and
   container launches keep `bash`.
 - **No credential relays yet.** A relay's reverse forward rides its own SSH
   connection, and nothing yet proves that connection reaches the machine the
@@ -1743,10 +1744,17 @@ not call it yet; recovery of a launched mesh Host is a later change.
   (both the logical and the symlink-resolved path), that the directory is a
   real directory the account owns and nobody else can write, and then makes
   it `0700`. A directory others can write is refused, never repaired. A file
-  directly below `/` is refused before any command runs. The ancestor check
-  walks each symlink on the path one link at a time, so a link another
-  account owns, or one in a directory another account could change, is
-  refused wherever it leads.
+  directly below `/` is refused before any command runs. One small Python
+  helper, sent with each check (`python3 -I -S -c`), does all of this over
+  directory file descriptors. It walks from `/` one component at a time,
+  judging each entry with `lstat` before it opens it with `O_NOFOLLOW`. A
+  symlink is followed only after the link and its directory pass, and a
+  dangling link is refused. A missing directory is created one component at a
+  time below a parent it has already checked, and a component that appears
+  before its creation succeeds is checked again (and refused if another
+  account could replace it), so nothing is ever created through it. The bundle
+  is verified and written through the same descriptors. There is one far-side
+  process per check, however deep the path.
 - **Private state directory.** The session's authority file lives outside
   the bundle cache, so its directory gets the same check. The read-only probe
   checks it before an absent authority file counts as evidence (an absence
@@ -1764,14 +1772,17 @@ not call it yet; recovery of a launched mesh Host is a later change.
 - **Fresh launch only.** Before it launches, the spawner runs one read-only
   probe and requires a Linux boot id, a readable pid 1, the full `/proc` view
   the verified stop needs (`remote_stop.procfs_view_command`), and no earlier
-  launch's authority file for the session. The launch command never deletes
+  launch's authority file for the session. The probe and the stop read the
+  authority file without following links, so a symlinked one, even a dangling
+  one, is never taken as absent. The launch command never deletes
   an authority file: one that appeared after the probe makes it exit
   `STATE_EXISTS_EXIT` without starting anything. Relaunching over an earlier
   launch is a later change. An unreachable machine, a drifted destination,
   unparseable output, a timeout or any earlier launch raises
   `RemoteSpawnCleanupPendingError`, so the caller keeps the session's
   ownership.
-- **Ready means this launch.** The ready poll accepts only a state file that
+- **Ready means this launch.** The ready poll parses only a successful read
+  (a missing file waits for the next poll) and accepts only a state file that
   parses as a full authority for this session, carries this launch's nonce,
   the Host protocol version and the `acp` lifetime policy, and reports
   `running`. A receipt too deeply nested to parse counts as not ready yet.
@@ -1790,9 +1801,16 @@ not call it yet; recovery of a launched mesh Host is a later change.
   `_ensure_bundle`, `_remote_failure_detail`, `_admit_launch`,
   `replace_launch_state`), so CodeSpace and container launches keep their
   existing behavior.
+- **Only the requested forward.** The tunnel to the Host is its own ssh
+  process, which reads the SSH profile. Before starting it, the bridge resolves
+  that command's effective configuration (`ssh -G`, ssh-manager's
+  `LocalForward(exact_forwards=True)`) and refuses when the profile would add
+  any forwarding beyond the one `-L`. The command connection and the stop's
+  connection clear the profile's forwarding (`ClearAllForwardings=yes`).
 - **Inherited stop.** Cleanup of a launch that failed after the Host started
   uses the Host-owned verified stop (`remote_stop.py`); the bridge sends no
-  signal of its own.
+  signal of its own. The stop trusts only one standalone verdict on the final
+  line of the command's output.
 
 ## Ordinary native startup admission receipts
 

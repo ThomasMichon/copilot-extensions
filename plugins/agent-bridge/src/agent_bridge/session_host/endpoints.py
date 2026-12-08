@@ -162,14 +162,17 @@ def forward_from_endpoint(endpoint: dict[str, Any]) -> LocalForward:
 
     Pins the previously-advertised ``local_port`` so a cached ``HostRecord.port``
     still resolves after the forward is re-established on reattach. A mesh
-    ``ssh`` endpoint's forward keeps its diagnostics value-free.
+    ``ssh`` endpoint's forward keeps its diagnostics value-free and refuses to
+    start if the ssh profile would add any forwarding beyond its ``-L``
+    (``exact_forwards``).
     """
     config = ssh_config_from_endpoint(endpoint)
     remote_port = int(endpoint["remote_port"])
     local_port = int(endpoint["local_port"])
     if endpoint.get("kind") == "ssh":
         return LocalForward(
-            config, remote_port, local_port=local_port, redact_diagnostics=True
+            config, remote_port, local_port=local_port, redact_diagnostics=True,
+            exact_forwards=True,
         )
     return LocalForward(config, remote_port, local_port=local_port)
 

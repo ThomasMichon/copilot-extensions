@@ -105,6 +105,16 @@ Children without a confirmed exit remain registered to their connection.
   only a fresh, argument-free error, so an event loop that reports it on its
   own (for example during `asyncio.run()` shutdown) shows no value. Stdio
   channels and carriers are outside the policy.
+- **Exact local forwards** -- `LocalForward(exact_forwards=True)` (default
+  off) opens only the forward it was asked for. Before each attempt it
+  resolves its own ssh command's effective configuration with `ssh -G`
+  (bounded at 15 s) and refuses to start ssh unless that configuration has
+  exactly the one requested `LocalForward` and no `RemoteForward`,
+  `DynamicForward`, `Tunnel` or `ClearAllForwardings` added by the profile
+  (`forward.forwards_only_one_local`). The refusal is a `ConnectionError` that
+  names no value, redacted as above when the forward redacts diagnostics. It
+  cannot be combined with `reverse_forwards` (`ValueError`). Use it when the
+  forward's connection must not open forwarding its profile would add.
 
 ## Usage
 

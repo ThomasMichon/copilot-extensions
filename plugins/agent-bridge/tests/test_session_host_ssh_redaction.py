@@ -87,6 +87,8 @@ def test_endpoint_rebuilt_forward_and_relays_redact_only_for_mesh(
     relays = endpoints_mod.relay_forwards_from_endpoint(endpoint)
 
     assert getattr(forward, "_redact") is redact
+    # 4835659031: a mesh tunnel opens only its own -L, never a profile forward.
+    assert getattr(forward, "_exact_forwards") is redact
     assert relays and all(getattr(relay, "_redact") is redact for relay in relays)
 
 

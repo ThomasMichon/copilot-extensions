@@ -291,6 +291,7 @@ import hmac
 import json
 import os
 import socket
+import stat
 import struct
 import sys
 import time
@@ -315,11 +316,19 @@ def finish(state, reason, authority="kept"):
 
 
 def load(name):
+    # The entry itself is never followed (a symlink there, even a dangling
+    # one, is unreadable, never absent) and must be a regular file.
     try:
-        with open(name, "rb") as handle:
-            raw = handle.read(65537)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None, "authority absent"
+    except OSError:
+        return None, "authority unreadable"
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None, "authority unreadable"
+            raw = handle.read(65537)
     except OSError:
         return None, "authority unreadable"
     if len(raw) > 65536:
@@ -615,17 +624,37 @@ def remote_stop_command(
     return f"python3 -I -S -c {shlex.quote(script)}"
 
 
+def _final_verdict(output: str | None, marker: str) -> str | None:
+    """The text after ``marker`` on the reply's final line, else ``None``.
+
+    The verdict must be the reply's one standalone final line: ``marker``
+    occurs exactly once in the whole reply (a diagnostic line that embeds it,
+    or a second verdict, makes the reply unusable) and starts the final line
+    (one trailing newline aside). Anything after the verdict -- or a marker
+    inside another line -- is never read as one.
+    """
+    text = output or ""
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.count(marker) != 1:
+        return None
+    final = text.rsplit("\n", 1)[-1]
+    return final[len(marker):] if final.startswith(marker) else None
+
+
 def parse_stop_verdict(returncode: int | None, output: str | None) -> StopVerdict:
-    """Classify a stop command's result; anything unexpected is pending."""
+    """Classify a stop command's result; anything unexpected is pending.
+
+    The verdict is read only from the reply's one standalone final line
+    (see :func:`_final_verdict`).
+    """
     if returncode != 0:
         return StopVerdict(False, "stop command failed")
-    text = output or ""
-    start = text.rfind(STOP_MARKER)
-    if start < 0:
+    if STOP_MARKER not in (output or ""):
         return StopVerdict(False, "stop output missing")
-    body = text[start + len(STOP_MARKER):].strip().splitlines()
+    body = _final_verdict(output, STOP_MARKER)
     try:
-        data = json.loads(body[0]) if body else None
+        data = json.loads(body) if body is not None else None
     except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
@@ -668,13 +697,12 @@ def procfs_view_command() -> str:
 
 
 def parse_procfs_view(returncode: int | None, output: str | None) -> str:
-    """``full``, ``filtered`` or ``unreadable``; anything unexpected is unreadable."""
+    """``full``, ``filtered`` or ``unreadable``; anything unexpected is unreadable.
+
+    The view is read only from the reply's one standalone final line (see
+    :func:`_final_verdict`).
+    """
     if returncode != 0:
         return "unreadable"
-    text = output or ""
-    start = text.rfind(PROCFS_VIEW_MARKER)
-    if start < 0:
-        return "unreadable"
-    lines = text[start + len(PROCFS_VIEW_MARKER):].splitlines()
-    view = lines[0] if lines else ""
+    view = _final_verdict(output, PROCFS_VIEW_MARKER)
     return view if view in PROCFS_VIEWS else "unreadable"

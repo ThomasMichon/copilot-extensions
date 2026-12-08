@@ -31,7 +31,7 @@ import shlex
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import pytest
 from ssh_manager import SSHConfig, SSHProfileResolutionError
@@ -62,6 +62,9 @@ from agent_bridge.session_host.ssh_spawner import (
     build_ssh_spawner,
 )
 from agent_bridge.spawn_target import SpawnTarget
+
+#: The filesystem helper's mode word, right after its quoted code.
+_CHECK, _CREATE = "' check ", "' create "
 
 STATE = "/home/u/.agent-bridge/session-hosts/host-s1.json"
 REMOTE_DIR = "/home/u/.cache/agent-bridge/session-host"
@@ -275,8 +278,8 @@ class _FakeTransport:
         for command in self.commands:
             assert STOP_MARKER not in command, "a fresh launch never asks a Host to stop"
             if DIRECTORY_SAFE in command:
-                # Its ``find -perm`` tests read as "rm "; it changes nothing.
-                assert not any(word in command for word in ("mkdir", "chmod", "kill"))
+                # The helper's code names mkdir/chmod; only ``check`` runs here.
+                assert _CHECK in command and _CREATE not in command, command
                 continue
             assert not any(word in command for word in _FORBIDDEN), command
 
@@ -507,7 +510,7 @@ class _MeshFarSide:
     async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         self.commands.append(command)
         if DIRECTORY_SAFE in command:
-            return self.directory_create if "mkdir -p" in command else self.directory_check
+            return self.directory_create if _CREATE in command else self.directory_check
         if PROCFS_VIEW_MARKER in command:
             return 0, FULL, ""
         if PROBE_MARKER in command:
@@ -580,7 +583,7 @@ async def test_mesh_launch_verifies_the_bundle_and_redacts_its_forward() -> None
     assert spawned.local_port == 49555
     assert far.verify_calls == 1
     assert far.pushed == [f"{REMOTE_DIR}/session-host-abc123.pyz"]
-    assert _Forward.instances[-1].kw == {"redact_diagnostics": True}
+    assert _Forward.instances[-1].kw == {"redact_diagnostics": True, "exact_forwards": True}
 
 
 @pytest.mark.asyncio
@@ -647,6 +650,32 @@ async def test_mesh_redacts_foreign_errors_whatever_their_wording(source: str) -
 
     assert type(caught.value) is RuntimeError
     assert str(caught.value) == "the mesh SSH Session Host launch failed (RuntimeError)"
+    _assert_value_free(caught.value)
+
+
+class _ForeignStageError(RemoteLaunchStageError):
+    """A stage error subclass whose rendering this module does not control."""
+
+    def value_free(self) -> RemoteLaunchStageError:
+        return RemoteLaunchStageError(SECRET, stage="launch")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+async def test_mesh_redacts_a_stage_error_subclass_instead_of_rendering_it() -> None:
+    # Only the exact stage error type is rendered from its fields: a
+    # subclass's ``value_free`` is foreign code and is never trusted.
+    async def raise_subclass(argv: list[str]) -> list[str]:
+        raise _ForeignStageError(SECRET, stage="launch", returncode=1, stderr_present=True)
+
+    spawner = _spawner(_MeshFarSide(state=_READY), ready_timeout=5)
+    spawner.prepare_child = raise_subclass
+
+    with pytest.raises(RuntimeError) as caught:
+        await spawner.spawn(["copilot"], session_id="s1")
+
+    assert type(caught.value) is RuntimeError
+    assert str(caught.value) == "the mesh SSH Session Host launch failed (_ForeignStageError)"
     _assert_value_free(caught.value)
 
 
@@ -725,6 +754,34 @@ async def test_mesh_ready_requires_the_acp_lifetime_policy(policy: str | None) -
 
     with pytest.raises(MeshReadyTimeout):
         await _spawner(far, ready_timeout=0.2).spawn(["copilot"], session_id="s1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+@pytest.mark.parametrize("rc", [1, 255])
+async def test_a_failed_receipt_read_is_never_parsed(rc: int) -> None:
+    # Output of a read that did not succeed is never taken for the receipt,
+    # however well formed it is; the poll waits for a read that succeeds.
+    far = _MeshFarSide(state=_READY)
+    reads: list[str] = []
+    scripted = far.run
+
+    async def run(command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+        reply = await scripted(command, timeout=timeout)
+        if command.startswith("cat "):
+            reads.append(command)
+            return rc, reply[1], ""
+        return reply
+
+    far.run = run  # type: ignore[method-assign]
+
+    with pytest.raises(MeshReadyTimeout) as caught:
+        await _spawner(far, ready_timeout=0.2).spawn(["copilot"], session_id="s1")
+
+    _assert_value_free(caught.value)
+    assert len(reads) > 1
+    assert all("|| true" not in command for command in reads)
+    assert _Forward.instances == []
 
 
 @pytest.mark.asyncio
@@ -841,9 +898,51 @@ async def test_mesh_launch_runs_under_the_targets_login_shell(
 
     [launch] = [command for command in far.commands if "setsid nohup" in command]
     assert shlex.split(launch)[:2] == [expected, "-lc"]
+    # The support check resolves python3 in the same login shell as the launch.
+    [preflight] = [command for command in far.commands if "--support-json" in command]
+    assert shlex.split(preflight)[:2] == [expected, "-lc"]
+    assert shlex.split(shlex.split(preflight)[2])[:3] == ["python3", "-I", "-S"]
 
 
 # -- durable admission, binding and detached errors -------------------------
+
+
+async def _fail_after_suspending() -> NoReturn:
+    # The failure reaches the awaiting task by being thrown into it from a
+    # pending future: the path on which CPython chains every frame's handled
+    # exception onto whatever unwinds past it.
+    loop = asyncio.get_running_loop()
+    failing: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(failing.set_exception, RuntimeError(SECRET))
+    await failing
+    raise AssertionError("the future did not fail")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_launchable")
+async def test_a_failure_after_suspending_stays_detached_inside_a_callers_handler() -> None:
+    def preflight() -> Any:
+        far = _MeshFarSide(state=_READY)
+        scripted = far.run
+
+        async def run(command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+            if "--support-json" in command:
+                await _fail_after_suspending()
+            return await scripted(command, timeout=timeout)
+
+        far.run = run  # type: ignore[method-assign]
+        return _spawner(far, ready_timeout=5).spawn(["copilot"], session_id="s1")
+
+    def remote_dir() -> Any:
+        target = SpawnTarget(type="ssh", host="mesh-a", project="proj", cwd="/w")
+        home = _Home("/home/u")
+        home.home_dir = _fail_after_suspending  # type: ignore[method-assign]
+        return build_ssh_spawner(target, transport=cast(Any, home))
+
+    for call in (preflight, remote_dir):
+        error = await _under_a_handled_error(call)
+        _assert_value_free(error)
+        assert error.__suppress_context__
 
 
 @pytest.mark.asyncio
@@ -893,7 +992,7 @@ async def test_mesh_trusts_no_absent_authority_in_a_replaceable_state_directory(
 
     _assert_value_free(caught.value)
     [check] = far.commands
-    assert DIRECTORY_SAFE in check and "mkdir" not in check
+    assert DIRECTORY_SAFE in check and _CHECK in check and _CREATE not in check
     assert shlex.quote(STATE.rsplit("/", 1)[0]) in check
 
 
@@ -925,7 +1024,7 @@ async def test_mesh_launch_finds_its_state_directory_already_private() -> None:
 
     await _spawner(far, ready_timeout=5).spawn(["copilot"], session_id="s1")
 
-    [create] = [c for c in far.commands if DIRECTORY_SAFE in c and "mkdir -p" in c]
+    [create] = [c for c in far.commands if DIRECTORY_SAFE in c and _CREATE in c]
     [launch] = [c for c in far.commands if "setsid nohup" in c]
     assert far.commands.index(create) < far.commands.index(launch)
     assert shlex.quote(STATE.rsplit("/", 1)[0]) in create

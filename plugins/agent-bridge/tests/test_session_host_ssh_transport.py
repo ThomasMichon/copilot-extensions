@@ -58,6 +58,7 @@ from agent_bridge.session_host.ssh_remote_scripts import (
     parse_home_reply,
     private_directory_check,
     private_directory_script,
+    read_and_digest,
     sh_command,
 )
 from agent_bridge.session_host.ssh_transport import (
@@ -78,6 +79,10 @@ from agent_bridge.spawn_target import SpawnTarget
 
 RELAY = "git-credential-relay"
 MACHINE_ID = "0123456789abcdef0123456789abcdef"
+#: What only the copy command contains: the helper's ``install`` mode word,
+#: right after its quoted code (``'"'"'`` once wrapped in ``sh -c``).
+_INSTALL = "' install "
+_SIZE, _DIGEST = read_and_digest(__file__)[1:]
 
 
 def _home(home: str, machine_id: str = MACHINE_ID) -> str:
@@ -450,7 +455,7 @@ async def test_push_file_installs_private_file_atomically(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_push_file_failure_raises() -> None:
-    transport = _transport(_ScriptedManager({"cat >": (1, "")}))
+    transport = _transport(_ScriptedManager({_INSTALL: (1, "")}))
 
     with pytest.raises(SshRemoteError, match="bundle copy"):
         await transport.push_file(__file__, "/home/u/x")
@@ -517,18 +522,13 @@ async def test_remote_paths_are_shell_quoted() -> None:
     shell, flag, push = shlex.split(manager.commands[2][1])
     assert (shell, flag) == ("sh", "-c")
     assert "'/home/u/odd dir/$(touch x)/b;c.pyz'" in exists
-    assert "mkdir -p '/home/u/odd dir/$(touch x)'" in push
-    assert "chmod 700 '/home/u/odd dir/$(touch x)'" in push
-    assert "'/home/u/odd dir/$(touch x)/b;c.pyz.tmp.'$$" in push
-    # The directory/symlink refusal (-d, -L) and the rename.
-    assert push.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 3
+    # The helper gets the directory and the file name as separate words.
+    assert push.endswith(f" install '/home/u/odd dir/$(touch x)' 'b;c.pyz' {_SIZE} {_DIGEST}\n")
     shell, flag, verify = shlex.split(manager.commands[3][1])
     assert (shell, flag) == ("sh", "-c")
     # The directory is made private before the cached bundle is trusted.
-    assert "mkdir -p '/home/u/odd dir/$(touch x)'" in verify
-    assert "[ ! -O '/home/u/odd dir/$(touch x)' ]" in verify
-    # -L, -f, -r, the owner/link check, wc and each of the three hash tools.
-    assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 8
+    assert verify.endswith(f" verify '/home/u/odd dir/$(touch x)' 'b;c.pyz' {_SIZE} {_DIGEST}\n")
+    assert push.count("$(touch x)") == verify.count("$(touch x)") == 1
 
 
 @pytest.mark.parametrize(
@@ -1125,7 +1125,7 @@ async def test_launch_errors_never_echo_remote_output(home_reply: tuple[int, str
 @pytest.mark.asyncio
 async def test_bundle_copy_errors_never_echo_remote_output() -> None:
     manager = _ScriptedManager(
-        {"cat >": (1, _LEAKY_HOME)}, stderr={"cat >": _SECRET_STDERR},
+        {_INSTALL: (1, _LEAKY_HOME)}, stderr={_INSTALL: _SECRET_STDERR},
     )
 
     with pytest.raises(SshRemoteError, match=r"rc=1, stderr present") as caught:
@@ -2254,6 +2254,148 @@ async def test_the_state_directory_is_checked_and_created_only_where_private(
     assert stat.S_IMODE(safe.stat().st_mode) == 0o700
 
 
+async def _directory_reply(transport: MeshSshTransport, script: str) -> str:
+    code, out, _err = await transport.run(sh_command(script))
+    assert code == 0
+    return out.strip()
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_a_dangling_link_on_the_way_is_refused_and_never_created_through(
+    tmp_path: Path,
+) -> None:
+    # home -> missing: the kernel's own ``mkdir -p`` would create ``missing``
+    # wherever the link points; the walk refuses the link instead.
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    (tmp_path / "home").symlink_to(tmp_path / "missing", target_is_directory=True)
+    state = tmp_path / "home" / "sessions" / "host-s1.json"
+    transport = _transport(_LocalShellManager())
+
+    assert await _directory_reply(transport, private_directory_check(str(state))) == (
+        DIRECTORY_UNSAFE
+    )
+    assert await _directory_reply(transport, private_directory_script(str(state))) == (
+        DIRECTORY_UNSAFE
+    )
+    with pytest.raises(SshRemoteError, match="not private to this account"):
+        await transport.push_file(str(payload), str(tmp_path / "home" / "c" / "b.pyz"))
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "O_PATH") or shutil.which("sh") is None,
+    reason="walking a search-only directory needs O_PATH",
+)
+async def test_the_walk_needs_only_search_permission_on_the_way(tmp_path: Path) -> None:
+    # A search-only (0711) directory on the way, like many home directories,
+    # can be walked through exactly as the kernel's own lookup can.
+    passage = tmp_path / "passage"
+    passage.mkdir(mode=0o700)
+    state = passage / "home" / "sessions" / "host-s1.json"
+    transport = _transport(_LocalShellManager())
+    passage.chmod(0o711)
+    try:
+        assert await _directory_reply(transport, private_directory_script(str(state))) == (
+            DIRECTORY_SAFE
+        )
+        assert await _directory_reply(transport, private_directory_check(str(state))) == (
+            DIRECTORY_SAFE
+        )
+    finally:
+        passage.chmod(0o700)
+    assert stat.S_IMODE(state.parent.stat().st_mode) == 0o700
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_a_private_directory_below_a_sticky_shared_one_is_safe(tmp_path: Path) -> None:
+    # A /tmp-style (sticky, world-writable) directory on the way is fine: no
+    # other account can replace an entry this account owns in it.
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    try:
+        (shared / "mine").mkdir(mode=0o700)
+        state = shared / "mine" / "sessions" / "host-s1.json"
+        transport = _transport(_LocalShellManager())
+
+        assert await _directory_reply(transport, private_directory_script(str(state))) == (
+            DIRECTORY_SAFE
+        )
+        assert stat.S_IMODE(state.parent.stat().st_mode) == 0o700
+    finally:
+        shared.chmod(0o700)
+
+
+def _helper_program(script: str) -> tuple[str, list[str]]:
+    """The Python program and arguments a far-side helper script runs."""
+    words = shlex.split(script[script.index("\nexec python3 ") + 1:])
+    assert words[1:5] == ["python3", "-I", "-S", "-c"]
+    return words[5], words[6:]
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("interloper", ["shared-directory", "file", "link"])
+@pytest.mark.parametrize("final", [False, True], ids=["on-the-way", "the-directory"])
+def test_a_component_that_appears_before_its_creation_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    interloper: str, final: bool,
+) -> None:
+    # Another writer creates the missing component between the walk's lookup
+    # and its mkdir: the walk re-checks what is there now and refuses
+    # anything it would not have accepted, never creating through it.
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o777)
+    elsewhere.chmod(0o777)
+    raced = "sessions" if final else "cache"
+    state = home / "cache" / "sessions" / "host-s1.json" if not final else (
+        home / "sessions" / "host-s1.json"
+    )
+    program, argv = _helper_program(private_directory_script(str(state)))
+    real_mkdir = os.mkdir
+    appeared: list[str] = []
+
+    def racing_mkdir(name: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        if name == raced and not appeared:
+            appeared.append(name)
+            spot = state.parent if final else home / "cache"
+            if interloper == "shared-directory":
+                real_mkdir(spot)
+                spot.chmod(0o777)
+            elif interloper == "file":
+                spot.write_text("")
+            else:
+                spot.symlink_to(elsewhere, target_is_directory=True)
+            raise FileExistsError(name)
+        real_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", racing_mkdir)
+    monkeypatch.setattr(sys, "argv", ["-c", *argv])
+    try:
+        with pytest.raises(SystemExit) as exited:
+            exec(compile(program, "<far-side helper>", "exec"), {"__name__": "__main__"})
+    finally:
+        monkeypatch.undo()
+        elsewhere.chmod(0o700)
+
+    assert appeared == [raced]
+    assert exited.value.code == 0
+    assert capsys.readouterr().out.strip() == DIRECTORY_UNSAFE
+    assert list(elsewhere.iterdir()) == []
+    spot = state.parent if final else home / "cache"
+    if interloper == "shared-directory":
+        assert stat.S_IMODE(spot.lstat().st_mode) == 0o777, "never repaired"
+    elif interloper == "file":
+        assert spot.is_file()
+    else:
+        assert spot.is_symlink()
+
+
 @pytest.mark.asyncio
 @_POSIX_ONLY
 # A sticky world-writable cache passes the path walk, which trusts /tmp-style
@@ -2313,29 +2455,23 @@ async def test_an_unsafe_bundle_directory_reply_is_an_error() -> None:
     _assert_value_free(caught.value)
 
 
-#: The utilities the copy and check scripts use besides a hash tool.
-_CORE_TOOLS = (
-    "sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr", "id", "find", "readlink",
-)
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-@pytest.mark.parametrize("tool", ["sha256sum", "shasum", "python3"])
-async def test_every_far_side_hash_tool_agrees(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str,
-) -> None:
-    real = shutil.which(tool)
-    if real is None:
-        pytest.skip(f"{tool} is not installed here")
+def _path_with_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *tools: str) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # Only the chosen hash tool and the core utilities the scripts use.
-    for name in (tool, *_CORE_TOOLS):
+    for name in tools:
         found = shutil.which(name)
         assert found is not None
         (bin_dir / name).symlink_to(found)
     monkeypatch.setenv("PATH", str(bin_dir))
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+async def test_the_copy_and_check_need_only_sh_and_python3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No coreutils: the helper does the walk, the copy and the hash itself.
+    _path_with_only(tmp_path, monkeypatch, "sh", "python3")
     payload = tmp_path / "bundle.pyz"
     payload.write_bytes(b"bundle-bytes" * 64)
     dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
@@ -2348,16 +2484,10 @@ async def test_every_far_side_hash_tool_agrees(
 
 @pytest.mark.asyncio
 @_POSIX_ONLY
-async def test_a_far_side_without_a_hash_tool_installs_and_trusts_nothing(
+async def test_a_far_side_without_python3_creates_installs_and_trusts_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for name in _CORE_TOOLS:
-        found = shutil.which(name)
-        assert found is not None
-        (bin_dir / name).symlink_to(found)
-    monkeypatch.setenv("PATH", str(bin_dir))
+    _path_with_only(tmp_path, monkeypatch, "sh")
     payload = tmp_path / "bundle.pyz"
     payload.write_bytes(b"bundle-bytes")
     dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
@@ -2365,10 +2495,11 @@ async def test_a_far_side_without_a_hash_tool_installs_and_trusts_nothing(
 
     with pytest.raises(SshRemoteError, match="could not be verified"):
         await transport.push_file(str(payload), str(dest))
-    assert list(dest.parent.iterdir()) == []
+    assert not (tmp_path / "remote").exists()
+    dest.parent.mkdir(parents=True, mode=0o700)
     dest.write_bytes(b"bundle-bytes")
-    dest.chmod(0o600)  # A private bundle, so only the missing tool is in question.
-    with pytest.raises(SshRemoteError, match="no SHA-256 tool"):
+    dest.chmod(0o600)  # A private bundle, so only the missing python3 is in question.
+    with pytest.raises(SshRemoteError, match="no python3"):
         await transport.verify_file(str(payload), str(dest))
 
 
@@ -2411,7 +2542,7 @@ async def test_a_failed_bundle_check_is_an_error_not_a_mismatch() -> None:
 )
 async def test_a_failed_copy_names_the_cause_without_values(rc: int, match: str) -> None:
     manager = _ScriptedManager(
-        {"cat >": (rc, _SECRET_STDOUT)}, stderr={"cat >": _SECRET_STDERR},
+        {_INSTALL: (rc, _SECRET_STDOUT)}, stderr={_INSTALL: _SECRET_STDERR},
     )
 
     with pytest.raises(SshRemoteError, match=match) as caught:
@@ -2419,7 +2550,7 @@ async def test_a_failed_copy_names_the_cause_without_values(rc: int, match: str)
     _assert_value_free(caught.value)
     # The home/machine-id read, then exactly one copy attempt (never replayed).
     assert HOME_END_MARKER in manager.commands[0][1]
-    assert "cat >" in manager.commands[1][1]
+    assert _INSTALL in manager.commands[1][1]
     assert len(manager.commands) == 2
 
 

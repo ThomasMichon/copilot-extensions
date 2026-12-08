@@ -143,6 +143,27 @@ async def test_probe_reads_authority_and_classifies_processes(tmp_path: Path) ->
 
 @linux_only
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dangling", [False, True], ids=["to-a-record", "dangling"])
+async def test_a_symlinked_authority_is_unreadable_never_absent(
+    tmp_path: Path, dangling: bool,
+) -> None:
+    # The authority entry is never followed: a link to a valid record is not
+    # this launch's record, and a dangling link is not "no authority" (which
+    # would admit a launch that could never write its receipt there).
+    record = tmp_path / "elsewhere.json"
+    if not dangling:
+        record.write_text(json.dumps(_authority(host_pid=os.getpid())))
+    state = tmp_path / "host-s1.json"
+    state.symlink_to(record)
+
+    probe = await _run_local_probe(str(state), [])
+
+    assert probe.authority == "unreadable"
+    assert probe.record is None
+
+
+@linux_only
+@pytest.mark.asyncio
 async def test_a_processes_only_probe_reads_pid_1() -> None:
     """PID 1 is a valid request; the script must read it, not drop it."""
     probe = await _run_local_probe("", [1])

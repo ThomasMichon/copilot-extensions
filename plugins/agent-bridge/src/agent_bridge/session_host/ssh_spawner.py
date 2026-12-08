@@ -57,9 +57,10 @@ import json
 import logging
 import shlex
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from agent_remote_driver.session_host.protocol import PROTOCOL_VERSION
+from remote_login_shell import wrap_login_shell
 from ssh_manager.redaction import raise_detached
 
 from .deferred_cleanup import DeferredCleanup
@@ -128,7 +129,9 @@ class MeshReadyTimeout(TimeoutError):
 #: and their type. A :class:`RemoteLaunchStageError` is rendered from its
 #: fields instead (:meth:`~.spawner.RemoteLaunchStageError.value_free`): the
 #: base spawner raises it with far-side output too. Anything else --
-#: including an error a callback raises with similar wording -- is redacted.
+#: including a subclass of one of these (whose ``value_free`` or text another
+#: module controls) or an error a callback raises with similar wording -- is
+#: redacted.
 _VALUE_FREE = frozenset({
     RemoteSpawnCleanupPendingError, CredentialRelayReadinessError,
     MeshReadyTimeout, SshDestinationError, SshEndpointError, SshTransportError,
@@ -143,7 +146,7 @@ def _launch_failure(exc: Exception) -> Exception:
     ``str(exc)`` in event logs and retry markers. A transport timeout
     (:class:`SshTransportTimeout`) is reported as a ``TimeoutError``.
     """
-    if isinstance(exc, RemoteLaunchStageError):
+    if type(exc) is RemoteLaunchStageError:
         return exc.value_free()
     if isinstance(exc, SshTransportTimeout):
         return TimeoutError("the mesh SSH Session Host launch timed out")
@@ -153,6 +156,21 @@ def _launch_failure(exc: Exception) -> Exception:
         return TimeoutError("the mesh SSH Session Host launch timed out")
     kind = ConnectionError if isinstance(exc, OSError) else RuntimeError
     return kind(f"the mesh SSH Session Host launch failed ({type(exc).__name__})")
+
+
+async def _raise_detached(error: Exception) -> NoReturn:
+    """Raise ``error`` detached, from the task's ordinary resume path.
+
+    A failure that reached the running task through a throw (a failed
+    future, a cancellation) unwinds the rest of the way through that throw,
+    and CPython chains the exception every awaiting frame is handling onto
+    whatever unwinds past it -- after :func:`raise_detached` cleared it.
+    Resuming once first (as :func:`ssh_manager.redaction.redacted_call`
+    does) raises ``error`` through the ordinary path instead. Every error
+    an async function here raises goes through this.
+    """
+    await asyncio.sleep(0)
+    raise_detached(error)
 
 
 def _ready_state(out: object, session_id: str, nonce: str) -> dict[str, Any] | None:
@@ -220,6 +238,10 @@ class MeshSshSpawner(CodeSpaceSpawner):
         #: deadlines (see :class:`DeferredCleanup`); :meth:`aclose` drains it.
         self._cleanup = DeferredCleanup()
 
+    def _preflight_command(self, remote_bundle: str) -> str:
+        """The support check, under the same login shell (and ``python3``) as the launch."""
+        return wrap_login_shell(super()._preflight_command(remote_bundle), self.launch_shell)
+
     def _relay_specs(self) -> list[str]:
         """Credential-relay specs from the spawner and its transport (see :meth:`spawn`)."""
         get_reverse = getattr(self.transport, "reverse_forwards", None)
@@ -262,24 +284,28 @@ class MeshSshSpawner(CodeSpaceSpawner):
         :func:`_ready_state`), and the Host log is never read: it stays on the
         far side, so nothing it records can reach a bridge error or log. A read
         that times out (a ``TimeoutError`` or the transport's
-        :class:`SshTransportTimeout`) is retried, after the usual poll
-        interval, until the ready deadline; a
-        read the transport reports as a lost SSH connection is never taken for
-        "not ready yet": its ``ConnectionError`` ends the poll, and the base
-        launch then retires the Host or reports its cleanup pending.
+        :class:`SshTransportTimeout`) or whose ``cat`` fails (the file is not
+        there yet) is retried, after the usual poll interval, until the ready
+        deadline; only a read that succeeded is parsed. A read the transport
+        reports as a lost SSH connection is never taken for "not ready yet":
+        its ``ConnectionError`` ends the poll, and the base launch then
+        retires the Host or reports its cleanup pending.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._ready_timeout
-        command = f"cat {shlex.quote(state_remote)} 2>/dev/null || true"
+        command = f"cat {shlex.quote(state_remote)} 2>/dev/null"
         while (remaining := deadline - loop.time()) > 0:
             budget = min(remaining, _STATE_READ_TIMEOUT)
             out: object = None
             try:
-                _rc, out, _err = await self._cleanup.within(
+                rc, read, _err = await self._cleanup.within(
                     self._transport.run(command, timeout=budget), budget,
                 )
             except (TimeoutError, SshTransportTimeout):
                 pass
+            else:
+                if rc == 0:
+                    out = read
             state = _ready_state(out, session_id, nonce)
             if state is not None:
                 return state
@@ -297,7 +323,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
         machine if one ever is, and a ``ConnectionError`` keeps the record.
         The error is detached from any exception the caller is handling.
         """
-        raise_detached(ConnectionError(
+        await _raise_detached(ConnectionError(
             f"mesh SSH Session Host recovery is not available for {session_id}"
         ))
 
@@ -327,7 +353,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
             )
         else:
             return
-        raise_detached(pending)
+        await _raise_detached(pending)
 
     async def _refusal(self, session_id: str) -> str | None:
         """Why a fresh launch must not proceed, or ``None``; raises when it cannot inspect.
@@ -429,16 +455,15 @@ class MeshSshSpawner(CodeSpaceSpawner):
                 failure = RemoteSpawnCleanupPendingError(
                     f"refusing to launch a mesh Session Host for {session_id}: {reason}"
                 )
-        raise_detached(failure)
+        await _raise_detached(failure)
 
 
-def _launch_transport(alias: str) -> MeshSshTransport:
-    """A relay-free launch transport for ``alias``; a refusal is detached."""
+def _launch_transport(alias: str) -> MeshSshTransport | None:
+    """A relay-free launch transport for ``alias``, or ``None`` if it refuses it."""
     try:
         return MeshSshTransport(alias)
     except ValueError:
-        pass
-    raise_detached(ValueError("target does not support a far-side SSH Session Host"))
+        return None
 
 
 def _has_relays(transport: object) -> bool:
@@ -468,13 +493,16 @@ async def _launch_remote_dir(transport: MeshSshTransport) -> str:
         raise
     except SshTransportTimeout:
         failure = TimeoutError("resolving the mesh SSH Session Host directory timed out")
-    except SshDestinationError as exc:
-        failure = type(exc)(str(exc))
     except TimeoutError:
         failure = TimeoutError("resolving the mesh SSH Session Host directory timed out")
-    except Exception:
-        failure = ConnectionError("could not resolve the mesh SSH Session Host directory")
-    raise_detached(failure)
+    except Exception as exc:
+        # Only the transport's own errors keep their text: matched by exact
+        # type (see :data:`_VALUE_FREE`), never a subclass.
+        failure = (
+            type(exc)(str(exc)) if type(exc) in (SshDestinationError, SshTransportError)
+            else ConnectionError("could not resolve the mesh SSH Session Host directory")
+        )
+    await _raise_detached(failure)
 
 
 async def build_ssh_spawner(
@@ -513,16 +541,19 @@ async def build_ssh_spawner(
     ``ConnectionError`` (``TimeoutError`` past its deadline). Every error is
     detached from any cause or context.
     """
+    unsupported = "target does not support a far-side SSH Session Host"
     if not far_side_ssh_supported(target):
-        raise_detached(ValueError("target does not support a far-side SSH Session Host"))
+        await _raise_detached(ValueError(unsupported))
     if transport is None:
         transport = _launch_transport(str(target.host))
+        if transport is None:
+            await _raise_detached(ValueError(unsupported))
     elif getattr(transport, "host_alias", None) != target.host:
-        raise_detached(
+        await _raise_detached(
             ValueError("the supplied transport does not reach this target's SSH profile"),
         )
     elif _has_relays(transport):
-        raise_detached(ValueError(RELAYS_UNSUPPORTED))
+        await _raise_detached(ValueError(RELAYS_UNSUPPORTED))
     remote_dir = await _launch_remote_dir(transport)
     transport.remote_dir = remote_dir
     return MeshSshSpawner(

@@ -28,8 +28,10 @@ import asyncio
 import logging
 import math
 import socket
+import subprocess
+from collections.abc import Sequence
 
-from .config_sources import SSHConfig
+from .config_sources import SSHConfig, SSHProfileResolutionError, resolve_effective_config
 from .process import terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 from .redaction import RedactedSSHConnectionError, await_task, redacted_body, redacted_exit
@@ -61,6 +63,30 @@ _NO_CONTROL_MASTER = (
 _FORWARD_DECIDED_OPTIONS = frozenset(
     {"controlmaster", "controlpath", "controlpersist", "exitonforwardfailure"},
 )
+#: How long the ``exact_forwards`` check may spend resolving ``ssh -G``.
+EXACT_FORWARDS_RESOLVE_TIMEOUT = 15.0
+
+
+def forwards_only_one_local(resolved: Sequence[tuple[str, str]]) -> bool:
+    """Whether a resolved ``ssh -G`` configuration forwards exactly one ``-L``.
+
+    ``resolved`` is :func:`~.config_sources.resolve_effective_config`'s reply
+    for a forward process's complete argv. OpenSSH merges every
+    ``LocalForward``/``RemoteForward``/``DynamicForward`` from the user's
+    configuration with the command line's (dropping exact duplicates), so the
+    argv's single ``-L`` must be the only forward listed: no remote or dynamic
+    forward, no tunnel device, and no ``ClearAllForwardings`` (which would
+    clear that ``-L`` too).
+    """
+    keys = [key for key, _value in resolved]
+    values = dict(resolved)
+    return (
+        keys.count("localforward") == 1
+        and "remoteforward" not in keys
+        and "dynamicforward" not in keys
+        and values.get("clearallforwardings", "no") == "no"
+        and values.get("tunnel", "false") in ("false", "no")
+    )
 
 
 def build_forward_ssh_args(
@@ -220,6 +246,15 @@ class LocalForward:
     exception leaving ``establish``/``refresh``/``cancel`` value-free: no ssh
     argv, destination, remote host or stderr, only attempt counts and
     local/remote ports (see :mod:`ssh_manager.redaction`).
+
+    ``exact_forwards`` (default off) makes every attempt first resolve its
+    argv with ``ssh -G`` and refuse to spawn unless the requested ``-L`` is
+    the only forwarding OpenSSH would set up (see
+    :func:`forwards_only_one_local`): a ``RemoteForward``, ``DynamicForward``
+    or extra ``LocalForward`` from the user's ssh configuration never rides
+    the process. It takes no ``reverse_forwards``. OpenSSH re-reads its
+    configuration when the process starts, so a change to it between the
+    check and the spawn is not covered.
     """
 
     def __init__(
@@ -234,7 +269,11 @@ class LocalForward:
         ready_timeout: float = 40.0,
         connect_probe_interval: float = 0.25,
         redact_diagnostics: bool = False,
+        exact_forwards: bool = False,
     ) -> None:
+        if exact_forwards and reverse_forwards:
+            raise ValueError("an exact local forward carries no reverse forwards")
+        self._exact_forwards = bool(exact_forwards)
         self._config = config
         self._redact = bool(redact_diagnostics)
         self._remote_port = int(remote_port)
@@ -271,6 +310,8 @@ class LocalForward:
             )
             log.debug("Establishing local forward (attempt %d): %s",
                       attempt, "<redacted>" if self._redact else " ".join(args))
+            if self._exact_forwards:
+                await self._require_exact_forwards(args)
             proc = await create_ssh_subprocess(
                 *args,
                 config=self._config,
@@ -320,6 +361,31 @@ class LocalForward:
             f"({self._remote_host}:{self._remote_port}) did not come up: "
             f"{last_err or 'timeout'}"
         )
+
+    async def _require_exact_forwards(self, args: list[str]) -> None:
+        """Refuse unless ``args`` would forward exactly the requested ``-L``."""
+        try:
+            resolved = await asyncio.to_thread(
+                resolve_effective_config, args,
+                env=ssh_process_env(self._config),
+                timeout=EXACT_FORWARDS_RESOLVE_TIMEOUT,
+            )
+        except (SSHProfileResolutionError, OSError, subprocess.SubprocessError):
+            # Raised below, outside this handler: ssh -G's stderr can name the
+            # destination and must not ride along as context.
+            resolved = None
+        if resolved is not None and forwards_only_one_local(resolved):
+            return
+        detail = (
+            "could not resolve the local forward's ssh configuration"
+            if resolved is None
+            else "the ssh configuration adds forwarding beyond the requested local forward"
+        )
+        if self._redact:
+            raise RedactedSSHConnectionError(
+                "local forward establish", "ConnectionError", detail=detail,
+            )
+        raise ConnectionError(detail)
 
     @redacted_exit("local forward refresh")
     async def refresh(self) -> int:

@@ -324,7 +324,8 @@ class CodeSpaceSpawner:
     """
 
     #: Opt-in for boundaries whose ssh diagnostics must stay out of logs and
-    #: errors: forwards and relays then log and raise value-free.
+    #: errors (forwards and relays then log and raise value-free) and whose
+    #: ``-L`` must be the only forward its ssh process opens (``exact_forwards``).
     redact_ssh_diagnostics: bool = False
     #: Whether a launch removes an earlier state file at its path (see
     #: :func:`build_remote_launch`); a boundary whose Hosts outlive the bridge
@@ -372,6 +373,10 @@ class CodeSpaceSpawner:
         # Cache by content hash: only ship when the far side lacks this bundle.
         if not await self._transport.path_exists(remote_path):
             await self._transport.push_file(local_path, remote_path)
+
+    def _preflight_command(self, remote_bundle: str) -> str:
+        """The bundle's support check; a subclass may run it as its launch runs."""
+        return f"python3 -I -S {shlex.quote(remote_bundle)} --support-json"
 
     def _remote_failure_detail(self, rc: int, out: str, err: str) -> str:
         """Describe a failed far-side command in an error message."""
@@ -435,7 +440,7 @@ class CodeSpaceSpawner:
 
         # Select support from the actual receiving artifact before provisioning
         # or launching a child, not from the controller's package version.
-        preflight = f"python3 -I -S {shlex.quote(remote_bundle)} --support-json"
+        preflight = self._preflight_command(remote_bundle)
         preflight_rc, preflight_out, preflight_err = await self._transport.run(
             preflight, timeout=30.0,
         )
@@ -555,7 +560,7 @@ class CodeSpaceSpawner:
         # Transport reverse-forwards (the credential relay) get dedicated supervisors so a
         # detached Host keeps a relay; a CodeSpace one never reconnects to a stopped box.
         forward = (
-            LocalForward(config, remote_port, redact_diagnostics=True)
+            LocalForward(config, remote_port, redact_diagnostics=True, exact_forwards=True)
             if self.redact_ssh_diagnostics
             else LocalForward(config, remote_port)
         )

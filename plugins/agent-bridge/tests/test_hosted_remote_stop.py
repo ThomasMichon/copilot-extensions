@@ -288,6 +288,28 @@ def test_an_authority_naming_another_launch_is_never_asked_to_stop(host_factory:
 
 
 @linux_only
+@pytest.mark.parametrize("dangling", [False, True], ids=["to-the-record", "dangling"])
+def test_a_symlinked_authority_is_never_followed(
+    host_factory: Any, tmp_path: Path, dangling: bool,
+) -> None:
+    # A link at the authority entry is unreadable, never this launch's record
+    # and never "absent": nothing is signalled and the link stays in place.
+    launch = host_factory()
+    elsewhere = tmp_path / "elsewhere.json"
+    if not dangling:
+        elsewhere.write_text(launch.state.read_text(encoding="utf-8"), encoding="utf-8")
+    launch.state.unlink()
+    launch.state.symlink_to(elsewhere)
+
+    verdict = launch.stop(retire=True)
+
+    assert verdict == StopVerdict(False, "authority unreadable", "kept")
+    assert launch.noted() == []
+    assert launch.process.poll() is None
+    assert launch.state.is_symlink()
+
+
+@linux_only
 @pytest.mark.parametrize(("mode", "reason", "events"), [
     # A refused ATTACH (a Host held by another front) is retried until the
     # deadline; TERMINATE is sent at most once.
@@ -497,7 +519,14 @@ def test_the_procfs_view_command_reports_the_stop_scripts_own_reading() -> None:
 @pytest.mark.parametrize(("returncode", "output", "view"), [
     (0, f"{PROCFS_VIEW_MARKER}full\n", "full"),
     (0, f"{PROCFS_VIEW_MARKER}filtered\n", "filtered"),
-    (0, f"noise {PROCFS_VIEW_MARKER}full\n{PROCFS_VIEW_MARKER}filtered\n", "filtered"),
+    (0, f"banner\n{PROCFS_VIEW_MARKER}full\n", "full"),
+    # Only one standalone final line is a reading: a marker embedded in a
+    # diagnostic line, a second reading or output after it is unusable.
+    (0, f"noise {PROCFS_VIEW_MARKER}full\n{PROCFS_VIEW_MARKER}filtered\n", "unreadable"),
+    (0, f"noise {PROCFS_VIEW_MARKER}full\n", "unreadable"),
+    (0, f"{PROCFS_VIEW_MARKER}full\n{PROCFS_VIEW_MARKER}full\n", "unreadable"),
+    (0, f"{PROCFS_VIEW_MARKER}full\ntrailing\n", "unreadable"),
+    (0, f"{PROCFS_VIEW_MARKER}full\n\n", "unreadable"),
     (0, f"{PROCFS_VIEW_MARKER}unreadable\n", "unreadable"),
     (1, f"{PROCFS_VIEW_MARKER}full\n", "unreadable"),
     (None, f"{PROCFS_VIEW_MARKER}full\n", "unreadable"),
@@ -1017,7 +1046,14 @@ def _output(state: str = "gone", reason: str = "host exited", authority: str = "
     (0, "login banner\n" + _output("gone", "far side rebooted", "retired") + "\n",
      StopVerdict(True, "far side rebooted", "retired")),
     (0, _output("pending", "host did not exit"), StopVerdict(False, "host did not exit")),
-    (0, _output("pending") + "\n" + _output(), StopVerdict(True, "host exited")),
+    # Only one standalone final line is a verdict: a second verdict, a marker
+    # embedded in a diagnostic line or output after the verdict is unusable.
+    (0, _output("pending") + "\n" + _output(), StopVerdict(False, "stop output malformed")),
+    (0, _output() + "\n" + _output(), StopVerdict(False, "stop output malformed")),
+    (0, "noise " + _output(), StopVerdict(False, "stop output malformed")),
+    (0, "diagnostic " + _output() + "\n" + "{}", StopVerdict(False, "stop output malformed")),
+    (0, _output() + "\ntrailing", StopVerdict(False, "stop output malformed")),
+    (0, _output() + "\n\n", StopVerdict(False, "stop output malformed")),
     (1, _output(), StopVerdict(False, "stop command failed")),
     (None, _output(), StopVerdict(False, "stop command failed")),
     (0, "", StopVerdict(False, "stop output missing")),
