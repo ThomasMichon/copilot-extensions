@@ -47,10 +47,11 @@ def _guarded_tools() -> set[str]:
 
 def _matcher(event: str) -> str:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"]
-    (entry,) = hooks[event]
-    matcher = entry.get("matcher")
-    assert isinstance(matcher, str) and matcher, f"{event} must declare a tool matcher"
-    return matcher
+    matchers = [entry.get("matcher") for entry in hooks[event]]
+    assert all(isinstance(value, str) and value for value in matchers)
+    names = [name for matcher in matchers for name in matcher.split("|")]
+    assert len(names) == len(set(names)), f"{event} must evaluate each tool exactly once"
+    return "|".join(matchers)
 
 
 @pytest.mark.parametrize("event", EVENTS)
@@ -75,3 +76,11 @@ def test_tool_hook_matcher_covers_post_tool_mutation_tools(event: str) -> None:
 @pytest.mark.parametrize("tool", READ_ONLY_TOOLS)
 def test_read_only_tools_do_not_spawn_tool_hooks(event: str, tool: str) -> None:
     assert re.fullmatch(_matcher(event), tool) is None
+
+
+@pytest.mark.parametrize("event", EVENTS)
+def test_windows_exec_entry_never_selects_cross_platform_tools(event: str) -> None:
+    hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    (entry,) = [entry for entry in hooks[event] if "exec" in entry]
+    assert set(entry["matcher"].split("|")) == {"powershell", "pwsh"}
+    assert not ({"bash", "powershell", "command", "windows", "linux", "osx"} & entry.keys())

@@ -1208,7 +1208,9 @@ def test_namespaced_anchor_override_uses_canonical_repository_identity(tmp_path:
     }))
     fixtures._select(monkeypatch, context, payload_root)
     identity = project_state._identity("example", remote=remote)
-    generated = module.project_identity("example", remote, module.resolve_registry_context())
+    generated = importlib.import_module("managed_project_identity").project_identity(
+        "example", remote, module.resolve_registry_context(),
+    )
     assert generated.state_root == identity.state_root
     identity.state_root.mkdir(parents=True)
     receipt = identity.repository_root / "identity.json"

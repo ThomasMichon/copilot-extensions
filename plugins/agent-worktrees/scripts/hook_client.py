@@ -7,10 +7,7 @@ import importlib.util
 import json
 import os
 import re
-import signal
-import shutil
 import socket
-import subprocess
 import sys
 import time
 from functools import cache
@@ -19,6 +16,12 @@ from types import ModuleType
 from typing import TypedDict, cast
 
 Payload = dict[str, object]
+
+
+def __getattr__(name: str) -> ModuleType:  # Tool hooks skip lifecycle-only imports.
+    if name in {"signal", "shutil", "subprocess"}:
+        return cast(ModuleType, globals().setdefault(name, importlib.import_module(name)))
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class _ProcessGroupOptions(TypedDict, total=False):
@@ -523,6 +526,7 @@ def _fallback_legacy_session_start(
     payload: Payload, *, skip_reconcile: bool = False, report_only: bool = False,
 ) -> Payload:
     """Run non-install hooks; the legacy skip argument has no remaining install work."""
+    shutil, signal, subprocess = map(__getattr__, ("shutil", "signal", "subprocess"))
     scripts = Path(__file__).resolve().parent
     if os.name == "nt":
         shell = shutil.which("pwsh") or shutil.which("powershell.exe")

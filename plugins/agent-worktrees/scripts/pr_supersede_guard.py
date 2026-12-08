@@ -56,14 +56,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypedDict, cast
-from urllib.parse import urlparse
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -544,6 +541,7 @@ def _requote(tokens: list[str], shell: str) -> str | None:
                 return None
             parts.append(f'"{token}"')
         elif shell in {"bash", "sh"}:
+            import shlex
             parts.append(shlex.quote(token))
         else:
             parts.append("'" + token.replace("'", "''") + "'")
@@ -728,6 +726,7 @@ def owned_cleanup_failure(error: BaseException) -> bool:
 def _run_gh(
     args: list[str], cwd: str, deadline: float | None, *, budget: Any = None,
 ) -> str | None:
+    import subprocess
     timeout = _GH_TIMEOUT_S
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
@@ -771,6 +770,7 @@ def _default_current_login(
 def _url_host(url: Any) -> str | None:
     if not isinstance(url, str):
         return None
+    from urllib.parse import urlparse
     host = urlparse(url).hostname
     return host.lower() if host else None
 

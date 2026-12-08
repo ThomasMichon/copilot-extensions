@@ -8,9 +8,7 @@ import math
 import os
 import re
 import stat
-import struct
 import sys
-import tempfile
 import time
 from contextlib import contextmanager
 from collections.abc import Callable, Iterator
@@ -229,6 +227,8 @@ def write_guidance(
             ):
                 return False
             content = render()
+            import tempfile
+
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", newline="\n", dir=target.parent,
                 prefix=".session-guidance.", suffix=".tmp", delete=False,
@@ -554,6 +554,8 @@ def session_launch_key(payload: dict[str, object]) -> str:
         or not math.isfinite(timestamp)
     ):
         return ""
+    import struct
+
     timestamp_text = (
         str(timestamp) if isinstance(timestamp, int)
         else f"f64:{struct.pack('>d', timestamp).hex()}"

@@ -24,7 +24,7 @@ event). Read it before you add or change a hook.
    syntax (no PowerShell 7-only features); a `.cmd` entry runs `cmd`. A hook
    must not start Python: no `python`, `python3`, `py`, `uv run`, `uvx`,
    `hook-uv-python` or bootstrap-Python helper, no inline Python heredoc, and
-   no `.py` program.
+   no `.py` program, except a listed `exec-client` transport as defined below.
 2. **The plugin hook redirects quickly.** The plugin payload hook entry is
    thin. It locates the **installed stable hook binstub** for its plugin
    (installer-owned, under the plugin's install root, for example
@@ -48,7 +48,7 @@ event). Read it before you add or change a hook.
    its output, and never retries in a loop. The started daemon takes its
    single-instance lease as usual, so a duplicate start exits at once; the
    hook never supervises it and never becomes the daemon itself. The only
-   exception to this rule is a listed `binstub-runtime` entry (see
+   exceptions to this rule are listed `binstub-runtime` and `exec-client` entries (see
    [Allowed exceptions](#allowed-exceptions)).
 5. **Missing or stale data degrades fast.** If the binstub, the published
    file or the daemon is not ready, the hook emits nothing (or `{}` where a
@@ -130,6 +130,21 @@ local policy on any doubt, including a monitor whose loaded guard sources differ
 from the caller's.
 Measure changes with [performance-measurement](performance-measurement.md).
 
+The Worktrees `powershell|pwsh` tool entries use `exec` to start `cmd` and
+one stdlib-only Python client with `-S`, without starting PowerShell. The
+remaining cross-platform tool names retain the native shell entries, with
+disjoint matchers: `cmd.exe` must never be selected for `bash` or write tools
+on Unix. There is no resident environment enrollment in this transport
+change. The client keeps managed-session admission, resident handover proof,
+bounded IPC and its existing policy fallback.
+
+The launcher excludes WindowsApps interpreter aliases. When no interpreter
+or client is available it selects the existing PowerShell implementation
+before reading stdin. Once a client starts, an unsuccessful exit is reported
+without replaying input or appending replacement JSON: delivery and effects
+may already have occurred. The launcher exits zero on an unavailable path;
+an exec failure is not an implicit policy denial.
+
 ## Redirect chain
 
 ```text
@@ -201,6 +216,15 @@ inline `hooks.json` entry), the reason and its status:
     retries, installs or computes the decision itself.
   - The reason in the allowlist explains why a published file cannot serve
     the decision.
+- `exec-client` — a measured tool-hook transport replacing an expensive
+  shell start with a single already-installed interpreter. It must use only
+  the standard library, skip site initialization, retain the canonical
+  admission/decision/fallback path and its existing deadlines, never install
+  a runtime, and never retry an uncertain delivery. Platform-specific exec
+  entries must not select cross-platform tools. Native execution tests cover
+  exact stdin/stdout, absent runtime, nonzero child, and disjoint matchers.
+  Measure the complete matched pre/post chain, including process starts;
+  faster interpreter-only numbers do not satisfy the latency acceptance gate.
 
 Reading an installed venv's or slot's interpreter path to check that a
 runtime is provisioned (`Test-Path ...\Scripts\python.exe`) is a file check,
@@ -209,7 +233,7 @@ not a Python start, and is allowed.
 ## What the validator checks
 
 `tools/check-hook-architecture.py` reads every `plugins/*/hooks.json`, each
-inline `bash` and `powershell` command, and each plugin script that an entry
+inline shell command, `exec` plus `args`, platform override, and each plugin script that an entry
 names directly (resolved against the plugin root, so `hooks/start.sh`,
 `scripts/nested/start.sh` and `$r/scripts/start.sh` are all found). In code,
 after whole-line and trailing comments are removed (a `#` inside quotes is

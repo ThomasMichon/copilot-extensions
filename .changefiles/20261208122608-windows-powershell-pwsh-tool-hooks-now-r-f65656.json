@@ -1,0 +1,9 @@
+{
+  "comment": "Windows powershell/pwsh tool hooks now run through a direct cmd exec entry that starts the Python hook client without PowerShell startup. When no interpreter or client is present it falls back to the existing PowerShell scripts; once the client starts, failures are reported without replaying input. Other tool names keep the existing shell entries.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

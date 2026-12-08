@@ -79,7 +79,8 @@ def test_ignores_native_lines(text: str, powershell: bool) -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["@python hook.py", "call python hook.py", '"C:\\Python311\\python.exe" hook.py', "@py -3 hook.py"],
+    ["@python hook.py", "call python hook.py", '"C:\\Python311\\python.exe" hook.py',
+     "@py -3 hook.py", '"%PY%" %PYARGS% -S "%~dp0hook_client.py" %1'],
 )
 def test_reports_cmd_python_starts(text: str) -> None:
     assert guard.python_starts(text, False, cmd=True)
@@ -163,3 +164,24 @@ def test_unknown_status_is_rejected(tmp_path: Path) -> None:
 
 def test_repository_allowlist_matches_scan() -> None:
     assert guard.find_problems(guard.REPO, guard.ALLOWLIST) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"exec": "python3", "args": ["scripts/hook.py"]},
+        {"windows": "python hook.py"},
+        {"exec": "cmd", "args": ["/d", "/c", "scripts/start.cmd"]},
+    ],
+)
+def test_exec_and_platform_overrides_cannot_bypass_scan(tmp_path: Path, entry: dict) -> None:
+    _write_plugin(tmp_path, '"%PY%" -S hook.py\n', "scripts/start.cmd")
+    plugin = tmp_path / "plugins" / "demo"
+    (plugin / "hooks.json").write_text(json.dumps({"hooks": {"preToolUse": [entry]}}))
+    findings = guard.scan(tmp_path)
+    assert len(findings) == 1
+    expected = (
+        "plugins/demo/scripts/start.cmd" if entry.get("exec") == "cmd"
+        else f"plugins/demo/hooks.json#preToolUse[0].{next(iter(entry))}"
+    )
+    assert findings[0].key == expected
