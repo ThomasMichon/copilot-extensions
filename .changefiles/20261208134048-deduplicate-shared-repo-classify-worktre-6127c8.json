@@ -1,0 +1,9 @@
+{
+  "comment": "Deduplicate shared-repo classify_worktree fetches, reclaim projection SQLite freelist pages, and log concise warnings on expected CaptureOmitted bounds.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "dev"
+    }
+  ]
+}
