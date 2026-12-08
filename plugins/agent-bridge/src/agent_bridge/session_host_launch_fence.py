@@ -601,9 +601,17 @@ class _SessionHostLaunchFenceMixin:
         remains: a client shutdown merely detaches from a Host, and a failed
         reattach keeps a live one indexed. Under the caller's launch lock the
         record is admitted (:meth:`_admit_relaunch`), then stopped and retired
-        -- a local launch through :meth:`_reap_launch`, a remote one through a
-        verified :meth:`_reap_remote_launch`. An exit that is not confirmed
-        raises a pending error and keeps the record, so nothing spawns beside it.
+        -- a local launch through :meth:`_reap_launch`. A remote one follows
+        the same durable-intent order: its ``retiring`` marker is committed
+        (with this daemon's forward and relays detached under that fence and
+        then killed) and its retirement noted for the heartbeat
+        (:meth:`retry_remote_retirements`) *before* the far-side stop is
+        asked for (:meth:`_finish_retirement`). An exit that is not confirmed
+        -- a lost stop response included -- raises a pending error and keeps
+        the marked record and that retry obligation, so nothing spawns beside
+        it and a later resume or startup finishes the retirement rather than
+        adopting the launch. A remote launch without an endpoint has nothing
+        to stop and is retired at once (as :meth:`_reap_host_record` does).
         """
         self = cast("SessionManager", self)
         rec = await self._admit_relaunch(session)
@@ -613,8 +621,29 @@ class _SessionHostLaunchFenceMixin:
         if getattr(rec, "boundary", "local") == "local":
             await self._reap_launch(rec, reason)
             return
-        await self._reap_remote_launch(session, rec, contain_errors=True)
-        self._retire_reaped_record(rec)
+        sid = rec.session_id
+        handles = capture_launch_handles(self, sid)
+        if not (getattr(rec, "endpoint", None) or {}):
+            def retire() -> None:
+                self._detach_launch_handles(sid, *handles)
+                self._release_launch_targets(sid)
+
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=retire)
+            self._kill_launch_handles_sync(*handles)
+            return
+        marked = _marked_retiring(rec)
+        self._fence_launch(
+            sid, rec, replacement=None if marked is rec else marked, allow_absent=True,
+            apply=lambda: self._detach_launch_handles(sid, *handles),
+        )
+        self._kill_launch_handles_sync(*handles)
+        self._note_remote_retirement(marked)
+        try:
+            await self._finish_retirement(marked, reason)
+        except LaunchFencePendingError:
+            # This attempt counts: the heartbeat retries it with backoff.
+            self._retirement_book().settle(marked, done=False, now=time.monotonic())
+            raise
 
     async def _reap_if_current(self, rec: Any, reason: str) -> bool:
         """:meth:`_reap_launch` for callers that settle on success only.

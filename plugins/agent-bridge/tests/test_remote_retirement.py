@@ -816,3 +816,100 @@ async def test_a_resume_never_stops_a_host_another_writer_readopted(
     # The resume stays pending; the next one is handed the live launch to reattach.
     async with launch_lock_scope(session):
         assert await manager._admit_relaunch(session) == second_writer
+
+
+def _relaunch_stop(far_side: dict[str, Any], manager: Any, rec: HostRecord, how: str) -> list[Any]:
+    """Make the far-side stop answer ``how``; record what was durable when it ran."""
+    seen: list[Any] = []
+
+    def during() -> None:
+        seen.append((_other_writer(manager).get("s1"), manager._retirement_book().pending(rec)))
+        if how == "lost_response":
+            raise ConnectionError("the stop's response was lost")
+        if how == "interrupted":
+            raise asyncio.CancelledError
+
+    far_side["state"] = "pending"
+    far_side["during"] = during
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["unconfirmed", "lost_response"])
+async def test_a_relaunch_commits_the_far_side_retirement_before_stopping_it(
+    manager: Any, far_side: dict[str, Any], how: str,
+) -> None:
+    session = _session(manager)
+    events: list[str] = []
+    _install_handles(manager, events, "old")
+    rec = _record()
+    manager._host_index.register(rec)
+    seen = _relaunch_stop(far_side, manager, rec, how)
+
+    async with launch_lock_scope(session):
+        with pytest.raises(LaunchFencePendingError):
+            await manager._retire_before_owned_spawn(session)
+
+    # The retiring intent and its retry obligation were durable before the
+    # stop was asked for, and this daemon's handles were already stopped.
+    ((durable, noted),) = seen
+    assert durable is not None and is_retiring(durable) and noted
+    assert launch_identity(durable) == launch_identity(rec)
+    assert sorted(events) == ["old-forward", "old-relay"]
+    kept = manager._host_index.get("s1")
+    assert kept is not None and is_retiring(kept)
+    assert manager._retirement_book()._entries["s1"].attempts == 1
+    assert not manager._remote_retirement_due() and manager.released == []
+
+    far_side.pop("during")
+    far_side["state"] = "gone"
+    _make_due(manager)
+    assert await manager.retry_remote_retirements() == 1
+    await _settle(manager)
+
+    assert manager._host_index.get("s1") is None
+    assert manager.released == ["s1"]
+    assert len(far_side["commands"]) == 2 and all(map(_nonce_of, far_side["commands"]))
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_relaunch_retirement_is_finished_and_never_adopted(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _session(manager)
+    rec = _record()
+    manager._host_index.register(rec)
+    _relaunch_stop(far_side, manager, rec, "interrupted")
+    async with launch_lock_scope(session):
+        with pytest.raises(asyncio.CancelledError):
+            await manager._retire_before_owned_spawn(session)
+
+    # A new daemon: its retirement book starts empty.
+    vars(manager).pop("_remote_retirements")
+    monkeypatch.setattr(manager, "_recover_remote_host_records", AsyncMock(return_value=0))
+    assert manager._finish_interrupted_retirements() == 0
+    assert manager._retirement_book().pending(rec)
+    far_side.pop("during")
+    far_side["state"] = "gone"
+
+    async with launch_lock_scope(session):
+        assert not await manager._try_reattach_live_host(session)
+
+    assert manager._host_index.get("s1") is None
+    assert manager.released == ["s1"]
+    assert not manager._retirement_book().pending(rec)
+    assert len(far_side["commands"]) == 2 and all(map(_nonce_of, far_side["commands"]))
+
+
+@pytest.mark.asyncio
+async def test_a_relaunch_retires_a_far_side_launch_without_an_endpoint_at_once(
+    manager: Any, far_side: dict[str, Any],
+) -> None:
+    session = _session(manager)
+    manager._host_index.register(_record(endpoint={}))
+
+    async with launch_lock_scope(session):
+        await manager._retire_before_owned_spawn(session)
+
+    assert manager._host_index.get("s1") is None
+    assert manager.released == ["s1"] and far_side["commands"] == []
