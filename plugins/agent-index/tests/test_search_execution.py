@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import Any, cast
 
 import numpy as np
@@ -187,6 +188,19 @@ def test_single_engine_hybrid_without_lexical_hits_reports_normalized_vector() -
     assert execution.degraded is False
     assert store.search_all_calls == 1
     assert store.search_all_fts_hits == []
+
+
+@pytest.mark.parametrize("fts_available", [False, True])
+@pytest.mark.parametrize("score", [0.0, -0.5])
+def test_single_engine_hybrid_labels_unnormalized_scores_as_cosine(
+    monkeypatch: pytest.MonkeyPatch, fts_available: bool, score: float,
+) -> None:
+    store = _DetailedTestStore(fts_available=fts_available, fts_hits=[])
+    result = replace(store._result(), score=score)
+    monkeypatch.setattr(store, "search_all", lambda *args, **kwargs: [result])
+    execution = _engine({"prose": _QueryClient()}, store).search_detailed("needle", mode="hybrid")
+    assert execution.hits == [result]
+    assert execution.score_type == "cosine"
 
 
 def test_filtered_single_engine_hybrid_preserves_boosted_fts_budget() -> None:
