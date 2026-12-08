@@ -1121,6 +1121,28 @@ notice; the existing bounded/quiet absent-handler contract remains intact.
 
 ## Journal
 
+### 2026-12-08 UTC - Far-side Host v2 re-cut and session owner refactor
+
+The far-side stop work (#15749) did not converge: 18 review rounds and 96
+findings, with the late rounds still finding four to six each. Nearly half
+were new ways for an absent file, a race, a malformed field or a recycled PID
+to be read as "the Host is gone". On operator direction it is closed and
+re-cut as the far-side Session Host v2 series
+([far-side-session-host-v2.md](far-side-session-host-v2.md)). Registration
+files on the target are untrusted discovery hints, the bridge authenticates
+the Host with a challenge-response handshake, and a reservation is released
+only on positive proof. The Host keeps running when the SSH connection drops,
+and the bridge rediscovers it from the registration files on the target and
+reconnects. The slices are F1a to F7; F1a is #15841.
+
+D-S6's first slice, S6a-1 (#15750), lands as is. Most of its review findings
+were interleaving and cancellation-ownership races, so the per-session owner
+refactor in [session-owner.md](session-owner.md) (R0 to R3b) comes before
+the rest of D-S6.
+
+Follow-ups: #15836 (Unix-socket local forward), #15837 (whether a CodeSpace
+restart changes its boot id), #15839 (reach of the Host's own stop).
+
 ### 2026-12-07 UTC - D-S2 to D-S4 and their prerequisites merged
 
 D-S2 to D-S4 (#15570, #15571, #15572) merged. The far-side launch fence

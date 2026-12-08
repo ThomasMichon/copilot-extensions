@@ -1,0 +1,1091 @@
+# Far-side Session Host v2: discover by file, trust by handshake, release only on positive proof
+
+Back to the [canonical effort](README.md).
+
+Status: revision 3.2, approved. Two design critiques have been folded in
+(Appendix A and A.2), followed by an author consistency pass (A.3). The
+open questions in section 18 are decided. Revision 3.1 records those
+decisions. Revision 3.2 changes how the Host looks up the peer's uid
+(section 7, from F1a's review); the design is otherwise unchanged from
+revision 3.
+Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
+SSH afterwards) and the driver-core Session Host they run.
+
+## 1. Why a re-cut
+
+The far-side work through #15749 tried to prove from outside that a
+far-side Host was gone, so the bridge could release a reservation. It built
+that proof from Python fragments shipped as strings (the `remote_stop.py`
+verdict, observe and load snippets, and the `authority_read.py` read
+script) and checked it with four separate reply parsers
+(`parse_authority_read`, `parse_stop_verdict`, `parse_probe_output`,
+`parse_authority`). Review kept finding new ways for absence, a race, a
+redirected directory, a malformed field or a recycled PID to be read as
+"gone". About half of all findings had that shape, including most of the
+late ones. Each fix added code, and the added code produced the next
+round's findings.
+
+The problem is the decision rule, not the individual checks: a negative
+observation ("no record", "no process") was allowed to release ownership.
+v2 inverts the rule: nothing the bridge fails to see can release anything.
+A release needs an affirmative event from a party that knows: the Host
+itself, the kernel's boot identity, the pinned container or CodeSpace
+runtime, or an exclusive-create fence the bridge itself won on the same
+far-side instance.
+
+## 2. Goals, constraints, non-goals
+
+Goals:
+
+- G1. A far-side Host keeps running when the SSH connection, the bridge's
+  ControlMaster or the bridge process goes away.
+- G2. After a disruption, the bridge rediscovers the live Host from the
+  registration files on the target and reconnects to keep managing it.
+- G3. A reservation (session lock, container lock or CodeSpace lock) is
+  released only on positive proof that the Host and its descendants are
+  gone and cannot resume. "Descendants" means processes that stay in the
+  Host's process tree; processes handed to another service manager are out
+  of scope (O4). Everything else is "pending, retry later". Fail closed.
+- G4. No secret appears on any far-side command line or environment, or in
+  any far-side log or file.
+- G5. Small, independently reviewable PRs. v1 and v2 run side by side behind
+  a selector, then the default is cut over, then v1 is retired.
+
+Constraints:
+
+- The Tier-1 files `session_host_connection.py` and `transport.py` keep
+  their current call shapes. In particular, `remote_reap.reap_far_side_host
+  (rec, endpoint) -> bool` keeps its signature: v2 changes what it decides,
+  not how it is called.
+- The bundle runs as `python3 -I -S <bundle.pyz>`, so `-m` is unavailable.
+  Far-side code runs as launcher subcommands of the verified bundle, as
+  `--support-json` does today. No Python is shipped as strings.
+- The v2 far side requires Linux (`PR_SET_CHILD_SUBREAPER`, `/proc`).
+  `--support-json` advertises v2 only on Linux; elsewhere the bridge uses
+  v1 until F7, then refuses. Windows far sides are a later tier.
+
+Non-goals:
+
+- Stream encryption between the bridge and the Host (see the threat model).
+- Changing the local (same-machine) Host's inspection path. It can adopt v2
+  later (section 16).
+
+## 3. Threat model
+
+Assets: the launch secret, the session's ACP stream, and correct
+reservation release. Two Hosts for one session means two writers for that
+session's state.
+
+In scope:
+
+- T1. Another uid on the far side. It can connect to any loopback port,
+  bind ports the Host has released, read world-readable `/proc` entries,
+  create entries in world-writable directories such as `/tmp`, and run
+  its own processes. It cannot read 0700 directories or 0600 files owned
+  by the bridge's far-side user.
+- T2. Observers of far-side process listings, command logs or shell
+  history. Anything in a launch command's argv or environment is public.
+- T3. Stale, replayed or recycled data: an old registration file, a
+  recycled PID or namespace inode, a port now held by an unrelated process,
+  or a reply recorded on an earlier connection.
+- T4. Alias or address redirection: the transport now reaches a different
+  machine or container than the one the Host was launched on.
+- T5. Ordinary environmental churn: SSH drops, ControlMaster exit, bridge
+  restart, far-side reboot, container restart or recreate, CodeSpace stop
+  or rebuild, interrupted writes and partial files.
+- T6. Another uid on the bridge machine connecting to the bridge's local
+  forward port and trying to authenticate to the Host (credential theft or
+  impersonation).
+- T7. Shared state directories: a home directory on NFS, or a volume shared
+  by sibling containers, so the same session directory is visible from more
+  than one kernel or PID namespace.
+- T8. Delayed delivery: a launch command still in flight (an orphaned ssh
+  or `gh codespace ssh` client left by a crashed bridge) reaches the far
+  side after the bridge has already settled that launch.
+
+Out of scope (listed so reviewers can check the boundary, not to wave
+findings away):
+
+- O1. Far-side root, or any attacker running as the far-side user. Such an
+  attacker can ptrace the Host, read its memory and files, rewrite or
+  delete the bridge's far-side directory, and edit shell startup files.
+- O2. A compromised bridge machine or bridge user.
+- O3. An active relay by another uid on the bridge machine. It binds the
+  bridge's local forward port after the forward has died and relays traffic
+  to the real Host through its own far-side access. Mutual authentication
+  and port binding (section 7) prevent credential theft and impersonation,
+  but a relay could observe the stream after the handshake. Unix-socket
+  local forwards would close this on POSIX bridges; they are out of this
+  series (Q2). This is no worse than today.
+- O4. Processes the Host's tree hands to another manager (`systemd-run`,
+  `at`, a user service manager) or that gain other credentials (setuid).
+  The drain and the census cannot see them.
+- O5. Checkpoint and restore of the far side (a resumed snapshot with the
+  same boot id and process start times).
+
+## 4. Invariants
+
+- I1. Release requires one of the positive proofs in section 8. No other
+  code path calls the release helpers for a v2 record. The census (P5,
+  section 9) is the one deliberate negative proof; it is confined to one
+  module and to the crash path.
+- I2. Registration files, claim bodies and unauthenticated replies are
+  hints. A hint can point the bridge at a port or PID, aim the census, or
+  make the bridge more cautious (block a launch). A hint can never release
+  on its own: the census decides from its own `/proc` reads, including the
+  launch-id environment marker, which does not come from the hint.
+- I3. The launch secret exists only in the bridge's host index (a 0600
+  file written atomically) and in the Host's memory. It never crosses the
+  wire after launch; only MACs over fresh nonces do.
+- I4. Every far-side reply the bridge acts on goes through exactly one
+  strict parser per contract, all in one module, with exact types: bool is
+  not int, float is not int, null is not missing, nothing is coerced,
+  duplicate keys are rejected and non-finite numbers are rejected.
+- I5. Intent before effect. The bridge durably records a launch (launch id,
+  secret, instance identity) before anything starts on the far side.
+- I6. One launch, one set of far-side files. No launch reads, overwrites or
+  removes another launch's files.
+- I7. Every far-side decision (launch, fence, census) checks the instance
+  identity in the same process that acts on it (section 5.1). A mismatch
+  means "refuse" or "unknown", never "absent".
+
+## 5. Far-side layout and instance identity
+
+```text
+<home>/.agent-bridge/session-hosts/v2/            0700
+<home>/.agent-bridge/session-hosts/v2/<sid>/      0700  (session dir)
+    dir-token                                     0600  random, created once
+    host.lock                                     0600  per-session flock, held by the live Host
+    <launch_id>.claim                             0600  exclusive-create fence
+    <launch_id>.json                              0600  registration hint
+```
+
+- `<sid>` is the bridge session id, validated against the existing
+  session-id grammar before use as a path component.
+- `<launch_id>` is 128 random bits in hex, generated by the bridge. It is
+  public.
+- `<home>` is resolved by the bundle as `realpath(expanduser("~"))`. Every
+  far-side file operation for a launch is relative to an fd held on the
+  session dir, opened with `O_DIRECTORY | O_NOFOLLOW` and checked for owner
+  and mode.
+- Temporary files (`.tmp-<launch_id>-<random>`) are ignored by every
+  reader.
+
+### 5.1 Instance identity
+
+`--prepare-launch` returns, and every later far-side subcommand
+recomputes in the same process, an `instance_check`:
+
+| Field | Source | Purpose |
+|---|---|---|
+| `boot_id` | `/proc/sys/kernel/random/boot_id` | changes on reboot |
+| `pidns` | `readlink /proc/self/ns/pid` | binds `/proc` views and PIDs to one PID namespace |
+| `init_start` | start ticks of PID 1 in that namespace (`/proc/1/stat` field 22, parsed after the last `)`), or `null` when unreadable | changes on every start of a container with a private PID namespace |
+| `dir_token` | content of `<session dir>/dir-token` | identifies the session dir without relying on `(st_dev, st_ino)` |
+| `machine_id` | `/etc/machine-id` (may be empty) | mesh identity only (section 8) |
+
+`init_start`:
+
+- Start ticks count from boot. A restarted container's new PID 1 starts
+  after the old one exited, so within one boot its value is larger. Equal
+  values would need the old container to have run for less than one clock
+  tick, which is too short to receive a launch. A new boot changes
+  `boot_id`.
+- The bridge derives `instance_scope` from the reply and the runtime. It is
+  `"start"` only when `init_start` is not `null`, `pidns` is not the
+  initial PID namespace (`pid:[4026531836]`, the kernel's fixed initial
+  inode), and, for containers, the pinned runtime reports a private PID
+  mode (`HostConfig.PidMode` empty; section 8.1). Otherwise it is `"weak"`.
+- Why `"weak"` exists: on a mesh machine, or in a container that shares the
+  host's PID namespace, PID 1 is the machine's init and changes only on
+  reboot, which `boot_id` already covers. A container joined to another
+  container's PID namespace (`--pid=container:<id>`) sees that container's
+  PID 1, which does not restart with it. CodeSpaces are always `"weak"`,
+  because their PID mode cannot be read through the codespace API.
+  `hidepid` hiding PID 1 gives `null`, and so `"weak"`.
+- Under `"weak"`, the instance check can stay equal across a container
+  restart. Section 8 states what that costs.
+
+The dir token replaces the `(st_dev, st_ino)` directory identity from the
+first draft, which is unstable across NFS remounts and overlay copy-up.
+`--prepare-launch` creates it once: 16 random bytes as 32 lowercase hex
+characters, written to a temp file, fsynced and linked into place
+(section 5.3 states how a `link()` result is decided). A reader never sees
+a partial token, and requires exactly 32 lowercase hex characters; anything
+else is unreadable. On its own the token does not distinguish two instances
+that share a home (T7); combined with `boot_id`, `pidns` and `init_start`
+it does.
+
+The bridge records the `instance_check` and `instance_scope` at launch.
+"Same instance" means `boot_id`, `pidns`, `init_start` and `dir_token` are
+all equal, where `init_start` must be `null` on both sides or the same
+integer on both sides. Any mismatch, missing field or unreadable source
+makes the subcommand refuse (launcher) or answer `unknown` (fence, census).
+`instance_scope` does not relax this comparison; it only limits what P3
+can release (section 8).
+
+### 5.2 Registration file (`<launch_id>.json`)
+
+The Host writes it atomically (temp file in the session dir, fsync,
+rename) after its listener is bound and before it reports ready. Only the
+Host's drain-complete function removes it (section 7.1).
+
+```json
+{
+  "contract": "copilot-driver.host-registration",
+  "version": 2,
+  "session_id": "<sid>",
+  "launch_id": "<32 hex>",
+  "port": 41234,
+  "host_pid": 5678,
+  "host_start_ticks": 123456789,
+  "host_sid": 5678,
+  "boot_id": "<uuid>"
+}
+```
+
+It holds no secret. Every field is bound by the handshake (section 7), so a
+hint that lies about anything only produces a failed handshake.
+
+### 5.3 Claim file (`<launch_id>.claim`) and session lock
+
+The claim is a fence. Exactly one of two parties creates it, by linking a
+fully written and fsynced temp file into place with `link()`, which fails
+with `EEXIST` if the name exists. So a claim never exists without a body.
+On NFS a retransmitted `link()` can report failure after the server
+performed it, so the creator decides by `fstat` on its open temp file:
+`st_nlink == 2` means the link succeeded, whatever `link()` returned. It
+then unlinks the temp name. The dir token (section 5.1) uses the same
+rule.
+
+- The Host-to-be (the forked, `setsid`'d launch child; section 6.1)
+  creates it with body `{"kind": "host", "host_pid", "host_start_ticks",
+  "host_sid", "boot_id", "pidns", "init_start"}`. If it loses, it exits
+  before binding a port or spawning anything.
+- The bridge's `--fence-launch --token <t>` creates it with body
+  `{"kind": "fence", "token": "<t>"}` when it needs to settle a launch it
+  cannot reach. The bridge generates the token (16 random bytes as hex) and
+  stores it durably in the index (I5) before the call. The command answers
+  `fenced` when it creates the claim, and also when the existing claim is a
+  fence carrying the same token, so a retry after a lost reply still
+  recognises the bridge's own win. The token is not a secret: only the
+  far-side user can create a claim in the 0700 session dir, and that user
+  is out of scope (O1).
+
+Whoever wins the create decides the launch's fate. If the bridge wins, the
+launch can never start. If the Host wins, the claim is removed only by the
+Host's drain-complete function (section 7.1). Every other exit, including a
+crash, a signal or the owner-stop deadline's `os._exit`, leaves it in
+place. So when the bridge wins the fence on the same instance, the launch
+either never started or finished with a complete drain. The only other way
+for the claim to be missing is deletion by the far-side user (O1).
+
+The fence result depends only on the exclusive create and, for a retry, on
+the token in a fence body. A `host` claim body is a hint for the census
+(section 9) and for unknown-launch checks (section 10.5).
+
+There is no far-side garbage collection. Claims are about 200 bytes, one
+per launch. `doctor` reports the count per target, and a later explicit
+cleanup command can be added if it ever matters.
+
+Session lock (`host.lock`): at most one Host per session runs on an
+instance. Before creating its claim, the launch child opens `host.lock`
+relative to the held dir fd (`O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC`,
+mode 0600) and takes `flock(LOCK_EX | LOCK_NB)`. It keeps the descriptor
+open for the Host's lifetime, so the kernel drops the lock only when the
+Host process exits; copilot does not inherit it. On `EWOULDBLOCK` the
+launch reports `busy` and exits without creating a claim. Nothing removes
+`host.lock`, because a new file would break the exclusion. The lock only
+admits or refuses a launch; the bridge never reads "unlocked" as evidence
+of anything. On an NFS home mounted with `nolock`, `flock` is local to
+each client, so the lock excludes Hosts on the same machine only, which is
+the case it exists for.
+
+### 5.4 Reader
+
+One bundle subcommand, `--list-registrations --session <sid>`, returns the
+`instance_check` and every hint in the session dir:
+
+```json
+{"contract": "copilot-driver.host-registration-list", "version": 2,
+ "instance": {...}, "hints": [{...}], "claims": [{"launch_id": "...", "body": {...}}]}
+```
+
+It opens each entry relative to the held dir fd with
+`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, requires a regular file owned by the
+current uid, caps the size at 4 KiB, decodes it with the strict decoder and
+validates the schema. Anything else is skipped: missing dir, unreadable
+entry, malformed entry, or a race with a concurrent rename or unlink each
+mean "no hint for that entry". The reader needs no TOCTOU hardening because
+none of its outcomes can release anything (I2). That removes the class of
+findings that dominated #15749 rounds 9 to 18.
+
+## 6. Launch
+
+### 6.1 Sequence
+
+1. Ship the content-hashed bundle (existing).
+2. Preflight `--support-json` (existing). On Linux the reply adds
+   `"host_auth": [1, 2]` and `"registration": 2`.
+3. For containers, the bridge reads the pinned runtime identity (section
+   8.1) before and after `--prepare-launch`. Equal readings tie the
+   returned `instance_check` to the recorded container start; different
+   readings set `p3_eligible = false`. `--prepare-launch --session <sid>`
+   creates the session dir
+   and dir token if absent, and returns the `instance_check`, `uid`, and
+   the claims and hints already in the session dir (strict contract). The
+   bridge derives `instance_scope` (section 5.1) and runs the
+   unknown-launch check (section 10.5) on the claims and hints.
+4. The bridge generates `launch_id` (16 random bytes) and `launch_secret`
+   (32 random bytes). It writes a HostRecord with `protocol_version=2`,
+   `launch_state="launching"`, the launch id and secret, the
+   `instance_check` and `instance_scope`, the pinned runtime identity and
+   `p3_eligible`. The write is atomic and durable before step 5 (I5).
+5. Launch with the secret on stdin:
+   `transport.run(launch_cmd, input_bytes=secret_hex + "\n")`. `launch_cmd`
+   is `python3 -I -S <bundle> --launch-v2 --session <sid> --launch-id <id>
+   --boot-id <b> --pidns <p> --init-start <n|none> --dir-token <t>
+   [host options]`. Every transport already supports `input_bytes`
+   (ssh-manager `exec_command`, container exec, CodeSpace ssh). There is no
+   `_NONCE_ENV` and no secret in argv.
+6. The foreground launcher:
+   1. recomputes the `instance_check` and refuses (exit code, value-free
+      reason) on any mismatch with the arguments. This stops a delayed
+      launch (T8) after a reboot, and under `"start"` scope after a
+      container restart;
+   2. reads stdin until EOF with a 5 s deadline and a 66-byte cap, and
+      requires exactly 64 lowercase hex digits and one newline. Anything
+      else refuses with `bad-secret` (the value is never echoed);
+   3. creates a pipe and forks once. The child calls `setsid()` and so
+      becomes the session leader (`host_sid == host_pid`), redirects stdio
+      to `/dev/null`, ignores `SIGHUP`, sets `PR_SET_CHILD_SUBREAPER`, and
+      sets the non-secret environment marker
+      `AGENT_BRIDGE_LAUNCH_ID=<launch_id>`, which every descendant
+      inherits;
+   4. the child takes the session lock (section 5.3). If another Host
+      holds it, the child reports `busy` on the pipe and exits;
+   5. the child creates the claim with its body (section 5.3). If the claim
+      already exists, it reports `fenced` on the pipe and exits;
+   6. the child binds `127.0.0.1:0`, writes the registration file, writes
+      `{port, host_pid, host_start_ticks, host_sid}` to the pipe, and runs
+      the Host (which spawns copilot);
+   7. the foreground reads the pipe with a deadline, prints one ready line
+      and exits 0:
+      `CDH-READY {"contract":"copilot-driver.host-ready","version":2,
+      "launch_id":...,"port":...,"host_pid":...,"host_start_ticks":...,
+      "host_sid":...,"boot_id":...}`.
+      `fenced` exits with code 3 and `busy` with code 4. Any other failure
+      before ready exits non-zero with a value-free reason.
+7. The bridge takes the last line starting with `CDH-READY `, so output
+   from shell startup files cannot mislead it. It parses that line as an
+   untrusted hint, stands up the `LocalForward` to the reported port, and
+   runs the v2 handshake (section 7) with the expected identity taken from
+   the ready line and the record. For containers it then reads the runtime
+   identity again. If the full container id or `StartedAt` differs from the
+   recorded one, the Host may be running in a different container start
+   than the one recorded (possible under weak scope), so the record is
+   marked `p3_eligible = false` and P3 is never used for it. On success the
+   record moves to `launch_state="live"` with the port, PIDs and Host
+   generation. The same post-handshake read is done whenever a record moves
+   to `live`, including adoption in section 10.3.
+
+Exit code 4 (`busy`) means another Host for the session is live on this
+instance, which the unknown-launch check (section 10.5) should already
+have caught. The new launch never claimed. The bridge fences its launch id
+(P4), which settles that launch record only. It keeps the session's
+reservation and blocks the session as in section 10.5, with the same
+operator actions; it never starts a second Host.
+
+A shell startup file that prints is harmless (step 7). One that reads stdin
+consumes or corrupts the secret, and the launch fails closed with
+`bad-secret`. Startup files belong to the far-side user (O1), so v2 does not
+add a second interactive exchange to work around them. Tests cover both
+cases (F2b).
+
+This replaces v1's detached `setsid nohup` command string, the state-file
+polling loop (`_poll_state`) and its per-poll Python start (#15749 round
+16, finding 6). Time to readiness becomes one exec round trip plus one
+handshake.
+
+### 6.2 Survival across SSH and bridge loss (G1)
+
+After step 6 the Host has no controlling terminal, leads its own session,
+shares no stdio with the exec channel and ignores `SIGHUP`. Closing the
+exec channel, the ControlMaster or the forward's ssh process does not
+signal it. The forward is a separate ssh process (`LocalForward`); its death
+only drops the TCP path. This is the same survival v1 gets from
+`setsid nohup`, moved into the launcher so it no longer depends on the
+remote shell. The Host never opens a terminal device, so leading a session
+does not risk acquiring a controlling terminal.
+
+The copilot child keeps `PR_SET_PDEATHSIG` (`osutil.py`), so it dies with
+the Host and never outlives it.
+
+### 6.3 Launch failure before ready
+
+If step 5 or 6 fails, or the bridge dies before step 7, the record stays
+`launching` and is settled by section 10.3. The bridge never removes a
+`launching` record because of a client-side timeout alone.
+
+## 7. Handshake v2
+
+New frame types in `protocol.py`. A v1 Host closes a connection whose first
+frame is not PING or ATTACH, and v1 readers already skip unknown types on
+established streams.
+
+| Type | Direction | Payload (canonical, length-prefixed fields) |
+|---|---|---|
+| `C` CHALLENGE | bridge to Host | version=2, purpose (`inspect`/`attach`/`terminate`), c1 (32 random bytes) |
+| `R` RESPONSE | Host to bridge | c2 (32 random bytes), launch_id, host_generation, mac_h |
+| `V` PROVE | bridge to Host | purpose, op args (attach: last_acked), mac_c |
+| `X` TERMINATED | Host to bridge | launch_id, status (`complete`/`incomplete`), remaining, mac_t |
+
+The MACs are HMAC-SHA256 keyed with `launch_secret`, over length-prefixed
+fields with distinct domain labels:
+
+```text
+mac_h = HMAC(K, "cdh/v2/host"   | 2 | c1 | c2 | sid | launch_id | port | host_pid | host_start_ticks | boot_id | host_generation | purpose)
+mac_c = HMAC(K, "cdh/v2/client" | 2 | c1 | c2 | sid | launch_id | port | purpose | op_args)
+mac_t = HMAC(K, "cdh/v2/term"   | 2 | c1 | c2 | sid | launch_id | port | status | remaining)
+```
+
+- `R` carries only c2, the launch id, the Host generation and `mac_h`. The
+  Host computes `mac_h` from its own values: its bound port, PID, start
+  ticks and boot id. The bridge computes it from the values it expects: the
+  remote port it forwarded to, and the PID, start ticks and boot id from
+  the record, ready line or hint. A match proves both that the peer holds
+  the key and that it is the expected process on the expected port. A relay
+  on another port, a recycled PID or a different boot fails the MAC.
+- `host_generation` is the Host's per-process random token (the existing
+  `_inspection_generation`). On reattach it must equal the recorded value.
+- Both sides compare with `hmac.compare_digest`. Fresh c1 and c2 on every
+  connection prevent replay, and the distinct labels prevent reflecting one
+  side's MAC as the other's. The version is inside every MAC.
+- `sid` is bound in the MACs but never sent, so an unauthenticated client
+  learns only a public launch id.
+- After `V` verifies, the connection is authenticated for the stated
+  purpose only:
+  - `inspect` returns one snapshot (the v1 PONG fields, plus PID, start
+    ticks, boot id and port for diagnostics) and closes;
+  - `attach` continues as today's ATTACH stream;
+  - `terminate` runs section 7.1 and ends with `X`.
+- Pre-auth bounds on the Host: a 512-byte cap per frame, checked against
+  the length prefix before reading the payload; exactly the expected frame
+  type at each step (`C`, then `V`); one 5 s deadline from accept to a
+  verified `V`; a small cap on concurrent pre-auth connections; and close
+  on any violation or MAC failure.
+- Peer filter (Linux): on accept, the Host asks the kernel for the owner
+  of the peer's socket with one exact `inet_diag` netlink lookup of the
+  connection's address pair, and closes connections owned by a different
+  uid (T1). Legitimate connections come from the forwarding `sshd`
+  session, which runs as the far-side user. The lookup costs the same for
+  every connection. It does not scan `/proc/net/tcp` and `/proc/net/tcp6`,
+  which would let a flood of connections stall the event loop before the
+  pre-auth cap applies (revision 3.2). A peer that has already closed is
+  answered by a time-wait entry with uid 0 and inode 0; the Host treats
+  that as unknown, not as root. If the lookup fails, the connection gets
+  the normal pre-auth bounds.
+- The bridge verifies `mac_h` before sending anything that depends on the
+  Host's identity.
+- A Host launched with v2 refuses v1 PING and v1 ATTACH. The far-side
+  driver keeps v1 for v1 launches until F7.
+- `ATTACH_PRIVATE` (the native-control staging ticket) and the websocket
+  front are local-only. The launcher rejects them together with
+  `--launch-v2`.
+
+### 7.1 Terminate, drain and terminal ack
+
+The launch child sets `PR_SET_CHILD_SUBREAPER` before the Host spawns
+copilot, so any orphaned descendant, including one that called `setsid`, is
+re-parented to the Host rather than to init.
+
+There is one shutdown routine. It runs on an authenticated `terminate`, on
+`SIGTERM` to the Host (owner stop), and when copilot exits on its own:
+
+1. If a `terminate` connection is active, it owns shutdown: the
+   child-exit close path is suppressed until `X` has been sent on that
+   connection.
+2. Stop accepting connections.
+3. Terminate copilot with the existing `_terminate_child`. Except under the
+   `cli` lifetime policy (which calls the child's own `terminate()`), that
+   is an immediate SIGKILL tree walk with no SIGTERM grace period; adding
+   one is out of scope. Wait for copilot with
+   the asyncio process's `wait()`. The Host never calls `waitpid` on the
+   asyncio-owned PID.
+4. Drain, with a 20 s deadline. Repeatedly:
+   - list the Host's direct children from every task's
+     `/proc/self/task/<tid>/children`, falling back to a `/proc` scan for
+     `ppid == self` when that file is unavailable, and exclude the
+     asyncio-owned copilot PID until its `wait()` has completed;
+   - SIGKILL each listed child and reap it with `waitpid(pid, WNOHANG)`.
+     The Host never calls `waitpid(-1)`;
+   - a periodic reaper also reaps inherited zombie children by PID;
+   - after the last reap, list again. The drain is complete only when the
+     list is empty. A child still present at the deadline, for example one
+     in uninterruptible sleep (`D`), makes it `incomplete`.
+5. If the drain is complete, the drain-complete function removes the
+   registration file and then the claim, relative to the held dir fd. This
+   is the only code that removes either file.
+6. If a `terminate` connection is active, send `X` with `complete` or
+   `incomplete` and the remaining count.
+7. Exit.
+
+The drain deadline (20 s) stays below the existing owner-stop bound
+(`_OWNER_STOP_BOUND_S = 30.0` in `host_custody.py`, which arms
+`os._exit(143)`), leaving 10 s of margin. A test asserts
+`drain_deadline + margin <= owner-stop bound`. If the bound fires anyway,
+`os._exit` leaves the claim and registration in place, which is the safe
+outcome.
+
+Only a MAC-verified `X complete` is proof P1. If `X` is lost after step 5,
+recovery can reach the same conclusion through the fence (P4), because the
+claim disappears only after a complete drain.
+
+## 8. Positive proofs and the release rule
+
+A v2 reservation is released only on one of these proofs. Each names the
+authority it rests on.
+
+| Proof | Event | Authority | Conditions |
+|---|---|---|---|
+| P1 | MAC-verified `X complete` for the recorded launch | the Host | purpose `terminate`; `mac_t` verified |
+| P2 | the far side rebooted (mesh only) | kernel boot id | the SSH host key matches the fingerprint pinned at launch; `machine_id` is non-empty and equals the recorded value; `boot_id` is well-formed and differs from the recorded value |
+| P3 | the runtime reports the Host's environment gone | the pinned container engine or CodeSpace API | section 8.1 |
+| P4 | the bridge won the claim fence for the recorded launch id | exclusive create on the same instance | `--fence-launch` returns `fenced` and its `instance_check`, computed in the same exec, is the same instance as the record (section 5.1). Accepted as a proof (Q5). |
+| P5 (F5) | the crash census proves the Host's session empty | `/proc` on the same instance | section 9 |
+
+P2 is mesh-only because container and CodeSpace images can fix
+`/etc/machine-id`, so an equal machine id proves nothing there. An empty or
+unpinned identity component counts as unknown.
+
+Everything else is `pending`: the reservation stays, recovery retries with
+backoff, and the session reports the reason. That includes:
+
+- a refused connection, timeout or reset;
+- a MAC mismatch (something else holds the port);
+- no hint, or a malformed or unreadable registration;
+- an unreachable transport, or ssh, container or API errors;
+- runtime states listed as non-proof in section 8.1;
+- `X incomplete`;
+- a v1 Host answering a v2 client;
+- a fence result of `claimed` or `unknown`;
+- a session whose new launch reported `busy` (section 6.1): the fence
+  settles only that launch record, and the session stays reserved and
+  blocked;
+- any instance or identity mismatch (T4, T7).
+
+P3 is used only for records with `p3_eligible = true` (section 6.1, steps
+3 and 7). For a `launching` record, P3 releases only when `instance_scope` is
+`"start"`; then a delayed launch (T8) that reaches a later container start
+is refused by the launcher's `init_start` check. Under `"weak"` scope a
+`launching` record needs P4, because the instance check may not see the
+restart; P3 alone leaves it pending. P2 covers delayed launches through the
+`boot_id` check in every case. A `live` record's launch command has
+already run (the bridge received its ready line or a hint from its Host),
+so no delayed launch remains for it; P3 alone releases it under either
+scope.
+
+### 8.1 Runtime proof P3 (typed and pinned)
+
+Today `ContainerTransport.is_running()` returns one boolean that conflates
+"not running", "a different container now has this name" and "inspect
+failed". The CodeSpace transport's `is_running()` is `state ==
+"Available"`, and its `reconnect_allowed()` raises for inconclusive
+states. v2 adds one typed query per runtime transport:
+
+```text
+runtime_state() -> RuntimeState(kind, detail)
+    kind in {"running", "stopped", "removed", "restarted", "unknown"}
+```
+
+Containers:
+
+- The bridge reads these through the agent-containers provider's
+  `session-host-state` command. Today it returns only `name`, `running`
+  and `container_id`, with no engine identity. F4a extends it to a typed
+  reply: `{engine_id, container_id (full 64 hex), started_at, status,
+  pid_mode}`. The provider reads the engine `info`, then `inspect`, then
+  `info` again, and fails if the two engine IDs differ, so the reply
+  describes one engine.
+- At launch the bridge records the engine ID, the full container id,
+  `State.StartedAt` and `HostConfig.PidMode`, read before and after
+  `--prepare-launch` and again after the handshake (section 6.1, steps 3
+  and 7). `PidMode` feeds
+  `instance_scope` (section 5.1).
+- Queries go to the same engine endpoint, by the recorded full id, never by
+  name. A response counts only if its engine ID equals the recorded one.
+- `stopped`: status `exited` or `dead` with the recorded `StartedAt`.
+- `restarted`: `StartedAt` differs from the recorded value, so every
+  process from the recorded start is gone.
+- `removed`: the pinned engine answers "no such container" for the full id.
+- `running`: running with the recorded `StartedAt`.
+- Never a proof: `paused`, `restarting`, `created`, `removing`, a daemon
+  error, a different engine ID, or an unexpected shape. These are
+  `unknown`.
+
+CodeSpaces:
+
+- At launch the bridge records the numeric codespace id and the owner's
+  user id from the codespace API.
+- Queries use only the account that launched the codespace. The existing
+  `_read_state` fallback to other keyring accounts after a 401, 403 or 404
+  is not used for P3. A response counts only if it names the recorded
+  numeric id and if the authenticated user and the codespace owner in that
+  same response both equal the recorded owner.
+- `stopped`: `Shutdown` or `Archived`. `removed`: `Deleted`.
+- Never a proof: `ShuttingDown`, `Rebuilding`, `Unavailable`, `Failed`,
+  `Moved`, `Starting`, `Provisioning`, any other state, a 404, absence from
+  a list, or an answer for a different account. These are `unknown`.
+
+P3 holds for `stopped`, `removed` and `restarted`. Recovery must not wake a
+stopped runtime just to look (existing `can_inspect_without_wake`).
+
+### 8.2 Recovery outcomes
+
+`session_host_recovery_outcomes._apply_outcome` currently sends both `dead`
+and `missing` to `_apply_absent`, which fences, retires and releases the
+container and CodeSpace locks. `missing` means "the far-side authority
+file was not found", so on dev a missing file releases a reservation.
+
+- F4a changes the v1 mapping: `missing` becomes pending. The v1 `dead`
+  path (the verified stop from #15677) keeps releasing until F6.
+- v2 records get their own outcome type, which has no `missing` member:
+
+  ```text
+  Decision = Live(record) | Release(proof: P1..P5, evidence) | Pending(reason)
+  ```
+
+  Only `Release` reaches `_apply_absent`. A test asserts that a v2 record
+  with no registration and an unreachable target stays pending.
+
+## 9. Crash path: census (F5)
+
+The census runs when the fence answers `claimed` for the recorded launch,
+the Host does not complete an authenticated handshake, and no other proof
+holds. The Host has crashed, been killed, or hung. This is the only negative
+proof left, and it lives in one module, `host_census.py`, shipped in the
+bundle as `--census --session <sid> --launch-id <id> --host-pid <pid>
+--start-ticks <t> --host-sid <s>`. Its inputs come from the record, or for
+a `launching` record from the claim body.
+
+- In the same exec it recomputes the `instance_check`. The bridge requires
+  the same instance as the record (section 5.1); any mismatch is `unknown`.
+- It reads `/proc/<pid>/stat` and parses the fields after the last `)`.
+- It reports `occupied` if `host_pid` exists with the recorded start ticks
+  and is not a zombie (`Z`) or dead (`X`). That is a hung Host.
+- Otherwise it scans `/proc` twice. A process is a member if its session id
+  (stat field 6) equals the recorded `host_sid` and its state is not `Z` or
+  `X`. A same-uid process whose readable `/proc/<pid>/environ` contains
+  `AGENT_BRIDGE_LAUNCH_ID=<launch_id>` is also a member. An unreadable
+  environ does not count either way, because non-dumpable processes such
+  as `ssh-agent` would otherwise block forever.
+- It reports `empty` only if both scans succeed, agree, find no member, and
+  every `stat` read either succeeds or fails with `ENOENT` or `ESRCH` (a
+  process that just exited). Anything else is `unknown`: `EACCES`, a
+  parse failure, disagreeing scans, or `/proc` mounted with `hidepid`.
+- The bridge parses the reply with one strict parser and defaults to
+  pending.
+
+`empty` is P5. The residual risk is a descendant that left the Host's
+session (it called `setsid`) and either cleared its environment or made
+its environment unreadable by becoming non-dumpable (for example
+`ssh-agent`, which a tool may start detached), and was re-parented to init
+after the Host died. The
+subreaper (section 7.1) covers that case while the Host is alive. After a
+crash it is an orphan process, not a second Session Host writer: copilot
+has `PDEATHSIG` and does not call `setsid`. The residual is documented, not
+engineered around.
+
+The census never runs for a v1 record, or for a launch whose fence answered
+`fenced` (that is already P4).
+
+## 10. Flows
+
+### 10.1 Normal stop
+
+Handshake with purpose `terminate`, then wait for `X`.
+
+- `X complete`: release (P1).
+- `X incomplete`: pending, then settle (10.4).
+- Connection lost before `X`: settle (10.4).
+
+### 10.2 SSH drop while the bridge is alive
+
+The forward's ssh exits and the front sees EOF. The bridge keeps the
+reservation and the record, and retries with backoff. Each attempt:
+
+1. Re-establishes the `LocalForward` to the recorded port. A failure means
+   the transport is unreachable: stay pending and retry. An unreachable
+   machine is never treated as a dead Host.
+2. Runs a handshake with purpose `attach`, with the expected identity from
+   the record, then ATTACH with `last_acked`. The Host replays buffered
+   frames. Done.
+3. If the forward is up but the handshake fails (refused, reset or MAC
+   mismatch), settles (10.4). A settle that ends pending leads to the next
+   attempt.
+
+The Host's port is fixed for its lifetime, so there is no retry on another
+port.
+
+### 10.3 Bridge restart: rediscovery (G2)
+
+For each v2 HostRecord in the index, the bridge rebuilds the transport and
+forward from the endpoint descriptor (`ssh_config_from_endpoint`,
+`forward_from_endpoint`; unchanged) and runs `--list-registrations` for the
+session. That one exec returns the far-side `instance_check` and the hints.
+
+- A different instance: go to settle (10.4), starting with P3 or P2. A hint
+  from a different instance is never used.
+- `live` record:
+  - Check `runtime_state()` without waking. P3 releases (only when the
+    record is `p3_eligible`); `running` or `unknown` continues.
+  - Handshake `attach` on the recorded port with the recorded identity,
+    then adopt. A hint for the launch id that disagrees with the record is
+    logged and ignored. A missing hint changes nothing.
+  - On failure, settle (10.4).
+- `launching` record (intent recorded, no ready line seen):
+  - A hint with the recorded launch id: forward to its port and handshake
+    with the hint's values as the expected identity (the MAC binds them),
+    re-read the runtime identity as in section 6.1 step 7, then adopt and
+    move to `live`.
+  - No usable hint: settle (10.4). Before settling, a `claimed` fence with
+    a `host` body gets a bounded window of hint retries, because the Host
+    may be mid-start.
+
+The registration file is how a bridge that missed the ready line, or lost
+its connection, finds the Host again. The secret in the index is what lets
+it trust what it finds.
+
+### 10.4 Settle (Host not answering)
+
+Steps run in order and stop at the first conclusive result:
+
+1. `runtime_state()`, only when the record is `p3_eligible`. P3 releases a
+   `live` record. For a `launching` record it releases only when
+   `instance_scope = "start"`; otherwise continue to step 3.
+2. Mesh only: `--identity`. P2 releases. A host-key or `machine_id`
+   mismatch means pending, flagged for operator attention (T4).
+3. `--fence-launch`, after the record's `fence_token` is durable in the
+   index (a retry reuses it). `fenced` on the same instance releases (P4);
+   `unknown` means pending; `claimed` continues.
+4. The F5 census, with the recorded `host_pid`, start ticks and `host_sid`
+   (taken from the claim body for a `launching` record). `empty` releases
+   (P5); anything else is pending.
+5. Pending: retry with backoff, log at a bounded rate, and surface the
+   reason in session status and `doctor`.
+
+### 10.5 Unknown launches
+
+A session dir can hold claims or hints whose launch id is neither in the
+index nor in the index's per-session tombstones (section 11). That happens
+when the index is lost or restored from an older copy. Without the secret,
+the bridge can neither adopt nor stop such a launch, and there is no
+reservation to release. The danger is a second Host for the same session.
+Before a new launch, for each foreign launch id from the
+`--prepare-launch` reply:
+
+- `--fence-launch` for that id, on the same instance, with a token the
+  bridge first stores durably in the session's index entry (so a retry
+  after a lost reply recognises its own fence). `fenced` is fine: the
+  foreign launch never started or drained completely, and now it never
+  can, which also blocks a delayed foreign launcher (T8).
+- `claimed` with a `host` body whose instance fields match the current
+  instance, and a census (F5) answering `empty` for that body: fine.
+- Anything else blocks the new launch: `unknown`, `claimed` without F5, a
+  claim body from another instance, or a census answering `occupied` or
+  `unknown`.
+
+A block returns a value-free error that names the session and the operator
+action. The operator either stops the orphan Host on the target, or runs a
+documented `session-host forget-orphan` command on explicit request. That
+command sends SIGTERM to the hinted PID after checking its start ticks and
+instance, then fences the launch id.
+
+## 11. Bridge-side storage
+
+`HostRecord` gains:
+
+- `protocol_version=2`;
+- `launch_id`;
+- `launch_secret`, declared `field(repr=False)` and excluded from logs,
+  status output and diagnostics bundles;
+- `launch_state` (`launching` or `live`);
+- `instance` (the `instance_check`), `instance_scope`, and for mesh the
+  pinned host-key fingerprint;
+- `runtime_identity`: the engine ID, full container id, `StartedAt` and
+  `PidMode`, or the numeric codespace id and owner user id;
+- `p3_eligible` (false when a container runtime-identity read around
+  `--prepare-launch` or after the handshake saw a change; section 6.1);
+- `fence_token`, set before the first `--fence-launch` for the launch;
+- `host_start_ticks`, `host_sid` and `host_generation`.
+
+When a v2 record is released, the index keeps a tombstone for its session:
+`{launch_id, proof}`. Tombstoned launch ids are not foreign in section
+10.5, so a claim left behind by a crash or restart that was already settled
+does not block the session's next launch. Tombstones are kept until the
+session itself is retired from the index; there is no other pruning,
+because far-side claims are never removed (section 5.3) and a pruned
+tombstone would turn a settled claim back into a foreign one. Each is
+about 60 bytes. `doctor` reports the tombstone count per session.
+
+The index file is already written with mkstemp (0600) and `os.replace`. F3a
+adds tests that the secret never appears in `repr`, status JSON or log
+records, and that the index directory is 0700.
+
+The selector `far_side_protocol` (`1` or `2`) is a plugin setting, with an
+environment override for tests only (Q3). It chooses the protocol for new
+launches only. Each record carries its own `protocol_version`, and every
+far-side code path dispatches on the record, not on the selector.
+
+## 12. Compatibility and switchover
+
+- F1 to F5 land with the selector defaulting to `1`. v2 is reachable by
+  opting in through the setting, and in tests.
+- F4a also changes v1: `missing` becomes pending (section 8.2), and new v1
+  launches start recording the pinned runtime identity (section 8.1).
+- F6 flips the default to `2` and, in the same PR, retires the v1
+  negative-proof machinery (section 13), after F5 has landed. Doing both
+  together leaves no window in which v2 is the default while the v1 `dead`
+  release still exists. v1 records keep working on the legacy path below.
+  The bundle is shipped per launch by the launching bridge, so after F6 new
+  v1 Hosts come only from a bridge still on an older version or with the
+  selector set to `1`. Setting `1` after F6 is a fallback that accepts the
+  legacy cost: such Hosts are released only by pinned P3 or `forget`. F7
+  therefore waits until every bridge in the fleet defaults to v2.
+- Legacy v1 records (from F6 on) are handled fail-closed:
+  - reattach still works (v1 ATTACH with the stored nonce, unchanged);
+  - release only on P3, and only for records that carry the pinned runtime
+    identity recorded since F4a. There is no legacy P2: v1 is container and
+    CodeSpace only, and the v1 state file's `boot_id` is only a hint;
+  - explicit stop sends v1 TERMINATE (no ack), then stays pending until P3
+    or an explicit operator `forget`;
+  - legacy records without a pinned runtime identity need operator
+    `forget`. `doctor` reports how many there are, and F6 should wait
+    until that count is zero on the machines that matter.
+
+  No bounded legacy negative-proof path is kept. Each one we built is what
+  the review rounds kept breaking.
+- F7 removes the v1 far-side client and the far-side use of v1 PING and
+  ATTACH auth in driver-core. The local Host keeps v1 until it adopts v2
+  separately.
+
+## 13. What gets deleted
+
+From dev (introduced by #15571, #15686 and #15677), in F6:
+
+- `session_host/remote_stop.py` (643 lines): the verdict, observe and load
+  snippets and the stop-verdict parser;
+- `session_host/ssh_probe.py` (490 lines): the mesh authority and `/proc`
+  probe (`probe_host`, `parse_authority`, `host_liveness`). It has no
+  production caller on dev. `checked_remote_path` already lives in
+  `ssh_destination.py`; `ssh_endpoint.py` switches to importing it from
+  there;
+- the v1 branch of `session_host/remote_reap.py`. The function and its
+  signature stay, dispatching to v2;
+- in `spawner.py`:
+  - the negative path of `_abort_remote_launch` (`remote_stop_command`);
+  - the shell `/proc` and boot-id probe and the stop verdict in
+    `recover_record`;
+  - `_authority_path`;
+  - `_poll_state`'s authority read;
+  - `_NONCE_ENV` in `build_remote_launch`;
+- the matching tests (`test_hosted_remote_stop.py`, and the authority and
+  verdict parts of the remote retirement tests).
+
+Kept: the retirement and reservation bookkeeping from #15686 (only its
+decision source changes); the endpoint descriptors, forward rebuild and
+redaction work from #15677; and `LocalForward`.
+
+From #15749 (not merged; to be closed in favour of this series):
+
+- Not carried forward: `authority_read.py`, `far_side_fields.py`, the
+  `parse_authority*` and verdict parsers, the authority-retirement work,
+  and the TOCTOU hardening from rounds 9 to 18.
+- Salvaged where they still fit, each re-reviewed in its new home:
+  - `launch_stage.py` boundary gating, into F3a;
+  - the ssh-manager `raw_stdout` opt-in, into F3a, only if the ready line
+    needs it;
+  - `strict_json.py`, the single strict decoder, into F2a for the far side
+    and F3a for the bridge;
+  - `unchained.py` (value-free errors), into F3a if still needed.
+
+## 14. PR slices
+
+Each slice is single-purpose and independently tested. Docs, `doctor`
+output and settings land with the slice whose behaviour they describe.
+Estimates are changed lines including tests.
+
+| Slice | Content | Tests | Est. |
+|---|---|---|---|
+| F1a | driver-core: `host_auth.py` (canonical encoding, MACs, `C`/`R`/`V` frames); Host dispatch for v2 `inspect` and `attach`; pre-auth bounds; Linux peer-uid filter. The Host takes its key from an in-process argument; no launcher changes. | in-process Host over real loopback: good path, wrong key, replay, reflection, wrong port or PID in the bridge's expected values, truncated or oversized frames, wrong frame order, deadline, foreign-uid peer closed, v1 frames refused by a v2 Host, v2 frames refused by a v1 Host | ~550 |
+| F1b | driver-core: subreaper; the single shutdown routine (7.1); `terminate`, `X` ack; drain-complete callback; terminate owns shutdown until `X` is sent | Linux: child plus `setsid` grandchild drained; `incomplete` at the deadline; `X` delivered while copilot exits; drain-complete callback runs only on a complete drain; deadline below the owner-stop bound | ~450 |
+| F2a | driver-core: `host_registration.py` (session dir, dir token via `link()`, `init_start` and `instance_check`, claim fence with body via `link()` decided by `st_nlink`, fence token, registration write and remove, reader); subcommands `--prepare-launch`, `--list-registrations`, `--fence-launch`, `--identity`; `strict_json.py`; bundle module list | fence race (two creators, one winner); fence retry with the same token answers `fenced`, a different token `claimed`; instance mismatch answers `unknown`; `init_start` `null` or the initial PID namespace yields weak scope inputs; malformed dir token is unreadable; malformed, oversized and symlinked entries skipped; no file is ever removed by these subcommands | ~600 |
+| F2b | driver-core: `--launch-v2` (instance check, bounded stdin secret, single fork and `setsid`, session lock, claim by the child, environment marker, registration, ready line); wires the drain-complete callback to file removal | survival after the launching process group and stdio close; `getsid(host_pid) == host_pid`; ready-line contract; a fenced launch never starts; a second launch while a Host holds `host.lock` reports `busy` without a claim; a delayed launch with a stale `init_start` or boot id refuses; a noisy startup file still yields the ready line; a stdin-consuming startup file fails with `bad-secret` | ~500 |
+| F3a | bridge: v2 client (`far_side_v2.py`: one strict parser per contract, handshake client); HostRecord v2 fields; selector; intent-before-effect launch in the spawner | end to end against the real bundle through a local subprocess transport (no ssh); the secret never in argv, environment, repr or logs; crash between intent and launch | ~750 |
+| F3b | bridge: reattach and rediscovery (10.2, and the live and launching adopt paths of 10.3) | drop the forward mid-session, then ATTACH replay; bridge restart from the index; a `launching` record adopted from a hint; a hint from another instance ignored | ~600 |
+| F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended to `{engine_id, container_id, started_at, status, pid_mode}` with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation | ~600 |
+| F4b | bridge: `Decision` type, proofs P1 to P4, the settle flow (10.4), stop, abort and recovery v2 branches, `reap_far_side_host` v2 dispatch (same signature), tombstones, unknown-launch blocking (10.5) | per-proof release; a property test that injects every failure at every step and asserts no release without a proof; no registration plus an unreachable target stays pending; a weak-scope `launching` record needs P4; a record with `p3_eligible = false` is never released by P3; a `busy` launch is fenced and the session stays reserved and blocked | ~750 |
+| F5 | driver-core: `host_census.py` and `--census`; bridge: settle step 4 and the 10.5 census case | zombie Host, exited-but-unreaped member, start-tick mismatch, environment-marker member, `hidepid` or `EACCES` gives `unknown`, disagreeing scans, instance mismatch | ~400 |
+| F6 | selector default becomes v2; delete the section 13 items; legacy fail-closed v1 handling; `doctor` v1 counts; docs | existing suites under the v2 default; legacy release only on pinned P3 | deletion-heavy; added lines ~300 |
+| F7 | remove the v1 far-side client and far-side v1 auth (after the fleet defaults to v2) | n/a | small |
+
+Size rule (revision 3.1): authority and concurrency PRs over about 400
+changed lines have historically taken 9 to 12 review rounds. F3a and F4b
+are therefore each delivered as two PRs, unless a split would leave a
+half-wired path:
+
+- F3a-1: strict parsers and the handshake client. F3a-2: HostRecord v2
+  fields, the selector and the intent-before-effect launch.
+- F4b-1: the `Decision` type, proofs P1 to P4 and tombstones. F4b-2: the
+  settle, stop, abort and recovery branches and the section 10.5 blocking.
+
+Bridge-side slices from F3a onwards share files with an in-flight session
+owner refactor; each rebases onto whatever part of it has merged before it
+starts.
+
+Dependencies:
+
+- F1a, F2a and F4a are independent of each other and can start in
+  parallel.
+- F1b needs F1a. F2b needs F1a, F1b and F2a.
+- F3a needs F2b and F4a (the launch records the pinned runtime identity
+  and brackets it). F3b needs F3a.
+- F4b needs F3a and F4a. F5 needs F4b.
+- F6 needs F3b and F5. F7 needs F6 and the fleet rollout.
+
+## 15. Mesh SSH (pc-m) adoption
+
+pc-m is re-cut after F4b on the same model. Dev already has the mesh
+transport pieces without a production launch path: `MeshSshTransport` and
+`far_side_ssh_supported` (`ssh_transport.py`), destination pinning
+(`ssh_destination.py`: HostName, Port, User and HostKeyAlias forced on
+every connection), and `identity_guard` (`ssh_remote_scripts.py`: machine
+id and home re-checked inside every remote command). pc-m adds only:
+
+- the v2 launch through `MeshSshTransport.run(..., input_bytes=...)`;
+- far-side identity for P2: the existing pinned destination and
+  `identity_guard`, plus the server host-key fingerprint recorded at launch
+  (new). A host-key or machine-id mismatch is T4: pending, never a
+  release;
+- proofs P1, P2, P4 and P5. There is no runtime authority, so no P3. Mesh
+  is always weak scope (the initial PID namespace), which costs nothing:
+  P2 covers delayed launches through `boot_id`, and a `launching` record
+  is settled by P4 or P2;
+- the deletion of the then-unused mesh helpers that only served the v1
+  authority probe.
+
+Windows far sides need a different detach (no `setsid`), a job-object
+drain, and `CREATE_NEW` for the fence. They stay a later tier.
+
+## 16. Local Host follow-up
+
+`retained_postload_completion` probes the local Host with v1 PING, which
+sends the credential in clear over local loopback. It can adopt v2
+`inspect` after F1a. This is tracked as a separate follow-up, not part of
+this series.
+
+## 17. Residual risks
+
+- O4 processes and the census residual described in section 9.
+- A CodeSpace rebuilt in place reports `Available`, which is not a proof,
+  and its new instance fails the instance check. The record stays pending
+  until the CodeSpace idles to `Shutdown` (P3) or the operator runs
+  `forget`.
+- Weak-scope `launching` records (always on CodeSpaces and mesh; on
+  containers whose PID namespace is shared or PID 1 is hidden) cannot be
+  released by P3 and need P4 (or P2 on mesh). Under weak scope a container
+  restart leaves the instance check equal, so P4 stays available and the
+  fence also blocks a delayed launcher in the same dir. A CodeSpace
+  rebuild or restart that changes `boot_id` or `pidns` makes the fence
+  answer `unknown`, so such a record needs operator `forget` (see Q6).
+- A container launch whose runtime identity changed between the two
+  bracket reads (section 6.1, step 7) is never released by P3; it needs
+  P1, P4, P5 or `forget`.
+- `/proc` mounted with `hidepid` makes the census `unknown`, so crash
+  recovery on such hosts needs P1 to P4 or operator action.
+- A lost bridge index blocks new launches for affected sessions whose
+  claims cannot be fenced or censused (section 10.5) until the operator
+  acts.
+- A descendant in uninterruptible sleep at the drain deadline makes the stop
+  `incomplete` and leaves the claim, so the reservation stays pending until
+  the census proves the session empty.
+
+## 18. Open questions
+
+- Q1. Answered: P3 pins the numeric codespace id and the owner user id
+  (section 8.1). A 404 or list absence is never a proof.
+- Q2. Decided: Unix-socket `LocalForward` endpoints are out of this
+  series. The forward stays on TCP loopback; residual O3 is no worse than
+  today. Tracked as a follow-up.
+- Q3. Decided: the selector is a plugin setting, with an environment
+  override for tests only (section 11).
+- Q4. Resolved: there is no far-side garbage collection (section 5.3).
+- Q5. Decided: P4 counts as a positive proof, under exactly the section 8
+  conditions: the bridge won the fence for the recorded launch id, and the
+  `instance_check` recomputed in the same exec equals the record. Its only
+  false positive is deletion of the bridge's private far-side state by the
+  far-side user (O1), which is out of scope.
+- Q6. Decided: CodeSpaces stay weak scope (fail closed) until it is
+  confirmed that a CodeSpace stop and start always changes `boot_id`. The
+  series does not block on it. Follow-up: confirm the codespace service's
+  documented behaviour; if confirmed, a later change may let P3 alone
+  release CodeSpace `launching` records, as it does for `"start"`-scope
+  containers.
+
+## Appendix A. Design review findings
+
+One independent critique of revision 1 returned 19 findings. All were
+folded in. One was accepted in part. Where the second critique (A.2)
+replaced a first-pass mechanism, the row says so; the rows record history,
+and the sections above are current.
+
+| # | Severity | Finding | Disposition | Changed |
+|---|---|---|---|---|
+| 1 | High | A delayed launch command (T8) could start a Host after P2 or P3 had released the launch's reservation. | Accepted. Added the `instance_check`, verified by the launcher before it reads the secret or claims, and a per-instance epoch on tmpfs (superseded in A.2 row 2-1 by `init_start` and `instance_scope`). A weak-scope `launching` record also needs P4. | 3 (T8), 5.1, 6.1, 8, 10.4 |
+| 2 | High | P2 is unsound where `/etc/machine-id` is fixed by the image. | Accepted. P2 is mesh-only and needs a pinned host key and a non-empty machine id. | 8, 15 |
+| 3 | High | Far-side startup garbage collection was unsound (clock steps, NFS ctime, shared homes). | Accepted. All far-side GC was removed; `doctor` reports counts. | 5.3, 18 (Q4) |
+| 4 | High | The fence and census were not bound to the far-side instance (shared volume, sibling container). | Accepted. Both recompute the `instance_check` in the same exec; a mismatch is `unknown`. The census parses stat fields after the last `)`. | 5.1, 8, 9 |
+| 5 | High | The double fork made the Host's session id differ from its PID, which broke the census. | Accepted. Single fork plus `setsid`; `host_sid` is recorded and used by the census; a test asserts `getsid(host_pid) == host_pid`. | 6.1, 9, 14 |
+| 6 | High | P3 was not pinned to the runtime authority. | Accepted. Containers are pinned to the engine ID and full id; CodeSpaces to the numeric id and owner, with no account fallback. List absence, 404s and the `replaced` diagnostic were dropped. | 8.1, 11 |
+| 7 | High/Med | Unknown launches could "otherwise proceed". | Accepted. Each foreign launch id is fenced, or censused when claimed; anything else blocks. Added per-session tombstones so already-settled launches are not foreign. | 10.5, 11 |
+| 8 | Med | Host exit paths were inconsistent about claim removal. | Accepted. One shutdown routine; only the drain-complete function removes the claim and registration; the drain deadline stays below the owner-stop bound. | 5.3, 7.1 |
+| 9 | Med | A claim could exist without a body. | Accepted. The secret is validated before the fork; the child creates the claim with its body via temp file and `link()`; added the environment marker for the census. | 5.3, 6.1, 9 |
+| 10 | Med | A secret on stdin can be read or garbled by shell startup files. | Partly accepted. Exact secret format, never echoed; the ready line is the last marker line; tests for noisy and stdin-consuming startup files. Declined a second interactive exchange: startup files belong to the far-side user (O1), and a consumed secret fails closed. | 6.1, 14 |
+| 11 | Med | The pre-auth bounds were loose. | Accepted. 512-byte frame cap checked before reading, exact frame order, one 5 s deadline, and a Linux peer-uid filter. | 7 |
+| 12 | Low/Med | Handshake details: a port retry, and identity fields sent in clear rather than bound. | Accepted. Dropped the port retry; the version and port are in every MAC; `R` is slimmed and the bridge supplies the expected identity. | 7, 10.2 |
+| 13 | Med | `X` could be cut off by the child-exit teardown. | Accepted. An active terminate owns shutdown until `X` is sent; added a test. | 7.1, 14 |
+| 14 | Med | Drain mechanics conflicted with asyncio and misdescribed `_terminate_child`. | Accepted. No `waitpid` on the asyncio-owned PID; per-PID reaping; every task's children file; re-list after the last reap; `D` state means `incomplete`; subreaper set before copilot starts; G3 limited to descendants. | 2 (G3), 7.1 |
+| 15 | Med | `(st_dev, st_ino)` is not a stable directory identity. | Accepted. Replaced with a random dir token, combined with the instance identity. | 5, 5.1 |
+| 16 | Med | v1 compatibility gaps. | Accepted. v2 outcomes have no `missing`; the v1 `missing` fix moves to F4a; legacy release only on pinned P3; noted that older bridges can still launch v1 after the default flips (F6a then; F6 after A.2 row 2-3). | 8.2, 12 |
+| 17 | Low | Non-proof runtime states were implicit. | Accepted. Listed them explicitly for containers and CodeSpaces. | 8.1 |
+| 18 | Med | Slicing dependencies and placement. | Accepted. Re-sliced into F1a to F7 with explicit dependencies; F4 split; F5 before the default flip (F6 after A.2 row 2-3); docs with each slice; added the delivery tests. | 14 |
+| 19 | Simplification | Several mechanisms could be removed. | Accepted. No GC, no port retry, no P2 for containers or CodeSpaces, single fork, no `replaced` state, no registration `created_at`. Also removed the `unverified` terminate status by requiring Linux for v2. | 2, 5, 7, 8 |
+
+### A.2 Second review
+
+A second, narrower critique of revision 2 checked whether any path still
+released on absence and whether the first-pass fixes held together. It
+returned 2 High, 3 Medium and 3 Low findings and three contradictions. All
+were folded in. The tmpfs epoch was dropped instead of hardened, which
+removed two findings' worth of mechanism. One suggested extra cover was
+declined.
+
+| # | Severity | Finding | Disposition | Changed |
+|---|---|---|---|---|
+| 2-1 | High | The epoch on `/dev/shm` did not distinguish container starts where `/dev/shm` is shared or persistent, so P3 could release a `launching` record whose delayed launcher then started in the next container start. | Accepted, modified. Dropped the epoch. `instance_check` uses PID 1's start ticks (`init_start`), which always increase across container starts within one boot. `instance_scope` is `"start"` only with a readable `init_start`, a non-initial PID namespace and (containers) a private `PidMode`; otherwise `"weak"`, and a weak `launching` record needs P4. CodeSpaces and mesh are always weak. Declined the suggested re-census of tombstoned claims: the launcher's `init_start` check refuses in later starts, and P5 already proved the session empty on its instance. | 3, 5, 5.1, 6.1, 8, 10.4, 15, 17 |
+| 2-2 | High | The pinned runtime identity was not tied to the container start the launch actually reached. | Accepted for containers. The bridge reads the runtime identity before and after `--prepare-launch` (so the `instance_check`, and under `"start"` scope the launcher's `init_start` check, are tied to the recorded start) and again after the handshake; any change sets `p3_eligible = false`. The provider brackets `inspect` between two engine `info` reads. F4a extends the agent-containers `session-host-state` contract (cross-plugin). Not needed for CodeSpaces: their proofs (`Shutdown`, `Archived`, `Deleted` of the pinned id) cover any Host in that codespace. Dropped `IpcMode`. | 6.1, 8, 8.1, 11, 14 |
+| 2-3 | Med | Separate F6a and F6b left a window with v2 as the default while the v1 `dead` release still existed. | Accepted. Merged into one F6. | 8.2, 12, 13, 14 |
+| 2-4 | Med | Nothing stopped two live Hosts for one session on one instance (a second launch with a new launch id). | Accepted. Added `host.lock`: an `flock` taken by the launch child before its claim and held for the Host's lifetime; `busy` (exit code 4) otherwise. The bridge fences that launch id and blocks the session (reservation kept). The lock never releases a reservation. | 5, 5.3, 6.1, 8, 14 |
+| 2-5 | Med | logind `RemoveIPC` deletes a user's `/dev/shm` files at logout, which would reset the epoch. | Resolved by 2-1 (no epoch). | 5 |
+| 2-6 | Low/Med | A lost `fenced` reply turned the bridge's own fence into `claimed` on retry; `link()` results are unreliable on NFS. | Accepted. The fence body carries a token stored in the index first; a matching token answers `fenced`. `link()` success is decided by `st_nlink == 2` on the temp file. Foreign-launch fences store their token first too. | 5.3, 10.4, 10.5, 11, 14 |
+| 2-7 | Low | Dir-token creation could race or leave a partial token. | Accepted. Temp file, fsync and `link()`; the loser reads the winner's token; readers require exactly 32 lowercase hex characters. | 5.1 |
+| 2-8 | Low | Pruning tombstones when a claim is no longer listed could turn a settled claim back into a foreign one, and claims are never removed anyway. | Accepted. Tombstones are kept until the session is retired from the index; `doctor` reports counts. | 11 |
+| 2-9 | Low | Contradictions: (a) section 8's `launching` sentence disagreed with section 10.4; (b) I1 and I2 did not name the census exception; (c) the census residual omitted non-dumpable `setsid` descendants. | Accepted. (a) rewritten; (b) I1 names P5 as the one negative proof and I2 says a hint can aim but never decide the census; (c) added to section 9. | 4, 8, 9 |
+
+### A.3 Author consistency pass
+
+| # | Change |
+|---|---|
+| 3-1 | A `busy` launch (section 6.1) is fenced by P4, which settles only that launch record. The session stays reserved and blocked, as in section 10.5. Before this pass, the text could be read as P4 releasing the session. |
+| 3-2 | The container runtime identity is read before and after `--prepare-launch`, so the `instance_check` it returns is tied to the recorded start, and again after the handshake on every move to `live`, including adoption in section 10.3. |
+| 3-3 | Section 8 now states why P3 alone may release a `live` record under weak scope: its launch command has already run, so no delayed launch (T8) remains. |

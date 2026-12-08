@@ -1,0 +1,691 @@
+# agent-bridge: one owner per session (design note)
+
+Back to the [canonical effort](README.md).
+
+Status: revision 2, after an independent critique (section 9). Scope:
+`plugins/agent-bridge`. This is a prerequisite for the remaining Session Host
+slices: S6a-2 (hosted relaunch) and S6b (removal of the process-owned path). It
+lands after S6a-1 (#15750).
+
+## 1. Why
+
+S6a-1 took 17 review rounds. Apart from the command-classification findings of
+rounds 1, 2 and 4, almost every finding falls into one of five classes. Each fix
+added a guard, and the next round found a new way around it:
+
+| Class | Rounds | Shape |
+|---|---|---|
+| Interleaving at an await | 5, 6, 7, 8, 9, 11, 15 | Two operations on one session both pass their checks (for example admit and stop, interrupt and admit, stop and reattach, publish and an owed cancel, a resync fence and an admitted prompt). Then one awaits, and the other changes the state the first one already decided on. |
+| Cancellation ownership | 14, 15, 16 | Something is committed or spawned, then an await is cancelled before an owner is recorded. Nothing cleans it up. |
+| Side effect before a refusable decision, or a durable mark after publish | 12, 15 | A gate is invalidated, a record retired, or a client or IDLE status published. Then a later check refuses, or a durable write fails. |
+| Blocking or serial waits on the loop | 10, 13, 14 | The Host-index lock sleep-polls on the event loop. Per-Host network waits run one after another inside the heartbeat. |
+| Cleanup confirmation | 16, 17 | A teardown reports "gone" on evidence that isn't valid on every platform, or a shutdown cancels the cleanup. |
+
+These classes share one structural cause. Many modules mutate session state from
+many concurrent coroutines, under several partial locks. The invariants hold
+because of "re-check after every await" conventions, not by construction:
+
+- `session.client` is assigned in 15 modules: session_resume (8 sites),
+  session_start (3), session_host_reattach, session_host_liveness and
+  runtime_idle (2 each), and one site each in session_lifecycle,
+  session_host_connection, session_cold_drain, retained_recovery_settlement,
+  retained_postload_completion, remote_relationships, remote_acp_sessions,
+  local_launch_owner, cold_outages and acquisition_worktree_writer.
+- Session `status` is written in about 20 modules. Some grep hits are other
+  objects' status fields, so the counts are approximate. session_resume alone
+  has about 15 sites, session_prompts about 5, remote_acp_sessions about 4, and
+  session_start, session_lifecycle, session_handoff and session_core about 3
+  each.
+- `_prompt_task` is read or written in 18 modules.
+- Several private flags have more than one writer: `_handoff_pending` (9
+  assignments in 8 modules), `_stop_requested` (7), `_queue_recovery`,
+  `_kick_after_teardown`, `_handoff_in_progress`, `_native_turn_transport`,
+  `_bridge_send_identity` and `_remote_requested_session_id`.
+- Per-session synchronization is spread over several primitives:
+  - `_lifecycle_lock`, a `SessionLaunchLock` (a context-marking `asyncio.Lock`),
+    serializes launch-bound operations.
+  - `_turn_start_lock` serializes admission.
+  - `_codespace_ownership_lock` covers CodeSpace ownership.
+  - `turn_admission` adds a teardown epoch, a one-shot `SendGate` and a resume
+    pin carried in context variables.
+  - `pending_stop`, `queued_recovery` and the Host-index launch fence add
+    durable obligations.
+  - `owned_passes` and `committed_cleanup` add ownership for work that outlives
+    its caller.
+- Manager-wide task sets hold per-session work outside any per-session owner:
+  `_remote_reap_tasks`, `_hosted_reap_tasks`, `_background_tasks`,
+  `_auto_handoff_tasks` and `_backfill_tasks`.
+- `SessionManager` combines 14 mixins that share `self`. Nine modules on this
+  path sit at 944-999 lines, against the 1000-line module cap:
+  - 999: session_resume, session_prompts and session_core;
+  - 998: session_manager;
+  - 997: session_start;
+  - 957: session_lifecycle and session_host_launch_fence;
+  - 952: session_targeting_cli;
+  - 944: session_host_recovery.
+- Two cross-process ledgers sleep-poll a file lease:
+  - `HostIndex._locked_index` (session_host/host_index.py) retries
+    `SingleInstance.acquire()` with `time.sleep(0.02)` for up to 5 s.
+  - `hosted_cleanup_pending` does the same in `_exclusive()` (a lease wait)
+    and `settled()` (a poll for a grace period).
+
+  S6a-1 moved the async callers' index transactions into worker threads, one
+  call site at a time (`run_off_loop`, `_fence_launch_off_loop`,
+  `_register_host_launch_off_loop` and others). The synchronous methods are
+  still callable from async code, and nothing enforces the rule.
+
+S6a-2 and S6b change the same resume, start and teardown paths. Built on this
+structure, they would run into the same review treadmill.
+
+## 2. Goals and non-goals
+
+Goals:
+
+1. Exactly one in-process owner per session decides every state transition, one
+   at a time. Nothing awaits between reading the state and recording the
+   decision.
+2. Every task a session starts is registered with that session's owner before
+   its first await. The owner's structure provides the cancellation, shutdown
+   and cleanup guarantees, not per-call-site conventions.
+3. Host-index and cleanup-ledger I/O never blocks the event loop. A runtime
+   assertion enforces this, not review.
+4. The transition table is explicit data, and tests enumerate it.
+5. The work ships as single-purpose PRs of about 800 changed lines or fewer,
+   with no flag day and, by default, no v1/v2 selector (section 4).
+
+Non-goals:
+
+- Changing the wire protocols (ACP and the Session Host envelope), the HTTP and
+  CLI surface, or the public `SessionStatus` values.
+- Cross-process coordination. The Host-index compare-and-set and the
+  zero-downtime cutover claims stay the cross-process authority. The owner is
+  in-process only.
+- Tier 2, a far-side Host over SSH. It stays additive on top of the prepared
+  launch seam (`PreparedLaunch`).
+
+## 3. Target design
+
+### 3.1 The owner and its registry
+
+`SessionOwner` lives in a new package, `agent_bridge/session_owner/`. Each live
+session has exactly one owner, which is its own asyncio task. The owner holds:
+
+- `state: OwnerState`, the internal state enum (3.2);
+- `obligations`, the durable owed work (3.2);
+- `inbox`, a FIFO of sequenced envelopes holding commands and effect events
+  (3.3);
+- `effects`, the registry of the session's child tasks (3.5);
+- the session's handles: client, Host attachment, native turn transport and the
+  current turn record.
+
+The manager keeps an **owner registry**:
+
+- **Get-or-create is atomic.** It is a synchronous dictionary operation on the
+  loop with no await, so two callers can't create two owners for one session.
+- **Owners are lazy.** An owner is created when the first command or startup
+  obligation for its session arrives, not for every loaded record.
+- **Retirement:**
+  1. An owner in `ENDED`, or at rest in `DORMANT` or `STOPPED` with no
+     obligations, no effects and an empty inbox, retires itself.
+  2. It closes its inbox, so later enqueue attempts fail over to the registry.
+  3. It removes its registry entry only if the entry is still this owner (an
+     identity check).
+  4. A later command creates a fresh owner from the persisted record.
+- **Unexpected exit.** A done-callback on each owner task marks the session
+  `FAILED` if the task exits through an exception. Its durable obligations stay
+  as written, and its pending reply futures fail with "owner failed".
+
+There is no supervisor TaskGroup. A shared TaskGroup would let one owner's bug
+cancel every other session's owner. On Python 3.11 it also refuses new tasks
+while it shuts down, which collides with the held-cancel primitives that
+irreversible cleanup relies on.
+
+One owner step:
+
+```
+async def run(self):
+    while not self.retired:
+        env = await self.inbox.get()                 # FIFO by global sequence number
+        step = decide(self.snapshot(), env.message)  # pure and synchronous
+        if step.durable:                             # intent records, clears, CAS
+            outcome = await self.persist(step.durable)   # writer thread; bounded
+            if not outcome.ok:
+                step = decide(self.snapshot(), PersistRefused(step, outcome))
+        self.commit(step)                            # state, handles, status: no await
+        for effect in step.effects:
+            self.start(effect)                       # registered before its first await
+        env.settle(step.reply)                       # exactly once; may be deferred
+```
+
+The order is **decide, persist, commit, then effects and reply**. Nothing is
+published before its durable writes succeed. A failed or refused persist commits
+nothing: the refusal is decided as an event (for example, a reattach stays
+pending), and the command gets an explicit error or unconfirmed reply. That
+closes the durable-mark class.
+
+`persist` awaits the index writer (3.6), so the event loop never blocks. Only
+this owner waits, for at most the writer's per-transaction deadline (default 5
+s, today's lease bound). Every other session keeps running. A persist can't be
+an effect that runs alongside later decisions: a later message would be decided
+against a state that might still be rolled back.
+
+Rules that remove the finding classes by construction:
+
+- **Nothing interleaves.** `decide()` is a pure function of (snapshot, message).
+  Apart from the bounded persist, the step has no await between reading the
+  state and committing, so no other operation on this session can interleave.
+  (Interleaving class.)
+- **Add before act, clear after confirm.** A step that will do something
+  irreversible writes its intent obligation (`cleanup_owed`, `pending_stop`,
+  `retirement_pending`) in persist, before the effect starts. It clears that
+  obligation only in the step that handles the confirmation event. A partial
+  failure leaves an extra obligation, never a missing one. Obligations are
+  idempotent: honouring one that turns out to be already done is a no-op.
+  (Cancellation and durable-mark classes.)
+- **Refusals have no side effects.** A refusing step has no persist, no effects
+  and no obligation changes. A test checks this for every refusing cell of the
+  table. (Side-effect-before-decision class.)
+- **Handlers never wait on the network.** Anything slower than a local write
+  runs as an effect task: ACP init, a cancel-and-settle, a reattach, a reap. A
+  stop that arrives while a launch is in flight is decided at once.
+- **Results come back as events.** Effects never mutate session state. They post
+  events to the inbox, and those are decided like any other message. Each event
+  carries its effect's generation (3.4).
+
+### 3.2 Internal state and obligations
+
+The public `SessionStatus` values (CREATED, STARTING, RUNNING, IDLE, STOPPING,
+STOPPED, FAILED, ENDED) stay the external contract. Status becomes a projection,
+`project(state, obligations)`, written in exactly one place: `commit`.
+
+The internal state is finer and closed:
+
+| State | Meaning | Projects to |
+|---|---|---|
+| `NEW` | Created, never launched | CREATED |
+| `LAUNCHING` | A launch effect is in flight (prepare, spawn, register, ACP init) | STARTING |
+| `RECOVERING` | Loaded after a restart with an indexed Host; a reattach effect is in flight | STOPPED |
+| `RECOVERING_CANCEL` | Reattached with `pending_stop` owed; the forced cancel is being written and settled, and the client is not yet published | STOPPING |
+| `IDLE` | Client attached, no turn | IDLE |
+| `ADMITTED` | Prompt accepted; the send effect hasn't passed the write boundary | RUNNING |
+| `TURN` | Prompt written; turn running | RUNNING |
+| `ADOPTED_TURN` | A reattached Host may be running a turn that no local prompt owns. Unknown counts as live. | RUNNING |
+| `INTERRUPTING` | Cancel written; waiting for it to settle while the session stays attached | RUNNING |
+| `STOPPING` | Stop decided; cancel, settle, then detach or reap in flight | STOPPING |
+| `RELAUNCHING` | Resync, the resume ladder or recreate: retire the old launch, then launch | STARTING |
+| `HANDOFF_SOURCE` / `HANDOFF_TARGET` | One side of a session handoff (3.7) | RUNNING / STARTING |
+| `DORMANT` | No client; resumable | STOPPED |
+| `FAILED` | Launch or recovery failed; resumable | FAILED |
+| `ENDED` | Terminal | ENDED |
+
+Durable obligations are orthogonal to the state and survive a restart:
+
+- `pending_stop`;
+- `queued_recovery`;
+- `retirement_pending`;
+- `manual_permissions`, which is monotonic: it can only tighten;
+- `cleanup_owed`, an unconfirmed reap, written as an intent record before the
+  reap starts.
+
+They live where they live today.
+
+**Store ordering.** Each obligation has one authoritative store:
+
+| Store | Authoritative for |
+|---|---|
+| Host-index launch record | Indexed launches: `pending_stop`, `manual_permissions`, `retirement_pending`, `cleanup_owed` |
+| Session database | Status, queued prompts, `queued_recovery` |
+| Hosted-cleanup ledger | Unindexed local launches; #15829 tracks giving them a durable record |
+
+When one step writes more than one store, it applies the add-before-act and
+clear-after-confirm rules in this order: obligation adds in the index, then the
+database, then the ledger; obligation clears in the reverse order. If the step
+fails partway, the stores hold a surplus obligation, which the next owner of
+that record honours idempotently. A step never commits in memory a change that a
+later store refused.
+
+**Read-time status inputs.** Today, some status is computed when it's read:
+
+- `public_state()`, `is_at_rest()` and `liveness_state()` (session_manager.py
+  about 890-940);
+- `metadata_in_use()` (about 875-886), which reads `_lifecycle_lock.locked()`,
+  `_codespace_ownership_lock.locked()`, `_turn_start_lock.locked()` and
+  `_prompt_task`.
+
+These stay public. Their owner-backed forms:
+
+- `metadata_in_use` means a non-empty inbox, an in-flight persist or effect, or
+  a state other than an at-rest state.
+- `is_at_rest` means the state is at rest and there are no in-flight effects.
+- `liveness_state` reads the owner's last `InspectResult`.
+
+R0 characterizes every one of these inputs, so each conversion proves the
+answers are the same.
+
+### 3.3 Messages, ordering and replies
+
+**Commands** come from callers through the manager API, and each carries a
+reply future: `Start`, `Submit(prompt, queued)`, `Interrupt`,
+`Stop(exact, reason)`, `End`, `Resync`, `Resume(implicit, permission_callback)`,
+`Handoff`, `Inspect(deadline)` (heartbeat), `Drain` (redeploy) and `Shutdown`.
+
+**Events** come from the owner's own effects and timers: `LaunchSucceeded`,
+`LaunchFailed`, `ReattachSucceeded`, `ReattachUnreachable`, `PromptWritten`,
+`TurnFinished`, `CancelWritten`, `CancelSettled`, `HostExited`, `InspectResult`,
+`CleanupConfirmed`, `CleanupUnconfirmed`, `PersistRefused` and
+`TimerFired(kind, gen)`.
+
+**Ordering.** There is one FIFO inbox, and every envelope gets a global
+sequence number when it's enqueued. There is no priority lane. A priority lane
+would let dependent messages overtake each other: an Interrupt would overtake
+the Submit it targets, and a Stop would overtake the Start it should cancel.
+Head-of-line delay stays small because decisions are synchronous and the only
+wait inside a step is the bounded persist.
+
+Commands that end the session (`Stop`, `End` and `Shutdown`) **sweep** when
+they're enqueued. Any earlier-sequenced Start, Submit, Resync or Resume command
+that hasn't been dequeued yet is marked superseded. When it's dequeued, it's
+refused with reason "stopping", with no persist and no effects. This is a valid
+linearization, because none of those commands had been acknowledged. Interrupt
+does not sweep: it's decided in order, after the Submit it follows. Tests cover
+each overtaking pair: Submit then Interrupt, Start then Stop, Submit then Stop,
+Resync then Stop, and Resume then End.
+
+**Reply futures:**
+
+- Each settles exactly once. A double settle is an owner bug and fails loudly.
+- A caller cancelled before its command is dequeued withdraws the command. The
+  envelope is dropped unanswered, so a cancelled Submit is never sent later.
+- Once a command is dequeued, the caller's cancellation doesn't cancel it. The
+  manager awaits the reply under `asyncio.shield`, and the owner finishes the
+  step and its effects.
+- A command that can't complete within its bound replies with an explicit
+  unconfirmed outcome (today's `stop_unconfirmed`), and its obligation stays
+  recorded.
+- When an owner exits for any reason, it fails every pending future and every
+  queued envelope with "owner ended" or "owner failed".
+
+**Re-entrancy.** A context variable marks code running inside an owner, and the
+owner refuses any command sent from inside its own task, so it can never
+deadlock on its own inbox. Effects started through `detached_context` clear that
+variable, so a legitimately detached effect can still send commands to other
+owners.
+
+### 3.4 Generations and timers
+
+There are two generations:
+
+- **`launch_gen`** increases on every launch, relaunch and reattach.
+- **`turn_gen`** increases on every admission, interrupt and stop.
+
+An event carries the generations its effect started under.
+
+**Superseded events are never dropped if they carry a live resource.** Two
+examples:
+
+- A `LaunchSucceeded` or `ReattachSucceeded` with a stale `launch_gen` holds a
+  live client and Host attachment. The step that sees it starts a reap or
+  detach effect for that attachment, chosen by the launch record's reapability,
+  and records `cleanup_owed` first.
+- A `TurnFinished` with a stale `turn_gen` updates nothing, but it still
+  releases the turn's transport.
+
+Events that carry no resource are dropped when they're stale. A table test
+delivers every event kind with a stale generation in every state.
+
+**Timers are events.** No handler sleeps. A timer effect posts
+`TimerFired(kind, gen)`, and a timer whose generation is stale is dropped. The
+timers are:
+
+- the stop settle bound (`_STOP_SETTLE_SECONDS = 10`, session_lifecycle.py);
+- the pending-stop reach bound and retry backoff (`_REACH_SECONDS = 20` and
+  `_RETRY_BASE_SECONDS = 30`, pending_stop.py);
+- the drain auto-release (`DRAIN_AUTO_RELEASE_S = 900`, session_core.py);
+- the idle-shutdown interval;
+- the heartbeat inspection deadline.
+
+### 3.5 Effects, the write boundary, cancellation and cleanup
+
+Every effect starts through `self.start(effect)`, which creates a task and
+registers it in the owner's effect set (kind and generation) before the
+coroutine's first await. A done-callback converts the task's outcome, including
+an exception or a cancellation, into an event. An effect never mutates session
+state directly.
+
+**The prompt write boundary.** The ACP prompt frame is enqueued inside
+`AcpClient._prompt_rpc` (acp_prompts.py: `_prompt_or_transport_lost` calls
+`check_send_boundary()` and then `_prompt_rpc` with no await between them).
+"Cancel the send effect before it writes" can't be guaranteed by task
+cancellation, so the synchronous currentness check stays, in this form:
+
+1. The send effect holds the turn record it was started with, which includes
+   that turn's `turn_gen`.
+2. Immediately before the SDK call, with no await between, it checks
+   synchronously that the record's `turn_gen` still equals the owner's current
+   `turn_gen`, and sets `turn.write_started = True`. If the check fails, it
+   raises `PromptSendDropped`, as today.
+3. Stop or Interrupt decided in `ADMITTED` bumps `turn_gen` in `commit`. Then it
+   reads `turn.write_started`:
+   - If it's false, the prompt can no longer be written. The turn ends
+     cancelled, with nothing to cancel.
+   - If it's true, or if the state is unknown for any reason, the step writes
+     the cancel, as it would in `TURN`.
+
+`turn.write_started` is the only field an effect writes. It is write-once, and
+the owner reads it only in a later step. Single-threaded loop semantics make the
+check and the flag one atomic step relative to every owner decision. The
+`SendGate` object and its context variable go away; this check replaces them.
+
+**Held cancellation exists only inside effects.** Irreversible steps (a reap, a
+pinned group kill, an index retirement) keep using `committed_cleanup`'s
+held-step primitives (`step_held`, `run_held` and `finish_committed`) and the
+fence's `_await_worker`, but only inside effect tasks. The owner loop never
+holds a cancellation. Each such step's intent record (`cleanup_owed`) was
+written in persist before the effect started. If loop shutdown cuts the step
+short, the next process's `RECOVERING` pass drains the obligation.
+
+**The heartbeat and startup passes.** These passes send `Inspect` or `Recover`
+to the owners that have live or unknown Hosts or due obligations, and await the
+replies under one pass deadline, with bounded fan-out (a concurrency limit).
+Each owner deduplicates its own in-flight inspection (one per kind), so a
+hanging Host costs a pass its budget at most once. This replaces
+`owned_passes`.
+
+**Orderly shutdown** (drain, redeploy or process exit):
+
+1. The manager broadcasts `Shutdown` to every owner.
+2. Each owner decides to detach or reap each launch, exactly as the drain does
+   today, and starts those effects.
+3. The manager joins all owners with one bounded deadline.
+4. Any owner still running at the deadline has already persisted every intent
+   it needs, so the next process recovers it.
+
+The design doesn't rely on the order in which `asyncio.run` cancels leftover
+tasks, which is undefined.
+
+### 3.6 Host-index and cleanup-ledger I/O
+
+**Chosen: one writer thread per process, over the existing JSON file.** A single
+dedicated thread runs every index and cleanup-ledger transaction: wait for the
+lease, read strictly, compare-and-swap, then atomically replace the file. The
+lease is a byte-range file lock, so this works the same way on Windows.
+
+- **The async API takes data, not code:** `await index.apply(Txn(...))`. A
+  `Txn` is a data-only compare-and-swap spec: expected nonces or generations per
+  launch, plus the upserts and removals. The writer evaluates it under the lease
+  and returns the result. The new in-memory snapshot is published on the loop,
+  so cache publication and transactions can't race. That race is the S6a-1
+  round-14 register-versus-refresh finding. `transact(fn)` with an arbitrary
+  callable is not offered, because a callable can capture loop-owned state.
+- **Reads:** the unlocked `refresh()` and `_load()` reads go through the writer
+  as read-only jobs, or read an immutable snapshot that the loop publishes. Both
+  options are covered.
+- **Shutdown:** queued jobs that haven't started are cancelled and reported to
+  their callers. The writer finishes its current transaction and is joined.
+- **Enforcement:** `_locked_index` and the cleanup ledger's `_exclusive` and
+  `settled` raise if the calling thread has a running event loop. That runtime
+  assertion replaces a static contract test and catches indirect callers.
+  Synchronous callers outside the loop, such as the CLI, keep the synchronous
+  API.
+
+**Deferred indefinitely: SQLite in WAL mode.** It would change the format.
+During a zero-downtime cutover, two bridge generations would then need a
+dual-write window, and the cutover claims and version-mux readers would move
+with it. That risk isn't justified while one writer per process removes the loop
+blocking.
+
+### 3.7 Flows the table must cover
+
+Each flow below gets declared rows in the family PR listed:
+
+| Flow | Handling | Family |
+|---|---|---|
+| Implicit resume (`DORMANT` + Submit) | `LAUNCHING`; the prompt becomes a queued obligation, delivered on `LaunchSucceeded` | Prompt |
+| Handoff | `Handoff` to the source owner moves it to `HANDOFF_SOURCE` and sends `Start(handoff)` to the target owner. The two-owner protocol runs with one cross-owner deadline. Owners never wait on each other while holding state: they exchange events. When both must be addressed together, the lower session id goes first. `_handoff_pending` and `_handoff_in_progress` become state. | Handoff |
+| `runtime_idle` transfer, borrowed sessions, maintenance-refresh status | Commands to the owner (`Transfer`, `Borrow`, `Release`, `Refresh`). Their status writes become projections. | Runtime |
+| Cold drain | `Drain` plus `TimerFired(drain_release)`; the cold-outage records become obligations | Teardown |
+| CodeSpace and container ownership, parity faults | `_codespace_ownership_lock` becomes owner state; a parity fault is an event that moves to `FAILED` with a reason | Start |
+| Remote ACP sessions | The same owner; the launch effect is the remote attach, and the remote status writes become events | Start |
+| Native turn transport | Part of the turn record, released with the turn | Prompt |
+| Owed cancel on reattach | `RECOVERING` → `RECOVERING_CANCEL` → `IDLE`, and the client is published only after the cancel is written, settled and its mark durably cleared. Fixes S6a-1 rounds 11 and 12 by construction. | Recovery |
+
+### 3.8 Transition table (key rows)
+
+The table is data: a mapping from `(OwnerState, message type)` to a handler, in
+`session_owner/transitions.py`, plus a declared `REFUSE(reason)` for each
+unsupported pair. A pair with no entry fails the build. It's never a silent
+no-op.
+
+| State | Message | Next | Persist / effects / reply |
+|---|---|---|---|
+| NEW, DORMANT, FAILED | Start / Resume | LAUNCHING | `launch_gen`+1; launch effect |
+| LAUNCHING | Stop | STOPPING | persist `cleanup_owed`; cancel the launch effect (its held cleanup reaps); reply once cleanup is confirmed or unconfirmed |
+| LAUNCHING | LaunchSucceeded (current) | IDLE | publish the client; reply to Start |
+| any | LaunchSucceeded (stale) | same | persist `cleanup_owed`; reap or detach effect |
+| LAUNCHING | LaunchFailed | FAILED | reply with the error; cleanup is already owned by the effect |
+| RECOVERING | ReattachSucceeded, `pending_stop` owed | RECOVERING_CANCEL | write the forced cancel (effect) |
+| RECOVERING_CANCEL | CancelSettled | IDLE (serving a Resume) or STOPPING → DORMANT (startup pass) | persist: clear `pending_stop`; then publish the client (Resume) or detach as the stop would have. If the persist is refused, stay and retry. |
+| RECOVERING | ReattachUnreachable | RECOVERING | keep obligations; `TimerFired(reattach_retry)` with backoff |
+| RECOVERING | Stop | RECOVERING | persist `pending_stop`; reply unconfirmed unless a reattach completes within the bound |
+| IDLE | Submit | ADMITTED | `turn_gen`+1; send effect |
+| ADMITTED | Stop / Interrupt | STOPPING / IDLE | `turn_gen`+1; write the cancel if `write_started` (or unknown); otherwise the turn ends cancelled |
+| ADMITTED | PromptWritten | TURN | none |
+| TURN, ADOPTED_TURN | Interrupt | INTERRUPTING | `turn_gen`+1; write a forced cancel |
+| TURN, ADOPTED_TURN | Submit | same | refuse "busy" (direct) or enqueue (queued) |
+| INTERRUPTING | CancelSettled / TurnFinished | IDLE | deliver the next queued prompt, if any |
+| TURN, ADOPTED_TURN, INTERRUPTING | Stop | STOPPING | write the cancel; `TimerFired(stop_settle)`; then detach (reapable or non-reapable) |
+| any attached | HostExited | DORMANT | persist `queued_recovery` if prompts are queued |
+| IDLE, ADOPTED_TURN, TURN | Resync | RELAUNCHING, or refuse | refuse while a local turn is live, with nothing changed; otherwise persist `retirement_pending`, then retire, then launch |
+| RELAUNCHING | LaunchSucceeded / LaunchFailed | IDLE / FAILED | as for LAUNCHING |
+| DORMANT with `queued_recovery` due | Inspect | LAUNCHING | resume to deliver the queue |
+| STOPPING | Submit / Resync / Resume | STOPPING | refuse "stopping" |
+| ENDED | any command | ENDED | refuse "ended" |
+
+Under the owner, the admission epoch, the `SendGate`, the resume pin, the
+teardown fence, the `_stop_requested`, `_stop_settling` and `_stop_notices`
+flags, and `owned_passes` all become unnecessary. They are deleted as each
+family converts.
+
+## 4. Migration and slicing: a strangler, not a selector
+
+The migration has two steps, with no v1/v2 selector. Running v1 and v2 side by
+side behind a selector was rejected as the default for these reasons:
+
+- Several families would exceed 800 lines.
+- Mixed v1/v2 traffic would be hard to reason about.
+- The single-writer assertion couldn't be enabled until v1 was gone.
+- An off-by-default v2 gets no real use before the flip.
+
+**Step 1: serialize.** Route every existing per-session handler through the
+owner's FIFO inbox, so operations on one session stop overlapping. The handlers
+are unchanged; the owner just runs them one at a time.
+
+- `Stop`, `End` and `Shutdown` sweep queued commands (3.3).
+- If a preemptible handler is in flight (start, resume, resync or the admission
+  wait), they cancel it and rely on the cancellation-safe cleanup that S6a-1
+  hardened.
+- Turn bodies keep running as background tasks, now registered with the owner.
+
+This step alone removes most of the interleaving class, because the remaining
+races were between handlers, not inside one.
+
+**Step 2: convert family by family.** Replace one family's v1 handlers with
+decide/persist/commit/effect handlers at a time. Converted and unconverted
+handlers can't interleave, because the owner still runs one step at a time.
+
+| # | PR | Behaviour change | Notes |
+|---|---|---|---|
+| R0 | Interleaving harness and characterization suite | none (tests only) | Named checkpoints (a no-op in production) pause one operation while another runs. Every S6a-1 finding becomes a scenario, and the read-time status inputs (3.2) are characterized. The suite runs once, on the one code path. |
+| R1 | Writer thread for the Host index and cleanup ledger; `Txn` API; runtime loop assertion | none (latency only) | Replaces `run_off_loop`, `_fence_launch_off_loop`, `_register_host_launch_off_loop` and similar helpers, plus the cleanup ledger's polling. |
+| R2 | One write point for `status`, `client` and `_prompt_task` (`session_state.publish`) | none | Mechanical change across about 20 modules. Adds an assertion, in warn mode, that writes happen on the owner's task or one of its registered effects. |
+| R3a | Owner, registry, inbox (FIFO, sequence numbers and sweep), reply futures and effect registry | none (not wired) | Unit-tested on its own. |
+| R3b | Step 1: route the per-session operations through the owner, calling v1 handlers | operations on one session serialize | The risk PR. It runs the full R0 suite. Background turn tasks register with the owner. |
+| R4 | State enum, `decide()` skeleton, transition table and exhaustive table tests | none | States are derived from the current fields. |
+| R5a/b/c | Teardown family: Stop and End; Interrupt; Shutdown, drain and cold drain | per family | Subsumes the teardown fence, the stop flags and `pending_stop.reach`. |
+| R6a/b | Prompt family: Submit and the write boundary; queued delivery and implicit resume | per family | Subsumes the admission epoch and `SendGate`. |
+| R7 | Resume family: Resume, Resync, recreate, retire-then-launch | per family | S6a-2's hosted relaunch becomes this family's effect body (section 5). |
+| R8a/b/c | Recovery and start: Inspect and the heartbeat pass; `RECOVERING` and `RECOVERING_CANCEL`; Start, remote attach, CodeSpace and container | per family | Subsumes `owned_passes` and the `queued_recovery` polling. |
+| R9 | Handoff and runtime transfer, borrowed and maintenance-refresh status | per family | |
+| R10+ | Deletion: turn_admission epochs, launch-lock call sites, stop flags, mixin bodies the owner replaced; the R2 assertion goes strict | deletion only | Several small PRs. |
+
+Ordering notes:
+
+- R0, R1 and R2 are independent and can be reviewed in parallel.
+- R3b needs R0, so the change in concurrency is measured against the
+  characterization suite.
+- R5 comes before R6, because admission is defined by what teardown refuses.
+- If a family doesn't fit in about 800 lines, split it by message, never by
+  layer.
+
+**Fallback.** If one family can't be split and can't be reviewed in increments,
+that family alone gets a short-lived selector, removed in the next PR. The whole
+migration never runs behind one.
+
+**Test migration budget.** About 102 test files assign `.status` or `.client`
+directly (about 477 sites, some on other objects), and about 58 touch private
+lifecycle internals (`_prompt_task`, the lifecycle and turn-start locks,
+`_stop_requested`, `_handoff_pending`, `turn_admission`). Each family PR moves
+its own tests onto owner commands and test helpers, so no single PR carries the
+whole migration.
+
+## 5. How S6a-2 and S6b rebase
+
+- **S6a-2 (hosted relaunch for resume, resync and recreate).** Its pure parts
+  need no owner changes: `RelaunchRound`, the prepare step, `refuse_unhostable`,
+  and `hosted_relaunch.relaunch_hosted` as a function that retires and then
+  launches, given a `PreparedLaunch`.
+  - The behavioural part (Resume, Resync and recreate starting the hosted
+    relaunch instead of the process path) integrates after R3b, on the
+    serialized v1 handlers. Serialization removes the interleavings that would
+    otherwise drive its review rounds.
+  - R7 later moves the same function into the `RELAUNCHING` effect body.
+  - Under the owner, the fence's `_retire_before_owned_spawn` collapses into
+    "retire, then launch" inside one effect, and no reattach can run at the same
+    time.
+- **S6b (no process-owned path)** deletes the process-owned launch branch and
+  makes any unhostable target a declared `FAILED` with a reason. It depends on
+  S6a-2 and R3b, not on the full rewrite.
+- **Recommendation for decision.** The current instruction is to publish nothing
+  from S6a-2 until the refactor lands. This note suggests a narrower hold, but
+  doesn't act on it:
+  - S6a-2's pure parts could be published now as a no-behaviour-change PR. That
+    would shrink the later integration PR, and it isn't exposed to the
+    interleaving class.
+  - The behavioural part would wait for R3b.
+
+  Until a decision, S6a-2 stays an unpublished local branch. It's restacked onto
+  each owner PR that touches the resume path, and its saved WIP is a patch
+  against the S6a-1 head.
+
+## 6. Test strategy
+
+- **Transition table.** Every (state, message) cell is declared. A table test
+  builds each state, sends each message, and checks:
+  - the next state, persist, effects and reply;
+  - for refusing cells, that nothing was persisted, started or changed.
+  
+  Adding a state or message without declaring its cells fails the build.
+- **Stale events.** Every event kind is delivered with a stale `launch_gen` or
+  `turn_gen` in every state. Resource-bearing events must produce a reap or
+  detach effect. The named case is: an effect finishes, its event is queued, and
+  then a Stop is processed first.
+- **Overtaking pairs.** Each pair from 3.3 is covered: Submit then Interrupt,
+  Start then Stop, Submit then Stop, Resync then Stop, and Resume then End.
+- **The write boundary.** A Stop or Interrupt decided at each point around the
+  send effect (before the check, between the check and the SDK enqueue, after
+  the enqueue) leaves the prompt either unsent or cancelled, never sent after
+  the stop.
+- **Persist failure.** For every cell that persists, a refused or failed write
+  publishes nothing. For multi-store steps, a failure between stores leaves only
+  surplus obligations.
+- **Interleaving scenarios (R0).** The S6a-1 findings are named scenarios. They
+  hold under R3b's serialization and under each converted family.
+- **Cancellation.** For each effect kind, cancel at each registered checkpoint,
+  including cancelling owners during loop shutdown. Each committed step must be
+  either completed or recorded as `cleanup_owed`.
+- **Reply futures.** Each settles exactly once. A caller cancelled before
+  dequeue withdraws its command, and an owner exit fails its queue.
+- **Loop responsiveness.** When another process holds the index lease, an
+  unrelated coroutine is delayed by no more than one tick. The runtime assertion
+  fails any `_locked_index` call from a loop thread.
+- Validation stays bounded: the owner package's tests, the R0 suite and the
+  affected-file batch for each PR.
+
+## 7. Operations
+
+- **Observability.** Each owner exposes its state, inbox depth, in-flight
+  effects (kind, generation and age), the latency of its last step and the age
+  of its oldest unsettled reply. The diagnostics surface lists them.
+- **Transition log.** A structured log entry per committed step: session, state
+  before and after, message kind, sequence number and generations.
+- **Stuck-owner detection.** The heartbeat flags an owner whose oldest reply or
+  in-flight persist exceeds its bound. It reports the owner and doesn't kill it.
+- **Scale.** Owners are lazy and retire when at rest (3.1). On load, sessions
+  that were active are set to STOPPED (session_core.py, about 811-817), so they
+  don't get owners until a command or an obligation arrives. Heartbeat fan-out
+  is bounded by a concurrency limit.
+- **Windows.** `CleanupUnconfirmed` stays distinct per platform: the job object
+  and `taskkill /T` on Windows, the pinned process group on POSIX. The elevated
+  relay child exits only on stdin EOF, so its detach and reap effects must close
+  stdin explicitly.
+
+## 8. Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| R3b changes concurrency for every operation at once | R0 characterization first. The handlers are unchanged. Stop, End and Shutdown preempt through the existing hardened cancellation cleanup. The step-latency and stuck-owner signals catch a slow handler blocking its session. |
+| Head-of-line delay behind a contended persist | Bounded by the writer's per-transaction deadline. Only that session waits; the loop and other sessions don't. Queue depth and step latency are observable. |
+| A long handler during step 1 blocks its session's queue | Only preemptible handlers run long, and Stop, End and Shutdown preempt them. Queued Submits on a busy session are refused or enqueued as they are today. |
+| Re-entrancy deadlock (the owner calling itself) | A context-variable guard refuses it. `detached_context` effects clear the variable. |
+| One owner's bug affects other sessions | One task per owner with no shared TaskGroup; the done-callback fails only that session. |
+| Cross-process races during a zero-downtime cutover | Unchanged: the index compare-and-set and the cutover claims stay authoritative, and R1 keeps the file format. |
+| Delay to Tier 1 (the remaining hosted slices) | S6a-2 integrates after R3b rather than R7. S6b depends only on S6a-2 and R3b. |
+| Hidden callers that mutate session state directly | R2 funnels the writes, and its assertion (warn, then strict at R10) flags stray writers. |
+
+## 9. Review and changes
+
+An independent critique of revision 1 found that it would have reintroduced
+several of the S6a-1 failure classes inside the new owner. Revision 2 changes:
+
+- **Superseded events** that carry a live client or attachment become reap or
+  detach effects, never drops. A per-turn generation is separate from the launch
+  generation. (3.4)
+- **The prompt write** happens inside the SDK call, so task cancellation can't
+  stop it. A synchronous currentness check plus a write-once `write_started`
+  flag replace the claim that the gate is no longer needed. An unknown flag
+  means the cancel is written. (3.5)
+- **The priority lane is gone.** One FIFO with sequence numbers, plus a sweep
+  for Stop, End and Shutdown, so dependent commands can't be overtaken. (3.3)
+- **Step order** is decide, persist, commit. A refused persist publishes
+  nothing. Rules are stated for multi-store ordering and partial failure. (3.1,
+  3.2)
+- **The supervisor TaskGroup is gone.** Owners are separate tasks in a registry
+  with a failure callback. Held cancellation exists only inside effects.
+  Shutdown is a broadcast, then a bounded join. (3.1, 3.5)
+- **Intent records:** `cleanup_owed` is written before the reap starts and
+  cleared on confirmation. **Timers are events.** **Reply-future invariants**
+  are stated. **Registry rules:** get-or-create and retirement. (3.1-3.4)
+- **Missing flows** are added (implicit resume, handoff, runtime transfer, cold
+  drain, CodeSpace and container ownership, remote ACP, native transport,
+  `RECOVERING_CANCEL`), and the read-time status inputs are listed. (3.2, 3.7)
+- **The index API** is a data-only `Txn`. The cleanup ledger is included. A
+  runtime loop assertion replaces the static contract test. SQLite is deferred
+  indefinitely. (3.6)
+- **Migration** is a strangler: serialize first, then convert family by family,
+  with no selector by default. (4)
+- **S6a-2:** a narrower publication hold is recommended for decision, not acted
+  on. (5)
+- Observability, scale, the test-migration budget and Windows notes are added.
+  (4, 7)
+
+## 10. Open questions
+
+1. Should `ADOPTED_TURN` stay a separate state, or become `TURN` with an
+   `adopted` attribute? Keeping it separate makes "unknown counts as live"
+   explicit in the table.
+2. Should `queued_recovery` and `pending_stop` move from the session and index
+   records into one owner obligation record? This is deferred until after R8, so
+   storage doesn't change during the migration.
+3. Should step 1 (R3b) preempt the admission wait, or let it finish and refuse
+   in the next step? Preempting is simpler. Letting it finish keeps today's
+   ordering for a Submit that is already past admission.
