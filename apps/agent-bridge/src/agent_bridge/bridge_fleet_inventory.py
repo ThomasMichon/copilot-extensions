@@ -118,22 +118,37 @@ async def _observe_hosts(
 
 
 def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, Any]:
-    seen: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    scoped_rows: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    native_workspaces: dict[tuple[Any, ...], set[str]] = {}
     for host, result in observations.items():
         for original in result.get("bridges", []):
             row = {**original, "route": {**(original.get("route") or {}), "host": host}}
             row["route"].setdefault("handle", row["handle"])
-            key: tuple[Any, ...] = (
+            identity_scope: tuple[Any, ...] = (
                 row.get("machine"),
                 row.get("project"),
                 row.get("namespace"),
                 _scope_path(row.get("directory")),
-                row.get("worktree_id") or row.get("session_id") or row["handle"],
             )
             # Missing execution identity cannot establish equivalence across hosts.
-            if not key[0]:
-                key = (host, *key)
-            seen.setdefault(key, []).append(row)
+            if not identity_scope[0]:
+                identity_scope = (host, *identity_scope)
+            scoped_rows.append((identity_scope, row))
+            if row.get("session_id") and row.get("worktree_id"):
+                native_workspaces.setdefault(
+                    (*identity_scope, row["session_id"]), set(),
+                ).add(row["worktree_id"])
+    seen: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for identity_scope, row in scoped_rows:
+        workspaces = native_workspaces.get((*identity_scope, row.get("session_id")), set())
+        # Resolve against all observations so arrival order cannot choose a workspace.
+        workspace = row.get("worktree_id")
+        if not workspace and len(workspaces) == 1:
+            workspace = next(iter(workspaces))
+        kind, identity = ("worktree_id", workspace) if workspace else next(
+            (key, row[key]) for key in ("session_id", "handle") if row.get(key)
+        )
+        seen.setdefault((*identity_scope, kind, identity), []).append(row)
     reconciled = [merge_rows(rows) for rows in seen.values()]
     bridges = [
         row
