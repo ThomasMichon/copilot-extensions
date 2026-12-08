@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-Status: revision 3.6, approved. Two design critiques have been folded in
+Status: revision 3.7, approved. Two design critiques have been folded in
 (Appendix A and A.2), followed by an author consistency pass (A.3). The
 open questions in section 18 are decided. Revision 3.1 records those
 decisions. Revision 3.2 changes how the Host looks up the peer's uid
@@ -17,7 +17,10 @@ record must settle before a resume starts v2 (sections 12 and 14).
 Revision 3.5 (Appendix A.6) keeps the provider's legacy reply fields for
 mixed-version deployments (sections 8.1 and 14). Revision 3.6 (Appendix
 A.7) stops launch admission from treating an unreadable foreign entry as
-absent (sections 5.4, 6.1, 10.5 and 14). The design is otherwise
+absent (sections 5.4, 6.1, 10.5 and 14). Revision
+3.7 (Appendix A.8) refuses session dirs on network filesystems,
+where the session lock cannot exclude Hosts across machines (sections 2,
+3, 5.3, 10.5 and 14). The design is otherwise
 unchanged from revision 3.
 Scope: agent-bridge far-side Session Hosts (CodeSpace and container; mesh
 SSH afterwards) and the driver-core Session Host they run.
@@ -80,6 +83,9 @@ Non-goals:
 - Stream encryption between the bridge and the Host (see the threat model).
 - Changing the local (same-machine) Host's inspection path. It can adopt v2
   later (section 16).
+- Hosts for one session on more than one kernel through a shared home on a
+  network filesystem. v2 detects a session dir that is not on a
+  kernel-local filesystem and refuses to launch there (section 5.3).
 
 ## 3. Threat model
 
@@ -109,7 +115,9 @@ In scope:
   impersonation).
 - T7. Shared state directories: a home directory on NFS, or a volume shared
   by sibling containers, so the same session directory is visible from more
-  than one kernel or PID namespace.
+  than one kernel or PID namespace. One kernel with several PID namespaces
+  is in scope. A session dir on a network filesystem, visible from several
+  kernels, is refused (section 5.3).
 - T8. Delayed delivery: a launch command still in flight (an orphaned ssh
   or `gh codespace ssh` client left by a crashed bridge) reaches the far
   side after the bridge has already settled that launch.
@@ -311,9 +319,22 @@ Host process exits; copilot does not inherit it. On `EWOULDBLOCK` the
 launch reports `busy` and exits without creating a claim. Nothing removes
 `host.lock`, because a new file would break the exclusion. The lock only
 admits or refuses a launch; the bridge never reads "unlocked" as evidence
-of anything. On an NFS home mounted with `nolock`, `flock` is local to
-each client, so the lock excludes Hosts on the same machine only, which is
-the case it exists for.
+of anything.
+
+`flock` excludes Hosts within one kernel only; on an NFS home mounted with
+`nolock` it is local to each client. A delayed launch (T8) on one machine
+and a new launch on another, both on a shared home after index loss, would
+therefore both start. v2 requires the session dir to be on a kernel-local
+filesystem instead. `--prepare-launch` and `--launch-v2` read the
+filesystem type of the held session-dir fd (`fstatfs`, or the matching
+`st_dev` entry in `/proc/self/mountinfo`) and accept only an allowlist of
+local types: ext2/3/4, xfs, btrfs, tmpfs, overlay, zfs and f2fs. Any
+other type, or a type that cannot be read, answers `unsupported-filesystem`
+before any lock, claim or registration is touched. The launcher checks again
+in the same exec that takes the lock, so a delayed launch onto a network
+home refuses as well. The bridge treats `unsupported-filesystem` as a block
+with a value-free reason and keeps the reservation; such targets stay on v1
+until F7a and are refused after it.
 
 ### 5.4 Reader
 
@@ -850,10 +871,11 @@ Before a new launch, an incomplete `--prepare-launch` enumeration (section
   claim body from another instance, an unreadable claim body, or a census
   answering `occupied` or `unknown`.
 
-This matters most on a shared home (T7). The session lock is a local
-`flock`, which an NFS `nolock` mount does not enforce across machines, so
-after index loss the admission check is what stops a second Host on another
-machine; it must never read an entry it could not see as absent.
+On one kernel the session lock also excludes a second Host after index
+loss. Across kernels, a session dir on a network filesystem is refused
+outright (section 5.3), so a launch still in flight to one machine and a
+new launch on another cannot both start. Within those bounds, admission
+must still never read an entry it could not see as absent.
 
 A block returns a value-free error that names the session and the operator
 action. The operator either stops the orphan Host on the target, or runs a
@@ -1062,8 +1084,8 @@ Estimates are changed lines including tests.
 |---|---|---|---|
 | F1a | driver-core: `host_auth.py` (canonical encoding, MACs, `C`/`R`/`V` frames); Host dispatch for v2 `inspect` and `attach`; pre-auth bounds; Linux peer-uid filter. The Host takes its key from an in-process argument; no launcher changes. | in-process Host over real loopback: good path, wrong key, replay, reflection, wrong port or PID in the bridge's expected values, truncated or oversized frames, wrong frame order, deadline, foreign-uid peer closed, v1 frames refused by a v2 Host, v2 frames refused by a v1 Host | ~550 |
 | F1b | driver-core: subreaper; the single shutdown routine under one deadline (7.1); `terminate`, `X` ack; drain-complete callback; terminate owns shutdown until `X` is sent | Linux: child plus `setsid` grandchild drained; `incomplete` at the deadline; a copilot whose `wait()` never completes (and, under the `cli` policy, a `terminate()` that never returns) still reaches the deadline and sends `X incomplete` counting it; an `X` write that never completes is closed at its bound; `X` delivered while copilot exits; drain-complete callback runs only on a complete drain; shutdown deadline plus `X` bound below the owner-stop bound | ~500 |
-| F2a | driver-core: `host_registration.py` (session dir, dir token via `link()`, `init_start` and `instance_check`, claim fence with body via `link()` decided by `st_nlink`, fence token, registration write and remove, reader); subcommands `--prepare-launch`, `--list-registrations`, `--fence-launch`, `--identity`; `strict_json.py`; bundle module list | fence race (two creators, one winner); fence retry with the same token answers `fenced`, a different token `claimed`; instance mismatch answers `unknown`; `init_start` `null` or the initial PID namespace yields weak scope inputs; malformed dir token is unreadable; malformed, oversized and symlinked entries skipped by `--list-registrations` but reported by id as unreadable by `--prepare-launch`, and an unlistable dir or unparseable entry name reported as incomplete; no file is ever removed by these subcommands | ~600 |
-| F2b | driver-core: `--launch-v2` (instance check, bounded stdin secret, single fork and `setsid`, session lock, claim by the child, environment marker, registration, ready line); wires the drain-complete callback to file removal | survival after the launching process group and stdio close; `getsid(host_pid) == host_pid`; ready-line contract; a fenced launch never starts; a second launch while a Host holds `host.lock` reports `busy` without a claim; a delayed launch with a stale `init_start` or boot id refuses; a noisy startup file still yields the ready line; a stdin-consuming startup file fails with `bad-secret` | ~500 |
+| F2a | driver-core: `host_registration.py` (session dir, dir token via `link()`, `init_start` and `instance_check`, claim fence with body via `link()` decided by `st_nlink`, fence token, registration write and remove, reader); subcommands `--prepare-launch`, `--list-registrations`, `--fence-launch`, `--identity`; `strict_json.py`; bundle module list | fence race (two creators, one winner); fence retry with the same token answers `fenced`, a different token `claimed`; instance mismatch answers `unknown`; `init_start` `null` or the initial PID namespace yields weak scope inputs; malformed dir token is unreadable; malformed, oversized and symlinked entries skipped by `--list-registrations` but reported by id as unreadable by `--prepare-launch`, and an unlistable dir or unparseable entry name reported as incomplete; a session dir whose filesystem type is outside the local allowlist, or unreadable, answers `unsupported-filesystem`; no file is ever removed by these subcommands | ~600 |
+| F2b | driver-core: `--launch-v2` (instance check, bounded stdin secret, single fork and `setsid`, session lock, claim by the child, environment marker, registration, ready line); wires the drain-complete callback to file removal | survival after the launching process group and stdio close; `getsid(host_pid) == host_pid`; ready-line contract; a fenced launch never starts; a second launch while a Host holds `host.lock` reports `busy` without a claim; on a non-local filesystem `--launch-v2` refuses before the lock or claim (combined T7/T8: a delayed launch onto a network-filesystem home never starts); a delayed launch with a stale `init_start` or boot id refuses; a noisy startup file still yields the ready line; a stdin-consuming startup file fails with `bad-secret` | ~500 |
 | F3a | bridge: v2 client (`far_side_v2.py`: one strict parser per contract, handshake client); HostRecord v2 fields; selector; intent-before-effect launch in the spawner | end to end against the real bundle through a local subprocess transport (no ssh); the secret never in argv, environment, repr or logs; crash between intent and launch | ~750 |
 | F3b | bridge: reattach and rediscovery (10.2, and the live and launching adopt paths of 10.3) | drop the forward mid-session, then ATTACH replay; bridge restart from the index; a `launching` record adopted from a hint; a hint from another instance ignored | ~600 |
 | F4a | bridge and agent-containers: typed `runtime_state()` for containers and CodeSpaces with pinned identity (8.1); the provider's `session-host-state` contract extended additively (legacy `name`, `running` and `container_id` kept; `engine_id`, full `container_id`, `started_at`, `status` and `pid_mode` added) with the engine-ID bracket (a cross-plugin change); record the pinned identity on new v1 and v2 launches; v1 `missing` becomes pending | every non-proof state listed in 8.1 stays pending; a different engine ID or account is `unknown`; engine IDs that differ across the provider bracket fail the query; v1 missing-file case keeps the reservation; mixed versions: an older bridge's `is_running()` against the new provider reply still reports a running container, and a new bridge against an older provider reply gets `unknown` | ~600 |
@@ -1263,3 +1285,9 @@ declined.
 | # | Finding | Resolution | Sections |
 |---|---|---|---|
 | 7-1 | If `--prepare-launch` used the reader's skip policy, admission could not tell an unreadable foreign launch from an absent one. After index loss on a shared NFS home, that could hide a live Host, and a client-local lock on a `nolock` mount would not stop a second Host on another machine. | Accepted. Skipping is limited to rediscovery (`--list-registrations`). `--prepare-launch` reports unreadable entries by launch id and an incomplete listing; section 10.5 treats unreadable ids as foreign launches and an incomplete listing as a block. F2a tests the reporting; F4b's 10.5 validation adds a shared-home case. | 5.4, 6.1, 10.5, 14 |
+
+### A.8 Revision 3.7: fifth review of the landed note
+
+| # | Finding | Resolution | Sections |
+|---|---|---|---|
+| 8-1 | After index loss on a shared NFS home, a complete enumeration can miss a launch command still in flight to machine A, so machine B starts a Host and the delayed command later starts another on A. A's instance check passes, and `flock` on a `nolock` mount excludes nothing across machines. | Accepted, fail-closed. Cross-kernel shared homes become a declared non-goal with detection: `--prepare-launch` and `--launch-v2` accept only a session dir on a kernel-local filesystem type (allowlist) and otherwise answer `unsupported-filesystem` before any lock or claim. The launcher's check runs in the same exec that takes the lock, so a delayed launch onto a network home refuses too. Same-kernel sharing (sibling containers) stays covered by `flock`. F2a and F2b test the refusal, including the combined T7/T8 case. | 2, 3, 5.3, 10.5, 14 |
