@@ -18,6 +18,16 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _isolate_dial_log(tmp_path_factory, monkeypatch):
+def _isolate_dial_log(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Every dial a test makes is logged under a throwaway dir, never the real home."""
     monkeypatch.setenv("SSH_MANAGER_DIAL_LOG_DIR", str(tmp_path_factory.mktemp("dial-log")))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_frozen_profiles(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frozen ssh profiles are written under a throwaway dir, never the real home."""
+    monkeypatch.setenv("SSH_MANAGER_FROZEN_DIR", str(tmp_path_factory.mktemp("frozen")))

@@ -583,6 +583,29 @@ class TestConnectionManagerExec:
         assert "BatchMode=yes" in call_args
 
     @pytest.mark.asyncio
+    async def test_exec_command_raw_stdout_keeps_trailing_whitespace(
+        self, win_platform: PlatformInfo, source: SSHProfileSource,
+    ) -> None:
+        """An exact-reply consumer opts out of the trailing-whitespace trim."""
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+
+        def proc() -> AsyncMock:
+            mock_proc = AsyncMock()
+            mock_proc.communicate = AsyncMock(return_value=(b"verdict\n\n", b"note\n"))
+            mock_proc.returncode = 0
+            return mock_proc
+
+        with patch("ssh_manager.proxy.spawn_in_kill_on_close_job",
+                   side_effect=lambda *a, **k: (proc(), None)):
+            trimmed = await manager.exec_command("test-host", "true")
+            raw = await manager.exec_command("test-host", "true", raw_stdout=True)
+
+        assert trimmed.stdout == "verdict"
+        assert raw.stdout == "verdict\n\n"
+        assert raw.stderr == "note"
+
+    @pytest.mark.asyncio
     async def test_disconnect_terminates_active_child_tree(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """Disconnect must reap in-flight direct SSH children."""
         manager = ConnectionManager(platform=win_platform)

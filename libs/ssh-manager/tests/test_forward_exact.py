@@ -5,6 +5,8 @@ into a ``ssh -N -L`` process, so a profile ``RemoteForward`` would open on
 whatever server that process reaches. With ``exact_forwards`` the forward
 resolves its own argv with the real ``ssh -G`` (an isolated configuration
 file; nothing dials) and never spawns unless its ``-L`` is the only forward.
+It runs a frozen copy of that configuration, so nothing is evaluated again
+when the process starts, and refuses a route through a proxy hop.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import pytest
 from ssh_manager import LocalForward
 from ssh_manager.config_sources import SSHConfig
 from ssh_manager.forward import forwards_only_one_local
+from ssh_manager.frozen_profile import frozen_dir
 from ssh_manager.redaction import RedactedSSHConnectionError
 
 pytestmark = pytest.mark.skipif(
@@ -82,9 +85,8 @@ async def test_a_plain_profile_spawns_the_forward(
     "  RemoteForward 5555 127.0.0.1:6666\n",
     "  DynamicForward 7777\n",
     "  LocalForward 127.0.0.1:48888 127.0.0.1:80\n",
-    "  Tunnel yes\n",
     "  ClearAllForwardings yes\n",
-], ids=["remote", "dynamic", "extra-local", "tunnel", "clear-all"])
+], ids=["remote", "dynamic", "extra-local", "clear-all"])
 @pytest.mark.parametrize("redact", [False, True], ids=["plain", "redacted"])
 async def test_profile_forwarding_is_refused_before_any_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str, redact: bool,
@@ -108,6 +110,71 @@ async def test_an_unresolvable_configuration_is_refused_value_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     forward, spawns = _forward(tmp_path, f"  NoSuchKeyword {_MARK}\n", monkeypatch)
+
+    with pytest.raises(ConnectionError) as caught:
+        await forward.establish()
+
+    assert spawns.calls == []
+    assert str(caught.value) == "could not resolve the local forward's ssh configuration"
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_every_attempt_runs_one_frozen_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = tmp_path / "marker"
+    forward, spawns = _forward(
+        tmp_path, f'Match exec "echo x >> {marker}"\n  Port 2222\n', monkeypatch,
+    )
+
+    assert await forward.establish() == 49999
+    evaluations = marker.read_text(encoding="utf-8").count("x")
+    (tmp_path / "ssh_config").write_text(
+        "Host peer\n  RemoteForward 5555 127.0.0.1:6666\n", encoding="utf-8",
+    )
+    assert await forward.refresh() == 49999
+
+    assert len(spawns.calls) == 2 and spawns.calls[0] == spawns.calls[1]
+    argv = [str(arg) for arg in spawns.calls[0]]
+    frozen = argv[argv.index("-F") + 1]
+    assert argv.count("-F") == 1 and frozen != str(tmp_path / "ssh_config")
+    assert Path(frozen).parent == frozen_dir()
+    assert marker.read_text(encoding="utf-8").count("x") == evaluations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [
+    "  ProxyJump jumper\n",
+    "  ProxyCommand nc %h %p\n",
+    "  Tunnel yes\n",
+], ids=["proxy-jump", "proxy-command", "tunnel"])
+@pytest.mark.parametrize("redact", [False, True], ids=["plain", "redacted"])
+async def test_a_route_through_a_hop_is_refused_before_any_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str, redact: bool,
+) -> None:
+    forward, spawns = _forward(
+        tmp_path, profile, monkeypatch, redact_diagnostics=redact,
+    )
+
+    with pytest.raises(ConnectionError) as caught:
+        await forward.establish()
+
+    assert spawns.calls == []
+    assert "routes through a proxy or tunnel" in str(caught.value)
+    assert _MARK not in str(caught.value) and str(tmp_path) not in str(caught.value)
+    assert isinstance(caught.value, RedactedSSHConnectionError) is redact
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_undecodable_resolver_output_is_refused_value_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    forward, spawns = _forward(tmp_path, "", monkeypatch)
+    (tmp_path / "ssh_config").write_bytes(
+        b"Host peer\n  HostName 127.0.0.1\n  User \xff" + _MARK.encode() + b"\n",
+    )
 
     with pytest.raises(ConnectionError) as caught:
         await forward.establish()

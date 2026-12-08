@@ -376,13 +376,16 @@ class ContainerTransport:
         *,
         timeout: float = 60.0,
         input_bytes: bytes | None = None,
+        raw_stdout: bool = False,
     ) -> tuple[int, str, str]:
         await self._ensure()
+        extra: dict[str, Any] = {"raw_stdout": True} if raw_stdout else {}
         result = await self._manager.exec_command(
             f"container:{self._name}",
             command,
             timeout=timeout,
             input_bytes=input_bytes,
+            **extra,
         )
         return result.exit_code, result.stdout, result.stderr
 

@@ -7,6 +7,7 @@ Not part of the Host bundle; nothing here runs on the far side.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from typing import Any
@@ -42,6 +43,7 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
         SshEndpointError,
         checked_remote_path,
         forced_options,
+        frozen_route,
     )
     from .ssh_endpoint import checked_mesh_endpoint, is_mesh_ssh
 
@@ -83,6 +85,17 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
                 "(malformed mesh endpoint)", rec.session_id,
             )
             return False
+        # Every ssh process of the stop (master, command, exit) runs one
+        # vetted view of the profile: none evaluates it again, and a proxy
+        # route is refused before any connection.
+        try:
+            cfg = await asyncio.to_thread(frozen_route, cfg)
+        except SshDestinationError:
+            log.warning(
+                "Remote Session Host stop is unconfirmed for session %s "
+                "(the mesh SSH route cannot be frozen)", rec.session_id,
+            )
+            return False
     host = cfg.host_alias
     mgr = None
     confirmed_dead = False
@@ -103,7 +116,8 @@ async def reap_far_side_host(rec: Any, endpoint: dict[str, Any]) -> bool:
         # logs, ssh launches and errors (ssh-manager's redaction policy).
         mgr = ConnectionManager(redact_diagnostics=mesh)
         await mgr.ensure_connected(host, _StaticSource(cfg), [])
-        result = await mgr.exec_command(host, command, timeout=20.0)
+        # The verdict must be the final line exactly as printed.
+        result = await mgr.exec_command(host, command, timeout=20.0, raw_stdout=True)
         verdict = parse_stop_verdict(result.exit_code, result.stdout)
         confirmed_dead = verdict.gone
         if confirmed_dead:

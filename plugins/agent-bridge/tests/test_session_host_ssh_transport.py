@@ -77,6 +77,9 @@ from agent_bridge.session_host.ssh_endpoint import validate_mesh_endpoint
 from agent_bridge.session_host.ssh_spawner import MeshReadyTimeout, build_ssh_spawner
 from agent_bridge.spawn_target import SpawnTarget
 
+#: The ``-F`` file conftest's freeze stub names for a frozen route.
+FROZEN_PROFILE_STUB = "frozen-ssh-profile.conf"
+
 RELAY = "git-credential-relay"
 MACHINE_ID = "0123456789abcdef0123456789abcdef"
 #: What only the copy command contains: the helper's ``install`` mode word,
@@ -148,6 +151,7 @@ class _ScriptedManager:
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None, redact_diagnostics: bool = False,
+        raw_stdout: bool = False,
     ) -> SimpleNamespace:
         self.policies.append(redact_diagnostics)
         guard, command = _split_guard(command)
@@ -187,6 +191,7 @@ class _LocalShellManager:
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None, redact_diagnostics: bool = False,
+        raw_stdout: bool = False,
     ) -> SimpleNamespace:
         _guard, command = _split_guard(command)
         if HOME_END_MARKER in command:
@@ -244,7 +249,7 @@ def _ssh_target(**overrides: Any) -> SpawnTarget:
 @pytest.mark.asyncio
 async def test_transport_uses_private_master_and_login_free_commands() -> None:
     manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    transport = _transport(manager, reverse_forwards=["4100:127.0.0.1:4100"])
+    transport = _transport(manager)
 
     assert await transport.home_dir() == "/home/u"
     assert await transport.home_dir() == "/home/u"
@@ -269,7 +274,7 @@ async def test_transport_uses_private_master_and_login_free_commands() -> None:
         len(manager.commands) - 1
     )
     assert transport.boundary == "ssh"
-    assert transport.reverse_forwards() == ["4100:127.0.0.1:4100"]
+    assert transport.reverse_forwards() == []
 
 
 @pytest.mark.asyncio
@@ -682,8 +687,7 @@ def test_relay_spec_port(spec: object, expected: int | None) -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [{"host_alias": ""}, {"host_alias": "-oProxyCommand=x"}, {"host_alias": "mesh a"},
-     {"host_alias": "u@mesh-a"}, {"reverse_forwards": ["4100:0.0.0.0:4100"]},
-     {"reverse_forwards": ["4100"]}],
+     {"host_alias": "u@mesh-a"}],
 )
 def test_transport_rejects_malformed_connection_arguments(kwargs: dict[str, Any]) -> None:
     values: dict[str, Any] = {"host_alias": "mesh-a", **kwargs}
@@ -693,10 +697,20 @@ def test_transport_rejects_malformed_connection_arguments(kwargs: dict[str, Any]
         MeshSshTransport(alias, manager=_manager(_ScriptedManager()), **values)
 
 
+def test_a_transport_takes_no_credential_relays() -> None:
+    # A relay's reverse forward would ride a connection nothing holds to the
+    # verified machine, so a mesh transport has no way to carry one.
+    with pytest.raises(TypeError):
+        MeshSshTransport(  # type: ignore[call-arg]
+            "mesh-a", manager=_manager(_ScriptedManager()),
+            reverse_forwards=["4100:127.0.0.1:4100"],
+        )
+
+
 @pytest.mark.asyncio
 async def test_launch_endpoint_records_destination_and_remote_dir() -> None:
     manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    transport = _transport(manager, reverse_forwards=["4100:127.0.0.1:4100"])
+    transport = _transport(manager)
 
     transport.remote_dir = ssh_remote_dir(await transport.home_dir())
 
@@ -721,7 +735,7 @@ def _endpoint(
     config = pinned_config(SSHConfig(host_alias="mesh-a"), destination)
     remote_dir = f"/home/u/{REMOTE_DIR_SUFFIX}"
     return endpoint_from_ssh_config(
-        config, 4242, 5555, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"],
+        config, 4242, 5555, kind="ssh", reverse_forwards=[],
         extra={"mesh_host": "mesh-a", "remote_dir": remote_dir, "ssh_destination": destination},
     )
 
@@ -739,7 +753,7 @@ def test_endpoint_round_trip_rebuilds_transport_and_forward() -> None:
     forward = forward_from_endpoint(endpoint)
 
     assert rebuilt.host_alias == "mesh-a"
-    assert rebuilt.reverse_forwards() == ["4100:127.0.0.1:4100"]
+    assert rebuilt.reverse_forwards() == []
     assert rebuilt.remote_dir == f"/home/u/{REMOTE_DIR_SUFFIX}"
     assert forward._config.host_alias == "mesh-a"
     assert (forward._remote_port, forward.local_port) == (4242, 5555)
@@ -777,9 +791,10 @@ async def test_a_supported_profile_round_trips_through_the_endpoint() -> None:
         assert (config.hostname, config.identity_file, config.proxy_command) == (
             None, None, None,
         )
-    # The master differs only by clearing forwardings.
+    # The master differs only by clearing forwardings and running the
+    # route's frozen profile.
     assert (master.host_alias, master.user, master.port, master.config_file) == (
-        "mesh-a", None, None, None,
+        "mesh-a", None, None, FROZEN_PROFILE_STUB,
     )
     assert master.extra_options == {**exported.extra_options, **NO_FORWARDING_OPTIONS}
     assert ssh_connection_key(rebuilt.ssh_config()) == ssh_connection_key(exported)
@@ -1001,9 +1016,12 @@ _DROP = object()
         ("ssh_destination.port", "0022", "ssh_destination"),
         ("ssh_destination", ["machine-b.example", "22"], "ssh_destination"),
         ("reverse_forwards", "4100:127.0.0.1:4100", "reverse_forwards"),
-        ("reverse_forwards", [4100], "reverse_forwards"),
-        ("reverse_forwards", ["4100:0.0.0.0:4100"], "reverse_forwards"),
         ("reverse_forwards", {"a": 1}, "reverse_forwards"),
+        # A mesh launch never records a relay, so even a well-formed one is
+        # refused rather than rebuilt.
+        ("reverse_forwards", ["4100:127.0.0.1:4100"], "credential relays"),
+        ("reverse_forwards", [4100], "credential relays"),
+        ("reverse_forwards", ["4100:0.0.0.0:4100"], "credential relays"),
         ("remote_dir", 7, "remote_dir"), ("remote_dir", ["/home/u"], "remote_dir"),
         ("remote_dir", False, "remote_dir"), ("remote_dir", "/home/u/../v", "remote_dir"),
         ("kind", "codespace", "endpoint"), ("kind", _DROP, "endpoint"),
@@ -1033,7 +1051,7 @@ def test_a_non_object_endpoint_is_inconclusive(endpoint: Any) -> None:
     ("path", "value"),
     [("ssh.port", 22), ("ssh.port", "22"), ("ssh.port", None), ("ssh.user", "u"),
      ("ssh.user", None), ("ssh.user", _DROP), ("ssh.extra_options.User", _DROP),
-     ("reverse_forwards", None)],
+     ("reverse_forwards", None), ("reverse_forwards", _DROP)],
 )
 @pytest.mark.asyncio
 async def test_well_formed_endpoint_fields_are_accepted(path: str, value: Any) -> None:
@@ -1159,6 +1177,7 @@ class _FailingManager(_ScriptedManager):
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None, redact_diagnostics: bool = False,
+        raw_stdout: bool = False,
     ) -> SimpleNamespace:
         self.exec_timeouts.append(timeout)
         if self.stall == "exec":
@@ -1489,7 +1508,7 @@ async def test_only_the_control_master_clears_profile_forwardings(rebuilt: bool)
     if rebuilt:
         transport = _rebuilt(manager)
     else:
-        transport = _transport(manager, reverse_forwards=["4100:127.0.0.1:4100"])
+        transport = _transport(manager)
         transport.remote_dir = ssh_remote_dir(await transport.home_dir())
     await transport.run("true")
 
@@ -1498,18 +1517,15 @@ async def test_only_the_control_master_clears_profile_forwardings(rebuilt: bool)
     assert {id(source) for source in manager.sources} == {id(manager.sources[0])}
     master = manager.sources[0].get_ssh_config()
     assert _ssh_options(ConnectionManager()._base_ssh_args(master))["clearallforwardings"] == "yes"
-    # The exported config, the endpoint and the forward/relay supervisor built
-    # from it keep their -L/-R forwards: ClearAllForwardings would drop them.
+    # The exported config, the endpoint and the forward built from it keep
+    # their -L forward: ClearAllForwardings would drop it.
     exported = transport.ssh_config()
     endpoint = endpoint_from_ssh_config(
         exported, 4242, 5555, kind="ssh",
         reverse_forwards=transport.reverse_forwards(), extra=transport.endpoint_extra(),
     )
-    supervisor = build_forward_ssh_args(
-        ssh_config_from_endpoint(endpoint), 5555, 4242,
-        reverse_forwards=transport.reverse_forwards(),
-    )
-    assert "-L" in supervisor and "-R" in supervisor
+    supervisor = build_forward_ssh_args(ssh_config_from_endpoint(endpoint), 5555, 4242)
+    assert "-L" in supervisor and "-R" not in supervisor
     for argv in (ConnectionManager()._base_ssh_args(exported), supervisor):
         assert "clearallforwardings" not in _ssh_options(argv)
     assert all(key not in json.dumps(endpoint) for key in NO_FORWARDING_OPTIONS)
@@ -1539,6 +1555,7 @@ class _LostConnectionManager(_ScriptedManager):
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None, redact_diagnostics: bool = False,
+        raw_stdout: bool = False,
     ) -> SimpleNamespace:
         self.commands.append((name, command, input_bytes))
         return SimpleNamespace(
@@ -1608,6 +1625,7 @@ class _SlowCleanupManager(_ScriptedManager):
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None, redact_diagnostics: bool = False,
+        raw_stdout: bool = False,
     ) -> SimpleNamespace:
         home_read = HOME_END_MARKER in command and _split_guard(command)[0] is None
         if home_read and self.answer_home:
@@ -1979,6 +1997,7 @@ class _ShortReadManager(_LocalShellManager):
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None, redact_diagnostics: bool = False,
+        raw_stdout: bool = False,
     ) -> SimpleNamespace:
         if input_bytes is not None:
             if self.damage == "truncated":
@@ -2517,8 +2536,12 @@ async def test_a_far_side_without_python3_creates_installs_and_trusts_nothing(
 async def test_a_malformed_bundle_check_reply_is_never_a_match(reply: str) -> None:
     transport = _transport(_ScriptedManager({"__AGENT_BRIDGE_FILE_": (0, reply)}))
 
-    with pytest.raises(SshRemoteError, match="malformed") as caught:
-        await transport.verify_file(__file__, "/home/u/b.pyz")
+    # Detached even when the caller is handling an exception of its own.
+    try:
+        raise RuntimeError(_SECRET_FAILURE)
+    except RuntimeError:
+        with pytest.raises(SshRemoteError, match="malformed") as caught:
+            await transport.verify_file(__file__, "/home/u/b.pyz")
     _assert_value_free(caught.value)
 
 
@@ -2545,8 +2568,11 @@ async def test_a_failed_copy_names_the_cause_without_values(rc: int, match: str)
         {_INSTALL: (rc, _SECRET_STDOUT)}, stderr={_INSTALL: _SECRET_STDERR},
     )
 
-    with pytest.raises(SshRemoteError, match=match) as caught:
-        await _transport(manager).push_file(__file__, "/home/u/b.pyz")
+    try:
+        raise RuntimeError(_SECRET_FAILURE)
+    except RuntimeError:
+        with pytest.raises(SshRemoteError, match=match) as caught:
+            await _transport(manager).push_file(__file__, "/home/u/b.pyz")
     _assert_value_free(caught.value)
     # The home/machine-id read, then exactly one copy attempt (never replayed).
     assert HOME_END_MARKER in manager.commands[0][1]
@@ -2650,6 +2676,7 @@ class _TwoMachineManager(_ScriptedManager):
     async def exec_command(
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None, redact_diagnostics: bool = False,
+        raw_stdout: bool = False,
     ) -> SimpleNamespace:
         machine_id, home = _REACHES.get()
         if HOME_END_MARKER in command and _split_guard(command)[0] is None:

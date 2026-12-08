@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,6 +23,10 @@ from agent_bridge.events import EventLog
 from agent_bridge.models import ServiceConfig
 from agent_bridge.session_manager import SessionManager
 from agent_bridge.transport import SpawnTarget
+
+
+#: The ``-F`` file a frozen far-side SSH route names under the test stub.
+FROZEN_PROFILE_STUB = "frozen-ssh-profile.conf"
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -62,6 +67,17 @@ def _isolate_runtime_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     runtime = tmp_path / "agent-bridge-runtime"
     runtime.mkdir(exist_ok=True)
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(runtime))
+    # Far-side SSH routes are frozen by a real ``ssh -G`` (ssh-manager's
+    # freeze_ssh_config). Unit tests use fictional profiles, so the freeze
+    # returns the config pointed at a stub file; tests of the freeze itself
+    # patch it again. Any real frozen copy lands in a per-test directory.
+    from agent_bridge.session_host import ssh_destination
+
+    monkeypatch.setattr(
+        ssh_destination, "freeze_ssh_config",
+        lambda config, **_: replace(config, config_file=FROZEN_PROFILE_STUB),
+    )
+    monkeypatch.setenv("SSH_MANAGER_FROZEN_DIR", str(tmp_path / "ssh-frozen"))
 
 
 @pytest.fixture

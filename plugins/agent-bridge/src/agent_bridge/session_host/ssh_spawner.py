@@ -209,7 +209,7 @@ def _ready_state(out: object, session_id: str, nonce: str) -> dict[str, Any] | N
 
 def _directory_reply(rc: int, out: object) -> str | None:
     """``"safe"``/``"unsafe"`` for a private-directory script's reply, else None."""
-    # ssh-manager drops the reply's trailing newline; nothing else is trimmed.
+    # The reply is read raw: one trailing newline aside, it must be exact.
     reply = out[:-1] if isinstance(out, str) and out.endswith("\n") else out
     if rc != 0:
         return None
@@ -327,7 +327,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
             f"mesh SSH Session Host recovery is not available for {session_id}"
         ))
 
-    async def _admit_launch(self, session_id: str, nonce: str) -> None:
+    async def _admit_launch(self, session_id: str, nonce: str) -> bool:
         # Runs just before the detached launch is sent: nothing runs yet, so a
         # refusal here leaves nothing to clean up on the far side. The
         # authority file's directory is created private first (the launch
@@ -341,7 +341,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
             authority = await self._authority_path(session_id)
             rc, out, _err = await self.transport.run(
                 sh_command(private_directory_script(authority)),
-                timeout=_STATE_READ_TIMEOUT,
+                timeout=_STATE_READ_TIMEOUT, raw_stdout=True,
             )
             if _directory_reply(rc, out) != "safe":
                 raise PermissionError
@@ -352,7 +352,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
                 f"could not {stage} for {session_id}; refusing to submit it"
             )
         else:
-            return
+            return True
         await _raise_detached(pending)
 
     async def _refusal(self, session_id: str) -> str | None:
@@ -373,7 +373,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
             # the way to it): such a swap could hide an earlier launch.
             rc, out, _err = await self.transport.run(
                 sh_command(private_directory_check(authority)),
-                timeout=_STATE_READ_TIMEOUT,
+                timeout=_STATE_READ_TIMEOUT, raw_stdout=True,
             )
             directory = _directory_reply(rc, out)
             if directory is None:
@@ -394,7 +394,7 @@ class MeshSshSpawner(CodeSpaceSpawner):
                     "relaunching over it is not supported"
                 )
             rc, out, _err = await self.transport.run(
-                procfs_view_command(), timeout=_STATE_READ_TIMEOUT,
+                procfs_view_command(), timeout=_STATE_READ_TIMEOUT, raw_stdout=True,
             )
             view = parse_procfs_view(rc, out)
             if view != "full":

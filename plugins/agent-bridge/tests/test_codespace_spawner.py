@@ -125,7 +125,7 @@ class _FakeTransport:
     async def path_exists(self, remote_path: Any) -> bool:
         return self.exists
 
-    async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+    async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
         self.runs.append(command)
         if STOP_MARKER in command:
             self.stops.append(_stop_arguments(command))
@@ -746,7 +746,7 @@ async def test_post_launch_failure_requires_confirmed_remote_cleanup(
     _patch_common(monkeypatch)
 
     class PollFailureTransport(_FakeTransport):
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
             if command.startswith("cat "):
                 raise ConnectionError("transport dropped after launch")
             if STOP_MARKER in command and not cleanup_confirmed:
@@ -917,7 +917,7 @@ async def test_poll_state_ignores_stale_replacement_record() -> None:
             super().__init__({})
             self.polls = 0
 
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
             if command.startswith("cat "):
                 self.polls += 1
                 nonce = "old" if self.polls == 1 else "new"
@@ -972,7 +972,7 @@ async def test_remote_authority_read_failure_is_inconclusive(monkeypatch: pytest
     _patch_common(monkeypatch)
 
     class FailedReadTransport(_FakeTransport):
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
             if command.startswith("if test -f "):
                 return (255, "", "ssh transport failed")
             return await super().run(command, timeout=timeout)
@@ -1058,7 +1058,7 @@ async def test_remote_preflight_executes_relocated_current_core(monkeypatch: pyt
             archive.unlink()
             await super().push_file(local_path, remote_path)
 
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
             if command.startswith("python3 -I -S "):
                 assert staged.name in command and "--support-json" in command
                 assert not archive.exists()
@@ -1316,7 +1316,7 @@ async def test_codespace_spawner_launch_failure_raises(monkeypatch: pytest.Monke
     _patch_common(monkeypatch)
 
     class _FailTransport(_FakeTransport):
-        async def run(self, command: Any, *, timeout: Any = 60.0) -> Any:
+        async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
             self.runs.append(command)
             if command.startswith("python3 -I -S "):
                 return (0, json.dumps(_HOST_SUPPORT), "")
@@ -1329,6 +1329,35 @@ async def test_codespace_spawner_launch_failure_raises(monkeypatch: pytest.Monke
         await sp.CodeSpaceSpawner(t, ready_timeout=2).spawn(
             ["copilot"], session_id="s",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [False, True])
+async def test_a_failed_send_stops_the_far_side_only_for_a_durable_launch(
+    monkeypatch: pytest.MonkeyPatch, durable: bool,
+) -> None:
+    """SSH failing to send the launch asks the far side to stop only when the
+    launch was durably admitted; a CodeSpace or container target is not held
+    cleanup-pending by a launch that may never have left the bridge."""
+    _patch_common(monkeypatch)
+
+    class _SendFails(_FakeTransport):
+        async def run(self, command: Any, *, timeout: Any = 60.0, raw_stdout: bool = False) -> Any:
+            if "setsid nohup" in command:
+                self.runs.append(command)
+                raise ConnectionError("ssh: connect to host failed")
+            return await super().run(command, timeout=timeout, raw_stdout=raw_stdout)
+
+    class _Durable(sp.CodeSpaceSpawner):
+        async def _admit_launch(self, session_id: str, nonce: str) -> bool:
+            return True
+
+    t = _SendFails({"pid": 1, "child_pid": 2, "port": 1})
+    spawner = (_Durable if durable else sp.CodeSpaceSpawner)(t, ready_timeout=2)
+    with pytest.raises(ConnectionError, match="connect to host failed"):
+        await spawner.spawn(["copilot"], session_id="s")
+    assert any("setsid nohup" in command for command in t.runs)
+    assert len(t.stops) == int(durable)
 
 
 # -- endpoint descriptor codec (reattach without a live Spawner) ----------

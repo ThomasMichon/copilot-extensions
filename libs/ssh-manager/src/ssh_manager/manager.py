@@ -506,6 +506,7 @@ class ConnectionManager:
         *,
         on_output: Callable[[str, bytes], None] | None = None,
         redact_diagnostics: Policy = False,
+        raw_stdout: bool = False,
     ) -> CommandResult:
         """Run a command over the multiplexed (or direct) SSH connection.
 
@@ -515,7 +516,8 @@ class ConnectionManager:
         Returns a CommandResult with stdout, stderr, exit code, and
         timeout status. Does not raise on nonzero exit -- call
         result.check() if you want exceptions. ``redact_diagnostics``: see the
-        class docstring; the result itself is returned as-is.
+        class docstring; the result itself is returned as-is. ``raw_stdout``
+        keeps stdout's trailing whitespace (it is stripped by default).
         """
         redact = redact_diagnostics
         if host not in self._connections:
@@ -576,8 +578,9 @@ class ConnectionManager:
                 if proc in info.child_processes and proc.returncode is not None:
                     info.child_processes.remove(proc)
 
+            stdout = stdout_bytes.decode(errors="replace")
             result = CommandResult(
-                stdout=stdout_bytes.decode(errors="replace").rstrip(),
+                stdout=stdout if raw_stdout else stdout.rstrip(),
                 stderr=stderr_bytes.decode(errors="replace").rstrip(),
                 exit_code=proc.returncode if proc.returncode is not None else -1,
                 timed_out=timed_out,

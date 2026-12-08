@@ -84,14 +84,15 @@ class CodeSpaceTransport:
 
     async def run(
         self, command: str, *, timeout: float = 60.0, input_bytes: bytes | None = None,
+        raw_stdout: bool = False,
     ) -> tuple[int, str, str]:
         await self._ensure()
+        extra: dict[str, Any] = {}
         if input_bytes is not None:
-            res = await self._manager.exec_command(
-                self._name, command, timeout=timeout, input_bytes=input_bytes,
-            )
-        else:
-            res = await self._manager.exec_command(self._name, command, timeout=timeout)
+            extra["input_bytes"] = input_bytes
+        if raw_stdout:
+            extra["raw_stdout"] = True
+        res = await self._manager.exec_command(self._name, command, timeout=timeout, **extra)
         return (res.exit_code, res.stdout, res.stderr)
 
     async def close(self) -> None:

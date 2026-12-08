@@ -106,7 +106,11 @@ Children without a confirmed exit remain registered to their connection.
   own (for example during `asyncio.run()` shutdown) shows no value. Stdio
   channels and carriers are outside the policy.
 - **Exact local forwards** -- `LocalForward(exact_forwards=True)` (default
-  off) opens only the forward it was asked for. Before each attempt it
+  off) opens only the forward it was asked for. It first freezes its config
+  once (`freeze_ssh_config`, below) and runs every attempt from that private
+  `-F` copy, so a `Match exec`, an `Include` or a profile edit is not
+  evaluated again when ssh starts, and it refuses a route through a
+  `ProxyJump`, `ProxyCommand` or tunnel device. Before each attempt it
   resolves its own ssh command's effective configuration with `ssh -G`
   (bounded at 15 s) and refuses to start ssh unless that configuration has
   exactly the one requested `LocalForward` and no `RemoteForward`,
@@ -136,6 +140,9 @@ await manager.disconnect("my-server")
 running, before its final `CommandResult`. Captured output and stdin behavior
 are preserved. The existing command owner retains timeout/cancellation cleanup;
 the callback does not create another transport, retry policy or process owner.
+`exec_command(..., raw_stdout=True)` (default off) returns stdout exactly as
+the command wrote it; by default trailing whitespace is stripped. Use it when
+a reply must be the command's final line and nothing may follow it.
 
 `direct_stdio_command(host, remote_cmd, port_forwards=(), cwd=None)` returns the argv and
 environment for a stdio SSH client that another owner spawns and keeps. (A
@@ -260,7 +267,21 @@ accepted forward, or `None` for any other form, including a bare spec.
 returns the `ssh -G` key/value pairs for an exact command line. It raises
 `SSHProfileResolutionError` for a command line that already requests `-G`,
 read as OpenSSH reads it: options count after the destination too, up to the
-first remote-command word, unless `--` precedes the destination.
+first remote-command word, unless `--` precedes the destination. Output that
+is not valid UTF-8 is an `SSHProfileResolutionError` that names no value.
+
+`ssh_manager.freeze_ssh_config(config, timeout=...)` resolves a config's
+command line once with `ssh -G` and returns the config with a private `-F`
+copy of that view (a `0600` file named by its digest in a `0700` directory,
+`~/.ssh-manager/frozen` unless `SSH_MANAGER_FROZEN_DIR` is set). With `-F`,
+OpenSSH reads neither `~/.ssh/config` nor the system configuration, so every
+process started from the returned config runs the vetted view; command-line
+`-o` options still win. It raises `UnsupportedSSHRouteError` for a
+`ProxyJump`, `ProxyCommand` or tunnel device (a hop's own client would read
+the profile again), `SSHProfileForwardingError` when the view opens any
+forward, and `SSHProfileResolutionError` when it cannot be resolved, stored
+privately or resolved back to the same view. Both subclass
+`SSHProfileResolutionError`.
 
 `SSHProfileSource` raises the public `SSHProfileResolutionError` when OpenSSH
 is absent, rejects the selected profile, or returns no effective configuration.

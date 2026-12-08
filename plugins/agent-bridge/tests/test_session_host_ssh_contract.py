@@ -248,7 +248,7 @@ class _FakeTransport:
         self.commands: list[str] = []
         self.remote_dir = REMOTE_DIR
 
-    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         self.commands.append(command)
         if DIRECTORY_SAFE in command:
             if isinstance(self.directory, tuple):
@@ -507,7 +507,7 @@ class _MeshFarSide:
     async def path_exists(self, remote_path: str) -> bool:
         raise AssertionError("a mesh bundle is verified, never trusted by name")
 
-    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         self.commands.append(command)
         if DIRECTORY_SAFE in command:
             return self.directory_create if _CREATE in command else self.directory_check
@@ -766,7 +766,7 @@ async def test_a_failed_receipt_read_is_never_parsed(rc: int) -> None:
     reads: list[str] = []
     scripted = far.run
 
-    async def run(command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         reply = await scripted(command, timeout=timeout)
         if command.startswith("cat "):
             reads.append(command)
@@ -925,7 +925,7 @@ async def test_a_failure_after_suspending_stays_detached_inside_a_callers_handle
         far = _MeshFarSide(state=_READY)
         scripted = far.run
 
-        async def run(command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+        async def run(command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
             if "--support-json" in command:
                 await _fail_after_suspending()
             return await scripted(command, timeout=timeout)
@@ -1056,7 +1056,7 @@ async def test_mesh_launch_starts_nothing_over_an_authority_that_appeared(
 
 
 def _probe_reply(output: str) -> Callable[..., Any]:
-    async def run(command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         if DIRECTORY_SAFE in command:
             return 0, DIRECTORY_SAFE, ""
         return 0, output, ""

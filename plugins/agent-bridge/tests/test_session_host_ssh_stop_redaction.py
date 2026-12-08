@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,10 +31,20 @@ import ssh_manager.proxy as proxy_mod
 from ssh_manager import ConnectionManager, SSHConfig
 from ssh_manager.platform import MultiplexMode, PlatformInfo
 
+from agent_bridge.session_host import ssh_destination
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config
 from agent_bridge.session_host.remote_stop import STOP_MARKER
-from agent_bridge.session_host.ssh_destination import SshTransportError, pinned_config
-from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX, MeshSshTransport
+from agent_bridge.session_host.ssh_destination import (
+    SshDestinationError,
+    SshTransportError,
+    pinned_config,
+)
+from agent_bridge.session_host.ssh_remote_scripts import HOME_END_MARKER, VERIFY_MATCH
+from agent_bridge.session_host.ssh_transport import (
+    REMOTE_DIR_SUFFIX,
+    MeshSshTransport,
+    SshRemoteError,
+)
 
 SECRET = "sk-SECRETtoken0123456789"
 HOST = "secret-mesh-host.example"
@@ -43,13 +54,15 @@ DESTINATION = {
     "hostname": HOST, "port": "22", "user": USER,
     "machine_id": "0123456789abcdef0123456789abcdef",
 }
+#: The ``-F`` file conftest's freeze stub names for a frozen route.
+FROZEN_PROFILE_STUB = "frozen-ssh-profile.conf"
 GONE = STOP_MARKER + json.dumps({"state": "gone", "reason": "host exited", "authority": "kept"})
 
 
 def _record(*, legacy: bool = False) -> SimpleNamespace:
     config = pinned_config(SSHConfig(host_alias=ALIAS), DESTINATION)
     endpoint = json.loads(json.dumps(endpoint_from_ssh_config(
-        config, 4242, 0, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"], extra={
+        config, 4242, 0, kind="ssh", reverse_forwards=[], extra={
             "mesh_host": ALIAS, "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",
             "ssh_destination": dict(DESTINATION),
         },
@@ -92,6 +105,8 @@ class _Ssh:
         self.argv: list[tuple[str, ...]] = []
         self.fail: dict[str, BaseException] = {}
         self.stop = SimpleNamespace(rc=0, stdout=f"{SECRET} {HOST}\n{GONE}")
+        #: Replies to a transport's own commands, by command line.
+        self.respond: Callable[[str], tuple[int, str]] | None = None
 
     async def spawn(self, *args: str, **_kwargs: Any) -> tuple[_Proc, None]:
         self.argv.append(args)
@@ -105,6 +120,9 @@ class _Ssh:
             return _Proc(None, stderr=noise), None
         if role == "exit":
             return _Proc(0), None
+        if self.respond is not None:
+            rc, out = self.respond(" ".join(args))
+            return _Proc(rc, out), None
         return _Proc(self.stop.rc, self.stop.stdout, noise if self.stop.rc else ""), None
 
 
@@ -159,12 +177,18 @@ def _assert_value_free(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> str:
 
 
 def _assert_bare_alias(argv: list[tuple[str, ...]]) -> None:
-    """Every launch is ``ssh ... <alias>``: no user@, -l, -p or -F override."""
+    """Every launch is ``ssh ... <alias>``: no user@, -l or -p override.
+
+    Its one ``-F`` names the route's frozen profile (conftest's stub here),
+    never a caller-supplied config file.
+    """
     assert argv
     for args in argv:
         assert ALIAS in args
         assert not any(arg.endswith(f"@{ALIAS}") for arg in args)
-        assert not {"-l", "-p", "-F"} & set(args)
+        assert not {"-l", "-p"} & set(args)
+        assert args.count("-F") == 1
+        assert args[args.index("-F") + 1] == FROZEN_PROFILE_STUB
         assert f"User={USER}" in args and f"HostName={HOST}" in args
 
 
@@ -247,3 +271,108 @@ async def test_a_timed_out_ssh_launch_is_a_transport_timeout(
     assert sum("ControlMaster=yes" in args for args in ssh.argv) == 1
     _assert_bare_alias(ssh.argv)
     _assert_value_free(caplog, tmp_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tail", "confirmed"), [
+    ("\n", True), ("\n\n", False), ("\n\t\n", False),
+], ids=["one-newline", "blank-line", "whitespace-line"])
+async def test_a_stop_verdict_must_be_the_exact_final_line(
+    session_manager: Any, ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path,
+    tail: str, confirmed: bool,
+) -> None:
+    """4836253102: the stop reads the real manager's stdout untrimmed.
+
+    ssh-manager trims trailing whitespace by default, which would turn a
+    verdict followed by a blank line into a final line.
+    """
+    ssh.stop.stdout = GONE + tail
+    record = _record()
+
+    assert await session_manager._remote_reap_far_side(record, record.endpoint) is confirmed
+    _assert_value_free(caplog, tmp_path)
+
+
+def _transport_replies(verify_reply: str) -> Callable[[str], tuple[int, str]]:
+    def respond(command: str) -> tuple[int, str]:
+        if "__AGENT_BRIDGE_FILE_" in command:
+            return 0, verify_reply
+        if HOME_END_MARKER in command:
+            return 0, f"/home/u\n{DESTINATION['machine_id']}\n{HOME_END_MARKER}\n"
+        return 1, ""
+
+    return respond
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tail", "matches"), [
+    ("\n", True), ("\n\n", None), ("\n \n", None),
+], ids=["one-newline", "blank-line", "whitespace-line"])
+async def test_a_bundle_check_reply_must_be_exact_through_the_real_manager(
+    ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path,
+    tail: str, matches: bool | None,
+) -> None:
+    """4836253102 sibling: the bundle check's reply is read untrimmed too."""
+    ssh.respond = _transport_replies(VERIFY_MATCH + tail)
+    transport = MeshSshTransport(ALIAS, manager=ConnectionManager(), source=_Profile())
+    remote = f"/home/u/{REMOTE_DIR_SUFFIX}/bundle.pyz"
+
+    if matches is None:
+        with pytest.raises(SshRemoteError, match="reply is malformed"):
+            await transport.verify_file(__file__, remote)
+    else:
+        assert await transport.verify_file(__file__, remote) is matches
+    _assert_bare_alias(ssh.argv)
+    _assert_value_free(caplog, tmp_path)
+
+
+def _refuse_proxy_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ssh_manager import UnsupportedSSHRouteError
+
+    def refuse(_config: SSHConfig, **_kwargs: Any) -> SSHConfig:
+        raise UnsupportedSSHRouteError(f"ProxyJump jump-{SECRET} for {USER}@{HOST}")
+
+    monkeypatch.setattr(ssh_destination, "freeze_ssh_config", refuse)
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_routed_profile_is_refused_before_any_command_ssh(
+    ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4836253038: a profile whose route runs other ssh clients (ProxyJump or
+    ProxyCommand) is refused before the transport starts any ``ssh``; the
+    refusal is value-free and detached even inside a caller's handler (a
+    plain ``raise`` would attach the exception the caller is handling)."""
+    _refuse_proxy_route(monkeypatch)
+    transport = MeshSshTransport(ALIAS, manager=ConnectionManager(), source=_Profile())
+
+    try:
+        raise RuntimeError(f"caller failure naming {HOST}")
+    except RuntimeError:
+        with pytest.raises(SshDestinationError) as caught:
+            await transport.run("true", timeout=30)
+
+    assert str(caught.value) == (
+        "the mesh SSH profile routes through a proxy or tunnel, which far-side "
+        "Session Hosts do not support yet"
+    )
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert ssh.argv == []
+    _assert_value_free(caplog, tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_routed_profile_leaves_a_stop_unconfirmed_without_ssh(
+    session_manager: Any, ssh: _Ssh, caplog: pytest.LogCaptureFixture, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4836253038 sibling: the remote stop refuses the route the same way."""
+    _refuse_proxy_route(monkeypatch)
+    record = _record()
+
+    assert await session_manager._remote_reap_far_side(record, record.endpoint) is False
+    assert ssh.argv == []
+    rendered = _assert_value_free(caplog, tmp_path)
+    assert "(the mesh SSH route cannot be frozen)" in rendered

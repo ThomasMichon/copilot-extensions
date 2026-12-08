@@ -30,8 +30,10 @@ import math
 import socket
 import subprocess
 from collections.abc import Sequence
+from typing import NoReturn
 
 from .config_sources import SSHConfig, SSHProfileResolutionError, resolve_effective_config
+from .frozen_profile import SSHProfileForwardingError, UnsupportedSSHRouteError, freeze_ssh_config
 from .process import terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 from .redaction import RedactedSSHConnectionError, await_task, redacted_body, redacted_exit
@@ -252,9 +254,12 @@ class LocalForward:
     the only forwarding OpenSSH would set up (see
     :func:`forwards_only_one_local`): a ``RemoteForward``, ``DynamicForward``
     or extra ``LocalForward`` from the user's ssh configuration never rides
-    the process. It takes no ``reverse_forwards``. OpenSSH re-reads its
-    configuration when the process starts, so a change to it between the
-    check and the spawn is not covered.
+    the process. It takes no ``reverse_forwards``. The config is frozen once
+    first (:func:`~.frozen_profile.freeze_ssh_config`) and every attempt, its
+    check included, runs that private ``-F`` copy: OpenSSH evaluates nothing
+    again when the process starts (no ``Match exec``, ``Include`` or edited
+    profile), and a route through a ``ProxyJump``/``ProxyCommand`` hop, whose
+    own ``ssh`` client would read the profile again, is refused.
     """
 
     def __init__(
@@ -275,6 +280,8 @@ class LocalForward:
             raise ValueError("an exact local forward carries no reverse forwards")
         self._exact_forwards = bool(exact_forwards)
         self._config = config
+        #: The frozen config an exact forward runs, once frozen (see establish).
+        self._frozen: SSHConfig | None = None
         self._redact = bool(redact_diagnostics)
         self._remote_port = int(remote_port)
         self._remote_host = remote_host
@@ -298,12 +305,13 @@ class LocalForward:
         a race (``ExitOnForwardFailure`` makes that a fast, clean ssh exit).
         Raises :class:`ConnectionError` if the forward never comes up.
         """
+        config = await self._frozen_config() if self._exact_forwards else self._config
         attempts = 1 if self._fixed_local_port else 3
         last_err: str = ""
         for attempt in range(1, attempts + 1):
             port = self._fixed_local_port or pick_free_local_port()
             args = build_forward_ssh_args(
-                self._config, port, self._remote_port,
+                config, port, self._remote_port,
                 remote_host=self._remote_host,
                 reverse_forwards=self._reverse_forwards,
                 extra_options=self._extra_options,
@@ -311,11 +319,11 @@ class LocalForward:
             log.debug("Establishing local forward (attempt %d): %s",
                       attempt, "<redacted>" if self._redact else " ".join(args))
             if self._exact_forwards:
-                await self._require_exact_forwards(args)
+                await self._require_exact_forwards(args, config)
             proc = await create_ssh_subprocess(
                 *args,
-                config=self._config,
-                env=ssh_process_env(self._config),
+                config=config,
+                env=ssh_process_env(config),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -362,15 +370,49 @@ class LocalForward:
             f"{last_err or 'timeout'}"
         )
 
-    async def _require_exact_forwards(self, args: list[str]) -> None:
+    async def _frozen_config(self) -> SSHConfig:
+        """The exact forward's config, frozen once and reused by ``refresh``.
+
+        Refuses, value-free and outside any handler, a profile routed through
+        a proxy or tunnel device, one that adds forwarding, or one that cannot
+        be resolved or stored privately; nothing is cached on failure.
+        """
+        if self._frozen is not None:
+            return self._frozen
+        try:
+            self._frozen = await asyncio.to_thread(
+                freeze_ssh_config, self._config, timeout=EXACT_FORWARDS_RESOLVE_TIMEOUT,
+            )
+            return self._frozen
+        except UnsupportedSSHRouteError:
+            detail = (
+                "the ssh configuration routes through a proxy or tunnel, which an "
+                "exact local forward does not support"
+            )
+        except SSHProfileForwardingError:
+            detail = "the ssh configuration adds forwarding beyond the requested local forward"
+        except (SSHProfileResolutionError, OSError, ValueError, subprocess.SubprocessError):
+            detail = "could not resolve the local forward's ssh configuration"
+        # Raised outside the handler: ssh -G's stderr and OS errors can name
+        # the destination or local paths.
+        self._raise_refusal(detail)
+
+    def _raise_refusal(self, detail: str) -> NoReturn:
+        if self._redact:
+            raise RedactedSSHConnectionError(
+                "local forward establish", "ConnectionError", detail=detail,
+            )
+        raise ConnectionError(detail)
+
+    async def _require_exact_forwards(self, args: list[str], config: SSHConfig) -> None:
         """Refuse unless ``args`` would forward exactly the requested ``-L``."""
         try:
             resolved = await asyncio.to_thread(
                 resolve_effective_config, args,
-                env=ssh_process_env(self._config),
+                env=ssh_process_env(config),
                 timeout=EXACT_FORWARDS_RESOLVE_TIMEOUT,
             )
-        except (SSHProfileResolutionError, OSError, subprocess.SubprocessError):
+        except (SSHProfileResolutionError, OSError, ValueError, subprocess.SubprocessError):
             # Raised below, outside this handler: ssh -G's stderr can name the
             # destination and must not ride along as context.
             resolved = None
@@ -381,11 +423,7 @@ class LocalForward:
             if resolved is None
             else "the ssh configuration adds forwarding beyond the requested local forward"
         )
-        if self._redact:
-            raise RedactedSSHConnectionError(
-                "local forward establish", "ConnectionError", detail=detail,
-            )
-        raise ConnectionError(detail)
+        self._raise_refusal(detail)
 
     @redacted_exit("local forward refresh")
     async def refresh(self) -> int:

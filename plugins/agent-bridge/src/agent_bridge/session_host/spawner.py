@@ -216,9 +216,12 @@ class RemoteTransport(Protocol):
         ...
 
     async def run(
-        self, command: str, *, timeout: float = 60.0,
+        self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False,
     ) -> tuple[int, str, str]:
-        """Run a shell command on the far side; return ``(rc, stdout, stderr)``."""
+        """Run a shell command on the far side; return ``(rc, stdout, stderr)``.
+
+        ``raw_stdout`` keeps stdout's trailing whitespace (a stop verdict must
+        be the reply's exact final line)."""
         ...
 
     def ssh_config(self) -> Any:
@@ -262,18 +265,8 @@ def build_remote_launch(
     import posixpath
 
     state_dir = posixpath.dirname(state_remote)
-    dirs = sorted({
-        posixpath.dirname(p)
-        for p in (state_remote, log_remote)
-        if posixpath.dirname(p)
-    })
-    prep = ""
-    if dirs:
-        prep = (
-            "mkdir -p "
-            + " ".join(shlex.quote(d) for d in dirs)
-            + " || exit 1; "
-        )
+    dirs = sorted({d for d in map(posixpath.dirname, (state_remote, log_remote)) if d})
+    prep = f"mkdir -p {' '.join(map(shlex.quote, dirs))} || exit 1; " if dirs else ""
     if state_dir:
         state = shlex.quote(state_remote)
         prep += f"chmod 700 {shlex.quote(state_dir)} || exit 1; "
@@ -522,13 +515,16 @@ class CodeSpaceSpawner:
             policy_context=policy_context,
             replace_state=self.replace_launch_state, login_shell=self.launch_shell,
         )
-        await self._admit_launch(session_id, nonce)
+        durable = await self._admit_launch(session_id, nonce)
         try:
-            rc, out, err = await self._transport.run(
-                launch, timeout=self._launch_timeout,
-            )
+            rc, out, err = await self._transport.run(launch, timeout=self._launch_timeout)
         except BaseException as exc:
-            await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
+            # A failed send stops the far side only for a durably admitted
+            # launch: otherwise SSH failing before the command left would hold
+            # the target with nothing to inspect. A cancellation mid-send may
+            # have started the Host, so it is always stopped.
+            if durable or not isinstance(exc, Exception):
+                await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
             raise
         if rc == STATE_EXISTS_EXIT and not self.replace_launch_state:
             # Another launch's authority file is in place and nothing was
@@ -647,12 +643,14 @@ class CodeSpaceSpawner:
             _refresh=_refresh,
         )
 
-    async def _admit_launch(self, session_id: str, nonce: str) -> None:
+    async def _admit_launch(self, session_id: str, nonce: str) -> bool:
         """Called once, just before the detached launch command is sent.
 
         A subclass whose far side outlives the bridge records the submission
-        durably here (or raises to refuse it); nothing has been launched yet.
+        durably here (or raises to refuse it) and returns True: only such a
+        launch is stopped when sending it fails. Nothing has been launched yet.
         """
+        return False
 
     async def _require_remote_cleanup(
         self, state_remote: str, session_id: str, nonce: str, failure: BaseException,
@@ -692,7 +690,7 @@ class CodeSpaceSpawner:
                 state_remote, session_id, expected_nonce,
                 pids=pids, retire_authority=True,
             )
-            rc, out, _err = await self._transport.run(command, timeout=30.0)
+            rc, out, _err = await self._transport.run(command, timeout=30.0, raw_stdout=True)
         except Exception as exc:
             log.warning(
                 "Could not stop a partially launched remote Session Host for %s (%s)",
@@ -884,7 +882,9 @@ class CodeSpaceSpawner:
                     f"Remote Session Host authority for {session_id} cannot be "
                     "verified through its Host"
                 ) from exc
-            stop_rc, stop_out, _stop_err = await self._transport.run(stop, timeout=30.0)
+            stop_rc, stop_out, _stop_err = await self._transport.run(
+                stop, timeout=30.0, raw_stdout=True,
+            )
             verdict = parse_stop_verdict(stop_rc, stop_out)
             if not verdict.gone:
                 raise ConnectionError(

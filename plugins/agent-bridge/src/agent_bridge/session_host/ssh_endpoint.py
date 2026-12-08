@@ -25,7 +25,7 @@ from .ssh_destination import (
     recorded_destination,
 )
 from .ssh_probe import checked_remote_path
-from .ssh_transport import relay_spec_port
+from .ssh_transport import refuse_mesh_relays
 
 
 def _malformed_field(name: str) -> SshEndpointError:
@@ -76,12 +76,8 @@ def validate_mesh_endpoint(endpoint: object) -> dict[str, Any]:
     mesh_host = endpoint.get("mesh_host")
     if mesh_host is not None and not profile_alias(mesh_host):
         raise _malformed_field("mesh_host")
-    forwards = endpoint.get("reverse_forwards")
-    if forwards is not None and (
-        not isinstance(forwards, list)
-        or any(relay_spec_port(spec) is None for spec in forwards)
-    ):
-        raise _malformed_field("reverse_forwards")
+    # A mesh launch never records a credential relay (see refuse_mesh_relays).
+    refuse_mesh_relays(endpoint.get("reverse_forwards"))
     # Every mesh launch records its pinned destination; without it nothing
     # would hold a reattached forward or a stop to the original machine.
     destination = recorded_destination(endpoint.get("ssh_destination"))

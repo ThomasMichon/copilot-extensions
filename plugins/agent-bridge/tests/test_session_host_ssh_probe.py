@@ -84,7 +84,7 @@ class _FakeTransport:
         self.err = err
         self.commands: list[str] = []
 
-    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         self.commands.append(command)
         return self.rc, self.output, self.err
 
@@ -105,7 +105,7 @@ _ABSENT = {"status": "absent", "ticks": ""}
 
 async def _run_local_probe(path: str, pids: list[int]) -> AuthorityProbe:
     class _Local:
-        async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+        async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
             proc = await asyncio.create_subprocess_exec(
                 "sh", "-c", command,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -597,7 +597,7 @@ class _ThrowingTransport:
     def __init__(self, error: BaseException) -> None:
         self.error = error
 
-    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         raise self.error
 
 
@@ -607,7 +607,7 @@ class _StallingTransport:
     def __init__(self) -> None:
         self.timeouts: list[float] = []
 
-    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         self.timeouts.append(timeout)
         await asyncio.sleep(3600)
         raise AssertionError("unreachable")
@@ -617,7 +617,7 @@ class _ReplyTransport:
     def __init__(self, reply: Any) -> None:
         self.reply = reply
 
-    async def run(self, command: str, *, timeout: float = 60.0) -> Any:
+    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> Any:
         return self.reply
 
 
@@ -780,7 +780,7 @@ class _SlowCleanupTransport:
         await asyncio.sleep(0.5)
         self.reaped = True
 
-    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
