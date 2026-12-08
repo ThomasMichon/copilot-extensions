@@ -1,0 +1,9 @@
+{
+  "comment": "Add the Manager-owned worktree-manager footprint migrate command: a read-only --plan of the legacy to app-footprint state map, and journaled --apply/--rollback under one combined maintenance record that drain running writers by process scan, copy SQLite through the online backup API, keep new-side soak work on rollback and never touch the SSH carriers",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
