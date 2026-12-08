@@ -4090,6 +4090,14 @@ PowerShell supports Windows and Linux; Bash/Python prove Linux processes.
 Their fast prefix path requires the CLI's compact, first-key `sessionId`; other
 serializations evaluate normally. Internal strict and local-fallback entries
 never yield to the proof.
+Windows captures the exact native creation FILETIME with one asynchronous,
+windowless PowerShell query after the first successful callback; it never
+estimates process birth from wall time or accepts a tolerance. Until that
+bounded query completes, or if it fails, command hooks remain active. Withdrawal
+and exit cannot resurrect evidence when that pending query completes.
+Withdrawal checks the file's current writer before rewriting either flag;
+a replacement writer's proof is left untouched, and read failures remain
+retryable.
 
 This is process-lifetime fallback, not an atomic per-event ownership transfer.
 The first event may reach both paths before proof publication; there is no

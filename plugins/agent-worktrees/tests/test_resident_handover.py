@@ -10,9 +10,9 @@ import subprocess
 import sys
 from typing import Any
 
-import psutil  # type: ignore[import-untyped]
 import pytest
 from agent_procutil import no_window_kwargs
+from agent_procutil._daemon_instance_identity import birth_identity
 
 PLUGIN = Path(__file__).resolve().parents[1]
 SCRIPTS = PLUGIN / "scripts"
@@ -24,7 +24,7 @@ def _proof(**changes: object) -> str:
     if sys.platform.startswith("linux"):
         start = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(") ", 1)[1].split()[19]
     else:
-        start = str(round(psutil.Process().create_time() * 1000))
+        start = birth_identity(os.getpid()).removeprefix("windows:") if os.name == "nt" else "1"
     return json.dumps({
         "schema": "agent-worktrees.resident-handover", "version": 1,
         "sessionId": SESSION, "pid": os.getpid(), "start": start,
@@ -91,7 +91,8 @@ def test_command_wrapper_yields_only_until_the_proof_is_stale(
         [shell, "-NoProfile", "-NonInteractive", "-Command", entry["powershell"]]
     )
     for proof, yields in (
-        (_proof(), True), (_proof(start="1"), False), (_proof(sessionId="other"), False),
+        (_proof(), True), (_proof(start=str(int(json.loads(_proof())["start"]) + 1)), False),
+        (_proof(start="1"), False), (_proof(sessionId="other"), False),
         (_proof(**{kind: False}), False), ("{}", False), (None, False),
     ):
         if proof is None:
@@ -171,7 +172,7 @@ def test_resident_confirmation_withdrawal_and_cleanup(tmp_path: Path) -> None:
     assert node, "resident handover requires Node"
     script = r"""
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 const [root, home] = process.argv.slice(2);
@@ -211,12 +212,13 @@ await pre(input);
 assert.equal(existsSync(path), false, "unadmitted callback is not serving proof");
 admitted = true;
 assert.equal((await pre(input)).permissionDecision, "deny");
+await handover.confirm("pre", sessionId);
 assert.equal(existsSync(path), false, "a missing session directory is not created");
 mkdirSync(join(home, "session-state", sessionId), { recursive: true });
 await pre(input);
 assert.equal(read().pre, true, "failed publication is retried");
 assert.equal(read().post, false);
-assert.equal(read().start, startToken(), "writer binds the actual process birth");
+assert.equal(read().start, await startToken(), "writer binds the stable native process birth");
 await post(input);
 assert.equal(read().post, true);
 fail = true;
@@ -231,19 +233,96 @@ assert.equal(exits.length, 1, "one exit handler across retries");
 exits[0]();
 assert.equal(existsSync(path), false);
 await pre(input);
+await post(input);
 writeFileSync(path, JSON.stringify({ ...read(), pid: process.pid + 1 }));
-handover.close();
-assert.equal(existsSync(path), true, "cleanup never removes another writer's proof");
+const replacement = readFileSync(path, "utf8");
 handover.withdraw("pre");
-assert.equal(existsSync(path), true, "withdrawal never removes another writer's proof");
+assert.equal(readFileSync(path, "utf8"), replacement, "withdrawal never rewrites another writer's proof");
+handover.close();
+assert.equal(readFileSync(path, "utf8"), replacement, "cleanup never removes another writer's proof");
 createHandover({ environment, start: "" }).confirm("post", sessionId);
 assert.equal(read().pid, process.pid + 1, "unknown process birth cannot publish");
 assert.equal(startToken({ platform: "darwin" }), "");
+await pre(input);
+assert.equal(read().pre, true);
+assert.equal(read().post, false, "replacement discarded the old writer's other-kind flag");
+await post(input);
+renameSync(path, path + ".saved");
+mkdirSync(path);
+handover.withdraw("pre");
+rmdirSync(path);
+renameSync(path + ".saved", path);
+handover.withdraw("pre");
+assert.equal(read().pre, false, "an unreadable withdrawal is retried");
+assert.equal(read().post, true);
+handover.close();
 """
     env = _environment(tmp_path)
     result = subprocess.run([node, "--input-type=module", "-", str(EXTENSION), str(tmp_path)],
                             input=script, capture_output=True, text=True, env=env,
                             timeout=15, **no_window_kwargs())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_process_birth_resolution_does_not_delay_or_resurrect_callbacks(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    assert node, "resident handover requires Node"
+    script = r"""
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [root, home] = process.argv.slice(2);
+const { createHandover, startToken } = await import(pathToFileURL(join(root, "resident-handover.mjs")));
+const environment = { COPILOT_HOME: home };
+const sessionId = "fixture-session";
+const path = join(home, "session-state", sessionId, "agent-worktrees-resident.json");
+mkdirSync(join(home, "session-state", sessionId), { recursive: true });
+for (const action of ["withdraw", "close"]) {
+  let resolve;
+  let calls = 0;
+  const handover = createHandover({
+    environment, registerExit: () => {},
+    resolveStart: () => { calls++; return new Promise(done => { resolve = done; }); },
+  });
+  const pending = handover.confirm("pre", sessionId);
+  handover.confirm("post", sessionId);
+  assert.equal(calls, 1, "one process-birth query for concurrent callbacks");
+  assert.equal(existsSync(path), false, "unresolved identity keeps the command fallback");
+  if (action === "close") handover.close();
+  else handover.withdraw("pre");
+  resolve("123");
+  await pending;
+  if (action === "close") assert.equal(existsSync(path), false, "close cancels pending publication");
+  else {
+    // Nothing was published before withdrawal, so no current proof can be owned.
+    assert.equal(existsSync(path), false, "late identity never resurrects withdrawn evidence");
+    await handover.confirm("post", sessionId);
+    const proof = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(proof.pre, false);
+    assert.equal(proof.post, true);
+    handover.close();
+  }
+}
+for (const [error, stdout] of [[new Error("unavailable"), ""], [null, "invalid"], [null, "123"]]) {
+  let calls = 0;
+  assert.equal(await startToken({
+    platform: "win32", systemRoot: home,
+    execute: (file, args, options, done) => {
+      calls++;
+      assert.equal(options.windowsHide, true);
+      assert.equal(options.timeout, 1500);
+      done(error, stdout);
+    },
+  }), error || stdout === "invalid" ? "" : "123");
+  assert.equal(calls, 1);
+}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-", str(EXTENSION), str(tmp_path)],
+        input=script, capture_output=True, text=True, env=_environment(tmp_path),
+        timeout=15, **no_window_kwargs(),
+    )
     assert result.returncode == 0, result.stdout + result.stderr
 
 

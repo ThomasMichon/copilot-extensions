@@ -43,11 +43,12 @@ function Test-ResidentHandover {
         if ($IsMacOS) { return $false }
         $process = [Diagnostics.Process]::GetProcessById([int]$processId)
         try {
-            $started = [DateTimeOffset]::new($process.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+            if ($process.HasExited) { return $false }
+            $started = $process.StartTime.ToUniversalTime().ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
         } finally {
             $process.Dispose()
         }
-        return [Math]::Abs($started - [long]$start) -le 2000
+        return $started -ceq $start
     } catch {
         return $false
     }
