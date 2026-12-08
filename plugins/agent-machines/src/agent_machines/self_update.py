@@ -52,7 +52,6 @@ from .self_update_state import (
     record_task_config,
     write_status,
 )
-from .self_update_suite import run_suite_updates
 from .self_update_tasks import (
     ScheduledTaskReconcileResult,
     ScheduledTaskSnapshot,
@@ -68,11 +67,12 @@ from .self_update_tasks import (
     scheduled_task_status as _scheduled_task_status,
 )
 from .self_update_types import (
-    CommandResult as CommandResult,
+    CommandResult,
     RunResult,
     StepResult,
     default_command_runner,
     shutil_which,
+    update_was_inhibited,
 )
 
 LIVE_SESSION_DEFER_STATUSES = {"awaiting-operator", "busy", "idle", "running"}
@@ -566,18 +566,38 @@ def run_tier(
             ]
             if not repo_names:
                 repo_names = ["copilot-extensions"]
-            suite = run_suite_updates(repo_names, runner=runner, home=home)
-            steps.extend(suite.steps)
-            if suite.blocks_restore:
-                return RunResult(
-                    tier=tier,
-                    status=suite.status,
-                    opted_in=True,
-                    detail=suite.detail,
-                    lock_reclaimed=lock.reclaimed,
-                    attempted_at=attempted_at,
-                    steps=steps,
+            for repo_name in sorted(set(repo_names)):
+                plugin_refresh = runner(
+                    [
+                        "agent-worktrees",
+                        "-p",
+                        repo_name,
+                        "update",
+                        "--auto",
+                        "--no-manager",
+                    ],
+                    timeout=3600,
                 )
+                update_output = plugin_refresh.output
+                inhibited = update_was_inhibited(plugin_refresh.returncode, update_output)
+                steps.append(
+                    StepResult(
+                        f"update:{repo_name}",
+                        "noop" if inhibited else "changed" if plugin_refresh.returncode == 0 else "error",
+                        update_output or "updated plugin payloads and runtimes",
+                        command=plugin_refresh.argv,
+                    )
+                )
+                if plugin_refresh.returncode != 0:
+                    return RunResult(
+                        tier=tier,
+                        status="noop" if inhibited else "error",
+                        opted_in=True,
+                        detail=update_output or "agent-worktrees update failed",
+                        lock_reclaimed=lock.reclaimed,
+                        attempted_at=attempted_at,
+                        steps=steps,
+                    )
             restore_cmd = [
                 "agent-machines",
                 "restore",
@@ -605,18 +625,12 @@ def run_tier(
                     command=restore_result.argv,
                 )
             )
-            phases = ((suite.status, suite.detail), (restore_status, restore_detail))
-            states = {state for state, _ in phases}
-            combined_status = (
-                "error" if "error" in states else
-                "deferred" if "deferred" in states else suite.status
-            )
-            if combined_status != "ok":
+            if restore_status != "ok":
                 return RunResult(
                     tier=tier,
-                    status=combined_status,
+                    status=restore_status,
                     opted_in=True,
-                    detail="; ".join(detail for state, detail in phases if state != "ok"),
+                    detail=restore_detail,
                     lock_reclaimed=lock.reclaimed,
                     attempted_at=attempted_at,
                     steps=steps,

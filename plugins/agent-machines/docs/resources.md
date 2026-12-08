@@ -551,32 +551,20 @@ runs on either platform, retaining its existing optional-peer/no-mesh skips
 and unreachable-peer failures. A successful watchdog run is not proof of
 local SSH service health on Linux/WSL.
 
-The sweep's suite-update phase observes the optional Manager automatic-update
-policy under the same installation transaction used by Manager updates and
-enrollment. An absent policy preserves the existing per-project
-`update --auto --no-manager` commands. A declared Manager/external owner or disable
-skips only that phase; repository synchronization, maintenance-safe restore and
-the independent watchdog remain enabled. Invalid policy or unavailable/contended
-transaction evidence reports an error/defer while still permitting unrelated
-maintenance; it does not record a successful sweep. An actually attempted suite
-update that fails or reports automatic-update inhibition still prevents restore,
-preserving the existing no-follow-on-work behavior. That suite transaction is
-released before restore; the maintenance-safe runtime-readiness/repair phase
-independently reacquires the same transaction and checks ownership before any
-runtime command. A competing transaction defers that phase, an owner/disable
-skips it, and invalid policy or unavailable admission reports an error, without
-preventing unrelated surface/resource/module work. Preview does not acquire or
-create a transaction. This closes the secondary installer path after a skipped
-suite update. A runtime-phase deferral makes restore incomplete: its JSON has
-`ok: false` and `deferred: true`, and both text and JSON CLI modes exit `5`.
-Independent resource/module failures retain exit `2` and take precedence over a
-deferral. The sweep propagates exit `5` as deferred without advancing its
-last-success timestamp, including contention arising after a successful suite
-update. A hard error in either suite or restore takes precedence over deferral,
-retaining both phase diagnostics. Ordinary restore without `--maintenance-safe`
-is unchanged.
-This neither enrolls an automatic owner nor changes scheduling, manual-update
-admission or incoming installation readiness.
+A runtime-phase result marked deferred is incomplete, not successful:
+restore JSON has `ok: false` and `deferred: true`, and both text and JSON modes
+exit `5`. Independent resource/module failures retain exit `2` and take
+precedence over deferral. The sweep propagates restore exit `5` as deferred
+without advancing its last-success timestamp, including an incomplete restore
+after a successful suite-update phase. Existing non-runtime resource deferral
+semantics are unchanged.
+
+This is an additive outcome contract, not automatic-owner admission. Existing
+suite dispatch, runtime repair execution and scheduling remain unchanged.
+Ownership/transaction wiring must bind the actual accepted update executor's
+lifetime before exclusive-owner adoption; a lock around a waiting CLI does not
+cover a durable worker that survives it. Enrollment remains unexposed, and this
+outcome prerequisite neither enables an owner nor claims handover qualification.
 
 ### `fleet-update`
 
@@ -621,13 +609,7 @@ handover inspection. It does not resolve or validate requirement packages and
 never stops, loads, unregisters or rewrites a scheduler artifact. Its stable
 response contract is `copilot-extensions.legacy-update-inventory`, version `1`,
 independent of the package version. It includes both `fleet` and `self` sweep
-observations and the optional automatic-update policy's state. Its additive
-`capabilities` list declares `maintenance-runtime-admission-v1` when this actual
-provider enforces the automatic runtime-repair phase's ownership/transaction
-boundary. That declaration is not scheduler qualification or enrollment consent;
-older inventory providers without it do not establish this guard. Owner adoption
-must establish the needed support before enabling or rolling back to a provider;
-this source-only expansion does not expose enrollment. Consumers may
+observations and the optional automatic-update policy's state. Consumers may
 ignore additive fields, but must check `ok`, `adoption_ready` and each artifact's
 `inspection_complete`, `present`, `in_flight`, `retirement_required` and
 `blocks_adoption` before interpreting readiness. Unknowns are JSON `null`,

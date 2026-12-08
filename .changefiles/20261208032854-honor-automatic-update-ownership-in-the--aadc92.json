@@ -1,5 +1,5 @@
 {
-  "comment": "Honor automatic-update ownership across self-sweep suite updates and maintenance runtime repairs while preserving unrelated maintenance.",
+  "comment": "Preserve incomplete maintenance restore outcomes and sweep success history without changing update execution or enabling ownership.",
   "changes": [
     {
       "plugin": "agent-machines",
