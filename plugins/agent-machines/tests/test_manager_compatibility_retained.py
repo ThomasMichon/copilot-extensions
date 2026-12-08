@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -70,9 +71,20 @@ def _install_probe_cli(installation: InstalledManager) -> None:
 
 
 def _run(argv: list[str], *, timeout: int) -> CommandResult:
+    """Emit fixture-only direct-child wall samples in the explicit measurement flow."""
+    started = time.perf_counter()
     result = subprocess.run(
         argv, capture_output=True, text=True, timeout=timeout, **no_window_kwargs(),
     )
+    stage = next(
+        (name for name in ("--version", "--help", "ownership", "update") if name in argv),
+        "lease-release",
+    )
+    print(json.dumps({
+        "fixture": "retained-manager", "stage": stage,
+        "wall_seconds": time.perf_counter() - started, "returncode": result.returncode,
+        "cpu": "unmeasured", "cache": "uncontrolled",
+    }))
     return CommandResult(argv, result.returncode, result.stdout, result.stderr)
 
 

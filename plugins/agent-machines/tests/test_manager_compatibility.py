@@ -38,11 +38,11 @@ def test_negotiation_selects_exact_update_command(
     assert result.mode == ("guarded" if guarded else "legacy")
     assert result.returncode == 0 and result.command == expected
     assert runner.updates == [expected]
-    assert sum(
-        installation.arguments(command) == ["--version"] for command in runner.calls
-    ) == (1 if guarded else 2)
-    if not guarded:
-        assert not any("automatic-updates" in command for command in runner.calls)
+    probes = [["--version"], ["--help"]]
+    probes = [*probes, ["automatic-updates", "ownership", "--json"]] if guarded else probes * 2
+    assert [installation.arguments(command) for command in runner.calls] == [
+        *probes, installation.arguments(expected),
+    ]
 
 
 @pytest.mark.parametrize("owner", ["manager", "external", "disabled"])

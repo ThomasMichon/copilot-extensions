@@ -743,6 +743,29 @@ and parser controls remain in their original packets. These are not installed
 Manager, native Windows, scheduler retirement or enrollment qualification;
 production caller integration and its retained native controls remain separate.
 
+There is no current production invocation frequency: no production entrypoint
+calls this library yet. One guarded invocation makes three read-only runner
+calls and one update; a legacy invocation makes two probes before and two
+after transaction acquisition, followed by one update. Exact work-count tests
+reject additional probes or update replay. The synchronous stages belong to
+that explicit caller, not a hook, UI callback or recurring background loop.
+Observation reads the fixed selected-generation inputs, not a repository tree
+or roster, and does no network or installation work. The observer's existing
+before/after checks detect a changed generation or policy during a probe;
+the executor adds final admission, not a second provenance framework.
+
+The legacy transaction intentionally spans the second observation and the
+old receiver's update, since that receiver cannot enforce Manager ownership
+itself. The guarded receiver has no caller-held transaction. This is exclusion,
+not a latency budget. Before production wiring, the integration owner under
+#7028 still needs actual selected-Manager latency/CPU and caller-budget evidence.
+For reproducible fixture-only native wall samples, run
+`PYTEST_ADDOPTS=-s tools/run-tests agent-machines --test-file tests/test_manager_compatibility_retained.py`.
+It prints each stage's direct-child wall time and actual exit, including
+expected removal failures. CPU, cache control, real Manager/update work and
+Windows measurements remain unmeasured; these small synthetic samples do not
+establish a production latency budget or tail qualification.
+
 ## Requirement-package schema
 
 `src\agent_machines\manifest.py` implements schema version `5` and retains read
