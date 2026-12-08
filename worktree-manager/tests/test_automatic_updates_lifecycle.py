@@ -27,6 +27,7 @@ from worktree_manager import automatic_updates_runtime as runtime
 @pytest.fixture
 def initial_launch_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _enabled(tmp_path)
+    monkeypatch.setattr(process, "_launches", {})
     monkeypatch.setattr(autostart, "inspect_autostart", lambda root: {"registered": False})
     monkeypatch.setattr(process, "worker_status", lambda root: {"running": False})
     monkeypatch.setattr(process, "selected_command", lambda root, args: ["fixture", *args])
@@ -92,6 +93,103 @@ def test_pending_creation_is_not_adopted_from_another_workers_readiness(
     assert result["running"] is True and result["activation"] == "blocked"
     assert len(children) == 1
     assert (policy.state_dir(root) / "launch-custody.json").is_file()
+
+
+@pytest.mark.parametrize("outcome", ["ready", "settled"])
+def test_another_observers_acknowledgment_releases_the_original_holder(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    root, children, status = pending_creation
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    original = process._launches
+    child: Any = children[0]
+    with monkeypatch.context() as observer:
+        observer.setattr(process, "_launches", {})
+        if outcome == "ready":
+            status.update(running=True, pid=child.pid, birth=child.birth)
+            assert process.ensure_worker(root)["running"] is True
+        else:
+            child.exited[0] = 0
+            observer.setattr(process, "identity_state", lambda pid, birth: "dead")
+            observer.setattr(
+                process, "cleanup_instance",
+                lambda receipt, **kwargs: InstanceCleanupResult(receipt.instance_id, "settled", "fixture"),
+            )
+            assert process.pending_worker(root) == (False, None)
+    assert str(root.absolute()) in original
+    assert not (policy.state_dir(root) / "launch-custody.json").exists()
+    if outcome == "ready":
+        assert process.confirm_launch_ready(root, status, child)
+        assert process.ensure_worker(root)["running"] is True
+    assert process.pending_worker(root) == (False, None)
+    assert str(root.absolute()) not in original
+    child.exited[0] = 0
+    status["running"] = False
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    assert len(children) == 2
+    assert not process.confirm_launch_ready(root, status, child)
+
+
+def test_original_holder_can_observe_a_new_attempt_after_shared_acknowledgment(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, children, status = pending_creation
+    process.ensure_worker(root, timeout=0)
+    original_child: Any = children[0]
+    with monkeypatch.context() as observer:
+        observer.setattr(process, "_launches", {})
+        status.update(running=True, pid=original_child.pid, birth=original_child.birth)
+        assert process.ensure_worker(root)["running"] is True
+        original_child.exited[0] = 0
+        status["running"] = False
+        process.ensure_worker(root, timeout=0)
+    assert len(children) == 2
+    assert process.ensure_worker(root, timeout=0)["state"] == "activation-pending"
+    assert len(children) == 2
+    status.update(running=True, pid=children[1].pid, birth=children[1].birth)
+    assert not process.confirm_launch_ready(root, status, original_child)
+    assert process.ensure_worker(root)["running"] is True
+
+
+@pytest.mark.parametrize("corruption", ["missing", "outcome", "attempt", "root"])
+def test_unexplained_or_invalid_acknowledgment_retains_original_custody(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch, corruption: str,
+) -> None:
+    root, children, status = pending_creation
+    process.ensure_worker(root, timeout=0)
+    child: Any = children[0]
+    with monkeypatch.context() as observer:
+        observer.setattr(process, "_launches", {})
+        status.update(running=True, pid=child.pid, birth=child.birth)
+        process.ensure_worker(root)
+    path = policy.state_dir(root) / "launch-acknowledgments" / f"{child._maintenance_launch_attempt}.json"
+    if corruption == "missing":
+        path.unlink()
+    else:
+        record = json.loads(path.read_text())
+        record[corruption] = [] if corruption == "outcome" else "wrong"
+        policy.atomic_json(path, record)
+    assert process.ensure_worker(root)["activation"] == "blocked"
+    assert str(root.absolute()) in process._launches
+    assert len(children) == 1
+
+
+def test_missing_shared_record_is_not_a_launch_acknowledgment(
+    pending_creation: tuple[Path, list[SimpleNamespace], dict[str, Any]],
+) -> None:
+    root, children, status = pending_creation
+    process.ensure_worker(root, timeout=0)
+    (policy.state_dir(root) / "launch-custody.json").unlink()
+    child: Any = children[0]
+    status.update(running=True, pid=child.pid, birth=child.birth)
+    assert not process.confirm_launch_ready(root, status, child)
+    assert process.ensure_worker(root)["activation"] == "blocked"
+    with pytest.raises(policy.PolicyError, match="unsettled"):
+        process.pending_worker(root)
+    assert len(children) == 1
 
 
 def test_pending_creation_requires_exit_and_settlement_before_retry(

@@ -242,9 +242,34 @@ def _held_launch(root: Path, attempt: str) -> _LaunchHolder | None:
     return held[1] if held is not None else None
 
 
+def _launch_acknowledgment(root: Path, attempt: str) -> dict[str, Any] | None:
+    record = read_snapshot(state_dir(root) / "launch-acknowledgments" / f"{attempt}.json")
+    if record is not None and (
+        _validate_launch_record(root, record) != attempt
+        or not isinstance(record.get("outcome"), str)
+        or record.get("outcome") not in {"ready", "settled"}
+    ):
+        raise PolicyError("invalid maintenance launch acknowledgment")
+    return record
+
+
+def _acknowledge_launch(root: Path, record: dict[str, Any], outcome: str) -> None:
+    atomic_json(
+        state_dir(root) / "launch-acknowledgments" / f"{record['attempt']}.json",
+        {**record, "outcome": outcome},
+    )
+
+
+def _reconcile_held_launch(root: Path) -> None:
+    held = _launches.get(_launch_key(root))
+    if held is not None and _launch_acknowledgment(root, held[0]) is not None:
+        _launches.pop(_launch_key(root), None)
+
+
 def _settle_launch_custody(
     root: Path, pending: dict[str, Any] | None, failure: DaemonSpawnError | None,
 ) -> bool:
+    _reconcile_held_launch(root)
     path = state_dir(root) / LAUNCH_CUSTODY_NAME
     record = read_snapshot(path)
     if record is None:
@@ -258,6 +283,7 @@ def _settle_launch_custody(
         return False
     if not launch_custody_settled(root, record, held if held is not None else failure):
         return False
+    _acknowledge_launch(root, record, "settled")
     _remove_launch_custody(path, record)
     _launches.pop(_launch_key(root), None)
     return True
@@ -300,10 +326,19 @@ def confirm_launch_ready(
     """Transfer pending custody only to the same authenticated ready process."""
     try:
         with CutoverLock(state_dir(root) / "launch-transaction"):
+            _reconcile_held_launch(root)
             path = state_dir(root) / LAUNCH_CUSTODY_NAME
             record = read_snapshot(path)
             expected = getattr(child, "_maintenance_launch_attempt", None)
             if record is None:
+                if expected is not None:
+                    acknowledgment = _launch_acknowledgment(root, expected)
+                    return (
+                        acknowledgment is not None and acknowledgment["outcome"] == "ready"
+                        and readiness.get("pid") == acknowledgment["pid"]
+                        and readiness.get("birth") == acknowledgment["birth"]
+                        and child is not None and child.pid == acknowledgment["pid"]
+                    )
                 return expected is None and _launch_key(root) not in _launches
             attempt = _validate_launch_record(root, record)
             _held_launch(root, attempt)
@@ -314,6 +349,7 @@ def confirm_launch_ready(
                 or child is not None and child.pid != record["pid"]
             ):
                 return False
+            _acknowledge_launch(root, record, "ready")
             _remove_launch_custody(path, record)
             _launches.pop(_launch_key(root), None)
             return True

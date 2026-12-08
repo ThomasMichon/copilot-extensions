@@ -80,6 +80,12 @@ handover if its ensure parent exited before acknowledging readiness. Candidate
 handover acknowledges the same process identity before promotion. The factory
 owns that durable lifecycle once; worker diagnostics do not replay an already
 consumed settlement as a separate authority.
+Readiness transfer and confirmed cleanup persist an attempt-scoped acknowledgment
+before removing the shared reservation. Other observers, including the original
+caller, reconcile their retained handles against that acknowledgment. A missing
+reservation alone never releases local custody. Acknowledgments remain in
+`launch-acknowledgments/<attempt>.json` so a delayed caller can reconcile even
+after a newer attempt begins; they are not expiry-based launch permission.
 An ordinary provider error can release its reservation only when it explicitly
 confirms both non-creation and completed cleanup; exception class or error text
 alone is not that evidence.
