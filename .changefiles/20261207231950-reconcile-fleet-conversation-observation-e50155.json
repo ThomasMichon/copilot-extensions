@@ -1,0 +1,9 @@
+{
+  "comment": "Reconcile fleet conversation observations with missing worktree metadata through unique scoped native identity.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

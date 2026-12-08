@@ -152,6 +152,170 @@ async def test_equal_handles_in_different_paths_do_not_merge_across_daemons() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("conflicting_head", [False, True])
+@pytest.mark.parametrize("location_kind", ["worktree", "anchor"])
+async def test_mixed_worktree_evidence_reconciles_by_native_identity(
+    conflicting_head: bool, location_kind: str,
+) -> None:
+    from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
+
+    async def remote(host: str) -> dict[str, Any]:
+        value = report("execution-host", "live" if host == "registration" else "managed")
+        row = value["bridges"][0]
+        if host == "registration":
+            row.update(
+                handle="native-execution-host",
+                worktree_id=None,
+                registered_session_id="native-execution-host",
+                location_kind="anchor", hosting="cli", transport="unknown",
+            )
+        else:
+            row.update(
+                managed_session_id=f"managed-{host}",
+                location_kind=location_kind, hosting="acp", transport="ssh",
+                transport_host="execution-host",
+            )
+            if conflicting_head and host == "controller-b":
+                row["session_id"] = "different-native"
+        return value
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=SimpleNamespace(_local_machine=None),
+                remote_operations=SimpleNamespace(bridge_inventory=remote),
+            )
+        )
+    )
+    hosts = ["registration", "controller-a", "controller-b"]
+    for selected in (hosts, list(reversed(hosts))):
+        result = await fleet_inventory(request, selected)
+        (row,) = result["bridges"]
+        assert row["worktree_id"] == "same-worktree"
+        assert {route["host"] for route in row["routes"]} == set(hosts)
+        for alias in ("native-execution-host", "same-worktree", "managed-controller-a"):
+            if conflicting_head:
+                with pytest.raises(BridgeSelectionError) as refused:
+                    select_bridge(result, alias)
+                assert (refused.value.status, refused.value.reason) == (
+                    409, "ambiguous_bridge_selector",
+                )
+                assert result["complete"] is False
+            else:
+                assert select_bridge(result, alias)["bridge"] is row
+                assert row["route"]["host"] == "registration"
+                assert row["location_kind"] == location_kind
+                assert row["hosting"] == "acp"
+                assert row["transport"] == "ssh"
+                assert row["transport_host"] == "execution-host"
+                assert result["complete"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retained", [False, True])
+async def test_workspace_owner_and_retained_managed_evidence_fill_registration_metadata(
+    retained: bool,
+) -> None:
+    async def remote(host: str) -> dict[str, Any]:
+        kind = {"a-managed": "managed", "m-registration": "live", "z-owner": "worktrees"}[host]
+        value = report("execution-host", kind)
+        row = value["bridges"][0]
+        if host == "m-registration":
+            row.update(
+                handle="native-execution-host", worktree_id=None,
+                registered_session_id="native-execution-host",
+                location_kind="anchor", hosting="cli", transport="unknown",
+            )
+        elif host == "a-managed":
+            # Managed-only projection infers a worktree even for an anchor.
+            row.update(location_kind="worktree", hosting="acp", transport="ssh",
+                       transport_host="execution-host")
+            if retained:
+                row.update(retained_managed_session_id="managed-a", live=False,
+                           status="dormant")
+            else:
+                row["managed_session_id"] = "managed-a"
+        else:
+            row.update(location_kind="anchor", hosting="unknown", transport="unknown")
+        return value
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=SimpleNamespace(_local_machine=None),
+                remote_operations=SimpleNamespace(bridge_inventory=remote),
+            )
+        )
+    )
+    hosts = ["a-managed", "m-registration", "z-owner"]
+    for selected in (hosts, list(reversed(hosts))):
+        result = await fleet_inventory(request, selected)
+        (row,) = result["bridges"]
+        assert row["route"]["host"] == "m-registration"
+        assert row["worktree_id"] == "same-worktree"
+        assert row["location_kind"] == "anchor"
+        assert (row["hosting"], row["transport"], row["transport_host"]) == (
+            "acp", "ssh", "execution-host",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope_key", ["machine", "project", "namespace", "directory", "worktree_id"])
+async def test_native_alias_does_not_override_conflicting_scope(scope_key: str) -> None:
+    from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
+
+    async def remote(host: str) -> dict[str, Any]:
+        value = report("execution-host")
+        row = value["bridges"][0]
+        row.update(namespace="local", directory="/work/topic")
+        if host == "controller-b":
+            row[scope_key] = "different"
+        elif scope_key != "worktree_id":
+            row["worktree_id"] = None
+        return value
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=SimpleNamespace(_local_machine=None),
+                remote_operations=SimpleNamespace(bridge_inventory=remote),
+            )
+        )
+    )
+    result = await fleet_inventory(request, ["controller-a", "controller-b"])
+    assert len(result["bridges"]) == 2
+    with pytest.raises(BridgeSelectionError) as refused:
+        select_bridge(result, "native-execution-host")
+    assert refused.value.status == 409
+
+
+@pytest.mark.asyncio
+async def test_native_alias_with_multiple_workspace_assignments_remains_ambiguous() -> None:
+    from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
+
+    async def remote(host: str) -> dict[str, Any]:
+        value = report("execution-host")
+        value["bridges"][0]["worktree_id"] = None if host == "registration" else host
+        return value
+
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                resolver=SimpleNamespace(_local_machine=None),
+                remote_operations=SimpleNamespace(bridge_inventory=remote),
+            )
+        )
+    )
+    hosts = ["registration", "workspace-a", "workspace-b"]
+    for selected in (hosts, list(reversed(hosts))):
+        result = await fleet_inventory(request, selected)
+        assert len(result["bridges"]) == 3
+        with pytest.raises(BridgeSelectionError) as refused:
+            select_bridge(result, "native-execution-host")
+        assert refused.value.status == 409
+
+
+@pytest.mark.asyncio
 async def test_live_duplicate_reconciliation_is_independent_of_host_order() -> None:
     async def remote(host: str) -> dict[str, Any]:
         value = report("execution-host", "managed" if host == "old-controller" else "live")

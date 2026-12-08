@@ -183,6 +183,16 @@ stay out of this default view. Assignment, liveness and control remain separate:
 a running workspace can have `control: unavailable`, and an unavailable source
 does not become a complete empty result. Conflicting native identities make
 control unavailable rather than selecting a head by arrival order.
+Fleet observations with the same machine, registered project, namespace and
+normalized directory can share native identity even when one source omits the
+worktree ID. That native identity must map to a unique worktree in that scope.
+Conflicting worktree assignments remain separate and native selection is ambiguous.
+The selected control route does not replace matching managed hosting and transport
+metadata; current managed evidence takes precedence over a stopped or ended
+observation's retained managed record. A source with a known worktree ID supplies
+its location classification, including genuine anchors, when the control
+registration omits that ID. The worktrees source takes precedence over
+classification inferred by a managed-only observation.
 Title, disposition and creator/controller fields use cached owner metadata.
 Listing never reads each conversation's transcript or imports native history.
 An observed workspace supplies its owning project, even when the native
