@@ -128,7 +128,7 @@ class FakeSteps:
     """Records every step; optional hooks act like services during the switch."""
 
     def __init__(
-        self, home: Path, *, on_switch: Callable[[], None] | None = None,
+        self, home: Path, *, on_switch: Callable[[], object] | None = None,
         problems: tuple[dict[str, Any], ...] = (), unswitch_error: Exception | None = None,
     ) -> None:
         self.home = home

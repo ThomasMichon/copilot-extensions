@@ -26,7 +26,6 @@ from _footprint_migration_fixtures import (
 
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_copy as copying
-from worktree_manager import footprint_migration_state as states
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 
@@ -106,7 +105,7 @@ def test_unreadable_state_directory_refuses_instead_of_reading_as_empty(
 
     steps = FakeSteps(home)
     with monkeypatch.context() as patch:
-        patch.setattr(states.os, "scandir", denying_scandir)
+        patch.setattr(os, "scandir", denying_scandir)
         result = run(migration.apply, home, steps)
 
     assert result["outcome"] == "refused", result

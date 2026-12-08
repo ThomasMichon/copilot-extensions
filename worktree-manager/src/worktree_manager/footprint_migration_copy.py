@@ -182,12 +182,13 @@ def copy_file(
     before = sha256(source)
     _make_directories(source_root, target_root, target.parent)
     staged = target.with_name(f".{target.name}.{secrets.token_hex(8)}.migrating")
-    descriptor: int | None = _private(staged)
+    descriptor = _private(staged)
+    owned = True
     displaced: list[dict[str, Any]] = []
     try:
         if kind == "sqlite":
+            owned = False
             os.close(descriptor)
-            descriptor = None
             reader = sqlite3.connect(source.absolute().as_uri() + "?mode=ro", uri=True)
             try:
                 writer = sqlite3.connect(staged)
@@ -199,7 +200,7 @@ def copy_file(
                 reader.close()
         else:
             output = os.fdopen(descriptor, "wb")
-            descriptor = None
+            owned = False
             with output, source.open("rb") as stream:
                 for block in iter(lambda: stream.read(1 << 20), b""):
                     output.write(block)
@@ -217,7 +218,7 @@ def copy_file(
                 displaced.append(move_aside(sidecar, aside / sidecar.name))
         os.replace(staged, target)
     finally:
-        if descriptor is not None:
+        if owned:
             os.close(descriptor)
         staged.unlink(missing_ok=True)
     result = {"kind": kind, "sha256Before": before, "sha256After": sha256(target)}
