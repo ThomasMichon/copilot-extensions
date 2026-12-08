@@ -210,6 +210,10 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
             if owner == "manager":
                 from .automatic_updates_legacy import require_engine_admission
 
+                if sys.platform == "win32":
+                    from .automatic_updates_support import require_windows_worker
+
+                    require_windows_worker(root)
                 require_engine_admission(args.project)
             require_legacy_retired()
         policy = configure(
@@ -265,7 +269,7 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
     return {"policy": asdict(policy), "startup": startup, "worker": worker}
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, schema: str | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     root = (args.root or default_root()).expanduser().absolute()
@@ -288,11 +292,15 @@ def main(argv: list[str]) -> int:
         raise
     except (OSError, PolicyError, CutoverLockedError, RuntimeError, subprocess.SubprocessError) as exc:
         result = {"state": "blocked", "reason": str(exc), "root": str(root)}
+        if schema is not None:
+            result.update(schema=schema, version=1)
         if args.json:
             print(json.dumps(result, sort_keys=True))
         else:
             print(f"automatic updates: blocked: {exc}", file=sys.stderr)
         return 1
+    if schema is not None:
+        result.update(schema=schema, version=1)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:

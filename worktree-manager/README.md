@@ -23,13 +23,14 @@ plugins. It is the one piece that must work *before* the plugins do.
 
 The [automatic-update provider primitives](docs/automatic-update-provider.md)
 remain default-off. The existing update receiver carries explicit automatic
-intent through its durable request and execution boundaries, but enrollment
+intent through its durable request and execution boundaries, but setup-caller enrollment
 and scheduler migration remain separate integration.
 `worktree-manager automatic-updates capabilities|ownership --json` observes
 the executing receiver and local policy without enrolling or starting anything.
 On Windows, the additive worker-receiver capability exposes `ensure` and `run`
-for an already-consented standard account root; it does not expose enrollment
-or qualify native worker lifetime.
+for an already-consented standard account root. Separate Windows enrollment
+controls require explicit apply intent and actual installed support; neither
+capability qualifies native worker lifetime or implicitly enrolls setup callers.
 
 For organization-neutral package-index and acquisition-mirror defaults before
 Python/uv exists, see [adopter toolchain configuration](docs/toolchain-configuration.md).
