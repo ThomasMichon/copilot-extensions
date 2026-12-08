@@ -155,6 +155,29 @@ class SearchEngine:
                 raise EngineUnavailableError(
                     "No vector engines available for strict vector search"
                 )
+            if len(vectors) > 1:
+                hits = self._store.search_all(
+                    vectors,
+                    query,
+                    limit=limit,
+                    source=source,
+                    language=language,
+                    file_path_glob=file_path_glob,
+                    repo=repo,
+                    labels=labels,
+                    camera=camera,
+                    voice=voice,
+                    fts_hits=[],
+                )
+                return SearchExecution(
+                    hits=hits,
+                    mode="vector",
+                    score_type="rrf_normalized",
+                    degraded=bool(unavailable),
+                    degradation_reason="partial_engine_failure" if unavailable else None,
+                    used_engines=used,
+                    unavailable_engines=unavailable,
+                )
             result_lists = [
                 self._store.search(
                     model_id,
@@ -308,22 +331,19 @@ class SearchEngine:
                     actual_mode = "hybrid"
                     score_type = "rrf_normalized"
                 else:
-                    result_lists = [
-                        self._store.search(
-                            model_id,
-                            vector,
-                            limit=limit,
-                            source=source,
-                            language=language,
-                            file_path_glob=file_path_glob,
-                            repo=repo,
-                            labels=labels,
-                            camera=camera,
-                            voice=voice,
-                        )
-                        for model_id, vector in vectors.items()
-                    ]
-                    hits = self._merge_vector_results(result_lists, limit)
+                    hits = self._store.search_all(
+                        vectors,
+                        query,
+                        limit=limit,
+                        source=source,
+                        language=language,
+                        file_path_glob=file_path_glob,
+                        repo=repo,
+                        labels=labels,
+                        camera=camera,
+                        voice=voice,
+                        fts_hits=[],
+                    )
                     actual_mode = "multi_vector"
                     score_type = "cosine"
                     degraded = True

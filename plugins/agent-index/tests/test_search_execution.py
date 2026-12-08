@@ -212,6 +212,20 @@ def test_filtered_single_engine_hybrid_does_not_double_expand_vector_budget() ->
     assert store.search_limits == {"prose": 1}
 
 
+def test_strict_multi_vector_search_uses_rank_fusion() -> None:
+    store = _DetailedTestStore(fts_available=False)
+    engine = _engine(
+        {"code": _QueryClient(), "prose": _QueryClient()},
+        store,
+    )
+
+    execution = engine.search_detailed("needle", mode="vector")
+
+    assert execution.mode == "vector"
+    assert execution.score_type == "rrf_normalized"
+    assert store.search_all_calls == 1
+
+
 def test_two_engine_hybrid_without_fts_hits_reports_multi_vector() -> None:
     store = _DetailedTestStore(fts_available=True, fts_hits=[])
     engine = _engine(
@@ -225,7 +239,7 @@ def test_two_engine_hybrid_without_fts_hits_reports_multi_vector() -> None:
     assert execution.score_type == "cosine"
     assert execution.degraded is True
     assert execution.degradation_reason == "fts_no_matches"
-    assert store.search_all_calls == 0
+    assert store.search_all_calls == 1
 
 
 class _StaleFtsDomain:
