@@ -96,18 +96,12 @@ def _elevation_wrapper(target: SpawnTarget) -> str | None:
     unknown wrapper option, ``env -S``), which :func:`prepare_hosted_launch`
     refuses loudly instead.
     """
-    from .ssh_command_guard import (
-        UninspectableCommandError,
-        codespace_client_in,
-        elevation_wrapper_in,
-        ssh_client_in,
-    )
+    from .ssh_command_guard import elevation_wrapper_in, refuse_remote_client_command
 
     try:
-        if ssh_client_in(target.spawn_command) or codespace_client_in(target.spawn_command):
-            return None
+        refuse_remote_client_command(target.spawn_command, what="The command")
         return elevation_wrapper_in(target.spawn_command)
-    except UninspectableCommandError:
+    except ValueError:
         return None
 
 
@@ -173,26 +167,15 @@ async def prepare_hosted_launch(
     ACP endpoint as ``ValueError``, everything else as ``RuntimeError``.
     """
     from .connect import ConnectError, ConnectStage
-    from .ssh_command_guard import UninspectableCommandError, codespace_client_in, ssh_client_in
+    from .ssh_command_guard import refuse_remote_client_command
     from .transport import prepare_command_launch
 
     refusal = _local_host_refusal(target)
-    try:
-        client = ssh_client_in(target.spawn_command) if refusal is None else None
-        codespace = codespace_client_in(target.spawn_command) if refusal is None else None
-    except UninspectableCommandError as exc:
-        refusal = str(exc)
-    else:
-        if client is not None:
-            refusal = (
-                f"The command runs an SSH client ({client!r}); an SSH agent must run under "
-                "a Session Host on its target machine, never under a local Session Host"
-            )
-        elif codespace is not None:
-            refusal = (
-                f"The command runs a CodeSpace client ({codespace!r}); a CodeSpace agent "
-                "must run under its far-side Session Host, never under a local Session Host"
-            )
+    if refusal is None:
+        try:
+            refuse_remote_client_command(target.spawn_command, what="The command")
+        except ValueError as exc:  # an SSH/CodeSpace client, or uninspectable
+            refusal = f"{exc}; it never runs under a local Session Host"
     if refusal is not None:
         if target.type == "ssh":
             if tracker is not None:

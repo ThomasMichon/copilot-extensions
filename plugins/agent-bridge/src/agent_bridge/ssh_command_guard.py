@@ -186,11 +186,22 @@ def ssh_client_in(argv: list[str] | None) -> str | None:
         return "agent-codespaces ssh"
     for i, program in _command_chain(tokens):
         if program == "gh":
-            rest = tokens[i + 1:i + 3]
-            return "gh codespace ssh" if rest in (["codespace", "ssh"], ["cs", "ssh"]) else None
+            return "gh codespace ssh" if _gh_codespace_ssh(tokens[i + 1:]) else None
         if program in _SSH_CLIENTS:
             return program
     return None
+
+
+def _gh_codespace_ssh(rest: list[str]) -> bool:
+    """A ``codespace``/``cs`` command with a later ``ssh``, past any ``gh`` options.
+
+    ``gh --repo owner/repo codespace ssh`` or ``gh -R owner/repo cs ssh`` do not
+    hide it behind a leading option.
+    """
+    for k, token in enumerate(rest):
+        if token in _GH_CODESPACE and "ssh" in rest[k + 1:]:
+            return True
+    return False
 
 
 def _runs_agent_codespaces_ssh(tokens: list[str]) -> bool:
@@ -254,12 +265,31 @@ def refuse_ssh_client_command(argv: list[str] | None, *, what: str) -> None:
         )
 
 
+def refuse_remote_client_command(argv: list[str] | None, *, what: str) -> None:
+    """Raise ``ValueError`` when ``argv`` runs an SSH or a CodeSpace client.
+
+    The one classifier for every route that registers, elevates or hosts a
+    command: an SSH client (:func:`ssh_client_in`) or a CodeSpace client
+    (:func:`codespace_client_in`, whatever its options or subcommand) reaches
+    another machine, so it never runs as a local -- or locally elevated --
+    command.
+    """
+    refuse_ssh_client_command(argv, what=what)
+    client = codespace_client_in(argv)
+    if client is not None:
+        raise ValueError(
+            f"{what} runs a CodeSpace client ({client!r}) as a local command. A "
+            "CodeSpace agent runs under its far-side Session Host inside the "
+            "CodeSpace; refusing this command target"
+        )
+
+
 def refuse_unless_codespace(argv: list[str] | None, codespace: object, *, agent: str) -> None:
-    """:func:`refuse_ssh_client_command`, exempting a recognized CodeSpace agent.
+    """:func:`refuse_remote_client_command`, exempting a recognized CodeSpace agent.
 
     A CodeSpace agent (provider metadata naming it, or the ``agent-codespaces
     ssh --stdio`` shape) runs under its far-side Session Host, never as this
-    command; a malformed CodeSpace command is refused like any SSH client.
+    command; any other SSH or CodeSpace client command is refused.
     """
     if isinstance(codespace, dict) and codespace.get("name"):
         return
@@ -267,4 +297,4 @@ def refuse_unless_codespace(argv: list[str] | None, codespace: object, *, agent:
 
     if argv and parse_codespace_target(list(argv)) is not None:
         return
-    refuse_ssh_client_command(argv, what=f"Agent {agent!r}")
+    refuse_remote_client_command(argv, what=f"Agent {agent!r}")

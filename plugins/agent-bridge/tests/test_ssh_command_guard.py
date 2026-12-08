@@ -17,6 +17,7 @@ from agent_bridge.ssh_command_guard import (
     UninspectableCommandError,
     codespace_client_in,
     elevation_wrapper_in,
+    refuse_remote_client_command,
     refuse_ssh_client_command,
     refuse_unless_codespace,
     ssh_client_in,
@@ -53,6 +54,9 @@ _CODESPACE = [
     (["agent-codespaces", "ssh", "cs-1"], "agent-codespaces ssh"),
     (["gh", "codespace", "ssh", "-c", "cs-1"], "gh codespace ssh"),
     (["sudo", "-A", "gh.exe", "cs", "ssh", "-c", "cs-1"], "gh codespace ssh"),
+    (["gh", "--repo", "owner/repo", "codespace", "ssh", "-c", "cs-1"], "gh codespace ssh"),
+    (["gh", "-R", "owner/repo", "cs", "ssh"], "gh codespace ssh"),
+    (["env", "X=1", "gh", "--repo=owner/repo", "cs", "-c", "cs-1", "ssh"], "gh codespace ssh"),
     (["python", "-m", "agent_codespaces", "ssh", "cs-1"], "agent-codespaces ssh"),
     (["agent-codespaces", "--verbose", "ssh", "--stdio", "cs-1"], "agent-codespaces ssh"),
     (["agent-codespaces", "-v", "ssh", "cs-1"], "agent-codespaces ssh"),
@@ -190,3 +194,18 @@ def test_a_codespace_client_is_named_whatever_its_options(argv: list[str], clien
 ])
 def test_commands_without_a_codespace_client_pass(argv: list[str] | None) -> None:
     assert codespace_client_in(argv) is None
+
+
+@pytest.mark.parametrize(("argv", "client"), [
+    (["ssh", "host"], "SSH"),
+    (["gh", "-R", "owner/repo", "cs", "ssh"], "SSH"),
+    (["gh", "--repo", "owner/repo", "codespace", "ports"], "CodeSpace"),
+    (["sudo", "-A", "agent-codespaces", "exec", "cs-1"], "CodeSpace"),
+])
+def test_one_classifier_refuses_ssh_and_codespace_clients(argv: list[str], client: str) -> None:
+    """Registration, elevation and hosting share one remote-client refusal."""
+    with pytest.raises(ValueError, match=f"runs an? {client} client"):
+        refuse_remote_client_command(argv, what="The command")
+    with pytest.raises(ValueError, match=f"Agent 'a' runs an? {client} client"):
+        refuse_unless_codespace(argv, None, agent="a")
+    refuse_remote_client_command(["provider", "--stdio"], what="The command")
