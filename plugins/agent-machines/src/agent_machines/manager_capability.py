@@ -140,6 +140,17 @@ def _help_protocol(text: str) -> ManagerProtocol:
     return "legacy"
 
 
+def _declared_names(value: object, field: str) -> set[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of nonempty strings")
+    names: set[str] = set()
+    for name in value:
+        if not isinstance(name, str) or not name.strip() or any(ord(c) < 32 for c in name):
+            raise ValueError(f"{field} must be a list of nonempty strings")
+        names.add(name)
+    return names
+
+
 def negotiate_manager_capability(
     *,
     runner: ProbeRunner,
@@ -168,8 +179,20 @@ def negotiate_manager_capability(
     )
     try:
         reply = json.loads(text, object_pairs_hook=_unique_object)
-        if not isinstance(reply, dict) or set(reply) != {"root", "policy"}:
-            raise ValueError("ownership reply must contain exactly root and policy")
+        required = {"schema", "version", "capabilities", "automatic_triggers", "root", "policy"}
+        if not isinstance(reply, dict) or not required.issubset(reply):
+            raise ValueError("ownership reply is missing versioned observation fields")
+        if (
+            reply["schema"] != "copilot-extensions.automatic-update-observation"
+            or type(reply["version"]) is not int or reply["version"] != 1
+        ):
+            raise ValueError("unsupported automatic-update observation schema/version")
+        supported = _declared_names(reply["capabilities"], "capabilities")
+        if not {"ownership-v1", "automatic-trigger-receiver-v1"}.issubset(supported):
+            raise ValueError("Manager does not declare the required automatic-update receiver")
+        triggers = _declared_names(reply["automatic_triggers"], "automatic_triggers")
+        if "legacy-agent-machines" not in triggers:
+            raise ValueError("Manager does not declare the legacy fleet trigger")
         root = reply["root"]
         if not isinstance(root, str) or not Path(root).is_absolute():
             raise ValueError("ownership root must be an absolute path")
