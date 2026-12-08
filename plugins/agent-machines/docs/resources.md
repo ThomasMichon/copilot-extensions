@@ -632,6 +632,24 @@ Manager still owns fleet-wide install/update orchestration:
   Scheduled Task registration only for tiers whose resolved state is `present`.
 - `status` / `uninstall` mirror `self-update`'s equivalents.
 
+The optional automatic-update policy is checked before fleet `run` acquires
+its tier lock or records an attempt. A declared Manager/external owner or
+explicit disable defers that legacy run; invalid or unreadable policy is an
+error. Manager negotiation still rechecks ownership at its existing execution
+boundary and retains the aggregate command budget.
+
+Fleet `install` checks the same policy before scheduler inspection and again
+under the policy writer's existing transaction guard. That guard serializes
+registration admission, not updater lifetime. A declared owner/disable defers
+installation, and a `present` resource is blocked in both dry-run and apply
+instead of re-creating or enabling a competing trigger. Invalid policy is an
+error. No existing artifact is retired implicitly: explicit uninstall or an
+`absent` resource retains the canonical scheduler lifecycle and its activity,
+definition and unknown-outcome checks. Independent self-update scheduling
+remains available. Both scheduler resources preserve reconciliation's
+`changed` flag and pending commands on errors and deferrals, including after
+partial mutation.
+
 `fleet-update inventory --json` is a separate, read-only provider for legacy
 handover inspection. It does not resolve or validate requirement packages and
 never stops, loads, unregisters or rewrites a scheduler artifact. Its stable
@@ -659,7 +677,8 @@ incoming installation/update readiness. Older providers lack this command and
 cannot supply this optional contract; consumers must retain a documented safe
 baseline or explain the missing inventory before handover. Rollback does not
 silently convert unsupported inventory into readiness. Existing `status`, `run`,
-`install` and `uninstall` syntax and behavior are unchanged.
+`install` and `uninstall` syntax is unchanged; fleet scheduling admission is
+guarded as described above.
 
 The same [Linux lifecycle boundary](architecture.md#linux-legacy-scheduler-lifecycle)
 applies to this independent tier, including non-loading observation and guarded

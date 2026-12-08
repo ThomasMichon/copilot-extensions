@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import fleet_update as _fleet_update
+from .automatic_update_ownership import read_update_ownership
 from .resources import (
     ResolvedResource,
     ResourceContext,
@@ -76,6 +77,15 @@ class FleetUpdateResourceHandler(ResourceHandler):
         self, resolved: ResolvedResource, ctx: ResourceContext, dry_run: bool
     ) -> ResourceResult:
         desired_present = str(resolved.desired.get("state", "present")) != "absent"
+        ownership = read_update_ownership(ctx.home)
+        if desired_present and ownership.blocks_legacy_schedule:
+            detail = ownership.detail + "; retire the legacy fleet trigger explicitly"
+            return ResourceResult(
+                self.TYPE, resolved.id, False, dry_run,
+                "error" if ownership.state == "refused" else "blocked",
+                detail=detail,
+                blocked_reason=detail,
+            )
         backend_label = (
             "systemd --user timer" if ctx.platform in ("linux", "wsl") else "Scheduled Task"
         )
@@ -169,7 +179,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                False,
+                reconcile.changed,
                 False,
                 "defer",
                 detail=reconcile.detail,
@@ -180,10 +190,11 @@ class FleetUpdateResourceHandler(ResourceHandler):
             return ResourceResult(
                 self.TYPE,
                 resolved.id,
-                False,
+                reconcile.changed,
                 False,
                 "error",
                 detail=reconcile.detail,
+                commands=reconcile.commands,
             )
         return ResourceResult(
             self.TYPE,
@@ -192,4 +203,5 @@ class FleetUpdateResourceHandler(ResourceHandler):
             False,
             ("install" if desired_present else "uninstall") if reconcile.changed else "none",
             detail=reconcile.detail,
+            commands=reconcile.commands,
         )
