@@ -153,8 +153,9 @@ async def test_equal_handles_in_different_paths_do_not_merge_across_daemons() ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conflicting_head", [False, True])
+@pytest.mark.parametrize("location_kind", ["worktree", "anchor"])
 async def test_mixed_worktree_evidence_reconciles_by_native_identity(
-    conflicting_head: bool,
+    conflicting_head: bool, location_kind: str,
 ) -> None:
     from agent_bridge.bridge_inventory import BridgeSelectionError, select_bridge
 
@@ -166,9 +167,14 @@ async def test_mixed_worktree_evidence_reconciles_by_native_identity(
                 handle="native-execution-host",
                 worktree_id=None,
                 registered_session_id="native-execution-host",
+                location_kind="anchor", hosting="cli", transport="unknown",
             )
         else:
-            row.update(control="unavailable", managed_session_id=f"managed-{host}")
+            row.update(
+                managed_session_id=f"managed-{host}",
+                location_kind=location_kind, hosting="acp", transport="ssh",
+                transport_host="execution-host",
+            )
             if conflicting_head and host == "controller-b":
                 row["session_id"] = "different-native"
         return value
@@ -198,6 +204,10 @@ async def test_mixed_worktree_evidence_reconciles_by_native_identity(
             else:
                 assert select_bridge(result, alias)["bridge"] is row
                 assert row["route"]["host"] == "registration"
+                assert row["location_kind"] == location_kind
+                assert row["hosting"] == "acp"
+                assert row["transport"] == "ssh"
+                assert row["transport_host"] == "execution-host"
                 assert result["complete"] is True
 
 

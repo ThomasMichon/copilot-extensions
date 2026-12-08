@@ -187,6 +187,9 @@ Fleet observations with the same machine, registered project, namespace and
 normalized directory can share native identity even when one source omits the
 worktree ID. That native identity must map to a unique worktree in that scope.
 Conflicting worktree assignments remain separate and native selection is ambiguous.
+The selected control route does not replace matching managed hosting and transport
+metadata. A source with a known worktree ID supplies its location classification,
+including genuine anchors, when the control registration omits that ID.
 Title, disposition and creator/controller fields use cached owner metadata.
 Listing never reads each conversation's transcript or imports native history.
 An observed workspace supplies its owning project, even when the native

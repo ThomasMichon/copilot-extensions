@@ -142,10 +142,11 @@ def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, 
     for identity_scope, row in scoped_rows:
         workspaces = native_workspaces.get((*identity_scope, row.get("session_id")), set())
         # Resolve against all observations so arrival order cannot choose a workspace.
-        if not row.get("worktree_id") and len(workspaces) == 1:
-            row["worktree_id"] = next(iter(workspaces))
-        kind, identity = next(
-            (key, row[key]) for key in ("worktree_id", "session_id", "handle") if row.get(key)
+        workspace = row.get("worktree_id")
+        if not workspace and len(workspaces) == 1:
+            workspace = next(iter(workspaces))
+        kind, identity = ("worktree_id", workspace) if workspace else next(
+            (key, row[key]) for key in ("session_id", "handle") if row.get(key)
         )
         seen.setdefault((*identity_scope, kind, identity), []).append(row)
     reconciled = [merge_rows(rows) for rows in seen.values()]
