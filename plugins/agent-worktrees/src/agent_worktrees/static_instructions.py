@@ -7,8 +7,10 @@ retired publisher left behind. It removes untracked regular files inside the
 namespace, prunes the directories it empties and removes the exact exclude rule
 once no worktree of the repository still has the namespace. Tracked files,
 the contents of submodules and other nested repositories, links and
-everything outside the namespace are left untouched. Cleanup is best-effort:
-it reports problems in its result and never raises them.
+everything outside the namespace are left untouched. Just before each delete,
+cleanup checks again that every parent directory is still a plain directory
+inside the namespace. Cleanup is best-effort: it reports problems in its result
+and never raises them.
 """
 
 from __future__ import annotations
@@ -116,6 +118,42 @@ def _nested_at_or_above(directory: Path, root: Path) -> bool:
         if _nested_repository(current):
             return True
     return False
+
+
+def _redirection(path: Path, root: Path, anchor: str) -> str | None:
+    """Explain why changing *path* could reach outside the namespace, or return None.
+
+    A directory can be replaced by a link or junction after the walk, for
+    example while Git is queried. Each directory between *root* and *path* must
+    still be a plain directory, and *path* must still resolve inside *anchor*,
+    the namespace's resolved location when cleanup started. The caller checks
+    *path* itself first.
+    """
+    current = root
+    for part in path.relative_to(root).parts[:-1]:
+        current = current / part
+        try:
+            info = _lstat(current)
+        except OSError:
+            info = None
+        if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            return (
+                f"left the contents of {_relative(current, root)} unchanged "
+                "because it is no longer a plain directory"
+            )
+    try:
+        resolved = os.path.normcase(os.path.realpath(path))
+        inside = os.path.commonpath([resolved, anchor]) == anchor
+    except (OSError, ValueError):
+        inside = False
+    if not inside:
+        return f"left {_relative(path, root)} unchanged because it resolves outside {NAMESPACE}"
+    return None
+
+
+def _skip(result: CleanupResult, message: str) -> None:
+    if message not in result.skipped:
+        result.skipped.append(message)
 
 
 def _git(root: Path, *args: str, deadline: float | None) -> bytes:
@@ -262,7 +300,7 @@ def _collect(
 
 def _remove_untracked(
     root: Path, git_dir: Path, candidates: list[Path], result: CleanupResult,
-    *, deadline: float | None,
+    *, anchor: str, deadline: float | None,
 ) -> set[str] | None:
     """Delete the candidates that Git does not track; return the tracked paths.
 
@@ -271,7 +309,9 @@ def _remove_untracked(
     or one of its parent directories, which covers submodule contents. If the
     index changes during the lookup or the deletions, the remaining candidates
     are checked again with a new lookup. Each lookup can only remove candidates
-    from the list. Returns None when the index did not stay still long enough.
+    from the list. Just before each delete, the candidate's path is checked
+    again so a directory replaced by a link cannot redirect the delete.
+    Returns None when the index did not stay still long enough.
     """
     pending = candidates
     for _attempt in range(_EVIDENCE_ATTEMPTS):
@@ -294,6 +334,10 @@ def _remove_untracked(
                     f"left {_relative(path, root)} unchanged because it is inside a nested Git repository"
                 )
                 continue
+            redirected = _redirection(path, root, anchor)
+            if redirected is not None:
+                _skip(result, redirected)
+                continue
             try:
                 path.unlink()
                 result.removed += 1
@@ -310,10 +354,14 @@ def _remove_untracked(
     return None
 
 
-def _prune(directories: list[Path]) -> None:
+def _prune(directories: list[Path], root: Path, anchor: str, result: CleanupResult) -> None:
     for directory in directories:
         info = _lstat(directory)
         if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            continue
+        redirected = _redirection(directory, root, anchor)
+        if redirected is not None:
+            _skip(result, redirected)
             continue
         try:
             directory.rmdir()
@@ -443,16 +491,17 @@ def cleanup(root: str | Path, *, deadline: float | None = None) -> CleanupResult
                     f"left {NAMESPACE} unchanged because it is inside a nested Git repository"
                 )
                 return result
+            anchor = os.path.normcase(os.path.realpath(namespace))
             files: list[Path] = []
             folders: list[Path] = []
             _collect(namespace, root, files, folders, result, deadline=deadline)
-            tracked = _remove_untracked(root, git_dir, files, result, deadline=deadline)
+            tracked = _remove_untracked(root, git_dir, files, result, anchor=anchor, deadline=deadline)
             if tracked is not None:
                 # Keep a directory Git tracks, such as an uninitialized submodule.
                 _prune([
                     folder for folder in (*folders, namespace)
                     if not _protected(_relative(folder, root), tracked)
-                ])
+                ], root, anchor, result)
             if _namespace_state(root) != "absent":
                 return result
         exclude = _contained_exclude(common_dir)

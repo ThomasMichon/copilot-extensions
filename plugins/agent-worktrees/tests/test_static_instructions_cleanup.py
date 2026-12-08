@@ -437,6 +437,40 @@ def test_never_rewrites_an_exclude_file_that_resolves_outside_the_git_directory(
     assert len(result.skipped) == 1 and "outside the Git directory" in result.skipped[0]
 
 
+@pytest.mark.parametrize(
+    "redirected",
+    [".github/instructions", si.NAMESPACE, f"{si.NAMESPACE}/sub"],
+)
+def test_never_deletes_through_a_directory_redirected_during_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, redirected: str,
+) -> None:
+    root = _repo(tmp_path / "repo")
+    namespace = root / si.NAMESPACE
+    copy = _write(namespace / "sub" / "copy.md")
+    empty = namespace / "sub" / "empty"
+    empty.mkdir()
+    directory = root / redirected
+    outside = tmp_path / "outside"
+    original = si._tracked
+
+    def tracked(root_path: Path, *, deadline: float | None) -> set[str]:
+        result = original(root_path, deadline=deadline)
+        # A directory the walk collected becomes a link after the Git lookup.
+        directory.rename(outside)
+        _link_directory(directory, outside)
+        return result
+
+    monkeypatch.setattr(si, "_tracked", tracked)
+
+    result = si.cleanup(root)
+
+    assert (result.removed, result.failures) == (0, [])
+    assert (outside / copy.relative_to(directory)).is_file()
+    assert (outside / empty.relative_to(directory)).is_dir()
+    redirections = [message for message in result.skipped if "no longer a plain directory" in message]
+    assert len(redirections) == 1
+
+
 def test_refresh_reports_cleanup_failures_as_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
