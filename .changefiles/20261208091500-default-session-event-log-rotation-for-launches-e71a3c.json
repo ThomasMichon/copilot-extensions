@@ -1,0 +1,7 @@
+{
+  "comment": "Default COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES to 100 MiB for worktree and bridge-launched sessions so events.jsonl rotates instead of growing unbounded; an inherited value (including 0) still wins",
+  "changes": [
+    { "plugin": "agent-worktrees", "type": "patch" },
+    { "plugin": "agent-bridge", "type": "patch" }
+  ]
+}
