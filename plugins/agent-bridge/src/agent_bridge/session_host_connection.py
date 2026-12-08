@@ -476,9 +476,13 @@ class _SessionHostConnectionMixin(
             else self._register_host_launch(
                 spawned, session_id,
                 {
-                    **spawn_identity, "hosted_transport": hosted_launch.boundary,
-                    **({"stderr_log": stderr_log} if stderr_log else {}),
-                } if hosted_launch is not None else None,
+                    **({
+                        **spawn_identity, "hosted_transport": hosted_launch.boundary,
+                        **({"stderr_log": stderr_log} if stderr_log else {}),
+                    } if hosted_launch is not None else {}),
+                    # A later reattach (a restart has no callback) keeps this posture.
+                    **({"manual_permissions": True} if not client.auto_approve else {}),
+                },
             )
         )
         if hosted_launch is not None:

@@ -94,9 +94,11 @@ class _ProcessOwned(Exception):
 @pytest.mark.parametrize("target", [
     SpawnTarget(type="ssh", host="mesh-host"),
     SpawnTarget(type="command", spawn_command=["sudo", "-A", "provider"], elevated=True),
+    SpawnTarget(type="command", spawn_command=["sudo", "-A", "provider"]),
+    SpawnTarget(type="command", spawn_command=["env", "X=1", "gsudo.exe", "provider"]),
     SpawnTarget(type="command", spawn_command=["member", "exec"],
                 venue={"kind": "container", "provider": "agent-containers"}),
-], ids=["ssh", "elevated", "agent-containers"])
+], ids=["ssh", "elevated", "sudo-wrapped", "env-gsudo-wrapped", "agent-containers"])
 async def test_targets_without_a_local_host_keep_their_existing_path(
     session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch, target: SpawnTarget,
 ) -> None:

@@ -385,7 +385,8 @@ class _SessionResumeMixin:
                     and recovery_operation is None
                     and (not cold_pending or cold_outage is not None
                          and cold_outage["recovery_phase"] == "registered")
-                ) and await self._try_reattach_live_host(session)
+                ) and await self._try_reattach_live_host(
+                    session, permission_callback=permission_callback)
             if reattached:
                 await register_retained_native()
                 log.info(

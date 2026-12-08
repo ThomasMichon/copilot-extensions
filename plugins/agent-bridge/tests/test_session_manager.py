@@ -3018,7 +3018,7 @@ async def test_explicit_stop_stays_dormant_until_explicit_resume(
 
     resumed_session = restarted.get_session(session.session_id)
 
-    async def reattach_live(session_arg: Session) -> bool:
+    async def reattach_live(session_arg: Session, **_kwargs: Any) -> bool:
         assert session_arg.background_recovery_enabled is True
         session_arg.status = SessionStatus.IDLE
         return True
@@ -3736,7 +3736,7 @@ async def test_stopped_container_resume_reattaches_without_refresh(
 
     manager.set_resolver(Resolver())
 
-    async def reattach(session_arg: Session) -> bool:
+    async def reattach(session_arg: Session, **_kwargs: Any) -> bool:
         assert (
             cast("dict[str, Any]", session_arg.target.container)["ssh"]["host_alias"]
             == "persisted-generation"
@@ -3795,7 +3795,7 @@ async def test_stopped_legacy_container_resume_reattaches_despite_missing_overri
 
     manager.set_resolver(Resolver())
 
-    async def reattach(session_arg: Session) -> bool:
+    async def reattach(session_arg: Session, **_kwargs: Any) -> bool:
         session_arg.status = SessionStatus.IDLE
         return True
 
@@ -4488,7 +4488,7 @@ class TestResumeSession:
         await session_manager.stop_session(session.session_id)
         assert session.status == SessionStatus.STOPPED
 
-        async def _fake_reattach(sess: Session) -> bool:
+        async def _fake_reattach(sess: Session, **_kwargs: object) -> bool:
             sess.client = mock_acp_client
             sess.status = SessionStatus.IDLE
             return True
@@ -4629,7 +4629,7 @@ class TestResumeSession:
         resolver.resolve_async = AsyncMock()
         session_manager.set_resolver(resolver)
 
-        async def _fake_reattach(sess: Session) -> bool:
+        async def _fake_reattach(sess: Session, **_kwargs: object) -> bool:
             sess.client = mock_acp_client
             sess.status = SessionStatus.IDLE
             return True

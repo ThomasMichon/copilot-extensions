@@ -592,7 +592,7 @@ async def test_receiver_restart_recovers_same_surviving_host_without_preparation
 
     monkeypatch.setattr(core, "AcpClient", client_factory)
 
-    async def reattach(current: Any) -> bool:
+    async def reattach(current: Any, **_kwargs: Any) -> bool:
         return await restarted._reattach_one(hosts[0], current, new_status=SessionStatus.IDLE)
 
     monkeypatch.setattr(restarted, "_try_reattach_live_host", reattach)

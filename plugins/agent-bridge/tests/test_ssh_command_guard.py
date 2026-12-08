@@ -2,7 +2,9 @@
 
 SSH agents name a profile and run under a Session Host on their target
 machine; CodeSpace agents run under their far-side Host. These pin the guard
-that refuses a registered, elevated or hosted command wrapping ``ssh``.
+that refuses a registered, elevated or hosted command wrapping ``ssh``, and
+the elevation-wrapper check that keeps an elevated agent off an unelevated
+Session Host.
 """
 
 from __future__ import annotations
@@ -12,6 +14,8 @@ from typing import Any
 import pytest
 
 from agent_bridge.ssh_command_guard import (
+    UninspectableCommandError,
+    elevation_wrapper_in,
     refuse_ssh_client_command,
     refuse_unless_codespace,
     ssh_client_in,
@@ -34,6 +38,10 @@ _CODESPACE = [
     (["sudo", "--user", "root", "--", "ssh", "host"], "ssh"),
     (["env", "X=1", "ssh", "host"], "ssh"),
     (["env", "-i", "-u", "HOME", "sudo", "-A", "ssh", "host"], "ssh"),
+    (["env", "--", "FOO=1", "ssh", "host"], "ssh"),
+    (["sudo", "--", "FOO=1", "ssh", "host"], "ssh"),
+    (["env", "--un", "HOME", "ssh", "host"], "ssh"),
+    (["env", "-uS", "ssh", "host"], "ssh"),
     (["agent-codespaces", "ssh", "cs-1"], "agent-codespaces ssh"),
     (["gh", "codespace", "ssh", "-c", "cs-1"], "gh codespace ssh"),
     (["sudo", "-A", "gh.exe", "cs", "ssh", "-c", "cs-1"], "gh codespace ssh"),
@@ -79,3 +87,40 @@ def test_an_unrecognized_codespace_or_ssh_command_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match="Agent 'cs' runs an SSH client"):
         refuse_unless_codespace(argv, codespace, agent="cs")
+
+
+@pytest.mark.parametrize("argv", [
+    ["env", "-S", "ssh host"],
+    ["env", "-Sssh host"],
+    ["env", "-iS", "ssh host"],
+    ["env", "--split-string", "ssh host"],
+    ["env", "--split-string=ssh host"],
+    ["env", "--sp=ssh host"],
+    ["sudo", "-A", "env", "-S", "provider --acp"],
+])
+def test_envs_split_string_form_is_refused_as_uninspectable(argv: list[str]) -> None:
+    with pytest.raises(UninspectableCommandError, match="split-string"):
+        ssh_client_in(argv)
+    with pytest.raises(ValueError, match="cannot be inspected"):
+        refuse_unless_codespace(argv, None, agent="a")
+
+
+@pytest.mark.parametrize(("argv", "wrapper"), [
+    (["sudo", "-A", "provider"], "sudo"),
+    (["env", "X=1", "sudo", "provider"], "sudo"),
+    (["env", "--", "pkexec", "provider"], "pkexec"),
+    (["doas", "provider"], "doas"),
+    (["run0", "provider"], "run0"),
+    (["su", "-c", "provider"], "su"),
+    ([r"C:\Tools\gsudo.exe", "provider"], "gsudo"),
+    (["RUNAS.EXE", "/user:Administrator", "provider"], "runas"),
+])
+def test_an_elevation_wrapper_is_found_through_env(argv: list[str], wrapper: str) -> None:
+    assert elevation_wrapper_in(argv) == wrapper
+
+
+@pytest.mark.parametrize("argv", [
+    None, ["provider", "--stdio"], ["env", "X=1", "provider"], ["provider", "sudo"],
+])
+def test_commands_without_an_elevation_wrapper_pass(argv: list[str] | None) -> None:
+    assert elevation_wrapper_in(argv) is None

@@ -509,7 +509,7 @@ async def test_required_handoff_retries_registration_on_original_native(
         monkeypatch.setattr(recovered, "start_session", start)
         monkeypatch.setattr(recovered, "submit_prompt", seed)
 
-    async def reattach_host(session: Any) -> Any:
+    async def reattach_host(session: Any, **_kwargs: Any) -> Any:
         session.client = rig.client
         session.status = SessionStatus.IDLE
         return True
@@ -571,7 +571,7 @@ async def test_required_registration_failure_detaches_before_normal_send(
         await rig.manager.stop_session(session.session_id, force=True)
         detach.reset_mock()
 
-        async def reattach_host(holder: Any) -> Any:
+        async def reattach_host(holder: Any, **_kwargs: Any) -> Any:
             holder.client = rig.client
             holder.status = SessionStatus.IDLE
             return True

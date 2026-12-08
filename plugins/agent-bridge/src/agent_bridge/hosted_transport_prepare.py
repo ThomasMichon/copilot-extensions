@@ -18,7 +18,9 @@ the ACP session over the Host's reattachable endpoint.
 Never hosted locally: an SSH target or an SSH client command (its agent runs
 under a Session Host on the target machine), a CodeSpace or container venue
 (under its far-side Host), an agent-containers member (its agent runs inside
-the member) and an elevated agent (under an elevated Session Host).
+the member) and an elevated agent (under an elevated Session Host), whether
+the target is marked elevated or its command runs behind an explicit
+elevation wrapper such as ``sudo -A``.
 """
 
 from __future__ import annotations
@@ -87,6 +89,22 @@ def far_side_venue(target: SpawnTarget) -> str | None:
     return None
 
 
+def _elevation_wrapper(target: SpawnTarget) -> str | None:
+    """The explicit elevation wrapper (``sudo -A ...``) a command runs behind.
+
+    ``None`` for an SSH client or ``env -S`` command, which
+    :func:`prepare_hosted_launch` refuses loudly instead.
+    """
+    from .ssh_command_guard import UninspectableCommandError, elevation_wrapper_in, ssh_client_in
+
+    try:
+        if ssh_client_in(target.spawn_command) is not None:
+            return None
+        return elevation_wrapper_in(target.spawn_command)
+    except UninspectableCommandError:
+        return None
+
+
 def _local_host_refusal(target: SpawnTarget) -> str | None:
     """Why ``target``'s agent cannot run under a local Session Host (``None``: it can)."""
     from .transport import _is_agent_containers_target
@@ -114,6 +132,12 @@ def _local_host_refusal(target: SpawnTarget) -> str | None:
             "An elevated agent must run under an elevated Session Host; refusing "
             "to host it under an unelevated local Session Host"
         )
+    if (wrapper := _elevation_wrapper(target)) is not None:
+        return (
+            f"The command runs its agent behind an elevation wrapper ({wrapper!r}); an "
+            "elevated agent must run under an elevated Session Host; refusing to host "
+            "it under an unelevated local Session Host"
+        )
     if _is_agent_containers_target(target):
         return (
             "An agent-containers member runs its agent inside the member; refusing "
@@ -126,8 +150,8 @@ def hostable_locally(target: SpawnTarget) -> bool:
     """Whether session start runs ``target`` under a local Session Host.
 
     True for an unelevated command whose agent runs on this machine; an SSH
-    client command among them is still routed here so that
-    :func:`prepare_hosted_launch` refuses it loudly.
+    client command, or one whose program ``env -S`` hides, is still routed
+    here so that :func:`prepare_hosted_launch` refuses it loudly.
     """
     return _local_host_refusal(target) is None
 
@@ -143,15 +167,20 @@ async def prepare_hosted_launch(
     ACP endpoint as ``ValueError``, everything else as ``RuntimeError``.
     """
     from .connect import ConnectError, ConnectStage
-    from .ssh_command_guard import ssh_client_in
+    from .ssh_command_guard import UninspectableCommandError, ssh_client_in
     from .transport import prepare_command_launch
 
     refusal = _local_host_refusal(target)
-    if refusal is None and (client := ssh_client_in(target.spawn_command)) is not None:
-        refusal = (
-            f"The command runs an SSH client ({client!r}); an SSH agent must run under "
-            "a Session Host on its target machine, never under a local Session Host"
-        )
+    try:
+        client = ssh_client_in(target.spawn_command) if refusal is None else None
+    except UninspectableCommandError as exc:
+        refusal = str(exc)
+    else:
+        if client is not None:
+            refusal = (
+                f"The command runs an SSH client ({client!r}); an SSH agent must run under "
+                "a Session Host on its target machine, never under a local Session Host"
+            )
     if refusal is not None:
         if target.type == "ssh":
             if tracker is not None:
@@ -319,7 +348,8 @@ class _HostedTransportMixin:
         # A strict fresh read: another writer's committed ``retiring`` marker
         # must not hide behind this process's cache, and unreadable storage
         # refuses (``LaunchFencePendingError``) instead of reading as none.
-        previous = manager._admitted_record(session.session_id)
+        # Off the loop: the read waits on the cross-process index lock.
+        previous = await asyncio.to_thread(manager._admitted_record, session.session_id)
         if previous is not None and is_retiring(previous):
             # A committed reap whose exit is not yet confirmed: a launch now
             # would run a second agent beside the stopping one.

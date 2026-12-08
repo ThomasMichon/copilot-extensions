@@ -206,7 +206,7 @@ async def test_concurrent_stopped_retries_reconcile_after_actual_resume_state_ra
     session.status = SessionStatus.STOPPED
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def reattach(retained):
+    async def reattach(retained, **_kwargs):
         assert retained is session
         entered.set()
         await release.wait()

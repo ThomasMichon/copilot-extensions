@@ -22,8 +22,15 @@ class _SessionHostReattachMixin:
         send_resume: bool = False, prune_on_fail: bool = False,
         refresh_relays: bool = False, require_relay_ready: bool = False,
         retained_check: Callable[[], None] | None = None,
+        permission_callback: Any | None = None,
     ) -> bool:
-        """Adopt the existing Host transport; retained completion never prunes or nudges."""
+        """Adopt the existing Host transport; retained completion never prunes or nudges.
+
+        The adopted client keeps the launch's permission posture: a resuming
+        caller's ``permission_callback`` resolves requests, and a launch
+        recorded as manual (``manual_permissions``) never auto-approves after
+        a restart that has no callback to supply.
+        """
         self = cast("SessionManager", self)
         from . import session_manager as core
         from .session_manager import log
@@ -106,11 +113,15 @@ class _SessionHostReattachMixin:
 
             client = core.AcpClient(
                 on_event=_on_acp_event,
+                on_permission=permission_callback,
                 model_override=session.model_override,
                 effort_override=session.effort_override,
                 **client_preferences(session.target, self._db, rec.session_id),
             )
-            if permission_held(self._db, session.target):
+            if (
+                permission_callback is not None or permission_held(self._db, session.target)
+                or (getattr(rec, "extra", {}) or {}).get("manual_permissions") is True
+            ):
                 client.auto_approve = False
             streams.on_transport_lost = client.mark_transport_lost
             # A hosted transport's record names its child's stderr log.
