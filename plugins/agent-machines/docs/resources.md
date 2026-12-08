@@ -640,10 +640,14 @@ boundary and retains the aggregate command budget.
 
 Fleet `install` checks the same policy before scheduler inspection and again
 under the policy writer's existing transaction guard. That guard serializes
-registration admission, not updater lifetime. A declared owner/disable defers
+registration admission, not updater lifetime. A declared owner/disable blocks
 installation, and a `present` resource is blocked in both dry-run and apply
 instead of re-creating or enabling a competing trigger. Invalid policy is an
-error. No existing artifact is retired implicitly: explicit uninstall or an
+error. This remains blocked if policy changes during admission; transient
+transaction contention instead defers. Transaction setup I/O errors return an
+error before entering the backend, without converting later backend failures
+into an unchanged admission result. No existing artifact is retired implicitly:
+explicit uninstall or an
 `absent` resource retains the canonical scheduler lifecycle and its activity,
 definition and unknown-outcome checks. Independent self-update scheduling
 remains available. Both scheduler resources preserve reconciliation's

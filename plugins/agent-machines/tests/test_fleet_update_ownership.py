@@ -63,7 +63,7 @@ def test_fleet_registration_refuses_before_backend(
     result = fleet_update.reconcile_scheduled_task(
         "sweep", desired_present=True, home=tmp_path, runner=forbidden,
     )
-    assert result.status == ("error" if owner == "refused" else "deferred")
+    assert result.status == ("error" if owner == "refused" else "blocked")
     assert not result.changed and not result.ok
 
 
@@ -76,6 +76,43 @@ def test_fleet_registration_serializes_with_policy_writer(
             "sweep", desired_present=True, home=tmp_path, runner=forbidden,
         )
     assert result.status == "deferred" and not result.changed
+
+
+def test_fleet_resource_reports_policy_change_during_admission_as_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @contextmanager
+    def enter(home: Path | None) -> Iterator[None]:
+        write_policy(tmp_path)
+        with ownership.suite_update_transaction(home):
+            yield
+
+    monkeypatch.setattr(fleet_update, "suite_update_transaction", enter)
+    monkeypatch.setattr(fleet_update, "_reconcile_scheduled_task", forbidden)
+    result = FleetUpdateResourceHandler().apply(
+        resource("fleet-update"),
+        ResourceContext(tmp_path, {}, "windows", runner=forbidden),
+        False,
+    )
+    assert result.status == "blocked" and not result.ok and not result.changed
+    assert result.blocked_reason is not None
+
+
+def test_transaction_setup_error_is_a_resource_error_before_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "manager" / "automatic-updates"
+    path.parent.mkdir()
+    path.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(fleet_update, "_reconcile_scheduled_task", forbidden)
+    result = FleetUpdateResourceHandler().apply(
+        resource("fleet-update"),
+        ResourceContext(tmp_path, {}, "windows", runner=forbidden),
+        False,
+    )
+    assert result.status == "error" and not result.ok and not result.changed
+    assert "admission is unavailable" in result.detail
+    assert path.read_text(encoding="utf-8") == "not a directory"
 
 
 def test_fleet_registration_holds_admission_through_backend(
@@ -115,7 +152,24 @@ def test_fleet_registration_rechecks_policy_after_admission(
     result = fleet_update.reconcile_scheduled_task(
         "sweep", desired_present=True, home=tmp_path, runner=forbidden,
     )
-    assert result.status == "deferred" and not result.changed
+    assert result.status == "blocked" and not result.changed
+
+
+def test_backend_io_failure_is_not_reported_as_unchanged_admission_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    effect = tmp_path / "scheduler-effect"
+
+    def reconcile(tier: str, **kwargs: Any) -> NoReturn:
+        effect.write_text("changed", encoding="utf-8")
+        raise OSError("failure after backend entry")
+
+    monkeypatch.setattr(fleet_update, "_reconcile_scheduled_task", reconcile)
+    with pytest.raises(OSError, match="after backend entry"):
+        fleet_update.reconcile_scheduled_task(
+            "sweep", desired_present=True, home=tmp_path, runner=forbidden,
+        )
+    assert effect.read_text(encoding="utf-8") == "changed"
 
 
 @pytest.mark.parametrize("owner", ["manager", "external", "disabled", "refused"])

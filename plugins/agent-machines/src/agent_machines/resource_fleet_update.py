@@ -175,6 +175,13 @@ class FleetUpdateResourceHandler(ResourceHandler):
             runner=runner,
             home=ctx.home,
         )
+        if reconcile.status == "blocked":
+            return ResourceResult(
+                self.TYPE, resolved.id, reconcile.changed, False, "blocked",
+                detail=reconcile.detail,
+                blocked_reason=reconcile.detail,
+                commands=reconcile.commands,
+            )
         if reconcile.status == "deferred":
             return ResourceResult(
                 self.TYPE,

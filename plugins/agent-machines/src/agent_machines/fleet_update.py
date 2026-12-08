@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -194,21 +195,27 @@ def reconcile_scheduled_task(
         if ownership.blocks_legacy_schedule:
             return ScheduledTaskReconcileResult(
                 tier, "present",
-                "error" if ownership.state == "refused" else "deferred",
+                "error" if ownership.state == "refused" else "blocked",
                 False, ownership.detail + "; no legacy fleet registration",
             )
         return None
 
     if blocked := refusal():
         return blocked
-    try:
-        # Serialize registration admission with policy changes, not update execution.
-        with suite_update_transaction(home):
-            return refusal() or reconcile()
-    except CutoverLockedError as exc:
-        return ScheduledTaskReconcileResult(
-            tier, "present", "deferred", False, str(exc),
-        )
+    with ExitStack() as stack:
+        try:
+            # Serialize registration admission with policy changes, not update execution.
+            stack.enter_context(suite_update_transaction(home))
+        except CutoverLockedError as exc:
+            return ScheduledTaskReconcileResult(
+                tier, "present", "deferred", False, str(exc),
+            )
+        except OSError as exc:
+            return ScheduledTaskReconcileResult(
+                tier, "present", "error", False,
+                f"fleet registration admission is unavailable: {exc}",
+            )
+        return refusal() or reconcile()
 
 
 def scheduled_task_status(
