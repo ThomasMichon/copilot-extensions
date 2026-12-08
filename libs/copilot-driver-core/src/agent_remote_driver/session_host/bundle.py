@@ -50,6 +50,8 @@ _DRIVER_MODULES = (
     "session_host/launcher.py",
     "session_host/host_state.py",
     "session_host/host_custody.py",
+    "session_host/host_registration.py",
+    "session_host/strict_json.py",
     "session_host/startup_admission.py",
     "session_host/legacy_launcher.py",
     "session_host/receiver_policy.py",
