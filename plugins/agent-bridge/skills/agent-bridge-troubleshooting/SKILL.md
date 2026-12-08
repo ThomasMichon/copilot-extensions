@@ -94,6 +94,20 @@ Do not `end` + `create`, start a replacement session, or restart the daemon.
 safe way for a host agent to distinguish an interrupted client stream from a
 still-running, idle, stopped-but-resumable, or genuinely unhealthy session.
 
+### Cross-machine contact returns 503
+
+Keep the exact conversation and configured `--host`. Check the error reason,
+not just the status number:
+
+- `bridge_inventory_incomplete`: the selected inventory could not establish
+  the target. Check the project scope and the named host. Do not fall back to
+  a profile send, which can start a different conversation.
+- `carrier_unavailable` or `remote_bridge_unavailable`: follow the
+  [transport failure procedure](../../docs/transport-diagnostics.md). Do not
+  infer that the host or conversation is down.
+- Accepted prompt, then unavailable result: the send already succeeded.
+  Inspect the original receipt and conversation. Do not resend.
+
 ### Unexpected resume/protocol behavior -- preserve and file
 
 A resume that fails, remains contradictory, or repeatedly disconnects -- and

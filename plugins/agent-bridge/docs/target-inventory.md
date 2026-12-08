@@ -1141,11 +1141,10 @@ JSON returns the native admission receipt with `bridge` and `outcome`;
 not completed work or model-facing consumption. Text with `--no-wait` prints
 the bound admission and key, then returns. These modes need no result reader.
 
-Managed default text mode waits for the admitted turn's bounded completed result.
-It preflights the existing exact native-result provider before admission.
-Missing support refuses before the prompt, rather than silently dropping
-the wait. After admission, each cursor-neutral snapshot pins the same host,
-owner and native ID. Only a completed result with the receipt's exact
+Managed default text mode attempts to read the admitted turn's bounded
+completed result. It does not require the result reader to be available
+before admission. After admission, each cursor-neutral snapshot pins the same
+host, owner and native ID. Only a completed result with the receipt's exact
 `turn_index` is printed. An older idle/result observation cannot complete
 the wait, and a later turn or successor is never printed as this result.
 The existing command timeout bounds the wait, while each snapshot retains

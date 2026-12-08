@@ -50,9 +50,9 @@ description: >
 The session-start catalog is intentionally a **static breadcrumb**, not a
 topology snapshot. It maps the logical command to its owning payload and may
 eventually name stable machine/repository pivots, but it never enumerates
-worktrees, sessions, or other fast-changing state. Query `agents`, `sessions`,
-or the relevant repository at the point of use so ephemeral resources cannot
-go stale in initial context.
+worktrees, sessions, or other fast-changing state. Use
+`<agent-bridge catalog argv[0]> list --active --fleet --json` to find active
+conversations at the point of use.
 
 ## Unexpected behavior is a troubleshooting event, not repair authorization
 
@@ -62,7 +62,7 @@ state is unclear, use `<agent-bridge catalog argv[0]> peek <sid>` first; do not 
 and do not clear, end, or replace it.
 
 For genuinely **unexpected** bridge, provider, or session behavior -- a resume
-that fails or does not settle promptly, a 409/500, repeated disconnects, an
+that fails or does not settle promptly, a 409/500/503, repeated disconnects, an
 apparently aborted turn, a relay/auth failure, or a session whose state does not
 match the client result -- invoke and follow the
 **`agent-bridge-troubleshooting` skill first**. It is the operational guidebook;
@@ -108,8 +108,14 @@ problems:
 
 **Rule:** When asked to "talk to", "send to", "relay to", or "communicate with"
 a named bridge agent/venue, use the Bridge CLI, not the Task tool. For an
-existing exact conversation, use `send <exact-id> "prompt"` with its project
-scope. For topology/profile/venue matching and its existing implicit startup,
+existing exact conversation, use its ID or handle with `read` or `send`,
+regardless of CLI or ACP hosting. For a remote conversation, use
+`--host <configured-host>` and select the target's registered project scope
+(`--all-projects` if the target is outside the current project).
+`--machine` filters results; it does not select a transport.
+For a send receipt without waiting for a result, use `--json` or `--no-wait`.
+An accepted send with an unavailable result is not a failed send.
+For topology/profile/venue matching and its existing implicit startup,
 use `send <agent-name> "prompt" --legacy-selector`. Never use the
 Task tool for live cross-boundary communication -- it cannot
 reach those bridge venues.

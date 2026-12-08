@@ -1,0 +1,9 @@
+{
+  "comment": "Admit exact remote prompts independently of result observation and clarify cross-machine contact guidance.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
