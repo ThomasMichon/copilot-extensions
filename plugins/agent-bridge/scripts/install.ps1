@@ -3331,8 +3331,9 @@ function Invoke-Uninstall {
             $owner.ReturnValue -eq 0 -and $owner.Sid -eq $currentSid
         }
         # A Bridge daemon may run a uv-store interpreter outside the install root,
-        # so it is found four ways: its image under the root, the active.json
-        # active/previous generations, the PID receipt and the endpoint listeners.
+        # so it is found five ways: its image under the root, the active.json
+        # active/previous generations, its serving-launch-<id>.json receipt, the
+        # PID receipt and the endpoint listeners.
         # Every such process must be this user's daemon, and one outside the root
         # must also be named by a birth-bound receipt in this root (active.json or
         # its serving-launch-<id>.json), because the same user may run another
@@ -3361,6 +3362,14 @@ function Invoke-Uninstall {
             }
             $false
         }
+        # A passive successor is named by its own birth-bound serving-launch-<id>.json.
+        $hasServingLaunch = {
+            param($row)
+            if ([string]$row.CommandLine -notmatch '(?i)\s--serving-launch-id[\s=]"?([0-9a-f]{32})"?(?=\s|$)') { return $false }
+            $launchId = $Matches[1]
+            $record = & $readReceipt "serving-launch-$launchId.json"
+            ([string](& $field $record 'launch_id') -eq $launchId) -and (& $isBornAs $row @($record))
+        }
         $activeUsable = (Test-Path -LiteralPath (Join-Path $root 'active.json')) -and -not (Test-ActiveIsForward)
         $activeEntries = @()
         if ($activeUsable) {
@@ -3374,8 +3383,8 @@ function Invoke-Uninstall {
             $image = [string]$row.ExecutablePath -replace '^\\\\\?\\', ''
             if ($image.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
                 $inRootIds += [int]$row.ProcessId
-            } elseif ($activeEntries.Count -and (& $isBornAs $row $activeEntries)) {
-                # A draining previous generation may hold neither the PID receipt nor the port.
+            } elseif (($activeEntries.Count -and (& $isBornAs $row $activeEntries)) -or (& $hasServingLaunch $row)) {
+                # A draining previous generation or a passive successor may hold neither the PID receipt nor the port.
                 $candidateIds += [int]$row.ProcessId
             }
         }
@@ -3402,16 +3411,9 @@ function Invoke-Uninstall {
                 throw "Runtime still in use by an unclassified process (pid=$candidateId)"
             }
             if (-not (& $isCurrentUser $row)) { throw 'Bridge daemon user ownership cannot be validated' }
-            if ($candidateId -notin $inRootIds) {
-                $entries = $activeEntries
-                if ([string]$row.CommandLine -match '(?i)\s--serving-launch-id[\s=]"?([0-9a-f]{32})"?(?=\s|$)') {
-                    $launchId = $Matches[1]
-                    $record = & $readReceipt "serving-launch-$launchId.json"
-                    if ([string](& $field $record 'launch_id') -eq $launchId) { $entries += $record }
-                }
-                if (-not (& $isBornAs $row $entries)) {
-                    throw "Bridge process does not belong to this install root (pid=$candidateId)"
-                }
+            if ($candidateId -notin $inRootIds -and
+                -not (($activeEntries.Count -and (& $isBornAs $row $activeEntries)) -or (& $hasServingLaunch $row))) {
+                throw "Bridge process does not belong to this install root (pid=$candidateId)"
             }
             $owned += $row
         }

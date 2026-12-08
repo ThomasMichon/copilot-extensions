@@ -557,15 +557,15 @@ function Resolve-UvManagedPatchVersion {
     if ($PythonVersion -notmatch '^(?:cpython@)?([0-9]+)\.([0-9]+)$') { return $null }
     $major = [int]$Matches[1]
     $minorNumber = [int]$Matches[2]
-    # Ask uv itself for the exact patch versions it knows for this minor (its
-    # bundled download metadata; no network), then
-    # confirm each through uv's own exact managed lookup. Neither call resolves
-    # the minor-version junction, so the selection never depends on uv's
-    # on-disk directory naming.
+    # Ask uv itself for the managed patch versions of this minor that are
+    # already installed (never the download catalogue, so a cold host makes no
+    # lookup), then confirm the highest through uv's own exact managed lookup.
+    # Neither call resolves the minor-version junction, so the selection never
+    # depends on uv's on-disk directory naming.
     $previousErrorAction = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $listing = (& $UvCommand python list "$major.$minorNumber" --managed-python --all-versions --output-format json 2>$null | Out-String).Trim()
+        $listing = (& $UvCommand python list "$major.$minorNumber" --managed-python --only-installed --all-versions --output-format json 2>$null | Out-String).Trim()
         $listExit = $LASTEXITCODE
     } catch {
         return $null

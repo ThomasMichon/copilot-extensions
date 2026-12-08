@@ -71,11 +71,12 @@ PowerShell constructor resolves it to the highest installed exact `X.Y.Z`
 managed interpreter that UV itself reports and uses that patch for both the
 signed-copy lookup and `uv venv`. This avoids UV's minor-version link, which
 Windows RedirectionGuard rejects (`os error 448`, for example on Microsoft Dev
-Box or in SSH logon sessions). It lists candidate patches with
-`uv python list X.Y --managed-python --all-versions` and confirms each with
-`uv python find X.Y.Z --managed-python`, neither of which reads UV's on-disk
-layout or the refused link. When no patch is installed yet, the request stays
-`X.Y` and UV acquires it. Reused environments make no UV call. It
+Box or in SSH logon sessions). It lists installed patches with
+`uv python list X.Y --managed-python --only-installed --all-versions` and
+confirms the highest with `uv python find X.Y.Z --managed-python`, neither of
+which reads UV's on-disk layout or the refused link. When no patch is installed
+yet, the list is empty, no lookup runs, the request stays `X.Y` and UV acquires
+it. Reused environments skip patch-version resolution. It
 still requires UV-managed selection and never falls back to another minor.
 
 The shell-native `resolve_uv_runtime_python` adapter selects an already-resolved

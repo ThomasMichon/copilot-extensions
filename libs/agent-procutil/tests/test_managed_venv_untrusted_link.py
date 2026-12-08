@@ -24,8 +24,9 @@ def test_powershell_constructor_requests_exact_patch_instead_of_untrusted_minor_
 ) -> None:
     engine = _materialized_engine(tmp_path)
     uv, trace, slot = _uv(tmp_path)
-    listing = [_entry("3.11.99"), _entry("3.11.18"), _entry("3.11.7"), _entry("3.11.20", "pypy"),
-               _entry("3.11.19", variant="freethreaded"), _entry("3.12.30")]
+    # A large download catalogue: only installed patches may cost a `uv python find`.
+    listing = [*(_entry(f"3.11.{patch}") for patch in range(30, 100)), _entry("3.11.18"), _entry("3.11.7"),
+               _entry("3.11.20", "pypy"), _entry("3.11.19", variant="freethreaded"), _entry("3.12.30")]
     installed_patches = "3.11.7,3.11.18,3.11.19,3.11.20,3.12.30" if installed else "3.12.30"
     result = _powershell(host, tmp_path, f"""
 . {_quote(engine / 'installer-engine.ps1')}
@@ -41,7 +42,11 @@ if (-not $accepted) {{ exit 1 }}
     requested = [call[call.index("--python") + 1] for call in calls if call[0] == "venv"]
     assert all("--managed-python" in call for call in calls if call[0] == "venv")
     assert not any(call[:2] == ["python", "dir"] for call in calls)
-    assert ["python", "list", "3.11", "--managed-python", "--all-versions", "--output-format", "json"] in calls
+    assert ["python", "list", "3.11", "--managed-python", "--only-installed", "--all-versions",
+            "--output-format", "json"] in calls
+    # Spawn count: a cold host runs no patch lookup; a warm host validates only the highest installed patch.
+    finds = [call for call in calls if call[:2] == ["python", "find"] and call[-1].startswith("3.11.")]
+    assert len(finds) == (1 if installed else 0), calls
     # A single uv venv attempt: the exact patch is chosen up front, never by retrying after a refusal.
     if installed:
         assert result.returncode == 0, result.stdout + result.stderr
@@ -79,7 +84,8 @@ if (-not $accepted) {{ exit 1 }}
     construction = [call for call in calls if call[0] == "venv"]
     assert [call[call.index("--python") + 1] for call in construction] == [patch]
     assert signed_requests.read_text().split() == [patch]
-    resolve = ["python", "list", minor, "--managed-python", "--all-versions", "--output-format", "json"]
+    resolve = ["python", "list", minor, "--managed-python", "--only-installed", "--all-versions",
+               "--output-format", "json"]
     assert calls.index(resolve) < calls.index(construction[0])
 
 

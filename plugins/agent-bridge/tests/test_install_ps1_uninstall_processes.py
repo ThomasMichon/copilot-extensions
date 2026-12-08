@@ -181,6 +181,26 @@ def test_draining_previous_generation_child_blocks_uninstall(tmp_path: Path, nam
     assert outcome.startswith("THROW:Bridge still owns a live child/transport (pid=4400)")
 
 
+_INCUMBENT = f'"{_UV_PYTHON}" -X utf8 -m agent_bridge start --port {_ACTIVE_PORT}'
+
+
+def _incumbent_and_successor(tmp_path: Path, extra: list[dict[str, object]]) -> str:
+    """Only serving-launch-<id>.json names successor 4300; the PID receipt and listener name incumbent 4100."""
+    rows = [_row(4100, 1, "python.exe", _UV_PYTHON, _INCUMBENT),
+            _row(4300, 1, "python.exe", _UV_PYTHON, _DAEMON), *extra]
+    return _classify(tmp_path, rows, receipt=4100, listeners=[_listener(4100)],
+                     active={"active": _proof(4100)}, launch={"launch_id": _LAUNCH, **_proof(4300)})
+
+
+def test_passive_successor_named_only_by_its_serving_launch_receipt_is_discovered(tmp_path: Path) -> None:
+    assert _incumbent_and_successor(tmp_path, []) == "OWNED:4100,4300"
+
+
+def test_passive_successor_child_blocks_uninstall_before_the_incumbent_stops(tmp_path: Path) -> None:
+    outcome = _incumbent_and_successor(tmp_path, [_row(4400, 4300, "ssh.exe", r"C:\tools\ssh.exe", "ssh.exe")])
+    assert outcome.startswith("THROW:Bridge still owns a live child/transport (pid=4400)")
+
+
 def test_recycled_previous_pid_is_ignored(tmp_path: Path) -> None:
     rows = [_row(4100, 1, "python.exe", _UV_PYTHON, _DAEMON),
             _row(4300, 1, "notepad.exe", r"C:\Windows\notepad.exe", "notepad.exe")]
