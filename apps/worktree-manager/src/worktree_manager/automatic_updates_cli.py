@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
@@ -151,7 +152,17 @@ def require_legacy_root_binding(root: Path) -> None:
             )
 
 
-def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
+def _result(
+    args: argparse.Namespace, root: Path, *, progress: dict[str, object] | None = None,
+) -> dict[str, object]:
+    with ExitStack() as selection_custody:
+        return _execute_result(args, root, selection_custody, progress)
+
+
+def _execute_result(
+    args: argparse.Namespace, root: Path, selection_custody: ExitStack,
+    progress: dict[str, object] | None,
+) -> dict[str, object]:
     from .automatic_updates_autostart import inspect_autostart, register_autostart
     from .automatic_updates_process import ensure_worker, selected_slot, worker_status
 
@@ -203,6 +214,7 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
         elif worker_status(root)["running"]:
             raise PolicyError("the previous Manager worker must finish draining before handover")
     legacy_blocker = None
+    selected_receiver = None
     with CutoverLock(state_dir(root) / "update-transaction") as transaction:
         if owner != "disabled":
             from .automatic_updates_legacy import require_legacy_retired
@@ -210,14 +222,24 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
             if owner == "manager":
                 from .automatic_updates_legacy import require_engine_admission
 
+                if sys.platform == "win32":
+                    from .automatic_updates_support import require_windows_worker
+
+                    selected_receiver = require_windows_worker(root)
                 require_engine_admission(args.project)
             require_legacy_retired()
+        if selected_receiver is not None:
+            from .automatic_updates_support import hold_windows_selection
+
+            selection_custody.enter_context(hold_windows_selection(root, selected_receiver))
         policy = configure(
             root, owner=owner, provenance=str(planned["provenance"]),
             interval_seconds=args.interval_seconds, project=args.project,
             external_controller=args.controller, harness=args.action == "enroll",
             held_update=transaction,
         )
+        if progress is not None:
+            progress["policy"] = asdict(policy)
         if owner == "disabled":
             from .automatic_updates_legacy import require_legacy_retired
 
@@ -245,12 +267,18 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
                 "existing Manager worker drains any active update before exiting"
             ),
         }
+    if progress is not None:
+        progress["stage"] = "startup"
     startup = register_autostart(root)
+    if progress is not None:
+        progress["startup"] = startup
     if startup.get("activation") == "blocked":
         return {
             "state": "blocked", "policy": asdict(policy), "startup": startup,
             "worker": worker_status(root),
         }
+    if progress is not None:
+        progress["stage"] = "worker"
     worker = ensure_worker(root)
     if worker.get("activation") == "blocked":
         return {
@@ -265,10 +293,11 @@ def _result(args: argparse.Namespace, root: Path) -> dict[str, object]:
     return {"policy": asdict(policy), "startup": startup, "worker": worker}
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, schema: str | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     root = (args.root or default_root()).expanduser().absolute()
+    progress: dict[str, object] | None = {} if schema is not None else None
     try:
         if args.apply and args.action in ("enable", "enroll", "external") and (
             args.action != "enroll" or not load_policy(root).user_disabled
@@ -280,19 +309,23 @@ def main(argv: list[str]) -> int:
             return run_worker(root, standby=args.standby)
         preview = args.action in ("enable", "enroll", "disable", "external") and not args.apply
         if args.action in ("status", "ownership") or preview:
-            result = _result(args, root)
+            result = _result(args, root, progress=progress)
         else:
             with CutoverLock(state_dir(root) / "enrollment"):
-                result = _result(args, root)
+                result = _result(args, root, progress=progress)
     except OwnedCleanupError:
         raise
     except (OSError, PolicyError, CutoverLockedError, RuntimeError, subprocess.SubprocessError) as exc:
-        result = {"state": "blocked", "reason": str(exc), "root": str(root)}
+        result = {**(progress or {}), "state": "blocked", "reason": str(exc), "root": str(root)}
+        if schema is not None:
+            result.update(schema=schema, version=1)
         if args.json:
             print(json.dumps(result, sort_keys=True))
         else:
             print(f"automatic updates: blocked: {exc}", file=sys.stderr)
         return 1
+    if schema is not None:
+        result.update(schema=schema, version=1)
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:

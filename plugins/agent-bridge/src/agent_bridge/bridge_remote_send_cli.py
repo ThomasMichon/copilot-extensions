@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 def send(client: Any, args: argparse.Namespace, row: dict[str, Any], prompt: str) -> None:
     from . import __main__ as core
-    from .bridge_observation_cli import _Target, _snapshot
+    from .bridge_observation_cli import _Target
     from .bridge_send_cli import _refuse, _unknown
     from .client import BridgeClientError, BridgeConnectionError
     from .client_read_budget import ReadDeadlineExpired
@@ -32,14 +32,6 @@ def send(client: Any, args: argparse.Namespace, row: dict[str, Any], prompt: str
         _refuse(args, "bridge_send_options", "--sender and --reply-to require a registered-session inbox")
     target = _Target(managed, False, row["session_id"], args.host)
     wait = not args.json and not args.no_wait
-    if wait:
-        try:
-            _snapshot(client, target, max_items=1, max_text_chars=256)
-        except (
-            BridgeClientError, BridgeConnectionError, OSError, ReadDeadlineExpired,
-            http.client.HTTPException, UnicodeError, json.JSONDecodeError,
-        ) as exc:
-            _refuse(args, "bridge_result_unavailable", str(exc))
     key = getattr(args, "idempotency_key", None)
     if key is None:
         key = uuid.uuid4().hex

@@ -373,10 +373,91 @@ test("scoped refresh fails closed when a concurrent writer replaces its result",
     }
     return result;
   };
-  await assert.rejects(gate.backfill({ github, context, core: core(), pullRequest: 1 }),
-    /status changed during reconciliation/);
+  const pauses = [];
+  await assert.rejects(gate.backfill({
+    github, context, core: core(), pullRequest: 1, pause: async (ms) => { pauses.push(ms); },
+  }), /status changed during reconciliation/);
+  assert.deepEqual(pauses, []);
   assert.equal(created.at(-1).state, "failure");
   assert.equal(created.at(-1).description, SUPERSEDED);
+});
+
+test("scoped refresh retries bounded stale read-backs until the written status is visible", async () => {
+  const values = [{ ...pr(marker), number: 1 }];
+  const { github, created } = headFixture(values);
+  const list = github.rest.repos.listCommitStatusesForRef;
+  let reads = 0;
+  github.rest.repos.listCommitStatusesForRef = async (options) => {
+    reads++;
+    const full = await list(options);
+    if (reads === 1) return { data: [] };
+    if (reads === 2) return { data: full.data.slice(1) };
+    return full;
+  };
+  const pauses = [];
+  await gate.backfill({
+    github, context, core: core(), pullRequest: 1, pause: async (ms) => { pauses.push(ms); },
+  });
+  assert.equal(reads, 3);
+  assert.deepEqual(pauses, [500, 1000]);
+  assert.deepEqual(created.map((status) => status.state), ["pending", "success"]);
+});
+
+test("scoped refresh waits past a stale older identical success and fails closed if still invisible", async () => {
+  const values = [{ ...pr(marker), number: 1 }];
+  const { github, created } = headFixture(values);
+  await gate.backfill({ github, context, core: core(), pullRequest: 1, pause: async () => {} });
+  const prior = (await github.rest.repos.listCommitStatusesForRef({ ref: "head" })).data;
+  const list = github.rest.repos.listCommitStatusesForRef;
+  let reads = 0;
+  github.rest.repos.listCommitStatusesForRef = async (options) => {
+    reads++;
+    return reads === 1 ? { data: prior } : list(options);
+  };
+  const pauses = [];
+  await gate.backfill({
+    github, context, core: core(), pullRequest: 1, pause: async (ms) => { pauses.push(ms); },
+  });
+  assert.equal(reads, 2);
+  assert.deepEqual(pauses, [500]);
+  assert.equal(created.at(-1).state, "success");
+
+  const stuck = headFixture([{ ...pr(marker), number: 1 }]);
+  const stuckList = stuck.github.rest.repos.listCommitStatusesForRef;
+  stuck.github.rest.repos.listCommitStatusesForRef = async (options) => {
+    const full = await stuckList(options);
+    return { data: full.data.slice(1) };
+  };
+  const stuckPauses = [];
+  await assert.rejects(gate.backfill({
+    github: stuck.github, context, core: core(), pullRequest: 1, pause: async (ms) => { stuckPauses.push(ms); },
+  }), /not visible after reconciliation/);
+  assert.deepEqual(stuckPauses, [500, 1000, 2000, 4000]);
+  assert.equal(stuck.created.at(-1).state, "failure");
+  assert.equal(stuck.created.at(-1).description, SUPERSEDED);
+});
+
+test("scoped refresh handles read-backs without numeric status ids safely", async () => {
+  const { github, created } = headFixture([{ ...pr(marker), number: 1 }]);
+  const create = github.rest.repos.createCommitStatus;
+  const list = github.rest.repos.listCommitStatusesForRef;
+  github.rest.repos.createCommitStatus = async (status) => {
+    await create(status);
+    return { data: {} };
+  };
+  let reads = 0;
+  github.rest.repos.listCommitStatusesForRef = async (options) => {
+    reads++;
+    const full = await list(options);
+    return { data: (reads === 1 ? full.data.slice(1) : full.data).map(({ id, ...rest }) => rest) };
+  };
+  const pauses = [];
+  await gate.backfill({
+    github, context, core: core(), pullRequest: 1, pause: async (ms) => { pauses.push(ms); },
+  });
+  assert.equal(reads, 2);
+  assert.deepEqual(pauses, [500]);
+  assert.deepEqual(created.map((status) => status.state), ["pending", "success"]);
 });
 
 test("statuses from another creator are never treated as an existing result", async () => {
