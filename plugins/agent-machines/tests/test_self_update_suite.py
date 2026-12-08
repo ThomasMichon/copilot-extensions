@@ -15,6 +15,8 @@ from agent_procutil.owned_process import OwnedCleanupError
 from agent_machines import automatic_update_ownership as ownership
 from agent_machines import runtime_repair, self_update, self_update_state, self_update_suite
 from agent_machines import self_update_types
+from agent_machines import reconcile, resources
+from agent_machines.manifest import RequirementPackage
 from agent_machines.self_update_types import CommandResult, StepResult
 
 
@@ -293,3 +295,76 @@ def test_qualification_consumes_execution_budget_before_dispatch(
     assert len(calls) == (1 if expires else 2)
     assert result.returncode == (124 if expires else 0)
     assert result.dispatch_attempted is (not expires)
+
+
+@pytest.mark.parametrize("selector", ["-p", "--project"])
+def test_qualification_carries_project_from_neutral_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str,
+) -> None:
+    neutral = tmp_path / "scheduled-task"
+    neutral.mkdir()
+    monkeypatch.chdir(neutral)
+    selected = runtime_repair.EngineSelection(["retained"], tmp_path / "engine", {})
+    monkeypatch.setattr(runtime_repair, "select_engine", lambda home: selected)
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if "--inventory" in argv:
+            assert argv == ["retained", "-p", "example", "update", "--inventory", "--json"]
+            return subprocess.CompletedProcess(argv, 0, _inventory(selected), "")
+        assert argv == ["retained", selector, "example", "update", "--auto", "--no-manager"]
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(runtime_repair, "run_caller_owned", run)
+    result = self_update_types.default_command_runner(
+        ["agent-worktrees", selector, "example", "update", "--auto", "--no-manager"],
+    )
+    assert result.returncode == 0 and len(calls) == 2
+
+
+def test_restore_passes_declared_repository_project_to_runtime_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projects: list[str | None] = []
+    package = RequirementPackage(
+        "example/maintenance", 1, {}, source_repo="example", source_anchor=tmp_path,
+    )
+
+    def checks(**kwargs: Any) -> list[resources.ResourceResult]:
+        projects.append(kwargs["project"])
+        return []
+
+    monkeypatch.setattr(reconcile, "runtime_spot_check_results", checks)
+    result = reconcile.restore(
+        [package], "box-1", plat="linux", home=tmp_path, dry_run=True, maintenance_safe=True,
+    )
+    assert result.ok and projects == ["example"]
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_dispatch_timeout_retains_request_and_log_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binary: bool,
+) -> None:
+    selected = runtime_repair.EngineSelection(["retained"], tmp_path / "engine", {})
+    monkeypatch.setattr(runtime_repair, "select_engine", lambda home: selected)
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if "--inventory" in argv:
+            return subprocess.CompletedProcess(argv, 0, _inventory(selected), "")
+        raise subprocess.TimeoutExpired(
+            argv, kwargs["timeout"],
+            output=b"request-42 accepted\n" if binary else "request-42 accepted\n",
+            stderr=b"progress: fixture.log\n\xff" if binary else "progress: fixture.log\n",
+        )
+
+    monkeypatch.setattr(runtime_repair, "run_caller_owned", run)
+    result = self_update_types.default_command_runner(
+        ["agent-worktrees", "-p", "example", "update", "--auto"],
+    )
+    assert result.returncode == 124 and result.dispatch_attempted is True
+    assert result.stdout == "request-42 accepted\n"
+    assert "progress: fixture.log" in result.stderr and "outcome unconfirmed" in result.stderr
+    assert len(calls) == 2

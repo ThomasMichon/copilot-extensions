@@ -567,10 +567,15 @@ The production automatic-update transport selects and qualifies the retained
 Engine through the same read-only boundary used for runtime repair, then leaves
 admission and execution with its existing queue and borrowed receiver. An early
 policy observation or a lock around a waiting caller is not lifetime ownership.
+Qualification retains the request's explicit project selector even from a
+neutral scheduled-task working directory. Maintenance restore supplies a
+resolved repository project to its runtime checks when available.
 
 Pre-dispatch qualification failures still permit independent restore but cannot
 advance last-success. An attempted failed or unconfirmed update blocks restore;
-its original exit/output and completed project steps remain visible. Selection
+its original exit/output and completed project steps remain visible.
+Timeout results retain captured request IDs, log paths and progress streams
+alongside the uncertainty diagnostic. Selection
 and qualification consume the existing execution allowance rather than restarting
 it for dispatch. Unsettled transport cleanup propagates without another cleanup
 retry at each orchestration layer. Explicit/manual transport, watchdog behavior

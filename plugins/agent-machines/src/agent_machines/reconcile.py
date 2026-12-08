@@ -159,6 +159,7 @@ def runtime_spot_check_results(
     plat: str,
     dry_run: bool,
     runner: _runtime_repair.CommandRunner = _runtime_command_runner,
+    project: str | None = None,
 ) -> list[_resources.ResourceResult]:
     """Spot-check installed runtime plugins during maintenance-safe restores.
 
@@ -210,7 +211,7 @@ def runtime_spot_check_results(
             continue
         try:
             selection = _runtime_repair.select_engine(home)
-            repair_cmd = _runtime_repair.repair_command(selection, name, runner=runner)
+            repair_cmd = _runtime_repair.repair_command(selection, name, runner=runner, project=project)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             _runtime_repair.settle_transport_cleanup(exc)
             detail = _runtime_detail(check, check_error)
@@ -677,7 +678,10 @@ def restore(
         )
         if maintenance_safe and resource_types is None:
             resource_results.extend(
-                runtime_spot_check_results(home=home_path, plat=plat, dry_run=dry_run)
+                runtime_spot_check_results(
+                    home=home_path, plat=plat, dry_run=dry_run,
+                    project=next((name for name in sorted(ctx.repo_paths) if name), None),
+                )
             )
         resource_results.extend(
             _resources.apply_resources(

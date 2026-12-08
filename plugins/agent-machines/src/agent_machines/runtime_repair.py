@@ -135,10 +135,11 @@ def run_command(
 
 def qualify_engine(
     selection: EngineSelection, *, runner: CommandRunner, timeout: int = 60,
+    project: str | None = None,
 ) -> None:
     """Require actual receiver support before sending automatic update intent."""
     result = runner(
-        [*selection.prefix, "update", "--inventory", "--json"],
+        [*selection.prefix, *(["-p", project] if project else []), "update", "--inventory", "--json"],
         timeout=timeout, environment=selection.environment,
     )
     if result.returncode:
@@ -177,10 +178,12 @@ def qualify_engine(
 
 def repair_command(
     selection: EngineSelection, name: str, *, runner: CommandRunner,
+    project: str | None = None,
 ) -> list[str]:
     """Select the existing same-version repair form only after qualification."""
-    qualify_engine(selection, runner=runner)
+    qualify_engine(selection, runner=runner, project=project)
     return [
-        *selection.prefix, "update", "--phase", "runtimes", "--plugin", name,
+        *selection.prefix, *(["-p", project] if project else []),
+        "update", "--phase", "runtimes", "--plugin", name,
         "--force-runtime", name, "--auto", "--no-manager",
     ]

@@ -41,7 +41,10 @@ def run_selected_automatic_update(
         remaining()
         selected = runtime_repair.select_engine(Path.home())
         run = partial(runtime_repair.run_command, cwd=cwd)
-        runtime_repair.qualify_engine(selected, runner=run, timeout=min(60, remaining()))
+        project = argv[2] if len(argv) > 2 and argv[1] in {"-p", "--project"} else None
+        runtime_repair.qualify_engine(
+            selected, runner=run, timeout=min(60, remaining()), project=project,
+        )
         command = [*selected.prefix, *argv[1:]]
         execution_timeout = remaining()
         attempted = True
@@ -54,12 +57,23 @@ def run_selected_automatic_update(
         )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         runtime_repair.settle_transport_cleanup(error)
+        stdout, stderr = "", ""
+        if isinstance(error, subprocess.TimeoutExpired):
+            stdout = (
+                error.output.decode("utf-8", errors="replace")
+                if isinstance(error.output, bytes) else error.output or ""
+            )
+            stderr = (
+                error.stderr.decode("utf-8", errors="replace")
+                if isinstance(error.stderr, bytes) else error.stderr or ""
+            )
+        diagnostic = (
+            f"automatic suite update {'outcome unconfirmed' if attempted else 'refused before dispatch'}: "
+            f"{error}"
+        )
         return CommandResult(
             list(argv), TIMEOUT_RETURNCODE if isinstance(error, subprocess.TimeoutExpired) else 1,
-            stderr=(
-                f"automatic suite update {'outcome unconfirmed' if attempted else 'refused before dispatch'}: "
-                f"{error}"
-            ),
+            stdout=stdout, stderr="\n".join(part for part in (stderr, diagnostic) if part),
             dispatch_attempted=attempted,
         )
 
