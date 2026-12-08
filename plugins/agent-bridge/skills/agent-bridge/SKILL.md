@@ -108,13 +108,22 @@ problems:
 
 **Rule:** When asked to "talk to", "send to", "relay to", or "communicate with"
 a named bridge agent/venue, use the Bridge CLI, not the Task tool. For an
-existing exact conversation, use its ID or handle with `read` or `send`,
-regardless of CLI or ACP hosting. For a remote conversation, use
-`--host <configured-host>` and select the target's registered project scope
-(`--all-projects` if the target is outside the current project).
-`--machine` filters results; it does not select a transport.
-For a send receipt without waiting for a result, use `--json` or `--no-wait`.
-An accepted send with an unavailable result is not a failed send.
+existing conversation, copy its ID or worktree handle from `list`. Use the
+same `read` and `send` commands for CLI and ACP conversations:
+
+```text
+<agent-bridge catalog argv[0]> read ID --host HOST --all-projects
+<agent-bridge catalog argv[0]> send ID "prompt" --host HOST --all-projects --no-wait
+```
+
+Omit `--host` for a local conversation. Omit `--all-projects` if the target
+is in the current project. `--machine` filters results; it does not select
+a transport. An accepted send with an unavailable result is not a failed send.
+
+A `live:HOST:PROJECT:WORKTREE` address is for [peer messaging](references/agent-messages.md),
+not inventory selection. Use `send` with that address and no `--host`,
+`--all-projects`, `--machine` or `--bridge` flags. The address supplies the route.
+
 For topology/profile/venue matching and its existing implicit startup,
 use `send <agent-name> "prompt" --legacy-selector`. Never use the
 Task tool for live cross-boundary communication -- it cannot
