@@ -1,9 +1,0 @@
-{
-  "comment": "Far-side Session Host launches now refuse any boundary other than CodeSpace or container: a mesh SSH transport raises RemoteLaunchUnsupportedError before anything is shipped or run, and far_side_ssh_supported returns False for every target, so mesh targets keep a bridge-machine Host until mesh launch is rebuilt on agent-ssh-generated profiles. The remote stop trusts only one standalone verdict on the final line of its untrimmed output, reads the authority file without following links or blocking and only as a regular file, and treats a too deeply nested authority or verdict as unusable rather than crashing.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

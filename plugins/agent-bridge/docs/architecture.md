@@ -1629,7 +1629,11 @@ launch replaced the record, releases it. A lock a live competitor already holds
 is not taken over; the refusal is logged once per launch and the stop still
 runs. Mesh SSH targets take no target lock.
 
-A failed launch also retires its authority file. The file is renamed
+A failed launch also retires its authority file, in a second request sent
+only after the bridge has accepted the first request's `gone` verdict; that
+second request proves the launch gone again before it retires anything. Until
+the bridge accepts a verdict the file stays as evidence, so recovery never
+reads a missing authority as a stop the bridge rejected. The file is renamed
 atomically to a private name and removed only if it still names this session
 and nonce; a raced replacement is linked back. Records that lack a nonce or an
 absolute state path get an absence-only check, which never stops a live Host;
@@ -1719,15 +1723,19 @@ bridge treats such a record.
 
 ### Far-side launch scope
 
-`CodeSpaceSpawner` launches a far-side Session Host only over a CodeSpace or
-container boundary. Any other boundary, a mesh SSH transport included, raises
-`RemoteLaunchUnsupportedError` (`session_host/launch_stage.py`) before a file
-is shipped or a command run, detached from any exception the caller is
-handling. `far_side_ssh_supported` therefore returns `False` for every target,
-and mesh targets keep a bridge-machine Host. Mesh launch is to be rebuilt on
-SSH profiles that agent-ssh generates, run as they are, instead of on arbitrary
-user configuration. Recorded mesh endpoints are still inspected and stopped as
-described above.
+`CodeSpaceSpawner` launches a far-side Session Host only over a transport
+whose `boundary` is `codespace` or `container`. A missing or any other
+boundary raises `RemoteLaunchUnsupportedError` (`session_host/launch_stage.py`)
+before a file is shipped or a command run, detached from any exception the
+caller is handling.
+
+Mesh SSH launches are unchanged: they still run over the process-owned stdio
+path, with no Session Host on either machine. No caller asks
+`CodeSpaceSpawner` for a mesh launch. `far_side_ssh_supported` returns `False`
+for every target, nothing calls it yet, and it selects no fallback. Far-side
+mesh launch is to be built on SSH profiles that agent-ssh generates, run as
+they are, instead of on arbitrary user configuration. Recorded mesh endpoints
+are still inspected and stopped as described above.
 
 - **Launch cleanup.** Any failure while sending the launch command,
   including lost output or a cancelled send, may follow a started Host, so

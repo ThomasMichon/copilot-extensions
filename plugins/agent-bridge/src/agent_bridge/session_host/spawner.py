@@ -310,9 +310,10 @@ class CodeSpaceSpawner:
     re-establishes the forward after a transport drop; ``endpoint`` captures how
     to rebuild it from the host index alone after a frontend restart.
 
-    Boundary-agnostic given a :class:`RemoteTransport`; named for its first
-    consumer (CodeSpaces). The mesh ``SshSpawner`` is the same class with an
-    ssh-manager-backed transport.
+    Named for its first consumer (CodeSpaces). It launches only over a
+    transport whose ``boundary`` is in :data:`.launch_stage.LAUNCH_BOUNDARIES`
+    (CodeSpace or container); a missing or other boundary is refused before any
+    far-side call.
     """
 
     def __init__(
@@ -330,7 +331,7 @@ class CodeSpaceSpawner:
         provision_prelude: str = "",
     ) -> None:
         self._transport = transport
-        self.boundary = getattr(transport, "boundary", "codespace")
+        self.boundary = getattr(transport, "boundary", "")
         self._remote_dir = remote_dir.rstrip("/")
         self._reverse_forwards = list(reverse_forwards or [])
         self._ready_timeout = ready_timeout
@@ -619,9 +620,13 @@ class CodeSpaceSpawner:
     ) -> bool:
         """Stop a Host after post-launch setup fails, through the Host itself.
 
-        True only when the far side proves the launch gone and its authority
-        file retired (see :mod:`.remote_stop`); without the launch nonce
-        nothing is asked to stop and the cleanup stays pending.
+        True only when the far side proves the launch gone, the bridge accepts
+        that verdict, and only then a second request (which proves the launch
+        gone again) retires its authority file (see :mod:`.remote_stop`). Until
+        the bridge has accepted a verdict the far side never removes that
+        evidence, so recovery never reads a missing authority as a stop the
+        bridge rejected. Without the launch nonce nothing is asked to stop and
+        the cleanup stays pending.
         """
         if not expected_nonce:
             log.warning(
@@ -630,34 +635,42 @@ class CodeSpaceSpawner:
                 session_id,
             )
             return False
-        try:
-            command = remote_stop_command(
-                state_remote, session_id, expected_nonce,
-                pids=pids, retire_authority=True,
-            )
-            rc, out, _err = await self._transport.run(command, timeout=30.0, raw_stdout=True)
-        except Exception as exc:
-            log.warning(
-                "Could not stop a partially launched remote Session Host for %s (%s)",
-                session_id,
-                type(exc).__name__,
-            )
-            return False
-        verdict = parse_stop_verdict(rc, out)
-        if not verdict.gone:
-            log.warning(
-                "Partial remote Session Host cleanup is pending for %s (%s)",
-                session_id,
-                verdict.reason,
-            )
-        return verdict.gone
+        for retire in (False, True):
+            try:
+                command = remote_stop_command(
+                    state_remote, session_id, expected_nonce,
+                    pids=pids, retire_authority=retire,
+                )
+                rc, out, _err = await self._transport.run(
+                    command, timeout=30.0, raw_stdout=True,
+                )
+            except Exception as exc:
+                log.warning(
+                    "Could not stop a partially launched remote Session Host for %s (%s)",
+                    session_id,
+                    type(exc).__name__,
+                )
+                return False
+            verdict = parse_stop_verdict(rc, out)
+            if not verdict.gone:
+                log.warning(
+                    "Partial remote Session Host cleanup is pending for %s (%s)",
+                    session_id,
+                    verdict.reason,
+                )
+                return False
+        return True
 
     async def abort_spawned(
         self,
         spawned: SpawnedHost,
         session_id: str,
     ) -> bool:
-        """Stop one launched remote Host and retire its authority record."""
+        """Stop one launched remote Host, then retire its authority record.
+
+        Retirement follows only a stop verdict the bridge has accepted; see
+        :meth:`_abort_remote_launch`.
+        """
         pids = tuple(
             pid for pid in (spawned.host_pid, spawned.child_pid)
             if isinstance(pid, int) and pid > 1

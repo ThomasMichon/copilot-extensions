@@ -547,7 +547,7 @@ async def test_remote_paths_are_shell_quoted() -> None:
     ],
 )
 def test_no_target_is_routed_to_a_far_side_mesh_host_yet(overrides: Any) -> None:
-    # Mesh launch is refused, so even a POSIX target keeps a bridge-machine Host.
+    # Nothing selects a far-side mesh Host yet; mesh launches are unchanged.
     assert far_side_ssh_supported(_ssh_target(**overrides)) is False
 
 

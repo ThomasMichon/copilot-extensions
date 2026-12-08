@@ -15,15 +15,17 @@ LAUNCH_BOUNDARIES = frozenset({"codespace", "container"})
 
 
 class RemoteLaunchUnsupportedError(RuntimeError):
-    """A far-side launch over a boundary that is not yet supported (mesh SSH).
+    """A far-side launch over a missing or unsupported boundary.
 
-    Raised before any far-side call; nothing was shipped, run or claimed.
+    Raised before any far-side call; nothing was shipped, run or claimed. No
+    caller asks for a mesh SSH far-side launch: mesh SSH sessions still run over
+    the process-owned stdio path, unchanged.
     """
 
     def __init__(self) -> None:
         super().__init__(
             "far-side Session Host launch is supported only for CodeSpace and "
-            "container boundaries; mesh SSH launch is not yet supported"
+            "container boundaries"
         )
 
 

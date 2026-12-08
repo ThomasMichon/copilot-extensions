@@ -470,8 +470,9 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
                 assert (arguments["path"], arguments["session_id"]) == (
                     "/state/host.json", "cancelled",
                 )
-                assert arguments["retire"] is True
-                events.append("identity-cleanup")
+                # The authority is retired only by a second request, sent
+                # after the bridge accepted a gone verdict from the first.
+                events.append("identity-retire" if arguments["retire"] else "identity-cleanup")
                 if receipt == "garbled":
                     return 0, STOP_MARKER + "{", ""
                 return 0, _stop_output(receipt), ""
@@ -541,6 +542,7 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
         with pytest.raises(expected) as captured:
             await task
         assert events.count("identity-cleanup") == int(stage != "prelaunch")
+        assert events.count("identity-retire") == int(stage != "prelaunch" and receipt == "gone")
         assert bool(session_manager._codespace_lock_sessions) == unconfirmed
         assert (TargetLock("synthetic", directory=locks).read_holder() is not None) == unconfirmed
         assert core._release_codespace_claim.call_count == int(not unconfirmed)
@@ -748,7 +750,7 @@ async def test_post_launch_failure_requires_confirmed_remote_cleanup(
             session_id="sess1",
         )
     stops = [_stop_arguments(c) for c in transport.runs if STOP_MARKER in c]
-    assert len(stops) == 1 and stops[0]["retire"] is True
+    assert [stop["retire"] for stop in stops] == ([False, True] if cleanup_confirmed else [False])
 
 
 @pytest.mark.asyncio
@@ -1214,7 +1216,7 @@ async def test_required_relay_failure_aborts_before_acp_ready(
 
     assert _FakeRelay.instances[0].stopped == 1
     assert _FakeForward.instances[-1].cancelled is True
-    assert [stop["retire"] for stop in transport.stops] == [True]
+    assert [stop["retire"] for stop in transport.stops] == [False, True]
 
 
 @pytest.mark.asyncio
