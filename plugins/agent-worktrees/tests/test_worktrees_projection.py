@@ -599,3 +599,22 @@ def test_differential_index_persist_matches_full_rebuild_across_add_move_and_rem
     rev_after = diff_store.read("project", worktree_id="wt-shared-suffix-02", contract_version=2)
     assert rev_after["worktrees"] == rev_before["worktrees"]
     assert rev_after["observations"] == rev_before["observations"]
+
+    # Three-step closure sequence: without computed_at -> with computed_at -> without computed_at
+    # must NOT reuse stale computed_at in live or durable results.
+    closure_store = projection.WorktreesProjection(tmp_path / "closure.sqlite3", wire_platform="windows")
+    closure_store.activate()
+    no_ts = _row(id="wt-closure", closure={"state": "ready"})
+    with_ts = _row(id="wt-closure", closure={"state": "ready", "computed_at": "2026-12-08T00:00:00Z"})
+    closure_store.publish("project", [no_ts], observed_at=1)
+    closure_store.publish("project", [with_ts], observed_at=2)
+    live_with = closure_store.read("project", worktree_id="wt-closure", contract_version=2)
+    assert live_with["observations"][0]["derivations"]["closure"]["computed_at"] == "2026-12-08T00:00:00Z"
+    closure_store.publish("project", [no_ts], observed_at=3)
+    live_removed = closure_store.read("project", worktree_id="wt-closure", contract_version=2)
+    durable_removed = projection.read_advisory(
+        tmp_path / "closure.sqlite3", "project", worktree_id="wt-closure", contract_version=2,
+    )
+    assert "derivations" not in live_removed["observations"][0]
+    assert "derivations" not in durable_removed["observations"][0]
+    assert "computed_at" not in closure_store.read("project", worktree_id="wt-closure")["worktrees"][0]["closure"]

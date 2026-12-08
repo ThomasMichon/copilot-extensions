@@ -200,6 +200,7 @@ class _Publication:
     semantic_revisions: dict[str, int] | None = None
     semantic_rows: dict[str, str] | None = None
     wire_platform: str | None = None
+    latest_inputs: dict[str, str] | None = None
 
     def read(self, ids: Iterable[str], *, quality: str, contract_version: int = 1) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
@@ -455,6 +456,7 @@ class WorktreesProjection:
                 raise ProjectionUnavailable("projection publisher is closed")
             previous = self._projects.get(project)
         encoded: dict[str, str] = {}
+        latest_inputs: dict[str, str] = {}
         raw_rows: dict[str, dict[str, Any]] = {}
         semantic_rows: dict[str, str] = {}
         identities: list[dict[str, Any]] = []
@@ -463,6 +465,7 @@ class WorktreesProjection:
         can_reuse_previous = (
             same_platform
             and previous is not None
+            and previous.latest_inputs is not None
             and previous.semantic_rows is not None
             and previous.semantic_revisions is not None
             and previous.observations is not None
@@ -471,9 +474,15 @@ class WorktreesProjection:
             wid, payload = _encode_row(row)
             if wid in encoded:
                 raise ProjectionError("duplicate current worktree identity")
-            if can_reuse_previous and previous is not None and previous.rows.get(wid) == payload:
+            if (
+                can_reuse_previous
+                and previous is not None
+                and previous.latest_inputs is not None
+                and previous.latest_inputs.get(wid) == payload
+            ):
                 assert previous.semantic_rows is not None
                 encoded[wid] = previous.rows[wid]
+                latest_inputs[wid] = previous.latest_inputs[wid]
                 semantic_rows[wid] = previous.semantic_rows[wid]
                 unchanged_ids.add(wid)
                 # All five identity fields were validated by _encode_row as immutable scalars.
@@ -482,6 +491,7 @@ class WorktreesProjection:
                 )})
                 continue
             encoded[wid] = payload
+            latest_inputs[wid] = payload
             # Iterators may reuse the row dictionary and its nested fact values.
             row = json.loads(payload)
             raw_rows[wid] = row
@@ -555,7 +565,7 @@ class WorktreesProjection:
                 changed[wid] = payload
         publication = _Publication(
             self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
-            facts, versions, semantic_rows, self.wire_platform,
+            facts, versions, semantic_rows, self.wire_platform, latest_inputs,
         )
         observation_rows = [
             (project, wid, json.dumps({
