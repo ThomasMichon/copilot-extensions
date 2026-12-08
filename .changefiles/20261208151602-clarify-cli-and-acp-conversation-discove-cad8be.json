@@ -1,0 +1,9 @@
+{
+  "comment": "Clarify CLI and ACP conversation discovery, exact inspection and incomplete evidence in Bridge help.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
