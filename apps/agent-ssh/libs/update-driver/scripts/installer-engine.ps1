@@ -536,6 +536,13 @@ function New-SignedVenv {
         return $true
     }
 
+    # A bare X.Y request resolves through uv's minor-version junction, which
+    # Windows refuses under RedirectionGuard and in service/SSH logon contexts
+    # (os error 448). Use the installed managed patch interpreter instead; when
+    # none is installed yet, keep X.Y and let uv acquire it.
+    $exactVersion = Resolve-UvManagedPatchVersion -PythonVersion $PythonVersion -UvCommand $UvCommand
+    if ($exactVersion) { $PythonVersion = $exactVersion }
+
     $signedBase = Get-InstallerManagedSignedBasePython -MinimumVersion $MinimumSignedBaseVersion -UvCommand $UvCommand -PythonVersion $PythonVersion
     if ($signedBase) {
         $venvArguments = @('-m', 'venv', '--copies')
@@ -553,18 +560,6 @@ function New-SignedVenv {
     $arguments = @('--python', $PythonVersion, '--managed-python')
     if ($AllowExisting) { $arguments += '--allow-existing' }
     $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
-    if ($result.ExitCode -ne 0 -and (Test-IsUntrustedMountPointRefusal ($result.Output | Out-String))) {
-        # Windows RedirectionGuard (e.g. Microsoft Dev Box) refuses uv's
-        # minor-version junction, so a bare X.Y request cannot be resolved even
-        # though the patch interpreter it links to is installed. Retry once with
-        # that exact managed patch version, which uv resolves without the junction.
-        $exact = Resolve-UvManagedPatchVersion -PythonVersion $PythonVersion -UvCommand $UvCommand
-        if ($exact) {
-            Write-Warn "uv refused the managed Python $PythonVersion link (os error 448) -- retrying with the installed $exact interpreter"
-            $arguments[1] = $exact
-            $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
-        }
-    }
     $created = ($result.ExitCode -eq 0 -and (Test-Path $VenvPython) -and (Test-Path $cfgPath))
     if (-not $created) {
         $detail = 'Environment creation did not produce a usable interpreter and pyvenv.cfg.'
@@ -596,45 +591,56 @@ function Resolve-UvManagedPatchVersion {
     if ($PythonVersion -notmatch '^(?:cpython@)?([0-9]+)\.([0-9]+)$') { return $null }
     $major = [int]$Matches[1]
     $minorNumber = [int]$Matches[2]
-    # Ask uv itself for the exact patch versions it knows for this minor (its
-    # bundled download metadata; no network), then
-    # confirm each through uv's own exact managed lookup. Neither call resolves
-    # the minor-version junction, so the selection never depends on uv's
-    # on-disk directory naming.
-    $previousErrorAction = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $listing = (& $UvCommand python list "$major.$minorNumber" --managed-python --all-versions --output-format json 2>$null | Out-String).Trim()
-        $listExit = $LASTEXITCODE
-    } catch {
-        return $null
-    } finally {
-        $ErrorActionPreference = $previousErrorAction
-    }
-    if ($listExit -ne 0 -or -not $listing) { return $null }
-    # Some uv wrappers merge diagnostics into the output stream; keep only the
-    # JSON array uv printed.
-    $lines = @($listing -split '\r?\n')
-    $first = [array]::FindIndex($lines, [Predicate[string]]{ param($l) $l.TrimStart().StartsWith('[') })
-    $last = [array]::FindLastIndex($lines, [Predicate[string]]{ param($l) $l.TrimEnd().EndsWith(']') })
-    if ($first -lt 0 -or $last -lt $first) { return $null }
-    # Windows PowerShell 5.1 does not enumerate a parsed JSON array, so assign it first.
-    try { $parsed = ConvertFrom-Json -InputObject ($lines[$first..$last] -join "`n") -ErrorAction Stop } catch { return $null }
-    $entries = @($parsed)
-    $patches = @(
-        foreach ($entry in $entries) {
-            if ($entry.implementation -ne 'cpython') { continue }
-            if ($entry.variant -and $entry.variant -ne 'default') { continue }
-            $parts = $entry.version_parts
-            if ($null -eq $parts -or [int]$parts.major -ne $major -or [int]$parts.minor -ne $minorNumber) { continue }
-            if ("$($entry.version)" -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { continue }
-            [int]$parts.patch
+    # Ask uv itself for this minor's managed patch versions, then confirm each,
+    # highest first, through uv's own exact managed lookup, so the selection
+    # never depends on uv's on-disk directory naming. Installed patches are
+    # listed first, so a cold host makes no lookup. Installed discovery still
+    # probes the minor-version junction, so only when it fails or reports a
+    # refused link does the lookup fall back to uv's bundled download
+    # metadata, which touches no junction.
+    foreach ($filter in @('--only-installed', '--only-downloads')) {
+        $previousErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $items = @(& $UvCommand python list "$major.$minorNumber" --managed-python $filter --all-versions --output-format json 2>&1)
+            $listed = ($LASTEXITCODE -eq 0)
+        } catch {
+            $items = @($_)
+            $listed = $false
+        } finally {
+            $ErrorActionPreference = $previousErrorAction
         }
-    ) | Sort-Object -Descending -Unique
-    foreach ($patch in $patches) {
-        $exact = "$major.$minorNumber.$patch"
-        $found = Invoke-NativeCapture { & $UvCommand python find --managed-python --no-project --system --no-python-downloads $exact }
-        if ($found.ExitCode -eq 0) { return $exact }
+        # Parse stdout only (stderr arrives as error records); some uv wrappers
+        # still merge diagnostics into it, so keep only the JSON array.
+        [string[]]$lines = @($items | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+        $first = [array]::FindIndex($lines, [Predicate[string]]{ param($l) $l.TrimStart().StartsWith('[') })
+        $last = [array]::FindLastIndex($lines, [Predicate[string]]{ param($l) $l.TrimEnd().EndsWith(']') })
+        $entries = @()
+        if ($listed -and $first -ge 0 -and $last -ge $first) {
+            # Windows PowerShell 5.1 does not enumerate a parsed JSON array, so assign it first.
+            try {
+                $parsed = ConvertFrom-Json -InputObject ($lines[$first..$last] -join "`n") -ErrorAction Stop
+                $entries = @($parsed)
+            } catch {
+                $listed = $false
+            }
+        }
+        $patches = @(
+            foreach ($entry in $entries) {
+                if ($entry.implementation -ne 'cpython') { continue }
+                if ($entry.variant -and $entry.variant -ne 'default') { continue }
+                $parts = $entry.version_parts
+                if ($null -eq $parts -or [int]$parts.major -ne $major -or [int]$parts.minor -ne $minorNumber) { continue }
+                if ("$($entry.version)" -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { continue }
+                [int]$parts.patch
+            }
+        ) | Sort-Object -Descending -Unique
+        foreach ($patch in $patches) {
+            $exact = "$major.$minorNumber.$patch"
+            $found = Invoke-NativeCapture { & $UvCommand python find --managed-python --no-project --system --no-python-downloads $exact }
+            if ($found.ExitCode -eq 0) { return $exact }
+        }
+        if ($listed -and -not (Test-IsUntrustedMountPointRefusal ($items | Out-String -Width 4096))) { return $null }
     }
     return $null
 }

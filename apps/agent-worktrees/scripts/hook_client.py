@@ -885,19 +885,16 @@ def main(argv: list[str] | None = None) -> int:
     if kind not in {"preToolUse", "postToolUse", "sessionStart", "sessionEnd"}:
         return 0
     strict_policy = kind == "preToolUse" and "--require-policy" in argv[1:]
-    if (kind == "preToolUse" and not strict_policy
-            and os.environ.get("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION") == "resident"):
-        return 0
-    if (kind == "postToolUse" and "--local-fallback" not in argv[1:]
-            and os.environ.get("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION") == "resident"
-            and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")):
-        # The extension's resident hook owns this event; it invokes --local-fallback itself.
-        return 0
     journal: ModuleType | None = None
     journal_run: object | None = None
     journal_error: BaseException | None = None
     try:
         raw = sys.stdin.read()
+        if (os.environ.get("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION") == "resident"
+                or os.environ.get("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION") == "resident"):
+            selection = _load_sibling("hook_resident_selection.py")
+            if selection is not None and selection.should_yield(kind, argv[1:], raw):
+                return 0
         try:
             payload = json.loads(raw) if raw.strip() else {}
         except ValueError:

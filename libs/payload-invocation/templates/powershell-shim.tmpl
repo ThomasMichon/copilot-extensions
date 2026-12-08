@@ -212,7 +212,7 @@ if ($_nativeInPayload -and -not $_logicalInPayload -and
     [IO.Directory]::SetCurrentDirectory($_outside)
 }
 
-$_resolver = Join-Path $_payloadRoot 'scripts\resolve-runtime.ps1'
+@@APP_ROUTE_POWERSHELL@@$_resolver = Join-Path $_payloadRoot 'scripts\resolve-runtime.ps1'
 function Resolve-PayloadRuntime {
     $AgentRtPy = $null
     $env:COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN = $_plugin

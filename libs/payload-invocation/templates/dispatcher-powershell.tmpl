@@ -99,7 +99,7 @@ if ($_nativeInPayload -and -not $_logicalInPayload -and
     [IO.Directory]::SetCurrentDirectory($_outside)
 }
 
-$env:COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN = $_plugin
+@@APP_ROUTE_POWERSHELL@@$env:COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN = $_plugin
 $env:COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS = $_bootTraceShimStartMs
 Write-BootTrace 'dispatch' | Out-Null
 @@PAYLOAD_DISPATCH_POWERSHELL@@
