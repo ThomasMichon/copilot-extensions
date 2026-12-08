@@ -52,6 +52,11 @@ external policy. The installation-local policy contract remains
 `copilot-extensions.automatic-updates`, version 1. This expands the receiver;
 it does not migrate any independently installed caller or advertise enrollment
 support through the global help marker yet.
+Shared option parsing refuses the new trigger unless the installed update
+receiver explicitly opts into its admission contract. Fresh bootstrap callers
+therefore reject this form before retention, repair recovery or installation;
+their existing manual and legacy `--auto` routes are unchanged. Supporting
+automatic intent through fresh construction remains later integration.
 
 The durable request retains the original automatic intent, normalizes it to
 noninteractive `--auto` execution and marks it as non-repair. A borrowed
@@ -60,6 +65,9 @@ controller values refuse rather than silently changing the request's meaning.
 Targeted and project-controller routes share the same admission boundary and
 consume Manager-only flags before forwarding the supported engine arguments.
 Admission custody is released before an engine can call Manager back.
+Retained automatic intent is also admitted before applying toolchain request
+configuration, under the same short preparation transaction. A disabled owner
+or mismatched controller cannot write toolchain configuration first.
 Explicit `--unattended`, ambient unattended intent and legacy `--auto` requests
 all enter the durable Manager receiver before either immediate-engine shortcut,
 even when no toolchain configuration is selected.

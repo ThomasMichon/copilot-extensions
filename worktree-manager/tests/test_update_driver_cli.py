@@ -133,6 +133,67 @@ def test_bootstrap_repair_prefix_survives_durable_observer_normalization(observe
     assert forwarded == arguments
 
 
+@pytest.mark.parametrize("state", ["disabled", "wrong-controller", "allowed"])
+def test_toolchain_preparation_requires_retained_automatic_admission(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str,
+) -> None:
+    import update_driver
+    from worktree_manager import automatic_updates_policy as policy
+    from worktree_manager import project_update_controller, toolchain_config
+
+    _, request = queued
+    root = tmp_path / "manager"
+    wrong = state == "wrong-controller"
+    policy.configure(
+        root, owner="external" if wrong else ("manager" if state == "allowed" else "disabled"),
+        provenance="user", project="example" if state == "allowed" else None,
+        external_controller="selected" if wrong else None,
+    )
+    arguments = (
+        ["--automatic-trigger", "external", "--controller", "other"]
+        if wrong else ["--automatic-trigger", "manager"]
+    )
+    request.spec = RequestSpec(
+        "manager", tuple(arguments), cwd=str(tmp_path), source=driver._source_key(),
+        context=(
+            ("WORKTREE_MANAGER_ROOT", str(root)),
+            ("COPILOT_EXTENSIONS_TOOLCHAIN_CONFIG", str(tmp_path / "selected.conf")),
+            ("COPILOT_EXTENSIONS_TOOLCHAIN_REQUEST", "1"),
+        ),
+    )
+    request.state = "running"
+
+    class Custody:
+        request_id = request.id
+        root = tmp_path
+
+        def __enter__(self) -> Custody:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+    calls: list[str] = []
+
+    def configure(*, root: Path, apply: bool) -> None:
+        assert root == tmp_path / "manager" and apply is True
+        calls.append("configure")
+
+    def handoff(*args: object, **kwargs: object) -> int:
+        calls.append("handoff")
+        return 7
+
+    monkeypatch.setattr(update_driver, "borrowed_custody", Custody)
+    monkeypatch.setattr(update_driver, "status", lambda *a, **k: request)
+    monkeypatch.setattr(toolchain_config, "configure_selected", configure)
+    monkeypatch.setattr(project_update_controller, "handoff", handoff)
+    assert driver.cmd_update_request(arguments) == (7 if state == "allowed" else 3)
+    assert calls == (["configure", "handoff"] if state == "allowed" else [])
+
+
 def test_bootstrap_repair_cannot_hide_after_ordinary_arguments() -> None:
     with pytest.raises(SystemExit):
         driver.parse_options(["--force", "--repair-engine", "/fresh/source"])
@@ -582,7 +643,8 @@ def test_automatic_controller_handoff_admits_owner_and_normalizes_engine_flags(
     assert seen["spec"].project == project
     assert seen["spec"].authority == ("project" if configured else "")
     assert dict(seen["spec"].context)["WORKTREE_MANAGER_ROOT"] == str(root)
-    retained, _ = driver.parse_options(list(seen["spec"].argv))
+    retained, _ = driver.parse_options(list(seen["spec"].argv), allow_automatic_trigger=True)
+    assert retained.auto is True
     assert retained.automatic_trigger == ("legacy-agent-machines" if owner is None else owner)
     assert retained.controller == ("example" if owner == "external" else None)
 

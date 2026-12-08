@@ -111,7 +111,9 @@ def handoff_launch_options(
     return options
 
 
-def parse_options(rest: list[str]) -> tuple[argparse.Namespace, list[str]]:
+def parse_options(
+    rest: list[str], *, allow_automatic_trigger: bool = False,
+) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(prog="worktree-manager update", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--detach", action="store_true")
@@ -157,7 +159,9 @@ def parse_options(rest: list[str]) -> tuple[argparse.Namespace, list[str]]:
     )
     canonical.add_argument("--controller")
     parsed = canonical.parse_args(forwarded)
-    options.auto = parsed.auto
+    if parsed.automatic_trigger is not None and not allow_automatic_trigger:
+        parser.error("automatic triggers require an installed Manager update receiver")
+    options.auto = parsed.auto or parsed.automatic_trigger is not None
     options.automatic_trigger = parsed.automatic_trigger
     options.controller = parsed.controller
     options.target = parsed.target
@@ -340,10 +344,10 @@ def _unattended_request(request: Request) -> bool:
 def _retained_automatic_trigger(arguments: list[str], spec: RequestSpec) -> list[str]:
     if spec.backend != "manager":
         return arguments
-    retained, _ = parse_options(list(spec.argv))
+    retained, _ = parse_options(list(spec.argv), allow_automatic_trigger=True)
     if not retained.automatic_trigger:
         return arguments
-    current, _ = parse_options(arguments)
+    current, _ = parse_options(arguments, allow_automatic_trigger=True)
     if current.automatic_trigger:
         if (current.automatic_trigger, current.controller) != (
             retained.automatic_trigger, retained.controller,
@@ -524,7 +528,7 @@ def cmd_update_request(rest: list[str]) -> int:
     from .engine_client import EngineError
     from .update_orchestration import extract_project
 
-    options, forwarded = parse_options(rest)
+    options, forwarded = parse_options(rest, allow_automatic_trigger=True)
     request: Request | None = None
     try:
         if options.recovery_status:
@@ -592,18 +596,27 @@ def cmd_update_request(rest: list[str]) -> int:
                         raise driver.StateError("update authority changed before execution")
                     if requested == "project" and not selected.configured:
                         raise driver.StateError("selected project update authority is unavailable")
+                    forwarded = _retained_automatic_trigger(forwarded, request.spec)
                     if os.environ.get(_TOOLCHAIN_REQUEST_KEY) == "1":
                         if request.spec.backend == "manager" and request.spec.source != _source_key():
                             raise driver.StateError("Manager source changed after submission; submit a new request")
                         custody.assert_owned()
+                        from .automatic_updates_cli import guarded_update
                         from .source_config import default_root
                         from .toolchain_config import configure_selected
 
-                        configure_selected(root=default_root().expanduser().resolve(), apply=True)
+                        def prepare(
+                            _arguments: list[str], _trigger: str, _automatic: str | None,
+                        ) -> int:
+                            configure_selected(root=default_root().expanduser().resolve(), apply=True)
+                            return 0
+
+                        admitted = guarded_update(forwarded, prepare)
+                        if admitted:
+                            return admitted
                     if selected.configured and selected.mode == "standalone":
                         if "--no-project-controller" not in forwarded:
                             forwarded = [*forwarded, "--no-project-controller"]
-                    forwarded = _retained_automatic_trigger(forwarded, request.spec)
                     delegated = requested == "project" and not any(
                         flag in {"--phase", "--target", "--repair-engine", "--no-project-controller"}
                         or flag.startswith(("--phase=", "--target=", "--repair-engine="))
