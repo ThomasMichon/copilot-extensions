@@ -378,7 +378,7 @@ def test_native_and_resident_share_file_only_decisions_and_live_controls(tmp_pat
     monkeypatch.setattr(repos, "read_registry", lambda **k: pytest.fail("hook read registry"))
     monkeypatch.setattr(related, "installed_plugin_related_anchors", lambda: pytest.fail("hook read plugins"))
     monkeypatch.setattr(related, "list_related_grafted", lambda *a: pytest.fail("hook read topology"))
-    policy = main._ResidentHookPolicy(SimpleNamespace(
+    policy = main._ResidentHookPolicy(SimpleNamespace(  # type: ignore[arg-type]
         _merge_pre_decisions=lambda before, decision: {**before, **decision},
     ))
     monkeypatch.setattr(policy, "_module", lambda name: guard if name == "cross_repo_guard.py" else None)
@@ -1539,6 +1539,51 @@ def test_initial_resident_preparation_refreshes_views_and_reports_unavailability
     p.module.prepare_resident()
     assert "initial preparation failed (fail-open)" in capsys.readouterr().err
     assert all(p.reader.read_map(caller, p.root).status == "unusable" for caller in p.callers)
+
+
+def test_resident_preparation_runs_in_background_without_blocking_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from agent_worktrees import guarded_anchors
+
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_refresh(*_a: Any, **_k: Any) -> dict[str, Any]:
+        assert release.wait(10)
+        finished.set()
+        return {"published": 0, "generation": "g"}
+
+    monkeypatch.setattr(guarded_anchors, "refresh", slow_refresh)
+    thread = guarded_anchors.start_resident_preparation()
+    assert thread.daemon and thread.is_alive() and not finished.is_set()
+    release.set()
+    thread.join(10)
+    assert finished.is_set() and not thread.is_alive()
+
+
+def test_settle_resident_preparation_waits_bounded_and_reports_unfinished(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import threading
+
+    from agent_worktrees import guarded_anchors
+
+    release = threading.Event()
+
+    def slow_refresh(*_a: Any, **_k: Any) -> dict[str, Any]:
+        assert release.wait(10)
+        return {"published": 0, "generation": "g"}
+
+    monkeypatch.setattr(guarded_anchors, "refresh", slow_refresh)
+    thread = guarded_anchors.start_resident_preparation()
+    assert guarded_anchors.settle_resident_preparation(thread, timeout=0.05) is False
+    assert "unfinished at retirement" in capsys.readouterr().err
+    release.set()
+    assert guarded_anchors.settle_resident_preparation(thread, timeout=10) is True
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("refuse", [False, True])
