@@ -497,18 +497,32 @@ def test_maintain_storage_reclaims_freelist_atomically_and_stops_on_supersession
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA freelist_count").fetchone()[0] == pre_free
 
-    # Cancellation mid-maintenance rolls back without committing partial mutations.
-    checks = iter([True, True, True, False])
+    # Cheap should_yield cancellation mid-loop rolls back without committing partial mutations.
+    yields = iter([False, False, False, True])
     assert first.maintain_storage(
-        authority_check=lambda: next(checks, False), vacuum_pages=200,
+        authority_check=lambda: True,
+        should_yield=lambda: next(yields, True),
+        vacuum_pages=200,
     ) is False
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA freelist_count").fetchone()[0] == pre_free
 
-    # Elected maintenance reclaims the bounded 200-page budget atomically.
+    # Elected maintenance reclaims the bounded 200-page budget atomically while invoking
+    # full authority validation only at batch boundaries and before commit (not per page).
+    authority_calls = 0
+
+    def _counted_authority() -> bool:
+        nonlocal authority_calls
+        authority_calls += 1
+        return True
+
     assert first.maintain_storage(
-        authority_check=lambda: True, vacuum_pages=200, max_duration_s=5.0,
+        authority_check=_counted_authority,
+        should_yield=lambda: False,
+        vacuum_pages=200,
+        max_duration_s=5.0,
     ) is True
+    assert authority_calls <= 3
     with sqlite3.connect(path) as conn:
         post_free = conn.execute("PRAGMA freelist_count").fetchone()[0]
     assert pre_free - post_free >= 200

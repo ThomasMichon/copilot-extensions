@@ -352,6 +352,7 @@ class WorktreesProjection:
         self,
         *,
         authority_check: Callable[[], bool] | None = None,
+        should_yield: Callable[[], bool] | None = None,
         vacuum_pages: int = 256,
         max_duration_s: float = 0.1,
     ) -> bool:
@@ -360,9 +361,13 @@ class WorktreesProjection:
         Runs ``PRAGMA incremental_vacuum(1)`` inside an atomic ``BEGIN IMMEDIATE``
         transaction after verifying ownership via :meth:`_claim`, so a superseded
         publisher can never compact a successor's database and no unbounded full
-        ``VACUUM`` ever blocks activation or graceful drain.
+        ``VACUUM`` ever blocks activation or graceful drain. Full authority
+        validation runs only at batch entry and before commit; inner-loop
+        cancellation uses the cheap ``should_yield`` signal and deadline.
         """
         if not self._storage_maintenance_pending:
+            return False
+        if should_yield is not None and should_yield():
             return False
         if not self._writer_lock.acquire(blocking=False):
             return False
@@ -379,7 +384,9 @@ class WorktreesProjection:
             )) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    if authority_check is not None and not authority_check():
+                    if (should_yield is not None and should_yield()) or (
+                        authority_check is not None and not authority_check()
+                    ):
                         conn.execute("ROLLBACK")
                         return False
                     self._claim(conn, None)
@@ -398,12 +405,16 @@ class WorktreesProjection:
                     for step in range(target):
                         if step > 0 and (
                             time.monotonic() >= deadline
-                            or (authority_check is not None and not authority_check())
+                            or (should_yield is not None and should_yield())
                         ):
                             break
                         conn.execute("PRAGMA incremental_vacuum(1)")
                         reclaimed += 1
-                    if reclaimed == 0 or (authority_check is not None and not authority_check()):
+                    if (
+                        reclaimed == 0
+                        or (should_yield is not None and should_yield())
+                        or (authority_check is not None and not authority_check())
+                    ):
                         conn.execute("ROLLBACK")
                         return False
                     conn.execute("COMMIT")

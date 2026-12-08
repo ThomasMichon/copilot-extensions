@@ -164,7 +164,10 @@ def publish_active_project(
                 return False
             return True
 
-        maintain(authority_check=_maintenance_elected)
+        def _maintenance_yield() -> bool:
+            return not bool(getattr(runtime, "_admitting", True))
+
+        maintain(authority_check=_maintenance_elected, should_yield=_maintenance_yield)
     return count
 
 
