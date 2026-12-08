@@ -1,0 +1,25 @@
+{
+  "comment": "A Session Host can now be started with an opt-in challenge-response handshake that proves its identity without sending its launch key, and requires the bridge to prove the same key before inspection or attachment; Hosts started without it are unchanged.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

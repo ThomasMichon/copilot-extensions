@@ -42,6 +42,7 @@ _DRIVER_MODULES = (
     "session_host/protocol.py",
     "session_host/client.py",
     "session_host/inspection.py",
+    "session_host/host_auth.py",
     "session_host/support.py",
     "session_host/host.py",
     "session_host/osutil.py",
