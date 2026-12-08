@@ -192,12 +192,24 @@ def creation_kind(args: argparse.Namespace) -> str:
     return "bridge" if bridge else "system" if system else "session"
 
 
-def _remote_options(args: argparse.Namespace, dispatch_attempt: dict[str, Any] | None) -> dict[str, Any]:
-    from . import session_model_state
+def _seed_copilot_args(args: argparse.Namespace) -> list[str]:
+    out: list[str] = []
+    for attr, flag in (
+        ("seed_model", "--model"),
+        ("seed_reasoning_effort", "--reasoning-effort"),
+        ("seed_fusion_tier", "--fusion-tier"),
+        ("seed_context_tier", "--context"),
+    ):
+        val = getattr(args, attr, None)
+        if isinstance(val, str) and val.strip():
+            out.extend([flag, val.strip()])
+    return out
 
+
+def _remote_options(args: argparse.Namespace, dispatch_attempt: dict[str, Any] | None) -> dict[str, Any]:
     if getattr(args, "seed", None) is not None:
         raise ValueError("remote create does not support --seed; stage prompts through the composing host")
-    if session_model_state.cli_args_from_namespace(args):
+    if _seed_copilot_args(args):
         raise ValueError(
             "remote create does not support --model/--reasoning-effort/--fusion-tier/--context; "
             "pass model options when launching the session"
@@ -333,13 +345,13 @@ def create(
     previous = cfg.active_project()
     cfg.set_active_project(destination_project)
     try:
-        from . import project_state, session_model_state
+        from . import project_state
 
         if project_state.namespaced():
             project_state.ensure_project_state(destination_project)
         config = cfg.load_config()
         system = getattr(args, "system", False)
-        seed_args = session_model_state.cli_args_from_namespace(args)
+        seed_args = _seed_copilot_args(args)
         return create_local(
             config, no_mux=True, kind=kind,
             owner=(getattr(args, "owner", None) or getattr(args, "name", None)) if system else None,
