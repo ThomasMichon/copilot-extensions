@@ -88,7 +88,7 @@ Placeholders filled by the core per host:
 Examples:
 - Cloudflare: `"{proxy_binary} access ssh --hostname {hostname}"`
 - (a dev-tunnel transport supplies its own equivalent)
-- `wsl`: `"wsl.exe -d {distro} -u {user} exec nc 127.0.0.1 {port}"` (bridges the last hop through WSL interop instead of TCP)
+- `wsl`: `"wsl.exe -d {distro} -u {user} exec nc -N 127.0.0.1 {port}"` (bridges the last hop through WSL interop instead of TCP; `-N` closes the TCP socket on stdin EOF)
 - provider exec: `'"{proxy_binary}" ssh-stdio "{hostname}"'` (the external provider
   hosts SSH protocol over child-process stdio and translates accepted requests
   into its own execution boundary)
