@@ -34,14 +34,10 @@ from agent_procutil import no_window_flags
 
 from agent_bridge.session_host.remote_stop import (
     CENSUS_SCANS,
-    PROCFS_VIEW_MARKER,
-    PROCFS_VIEWS,
     REASONS,
     STOP_MARKER,
     StopVerdict,
-    parse_procfs_view,
     parse_stop_verdict,
-    procfs_view_command,
     remote_stop_command,
 )
 
@@ -49,6 +45,10 @@ linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux") or not Path("/proc/sys/kernel/random/boot_id").exists(),
     reason="the far-side stop reads Linux /proc identity",
 )
+
+# Nested deeply enough to exhaust the JSON decoder's recursion budget while
+# staying under the 65536-byte authority cap.
+_DEEP = "[" * 32000 + "]" * 32000
 
 # POSIX signal for fixture cleanup; the stop tests are Linux-only.
 _SIGKILL = int(getattr(signal, "SIGKILL", 9))
@@ -480,12 +480,28 @@ def test_authority_contents_gate_the_stop(
 
 
 @linux_only
-def test_a_malformed_authority_is_pending(host_factory: Any) -> None:
+@pytest.mark.parametrize("content", ["[]", _DEEP], ids=["not-an-object", "deeply-nested"])
+def test_a_malformed_authority_is_pending(host_factory: Any, content: str) -> None:
     launch = host_factory()
-    launch.state.write_text("[]", encoding="utf-8")
+    launch.state.write_text(content, encoding="utf-8")
 
     assert launch.stop() == StopVerdict(False, "authority malformed", "kept")
     assert launch.noted() == []
+
+
+@linux_only
+def test_a_non_regular_authority_is_unreadable_without_blocking(host_factory: Any) -> None:
+    # A FIFO at the authority entry neither blocks the stop waiting for a
+    # writer nor reads as an empty or malformed record.
+    if sys.platform == "win32":
+        pytest.skip("POSIX FIFO required")
+    launch = host_factory()
+    launch.state.unlink()
+    os.mkfifo(launch.state)
+
+    assert launch.stop() == StopVerdict(False, "authority unreadable", "kept")
+    assert launch.noted() == []
+    assert launch.process.poll() is None
 
 
 # ---------------------------------------------------------------------------
@@ -500,46 +516,6 @@ def _arguments(command: str) -> dict[str, Any]:
     assert prefix.startswith("ARGS = ")
     parsed: dict[str, Any] = json.loads(ast.literal_eval(prefix[len("ARGS = "):]))
     return parsed
-
-
-@linux_only
-def test_the_procfs_view_command_reports_the_stop_scripts_own_reading() -> None:
-    words = shlex.split(procfs_view_command())
-    assert words[:4] == ["python3", "-I", "-S", "-c"]
-    result = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", words[4]],
-        capture_output=True, text=True, timeout=30, creationflags=no_window_flags(),
-    )
-
-    assert result.returncode == 0
-    assert result.stdout.startswith(PROCFS_VIEW_MARKER)
-    assert parse_procfs_view(result.returncode, result.stdout) in PROCFS_VIEWS
-
-
-@pytest.mark.parametrize(("returncode", "output", "view"), [
-    (0, f"{PROCFS_VIEW_MARKER}full\n", "full"),
-    (0, f"{PROCFS_VIEW_MARKER}filtered\n", "filtered"),
-    (0, f"banner\n{PROCFS_VIEW_MARKER}full\n", "full"),
-    # Only one standalone final line is a reading: a marker embedded in a
-    # diagnostic line, a second reading or output after it is unusable.
-    (0, f"noise {PROCFS_VIEW_MARKER}full\n{PROCFS_VIEW_MARKER}filtered\n", "unreadable"),
-    (0, f"noise {PROCFS_VIEW_MARKER}full\n", "unreadable"),
-    (0, f"{PROCFS_VIEW_MARKER}full\n{PROCFS_VIEW_MARKER}full\n", "unreadable"),
-    (0, f"{PROCFS_VIEW_MARKER}full\ntrailing\n", "unreadable"),
-    (0, f"{PROCFS_VIEW_MARKER}full\n\n", "unreadable"),
-    (0, f"{PROCFS_VIEW_MARKER}unreadable\n", "unreadable"),
-    (1, f"{PROCFS_VIEW_MARKER}full\n", "unreadable"),
-    (None, f"{PROCFS_VIEW_MARKER}full\n", "unreadable"),
-    (0, "full\n", "unreadable"),
-    (0, f"{PROCFS_VIEW_MARKER} full\n", "unreadable"),
-    (0, f"{PROCFS_VIEW_MARKER}FULL\n", "unreadable"),
-    (0, f"{PROCFS_VIEW_MARKER}", "unreadable"),
-    (0, None, "unreadable"),
-])
-def test_only_a_well_formed_procfs_view_reading_is_trusted(
-    returncode: int | None, output: str | None, view: str,
-) -> None:
-    assert parse_procfs_view(returncode, output) == view
 
 
 def test_the_command_carries_only_the_nonce_digest() -> None:
@@ -1061,6 +1037,8 @@ def _output(state: str = "gone", reason: str = "host exited", authority: str = "
     (0, STOP_MARKER, StopVerdict(False, "stop output malformed")),
     (0, STOP_MARKER + "{", StopVerdict(False, "stop output malformed")),
     (0, STOP_MARKER + "[]", StopVerdict(False, "stop output malformed")),
+    pytest.param(0, STOP_MARKER + _DEEP, StopVerdict(False, "stop output malformed"),
+                 id="deeply-nested"),
     (0, _output("reaped"), StopVerdict(False, "stop output malformed")),
     (0, _output(reason="anything else"), StopVerdict(False, "stop output malformed")),
     (0, _output(authority="deleted"), StopVerdict(False, "stop output malformed")),
@@ -1104,9 +1082,15 @@ def far_side(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "commands": [], "result": SimpleNamespace(exit_code=0, stdout=_output()),
     }
 
-    async def exec_command(_host: str, command: str, **_kwargs: Any) -> Any:
+    async def exec_command(
+        _host: str, command: str, *, raw_stdout: bool = False, **_kwargs: Any,
+    ) -> Any:
         sent["commands"].append(command)
-        return sent["result"]
+        result = sent["result"]
+        # As ssh-manager does, stdout is trimmed unless asked for raw.
+        return result if raw_stdout else SimpleNamespace(
+            exit_code=result.exit_code, stdout=result.stdout.rstrip(),
+        )
 
     monkeypatch.setattr("ssh_manager.ConnectionManager", lambda **_k: SimpleNamespace(
         ensure_connected=AsyncMock(), disconnect=AsyncMock(), exec_command=exec_command,
@@ -1161,6 +1145,8 @@ async def test_remote_reap_without_a_launch_name_only_checks_absence(
     SimpleNamespace(exit_code=0, stdout=_output("pending", "session members outlived the host")),
     SimpleNamespace(exit_code=0, stdout="__REAPED__\n"),
     SimpleNamespace(exit_code=0, stdout=STOP_MARKER + "{"),
+    # Output after the verdict, even a blank line, is read untrimmed.
+    SimpleNamespace(exit_code=0, stdout=_output() + "\n\n"),
 ])
 async def test_an_unconfirmed_remote_stop_retains_custody(
     session_manager: Any, far_side: dict[str, Any], result: Any,

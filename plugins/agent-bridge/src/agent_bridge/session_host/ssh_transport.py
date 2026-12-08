@@ -8,11 +8,10 @@ stops or recovers a Host:
 
 * :class:`MeshSshTransport` -- a :class:`RemoteTransport` over ssh-manager,
   resolving the alias through the same ``ssh -G`` profile the mesh launch uses.
-* :func:`far_side_ssh_supported` -- whether a target can use a far-side Host.
+* :func:`far_side_ssh_supported` -- whether a target can use a far-side Host
+  (none yet: mesh launch is not supported).
 * :func:`plan_ssh_auth_hooks` -- maps auth hooks onto Session Host relay
-  supervisors and child environment. A mesh launch does not accept relays
-  yet (see :data:`.ssh_spawner.RELAYS_UNSUPPORTED`), and neither the
-  transport nor a rebuilt endpoint carries one (:func:`refuse_mesh_relays`).
+  supervisors and child environment.
 * :func:`ssh_remote_child_argv` -- the child command in the target's POSIX
   login shell.
 * :func:`ssh_transport_from_endpoint` -- the restart-time transport rebuilt
@@ -56,16 +55,15 @@ commands (bundle copy, preflight, authority reads), and it clears every
 forwarding its SSH profile would add (``ClearAllForwardings=yes``). A Host
 launched under
 ``setsid nohup ... &`` survives the launching channel, and its ``-L`` forward
-runs as its own ``ssh -N`` process with multiplexing forced off
-(``ControlMaster=no``, ``ControlPath=none``), so closing this master -- or
-restarting the bridge -- never ends a Host. Every ssh command the bridge runs
-for a far-side Session Host reads one frozen copy of the alias's profile
-(see :mod:`.ssh_destination`).
+and credential-relay supervisors run as their own ``ssh -N`` processes with
+multiplexing forced off (``ControlMaster=no``, ``ControlPath=none``), so
+closing this master -- or restarting the bridge -- never ends a Host.
 """
 
 from __future__ import annotations
 
 import asyncio
+import posixpath
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -80,7 +78,6 @@ from ssh_manager import (
     get_default_manager,
     is_transient_ssh_failure,
 )
-from ssh_manager.redaction import raise_detached
 
 from .deferred_cleanup import CLOSE_TIMEOUT, DeferredCleanup
 from .ssh_destination import (
@@ -89,7 +86,6 @@ from .ssh_destination import (
     SshDestinationError,
     SshEndpointError,
     SshTransportError,
-    SshTransportTimeout,
     checked_pin_options,
     checked_profile_name,
     checked_remote_path,
@@ -109,7 +105,6 @@ from .ssh_remote_scripts import (
     HOME_COMMAND,
     VERIFY_MATCH,
     VERIFY_MISMATCH,
-    VERIFY_UNSAFE,
     VERIFY_UNVERIFIABLE,
     identity_guard,
     identity_mismatch,
@@ -117,7 +112,6 @@ from .ssh_remote_scripts import (
     is_home,
     is_remote_path,
     parse_home_reply,
-    private_file_path,
     read_and_digest,
     sh_command,
     verify_script,
@@ -131,7 +125,6 @@ if TYPE_CHECKING:
 #: block or replace the bundle this bridge then executes.
 REMOTE_DIR_SUFFIX = ".cache/agent-bridge/session-host"
 _KEY_PREFIX = "session-host-ssh:"
-_WINDOWS_SHELLS = frozenset({"pwsh", "powershell", "cmd"})
 _RESOLVE_TIMEOUT = 30.0
 _HOME_TIMEOUT = 30.0
 _PATH_TIMEOUT = 30.0
@@ -173,6 +166,7 @@ class MeshSshTransport:
         self,
         host_alias: str,
         *,
+        reverse_forwards: Iterable[str] | None = None,
         manager: ConnectionManager | None = None,
         source: Any | None = None,
         expected_destination: object = _LAUNCH,
@@ -199,6 +193,9 @@ class MeshSshTransport:
         # different machines behind one alias never share a master.
         self._key = _transport_key(self._config)
         self._pinned = False
+        self._reverse_forwards = list(reverse_forwards or [])
+        if any(relay_spec_port(spec) is None for spec in self._reverse_forwards):
+            raise ValueError("mesh SSH Session Host reverse forwards must be relay specs")
         #: ``(home, machine id)`` the far side reported first; stored once and
         #: never replaced (see :meth:`_establish`).
         self._identity: tuple[str, str] | None = None
@@ -221,8 +218,7 @@ class MeshSshTransport:
     ) -> tuple[int, str, str]:
         """Run ``command`` on the far side within ``timeout`` seconds overall.
 
-        ``raw_stdout`` keeps stdout's trailing whitespace (see
-        :meth:`ssh_manager.ConnectionManager.exec_command`).
+        ``raw_stdout`` keeps stdout untrimmed, as :meth:`RemoteTransport.run`.
 
         Raises :class:`SshDestinationError` when the alias cannot be resolved,
         when the far side has no usable home or machine id or, for a rebuilt
@@ -441,40 +437,39 @@ class MeshSshTransport:
         ``remote_path`` must be absolute and normalized, below a directory
         other than ``/`` (that directory is created and made ``0700``). The
         bytes land in a temporary file whose size and SHA-256 must match the
-        local file before it is renamed into place; a stream cut short would
-        otherwise install a truncated copy (and later be reused as cached). A
-        mismatch removes the temporary file and raises a value-free
-        :class:`SshRemoteError`; the copy is never replayed. The far side
-        does this with ``python3`` (which the Session Host needs anyway), one
-        directory file descriptor at a time (see
-        :mod:`~.ssh_remote_scripts`). One ``timeout`` covers reading and
-        hashing the local file and the copy.
+        local file before it is renamed into place; ``cat`` succeeds on a
+        stream cut short, so without that check a truncated copy would be
+        installed (and later reused as cached). A mismatch removes the
+        temporary file and raises a value-free :class:`SshRemoteError`; the
+        copy is never replayed. One ``timeout`` covers reading and hashing the
+        local file and the copy.
         """
-        path = private_file_path(remote_path)
+        path = checked_remote_path(remote_path)
+        directory = posixpath.dirname(path)
+        if directory == "/":
+            raise ValueError("refusing to install a Session Host file directly below /")
 
-        async def body(deadline: float) -> None:
+        async def body(deadline: float) -> tuple[int, str, str]:
             payload, size, digest = await asyncio.to_thread(read_and_digest, local_path)
             command = sh_command(install_script(path, size, digest))
-            rc, _out, err = await self._run_until(command, deadline, input_bytes=payload)
-            # Checked inside the body, so the refusal leaves detached too.
-            if rc == COPY_CORRUPT_EXIT:
-                raise SshRemoteError("mesh Session Host bundle copy did not arrive intact")
-            if rc == COPY_UNVERIFIABLE_EXIT:
-                raise SshRemoteError(
-                    "mesh Session Host bundle copy could not be verified: the far side "
-                    "has no python3"
-                )
-            if rc == COPY_DESTINATION_EXIT:
-                raise SshRemoteError(
-                    "mesh Session Host bundle copy destination is a directory or "
-                    "symlink, or its directory is not private to this account"
-                )
-            if rc != 0:
-                raise SshRemoteError(
-                    f"mesh Session Host bundle copy failed ({remote_failure(rc, err)})"
-                )
+            return await self._run_until(command, deadline, input_bytes=payload)
 
-        await self._bounded("bundle copy", timeout, body)
+        rc, _out, err = await self._bounded("bundle copy", timeout, body)
+        if rc == COPY_CORRUPT_EXIT:
+            raise SshRemoteError("mesh Session Host bundle copy did not arrive intact")
+        if rc == COPY_UNVERIFIABLE_EXIT:
+            raise SshRemoteError(
+                "mesh Session Host bundle copy could not be verified: the far side "
+                "has no SHA-256 tool"
+            )
+        if rc == COPY_DESTINATION_EXIT:
+            raise SshRemoteError(
+                "mesh Session Host bundle copy destination is a directory or symlink"
+            )
+        if rc != 0:
+            raise SshRemoteError(
+                f"mesh Session Host bundle copy failed ({remote_failure(rc, err)})"
+            )
 
     async def verify_file(
         self, local_path: str, remote_path: str, *, timeout: float = _PATH_TIMEOUT,
@@ -483,40 +478,34 @@ class MeshSshTransport:
 
         Compares size and SHA-256 on the far side, so a cached bundle left
         truncated or altered is replaced rather than trusted. ``False`` when
-        the file is absent or differs. A far side without ``python3`` or a
+        the file is absent or differs. A far side without a SHA-256 tool or a
         malformed reply raises a value-free :class:`SshRemoteError`; a
         connection failure raises :class:`SshTransportError` and is never read
-        as "absent". ``remote_path`` is checked as :meth:`push_file` checks it,
-        before anything is sent: its directory is made private too.
+        as "absent".
         """
-        path = private_file_path(remote_path)
+        path = checked_remote_path(remote_path)
 
-        async def body(deadline: float) -> bool:
+        async def body(deadline: float) -> tuple[int, str, str]:
             _payload, size, digest = await asyncio.to_thread(read_and_digest, local_path)
-            rc, out, err = await self._run_until(
-                sh_command(verify_script(path, size, digest)), deadline, raw_stdout=True,
+            return await self._run_until(
+                sh_command(verify_script(path, size, digest)), deadline,
             )
-            # Checked inside the body, so the refusal leaves detached too.
-            if rc != 0:
-                raise SshRemoteError(
-                    f"mesh Session Host bundle check failed ({remote_failure(rc, err)})"
-                )
-            # The reply is read raw: one trailing newline aside, it must be exact.
-            reply = out[:-1] if isinstance(out, str) and out.endswith("\n") else out
-            if reply == VERIFY_UNVERIFIABLE:
-                raise SshRemoteError(
-                    "mesh Session Host bundle check is impossible: the far side has no "
-                    "python3"
-                )
-            if reply == VERIFY_UNSAFE:
-                raise SshRemoteError(
-                    "mesh Session Host bundle directory is not private to this account"
-                )
-            if reply not in (VERIFY_MATCH, VERIFY_MISMATCH):
-                raise SshRemoteError("mesh Session Host bundle check reply is malformed")
-            return reply == VERIFY_MATCH
 
-        return await self._bounded("bundle check", timeout, body)
+        rc, out, err = await self._bounded("bundle check", timeout, body)
+        if rc != 0:
+            raise SshRemoteError(
+                f"mesh Session Host bundle check failed ({remote_failure(rc, err)})"
+            )
+        # ssh-manager drops the reply's trailing newline; nothing else is trimmed.
+        reply = out[:-1] if isinstance(out, str) and out.endswith("\n") else out
+        if reply == VERIFY_UNVERIFIABLE:
+            raise SshRemoteError(
+                "mesh Session Host bundle check is impossible: the far side has no "
+                "SHA-256 tool"
+            )
+        if reply not in (VERIFY_MATCH, VERIFY_MISMATCH):
+            raise SshRemoteError("mesh Session Host bundle check reply is malformed")
+        return reply == VERIFY_MATCH
 
     def ssh_config(self) -> SSHConfig:
         """The bare profile alias, carrying the destination pins once connected.
@@ -526,9 +515,9 @@ class MeshSshTransport:
         :func:`~.ssh_destination.supported_profile`), so an endpoint serialized
         from it rebuilds the same connection. Its SSH target is the alias
         alone (no login user, port or config file); each ``ssh -N`` forward
-        freezes the alias's own profile once and runs from that copy (see
-        :class:`ssh_manager.LocalForward`), and the pinned
-        ``HostName``/``Port``/``User``/``HostKeyAlias`` options win.
+        still reads the profile itself (identity, proxy, ...) through the
+        alias, and the pinned ``HostName``/``Port``/``User``/``HostKeyAlias``
+        options win.
         """
         return self._config
 
@@ -540,10 +529,6 @@ class MeshSshTransport:
             return dict(self._expected)
         return {**self._source.destination, MACHINE_ID_KEY: self._identity[1]}
 
-    def reverse_forwards(self) -> list[str]:
-        """Always empty: a mesh transport carries no credential relays."""
-        return []
-
     def endpoint_extra(self) -> dict[str, Any]:
         extra: dict[str, Any] = {"mesh_host": self.host_alias}
         if self.remote_dir:
@@ -552,6 +537,9 @@ class MeshSshTransport:
         if destination:
             extra["ssh_destination"] = destination
         return extra
+
+    def reverse_forwards(self) -> list[str]:
+        return list(self._reverse_forwards)
 
     async def aclose(self, timeout: float = CLOSE_TIMEOUT) -> None:
         """Finish cleanup that operations abandoned at their deadline.
@@ -567,44 +555,31 @@ class MeshSshTransport:
     ) -> _T:
         """Run ``body(deadline)`` under one ``timeout``; normalize every failure.
 
-        This module's own errors pass through as they are; any other exception
-        -- ssh-manager ``ConnectionError``/``RuntimeError``, ``OSError``, an
+        This module's own errors pass through unchanged; any other exception --
+        ssh-manager ``ConnectionError``/``RuntimeError``, ``OSError``, an
         encoding error, a timeout, an ``ssh`` failure returned as a result --
-        becomes a value-free :class:`SshTransportError`. Either is raised
-        detached, so neither ``__cause__`` nor ``__context__`` carries the
+        becomes a value-free :class:`SshTransportError` raised outside the
+        handler, so neither ``__cause__`` nor ``__context__`` carries the
         original (whose message can hold the login user, host or raw ``ssh``
-        output) or an exception a caller is handling: a plain ``raise`` here
-        would attach whatever the caller's frames in the same task are
-        handling. The body runs in its own task and its failure is read from
-        that task's result, so this frame is never resumed by a throw; the one
-        yield before raising (as ``ssh_spawner._raise_detached`` does) keeps
-        the raise detached even if that changes. The caller gets control back
-        at the deadline even while ssh-manager is still reaping a cancelled
-        ``ssh`` process; that cleanup is tracked for :meth:`aclose`. A timeout
-        (the deadline, or a command ssh-manager reports as timed out) is the
-        :class:`SshTransportTimeout` subtype. ``CancelledError`` is a
+        output). The caller gets control back at the deadline even while
+        ssh-manager is still reaping a cancelled ``ssh`` process; that cleanup
+        is tracked for :meth:`aclose`. ``CancelledError`` is a
         ``BaseException`` and always propagates.
         """
         budget = max(timeout, 0.0)
         outcome = "failed"
-        error: Exception | None = None
         try:
             deadline = asyncio.get_running_loop().time() + budget
             return await self._cleanup.within(body(deadline), budget)
-        except _OWN_ERRORS as own:
-            error = own
+        except _OWN_ERRORS:
+            raise
         except _ConnectionLost:
             outcome = "lost its SSH connection"
         except (TimeoutError, asyncio.TimeoutError):
             outcome = "timed out"
         except Exception:  # noqa: BLE001 -- normalized below, never chained
             pass
-        if error is None and outcome == "timed out":
-            error = SshTransportTimeout(f"the mesh SSH Session Host {what} timed out")
-        elif error is None:
-            error = SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
-        await asyncio.sleep(0)
-        raise_detached(error)
+        raise SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
 
 
 def _remaining(deadline: float) -> float:
@@ -620,46 +595,21 @@ def _shell(target: SpawnTarget) -> str:
 def far_side_ssh_supported(target: SpawnTarget) -> bool:
     """Whether ``target`` can run its Session Host on the far machine.
 
-    True only for an unelevated ``ssh`` target whose host is an SSH profile
-    name (:func:`~.ssh_destination.profile_alias`), whose remote shell is a
-    documented POSIX login shell, and whose auth hooks are a list of
-    environment-only hooks (see :func:`plan_ssh_auth_hooks`). A hook that
-    needs a credential relay is not supported yet (see
-    :data:`.ssh_spawner.RELAYS_UNSUPPORTED`). Windows shells, unknown or
-    wrongly typed shells, malformed or relay hooks, elevated targets and other
-    target kinds cannot use a far-side Host.
+    Always ``False`` for now: far-side launch over a mesh SSH boundary is not
+    yet supported (:class:`~.spawner.CodeSpaceSpawner` refuses it), so every
+    mesh target keeps a bridge-machine Host. Mesh launch is to be rebuilt on
+    SSH profiles generated by agent-ssh rather than on arbitrary user config.
     """
-    if getattr(target, "type", None) != "ssh" or not profile_alias(getattr(target, "host", None)):
-        return False
-    if getattr(target, "elevated", False):
-        return False
-    if getattr(target, "codespace", None) or getattr(target, "container", None):
-        return False
-    shell = getattr(target, "ssh_shell", None)
-    if shell is not None and not isinstance(shell, str):
-        return False
-    shell = _shell(target)
-    if shell in _WINDOWS_SHELLS or shell not in POSIX_LOGIN_SHELLS:
-        return False
-    hooks = getattr(target, "auth_hooks", None)
-    if hooks is None:
-        return True
-    if not isinstance(hooks, (list, tuple)):
-        return False
-    return all(_classify_hook(hook).kind == "env-only" for hook in hooks)
-
-
-def ssh_login_shell(target: SpawnTarget) -> str:
-    """The target's POSIX login shell (default ``bash``), or ``ValueError``."""
-    shell = _shell(target)
-    if shell not in POSIX_LOGIN_SHELLS:
-        raise ValueError("far-side SSH Session Host needs a POSIX login shell")
-    return shell
+    del target
+    return False
 
 
 def ssh_remote_child_argv(command: str, target: SpawnTarget) -> list[str]:
     """Wrap the mesh child command in the target's POSIX login shell."""
-    return [ssh_login_shell(target), "-lc", command]
+    shell = _shell(target)
+    if shell not in POSIX_LOGIN_SHELLS:
+        raise ValueError("far-side SSH Session Host needs a POSIX login shell")
+    return [shell, "-lc", command]
 
 
 @dataclass(frozen=True)
@@ -730,24 +680,6 @@ def _classify_hook(hook: object) -> _HookClass:
     if name != RELAY_HOOK_NAME or remote_port != local_port:
         return _HookClass("unsupported", name, env)
     return _HookClass("relay", name, env, local_port)
-
-
-def refuse_mesh_relays(forwards: object) -> None:
-    """Refuse a mesh endpoint's ``reverse_forwards`` unless absent or empty.
-
-    A relay's reverse forward would run on its own SSH connection, which
-    nothing yet holds to the verified machine (see
-    :data:`.ssh_spawner.RELAYS_UNSUPPORTED`); a mesh launch never records one,
-    so a record that declares one is refused as inconclusive, never rebuilt.
-    """
-    if forwards is None or forwards == []:
-        return
-    if not isinstance(forwards, list):
-        raise SshEndpointError("the mesh SSH endpoint field reverse_forwards is malformed")
-    raise SshEndpointError(
-        "the mesh SSH endpoint declares credential relays, which mesh Session Hosts "
-        "do not support yet"
-    )
 
 
 def relay_spec_port(spec: object) -> int | None:
@@ -845,13 +777,18 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     if not isinstance(ssh, Mapping):
         raise SshEndpointError("the mesh SSH endpoint field ssh is malformed")
     alias = checked_profile_name(ssh, destination)
-    refuse_mesh_relays(endpoint.get("reverse_forwards"))
+    forwards = endpoint.get("reverse_forwards")
+    if forwards is None:
+        forwards = []
+    if not isinstance(forwards, list) or any(relay_spec_port(spec) is None for spec in forwards):
+        raise SshEndpointError("the mesh SSH endpoint field reverse_forwards is malformed")
     remote_dir = endpoint.get("remote_dir")
     if remote_dir not in (None, "") and not is_remote_path(remote_dir):
         raise SshEndpointError("the mesh SSH endpoint field remote_dir is malformed")
     checked_pin_options(ssh.get("extra_options"), destination)
     return {
         "host_alias": alias,
+        "reverse_forwards": list(forwards),
         "remote_dir": remote_dir or None,
         "expected_destination": destination,
     }
@@ -865,7 +802,7 @@ def ssh_transport_from_endpoint(
     Every connection field is validated here: an alias that is not an SSH
     profile name, a legacy user or port (an ``int``, not ``bool``, or a
     canonical decimal string in ``1..65535``) that disagrees with the recorded
-    destination, a config file, a credential relay or a Host directory raises
+    destination, a config file, relay spec or Host directory raises
     :class:`SshEndpointError`, which is inconclusive, as does a missing or
     malformed destination record or serialized pins that disagree with it.
     The rebuilt transport targets the bare alias.
@@ -877,6 +814,7 @@ def ssh_transport_from_endpoint(
     fields = _endpoint_fields(endpoint)
     transport = MeshSshTransport(
         fields["host_alias"],
+        reverse_forwards=fields["reverse_forwards"],
         manager=manager,
         expected_destination=fields["expected_destination"],
     )

@@ -44,11 +44,6 @@ class SSHConfig:
     process_env: Mapping[str, str] | None = field(
         default=None, compare=False, repr=False, hash=False,
     )
-    # Set only by ``frozen_profile.freeze_ssh_config``: the store directory
-    # its ``config_file`` was written to. A config carrying it is a frozen
-    # profile, and every ssh process started for it is checked to run only
-    # that file (``frozen_profile.require_frozen_argv``).
-    frozen_store: str | None = field(default=None, repr=False)
 
     @property
     def ssh_target(self) -> str:
@@ -199,25 +194,18 @@ def resolve_effective_config(
         raise SSHProfileResolutionError(
             "The SSH client command line to resolve already requests -G"
         )
-    try:
-        proc = subprocess.run(
-            [argv[0], "-G", *argv[1:]],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-            env=env,
-            timeout=timeout,
-            cwd=cwd,
-            creationflags=_no_window_flags(),
-        )
-    except UnicodeDecodeError:
-        # subprocess.run has already reaped the client. Raised outside the
-        # handler: the decode error quotes the raw bytes.
-        proc = None
-    if proc is None:
-        raise SSHProfileResolutionError("ssh -G returned output that is not text")
+    proc = subprocess.run(
+        [argv[0], "-G", *argv[1:]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        env=env,
+        timeout=timeout,
+        cwd=cwd,
+        creationflags=_no_window_flags(),
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or "").strip()
         raise SSHProfileResolutionError(

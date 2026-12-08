@@ -1,8 +1,7 @@
 """Boundary table for a recorded mesh SSH Session Host endpoint.
 
-A restarted bridge rebuilds a mesh Host's ``-L`` forward from the endpoint
-stored in the host index (a mesh endpoint carries no credential relays), so
-every field is checked
+A restarted bridge rebuilds a mesh Host's ``-L`` forward and credential
+relays from the endpoint stored in the host index, so every field is checked
 at that boundary: ``bool`` is never an ``int``, ports are range-checked, the
 SSH options must be exactly the pins derived from the recorded destination,
 the SSH target is only a profile alias, and a malformed value is the
@@ -52,7 +51,7 @@ _MARK = "zz-private-value"
 def _endpoint() -> dict[str, Any]:
     config = pinned_config(SSHConfig(host_alias="mesh-a"), DESTINATION)
     endpoint = endpoint_from_ssh_config(
-        config, 4242, 0, kind="ssh", reverse_forwards=[],
+        config, 4242, 0, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"],
         extra={
             "mesh_host": "mesh-a", "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",
             "ssh_destination": dict(DESTINATION),
@@ -112,17 +111,10 @@ _BAD_ENDPOINTS: dict[str, tuple[Any, str]] = {
     "mesh-host-space": (_set("mesh_host", f"a {_MARK}"), "mesh_host"),
     "mesh-host-user": (_set("mesh_host", f"{_MARK}@mesh-a"), "mesh_host"),
     "forwards-text": (_set("reverse_forwards", f"{_MARK}"), "reverse_forwards"),
+    "forwards-mismatched": (_set("reverse_forwards", ["4100:127.0.0.1:4101"]), "reverse_forwards"),
+    "forwards-remote-host": (_set("reverse_forwards", [f"4100:{_MARK}:4100"]), "reverse_forwards"),
+    "forwards-zero": (_set("reverse_forwards", ["0:127.0.0.1:0"]), "reverse_forwards"),
     "forwards-object": (_set("reverse_forwards", {"4100": 4100}), "reverse_forwards"),
-    # A mesh launch never records a credential relay, so any declared one --
-    # well-formed or not -- is refused rather than rebuilt.
-    "forwards-relay": (_set("reverse_forwards", ["4100:127.0.0.1:4100"]), "credential relays"),
-    "forwards-mismatched": (
-        _set("reverse_forwards", ["4100:127.0.0.1:4101"]), "credential relays",
-    ),
-    "forwards-remote-host": (
-        _set("reverse_forwards", [f"4100:{_MARK}:4100"]), "credential relays",
-    ),
-    "forwards-zero": (_set("reverse_forwards", ["0:127.0.0.1:0"]), "credential relays"),
     "destination-text": (_set("ssh_destination", _MARK), "ssh_destination"),
     "destination-no-machine": (_drop("ssh_destination.machine_id"), "ssh_destination"),
     "destination-bad-port": (_set("ssh_destination.port", "x"), "ssh_destination"),
@@ -376,11 +368,18 @@ def test_every_rebuilt_ssh_argv_targets_the_bare_alias(legacy: bool) -> None:
         endpoint["ssh"]["extra_options"] = {"HostName": "machine-a.example", "Port": "22"}
     config = ssh_config_from_endpoint(validate_mesh_endpoint(endpoint))
 
-    forward = build_forward_ssh_args(config, 1, 4242)
+    forward = build_forward_ssh_args(
+        config, 1, 4242, reverse_forwards=["4100:127.0.0.1:4100"],
+    )
+    relay = build_forward_ssh_args(
+        config, None, None, reverse_forwards=["4100:127.0.0.1:4100"],
+        exit_on_forward_failure=True,
+    )
     probe = build_remote_exec_args(config, "true")
 
-    _assert_bare_alias_argv(forward)
-    assert forward[-1] == "mesh-a"
+    for argv in (forward, relay):
+        _assert_bare_alias_argv(argv)
+        assert argv[-1] == "mesh-a"
     _assert_bare_alias_argv(probe)
     assert probe[probe.index("mesh-a") + 1:] == ["true"]
 

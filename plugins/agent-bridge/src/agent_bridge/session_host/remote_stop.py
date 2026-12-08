@@ -54,7 +54,6 @@ from dataclasses import dataclass
 from .ssh_destination import checked_remote_path
 
 STOP_MARKER = "__AGENT_BRIDGE_SESSION_HOST_STOP__"
-PROCFS_VIEW_MARKER = "__AGENT_BRIDGE_SESSION_HOST_PROCFS_VIEW__"
 
 #: Upper bound on how long the far side waits for the Host to exit.
 MAX_WAIT_SECONDS = 60.0
@@ -671,38 +670,3 @@ def parse_stop_verdict(returncode: int | None, output: str | None) -> StopVerdic
     ):
         return StopVerdict(False, "stop output malformed")
     return StopVerdict(state == "gone", reason, authority)
-
-
-#: Every view :func:`parse_procfs_view` can report.
-PROCFS_VIEWS = frozenset({"full", "filtered", "unreadable"})
-
-
-def procfs_view_command() -> str:
-    """Far-side command that reports the verified stop's ``/proc`` view.
-
-    It runs the stop script's own ``procfs_view()`` check -- the same code,
-    not a copy -- so a launch can refuse a machine where the verified stop
-    could never confirm an exit: a ``hidepid`` mount, a ``/proc`` from another
-    pid namespace, or a masked or unreadable mount table all leave a Host that
-    nothing can prove gone.
-    """
-    script = (
-        "import os\n"
-        f"MARKER = {PROCFS_VIEW_MARKER!r}\n"
-        'UNREADABLE = "unreadable"\n'
-        + _VERDICT
-        + "\nprint(MARKER + procfs_view())\n"
-    )
-    return f"python3 -I -S -c {shlex.quote(script)}"
-
-
-def parse_procfs_view(returncode: int | None, output: str | None) -> str:
-    """``full``, ``filtered`` or ``unreadable``; anything unexpected is unreadable.
-
-    The view is read only from the reply's one standalone final line (see
-    :func:`_final_verdict`).
-    """
-    if returncode != 0:
-        return "unreadable"
-    view = _final_verdict(output, PROCFS_VIEW_MARKER)
-    return view if view in PROCFS_VIEWS else "unreadable"

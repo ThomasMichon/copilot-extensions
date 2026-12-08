@@ -84,7 +84,7 @@ class _FakeTransport:
         self.err = err
         self.commands: list[str] = []
 
-    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         self.commands.append(command)
         return self.rc, self.output, self.err
 
@@ -105,7 +105,7 @@ _ABSENT = {"status": "absent", "ticks": ""}
 
 async def _run_local_probe(path: str, pids: list[int]) -> AuthorityProbe:
     class _Local:
-        async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
+        async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
             proc = await asyncio.create_subprocess_exec(
                 "sh", "-c", command,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -139,27 +139,6 @@ async def test_probe_reads_authority_and_classifies_processes(tmp_path: Path) ->
     state.write_text("{not json")
     assert (await _run_local_probe(str(state), [])).authority == "malformed"
     assert "kill" not in build_probe_command(str(state), [1, 2])
-
-
-@linux_only
-@pytest.mark.asyncio
-@pytest.mark.parametrize("dangling", [False, True], ids=["to-a-record", "dangling"])
-async def test_a_symlinked_authority_is_unreadable_never_absent(
-    tmp_path: Path, dangling: bool,
-) -> None:
-    # The authority entry is never followed: a link to a valid record is not
-    # this launch's record, and a dangling link is not "no authority" (which
-    # would admit a launch that could never write its receipt there).
-    record = tmp_path / "elsewhere.json"
-    if not dangling:
-        record.write_text(json.dumps(_authority(host_pid=os.getpid())))
-    state = tmp_path / "host-s1.json"
-    state.symlink_to(record)
-
-    probe = await _run_local_probe(str(state), [])
-
-    assert probe.authority == "unreadable"
-    assert probe.record is None
 
 
 @linux_only
@@ -597,7 +576,7 @@ class _ThrowingTransport:
     def __init__(self, error: BaseException) -> None:
         self.error = error
 
-    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         raise self.error
 
 
@@ -607,7 +586,7 @@ class _StallingTransport:
     def __init__(self) -> None:
         self.timeouts: list[float] = []
 
-    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         self.timeouts.append(timeout)
         await asyncio.sleep(3600)
         raise AssertionError("unreachable")
@@ -617,7 +596,7 @@ class _ReplyTransport:
     def __init__(self, reply: Any) -> None:
         self.reply = reply
 
-    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> Any:
+    async def run(self, command: str, *, timeout: float = 60.0) -> Any:
         return self.reply
 
 
@@ -780,7 +759,7 @@ class _SlowCleanupTransport:
         await asyncio.sleep(0.5)
         self.reaped = True
 
-    async def run(self, command: str, *, timeout: float = 60.0, raw_stdout: bool = False) -> tuple[int, str, str]:
+    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:

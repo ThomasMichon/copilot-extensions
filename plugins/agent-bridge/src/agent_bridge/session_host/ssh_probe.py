@@ -59,7 +59,6 @@ _ABANDONED = DeferredCleanup()
 _PROBE_SCRIPT = """
 import json
 import os
-import stat as stat_module
 import sys
 
 args = json.loads(ARGS)
@@ -67,34 +66,17 @@ result = {"marker": args["marker"], "authority": "skipped", "record": None}
 pids = [int(pid) for pid in args["pids"]]
 path = args["path"]
 if path:
-    # The entry itself is never followed: a symlink there (even a dangling
-    # one) is unreadable, never absent, and a FIFO cannot block the read.
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
     except FileNotFoundError:
         result["authority"] = "absent"
-        fd = -1
     except OSError:
         result["authority"] = "unreadable"
-        fd = -1
-    text = None
-    if fd >= 0:
-        try:
-            if stat_module.S_ISREG(os.fstat(fd).st_mode):
-                with os.fdopen(fd, encoding="utf-8") as handle:
-                    fd = -1
-                    text = handle.read()
-        except (OSError, ValueError):
-            text = None
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if text is None:
-            result["authority"] = "unreadable"
-    if text is not None:
+    else:
         try:
             record = json.loads(text)
-        except (ValueError, RecursionError):
+        except ValueError:
             record = None
         if isinstance(record, dict):
             result["authority"] = "present"

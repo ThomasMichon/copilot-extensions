@@ -39,11 +39,9 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
-from .launch_stage import LAUNCH_STAGES as LAUNCH_STAGES
-from .launch_stage import CommandNotSentError as CommandNotSentError
-from .launch_stage import STAGE_TEXT as _STAGE_TEXT
-from .launch_stage import STATE_EXISTS_EXIT as STATE_EXISTS_EXIT
-from .launch_stage import RemoteLaunchStageError as RemoteLaunchStageError
+from .launch_stage import LAUNCH_BOUNDARIES
+from .launch_stage import RemoteLaunchUnsupportedError as RemoteLaunchUnsupportedError
+from .launch_stage import raise_launch_unsupported
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
 from .remote_stop import parse_stop_verdict, remote_stop_command
@@ -244,36 +242,37 @@ def build_remote_launch(
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
     policy_context: str | None = None,
-    replace_state: bool = True,
-    login_shell: str = "bash",
 ) -> str:
-    """Assemble the far-side login-shell command that launches a survivable Host.
+    """Assemble the far-side bash command that launches a survivable Host.
 
     ``setsid nohup … </dev/null &`` detaches the Host from the launch SSH channel
     so it **outlives the channel closing** (the POSIX survival seam, validated in
     the #145 live proof), while ``PR_SET_PDEATHSIG`` inside the Host still ties
     the copilot child's life to the Host. The nonce rides in via the env (off the
-    command line). By default an earlier state file is removed first; with
-    ``replace_state=False`` the command instead exits
-    :data:`STATE_EXISTS_EXIT`, starting nothing, while any file (or symlink)
-    exists at ``state_remote``, so a launch never deletes another launch's
-    authority. Fresh hosts use ACP lifetime: disconnect is not a stop
+    command line). Fresh hosts use ACP lifetime: disconnect is not a stop
     request, and unqualified idle evidence cannot expire the child. The reap
     options remain accepted by the core but apply only to legacy lifetime.
-    Paths are POSIX (the far side is Linux); the command is POSIX shell, run
-    as ``login_shell -lc`` (a POSIX login shell the caller validated).
+    Paths are POSIX (the far side is Linux).
     """
     import posixpath
 
     state_dir = posixpath.dirname(state_remote)
-    dirs = sorted({d for d in map(posixpath.dirname, (state_remote, log_remote)) if d})
-    prep = f"mkdir -p {' '.join(map(shlex.quote, dirs))} || exit 1; " if dirs else ""
+    dirs = sorted({
+        posixpath.dirname(p)
+        for p in (state_remote, log_remote)
+        if posixpath.dirname(p)
+    })
+    prep = ""
+    if dirs:
+        prep = (
+            "mkdir -p "
+            + " ".join(shlex.quote(d) for d in dirs)
+            + " || exit 1; "
+        )
     if state_dir:
-        state = shlex.quote(state_remote)
-        prep += f"chmod 700 {shlex.quote(state_dir)} || exit 1; "
         prep += (
-            f"rm -f {state} || exit 1; " if replace_state
-            else f"if [ -e {state} ] || [ -L {state} ]; then exit {STATE_EXISTS_EXIT}; fi; "
+            f"chmod 700 {shlex.quote(state_dir)} || exit 1; "
+            f"rm -f {shlex.quote(state_remote)} || exit 1; "
         )
     host_cmd = (
         f"python3 -I -S {shlex.quote(bundle_remote)} --port 0 "
@@ -298,7 +297,7 @@ def build_remote_launch(
         f"{env_prefix}setsid nohup {host_cmd} "
         f"</dev/null >{shlex.quote(log_remote)} 2>&1 & echo launched"
     )
-    return wrap_login_shell(prep + launch, login_shell)
+    return wrap_login_shell(prep + launch)
 
 
 class CodeSpaceSpawner:
@@ -312,21 +311,9 @@ class CodeSpaceSpawner:
     to rebuild it from the host index alone after a frontend restart.
 
     Boundary-agnostic given a :class:`RemoteTransport`; named for its first
-    consumer (CodeSpaces). The mesh SSH spawner
-    (:class:`~.ssh_spawner.MeshSshSpawner`) subclasses it through the
-    diagnostic and bundle seams below.
+    consumer (CodeSpaces). The mesh ``SshSpawner`` is the same class with an
+    ssh-manager-backed transport.
     """
-
-    #: Opt-in for boundaries whose ssh diagnostics must stay out of logs and
-    #: errors (forwards and relays then log and raise value-free) and whose
-    #: ``-L`` must be the only forward its ssh process opens (``exact_forwards``).
-    redact_ssh_diagnostics: bool = False
-    #: Whether a launch removes an earlier state file at its path (see
-    #: :func:`build_remote_launch`); a boundary whose Hosts outlive the bridge
-    #: refuses instead.
-    replace_launch_state: bool = True
-    #: The far-side login shell the launch runs under (see :func:`build_remote_launch`).
-    launch_shell: str = "bash"
 
     def __init__(
         self,
@@ -362,20 +349,6 @@ class CodeSpaceSpawner:
         """Remote execution seam used by shared pre-launch policy."""
         return self._transport
 
-    async def _ensure_bundle(self, local_path: str, remote_path: str) -> None:
-        """Make sure the far side holds the content-hashed host bundle."""
-        # Cache by content hash: only ship when the far side lacks this bundle.
-        if not await self._transport.path_exists(remote_path):
-            await self._transport.push_file(local_path, remote_path)
-
-    def _preflight_command(self, remote_bundle: str) -> str:
-        """The bundle's support check; a subclass may run it as its launch runs."""
-        return f"python3 -I -S {shlex.quote(remote_bundle)} --support-json"
-
-    def _remote_failure_detail(self, rc: int, out: str, err: str) -> str:
-        """Describe a failed far-side command in an error message."""
-        return f"(rc={rc}): {err or out}"
-
     async def _run_provision(self, command: str | None, *, prelude: str | None = None) -> None:
         if not command:
             return
@@ -396,6 +369,9 @@ class CodeSpaceSpawner:
         env: dict[str, str] | None = None,
         session_id: str = "",
     ) -> SpawnedHost:
+        if not (isinstance(self.boundary, str) and self.boundary in LAUNCH_BOUNDARIES):
+            # Refused before any far-side call: nothing is shipped, run or claimed.
+            raise_launch_unsupported()
         preparation_relays: list[Any] = []
         try:
             return await self._spawn(
@@ -412,7 +388,7 @@ class CodeSpaceSpawner:
         self, child_argv: list[str], *, cwd: str | None, env: dict[str, str] | None,
         session_id: str, preparation_relays: list[Any],
     ) -> SpawnedHost:
-        from ssh_manager import LocalForward, prepare_exact_forward
+        from ssh_manager import LocalForward
 
         from .. import __version__
         from agent_remote_driver.session_host import protocol as proto
@@ -430,20 +406,20 @@ class CodeSpaceSpawner:
         nonce = new_nonce()
         bundle_path, _sha = await asyncio.to_thread(build_session_host_bundle)
         remote_bundle = f"{self._remote_dir}/{bundle_path.name}"
-        await self._ensure_bundle(str(bundle_path), remote_bundle)
+        # Cache by content hash: only ship when the far side lacks this bundle.
+        if not await self._transport.path_exists(remote_bundle):
+            await self._transport.push_file(str(bundle_path), remote_bundle)
 
         # Select support from the actual receiving artifact before provisioning
         # or launching a child, not from the controller's package version.
-        preflight = self._preflight_command(remote_bundle)
+        preflight = f"python3 -I -S {shlex.quote(remote_bundle)} --support-json"
         preflight_rc, preflight_out, preflight_err = await self._transport.run(
             preflight, timeout=30.0,
         )
         if preflight_rc != 0:
-            raise RemoteLaunchStageError(
-                _STAGE_TEXT["preflight"] + " "
-                + self._remote_failure_detail(preflight_rc, preflight_out, preflight_err),
-                stage="preflight", returncode=preflight_rc,
-                stderr_present=bool(preflight_err),
+            raise RuntimeError(
+                "remote Session Host bundle preflight failed "
+                f"(rc={preflight_rc}): {preflight_err or preflight_out}"
             )
         try:
             support = json.loads(preflight_out)
@@ -463,7 +439,7 @@ class CodeSpaceSpawner:
                 )
             )
         ):
-            raise RemoteLaunchStageError(_STAGE_TEXT["support"], stage="support")
+            raise RuntimeError("remote Session Host bundle lacks required native ACP support")
 
         # Deploy helpers without running checkout-creating hooks before auth.
         hooks = None
@@ -486,15 +462,11 @@ class CodeSpaceSpawner:
             reverse += list(get_reverse() or [])
 
         config = self._transport.ssh_config()
-        # The exact tunnel's profile is frozen and vetted before anything is admitted.
-        tunnel = await prepare_exact_forward(config, redact_diagnostics=True) if (
-            self.redact_ssh_diagnostics) else config
         from ..relay_state import get_live_relay_port
         relays = relay_forwards_from_ssh_config(
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
             host_port_resolver=lambda: get_live_relay_port() or 0,
             reconnect_gate=getattr(self._transport, "reconnect_allowed", None),
-            redact_diagnostics=self.redact_ssh_diagnostics,
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse)
         if self.prepare_child is not None or hooks:
@@ -517,30 +489,14 @@ class CodeSpaceSpawner:
             unexpected_reap_seconds=self._unexpected_reap_seconds,
             active_reap_seconds=self._active_reap_seconds,
             policy_context=policy_context,
-            replace_state=self.replace_launch_state, login_shell=self.launch_shell,
         )
-        durable = await self._admit_launch(session_id, nonce)
         try:
-            rc, out, err = await self._transport.run(launch, timeout=self._launch_timeout)
-        except BaseException as exc:
-            # Only a transport's proof that nothing was sent skips the stop (and
-            # only without durable admission); any other failure or a cancel may
-            # have started the Host after submission, so it keeps the claim.
-            if durable or not isinstance(exc, CommandNotSentError):
-                await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
-            raise
-        if rc == STATE_EXISTS_EXIT and not self.replace_launch_state:
-            # Another launch's authority file is in place and nothing was
-            # started; that launch, not this one, owns any cleanup.
-            raise RemoteSpawnCleanupPendingError(
-                f"an earlier remote Session Host launch for {session_id} still "
-                "has an authority file; nothing was launched"
+            rc, out, err = await self._transport.run(
+                launch, timeout=self._launch_timeout,
             )
-        try:
             if rc != 0:
-                raise RemoteLaunchStageError(
-                    _STAGE_TEXT["launch"] + " " + self._remote_failure_detail(rc, out, err),
-                    stage="launch", returncode=rc, stderr_present=bool(err),
+                raise RuntimeError(
+                    f"remote Session Host launch failed (rc={rc}): {err or out}"
                 )
             state = await self._poll_state(
                 state_remote,
@@ -558,8 +514,7 @@ class CodeSpaceSpawner:
 
         # Transport reverse-forwards (the credential relay) get dedicated supervisors so a
         # detached Host keeps a relay; a CodeSpace one never reconnects to a stopped box.
-        exact = self.redact_ssh_diagnostics
-        forward = LocalForward(tunnel, remote_port, redact_diagnostics=exact, exact_forwards=exact)
+        forward = LocalForward(config, remote_port)
         try:
             local_port = await forward.establish()
         except BaseException as exc:
@@ -603,10 +558,9 @@ class CodeSpaceSpawner:
                         f"startup for session {session_id}"
                     ) from exc
                 log.warning(
-                    "Credential relay supervisor failed to start for session %s "
-                    "(boundary=%s, stage=start, %s); continuing auth-light",
-                    session_id, self.boundary, type(exc).__name__,
-                    exc_info=not self.redact_ssh_diagnostics,
+                    "Credential relay supervisor failed to start for "
+                    "session %s (boundary=%s); continuing auth-light",
+                    session_id, self.boundary, exc_info=True,
                 )
                 continue
             started_relays.append(relay)
@@ -642,15 +596,6 @@ class CodeSpaceSpawner:
             relay=started_relays,
             _refresh=_refresh,
         )
-
-    async def _admit_launch(self, session_id: str, nonce: str) -> bool:
-        """Called once, just before the detached launch command is sent.
-
-        A subclass whose far side outlives the bridge records the submission
-        durably here (or raises to refuse it) and returns True: only such a
-        launch is stopped when sending it fails. Nothing has been launched yet.
-        """
-        return False
 
     async def _require_remote_cleanup(
         self, state_remote: str, session_id: str, nonce: str, failure: BaseException,

@@ -37,41 +37,17 @@ keywords: options OpenSSH accumulates (``IdentityFile``, ``CertificateFile``,
 forwardings, ``SendEnv``) keep every spelling, in order.
 
 Supported profile surface: the far-side transport only takes an SSH profile
-name (:func:`profile_alias`), and every ``ssh`` command the bridge runs for a
-far-side Session Host targets that bare alias, as in ``ssh borealis``: never
-``user@alias``, and never a ``-l`` or ``-p`` override. The profile decides the
-user, port and host; the ``-o`` pins above only hold later connections to what
-it resolved at launch. Its profile source must return exactly the alias (plus
-the ``ssh -G`` view); a source that also supplies a login user, port, config
-file, ``HostName``, identity file, proxy command, ``-o`` options or a process
-environment is refused, value-free, by :class:`PinnedProfileSource`, because
-the exported config and endpoint could not carry them to the ``-L`` forward.
-That forward resolves the same alias's profile itself, so nothing it needs is
-lost.
-
-Frozen route: OpenSSH evaluates its configuration again in every ``ssh``
-process (a ``Match exec`` block can answer differently later), and a
-``ProxyJump`` hop runs a separate client that reads the profile on its own. So
-each route the bridge uses for a far-side Session Host (the control master
-and its commands, the stop, the ``-L`` forward) is frozen first
-(:func:`frozen_route`, ssh-manager's ``freeze_ssh_config``): the profile's
-``ssh -G`` view is resolved once, checked and written to a private file, and
-every process on that route runs ``-F <that file>``, so the vetted options are
-the ones that run. For the control master and its commands that one
-resolution is also the one the destination and its pins are read from
-(:class:`PinnedProfileSource`); the pins and the no-forwarding options
-(:data:`NO_FORWARDING_OPTIONS`, which also turn off agent and X11 forwarding
-and local commands) are command-line ``-o`` options, which win over the file.
-That ``-F`` is the only one: it is derived from the
-profile's own resolution, never supplied by a caller. A route through a
-``ProxyJump``, ``ProxyCommand`` or tunnel device, or a profile that adds a
-forward, is refused before any connection, and ssh-manager refuses any final
-command line on that route that adds a proxy, ``Match``, ``Include``, tunnel
-device, backgrounding or second ``-F``. The file lives in ssh-manager's fixed
-per-user store, whose every ancestor is checked; the frozen config records
-that store, so later checks never re-read the home directory. A Windows
-bridge is refused until that store is ACL-checked; a freeze that outlives its
-deadline is a :class:`SshTransportTimeout`, inconclusive like any other.
+name (:func:`profile_alias`), and every ``ssh`` process it starts targets that
+bare alias, as in ``ssh borealis``: never ``user@alias``, and never a ``-l``,
+``-p`` or ``-F`` override. The profile decides the user, port and host; the
+``-o`` pins above only hold later connections to what it resolved at launch.
+Its profile source must return exactly the alias (plus the ``ssh -G`` view); a
+source that also supplies a login user, port, config file, ``HostName``,
+identity file, proxy command, ``-o`` options or a process environment is
+refused, value-free, by :class:`PinnedProfileSource`, because the exported
+config and endpoint could not carry them to the ``-L`` forward and relay
+supervisors. Those processes read the same profile themselves (by alias), so
+nothing they need is lost.
 
 Pinned values are passed back to OpenSSH as ``-o`` options, which it may
 expand (``%`` tokens, and ``${VAR}`` references in newer releases), so a
@@ -83,19 +59,12 @@ from __future__ import annotations
 
 import posixpath
 import re
-import subprocess
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
-from ssh_manager import (
-    SSHConfig,
-    UnsupportedSSHPlatformError,
-    UnsupportedSSHRouteError,
-    freeze_ssh_config,
-)
-from ssh_manager.redaction import raise_detached
+from ssh_manager import SSHConfig
 
 #: Resolved fields that identify where a connection lands.
 DESTINATION_KEYS = ("hostname", "port", "user", "hostkeyalias")
@@ -117,20 +86,10 @@ _PROFILE_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 #: Characters OpenSSH may expand in a ``-o`` value (``%h``, ``${VAR}``).
 _EXPANDED = ("%", "$")
 _CASELESS_KEYS = frozenset({"hostname", "hostkeyalias"})
-#: ``-o`` options a forward or relay tunnel also forces: no agent or X11
-#: channel and no local command, whatever the profile says.
-NO_CHANNEL_OPTIONS = {
-    "ForwardAgent": "no",
-    "ForwardX11": "no",
-    "ForwardX11Trusted": "no",
-    "PermitLocalCommand": "no",
-}
 #: ``-o`` options for a connection that must carry no forwarding at all.
 #: OpenSSH applies ``ClearAllForwardings`` to command-line ``-L``/``-R`` too,
 #: so it is never set on a config that feeds a forward or relay supervisor.
-#: ``ClearAllForwardings`` leaves agent and X11 forwarding alone, so those are
-#: forced off as well (:data:`NO_CHANNEL_OPTIONS`).
-NO_FORWARDING_OPTIONS = {"ClearAllForwardings": "yes", **NO_CHANNEL_OPTIONS}
+NO_FORWARDING_OPTIONS = {"ClearAllForwardings": "yes"}
 #: Options ssh-manager decides for each connection. It places its own
 #: ``ControlPath``/``ControlMaster``/``ControlPersist`` *after* caller options,
 #: so a caller's spelling would win; none may come from a profile or record.
@@ -145,7 +104,7 @@ ADDITIVE_OPTIONS = frozenset({
 })
 #: Keywords :func:`pinned_config` decides (or deliberately leaves unset).
 PINNED_KEYWORDS = (
-    *(option for _key, option in _PIN_OPTIONS), *NO_FORWARDING_OPTIONS, *CONTROL_OPTIONS,
+    *(option for _key, option in _PIN_OPTIONS), "ClearAllForwardings", *CONTROL_OPTIONS,
 )
 _KEYWORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 
@@ -162,16 +121,6 @@ class SshTransportError(SshDestinationError):
     original exception is never chained (neither ``__cause__`` nor
     ``__context__``): ssh-manager errors carry the login user, host and raw
     ``ssh`` stderr.
-    """
-
-
-class SshTransportTimeout(SshTransportError):
-    """A far-side SSH operation outlived its deadline (inconclusive, never dead).
-
-    Deliberately not a ``TimeoutError``: it stays a value-free
-    :class:`SshTransportError` (a ``ConnectionError``) for callers that only
-    know that type, while callers that treat a slow far side differently from
-    a failed one can tell the two apart.
     """
 
 
@@ -499,7 +448,7 @@ def supported_profile(resolved: SSHConfig, requested: SSHConfig) -> bool:
     ``process_env`` would reach the control master but not
     :meth:`~.ssh_transport.MeshSshTransport.ssh_config` or its endpoint, so a
     forward rebuilt after a restart would connect differently; none is needed
-    because every route freezes the alias's own profile.
+    because every ``ssh`` process re-reads the alias's profile itself.
     """
     return (
         resolved.host_alias == requested.host_alias
@@ -520,14 +469,9 @@ class PinnedProfileSource:
     It feeds only the transport's own ControlMaster and multiplexed commands,
     so its config also clears every forwarding the SSH profile would add
     (:data:`NO_FORWARDING_OPTIONS`): a profile ``LocalForward``,
-    ``RemoteForward``, ``DynamicForward``, agent or X11 forwarding, or local
-    command must not ride the control master. The transport's exported
-    config (:func:`pinned_config`), which the exact ``-L`` forward freezes on
-    its own, does not carry those options. The config it returns is frozen
-    (:func:`frozen_route`) from the very ``ssh -G`` view its destination is
-    read from: the control master, its multiplexed commands and its
-    ``-O exit`` all run that one vetted view, two ``ssh -G`` runs in all (the
-    profile, and the stored copy's round trip).
+    ``RemoteForward`` or ``DynamicForward`` must not ride the control master.
+    The transport's exported config (:func:`pinned_config`), which ``-L``
+    forwards and relay supervisors use, does not carry that option.
 
     ``expected`` is the destination recorded at launch (``None`` while
     launching). ``require_expected`` marks a transport rebuilt from an endpoint:
@@ -581,20 +525,13 @@ class PinnedProfileSource:
                 "the Session Host endpoint records no valid SSH destination"
             )
         config: SSHConfig | None
-        timed_out = False
         try:
             config = self._inner.get_ssh_config()
-        except subprocess.TimeoutExpired:
-            config, timed_out = None, True
         except Exception:  # noqa: BLE001 -- normalized below, never chained
             config = None
-        # Raised outside the handlers: the resolver's message (alias, user,
-        # raw ssh -G output, a timeout's command line) must not ride along as
-        # __context__. A resolution that outlives its timeout is a transport
-        # timeout, as in frozen_route.
-        if timed_out:
-            raise SshTransportTimeout("resolving the mesh SSH profile timed out")
         if not isinstance(config, SSHConfig):
+            # Raised outside the handler: the resolver's message (alias, user,
+            # raw ssh -G output) must not ride along as __context__.
             raise SshDestinationError("could not resolve the mesh SSH profile")
         if not supported_profile(config, self._requested):
             raise SshDestinationError(
@@ -619,64 +556,18 @@ class PinnedProfileSource:
                     "the mesh SSH profile no longer resolves to the recorded "
                     f"Session Host machine (changed: {', '.join(changed)})"
                 )
-        # One resolution: the view just checked is the one stored (the stored
-        # copy must resolve back to it), and the pins come from it too. A
-        # rebuilt transport's connections derive their pins from the one
-        # recorded destination (equal to the resolved one, see above). The
-        # pins and the no-forwarding options are command-line ``-o`` options,
-        # which win over the stored file.
+        # A rebuilt transport's connections derive their pins from the one
+        # recorded destination (equal to the resolved one, see above).
         pinned = pinned_config(
             config, self._expected if self._expected is not None else destination,
         )
-        frozen = frozen_route(config, resolved=config.effective_config)
         self.destination = destination
         return replace(
-            frozen,
+            pinned,
             extra_options=forced_options(
                 pinned.extra_options, NO_FORWARDING_OPTIONS, decided=CONTROL_OPTIONS,
             ),
         )
-
-
-#: How long freezing a route may take, all of its ``ssh -G`` runs together.
-FREEZE_TIMEOUT = 15.0
-
-
-def frozen_route(
-    config: SSHConfig, *, resolved: tuple[tuple[str, str], ...] | None = None,
-) -> SSHConfig:
-    """``config`` frozen to one vetted ``ssh -G`` view (see the module docs).
-
-    ``resolved`` is that view when the caller already resolved exactly
-    ``config``'s command line; it is stored instead of resolving again.
-
-    Raises a value-free, unchained :class:`SshDestinationError`: a Windows
-    bridge, or a route through a proxy or tunnel device, is reported as
-    unsupported; a freeze that outlives :data:`FREEZE_TIMEOUT` as
-    :class:`SshTransportTimeout` (still inconclusive, never dead); anything
-    else (an unresolvable profile, a profile that adds forwarding, a file
-    that cannot be stored privately) as a profile that cannot be frozen.
-    """
-    error: SshDestinationError
-    try:
-        return freeze_ssh_config(config, timeout=FREEZE_TIMEOUT, resolved=resolved)
-    except UnsupportedSSHPlatformError:
-        error = SshDestinationError(
-            "far-side Session Hosts over mesh SSH are unsupported on a Windows "
-            "bridge until the frozen profile store is ACL-checked"
-        )
-    except UnsupportedSSHRouteError:
-        error = SshDestinationError(
-            "the mesh SSH profile routes through a proxy or tunnel, which "
-            "far-side Session Hosts do not support yet"
-        )
-    except subprocess.TimeoutExpired:
-        error = SshTransportTimeout("freezing the mesh SSH profile timed out")
-    except Exception:  # normalized below, never chained
-        error = SshDestinationError("could not freeze the mesh SSH profile")
-    # Raised detached: ssh -G's stderr, a timeout's command line and OS errors
-    # can name the destination, the login user or local paths.
-    raise_detached(error)
 
 
 def pinned_config(config: SSHConfig, destination: Mapping[str, Any]) -> SSHConfig:
@@ -684,9 +575,8 @@ def pinned_config(config: SSHConfig, destination: Mapping[str, Any]) -> SSHConfi
 
     The pins replace every spelling of ``HostName``, ``Port``, ``User`` and
     ``HostKeyAlias`` in ``config.extra_options`` (see :func:`forced_options`);
-    the no-forwarding options (:data:`NO_FORWARDING_OPTIONS`) and the
-    ssh-manager control options are dropped, so the config can feed
-    ``-L``/``-R`` supervisors. Its SSH target is the
+    ``ClearAllForwardings`` and the ssh-manager control options are dropped,
+    so the config can feed ``-L``/``-R`` supervisors. Its SSH target is the
     alias alone: OpenSSH keeps the first value it obtains for an option, so
     the command-line ``-o User``/``-o Port`` pins win over the profile without
     composing ``user@alias`` or adding ``-l``/``-p``. A ``config`` that is not

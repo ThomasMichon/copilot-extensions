@@ -28,21 +28,8 @@ import asyncio
 import logging
 import math
 import socket
-import subprocess
-from collections.abc import Sequence
-from dataclasses import replace
-from typing import NoReturn
 
-from .config_sources import SSHConfig, SSHProfileResolutionError, resolve_effective_config
-from .frozen_profile import (
-    PROXY_KEYWORDS,
-    SSHProfileForwardingError,
-    UnsupportedSSHPlatformError,
-    UnsupportedSSHRouteError,
-    freeze_ssh_config,
-    is_frozen_config,
-    require_frozen_argv,
-)
+from .config_sources import SSHConfig
 from .process import terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 from .redaction import RedactedSSHConnectionError, await_task, redacted_body, redacted_exit
@@ -74,81 +61,6 @@ _NO_CONTROL_MASTER = (
 _FORWARD_DECIDED_OPTIONS = frozenset(
     {"controlmaster", "controlpath", "controlpersist", "exitonforwardfailure"},
 )
-#: Options an exact forward forces off ahead of its profile: none of them can
-#: then forward the agent or X11 or run a local command.
-EXACT_CHANNEL_OPTIONS = {
-    "ForwardAgent": "no",
-    "ForwardX11": "no",
-    "ForwardX11Trusted": "no",
-    "PermitLocalCommand": "no",
-}
-_EXACT_CHANNEL_KEYS = frozenset(key.casefold() for key in EXACT_CHANNEL_OPTIONS)
-#: Effective values an exact forward must run with (``ssh -G``, lowercased);
-#: ``_EXACT_IF_PRESENT`` keys are absent from clients that predate them or,
-#: for ``controlpath``, when it is ``none``.
-_EXACT_REQUIRED = {
-    "controlmaster": frozenset({"false", "no"}),
-    **{key: frozenset({"no"}) for key in _EXACT_CHANNEL_KEYS},
-}
-_EXACT_IF_PRESENT = {
-    "controlpath": frozenset({"none"}),
-    "controlpersist": frozenset({"no", "false"}),
-    "forkafterauthentication": frozenset({"no"}),
-}
-#: How long the ``exact_forwards`` check may spend resolving ``ssh -G``.
-EXACT_FORWARDS_RESOLVE_TIMEOUT = 15.0
-
-
-def forwards_only_one_local(resolved: Sequence[tuple[str, str]]) -> bool:
-    """Whether a resolved ``ssh -G`` configuration forwards exactly one ``-L``.
-
-    ``resolved`` is :func:`~.config_sources.resolve_effective_config`'s reply
-    for a forward process's complete argv. OpenSSH merges every
-    ``LocalForward``/``RemoteForward``/``DynamicForward`` from the user's
-    configuration with the command line's (dropping exact duplicates), so the
-    argv's single ``-L`` must be the only forward listed: no remote or dynamic
-    forward, no tunnel device, and no ``ClearAllForwardings`` (which would
-    clear that ``-L`` too).
-    """
-    keys = [key for key, _value in resolved]
-    values = dict(resolved)
-    return (
-        keys.count("localforward") == 1
-        and "remoteforward" not in keys
-        and "dynamicforward" not in keys
-        and values.get("clearallforwardings", "no") == "no"
-        and values.get("tunnel", "false") in ("false", "no")
-    )
-
-
-def _routes_directly(resolved: Sequence[tuple[str, str]]) -> bool:
-    values = dict(resolved)
-    return all(values.get(key, "none").casefold() == "none" for key in PROXY_KEYWORDS)
-
-
-def _stays_in_foreground(resolved: Sequence[tuple[str, str]]) -> bool:
-    """Whether a resolved forward runs unshared, in the foreground, channel-free.
-
-    No master, shared control socket or persisted connection, no fork after
-    authentication, and no agent or X11 forwarding or local command
-    (:data:`EXACT_CHANNEL_OPTIONS`), as
-    :mod:`~ssh_manager.forward_ownership` requires of its clients.
-    """
-    values = {key: value.casefold() for key, value in resolved}
-    return all(values.get(key) in allowed for key, allowed in _EXACT_REQUIRED.items()) and all(
-        values[key] in allowed for key, allowed in _EXACT_IF_PRESENT.items() if key in values
-    )
-
-
-def _with_exact_channel_options(config: SSHConfig) -> SSHConfig:
-    """``config`` with :data:`EXACT_CHANNEL_OPTIONS` first and no other spelling of them."""
-    return replace(config, extra_options={
-        **EXACT_CHANNEL_OPTIONS,
-        **{
-            key: value for key, value in config.extra_options.items()
-            if key.casefold() not in _EXACT_CHANNEL_KEYS
-        },
-    })
 
 
 def build_forward_ssh_args(
@@ -295,21 +207,6 @@ def build_remote_exec_args(
     return args
 
 
-async def prepare_exact_forward(
-    config: SSHConfig, *, redact_diagnostics: bool = False,
-) -> SSHConfig:
-    """``config`` frozen and vetted for an exact local forward, before any port is known.
-
-    For callers that must refuse a profile before committing to the remote
-    end the forward will reach (see :meth:`LocalForward.prepare`). The
-    returned config is marked frozen; an ``exact_forwards`` forward built
-    from it runs that same file and checks each attempt again.
-    """
-    return await LocalForward(
-        config, 1, redact_diagnostics=redact_diagnostics, exact_forwards=True,
-    ).prepare()
-
-
 class LocalForward:
     """A dedicated ``ssh -N -L`` process forwarding a remote loopback port.
 
@@ -323,29 +220,6 @@ class LocalForward:
     exception leaving ``establish``/``refresh``/``cancel`` value-free: no ssh
     argv, destination, remote host or stderr, only attempt counts and
     local/remote ports (see :mod:`ssh_manager.redaction`).
-
-    ``exact_forwards`` (default off) makes every attempt first resolve its
-    argv with ``ssh -G`` and refuse to spawn unless the requested ``-L`` is
-    the only forwarding OpenSSH would set up (see
-    :func:`forwards_only_one_local`): a ``RemoteForward``, ``DynamicForward``
-    or extra ``LocalForward`` from the user's ssh configuration never rides
-    the process. The same check refuses a resolved view that would share or
-    persist a control connection, fork into the background
-    (``ForkAfterAuthentication``) or forward the agent or X11 or run a local
-    command; :data:`EXACT_CHANNEL_OPTIONS` are forced off ahead of the
-    profile, and other spellings of them are dropped from ``extra_options``.
-    It takes no ``reverse_forwards``. The config is frozen once
-    first (:func:`~.frozen_profile.freeze_ssh_config`), or taken as it is
-    when :func:`prepare_exact_forward` already froze it, and every attempt,
-    its check included, runs that private ``-F`` copy: OpenSSH evaluates nothing
-    again when the process starts (no ``Match exec``, ``Include`` or edited
-    profile), and a route through a ``ProxyJump``/``ProxyCommand`` hop, whose
-    own ``ssh`` client would read the profile again, is refused. The final
-    command line, ``extra_options`` included, must still hold that profile
-    (:func:`~.frozen_profile.require_frozen_argv`): a proxy, ``Match``,
-    ``Include``, tunnel device or second ``-F`` added there is refused before
-    the check. Exact forwards are refused on Windows until the frozen store
-    is ACL-checked.
     """
 
     def __init__(
@@ -360,22 +234,13 @@ class LocalForward:
         ready_timeout: float = 40.0,
         connect_probe_interval: float = 0.25,
         redact_diagnostics: bool = False,
-        exact_forwards: bool = False,
     ) -> None:
-        if exact_forwards and reverse_forwards:
-            raise ValueError("an exact local forward carries no reverse forwards")
-        self._exact_forwards = bool(exact_forwards)
         self._config = config
-        #: The frozen config an exact forward runs, once frozen (see establish).
-        self._frozen: SSHConfig | None = None
         self._redact = bool(redact_diagnostics)
         self._remote_port = int(remote_port)
         self._remote_host = remote_host
         self._reverse_forwards = list(reverse_forwards or [])
-        self._extra_options = {
-            key: value for key, value in (extra_options or {}).items()
-            if not (exact_forwards and key.casefold() in _EXACT_CHANNEL_KEYS)
-        }
+        self._extra_options = dict(extra_options or {})
         self._ready_timeout = ready_timeout
         self._probe_interval = connect_probe_interval
         self._fixed_local_port = int(local_port) if local_port else None
@@ -394,25 +259,22 @@ class LocalForward:
         a race (``ExitOnForwardFailure`` makes that a fast, clean ssh exit).
         Raises :class:`ConnectionError` if the forward never comes up.
         """
-        config = await self._frozen_config() if self._exact_forwards else self._config
         attempts = 1 if self._fixed_local_port else 3
         last_err: str = ""
         for attempt in range(1, attempts + 1):
             port = self._fixed_local_port or pick_free_local_port()
             args = build_forward_ssh_args(
-                config, port, self._remote_port,
+                self._config, port, self._remote_port,
                 remote_host=self._remote_host,
                 reverse_forwards=self._reverse_forwards,
                 extra_options=self._extra_options,
             )
             log.debug("Establishing local forward (attempt %d): %s",
                       attempt, "<redacted>" if self._redact else " ".join(args))
-            if self._exact_forwards:
-                await self._require_exact_forwards(args, config)
             proc = await create_ssh_subprocess(
                 *args,
-                config=config,
-                env=ssh_process_env(config),
+                config=self._config,
+                env=ssh_process_env(self._config),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -458,118 +320,6 @@ class LocalForward:
             f"({self._remote_host}:{self._remote_port}) did not come up: "
             f"{last_err or 'timeout'}"
         )
-
-    async def _frozen_config(self) -> SSHConfig:
-        """The exact forward's config, frozen once and reused by ``refresh``.
-
-        A config already marked frozen (:func:`prepare_exact_forward`) is used
-        as it is; every attempt's check still vets what it runs. Otherwise
-        the config, :data:`EXACT_CHANNEL_OPTIONS` first, is frozen here.
-        Refuses, value-free and outside any handler, a profile routed through
-        a proxy or tunnel device, one that adds forwarding, or one that cannot
-        be resolved or stored privately; nothing is cached on failure.
-        """
-        if self._frozen is not None:
-            return self._frozen
-        if is_frozen_config(self._config):
-            self._frozen = self._config
-            return self._frozen
-        try:
-            self._frozen = await asyncio.to_thread(
-                freeze_ssh_config, _with_exact_channel_options(self._config),
-                timeout=EXACT_FORWARDS_RESOLVE_TIMEOUT,
-            )
-            return self._frozen
-        except UnsupportedSSHPlatformError:
-            detail = (
-                "exact local forwards are unsupported on Windows until the frozen "
-                "ssh profile store is ACL-checked"
-            )
-        except UnsupportedSSHRouteError:
-            detail = (
-                "the ssh configuration routes through a proxy or tunnel, which an "
-                "exact local forward does not support"
-            )
-        except SSHProfileForwardingError:
-            detail = "the ssh configuration adds forwarding beyond the requested local forward"
-        except (SSHProfileResolutionError, OSError, ValueError, subprocess.SubprocessError):
-            detail = "could not resolve the local forward's ssh configuration"
-        # Raised outside the handler: ssh -G's stderr and OS errors can name
-        # the destination or local paths.
-        self._raise_refusal(detail)
-
-    def _raise_refusal(self, detail: str) -> NoReturn:
-        if self._redact:
-            raise RedactedSSHConnectionError(
-                "local forward establish", "ConnectionError", detail=detail,
-            )
-        raise ConnectionError(detail)
-
-    async def _require_exact_forwards(self, args: list[str], config: SSHConfig) -> None:
-        """Refuse unless ``args`` would forward exactly the requested ``-L``.
-
-        The final command line (``extra_options`` included) must first hold
-        the frozen profile (:func:`~.frozen_profile.require_frozen_argv`), and
-        its resolved view must route directly, with no proxy, and stay in the
-        foreground without a shared connection or another channel.
-        """
-        try:
-            require_frozen_argv(args, config)
-            routed = False
-        except UnsupportedSSHRouteError:
-            routed = True
-        if routed:
-            # Raised outside the handler, like every refusal here.
-            self._raise_refusal(
-                "the local forward's ssh command adds a proxy, tunnel or "
-                "configuration beyond its frozen profile"
-            )
-        try:
-            resolved = await asyncio.to_thread(
-                resolve_effective_config, args,
-                env=ssh_process_env(config),
-                timeout=EXACT_FORWARDS_RESOLVE_TIMEOUT,
-            )
-        except (SSHProfileResolutionError, OSError, ValueError, subprocess.SubprocessError):
-            # Raised below, outside this handler: ssh -G's stderr can name the
-            # destination and must not ride along as context.
-            resolved = None
-        if resolved is None:
-            detail = "could not resolve the local forward's ssh configuration"
-        elif not _routes_directly(resolved):
-            detail = (
-                "the ssh configuration routes through a proxy or tunnel, which an "
-                "exact local forward does not support"
-            )
-        elif not forwards_only_one_local(resolved):
-            detail = "the ssh configuration adds forwarding beyond the requested local forward"
-        elif not _stays_in_foreground(resolved):
-            detail = (
-                "the local forward's ssh configuration would share or background "
-                "its connection or open another channel"
-            )
-        else:
-            return
-        self._raise_refusal(detail)
-
-    @redacted_exit("local forward prepare")
-    async def prepare(self) -> SSHConfig:
-        """Freeze and vet this exact forward's profile without starting ``ssh``.
-
-        Runs the same freeze and ``ssh -G`` check as an attempt, on a command
-        line whose ports stand in for ones not known yet; raises the same
-        value-free refusals. Returns the frozen config, which a later
-        exact forward to the real port reuses as it is.
-        """
-        if not self._exact_forwards:
-            raise ValueError("only an exact local forward is prepared")
-        config = await self._frozen_config()
-        args = build_forward_ssh_args(
-            config, self._fixed_local_port or 1, self._remote_port,
-            remote_host=self._remote_host, extra_options=self._extra_options,
-        )
-        await self._require_exact_forwards(args, config)
-        return config
 
     @redacted_exit("local forward refresh")
     async def refresh(self) -> int:

@@ -105,31 +105,6 @@ Children without a confirmed exit remain registered to their connection.
   only a fresh, argument-free error, so an event loop that reports it on its
   own (for example during `asyncio.run()` shutdown) shows no value. Stdio
   channels and carriers are outside the policy.
-- **Exact local forwards** -- `LocalForward(exact_forwards=True)` (default
-  off) opens only the forward it was asked for. It first freezes its config
-  once (`freeze_ssh_config`, below) and runs every attempt from that private
-  `-F` copy, so a `Match exec`, an `Include` or a profile edit is not
-  evaluated again when ssh starts, and it refuses a route through a
-  `ProxyJump`, `ProxyCommand` or tunnel device, as well as a final command
-  line (`extra_options` included) that adds one, a `Match`, an `Include` or a
-  second `-F` (`require_frozen_argv`, below). It is refused on Windows until
-  the frozen store is ACL-checked. Before each attempt it
-  resolves its own ssh command's effective configuration with `ssh -G`
-  (bounded at 15 s) and refuses to start ssh unless that configuration has
-  exactly the one requested `LocalForward` and no `RemoteForward`,
-  `DynamicForward`, `Tunnel` or `ClearAllForwardings` added by the profile
-  (`forward.forwards_only_one_local`), and that it runs unshared and in the
-  foreground: no `ControlMaster`, shared `ControlPath`, `ControlPersist` or
-  `ForkAfterAuthentication`. It forces `ForwardAgent`, `ForwardX11`,
-  `ForwardX11Trusted` and `PermitLocalCommand` to `no` ahead of the profile
-  (`forward.EXACT_CHANNEL_OPTIONS`). The refusal is a `ConnectionError` that
-  names no value, redacted as above when the forward redacts diagnostics. It
-  cannot be combined with `reverse_forwards` (`ValueError`).
-  `await ssh_manager.prepare_exact_forward(config, redact_diagnostics=...)`
-  runs the same freeze and check before the remote port is known, with the
-  same refusals, and returns the frozen config; an exact forward built from
-  it reuses that copy and still checks every attempt. Use it when the
-  forward's connection must not open forwarding its profile would add.
 
 ## Usage
 
@@ -153,7 +128,9 @@ are preserved. The existing command owner retains timeout/cancellation cleanup;
 the callback does not create another transport, retry policy or process owner.
 `exec_command(..., raw_stdout=True)` (default off) returns stdout exactly as
 the command wrote it; by default trailing whitespace is stripped. Use it when
-a reply must be the command's final line and nothing may follow it.
+a reply must be the command's final line and nothing may follow it. A raw
+read that times out returns empty stdout, so an incomplete reply cannot pass
+as a final line.
 
 `direct_stdio_command(host, remote_cmd, port_forwards=(), cwd=None)` returns the argv and
 environment for a stdio SSH client that another owner spawns and keeps. (A
@@ -278,47 +255,7 @@ accepted forward, or `None` for any other form, including a bare spec.
 returns the `ssh -G` key/value pairs for an exact command line. It raises
 `SSHProfileResolutionError` for a command line that already requests `-G`,
 read as OpenSSH reads it: options count after the destination too, up to the
-first remote-command word, unless `--` precedes the destination. Output that
-is not valid UTF-8 is an `SSHProfileResolutionError` that names no value.
-
-`ssh_manager.freeze_ssh_config(config, timeout=..., resolved=None)` resolves
-a config's command line once with `ssh -G` (or takes `resolved`, a view the
-caller already read with `resolve_effective_config`, so it can derive other
-values from the same answer) and returns the config with a private `-F`
-copy of that view: a `0600` file named by its digest in the fixed per-user
-store `~/.ssh-manager/frozen` under the real home directory, with no override.
-The store is opened by walking its path from `/` without following links:
-every directory above it must be owned by this account or root and not group
-or world writable unless sticky, and the store itself is made `0700`; any
-other path is refused. A path value holding whitespace (an `IdentityFile`,
-say) is written back quoted. With `-F`, OpenSSH reads neither `~/.ssh/config`
-nor the system configuration, so every process started from the returned
-config runs the vetted view; command-line `-o` options still win. One
-`timeout` bounds the whole freeze (both `ssh -G` runs, or the one round
-trip when `resolved` is given); running out raises
-`subprocess.TimeoutExpired`. It raises `UnsupportedSSHPlatformError` on
-Windows, before running anything, until the store's access control lists are
-checked; `UnsupportedSSHRouteError` for a `ProxyJump`, `ProxyCommand` (the
-config's own `proxy_command` included) or tunnel device (a hop's own client
-would read the profile again); `SSHProfileForwardingError` when the view
-opens any forward; and `SSHProfileResolutionError` when it cannot be
-resolved, stored privately or resolved back to the same view. All subclass
-`SSHProfileResolutionError`.
-
-The returned config is marked with the store it was written to
-(`SSHConfig.frozen_store`), and only a marked config is frozen
-(`is_frozen_config`); a config whose file merely has a digest-like name is
-ordinary. Every ssh process ssh-manager starts for a frozen config
--- the control master, its commands, `-O` controls,
-health checks and local forwards -- first passes
-`ssh_manager.require_frozen_argv(argv, config)` on its final command line. It
-raises a value-free `UnsupportedSSHRouteError`, before anything starts, for a
-command line that names any `-F` other than the frozen file, adds a
-`ProxyJump`/`ProxyCommand` (`-J` included) other than `none`, a `Match`, an
-`Include`, a tunnel device (`-w`, `Tunnel`), backgrounding (`-f`, or a
-`ForkAfterAuthentication` other than `no`), or carries a `-o` it cannot
-read as a bare keyword and value. The frozen file must be a digest-named
-copy in the store recorded on the config.
+first remote-command word, unless `--` precedes the destination.
 
 `SSHProfileSource` raises the public `SSHProfileResolutionError` when OpenSSH
 is absent, rejects the selected profile, or returns no effective configuration.

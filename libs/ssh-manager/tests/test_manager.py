@@ -606,6 +606,32 @@ class TestConnectionManagerExec:
         assert raw.stderr == "note"
 
     @pytest.mark.asyncio
+    async def test_exec_command_raw_stdout_is_empty_after_a_timeout(
+        self, win_platform: PlatformInfo, source: SSHProfileSource,
+    ) -> None:
+        """A raw read that timed out returns no stdout: the read after the
+        kill may hold only a tail that looks like a complete final line."""
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+
+        def proc() -> AsyncMock:
+            mock_proc = AsyncMock()
+            mock_proc.communicate = AsyncMock(
+                side_effect=[asyncio.TimeoutError(), (b"verdict\n", b"")],
+            )
+            mock_proc.returncode = 0
+            return mock_proc
+
+        with patch("ssh_manager.proxy.spawn_in_kill_on_close_job",
+                   side_effect=lambda *a, **k: (proc(), None)), \
+                patch("ssh_manager.manager._terminate_process_tree", AsyncMock()):
+            trimmed = await manager.exec_command("test-host", "true", timeout=0.01)
+            raw = await manager.exec_command("test-host", "true", timeout=0.01, raw_stdout=True)
+
+        assert trimmed.timed_out and trimmed.stdout == "verdict"
+        assert raw.timed_out and raw.stdout == ""
+
+    @pytest.mark.asyncio
     async def test_disconnect_terminates_active_child_tree(self, win_platform: PlatformInfo, source: SSHProfileSource) -> None:
         """Disconnect must reap in-flight direct SSH children."""
         manager = ConnectionManager(platform=win_platform)

@@ -1,11 +1,10 @@
-"""Mesh SSH forward diagnostics stay out of logs.
+"""Mesh SSH forward and relay diagnostics stay out of logs.
 
-A forward rebuilt from a recorded mesh Session Host endpoint opts in to
-ssh-manager's ``redact_diagnostics``, and the bridge's own reattach and
-forward warnings name the exception type, never raw ssh stderr, the
-destination or a traceback. A mesh endpoint carries no credential relays: one
-that declares a relay, or asks for a relay serving probe, is refused before
-any ssh runs. A CodeSpace Host keeps its relays and full diagnostics.
+A forward or credential relay rebuilt from a recorded mesh Session Host
+endpoint opts in to ssh-manager's ``redact_diagnostics``, and the bridge's
+own reattach, forward and relay-start warnings name the exception type, never
+raw ssh stderr, the destination or a traceback. A CodeSpace Host keeps its
+full diagnostics.
 """
 
 from __future__ import annotations
@@ -21,15 +20,12 @@ from unittest.mock import AsyncMock
 import pytest
 import ssh_manager.relay_channel as relay_mod
 from ssh_manager import SSHConfig
+from ssh_manager.redaction import RedactedSSHConnectionError
 from ssh_manager.relay_channel import SupervisedRelayForward, _SettleResult
 
 from agent_bridge.session_host import endpoints as endpoints_mod
 from agent_bridge.session_host.endpoints import endpoint_from_ssh_config
-from agent_bridge.session_host.ssh_destination import (
-    SshDestinationError,
-    SshEndpointError,
-    pinned_config,
-)
+from agent_bridge.session_host.ssh_destination import SshEndpointError, pinned_config
 from agent_bridge.session_host.ssh_endpoint import validate_mesh_endpoint
 from agent_bridge.session_host.ssh_transport import REMOTE_DIR_SUFFIX
 from agent_bridge.session_launch_lock import launch_lock_scope
@@ -37,7 +33,6 @@ from agent_bridge.session_manager import RemoteHostRecoveryPendingError, Session
 from agent_bridge.transport import SpawnTarget
 
 SECRET = "sk-SECRETtoken0123456789"
-RELAY_SPEC = "4100:127.0.0.1:4100"
 HOST = "secret-mesh-host.example"
 MACHINE_ID = "0123456789abcdef0123456789abcdef"
 DESTINATION = {"hostname": HOST, "port": "22", "user": "u", "machine_id": MACHINE_ID}
@@ -59,10 +54,8 @@ def _endpoint(kind: str) -> dict[str, Any]:
     else:
         config = SSHConfig(host_alias="cs.box", user="vscode")
         extra = {"codespace": "cs-foo"}
-    # A mesh launch records no credential relays (see refuse_mesh_relays).
     return endpoint_from_ssh_config(
-        config, 4242, 0, kind=kind, reverse_forwards=[] if kind == "ssh" else [RELAY_SPEC],
-        extra=extra,
+        config, 4242, 0, kind=kind, reverse_forwards=["4100:127.0.0.1:4100"], extra=extra,
     )
 
 
@@ -94,19 +87,7 @@ def test_endpoint_rebuilt_forward_and_relays_redact_only_for_mesh(
     relays = endpoints_mod.relay_forwards_from_endpoint(endpoint)
 
     assert getattr(forward, "_redact") is redact
-    # 4835659031: a mesh tunnel opens only its own -L, never a profile forward.
-    assert getattr(forward, "_exact_forwards") is redact
-    if redact:
-        # A mesh endpoint rebuilds no relay, and one that declares a relay is
-        # refused rather than rebuilt on an unpinned connection.
-        assert relays == []
-        with pytest.raises(SshEndpointError) as refused:
-            endpoints_mod.relay_forwards_from_endpoint(
-                {**endpoint, "reverse_forwards": [RELAY_SPEC]},
-            )
-        assert "credential relays" in str(refused.value)
-    else:
-        assert relays and all(getattr(relay, "_redact") is False for relay in relays)
+    assert relays and all(getattr(relay, "_redact") is redact for relay in relays)
 
 
 @pytest.mark.asyncio
@@ -135,12 +116,11 @@ async def test_reattach_forward_failure_logs_only_the_type_for_mesh(
 
 
 @pytest.mark.asyncio
-async def test_failed_codespace_relay_start_keeps_its_diagnostics(
+@pytest.mark.parametrize(("kind", "redact"), [("ssh", True), ("codespace", False)])
+async def test_failed_relay_start_logs_stay_value_free_only_for_mesh(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, kind: str, redact: bool,
 ) -> None:
-    kind, redact = "codespace", False
-
     async def spawn(*_args: Any, **_kwargs: Any) -> _Proc:
         return _Proc()
 
@@ -157,44 +137,15 @@ async def test_failed_codespace_relay_start_keeps_its_diagnostics(
     monkeypatch.setattr(SupervisedRelayForward, "_terminate", no_wait)
     monkeypatch.setattr(SupervisedRelayForward, "_sleep", no_wait)
     caplog.set_level(logging.DEBUG)
+    endpoint = _endpoint(kind)
+    if kind == "ssh":
+        endpoint = validate_mesh_endpoint(endpoint)
 
-    # A relay that never comes up stays non-fatal (auth-light).
-    await session_manager._replace_relays_from_endpoint("s1", _endpoint(kind))
+    # A relay that never comes up stays non-fatal (auth-light) either way.
+    await session_manager._replace_relays_from_endpoint("s1", endpoint)
 
     assert "s1" not in session_manager._relays
     assert "stage=start" in _assert_type_only(caplog, redact)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("spec", [RELAY_SPEC, f"4100:{SECRET}:4100"])
-async def test_a_mesh_relay_is_refused_before_any_ssh(
-    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture, spec: str,
-) -> None:
-    # 4836253038: a relay's -R would ride its own connection, outside the
-    # route's frozen profile, so a mesh endpoint never rebuilds one.
-    spawned: list[Any] = []
-
-    async def spawn(*args: Any, **_kwargs: Any) -> _Proc:
-        spawned.append(args)
-        return _Proc()
-
-    monkeypatch.setattr("agent_bridge.relay_state.get_live_relay_port", lambda: 9857)
-    monkeypatch.setattr(relay_mod, "create_ssh_subprocess", spawn)
-    monkeypatch.setattr(endpoints_mod, "create_ssh_subprocess", spawn)
-    caplog.set_level(logging.DEBUG)
-    endpoint = {**_endpoint("ssh"), "reverse_forwards": [spec]}
-
-    with pytest.raises(SshEndpointError) as checked:
-        validate_mesh_endpoint(endpoint)
-    with pytest.raises(SshEndpointError) as replaced:
-        await session_manager._replace_relays_from_endpoint("s1", endpoint)
-
-    assert spawned == [] and "s1" not in session_manager._relays
-    for error in (checked.value, replaced.value):
-        assert "credential relays" in str(error)
-        assert SECRET not in _chain_text(error) and HOST not in _chain_text(error)
-    assert SECRET not in _rendered(caplog)
 
 
 @pytest.mark.asyncio
@@ -248,11 +199,11 @@ def _chain_text(exc: BaseException) -> str:
 
 
 @pytest.mark.asyncio
-async def test_codespace_relay_serving_probes_keep_their_diagnostics(
+@pytest.mark.parametrize(("kind", "redact"), [("ssh", True), ("codespace", False)])
+async def test_relay_serving_probes_launch_and_fail_value_free_only_for_mesh(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, kind: str, redact: bool,
 ) -> None:
-    kind, redact = "codespace", False
     launches: list[dict[str, Any]] = []
     callbacks: list[Any] = []
 
@@ -274,8 +225,10 @@ async def test_codespace_relay_serving_probes_keep_their_diagnostics(
     monkeypatch.setattr(session_manager._timeouts, "session_host_ready", 0.05)
     caplog.set_level(logging.DEBUG)
     endpoint = _endpoint(kind)
+    if kind == "ssh":
+        endpoint = validate_mesh_endpoint(endpoint)
 
-    # The strict readiness probe fails.
+    # The strict readiness probe fails; its whole chain stays value-free.
     with pytest.raises(endpoints_mod.CredentialRelayReadinessError) as raised:
         await session_manager._replace_relays_from_endpoint(
             "s1", endpoint, require_ready=True,
@@ -297,56 +250,38 @@ async def test_codespace_relay_serving_probes_keep_their_diagnostics(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_open", [True, False])
-async def test_a_mesh_serving_probe_is_refused_before_any_ssh(
-    session_manager: Any, monkeypatch: pytest.MonkeyPatch, fail_open: bool,
+async def test_a_strict_mesh_serving_probe_failure_carries_no_chain(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A probe would open a fresh connection outside the route's frozen
-    # profile. The factory is still returned (a reattach asks for one even
-    # with nothing to probe), but asking it for a probe raises, detached.
-    spawned: list[Any] = []
-
-    async def spawn(*args: Any, **_kwargs: Any) -> _ProbeProc:
-        spawned.append(args)
+    async def spawn(*_args: Any, **_kwargs: Any) -> _ProbeProc:
         return _ProbeProc()
 
+    async def cleanup(_proc: Any) -> None:
+        return None
+
     monkeypatch.setattr(endpoints_mod, "create_ssh_subprocess", spawn)
-    factory = endpoints_mod.endpoint_serving_probe_factory(
-        validate_mesh_endpoint(_endpoint("ssh")), fail_open=fail_open, timeout=1.0,
-    )
+    monkeypatch.setattr(endpoints_mod, "terminate_ssh_process_tree", cleanup)
+    probe = endpoints_mod.endpoint_serving_probe_factory(
+        validate_mesh_endpoint(_endpoint("ssh")), fail_open=False, timeout=1.0,
+    )(4100)
 
-    try:
-        raise RuntimeError(f"caller's own failure on {HOST}: {SECRET}")
-    except RuntimeError:
-        with pytest.raises(SshEndpointError) as raised:
-            factory(4100)
+    with pytest.raises(RedactedSSHConnectionError) as raised:
+        await probe()
 
-    assert isinstance(raised.value, SshDestinationError)
     assert raised.value.__cause__ is None and raised.value.__context__ is None
-    assert raised.value.__suppress_context__
     assert SECRET not in _chain_text(raised.value)
     assert HOST not in _chain_text(raised.value)
-    assert spawned == []
-    # A reattach of a relay-free mesh endpoint builds no relay or probe, and
-    # a resume that requires a relay is refused without one.
-    with pytest.raises(endpoints_mod.CredentialRelayReadinessError):
-        await session_manager._replace_relays_from_endpoint(
-            "s1", validate_mesh_endpoint(_endpoint("ssh")), require_ready=True,
-        )
-    await session_manager._replace_relays_from_endpoint(
-        "s1", validate_mesh_endpoint(_endpoint("ssh")),
-    )
-    assert spawned == [] and not session_manager._relays.get("s1")
 
 
-def test_runner_shutdown_reports_a_codespace_probe_cleanup(
+@pytest.mark.parametrize(("kind", "redact"), [("ssh", True), ("codespace", False)])
+def test_runner_shutdown_reports_a_mesh_probe_cleanup_value_free(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    kind: str, redact: bool,
 ) -> None:
     # A probe fails, and the SSH tree cleanup it starts is still pending when
     # asyncio.run() shuts down, then fails once cancelled. The runner reports
-    # that cleanup task's stored failure on its own. (A mesh endpoint builds
-    # no probe; see test_a_mesh_serving_probe_is_refused_before_any_ssh.)
-    kind, redact = "codespace", False
+    # that cleanup task's stored failure on its own, so for a mesh endpoint it
+    # must be value-free.
     reports: list[dict[str, Any]] = []
     cleaning: list[asyncio.Event] = []
 
@@ -362,8 +297,11 @@ def test_runner_shutdown_reports_a_codespace_probe_cleanup(
 
     monkeypatch.setattr(endpoints_mod, "create_ssh_subprocess", spawn)
     monkeypatch.setattr(endpoints_mod, "terminate_ssh_process_tree", cleanup)
+    endpoint = _endpoint(kind)
+    if kind == "ssh":
+        endpoint = validate_mesh_endpoint(endpoint)
     probe = endpoints_mod.endpoint_serving_probe_factory(
-        _endpoint(kind), fail_open=False, timeout=1.0,
+        endpoint, fail_open=False, timeout=1.0,
     )(4100)
     caplog.set_level(logging.DEBUG)
 
@@ -397,7 +335,7 @@ def test_runner_shutdown_reports_a_codespace_probe_cleanup(
 def _mesh_endpoint(destination: dict[str, Any], *, alias: str = "mesh-a") -> dict[str, Any]:
     config = pinned_config(SSHConfig(host_alias=alias), destination)
     endpoint = endpoint_from_ssh_config(
-        config, 4242, 0, kind="ssh", reverse_forwards=[], extra={
+        config, 4242, 0, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"], extra={
             "mesh_host": alias, "remote_dir": f"/home/u/{REMOTE_DIR_SUFFIX}",
             "ssh_destination": dict(destination),
         },

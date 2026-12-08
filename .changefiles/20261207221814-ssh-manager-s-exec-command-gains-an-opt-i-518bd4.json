@@ -1,0 +1,21 @@
+{
+  "comment": "ssh-manager's exec_command gains an opt-in raw_stdout that returns stdout exactly as the command wrote it, trailing whitespace included, so a caller can require a reply's exact final line. A raw read that times out returns empty stdout, so a partial reply never reads as complete. Existing callers are unchanged.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

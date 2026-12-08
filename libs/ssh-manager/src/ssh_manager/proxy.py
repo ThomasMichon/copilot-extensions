@@ -27,7 +27,6 @@ from agent_procutil import (
 
 from .config_sources import SSHConfig
 from .config_sources import ssh_option as _option
-from .frozen_profile import is_frozen_config, require_frozen_argv
 from .process import (
     _OWNER_JOBS,
     close_process_job,
@@ -489,13 +488,6 @@ async def create_ssh_subprocess(
     Job assignment fails is killed and settled before it ever runs: the
     client launch then raises, and a broker connection is refused, so the
     client's proxy sees end of file. Off Windows it changes nothing.
-
-    A config frozen by :func:`~ssh_manager.frozen_profile.freeze_ssh_config`
-    runs only a command line that passes
-    :func:`~ssh_manager.frozen_profile.require_frozen_argv`: one adding a
-    proxy, ``Match``, ``Include``, tunnel device or second ``-F`` raises
-    :class:`~ssh_manager.frozen_profile.UnsupportedSSHRouteError` before
-    anything starts.
     """
     return await redacted_call(
         redact_diagnostics, "launch",
@@ -520,9 +512,6 @@ async def _launch_ssh(
     args: Sequence[str], config: SSHConfig, kwargs: dict[str, Any], *, redact: bool,
     require_job: bool = False,
 ) -> asyncio.subprocess.Process:
-    if is_frozen_config(config):
-        # Every process on a frozen route runs exactly the vetted profile.
-        require_frozen_argv(args, config)
     route: JumpRoute | None = None
     if _is_windows():
         args, config = await prepare_windows_launch(
@@ -611,8 +600,6 @@ async def unbrokered_ssh_launch(
     ``extra_options`` already selects a ProxyCommand or ProxyJump; the caller
     still verifies its jump hosts.
     """
-    if is_frozen_config(config):
-        require_frozen_argv(args, config)
     env = _redirected_environment(config, environment)
     argv = list(args)
     proxy = config.proxy_command

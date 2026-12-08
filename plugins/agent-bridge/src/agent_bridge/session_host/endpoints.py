@@ -30,13 +30,7 @@ from ssh_manager import (
 )
 from ssh_manager.process import terminate_ssh_process_tree
 from ssh_manager.proxy import create_ssh_subprocess, redaction_kwargs
-from ssh_manager.redaction import (
-    await_task,
-    describe,
-    raise_detached,
-    redacted_body,
-    redacted_call,
-)
+from ssh_manager.redaction import await_task, describe, redacted_body, redacted_call
 
 log = logging.getLogger("agent-bridge.session-host.endpoints")
 _PROBE_CLEANUP = "relay probe cleanup"
@@ -168,17 +162,14 @@ def forward_from_endpoint(endpoint: dict[str, Any]) -> LocalForward:
 
     Pins the previously-advertised ``local_port`` so a cached ``HostRecord.port``
     still resolves after the forward is re-established on reattach. A mesh
-    ``ssh`` endpoint's forward keeps its diagnostics value-free and refuses to
-    start if the ssh profile would add any forwarding beyond its ``-L``
-    (``exact_forwards``).
+    ``ssh`` endpoint's forward keeps its diagnostics value-free.
     """
     config = ssh_config_from_endpoint(endpoint)
     remote_port = int(endpoint["remote_port"])
     local_port = int(endpoint["local_port"])
     if endpoint.get("kind") == "ssh":
         return LocalForward(
-            config, remote_port, local_port=local_port, redact_diagnostics=True,
-            exact_forwards=True,
+            config, remote_port, local_port=local_port, redact_diagnostics=True
         )
     return LocalForward(config, remote_port, local_port=local_port)
 
@@ -274,15 +265,7 @@ def relay_forwards_from_endpoint(
     | None = None,
     host_port_resolver: Callable[[], int] | None = None,
 ) -> list[SupervisedRelayForward]:
-    """Build credential-relay supervisors from an endpoint descriptor.
-
-    A mesh ``ssh`` endpoint that declares relays is refused, never rebuilt
-    (see :func:`.ssh_transport.refuse_mesh_relays`).
-    """
-    if endpoint.get("kind") == "ssh":
-        from .ssh_transport import refuse_mesh_relays
-
-        refuse_mesh_relays(endpoint.get("reverse_forwards"))
+    """Build credential-relay supervisors from an endpoint descriptor."""
     return relay_forwards_from_ssh_config(
         ssh_config_from_endpoint(endpoint),
         list(endpoint.get("reverse_forwards") or []),
@@ -291,12 +274,6 @@ def relay_forwards_from_endpoint(
         reconnect_gate=codespace_reconnect_gate(endpoint),
         redact_diagnostics=endpoint.get("kind") == "ssh",
     )
-
-
-def _refuse_mesh_probe(_relay_port: int) -> Callable[[], Awaitable[bool]]:
-    from .ssh_destination import SshEndpointError
-
-    raise_detached(SshEndpointError("the mesh SSH endpoint has no credential relays to probe"))
 
 
 def endpoint_serving_probe_factory(
@@ -325,18 +302,14 @@ def endpoint_serving_probe_factory(
     before returning; cancellation is never a healthy hint. Mirrors
     ``spawner._serving_probe_for_port`` for the restart path.
 
-    A mesh ``ssh`` endpoint has no relays, so its factory builds no probe:
-    asking it for one raises a value-free ``SshEndpointError`` before any ssh
-    runs (a probe's fresh connection would not use the route's frozen
-    profile). The factory itself is still returned, since a reattach asks for
-    one even when there is nothing to probe.
+    A mesh ``ssh`` endpoint's probes, like its forward and relays, launch ssh
+    under ssh-manager's redaction policy (no raw proxy stderr or traceback in
+    logs), log a cleanup failure by its type only, and raise a
+    ``fail_open=False`` failure as a value-free
+    :class:`~ssh_manager.redaction.RedactedSSHConnectionError` with no chain.
     """
-    if endpoint.get("kind") == "ssh":
-        return _refuse_mesh_probe
     config = ssh_config_from_endpoint(endpoint)
-    # Mesh probes are refused above; the redaction policy stays wired for
-    # when mesh relays return.
-    redact = False
+    redact = endpoint.get("kind") == "ssh"
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)

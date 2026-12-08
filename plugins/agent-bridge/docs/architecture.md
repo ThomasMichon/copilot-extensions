@@ -1666,18 +1666,14 @@ bridge treats such a record.
   - the host alias is an SSH profile name: ASCII letters, digits, `.`, `_`
     and `-`, starting with a letter or digit, so it has no `@`, `:`, `%`,
     `/`, whitespace or leading `-`;
-  - it declares no credential relays: `reverse_forwards` is absent or
-    empty, because a mesh launch never records one (see "No credential
-    relays yet" below).
+  - each recorded relay spec has the `<port>:127.0.0.1:<port>` form.
 - **Profile names only.** Every ssh command the bridge runs for a far-side
   Session Host targets only the profile alias, as in `ssh borealis`. That
-  covers its control master and multiplexed commands, the `-L` forward and
-  the remote stop, and the `-R` forwards and relay supervisors once mesh
-  relays return. Each runs
-  `ssh ... <alias>`, never `user@alias` and never with `-l` or `-p`. Its only
-  `-F` is the frozen copy of that alias's own profile (see "One frozen route"
-  below), never a file a caller supplies. The profile's own SSH config decides
-  the user, port and host. The Session Host itself runs no ssh.
+  covers its control master and multiplexed commands, the `-L`/`-R`
+  forwards, the relay supervisors and the remote stop. Each runs
+  `ssh ... <alias>`, never `user@alias` and never with `-l`, `-p` or `-F`. The
+  profile's own SSH config decides the user, port and host. The Session Host
+  itself runs no ssh.
   `MeshSshTransport` takes only the alias, and its profile source must return
   nothing beyond it (plus the `ssh -G` view). The checked copy of a record
   carries no login user, port or config file. A record written before the
@@ -1705,155 +1701,47 @@ bridge treats such a record.
   remote record with version-2 authority after a failed attach; it prunes a
   failed attach only for local or pre-version-2 records.
 - **Value-free diagnostics.** An ssh error can carry the destination and raw
-  stderr. Forwards rebuilt from an `ssh` endpoint opt in to ssh-manager's
-  `redact_diagnostics` policy (see
+  stderr. Forwards, relays and relay serving probes rebuilt from an `ssh`
+  endpoint opt in to ssh-manager's `redact_diagnostics` policy (see
   `libs/ssh-manager/README.md`). So do the ssh-manager `ConnectionManager`
   calls behind a mesh record: the launch transport's `ensure_connected` and
   `exec_command`, and the stop path's private manager, which is built with
   the policy whenever either marker classifies the record as mesh. The
   manager's own connect, retry, command and teardown records then show
-  `<redacted>` and skip the dial log. A mesh endpoint has no relays, so a
-  relay serving probe asked of it is refused with a value-free
-  `SshEndpointError` before any ssh runs. The bridge's own
+  `<redacted>` and skip the dial log. A mesh serving probe logs a cleanup
+  failure by its type only, and a strict probe fails with a value-free
+  `RedactedSSHConnectionError` that has no chained cause. The bridge's own
   forward, relay-start, reattach and stop-retirement warnings for a mesh
   record name the stage and exception type, without a traceback. The forward
   warning names the boundary from a closed vocabulary (`local`, `codespace`,
   `container`, `ssh` or `unrecognized`), never the recorded value. CodeSpace
   and container endpoints keep their tracebacks.
 
-### Launching a mesh SSH Session Host
+### Far-side launch scope
 
-`build_ssh_spawner` (`session_host/ssh_spawner.py`) builds the launch half for
-a target that `far_side_ssh_supported` accepts: a POSIX shell, a valid host
-alias, not elevated, no CodeSpace or container, and only environment-only
-auth hooks. A target it refuses has no local-Host fallback. Session start does
-not call it yet; recovery of a launched mesh Host is a later change.
+`CodeSpaceSpawner` launches a far-side Session Host only over a CodeSpace or
+container boundary. Any other boundary, a mesh SSH transport included, raises
+`RemoteLaunchUnsupportedError` (`session_host/launch_stage.py`) before a file
+is shipped or a command run, detached from any exception the caller is
+handling. `far_side_ssh_supported` therefore returns `False` for every target,
+and mesh targets keep a bridge-machine Host. Mesh launch is to be rebuilt on
+SSH profiles that agent-ssh generates, run as they are, instead of on arbitrary
+user configuration. Recorded mesh endpoints are still inspected and stopped as
+described above.
 
-- **Login shell.** The launch command and the support check that precedes it
-  both run under the target's own validated POSIX login shell (`sh`, `bash` or
-  `zsh`, as `<shell> -lc`), so both resolve the same `python3`. CodeSpace and
-  container launches keep `bash`.
-- **No credential relays yet.** A relay's reverse forward rides its own SSH
-  connection, and nothing yet proves that connection reaches the machine the
-  launch transport verified. A target with a relay hook is therefore not
-  supported, and a spawner or supplied transport carrying relay reverse
-  forwards is refused before any SSH call. A recorded mesh endpoint that
-  declares relays is inconclusive, never rebuilt. Relays return once that
-  connection's machine identity is pinned.
-
-- **Per-user directory.** The bundle and Host logs live under
-  `$HOME/.cache/agent-bridge/session-host`, resolved over SSH, rather than a
-  shared temporary directory where another account's files could collide or
-  be read. Every copy and every reuse check first requires that no account
-  but root and this one can replace the directory or any existing ancestor
-  (both the logical and the symlink-resolved path), that the directory is a
-  real directory the account owns and nobody else can write, and then makes
-  it `0700`. A directory others can write is refused, never repaired. A file
-  directly below `/` is refused before any command runs. One small Python
-  helper, sent with each check (`python3 -I -S -c`), does all of this over
-  directory file descriptors. It walks from `/` one component at a time,
-  judging each entry with `lstat` before it opens it with `O_NOFOLLOW`. A
-  symlink is followed only after the link and its directory pass, and a
-  dangling link is refused. A missing directory is created one component at a
-  time below a parent it has already checked, and a component that appears
-  before its creation succeeds is checked again (and refused if another
-  account could replace it), so nothing is ever created through it. The bundle
-  is verified and written through the same descriptors. There is one far-side
-  process per check, however deep the path.
-- **Private state directory.** The session's authority file lives outside
-  the bundle cache, so its directory gets the same check. The read-only probe
-  checks it before an absent authority file counts as evidence (an absence
-  proves nothing in a directory another account could swap), and it is
-  created `0700` the same way before the launch is admitted. A directory that
-  fails either check refuses the launch.
-- **Durable admission.** A detached launch outlives the bridge, so the
-  caller holds the session's launch lock from the probe until the Host is
-  indexed and passes `launch_admission(session_id, nonce)`. Through the launch
-  fence it verifies that the session has no index row and an unchanged owner
-  generation, durably records the submission before the launch command is
-  sent, and raises while an earlier submission for the session is
-  unresolved. Without it, or when it fails, `MeshSshSpawner.spawn` raises
-  `RemoteSpawnCleanupPendingError` and sends nothing.
-- **Fresh launch only.** Before it launches, the spawner runs one read-only
-  probe and requires a Linux boot id, a readable pid 1, the full `/proc` view
-  the verified stop needs (`remote_stop.procfs_view_command`), and no earlier
-  launch's authority file for the session. The probe and the stop read the
-  authority file without following links, so a symlinked one, even a dangling
-  one, is never taken as absent. The launch command never deletes
-  an authority file: one that appeared after the probe makes it exit
-  `STATE_EXISTS_EXIT` without starting anything. Relaunching over an earlier
-  launch is a later change. An unreachable machine, a drifted destination,
-  unparseable output, a timeout or any earlier launch raises
-  `RemoteSpawnCleanupPendingError`, so the caller keeps the session's
-  ownership.
-- **Ready means this launch.** The ready poll parses only a successful read
-  (a missing file waits for the next poll) and accepts only a state file that
-  parses as a full authority for this session, carries this launch's nonce,
-  the Host protocol version and the `acp` lifetime policy, and reports
-  `running`. A receipt too deeply nested to parse counts as not ready yet.
-- **Verified bundle.** A bundle already on the far side is reused only when
-  it is a regular file the account owns, not a symlink or hard link and not
-  writable by others, and its size and SHA-256 match the local one. Anything
-  else is replaced.
-- **Value-free errors.** Preflight and launch errors carry the exit status and
-  whether stderr was present, never far-side output. Any other error becomes a
-  generic one of the same allowed type. Every error is raised detached from
-  any cause or context, even inside a caller's exception handler. The ready
-  poll never reads the Host log. Forward failures follow the redacted policy
-  above. The base spawner
-  exposes these as overridable seams (`redact_ssh_diagnostics`,
-  `_ensure_bundle`, `_remote_failure_detail`, `_admit_launch`,
-  `replace_launch_state`), so CodeSpace and container launches keep their
-  existing behavior.
-- **One frozen route.** OpenSSH evaluates the profile again in every ssh
-  process, so a `Match exec` block can answer differently later, and a
-  `ProxyJump` hop runs its own client that reads its profile separately. Each
-  route the bridge uses for a far-side Session Host (the control master and
-  its commands, the `-L` tunnel and the stop) therefore runs one vetted copy.
-  ssh-manager's `freeze_ssh_config` resolves the alias's profile with `ssh -G`
-  once (the command route reuses the resolution its destination pins were
-  read from, so both come from one answer), refuses a profile that adds
-  forwarding, and writes the resolved view
-  to a private file (`0600` in ssh-manager's fixed per-user `0700` store,
-  whose every ancestor is owned by the account or root, not writable by
-  others and never a link). It then checks that the file resolves the same
-  way, and every ssh process on the route runs with `-F` set to it, so
-  neither the user's nor the system configuration is read again. The
-  returned config is marked with the store it was written to
-  (`SSHConfig.frozen_store`), and only a marked config is held to the frozen
-  rules: ssh-manager checks each such process's final command line and
-  refuses one that adds a proxy, `Match`, `Include`, tunnel device, second
-  `-F`, `-f` or `ForkAfterAuthentication`. A route through a
-  `ProxyJump`, `ProxyCommand` or tunnel device is refused before any
-  connection: a launch is refused as unsupported, and a stop stays
-  unconfirmed. A Windows bridge refuses the route the same way until the
-  store is ACL-checked, and a freeze that outlives its deadline is a timeout
-  (inconclusive, never dead).
-- **Only the requested forward.** The tunnel to the Host is its own ssh
-  process. Each attempt runs the frozen copy and first checks that its
-  effective configuration (`ssh -G`, ssh-manager's
-  `LocalForward(exact_forwards=True)`) has exactly the one `-L` and no other
-  forwarding, and that it runs unshared and in the foreground (no
-  `ControlMaster`, shared `ControlPath`, `ControlPersist` or
-  `ForkAfterAuthentication`). The tunnel's profile is frozen and vetted
-  (`prepare_exact_forward`) before the launch is admitted, and the forward
-  to the Host's port reuses that copy. The command connection and the
-  stop's connection clear forwarding (`ClearAllForwardings=yes`). Every
-  connection, the tunnel included, forces `ForwardAgent`, `ForwardX11`,
-  `ForwardX11Trusted` and `PermitLocalCommand` to `no`, so none can open an
-  agent or X11 channel or run a local command.
-- **Inherited stop.** Cleanup of a launch that failed after the Host started
-  uses the Host-owned verified stop (`remote_stop.py`); the bridge sends no
-  signal of its own. The stop and the `/proc` view check read the command's
-  untrimmed output (`exec_command(raw_stdout=True)`) and trust only one
-  standalone verdict on its final line, so a verdict followed by a blank line
-  is unusable. When sending the launch command raises, a durable (mesh)
-  launch is always stopped. A CodeSpace or container launch skips the stop
-  only when its transport proves the command was never sent
-  (`CommandNotSentError`, raised when the SSH connection never opened);
-  any later failure, including lost output or a cancelled send, may follow
-  a started Host, so the verified stop runs and the reservation stays until
-  it confirms.
+- **Launch cleanup.** Any failure while sending the launch command,
+  including lost output or a cancelled send, may follow a started Host, so
+  the Host-owned verified stop (`remote_stop.py`) runs and the reservation
+  stays until it confirms.
+- **Final-line verdicts.** The stop reads the command's untrimmed output
+  (`exec_command(raw_stdout=True)`) and trusts only one standalone verdict on
+  its final line: a verdict embedded in a diagnostic line, repeated, or
+  followed by more output, a blank line included, is unusable. A raw read that
+  times out returns no stdout, so a partial reply cannot confirm a stop.
+- **No-follow authority read.** The stop opens the authority file without
+  following links or blocking and requires a regular file, so a symlinked or
+  FIFO authority is never read as absent or allowed to hang the stop. An
+  authority too deeply nested to parse is unusable, never a crash.
 
 ## Ordinary native startup admission receipts
 

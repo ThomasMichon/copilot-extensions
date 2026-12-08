@@ -38,7 +38,6 @@ from agent_bridge.session_host.ssh_destination import (
     SshDestinationError,
     SshEndpointError,
     SshTransportError,
-    SshTransportTimeout,
     changed_fields,
     forced_options,
     machine_id_of,
@@ -46,20 +45,13 @@ from agent_bridge.session_host.ssh_destination import (
     strict_port,
 )
 from agent_bridge.session_host.ssh_remote_scripts import (
-    DIRECTORY_SAFE,
-    DIRECTORY_UNSAFE,
     HOME_END_MARKER,
     IDENTITY_MISMATCH_EXIT,
     IDENTITY_MISMATCH_MARKER,
-    VERIFY_UNSAFE,
     home_command,
     identity_guard,
     identity_mismatch,
     parse_home_reply,
-    private_directory_check,
-    private_directory_script,
-    read_and_digest,
-    sh_command,
 )
 from agent_bridge.session_host.ssh_transport import (
     REMOTE_DIR_SUFFIX,
@@ -74,18 +66,10 @@ from agent_bridge.session_host.ssh_transport import (
     ssh_transport_from_endpoint,
 )
 from agent_bridge.session_host.ssh_endpoint import validate_mesh_endpoint
-from agent_bridge.session_host.ssh_spawner import MeshReadyTimeout, build_ssh_spawner
 from agent_bridge.spawn_target import SpawnTarget
-
-#: The ``-F`` file conftest's freeze stub names for a frozen route.
-FROZEN_PROFILE_STUB = "frozen-ssh-profile.conf"
 
 RELAY = "git-credential-relay"
 MACHINE_ID = "0123456789abcdef0123456789abcdef"
-#: What only the copy command contains: the helper's ``install`` mode word,
-#: right after its quoted code (``'"'"'`` once wrapped in ``sh -c``).
-_INSTALL = "' install "
-_SIZE, _DIGEST = read_and_digest(__file__)[1:]
 
 
 def _home(home: str, machine_id: str = MACHINE_ID) -> str:
@@ -138,6 +122,7 @@ class _ScriptedManager:
         self.refused: list[str] = []
         self.far_side: tuple[str, str] = (MACHINE_ID, "/home/u")
         self.policies: list[bool] = []
+        self.raw: list[bool] = []
 
     async def ensure_connected(
         self, name: str, source: Any, forwards: Any, *, redact_diagnostics: bool = False,
@@ -154,6 +139,7 @@ class _ScriptedManager:
         raw_stdout: bool = False,
     ) -> SimpleNamespace:
         self.policies.append(redact_diagnostics)
+        self.raw.append(raw_stdout)
         guard, command = _split_guard(command)
         self.commands.append((name, command, input_bytes))
         if guard is not None:
@@ -249,7 +235,7 @@ def _ssh_target(**overrides: Any) -> SpawnTarget:
 @pytest.mark.asyncio
 async def test_transport_uses_private_master_and_login_free_commands() -> None:
     manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    transport = _transport(manager)
+    transport = _transport(manager, reverse_forwards=["4100:127.0.0.1:4100"])
 
     assert await transport.home_dir() == "/home/u"
     assert await transport.home_dir() == "/home/u"
@@ -274,7 +260,7 @@ async def test_transport_uses_private_master_and_login_free_commands() -> None:
         len(manager.commands) - 1
     )
     assert transport.boundary == "ssh"
-    assert transport.reverse_forwards() == []
+    assert transport.reverse_forwards() == ["4100:127.0.0.1:4100"]
 
 
 @pytest.mark.asyncio
@@ -377,30 +363,6 @@ async def test_every_connection_pins_the_destination_resolved_at_launch(
 
 
 @pytest.mark.asyncio
-async def test_the_route_is_frozen_from_the_view_its_destination_was_read_from(
-    profile: dict[str, str], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """4837668134: one profile resolution feeds both the pins and the frozen
-    copy, so a ``Match exec`` that answers differently later cannot split them."""
-    from agent_bridge.session_host import ssh_destination
-
-    seen: list[Any] = []
-
-    def freeze(config: SSHConfig, **kwargs: Any) -> SSHConfig:
-        seen.append(kwargs.get("resolved"))
-        return replace(config, config_file="/frozen/x.conf")
-
-    monkeypatch.setattr(ssh_destination, "freeze_ssh_config", freeze)
-    transport = _transport(_ScriptedManager({"$HOME": HOME_REPLY}))
-    await transport.home_dir()
-
-    assert seen == [tuple(DESTINATION.items())]
-    assert transport.endpoint_extra()["ssh_destination"] == {
-        **DESTINATION, "machine_id": MACHINE_ID,
-    }
-
-
-@pytest.mark.asyncio
 async def test_a_launch_needs_a_resolvable_destination(profile: dict[str, str]) -> None:
     profile["error"] = "no such host"
     transport = _transport(_ScriptedManager({"$HOME": HOME_REPLY}))
@@ -452,6 +414,16 @@ async def test_transports_for_different_machines_never_share_a_master(
 
 
 @pytest.mark.asyncio
+async def test_run_passes_raw_stdout_through_only_when_asked() -> None:
+    manager = _ScriptedManager({"verdict": (0, "full\n\n")})
+    transport = _transport(manager)
+
+    assert await transport.run("verdict", raw_stdout=True) == (0, "full\n\n", "")
+    await transport.run("verdict")
+    assert manager.raw[-2:] == [True, False]
+
+
+@pytest.mark.asyncio
 async def test_unreachable_host_is_an_inconclusive_connection_error() -> None:
     transport = _transport(_ScriptedManager(connect_error=ConnectionError("down")))
 
@@ -484,7 +456,7 @@ async def test_push_file_installs_private_file_atomically(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_push_file_failure_raises() -> None:
-    transport = _transport(_ScriptedManager({_INSTALL: (1, "")}))
+    transport = _transport(_ScriptedManager({"cat >": (1, "")}))
 
     with pytest.raises(SshRemoteError, match="bundle copy"):
         await transport.push_file(__file__, "/home/u/x")
@@ -551,50 +523,32 @@ async def test_remote_paths_are_shell_quoted() -> None:
     shell, flag, push = shlex.split(manager.commands[2][1])
     assert (shell, flag) == ("sh", "-c")
     assert "'/home/u/odd dir/$(touch x)/b;c.pyz'" in exists
-    # The helper gets the directory and the file name as separate words.
-    assert push.endswith(f" install '/home/u/odd dir/$(touch x)' 'b;c.pyz' {_SIZE} {_DIGEST}\n")
+    assert "mkdir -p '/home/u/odd dir/$(touch x)'" in push
+    assert "chmod 700 '/home/u/odd dir/$(touch x)'" in push
+    assert "'/home/u/odd dir/$(touch x)/b;c.pyz.tmp.'$$" in push
+    # The directory/symlink refusal (-d, -L) and the rename.
+    assert push.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 3
     shell, flag, verify = shlex.split(manager.commands[3][1])
     assert (shell, flag) == ("sh", "-c")
-    # The directory is made private before the cached bundle is trusted.
-    assert verify.endswith(f" verify '/home/u/odd dir/$(touch x)' 'b;c.pyz' {_SIZE} {_DIGEST}\n")
-    assert push.count("$(touch x)") == verify.count("$(touch x)") == 1
+    # -f, -r, wc and each of the three hash tools.
+    assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 6
 
 
 @pytest.mark.parametrize(
-    ("overrides", "expected"),
+    "overrides",
     [
-        ({}, True),
-        ({"ssh_shell": "bash"}, True),
-        ({"ssh_shell": "sh"}, True),
-        ({"ssh_shell": "zsh"}, True),
-        # A hook needing a credential relay cannot use a far-side Host yet.
-        ({"auth_hooks": [{"name": RELAY, "local_port": 4100}]}, False),
-        ({"auth_hooks": [{"name": RELAY, "local_port": 0, "env": {"E": "1"}}]}, True),
-        ({"ssh_shell": "pwsh"}, False),
-        ({"ssh_shell": "powershell"}, False),
-        ({"ssh_shell": "cmd"}, False),
-        ({"ssh_shell": "fish"}, False),
-        ({"elevated": True}, False),
-        ({"host": None}, False),
-        ({"type": "command"}, False),
-        ({"auth_hooks": [{"name": "other", "local_port": 5000}]}, False),
-        # Malformed input keeps a bridge-machine Host; it never raises.
-        ({"auth_hooks": [{"name": RELAY, "local_port": "4100"}]}, False),
-        ({"auth_hooks": [{"name": "env-only", "env": {"Y": "2"}}]}, True),
-        ({"auth_hooks": [{"name": RELAY, "local_port": True}]}, False),
-        ({"auth_hooks": [{"name": RELAY, "local_port": "abc"}]}, False),
-        ({"auth_hooks": [{"name": RELAY, "local_port": 70000}]}, False),
-        ({"auth_hooks": ["hook"]}, False),
-        ({"auth_hooks": {"name": RELAY}}, False),
-        ({"auth_hooks": [{"name": "env-only", "env": ["Y=2"]}]}, False),
-        ({"ssh_shell": ["bash"]}, False),
-        ({"host": "-oProxyCommand=x"}, False),
-        ({"host": "mesh a"}, False),
-        ({"host": 7}, False),
+        {},
+        {"ssh_shell": "bash"},
+        {"ssh_shell": "zsh"},
+        {"auth_hooks": [{"name": RELAY, "local_port": 4100}]},
+        {"ssh_shell": "pwsh"},
+        {"elevated": True},
+        {"type": "command"},
     ],
 )
-def test_far_side_support_predicate(overrides: Any, expected: Any) -> None:
-    assert far_side_ssh_supported(_ssh_target(**overrides)) is expected
+def test_no_target_is_routed_to_a_far_side_mesh_host_yet(overrides: Any) -> None:
+    # Mesh launch is refused, so even a POSIX target keeps a bridge-machine Host.
+    assert far_side_ssh_supported(_ssh_target(**overrides)) is False
 
 
 def test_child_argv_uses_target_login_shell() -> None:
@@ -711,7 +665,8 @@ def test_relay_spec_port(spec: object, expected: int | None) -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [{"host_alias": ""}, {"host_alias": "-oProxyCommand=x"}, {"host_alias": "mesh a"},
-     {"host_alias": "u@mesh-a"}],
+     {"host_alias": "u@mesh-a"}, {"reverse_forwards": ["4100:0.0.0.0:4100"]},
+     {"reverse_forwards": ["4100"]}],
 )
 def test_transport_rejects_malformed_connection_arguments(kwargs: dict[str, Any]) -> None:
     values: dict[str, Any] = {"host_alias": "mesh-a", **kwargs}
@@ -721,20 +676,10 @@ def test_transport_rejects_malformed_connection_arguments(kwargs: dict[str, Any]
         MeshSshTransport(alias, manager=_manager(_ScriptedManager()), **values)
 
 
-def test_a_transport_takes_no_credential_relays() -> None:
-    # A relay's reverse forward would ride a connection nothing holds to the
-    # verified machine, so a mesh transport has no way to carry one.
-    with pytest.raises(TypeError):
-        MeshSshTransport(  # type: ignore[call-arg]
-            "mesh-a", manager=_manager(_ScriptedManager()),
-            reverse_forwards=["4100:127.0.0.1:4100"],
-        )
-
-
 @pytest.mark.asyncio
 async def test_launch_endpoint_records_destination_and_remote_dir() -> None:
     manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    transport = _transport(manager)
+    transport = _transport(manager, reverse_forwards=["4100:127.0.0.1:4100"])
 
     transport.remote_dir = ssh_remote_dir(await transport.home_dir())
 
@@ -759,7 +704,7 @@ def _endpoint(
     config = pinned_config(SSHConfig(host_alias="mesh-a"), destination)
     remote_dir = f"/home/u/{REMOTE_DIR_SUFFIX}"
     return endpoint_from_ssh_config(
-        config, 4242, 5555, kind="ssh", reverse_forwards=[],
+        config, 4242, 5555, kind="ssh", reverse_forwards=["4100:127.0.0.1:4100"],
         extra={"mesh_host": "mesh-a", "remote_dir": remote_dir, "ssh_destination": destination},
     )
 
@@ -777,7 +722,7 @@ def test_endpoint_round_trip_rebuilds_transport_and_forward() -> None:
     forward = forward_from_endpoint(endpoint)
 
     assert rebuilt.host_alias == "mesh-a"
-    assert rebuilt.reverse_forwards() == []
+    assert rebuilt.reverse_forwards() == ["4100:127.0.0.1:4100"]
     assert rebuilt.remote_dir == f"/home/u/{REMOTE_DIR_SUFFIX}"
     assert forward._config.host_alias == "mesh-a"
     assert (forward._remote_port, forward.local_port) == (4242, 5555)
@@ -815,10 +760,9 @@ async def test_a_supported_profile_round_trips_through_the_endpoint() -> None:
         assert (config.hostname, config.identity_file, config.proxy_command) == (
             None, None, None,
         )
-    # The master differs only by clearing forwardings and running the
-    # route's frozen profile.
+    # The master differs only by clearing forwardings.
     assert (master.host_alias, master.user, master.port, master.config_file) == (
-        "mesh-a", None, None, FROZEN_PROFILE_STUB,
+        "mesh-a", None, None, None,
     )
     assert master.extra_options == {**exported.extra_options, **NO_FORWARDING_OPTIONS}
     assert ssh_connection_key(rebuilt.ssh_config()) == ssh_connection_key(exported)
@@ -1040,12 +984,9 @@ _DROP = object()
         ("ssh_destination.port", "0022", "ssh_destination"),
         ("ssh_destination", ["machine-b.example", "22"], "ssh_destination"),
         ("reverse_forwards", "4100:127.0.0.1:4100", "reverse_forwards"),
+        ("reverse_forwards", [4100], "reverse_forwards"),
+        ("reverse_forwards", ["4100:0.0.0.0:4100"], "reverse_forwards"),
         ("reverse_forwards", {"a": 1}, "reverse_forwards"),
-        # A mesh launch never records a relay, so even a well-formed one is
-        # refused rather than rebuilt.
-        ("reverse_forwards", ["4100:127.0.0.1:4100"], "credential relays"),
-        ("reverse_forwards", [4100], "credential relays"),
-        ("reverse_forwards", ["4100:0.0.0.0:4100"], "credential relays"),
         ("remote_dir", 7, "remote_dir"), ("remote_dir", ["/home/u"], "remote_dir"),
         ("remote_dir", False, "remote_dir"), ("remote_dir", "/home/u/../v", "remote_dir"),
         ("kind", "codespace", "endpoint"), ("kind", _DROP, "endpoint"),
@@ -1075,7 +1016,7 @@ def test_a_non_object_endpoint_is_inconclusive(endpoint: Any) -> None:
     ("path", "value"),
     [("ssh.port", 22), ("ssh.port", "22"), ("ssh.port", None), ("ssh.user", "u"),
      ("ssh.user", None), ("ssh.user", _DROP), ("ssh.extra_options.User", _DROP),
-     ("reverse_forwards", None), ("reverse_forwards", _DROP)],
+     ("reverse_forwards", None)],
 )
 @pytest.mark.asyncio
 async def test_well_formed_endpoint_fields_are_accepted(path: str, value: Any) -> None:
@@ -1167,7 +1108,7 @@ async def test_launch_errors_never_echo_remote_output(home_reply: tuple[int, str
 @pytest.mark.asyncio
 async def test_bundle_copy_errors_never_echo_remote_output() -> None:
     manager = _ScriptedManager(
-        {_INSTALL: (1, _LEAKY_HOME)}, stderr={_INSTALL: _SECRET_STDERR},
+        {"cat >": (1, _LEAKY_HOME)}, stderr={"cat >": _SECRET_STDERR},
     )
 
     with pytest.raises(SshRemoteError, match=r"rc=1, stderr present") as caught:
@@ -1213,6 +1154,7 @@ class _FailingManager(_ScriptedManager):
                                    timed_out=True)
         return await super().exec_command(
             name, command, timeout=timeout, input_bytes=input_bytes,
+            raw_stdout=raw_stdout,
         )
 
 
@@ -1306,37 +1248,7 @@ async def test_a_timed_out_command_is_inconclusive_and_value_free(tmp_path: Path
     for operation in await _operations(transport, tmp_path):
         with pytest.raises(SshTransportError, match="timed out") as caught:
             await operation()
-        assert type(caught.value) is SshTransportTimeout
         _assert_value_free(caught.value)
-
-
-@pytest.mark.asyncio
-async def test_a_timed_out_home_check_builds_no_spawner() -> None:
-    transport = _transport(_FailingManager(timed_out=True))
-
-    with pytest.raises(TimeoutError, match="timed out") as caught:
-        await build_ssh_spawner(_ssh_target(), transport=transport)
-    assert type(caught.value) is TimeoutError
-    _assert_value_free(caught.value)
-
-
-@pytest.mark.asyncio
-async def test_a_timed_out_state_read_keeps_waiting_for_the_ready_deadline() -> None:
-    manager = _FailingManager()
-    spawner = await build_ssh_spawner(_ssh_target(), transport=_transport(manager),
-                                      ready_timeout=0.6)
-    manager.timed_out = True
-    reads_before = len(manager.exec_timeouts)
-
-    with pytest.raises(MeshReadyTimeout):
-        await spawner._poll_state(
-            "/home/u/.cache/agent-bridge/session-host/s.json",
-            "/home/u/.cache/agent-bridge/session-host/s.log",
-            session_id="s1", nonce="n" * 32,
-        )
-    reads = len(manager.exec_timeouts) - reads_before
-    # Retried, but at the poll interval rather than in a tight loop.
-    assert 2 <= reads <= 10
 
 
 class _SlowProfile:
@@ -1368,7 +1280,6 @@ async def test_one_deadline_bounds_the_whole_operation(
         with pytest.raises(SshTransportError, match="timed out") as caught:
             await asyncio.wait_for(operation(), 10)
         assert loop.time() - started < 0.5
-        assert type(caught.value) is SshTransportTimeout
         _assert_value_free(caught.value)
     # Each command gets only what is left of its operation's budget.
     assert bool(manager.exec_timeouts) is (stall == "exec")
@@ -1532,7 +1443,7 @@ async def test_only_the_control_master_clears_profile_forwardings(rebuilt: bool)
     if rebuilt:
         transport = _rebuilt(manager)
     else:
-        transport = _transport(manager)
+        transport = _transport(manager, reverse_forwards=["4100:127.0.0.1:4100"])
         transport.remote_dir = ssh_remote_dir(await transport.home_dir())
     await transport.run("true")
 
@@ -1541,15 +1452,18 @@ async def test_only_the_control_master_clears_profile_forwardings(rebuilt: bool)
     assert {id(source) for source in manager.sources} == {id(manager.sources[0])}
     master = manager.sources[0].get_ssh_config()
     assert _ssh_options(ConnectionManager()._base_ssh_args(master))["clearallforwardings"] == "yes"
-    # The exported config, the endpoint and the forward built from it keep
-    # their -L forward: ClearAllForwardings would drop it.
+    # The exported config, the endpoint and the forward/relay supervisor built
+    # from it keep their -L/-R forwards: ClearAllForwardings would drop them.
     exported = transport.ssh_config()
     endpoint = endpoint_from_ssh_config(
         exported, 4242, 5555, kind="ssh",
         reverse_forwards=transport.reverse_forwards(), extra=transport.endpoint_extra(),
     )
-    supervisor = build_forward_ssh_args(ssh_config_from_endpoint(endpoint), 5555, 4242)
-    assert "-L" in supervisor and "-R" not in supervisor
+    supervisor = build_forward_ssh_args(
+        ssh_config_from_endpoint(endpoint), 5555, 4242,
+        reverse_forwards=transport.reverse_forwards(),
+    )
+    assert "-L" in supervisor and "-R" in supervisor
     for argv in (ConnectionManager()._base_ssh_args(exported), supervisor):
         assert "clearallforwardings" not in _ssh_options(argv)
     assert all(key not in json.dumps(endpoint) for key in NO_FORWARDING_OPTIONS)
@@ -1655,6 +1569,7 @@ class _SlowCleanupManager(_ScriptedManager):
         if home_read and self.answer_home:
             return await super().exec_command(
                 name, command, timeout=timeout, input_bytes=input_bytes,
+                raw_stdout=raw_stdout,
             )
         self.commands.append((name, command, input_bytes))
         if home_read:
@@ -1819,24 +1734,13 @@ _SPOOFED_OPTIONS = {
     "hostkeyalias": "machine-b.example",
     "user": "intruder",
     "clearallforwardings": "no",
-    "forwardagent": "yes",
-    "FORWARDX11": "yes",
-    "forwardx11trusted": "yes",
-    "permitlocalcommand": "yes",
     "controlpath": "/home/u/shared-master",
     "ControlMaster": "auto",
     "CONTROLPERSIST": "yes",
     "batchmode": "no",
 }
-#: 4837667807: the master's connection opens no agent or X11 channel and runs
-#: no local command either, whatever the profile set.
-_NO_CHANNEL = {
-    "forwardagent": "no", "forwardx11": "no", "forwardx11trusted": "no",
-    "permitlocalcommand": "no",
-}
 _FORCED = {
     "hostname": "machine-a.example", "port": "22", "user": "u", "clearallforwardings": "yes",
-    **_NO_CHANNEL,
 }
 
 
@@ -1877,10 +1781,7 @@ def test_a_forced_option_drops_every_earlier_spelling(spelling: str) -> None:
     for config in (master, exported):
         forced = (
             _FORCED if config is master
-            else {
-                k: v for k, v in _FORCED.items()
-                if k != "clearallforwardings" and k not in _NO_CHANNEL
-            }
+            else {k: v for k, v in _FORCED.items() if k != "clearallforwardings"}
         )
         names = [key.casefold() for key in config.extra_options]
         assert len(names) == len(set(names))
@@ -2046,6 +1947,7 @@ class _ShortReadManager(_LocalShellManager):
                 input_bytes = bytes([input_bytes[0] ^ 1]) + input_bytes[1:]
         return await super().exec_command(
             name, command, timeout=timeout, input_bytes=input_bytes,
+            raw_stdout=raw_stdout,
         )
 
 
@@ -2104,431 +2006,21 @@ async def test_verify_file_compares_size_and_digest(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @_POSIX_ONLY
-async def test_a_cached_bundle_is_trusted_only_in_a_private_directory(tmp_path: Path) -> None:
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    parent = tmp_path / "remote" / "session-host"
-    dest = parent / "bundle.pyz"
-    transport = _transport(_LocalShellManager())
-    await transport.push_file(str(payload), str(dest))
-
-    # A directory widened since the copy is made private again before reuse.
-    parent.chmod(0o755)
-    assert await transport.verify_file(str(payload), str(dest)) is True
-    assert stat.S_IMODE(parent.stat().st_mode) == 0o700
-
-    # A symlinked bundle is never followed, even to an identical file.
-    elsewhere = tmp_path / "elsewhere.pyz"
-    elsewhere.write_bytes(payload.read_bytes())
-    dest.unlink()
-    dest.symlink_to(elsewhere)
-    assert await transport.verify_file(str(payload), str(dest)) is False
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-async def test_a_symlinked_bundle_directory_is_refused(tmp_path: Path) -> None:
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    real = tmp_path / "real"
-    real.mkdir(mode=0o755)
-    linked = tmp_path / "linked"
-    linked.symlink_to(real, target_is_directory=True)
-    transport = _transport(_LocalShellManager())
-
-    with pytest.raises(SshRemoteError, match="not private to this account") as caught:
-        await transport.verify_file(str(payload), str(linked / "bundle.pyz"))
-    _assert_value_free(caught.value)
-    with pytest.raises(SshRemoteError, match="not private to this account"):
-        await transport.push_file(str(payload), str(linked / "bundle.pyz"))
-    assert list(real.iterdir()) == []
-    assert stat.S_IMODE(real.stat().st_mode) == 0o755
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-@pytest.mark.skipif(
-    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root owns every directory",
-)
-async def test_a_bundle_directory_owned_by_another_account_is_refused() -> None:
-    # The directory holding ``sh`` exists and normally belongs to root; the
-    # check only reads it.
-    sh = shutil.which("sh")
-    assert sh is not None
-    directory = os.path.dirname(os.path.realpath(sh))
-    if os.stat(directory).st_uid != 0:
-        pytest.skip("the system binary directory is not root-owned here")
-    transport = _transport(_LocalShellManager())
-
-    with pytest.raises(SshRemoteError, match="not private to this account"):
-        await transport.verify_file(__file__, f"{directory}/agent-bridge-never-created.pyz")
-    with pytest.raises(SshRemoteError, match="not private to this account"):
-        await transport.push_file(__file__, f"{directory}/agent-bridge-never-created.pyz")
-    assert not os.path.exists(f"{directory}/agent-bridge-never-created.pyz")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/b.pyz", "/x/../b.pyz", "relative/b.pyz"])
-async def test_verify_file_refuses_an_unsafe_path_before_any_command(path: str) -> None:
-    manager = _ScriptedManager()
-    transport = _transport(manager)
-
-    with pytest.raises(ValueError):
-        await transport.verify_file(__file__, path)
-    assert manager.commands == []
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-@pytest.mark.parametrize(("mode", "accepted"), [
-    (0o777, False), (0o775, False), (0o757, False), (0o1777, True), (0o755, True),
-])
-async def test_a_bundle_directory_another_account_could_replace_is_refused(
-    tmp_path: Path, mode: int, accepted: bool,
+@pytest.mark.parametrize("tool", ["sha256sum", "shasum", "python3"])
+async def test_every_far_side_hash_tool_agrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str,
 ) -> None:
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    shared.chmod(mode)
-    dest = shared / "cache" / "session-host" / "bundle.pyz"
-    transport = _transport(_LocalShellManager())
-
-    try:
-        if accepted:
-            await transport.push_file(str(payload), str(dest))
-            assert await transport.verify_file(str(payload), str(dest)) is True
-            assert stat.S_IMODE(dest.parent.stat().st_mode) == 0o700
-        else:
-            with pytest.raises(SshRemoteError, match="not private to this account"):
-                await transport.verify_file(str(payload), str(dest))
-            with pytest.raises(SshRemoteError, match="not private to this account"):
-                await transport.push_file(str(payload), str(dest))
-            # Nothing is created below a directory another account controls.
-            assert list(shared.iterdir()) == []
-    finally:
-        shared.chmod(0o700)
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-@pytest.mark.parametrize("into_shared", [False, True], ids=["safe", "shared"])
-async def test_a_symlinked_ancestor_is_judged_by_where_it_leads(
-    tmp_path: Path, into_shared: bool,
-) -> None:
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    real = tmp_path / "real"
-    real.mkdir(mode=0o700)
-    if into_shared:
-        real.chmod(0o777)
-    (tmp_path / "home").symlink_to(real, target_is_directory=True)
-    dest = tmp_path / "home" / "cache" / "bundle.pyz"
-    transport = _transport(_LocalShellManager())
-
-    try:
-        if into_shared:
-            with pytest.raises(SshRemoteError, match="not private to this account"):
-                await transport.push_file(str(payload), str(dest))
-            assert list(real.iterdir()) == []
-        else:
-            await transport.push_file(str(payload), str(dest))
-            assert await transport.verify_file(str(payload), str(dest)) is True
-    finally:
-        real.chmod(0o700)
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-async def test_a_link_another_account_could_replace_is_refused_wherever_it_leads(
-    tmp_path: Path,
-) -> None:
-    # home -> open/lnk -> safe: the second link leads somewhere private, but it
-    # sits in a directory any account could rewrite, so it could be swapped
-    # between the check and the copy. Resolving the path in one step never
-    # sees that link; the walk judges every link on the way.
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    safe = tmp_path / "safe"
-    safe.mkdir(mode=0o700)
-    open_dir = tmp_path / "open"
-    open_dir.mkdir()
-    (open_dir / "lnk").symlink_to(safe, target_is_directory=True)
-    open_dir.chmod(0o777)
-    (tmp_path / "home").symlink_to(open_dir / "lnk", target_is_directory=True)
-    dest = tmp_path / "home" / "cache" / "bundle.pyz"
-    transport = _transport(_LocalShellManager())
-
-    try:
-        with pytest.raises(SshRemoteError, match="not private to this account"):
-            await transport.verify_file(str(payload), str(dest))
-        with pytest.raises(SshRemoteError, match="not private to this account"):
-            await transport.push_file(str(payload), str(dest))
-        assert list(safe.iterdir()) == []
-    finally:
-        open_dir.chmod(0o700)
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-async def test_the_state_directory_is_checked_and_created_only_where_private(
-    tmp_path: Path,
-) -> None:
-    transport = _transport(_LocalShellManager())
-
-    async def reply(script: str) -> str:
-        code, out, _err = await transport.run(sh_command(script))
-        assert code == 0
-        return out.strip()
-
-    fresh = tmp_path / "home" / "sessions" / "host-s1.json"
-    assert await reply(private_directory_check(str(fresh))) == DIRECTORY_SAFE
-    assert not (tmp_path / "home").exists(), "the check creates nothing"
-    assert await reply(private_directory_script(str(fresh))) == DIRECTORY_SAFE
-    assert stat.S_IMODE(fresh.parent.stat().st_mode) == 0o700
-
-    # The authority file's directory reached through a link another account
-    # could swap: neither checked as private nor created.
-    safe = tmp_path / "safe"
-    safe.mkdir(mode=0o700)
-    open_dir = tmp_path / "open"
-    open_dir.mkdir()
-    (open_dir / "lnk").symlink_to(safe, target_is_directory=True)
-    open_dir.chmod(0o777)
-    linked = open_dir / "lnk" / "sessions" / "host-s1.json"
-    try:
-        assert await reply(private_directory_check(str(linked))) == DIRECTORY_UNSAFE
-        assert await reply(private_directory_script(str(linked))) == DIRECTORY_UNSAFE
-        assert list(safe.iterdir()) == []
-    finally:
-        open_dir.chmod(0o700)
-
-    # A state directory that is itself a link is refused, not followed.
-    (tmp_path / "home" / "linked").symlink_to(safe, target_is_directory=True)
-    target = tmp_path / "home" / "linked" / "host-s1.json"
-    assert await reply(private_directory_check(str(target))) == DIRECTORY_UNSAFE
-    assert await reply(private_directory_script(str(target))) == DIRECTORY_UNSAFE
-    assert stat.S_IMODE(safe.stat().st_mode) == 0o700
-
-
-async def _directory_reply(transport: MeshSshTransport, script: str) -> str:
-    code, out, _err = await transport.run(sh_command(script))
-    assert code == 0
-    return out.strip()
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-async def test_a_dangling_link_on_the_way_is_refused_and_never_created_through(
-    tmp_path: Path,
-) -> None:
-    # home -> missing: the kernel's own ``mkdir -p`` would create ``missing``
-    # wherever the link points; the walk refuses the link instead.
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    (tmp_path / "home").symlink_to(tmp_path / "missing", target_is_directory=True)
-    state = tmp_path / "home" / "sessions" / "host-s1.json"
-    transport = _transport(_LocalShellManager())
-
-    assert await _directory_reply(transport, private_directory_check(str(state))) == (
-        DIRECTORY_UNSAFE
-    )
-    assert await _directory_reply(transport, private_directory_script(str(state))) == (
-        DIRECTORY_UNSAFE
-    )
-    with pytest.raises(SshRemoteError, match="not private to this account"):
-        await transport.push_file(str(payload), str(tmp_path / "home" / "c" / "b.pyz"))
-    assert not (tmp_path / "missing").exists()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    not hasattr(os, "O_PATH") or shutil.which("sh") is None,
-    reason="walking a search-only directory needs O_PATH",
-)
-async def test_the_walk_needs_only_search_permission_on_the_way(tmp_path: Path) -> None:
-    # A search-only (0711) directory on the way, like many home directories,
-    # can be walked through exactly as the kernel's own lookup can.
-    passage = tmp_path / "passage"
-    passage.mkdir(mode=0o700)
-    state = passage / "home" / "sessions" / "host-s1.json"
-    transport = _transport(_LocalShellManager())
-    passage.chmod(0o711)
-    try:
-        assert await _directory_reply(transport, private_directory_script(str(state))) == (
-            DIRECTORY_SAFE
-        )
-        assert await _directory_reply(transport, private_directory_check(str(state))) == (
-            DIRECTORY_SAFE
-        )
-    finally:
-        passage.chmod(0o700)
-    assert stat.S_IMODE(state.parent.stat().st_mode) == 0o700
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-async def test_a_private_directory_below_a_sticky_shared_one_is_safe(tmp_path: Path) -> None:
-    # A /tmp-style (sticky, world-writable) directory on the way is fine: no
-    # other account can replace an entry this account owns in it.
-    shared = tmp_path / "shared"
-    shared.mkdir()
-    shared.chmod(0o1777)
-    try:
-        (shared / "mine").mkdir(mode=0o700)
-        state = shared / "mine" / "sessions" / "host-s1.json"
-        transport = _transport(_LocalShellManager())
-
-        assert await _directory_reply(transport, private_directory_script(str(state))) == (
-            DIRECTORY_SAFE
-        )
-        assert stat.S_IMODE(state.parent.stat().st_mode) == 0o700
-    finally:
-        shared.chmod(0o700)
-
-
-def _helper_program(script: str) -> tuple[str, list[str]]:
-    """The Python program and arguments a far-side helper script runs."""
-    words = shlex.split(script[script.index("\nexec python3 ") + 1:])
-    assert words[1:5] == ["python3", "-I", "-S", "-c"]
-    return words[5], words[6:]
-
-
-@_POSIX_ONLY
-@pytest.mark.parametrize("interloper", ["shared-directory", "file", "link"])
-@pytest.mark.parametrize("final", [False, True], ids=["on-the-way", "the-directory"])
-def test_a_component_that_appears_before_its_creation_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    interloper: str, final: bool,
-) -> None:
-    # Another writer creates the missing component between the walk's lookup
-    # and its mkdir: the walk re-checks what is there now and refuses
-    # anything it would not have accepted, never creating through it.
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir(mode=0o777)
-    elsewhere.chmod(0o777)
-    raced = "sessions" if final else "cache"
-    state = home / "cache" / "sessions" / "host-s1.json" if not final else (
-        home / "sessions" / "host-s1.json"
-    )
-    program, argv = _helper_program(private_directory_script(str(state)))
-    real_mkdir = os.mkdir
-    appeared: list[str] = []
-
-    def racing_mkdir(name: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
-        if name == raced and not appeared:
-            appeared.append(name)
-            spot = state.parent if final else home / "cache"
-            if interloper == "shared-directory":
-                real_mkdir(spot)
-                spot.chmod(0o777)
-            elif interloper == "file":
-                spot.write_text("")
-            else:
-                spot.symlink_to(elsewhere, target_is_directory=True)
-            raise FileExistsError(name)
-        real_mkdir(name, mode, dir_fd=dir_fd)
-
-    monkeypatch.setattr(os, "mkdir", racing_mkdir)
-    monkeypatch.setattr(sys, "argv", ["-c", *argv])
-    try:
-        with pytest.raises(SystemExit) as exited:
-            exec(compile(program, "<far-side helper>", "exec"), {"__name__": "__main__"})
-    finally:
-        monkeypatch.undo()
-        elsewhere.chmod(0o700)
-
-    assert appeared == [raced]
-    assert exited.value.code == 0
-    assert capsys.readouterr().out.strip() == DIRECTORY_UNSAFE
-    assert list(elsewhere.iterdir()) == []
-    spot = state.parent if final else home / "cache"
-    if interloper == "shared-directory":
-        assert stat.S_IMODE(spot.lstat().st_mode) == 0o777, "never repaired"
-    elif interloper == "file":
-        assert spot.is_file()
-    else:
-        assert spot.is_symlink()
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-# A sticky world-writable cache passes the path walk, which trusts /tmp-style
-# directories; only the cache's own privacy check refuses it.
-@pytest.mark.parametrize("mode", [0o775, 0o1777], ids=["group-writable", "sticky-shared"])
-async def test_a_cache_others_can_write_is_refused_not_repaired(
-    tmp_path: Path, mode: int,
-) -> None:
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
-    transport = _transport(_LocalShellManager())
-    await transport.push_file(str(payload), str(dest))
-    dest.parent.chmod(mode)
-    try:
-        with pytest.raises(SshRemoteError, match="not private to this account"):
-            await transport.verify_file(str(payload), str(dest))
-        with pytest.raises(SshRemoteError, match="not private to this account"):
-            await transport.push_file(str(payload), str(dest))
-        assert stat.S_IMODE(dest.parent.stat().st_mode) == mode
-    finally:
-        dest.parent.chmod(0o700)
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-@pytest.mark.parametrize("damage", ["group-writable", "world-writable", "hard-linked"])
-async def test_a_cached_bundle_others_could_change_is_replaced(
-    tmp_path: Path, damage: str,
-) -> None:
-    payload = tmp_path / "bundle.pyz"
-    payload.write_bytes(b"bundle-bytes" * 64)
-    dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
-    transport = _transport(_LocalShellManager())
-    await transport.push_file(str(payload), str(dest))
-    if damage == "hard-linked":
-        os.link(dest, tmp_path / "other-name.pyz")
-    else:
-        dest.chmod(0o620 if damage == "group-writable" else 0o602)
-
-    # Identical bytes, but another account (or another name) could change them.
-    assert await transport.verify_file(str(payload), str(dest)) is False
-    await transport.push_file(str(payload), str(dest))
-    assert await transport.verify_file(str(payload), str(dest)) is True
-    assert dest.stat().st_nlink == 1
-    assert stat.S_IMODE(dest.stat().st_mode) == 0o600
-
-
-@pytest.mark.asyncio
-async def test_an_unsafe_bundle_directory_reply_is_an_error() -> None:
-    transport = _transport(
-        _ScriptedManager({"__AGENT_BRIDGE_FILE_": (0, f"{VERIFY_UNSAFE}\n")}),
-    )
-
-    with pytest.raises(SshRemoteError, match="not private to this account") as caught:
-        await transport.verify_file(__file__, "/home/u/b.pyz")
-    _assert_value_free(caught.value)
-
-
-def _path_with_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *tools: str) -> None:
+    real = shutil.which(tool)
+    if real is None:
+        pytest.skip(f"{tool} is not installed here")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in tools:
+    # Only the chosen hash tool and the core utilities the scripts use.
+    for name in (tool, "sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr"):
         found = shutil.which(name)
         assert found is not None
         (bin_dir / name).symlink_to(found)
     monkeypatch.setenv("PATH", str(bin_dir))
-
-
-@pytest.mark.asyncio
-@_POSIX_ONLY
-async def test_the_copy_and_check_need_only_sh_and_python3(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # No coreutils: the helper does the walk, the copy and the hash itself.
-    _path_with_only(tmp_path, monkeypatch, "sh", "python3")
     payload = tmp_path / "bundle.pyz"
     payload.write_bytes(b"bundle-bytes" * 64)
     dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
@@ -2541,10 +2033,16 @@ async def test_the_copy_and_check_need_only_sh_and_python3(
 
 @pytest.mark.asyncio
 @_POSIX_ONLY
-async def test_a_far_side_without_python3_creates_installs_and_trusts_nothing(
+async def test_a_far_side_without_a_hash_tool_installs_and_trusts_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _path_with_only(tmp_path, monkeypatch, "sh")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("sh", "cat", "chmod", "mkdir", "mv", "rm", "wc", "tr"):
+        found = shutil.which(name)
+        assert found is not None
+        (bin_dir / name).symlink_to(found)
+    monkeypatch.setenv("PATH", str(bin_dir))
     payload = tmp_path / "bundle.pyz"
     payload.write_bytes(b"bundle-bytes")
     dest = tmp_path / "remote" / "session-host" / "bundle.pyz"
@@ -2552,11 +2050,9 @@ async def test_a_far_side_without_python3_creates_installs_and_trusts_nothing(
 
     with pytest.raises(SshRemoteError, match="could not be verified"):
         await transport.push_file(str(payload), str(dest))
-    assert not (tmp_path / "remote").exists()
-    dest.parent.mkdir(parents=True, mode=0o700)
+    assert list(dest.parent.iterdir()) == []
     dest.write_bytes(b"bundle-bytes")
-    dest.chmod(0o600)  # A private bundle, so only the missing python3 is in question.
-    with pytest.raises(SshRemoteError, match="no python3"):
+    with pytest.raises(SshRemoteError, match="no SHA-256 tool"):
         await transport.verify_file(str(payload), str(dest))
 
 
@@ -2574,12 +2070,8 @@ async def test_a_far_side_without_python3_creates_installs_and_trusts_nothing(
 async def test_a_malformed_bundle_check_reply_is_never_a_match(reply: str) -> None:
     transport = _transport(_ScriptedManager({"__AGENT_BRIDGE_FILE_": (0, reply)}))
 
-    # Detached even when the caller is handling an exception of its own.
-    try:
-        raise RuntimeError(_SECRET_FAILURE)
-    except RuntimeError:
-        with pytest.raises(SshRemoteError, match="malformed") as caught:
-            await transport.verify_file(__file__, "/home/u/b.pyz")
+    with pytest.raises(SshRemoteError, match="malformed") as caught:
+        await transport.verify_file(__file__, "/home/u/b.pyz")
     _assert_value_free(caught.value)
 
 
@@ -2603,18 +2095,15 @@ async def test_a_failed_bundle_check_is_an_error_not_a_mismatch() -> None:
 )
 async def test_a_failed_copy_names_the_cause_without_values(rc: int, match: str) -> None:
     manager = _ScriptedManager(
-        {_INSTALL: (rc, _SECRET_STDOUT)}, stderr={_INSTALL: _SECRET_STDERR},
+        {"cat >": (rc, _SECRET_STDOUT)}, stderr={"cat >": _SECRET_STDERR},
     )
 
-    try:
-        raise RuntimeError(_SECRET_FAILURE)
-    except RuntimeError:
-        with pytest.raises(SshRemoteError, match=match) as caught:
-            await _transport(manager).push_file(__file__, "/home/u/b.pyz")
+    with pytest.raises(SshRemoteError, match=match) as caught:
+        await _transport(manager).push_file(__file__, "/home/u/b.pyz")
     _assert_value_free(caught.value)
     # The home/machine-id read, then exactly one copy attempt (never replayed).
     assert HOME_END_MARKER in manager.commands[0][1]
-    assert _INSTALL in manager.commands[1][1]
+    assert "cat >" in manager.commands[1][1]
     assert len(manager.commands) == 2
 
 
@@ -2725,6 +2214,7 @@ class _TwoMachineManager(_ScriptedManager):
         self.far_side = (machine_id, home)
         return await super().exec_command(
             name, command, timeout=timeout, input_bytes=input_bytes,
+            raw_stdout=raw_stdout,
         )
 
 

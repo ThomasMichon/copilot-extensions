@@ -517,7 +517,9 @@ class ConnectionManager:
         timeout status. Does not raise on nonzero exit -- call
         result.check() if you want exceptions. ``redact_diagnostics``: see the
         class docstring; the result itself is returned as-is. ``raw_stdout``
-        keeps stdout's trailing whitespace (it is stripped by default).
+        keeps stdout's trailing whitespace (it is stripped by default) and
+        returns empty stdout after a timeout, so a partial reply never reads
+        as complete.
         """
         redact = redact_diagnostics
         if host not in self._connections:
@@ -579,8 +581,13 @@ class ConnectionManager:
                     info.child_processes.remove(proc)
 
             stdout = stdout_bytes.decode(errors="replace")
+            if raw_stdout:
+                # After a timeout the second read may hold only a tail.
+                stdout = "" if timed_out else stdout
+            else:
+                stdout = stdout.rstrip()
             result = CommandResult(
-                stdout=stdout if raw_stdout else stdout.rstrip(),
+                stdout=stdout,
                 stderr=stderr_bytes.decode(errors="replace").rstrip(),
                 exit_code=proc.returncode if proc.returncode is not None else -1,
                 timed_out=timed_out,

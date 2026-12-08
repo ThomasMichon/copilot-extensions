@@ -39,21 +39,7 @@ from .carrier import (
     validate_hello,
 )
 from .config_sources import ConfigSource, SSHConfig, SSHProfileResolutionError, SSHProfileSource
-from .forward import (
-    LocalForward,
-    build_forward_ssh_args,
-    build_remote_exec_args,
-    pick_free_local_port,
-    prepare_exact_forward,
-)
-from .frozen_profile import (
-    SSHProfileForwardingError,
-    UnsupportedSSHPlatformError,
-    UnsupportedSSHRouteError,
-    freeze_ssh_config,
-    is_frozen_config,
-    require_frozen_argv,
-)
+from .forward import LocalForward, build_forward_ssh_args, build_remote_exec_args, pick_free_local_port
 from .health import HealthStatus, check_health, ensure_healthy
 from .locks import LockHolder, TargetBusyError, TargetLock, locks_dir, pid_alive
 from .command_retry import TRANSIENT_SSH_STDERR, exec_with_retry, is_transient_ssh_failure
@@ -92,15 +78,12 @@ __all__ = [
     "PlatformInfo",
     "PersistentCarrier",
     "SSHConfig",
-    "SSHProfileForwardingError",
     "SSHProfileResolutionError",
     "SSHProfileSource",
     "SupervisedRelayForward",
     "TargetBusyError",
     "TargetLock",
     "StdioCarrierServer",
-    "UnsupportedSSHPlatformError",
-    "UnsupportedSSHRouteError",
     "build_forward_ssh_args",
     "build_remote_exec_args",
     "check_health",
@@ -109,16 +92,12 @@ __all__ = [
     "ensure_healthy",
     "encode_envelope",
     "exec_with_retry",
-    "freeze_ssh_config",
     "get_default_manager",
     "hello_envelope",
-    "is_frozen_config",
     "is_transient_ssh_failure",
     "locks_dir",
     "pick_free_local_port",
     "pid_alive",
-    "prepare_exact_forward",
     "read_envelope",
-    "require_frozen_argv",
     "validate_hello",
 ]
