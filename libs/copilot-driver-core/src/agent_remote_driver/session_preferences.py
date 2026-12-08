@@ -81,9 +81,12 @@ def execution_settings(
     Only a target-local attestor may seal this data after establishing its final
     execution context. Session Hosts must not infer that context from argv.
     """
-    effective_env = {**os.environ, **(env or {})}
-    if any(key in (env or {}) and env[key] != os.environ.get(key)
-           for key in ("HOME", "USERPROFILE")):
+    provided_env = env or {}
+    effective_env = {**os.environ, **provided_env}
+    if any(
+        key in provided_env and provided_env[key] != os.environ.get(key)
+        for key in ("HOME", "USERPROFILE")
+    ):
         return {"version": RECEIPT_VERSION, "child_pid": child_pid,
                 "status": "unsupported", "reason": "execution-home-overridden",
                 "values": {}, "sources": {}}

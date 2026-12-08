@@ -3,15 +3,16 @@ from __future__ import annotations
 import secrets
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from . import tracking
+    from .tracking import HeadTransition, SessionHandoff, WorktreeRecord
     from .receiving_allocation import ReceivingAllocation
     from .worktree_machine_identity import WorktreeMachineIdentity
 
 
-def _tracking():
+def _tracking() -> Any:
     from . import tracking as tracking_mod
 
     return tracking_mod
@@ -36,7 +37,7 @@ def yielded_head_session(record: tracking.WorktreeRecord) -> str | None:
     return latest.session_id if entry is not None and entry.state == "yielded" else None
 
 
-def listing_head_session(record: tracking.WorktreeRecord, row: dict) -> str | None:
+def listing_head_session(record: tracking.WorktreeRecord, row: dict[str, Any]) -> str | None:
     """The head a worktree listing shows: the resolved head, else a yielded one
     (marked ``head_yielded`` on *row*: resumable until a successor registers)."""
     head = getattr(record, "resolved_head_session", None)
@@ -145,7 +146,7 @@ def _append_head_transition(
     record.head_transitions.append(transition)
     record.head_session = session_id
     record.head_revision = transition.revision
-    return transition
+    return cast("HeadTransition", transition)
 
 
 def repair_head_cache(record: tracking.WorktreeRecord) -> bool:
@@ -226,7 +227,7 @@ def open_handoff(
     _next_lifecycle_revision(record, predecessor_id)
     if save:
         tracking.save_record(record)
-    return handoff
+    return cast("SessionHandoff", handoff)
 
 
 def link_handoff(
@@ -667,7 +668,7 @@ def create_new_record(
             tracking.save_record(record, path)
     else:
         tracking.save_record(record, path)
-    return record
+    return cast("WorktreeRecord", record)
 
 
 def create_new_record_if_absent(

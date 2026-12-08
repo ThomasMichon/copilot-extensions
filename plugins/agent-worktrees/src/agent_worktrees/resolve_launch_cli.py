@@ -686,7 +686,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         profile=selection.profile,
         preflight=launch_preflight,
         resume_session=effective_resume,
-        **({"session_model": persisted_model} if persisted_model is not None else {}),
+        session_model=persisted_model,
     )
     merged_env = _dispatch_apply_assignment_env(
         _build_env(

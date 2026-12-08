@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any, cast
 
 from . import tracking, tracking_write
 from .execution_spaces import ExecutionSpaceError, require_project_record_mutation
@@ -56,14 +57,14 @@ from .tracking_session_registry import (
 )
 
 
-def _unconfirmed(session_id: str, reason: str) -> dict:
+def _unconfirmed(session_id: str, reason: str) -> dict[str, Any]:
     logging.getLogger(__name__).warning(
         "Session end source is unconfirmed for %s: %s", session_id, reason,
     )
     return {"ok": True, "lifecycle": "unconfirmed", "reason": reason}
 
 
-def apply_session_deregister(args: dict) -> dict:
+def apply_session_deregister(args: dict[str, Any]) -> dict[str, Any]:
     """Apply a reasoned End under the registration lock, preserving replacements.
 
     ``stop_fsmonitor_daemon`` remains in-lock for current-interval closure;
@@ -134,7 +135,7 @@ def apply_session_deregister(args: dict) -> dict:
                                 record.model_selection = observed
                     except Exception:
                         pass
-                    tracking._next_lifecycle_revision(record, session_id)
+                    cast(Any, tracking)._next_lifecycle_revision(record, session_id)
                     if retires_current:
                         from .session_self_claims import self_claims
 
