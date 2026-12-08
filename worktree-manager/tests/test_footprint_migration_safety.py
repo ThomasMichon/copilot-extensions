@@ -206,7 +206,10 @@ def test_failed_compensation_keeps_the_switch_and_skips_resume(home: Path) -> No
 
     assert result["outcome"] == "failed", result
     assert result["resumeSkipped"] == "switch-committed"
-    assert steps.calls == ["preflight", "stage", "quiesce", "switch", "verify", "unswitch"]
+    # The incoming side stays selected, so its services run rather than the outgoing ones.
+    assert steps.calls == [
+        "preflight", "stage", "quiesce", "switch", "verify", "unswitch", "keep",
+    ]
     assert selector(home) == "new\n"
     recorded = journal(result)
     assert recorded["state"] == "switched"
@@ -225,7 +228,10 @@ def test_incoming_writes_during_a_failed_switch_keep_the_incoming_selection(home
 
     assert result["outcome"] == "failed", result
     assert result["resumeSkipped"] == "switch-committed"
-    assert steps.calls == ["preflight", "stage", "quiesce", "switch", "verify", "unswitch"]
+    # The incoming side stays selected, so its services run rather than the outgoing ones.
+    assert steps.calls == [
+        "preflight", "stage", "quiesce", "switch", "verify", "unswitch", "keep",
+    ]
     assert selector(home) == "new\n"
     recorded = journal(result)
     assert recorded["state"] == "switched"

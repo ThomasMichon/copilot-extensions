@@ -324,6 +324,7 @@
       "w:_command_lifecycle.py::run_lifecycle::Popen": 1,
       "w:installer_run.py::_spawn::Popen": 1,
       "wm:mux_callback.py::main::spawn_finite_worker": 1,
+      "wm:footprint_migration_detach.py::spawn_runner::spawn_finite_worker": 1,
       "d:procutil.py::spawn_dispatch_daemon::spawn_finite_worker": 1,
       "d:coordinator_loops.py::_spawn_self_deploy::spawn_dispatch_daemon": 1,
       "wm:update_bootstrap.py::_wait::Popen": 1,

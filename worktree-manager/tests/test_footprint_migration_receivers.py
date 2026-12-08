@@ -1,0 +1,506 @@
+"""footprint migrate's real receivers: stage, quiesce, switch, undo and rollback.
+
+Every test runs in an isolated HOME with a fake footprint producer, a recorded
+lifecycle runner and a fake process table, so no real launcher, service or
+process is touched.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _footprint_migration_fixtures import (
+    isolate_home,
+    journal,
+    legacy_profile,
+    rows,
+    run,
+    selector,
+    tree,
+    write,
+)
+
+from worktree_manager import application_footprints
+from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_processes as processes
+from worktree_manager import footprint_migration_receivers as receivers
+from worktree_manager import footprint_migration_services as services
+from worktree_manager import footprint_migration_state as states
+from worktree_manager.footprint_migration_processes import ProcessInfo
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    return isolate_home(tmp_path, monkeypatch)
+
+
+def launcher_name(command: str) -> str:
+    return f"{command}.cmd" if os.name == "nt" else command
+
+
+def install_launcher(home: Path, command: str, text: str) -> Path:
+    return write(services.bin_dir(home) / launcher_name(command), text)
+
+
+class FakeFootprints:
+    """A footprint producer whose setup writes slots, selections and launchers."""
+
+    def __init__(
+        self, home: Path, apps: Mapping[str, tuple[str, tuple[str, ...]]], *,
+        dependencies: Mapping[str, tuple[str, ...]] | None = None,
+        unactivated: tuple[str, ...] = (),
+    ) -> None:
+        self.home = home
+        self.apps = dict(apps)
+        self.dependencies = dict(dependencies or {})
+        self.unactivated = unactivated
+        self.calls: list[tuple[Any, ...]] = []
+
+    def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
+        self.calls.append(("preflight", prepared))
+        return []
+
+    def produce(self, home: Path, output: Path, deadline: float) -> Path:
+        self.calls.append(("produce", output))
+        output.mkdir(parents=True, exist_ok=True)
+        return output
+
+    def plan(
+        self, footprint: Path, apps_root: Path, selected: tuple[str, ...],
+    ) -> list[receivers.AppPlan]:
+        names = set(selected or self.apps)
+        for name in list(names):
+            names.update(self.dependencies.get(name, ()))
+        return [
+            receivers.AppPlan(name, *self.apps.get(name, ("1.0", ())))
+            for name in sorted(names)
+        ]
+
+    def install(
+        self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
+        deadline: float,
+    ) -> None:
+        self.calls.append(("install", names, stage))
+        for name in names:
+            version, commands = self.apps[name]
+            write(apps_root / name / "versions" / version / "application.json", "{}\n")
+            if stage or name in self.unactivated:
+                continue
+            write(apps_root / name / "current-version", f"{version}\n")
+            # Installer scaffolding activation regenerates with this root's paths.
+            write(apps_root / name / "payload-dir", f"new payload {name}\n")
+            for command in commands:
+                install_launcher(self.home, command, f"new {name}\n")
+                write(services.bin_dir(self.home) / f"{command}.sh", f"new {name} sh\n")
+
+
+class World:
+    """A process table the recorded lifecycle verbs start and stop."""
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+        self.running: dict[str, ProcessInfo] = {}
+        self.verbs: list[tuple[str, tuple[str, ...], str]] = []
+        # Exit codes returned after the verb acted, and failures that act on nothing.
+        self.codes: dict[tuple[str, str], int] = {}
+        self.failures: dict[tuple[str, str], int] = {}
+        self.environments: list[Mapping[str, str]] = []
+        self.retired: list[Path] = []
+        self._next = 70000
+        self.python = str(home.parent / "uv" / "python" / "python.exe")
+
+    def root(self, app: str, side: str) -> Path:
+        if side == "new":
+            return self.home / ".copilot-extensions" / "apps" / app
+        return self.home / f".{app}"
+
+    def start(self, app: str, side: str) -> None:
+        self._next += 1
+        root = self.root(app, side)
+        if app == "agent-vault":
+            cmdline = (
+                f'"{self.python}" -B -c "import runpy;runpy.run_module(\'agent_vault.service\')" '
+                f"{root / 'versions' / '0.2.0' / 'Lib' / 'site-packages'} --foreground --persistent"
+            )
+            exe = self.python
+        elif app == "worktree-manager":
+            exe = str(root / "versions" / "1.0" / "Scripts" / "python.exe")
+            cmdline = f'"{exe}" -m worktree_manager mux-daemon run'
+        else:
+            exe = self.python
+            cmdline = (
+                f'"{self.python}" -X agent_dispatch_install_dir={root} -m agent_dispatch serve '
+                "--host 127.0.0.1 --port 1 --passive"
+            )
+        self.running[app] = ProcessInfo(self._next, None, exe, cmdline)
+
+    def side(self, app: str) -> str | None:
+        process = self.running.get(app)
+        if process is None:
+            return None
+        return "new" if ".copilot-extensions" in (process.cmdline or "") else "legacy"
+
+    def enumerate(self) -> list[ProcessInfo]:
+        return list(self.running.values())
+
+    def runner(
+        self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path,
+    ) -> int:
+        bin_dir = services.bin_dir(self.home)
+        index = next(i for i, arg in enumerate(argv) if Path(arg).parent == bin_dir)
+        path = Path(argv[index])
+        app = path.name.split(".")[0]
+        verb = tuple(argv[index + 1:])
+        side = path.read_text(encoding="utf-8").split()[0]
+        self.verbs.append((app, verb, side))
+        self.environments.append(dict(env))
+        key = (app, " ".join(verb))
+        if key in self.failures:
+            return self.failures[key]
+        if app in [service.app for service in services.SERVICES]:
+            if verb == services.service(app).stop:
+                self.running.pop(app, None)
+            elif verb == services.service(app).start:
+                self.start(app, side)
+        return self.codes.get(key, 0)
+
+    def retire(self, root: Path) -> dict[str, Any]:
+        self.retired.append(root)
+        return {"retired": True}
+
+    def steps(
+        self, footprints: FakeFootprints, footprint: Path | None = None,
+    ) -> receivers.ReceiverSteps:
+        return receivers.ReceiverSteps(
+            footprint=footprint, footprints=footprints, runner=self.runner, retire=self.retire,
+        )
+
+
+def dispatch_profile(home: Path) -> None:
+    legacy_profile(home)
+    install_launcher(home, "agent-dispatch", "legacy agent-dispatch\n")
+    write(home / ".agent-dispatch" / "payload-dir", "legacy payload\n")
+    write(home / ".agent-dispatch" / "resolve-runtime.ps1", "# legacy scaffolding\n")
+    write(home / ".agent-dispatch" / "data" / "snapshots" / "keep.json", "{}\n")
+
+
+DISPATCH = {"agent-dispatch": ("0.2.0", ("agent-dispatch",))}
+
+
+def test_round_trip_stops_starts_and_restores_launchers(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    monkeypatch.setenv("AGENT_DISPATCH_ROOT", str(home / ".agent-dispatch"))
+    legacy_bin = tree(services.bin_dir(home))
+    apps = home / ".copilot-extensions" / "apps"
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    footprints = FakeFootprints(home, DISPATCH)
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert applied["outcome"] == "applied", applied
+    assert [call for call in footprints.calls if call[0] != "preflight"] == [
+        ("produce", states.migration_dir(home, applied["migrationId"])
+         / "footprint-source"),
+        ("install", ("agent-dispatch",), True), ("install", ("agent-dispatch",), False),
+    ]
+    assert world.verbs == [
+        ("agent-dispatch", ("_stop-coordinator",), "legacy"),
+        ("agent-dispatch", ("_ensure-coordinator",), "new"),
+    ]
+    assert all("AGENT_DISPATCH_ROOT" not in env for env in world.environments)
+    assert world.side("agent-dispatch") == "new"
+    assert selector(home) == "new\n"
+    assert rows(apps / "agent-dispatch" / "tasks.sqlite3") == ["first"]
+    # Root scaffolding is regenerated by activation, never carried across.
+    assert not (apps / "agent-dispatch" / "resolve-runtime.ps1").exists()
+    assert (apps / "agent-dispatch" / "payload-dir").read_text(encoding="utf-8") == (
+        "new payload agent-dispatch\n"
+    )
+    assert (apps / "agent-dispatch" / "data" / "snapshots" / "keep.json").is_file()
+    quiesced = next(step["result"] for step in applied["steps"] if step["step"] == "quiesce")
+    assert quiesced["stopped"] == ["agent-dispatch"]
+    assert [holder["class"] for holder in applied["receivers"]] == ["service"]
+
+    write(apps / "agent-dispatch" / "config.yaml", "mode: soak\n")
+    world.verbs.clear()
+    rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert world.verbs == [
+        ("agent-dispatch", ("_stop-coordinator",), "new"),
+        ("agent-dispatch", ("_ensure-coordinator",), "legacy"),
+    ]
+    assert world.side("agent-dispatch") == "legacy"
+    assert selector(home) == "legacy\n"
+    # The legacy launchers are back exactly, including removing the extra variant.
+    assert tree(services.bin_dir(home)) == legacy_bin
+    assert (home / ".agent-dispatch" / "config.yaml").read_text(encoding="utf-8") == (
+        "mode: soak\n"
+    )
+    assert (home / ".agent-dispatch" / "payload-dir").read_text(encoding="utf-8") == (
+        "legacy payload\n"
+    )
+    switched = next(step["result"] for step in rolled["steps"] if step["step"] == "switch")
+    assert switched["manager"] == {"status": "no-manager-daemon"}
+    assert switched["launchers"]["removed"] == ["agent-dispatch.sh"]
+
+    world.verbs.clear()
+    again = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert again["outcome"] == "applied", again
+    assert world.side("agent-dispatch") == "new"
+    assert (apps / "agent-dispatch" / "config.yaml").read_text(encoding="utf-8") == "mode: soak\n"
+
+
+def test_quiesce_stops_in_reverse_order_and_accepts_a_stopped_vault(home: Path) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    write(home / ".agent-vault" / "config.json", "{}\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    world.codes[("agent-vault", "stop")] = 1
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert applied["outcome"] == "applied", applied
+    assert [(app, verb) for app, verb, _side in world.verbs] == [
+        ("agent-dispatch", ("_stop-coordinator",)), ("agent-vault", ("stop",)),
+        ("agent-vault", ("start",)), ("agent-dispatch", ("_ensure-coordinator",)),
+    ]
+    switched = next(step["result"] for step in applied["steps"] if step["step"] == "switch")
+    assert switched["started"] == ["agent-vault", "agent-dispatch"]
+    assert any("agent-vault unlock" in note for note in switched["notes"])
+
+
+def test_a_failed_stop_restarts_what_quiesce_stopped_and_copies_nothing(home: Path) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    world.failures[("agent-vault", "stop")] = 3
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert "agent-vault stop exited 3" in result["error"]
+    assert [(app, verb, side) for app, verb, side in world.verbs[2:]] == [
+        ("agent-vault", ("start",), "legacy"), ("agent-dispatch", ("_ensure-coordinator",), "legacy"),
+    ]
+    assert world.side("agent-dispatch") == "legacy"
+    assert migration.read_selector(home) == "legacy"
+    assert not (home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml").exists()
+
+
+def test_a_failed_activation_restores_launchers_and_the_outgoing_manager(home: Path) -> None:
+    dispatch_profile(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    legacy_bin = tree(services.bin_dir(home))
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.start("worktree-manager", "legacy")
+    footprints = FakeFootprints(
+        home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
+        unactivated=("worktree-manager",),
+    )
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    assert "app-not-activated" in result["error"]
+    assert "resumeSkipped" not in result
+    assert world.verbs == [
+        ("agent-dispatch", ("_stop-coordinator",), "legacy"),
+        ("agent-dispatch", ("_ensure-coordinator",), "new"),
+        ("agent-dispatch", ("_stop-coordinator",), "new"),
+        ("worktree-manager", ("mux-daemon", "ensure"), "legacy"),
+        ("agent-dispatch", ("_ensure-coordinator",), "legacy"),
+    ]
+    assert world.retired == [home / ".worktree-manager"]
+    assert tree(services.bin_dir(home)) == legacy_bin
+    assert selector(home) == "legacy\n"
+    assert journal(result)["state"] == "failed"
+    resumed = next(step["result"] for step in result["steps"] if step["step"] == "resume")
+    assert resumed["started"] == ["agent-dispatch"]
+
+
+def reasons(report: dict[str, Any]) -> set[str]:
+    return {refusal["reason"] for refusal in report["refusals"]}
+
+
+def test_plan_names_missing_receivers_and_unpublished_applications(home: Path) -> None:
+    legacy_profile(home)
+    footprint = home.parent / "footprint"
+    footprint.mkdir()
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    world.start("worktree-manager", "legacy")
+    before = tree(home)
+
+    report = migration.plan(
+        home, world.steps(FakeFootprints(home, {}), footprint), enumerator=world.enumerate,
+    )
+
+    assert {"stage-apps-missing", "service-launcher-missing", "manager-launcher-missing"} <= (
+        reasons(report)
+    )
+    missing = next(r for r in report["refusals"] if r["reason"] == "stage-apps-missing")
+    assert missing["apps"] == ["agent-dispatch"]
+    assert tree(home) == before
+
+    carried = FakeFootprints(home, DISPATCH, dependencies={"agent-dispatch": ("agent-ssh",)})
+    report = migration.plan(home, world.steps(carried, footprint), enumerator=world.enumerate)
+    assert "stage-includes-ssh-carrier" in reasons(report)
+    assert "stage-apps-missing" not in reasons(report)
+
+
+def test_rollback_refuses_without_the_recorded_launchers(home: Path) -> None:
+    dispatch_profile(home)
+    world = World(home)
+    footprints = FakeFootprints(home, DISPATCH)
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    snapshot = states.migration_dir(home, applied["migrationId"]) / "launchers"
+    (snapshot / "launchers.json").unlink()
+
+    report = migration.plan(home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert report["direction"] == migration.BACKWARD
+    assert "launcher-snapshot-missing" in reasons(report)
+
+
+def test_launcher_snapshot_restores_changed_missing_and_extra_variants(home: Path) -> None:
+    install_launcher(home, "agent-dispatch", "legacy\n")
+    write(services.bin_dir(home) / "agent-dispatch.ps1", "legacy ps1\n")
+    install_launcher(home, "unrelated", "keep\n")
+    folder = home / "snapshot"
+    record = services.snapshot(home, ["agent-dispatch", "agent-ssh"], folder)
+    before = tree(services.bin_dir(home))
+    assert record["commands"] == ["agent-dispatch"]
+
+    install_launcher(home, "agent-dispatch", "new\n")
+    (services.bin_dir(home) / "agent-dispatch.ps1").unlink()
+    write(services.bin_dir(home) / "agent-dispatch.sh", "extra\n")
+    install_launcher(home, "unrelated", "changed\n")
+
+    assert services.differences(home, record) == sorted(
+        [launcher_name("agent-dispatch"), "agent-dispatch.ps1", "agent-dispatch.sh"],
+    )
+    restored = services.restore(home, services.read_snapshot(folder) or {}, folder)
+    assert restored["removed"] == ["agent-dispatch.sh"]
+    assert services.differences(home, record) == []
+    after = tree(services.bin_dir(home))
+    unrelated = launcher_name("unrelated")
+    assert {k: v for k, v in after.items() if k != unrelated} == {
+        k: v for k, v in before.items() if k != unrelated
+    }
+    assert (services.bin_dir(home) / unrelated).read_text(encoding="utf-8") == "changed\n"
+
+
+def process(cmdline: str, exe: str = "python.exe", pid: int = 4242) -> ProcessInfo:
+    return ProcessInfo(pid, None, exe, cmdline)
+
+
+@pytest.mark.parametrize(("exe", "cmdline", "expected"), [
+    ("python.exe", '"python.exe" -B -c "import runpy;runpy.run_module(\'agent_vault.service\')" '
+     r"C:\h\.agent-vault\versions\0.2.0\Lib\site-packages --foreground --persistent",
+     "agent-vault"),
+    ("python.exe", r'"python.exe" -X agent_dispatch_install_dir=C:\h\.agent-dispatch '
+     "-m agent_dispatch serve --host 127.0.0.1 --port 1 --passive", "agent-dispatch"),
+    (r"C:\h\.agent-worktrees\psmux\psmux.exe", r'"C:\h\.agent-worktrees\psmux\psmux.exe" '
+     r"server -s wt-1 -c \"pwsh.exe -File 'C:\h\launch\pane-launch.ps1'\"", "hosted-session"),
+    ("copilot.exe", '"copilot.exe" --resume 0123', "hosted-session"),
+    ("python.exe", '"python.exe" -m agent_dispatch supervise --once', "dispatch-supervisor"),
+    ("python.exe", '"python.exe" -m worktree_manager --project odsp-web', "picker"),
+    ("python.exe", '"python.exe" -m agent_worktrees list --json --current --stream --follow',
+     "picker-streamer"),
+    ("python.exe", r'"python.exe" C:\h\.agent-worktrees\runtime_launcher.py agent_worktrees '
+     "status-monitor --passive", "status-monitor"),
+    ("python.exe", '"python.exe" -m agent_bridge carrier --session one', "bridge-carrier"),
+    ("python.exe", '"python.exe" -B -c "import runpy;runpy.run_module(\'agent_bridge\')" start',
+     "bridge-daemon"),
+    ("notepad.exe", r"notepad.exe C:\h\.agent-dispatch\notes.txt", "unclassified"),
+])
+def test_classify_names_the_receiver_or_operator_step(
+    exe: str, cmdline: str, expected: str,
+) -> None:
+    record = services.classify(process(cmdline, exe))
+
+    if record["class"] == "service":
+        assert record["app"] == expected
+        assert record["stop"][0] == expected
+    else:
+        assert record["class"] == expected
+        assert record["advice"]
+
+
+def test_a_bridge_daemon_holds_state_only_where_its_root_records_it(tmp_path: Path) -> None:
+    bridge = tmp_path / ".agent-bridge"
+    write(bridge / "agent-bridge.4100.lock", "4242\n")
+    write(bridge / "agent-bridge.pid", "4343\n")
+    other = tmp_path / ".agent-dispatch"
+    daemon = '"python.exe" -B -c "import runpy;runpy.run_module(\'agent_bridge\')" start'
+
+    writes = services.state_writers([bridge, other])
+
+    assert writes(process(daemon, pid=4242))
+    assert writes(process(daemon, pid=4343))
+    assert not writes(process(daemon, pid=4444))
+    assert not writes(process('"python.exe" -m agent_bridge carrier start', pid=4242))
+    assert not services.state_writers([other])(process(daemon, pid=4242))
+    found = processes.census(
+        [bridge], writers=writes, enumerator=lambda: [process(daemon, pid=4242)], self_pid=1,
+    )
+    assert [holder.pid for holder in found.holders] == [4242]
+
+
+def test_setup_runs_without_the_hosting_sessions_pinned_roots(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(home / ".worktree-manager"))
+    monkeypatch.setenv("AGENT_CONFIGURATION_CONTEXT", "legacy")
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(application_footprints, "plan", lambda *_a, **_k: ["planned"])
+
+    def install(applications: list[str], *, stage: bool, deadline: float) -> None:
+        seen.append({"apps": applications, "stage": stage,
+                     "root": os.environ.get("WORKTREE_MANAGER_ROOT"),
+                     "context": os.environ.get("AGENT_CONFIGURATION_CONTEXT")})
+
+    monkeypatch.setattr(application_footprints, "install", install)
+
+    receivers.RealFootprints().install(
+        home / "footprint", home / "apps", ("worktree-manager",), stage=False, deadline=1.0,
+    )
+
+    assert seen == [{"apps": ["planned"], "stage": False, "root": None, "context": None}]
+    assert os.environ["WORKTREE_MANAGER_ROOT"] == str(home / ".worktree-manager")
+
+
+def test_lifecycle_verbs_are_logged_with_their_exit_codes(tmp_path: Path) -> None:
+    log = tmp_path / "services.log"
+    env = dict(os.environ)
+
+    assert receivers.run_logged(
+        [sys.executable, "-c", "print('stopping'); raise SystemExit(3)"], env, 60, log,
+    ) == 3
+    assert receivers.run_logged([str(tmp_path / "missing-launcher")], env, 60, log) == 127
+    assert receivers.run_logged(
+        [sys.executable, "-c", "import time; time.sleep(30)"], env, 0.5, log,
+    ) == 124
+    text = log.read_text(encoding="utf-8")
+    assert "stopping" in text
+    assert text.count("$ ") == 3

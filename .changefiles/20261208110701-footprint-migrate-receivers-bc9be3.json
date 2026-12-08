@@ -1,0 +1,9 @@
+{
+  "comment": "Wire worktree-manager footprint migrate to real receivers: stage the target footprint from a prepared footprint, source tree or ref, quiesce and restart the vault, index and dispatch coordinator through their own stop/start verbs, activate the target launchers on switch and hand the Manager daemon back on rollback, and add a --detach runner with a --status receipt reader",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

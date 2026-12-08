@@ -789,32 +789,111 @@ on the new side do not. A file deleted on the new side is reported, never
 deleted from legacy. Rollback writes its own journal naming the migration it
 reverts, so a later apply accounts for both and the round trip repeats.
 
-Step hooks _(agent-recommended)_: stage, quiesce, switch (setup, launchers,
-Manager retirement), resume and verify are injectable hooks. Until each has a
-qualified receiver, the real hook refuses in the plan, before maintenance is
-entered, naming what is missing:
+Step receivers _(agent-recommended revision)_: stage, quiesce, switch,
+unswitch, keep, resume and verify stay injectable hooks; the real ones call
+the Manager's own entry points.
 
-- `source-tree-required` and `stage-opt-in-gate`: source staging refuses
-  while the selector is legacy, and staging under the migration's maintenance
-  token is not supported yet.
-- `setup-unwired`: source-form app activation is stage-only.
-- `quiesce-unwired`: apps declare no service stop receiver. This refuses only
-  while state holders are running.
-- `restart-unwired`: rollback has no receiver to restore legacy launchers and
-  restart legacy services.
-- `manager-retirement-unavailable`: a legacy Manager daemon is running and
-  #15681 is not available.
+- **Stage** acquires the Manager's configured source and ref (or `--source`,
+  `--ref`) and prepares the footprint with the same producer that update
+  uses, under the migration journal, while the migration holds maintenance;
+  `--footprint` stages an already prepared one (a dogfood before promotion).
+  It stages each legacy-installed application, plus the apps that share a
+  staged app's root, through `application_footprints.install(stage=True)`.
+  The plan refuses when the footprint does not publish an installed
+  application (`stage-apps-missing`, which would leave it writing legacy
+  roots), would stage an SSH carrier, or when git, the preparer or the setup
+  shell is missing.
+- **Quiesce** stops each running service holder through its global launcher's
+  lifecycle verb, in reverse start order: `agent-dispatch _stop-coordinator`,
+  `agent-index stop`, `agent-vault stop` (exit 1, already stopped, is
+  accepted). Nothing is force-killed. Every other holder is an operator step
+  the drain waits for, named in the plan and the receipt:
 
-So only `--plan` runs end to end on a real machine today.
+  | Holder | What ends it |
+  | --- | --- |
+  | `hosted-session` (psmux server, pane launch, session host, `copilot --resume`) | the operator exits the session and resumes it afterward |
+  | `picker` and its `picker-streamer` | close the Picker window |
+  | `status-monitor` | retires about 90 seconds after the last hosted session exits |
+  | `bridge-daemon` | end the bridge sessions, then `agent-bridge service stop`; migrate does not run it, because it ends every hosted bridge session |
+  | `bridge-carrier` | ends with its bridge session |
+  | `dispatch-supervisor` | stop its scheduled task or service, start it afterward |
 
-Fleet _(agent-recommended)_: one machine at a time after the dogfood soak.
-Each machine reviews its own plan and migrates locally, reached over SSH,
-under its own maintenance record. A failed machine rolls back and stops the
-rollout. As a process step, the plan runs read-only during updates while the
-selector is absent; apply stays explicit until the default flip, after which
-update performs it.
+  The bridge daemon names no root on its command line, so it is attributed
+  to a footprint through the pid and port-lock records in its root.
+- **Switch** first snapshots every global launcher the staged applications
+  publish (all suffix variants) into the journal's `launchers/`, then
+  activates the staged applications (`install(stage=False)`, which runs each
+  slot's setup and, since #15732, retires the outgoing Manager daemon once
+  the incoming one serves), then starts the stopped services through the new
+  launchers. Rollback restores the launcher snapshot the applied migration
+  recorded, runs `worktree-manager mux-daemon ensure` through the restored
+  launcher, retires the app-footprint daemon (`retire_outgoing`) and starts
+  the services. The legacy `runtime_install.py` is not needed: restoring the
+  launchers is the legacy route back, and it is absent on the dogfood
+  machine. Verbs and setup run with the hosting session's pinned roots and
+  interpreter removed, and log to the journal's `services.log`.
+- **Unswitch** stops what the switch started, plus any incoming service found
+  running, since activation can start services itself. **Resume** restores
+  the outgoing launchers and Manager daemon when activation had begun, then
+  restarts what quiesce stopped. **Keep** (switch committed, outgoing not
+  resumed) starts the stopped services through the incoming launchers.
+- **Detached runner.** Quiesce and the drain end processes the invoking
+  session depends on, and a hosting session's own host holds migrated state.
+  `--apply --detach` (or `--rollback --detach`) runs the plan's checks in
+  the invoker, ignoring only its own `hosted-by-state-writer` refusal, then
+  starts the same command as a durable detached runner (`spawn_daemon`: the
+  Windows WMI launch, `setsid` on POSIX) with the hosting session's roots
+  removed. The runner waits for its invoker to exit, migrates, and writes
+  `progress.log`, `state.json` and `receipt.json` under
+  `<suite>/footprint-migration/runner/` (an earlier run's files move to
+  `runner/history/`). The receipt names what was stopped and started, the
+  operator steps the drain waited for, notes such as the vault restarting
+  locked, and the command that goes back. `--status` reads it. A second
+  `--detach` refuses while a runner is alive.
 
-- [ ] Fix #15681: activation retires a running legacy Manager daemon.
+Runbook _(agent-recommended)_, one machine at a time:
+
+1. `worktree-manager footprint migrate --plan`: review the state map, the
+   operator steps and the refusals. Resolve every refusal except this
+   session's own `hosted-by-state-writer`.
+2. `worktree-manager footprint migrate --apply --detach --drain-timeout 600`,
+   then exit every hosted session, close Picker and end bridge sessions as
+   listed. The drain gives up after the timeout with nothing copied.
+3. From a fresh shell: `worktree-manager footprint migrate --status` until
+   the outcome is `applied`; then `agent-vault unlock` and resume sessions.
+4. Verify: `--plan` now proposes the rollback with no foreign state, each
+   app's status works, and sessions resumed under the new roots.
+5. Rollback drill: `--rollback --detach`, check `--status` and the legacy
+   footprint, then `--apply --detach` again.
+6. Soak on the new footprint. Remove the legacy roots only after the soak.
+
+Fleet: after the dogfood soak, migrate each machine over SSH with the same
+runbook, one at a time, and stop the rollout at the first machine that
+fails; that machine rolls back. The SSH carriers keep running throughout. As
+a process step, the plan runs read-only during updates while the selector is
+absent; apply stays explicit until the default flip, after which update
+performs it.
+
+Known gaps _(agent-recommended)_:
+
+- Hosted sessions are operator steps: they are not yet journaled, stopped or
+  relaunched by the runner, and a session that survives the switch keeps its
+  legacy environment. A stale-environment guard for legacy-root writers is
+  not there yet.
+- Staging bypasses update's driver custody and generation selection, and
+  automatic maintenance is not blocked from running concurrently. Activation
+  stages again before it activates.
+- Applications outside the migrated set stay legacy; copied runtime records
+  (pids, sessions) are stale until their owners rewrite them.
+- Rollback does not re-register OS registrations (scheduled tasks, units)
+  that activation changed; a supervisor such as systemd may restart a
+  stopped service during the drain; CLI calls may re-ensure the dispatch
+  coordinator; a verb timeout ends only its wrapper.
+- The service and operator-step classifications match command lines; they
+  are inferred from the dogfood machine's process census.
+- The runner's interpreter lives in the Manager slot it started from.
+
+- [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.
 - [ ] The selector's protected-connectivity exception keeps the SSH carriers
   on legacy; their own non-disruptive migration (held stream and fresh
@@ -837,7 +916,14 @@ update performs it.
 - [ ] Real stage, quiesce, setup, restart and verify hooks replace the
   refusing ones: staging under the migration's maintenance token, service
   stop and start receivers, full source-form setup and Manager retirement
-  (#15681).
+  (#15681), with the detached runner and its receipt. _(In review, stacked
+  on the command: isolated round trip through the receivers with launcher
+  restore, quiesce order, failed-stop and failed-activation recovery, plan
+  refusals, and the detached runner's launch, receipt and status.)_
+- [ ] Hosted sessions: the runner journals, stops and relaunches them through
+  the selected footprint's Manager with the same Copilot session, and
+  legacy-root writers refuse with a restart message once the selector is
+  `new` after a completed migration.
 - [ ] agent-dispatch-service shares agent-dispatch's legacy root; confirm the
   state split between the two apps before the dogfood apply.
 - [ ] Dogfood: apply, use, rollback drill, re-apply, soak.

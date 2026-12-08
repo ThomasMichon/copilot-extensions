@@ -1,0 +1,449 @@
+"""The real step receivers ``footprint migrate`` drives.
+
+Stage prepares the app footprint, either from an explicit prepared footprint or
+by acquiring a source and preparing it, and stages every installed application
+into ``apps/``. Quiesce stops each running service through its global
+launcher's declared stop verb; other holders are named operator steps that the
+drain waits for. Switch snapshots the launchers, activates the staged
+applications (setup rewrites the launchers, and Manager activation retires the
+outgoing Manager daemon) and starts the stopped services through the incoming
+launchers. A rollback restores the launchers the applied migration recorded,
+ensures the legacy Manager daemon, retires the app-footprint one and starts the
+services. Undo after a failed switch stops what the switch started, and resume
+puts the outgoing launchers and Manager daemon back before restarting services.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+from . import footprint_migration_processes as processes
+from . import footprint_migration_services as services
+from . import footprint_migration_state as states
+
+if TYPE_CHECKING:
+    from .footprint_migration import Context
+
+FORWARD = "legacy-to-new"
+# Preparation accepts at most two hours; activation and setup share the rest.
+STAGE_DEADLINE_S = 7000.0
+SERVICE_TIMEOUT_S = 300.0
+_NOT_RUNNING = {"agent-vault": 1}
+_TIMED_OUT, _UNLAUNCHABLE = 124, 127
+
+Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
+Retire = Callable[[Path], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class AppPlan:
+    """One application a footprint stages, with the global commands it publishes."""
+
+    name: str
+    version: str
+    commands: tuple[str, ...]
+
+
+class Footprints(Protocol):
+    """Footprint production and application setup."""
+
+    def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
+        """Refusals for missing tools; must not change anything."""
+
+    def produce(self, home: Path, output: Path, deadline: float) -> Path:
+        """Prepare a complete footprint under ``output`` and return its directory."""
+
+    def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
+        """The ordered applications for ``selected`` (all when empty), with dependencies."""
+
+    def install(
+        self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
+        deadline: float,
+    ) -> None:
+        """Stage, or stage and activate, exactly the named applications."""
+
+
+class RealFootprints:
+    """Acquisition, preparation and setup through the Manager's own entry points."""
+
+    def __init__(self, repo: str | None = None, ref: str | None = None) -> None:
+        self.repo = repo
+        self.ref = ref
+
+    def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
+        refusals: list[dict[str, Any]] = []
+        if shutil.which("pwsh" if os.name == "nt" else "sh") is None:
+            refusals.append({"step": "switch", "reason": "setup-shell-unavailable"})
+        if prepared:
+            return refusals
+        if shutil.which("git") is None:
+            refusals.append({"step": "stage", "reason": "stage-git-unavailable"})
+        try:
+            from .runtime_source_prepare import preparer
+
+            preparer()
+        except Exception as error:  # noqa: BLE001 - any failure means no producer
+            refusals.append({"step": "stage", "reason": "stage-preparer-unavailable",
+                             "detail": str(error)})
+        return refusals
+
+    def produce(self, home: Path, output: Path, deadline: float) -> Path:
+        from . import source_config, update_auth
+        from .runtime_application_update import _acquisition_root, _selection
+        from .runtime_source import acquire
+        from .runtime_source_prepare import prepare_footprint, preparer
+
+        manager = home / ".worktree-manager"
+        repo = self.repo or source_config.resolved_repo(manager)
+        selection = _selection(
+            source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
+        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        environment = update_auth.environment(selection.repo, cwd=output.parent)
+        with _acquisition_root(output.parent, disposable=True) as root, acquire(
+            selection, root=root, environment=environment, deadline=deadline, compact=True,
+        ) as resolved:
+            return prepare_footprint(
+                preparer(), resolved, output, deadline=deadline, environment=environment,
+            )
+
+    def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
+        from . import application_footprints
+
+        return [
+            AppPlan(app.name, app.version, tuple(json.loads(app.declaration).get("commands", ())))
+            for app in application_footprints.plan(footprint, apps_root, selected=selected)
+        ]
+
+    def install(
+        self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
+        deadline: float,
+    ) -> None:
+        from . import application_footprints
+
+        applications = application_footprints.plan(footprint, apps_root, selected=names)
+        # Setup inherits this environment; a root pinned by the hosting session
+        # would route the incoming applications back to the outgoing footprint.
+        saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(services.scrubbed_environment(saved))
+        try:
+            application_footprints.install(applications, stage=stage, deadline=deadline)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+    """Run one lifecycle verb headless, appending its output to ``log``."""
+    import agent_procutil
+
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as stream:
+        stream.write(f"$ {' '.join(argv)}\n".encode())
+        stream.flush()
+        try:
+            completed = subprocess.run(
+                list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=stream,
+                stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                **agent_procutil.no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            return _TIMED_OUT
+        except OSError as error:
+            stream.write(f"{type(error).__name__}: {error}\n".encode())
+            return _UNLAUNCHABLE
+    return completed.returncode
+
+
+def retire_other(root: Path) -> dict[str, Any]:
+    """Retire the Manager daemon of the footprint other than ``root``'s."""
+    from .mux_footprint_handoff import retire_outgoing
+
+    return retire_outgoing(root)
+
+
+def installed_apps(home: Path) -> list[str]:
+    """Legacy applications with a selected version, never the SSH carriers."""
+    return [
+        app for app in states.APPLICATIONS
+        if app not in states.SSH_CARRIERS and app not in states.SHARED_ROOTS
+        and (home / f".{app}" / "current-version").is_file()
+    ]
+
+
+class ReceiverSteps:
+    """``Steps`` backed by footprint setup and each application's lifecycle verbs."""
+
+    def __init__(
+        self, *, footprint: Path | None = None, footprints: Footprints | None = None,
+        runner: Runner = run_logged, retire: Retire = retire_other,
+        service_timeout: float = SERVICE_TIMEOUT_S, stage_deadline: float = STAGE_DEADLINE_S,
+    ) -> None:
+        self.footprint = footprint
+        self.footprints: Footprints = footprints or RealFootprints()
+        self.runner = runner
+        self.retire = retire
+        self.service_timeout = service_timeout
+        self.stage_deadline = stage_deadline
+        self.apps: list[AppPlan] = []
+        self.stopped: list[str] = []
+        self.started: list[str] = []
+        self.activated = False
+
+    # -- planning -------------------------------------------------------------
+
+    def _selection(self, home: Path, footprint: Path) -> tuple[list[AppPlan], list[dict[str, Any]]]:
+        apps_root = states.suite_root(home) / "apps"
+        available = {app.name for app in self.footprints.plan(footprint, apps_root, ())}
+        installed = installed_apps(home)
+        refusals: list[dict[str, Any]] = []
+        missing = [app for app in installed if app not in available]
+        if missing:
+            refusals.append({
+                "step": "stage", "reason": "stage-apps-missing", "apps": missing,
+                "detail": "installed applications the footprint does not publish would keep "
+                "writing legacy roots after the switch",
+            })
+        hosted = {host for host in states.SHARED_ROOTS.values() if host in installed}
+        wanted = tuple(
+            app for app in states.APPLICATIONS
+            if app in available and (app in installed or states.SHARED_ROOTS.get(app) in hosted)
+        )
+        planned = self.footprints.plan(footprint, apps_root, wanted) if wanted else []
+        carriers = [app.name for app in planned if app.name in states.SSH_CARRIERS]
+        if carriers:
+            refusals.append({"step": "stage", "reason": "stage-includes-ssh-carrier",
+                             "apps": carriers})
+        return planned, refusals
+
+    def preflight(self, context: Context) -> list[dict[str, Any]]:
+        home = context.home
+        refusals: list[dict[str, Any]] = []
+        if context.direction == FORWARD:
+            refusals += self.footprints.preflight(home, self.footprint is not None)
+            if self.footprint is not None and not self.footprint.is_dir():
+                refusals.append({"step": "stage", "reason": "stage-footprint-missing",
+                                 "path": str(self.footprint)})
+            elif self.footprint is not None:
+                try:
+                    _planned, problems = self._selection(home, self.footprint)
+                except (OSError, ValueError) as error:
+                    problems = [{"step": "stage", "reason": "stage-footprint-invalid",
+                                 "detail": f"{type(error).__name__}: {error}"}]
+                refusals += problems
+        else:
+            applied = states.latest_applied(home)
+            if applied is not None:
+                folder = self._snapshot_dir(home, str(applied["migrationId"]))
+                try:
+                    if services.read_snapshot(folder) is None:
+                        refusals.append({"step": "switch", "reason": "launcher-snapshot-missing",
+                                         "path": str(folder)})
+                except (OSError, ValueError) as error:
+                    refusals.append({"step": "switch", "reason": "launcher-snapshot-invalid",
+                                     "detail": f"{type(error).__name__}: {error}"})
+        for app in services.services(context.holders):
+            if services.launcher(home, app) is None:
+                refusals.append({"step": "quiesce", "reason": "service-launcher-missing",
+                                 "app": app})
+        if context.manager_daemons and services.launcher(home, "worktree-manager") is None:
+            refusals.append({"step": "switch", "reason": "manager-launcher-missing",
+                             "detail": "the Manager daemon hand-off runs 'worktree-manager "
+                             "mux-daemon ensure' through the global launcher"})
+        return refusals
+
+    @staticmethod
+    def _snapshot_dir(home: Path, migration_id: str) -> Path:
+        return states.migration_dir(home, migration_id) / "launchers"
+
+    # -- lifecycle verbs ------------------------------------------------------
+
+    def _verb(self, context: Context, app: str, verb: tuple[str, ...]) -> int:
+        path = services.launcher(context.home, app)
+        if path is None:
+            raise RuntimeError(f"{app}: no global launcher for '{' '.join(verb)}'")
+        log = states.migration_dir(context.home, context.migration_id) / "services.log"
+        return self.runner(
+            services.launcher_argv(path, verb), services.scrubbed_environment(),
+            self.service_timeout, log,
+        )
+
+    def _stop(self, context: Context, apps: Sequence[str]) -> list[str]:
+        done = []
+        order = [service.app for service in services.SERVICES]
+        for app in sorted(set(apps), key=order.index, reverse=True):
+            code = self._verb(context, app, services.service(app).stop)
+            if code not in (0, _NOT_RUNNING.get(app)):
+                raise RuntimeError(f"{app} stop exited {code}")
+            done.append(app)
+        return done
+
+    def _start(self, context: Context, apps: Sequence[str]) -> list[str]:
+        done = []
+        order = [service.app for service in services.SERVICES]
+        for app in sorted(set(apps), key=order.index):
+            self.started.append(app)
+            code = self._verb(context, app, services.service(app).start)
+            if code != 0:
+                raise RuntimeError(f"{app} start exited {code}")
+            done.append(app)
+        return done
+
+    def _running(self, context: Context, roots: list[Path]) -> list[str]:
+        found = processes.census(roots, **context.census_options())
+        return list(services.services(found.holders))
+
+    def _incoming_roots(self, context: Context) -> list[Path]:
+        if context.direction == FORWARD:
+            return context.state.new_roots()
+        return context.state.legacy_roots()
+
+    def _notes(self, apps: Sequence[str]) -> list[str]:
+        return [note for app in apps if (note := services.service(app).note)]
+
+    # -- steps ----------------------------------------------------------------
+
+    def stage(self, context: Context) -> dict[str, Any]:
+        if context.direction != FORWARD:
+            return {"status": "not-applicable"}
+        home = context.home
+        deadline = time.monotonic() + self.stage_deadline
+        footprint = self.footprint
+        produced = footprint is None
+        if footprint is None:
+            output = states.migration_dir(home, context.migration_id) / "footprint-source"
+            footprint = self.footprints.produce(home, output.absolute(), deadline)
+            self.footprint = footprint
+        planned, refusals = self._selection(home, footprint)
+        if refusals:
+            raise RuntimeError(f"stage refused: {json.dumps(refusals)}")
+        self.apps = planned
+        names = tuple(app.name for app in planned)
+        self.footprints.install(
+            footprint, states.suite_root(home) / "apps", names, stage=True, deadline=deadline,
+        )
+        return {
+            "status": "staged", "footprint": str(footprint), "produced": produced,
+            "apps": [{"app": app.name, "version": app.version} for app in planned],
+        }
+
+    def quiesce(self, context: Context) -> dict[str, Any]:
+        found = processes.census(context.census_roots(), **context.census_options())
+        running = list(services.services(found.holders))
+        # Recorded before each verb runs, so a failure still restarts what stopped.
+        self.stopped = running
+        stopped = self._stop(context, running)
+        waiting = [
+            services.classify(process) for process in found.holders
+            if services.service_for(process) is None
+        ]
+        return {"stopped": stopped, "waitingFor": waiting, "notes": self._notes(stopped)}
+
+    def switch(self, context: Context) -> dict[str, Any]:
+        home = context.home
+        folder = self._snapshot_dir(home, context.migration_id)
+        if context.direction == FORWARD:
+            commands = sorted({command for app in self.apps for command in app.commands})
+            services.snapshot(home, commands, folder)
+            self.activated = True
+            names = tuple(app.name for app in self.apps)
+            if self.footprint is None:
+                raise RuntimeError("switch requires the staged footprint")
+            self.footprints.install(
+                self.footprint, states.suite_root(home) / "apps", names, stage=False,
+                deadline=time.monotonic() + self.stage_deadline,
+            )
+            result: dict[str, Any] = {"activated": list(names)}
+        else:
+            applied = states.latest_applied(home)
+            if applied is None:
+                raise RuntimeError("no applied migration recorded the legacy launchers")
+            source = self._snapshot_dir(home, str(applied["migrationId"]))
+            record = services.read_snapshot(source)
+            if record is None:
+                raise RuntimeError(f"launcher snapshot is missing: {source}")
+            services.snapshot(home, record["commands"], folder)
+            self.activated = True
+            result = {"launchers": services.restore(home, record, source),
+                      "manager": self._hand_off(context, home / ".worktree-manager")}
+        result["started"] = self._start(context, self.stopped)
+        result["notes"] = self._notes(result["started"])
+        return result
+
+    def _hand_off(self, context: Context, manager: Path) -> dict[str, Any]:
+        """Ensure ``manager``'s daemon through its launcher, then retire the other one.
+
+        Needed when a Manager daemon ran before the migration, or when activating
+        the incoming Manager may have retired the outgoing daemon in its place.
+        """
+        activated = any(app.name == "worktree-manager" for app in self.apps)
+        if not context.manager_daemons and not activated:
+            return {"status": "no-manager-daemon"}
+        code = self._verb(context, "worktree-manager", ("mux-daemon", "ensure"))
+        if code != 0:
+            raise RuntimeError(f"worktree-manager mux-daemon ensure exited {code}")
+        return {"ensured": str(manager), "retired": self.retire(manager)}
+
+    def unswitch(self, context: Context) -> dict[str, Any]:
+        if not self.activated:
+            return {"status": "nothing-switched"}
+        # Activation may itself start services, so stop every incoming one found running.
+        running = set(self.started) | set(self._running(context, self._incoming_roots(context)))
+        return {"stopped": self._stop(context, sorted(running))}
+
+    def keep(self, context: Context) -> dict[str, Any]:
+        """The incoming footprint stays selected after a failed switch: run its services."""
+        return {"started": self._start(context, self.stopped)}
+
+    def resume(self, context: Context) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        home = context.home
+        if self.activated:
+            folder = self._snapshot_dir(home, context.migration_id)
+            record = services.read_snapshot(folder)
+            if record is None:
+                raise RuntimeError(f"launcher snapshot is missing: {folder}")
+            result["launchers"] = services.restore(home, record, folder)
+            outgoing = (
+                home / ".worktree-manager" if context.direction == FORWARD
+                else states.suite_root(home) / "apps" / "worktree-manager"
+            )
+            result["manager"] = self._hand_off(context, outgoing)
+        result["started"] = self._start(context, self.stopped)
+        return result
+
+    def verify(self, context: Context) -> list[dict[str, Any]]:
+        home = context.home
+        problems: list[dict[str, Any]] = []
+        if context.direction == FORWARD:
+            apps_root = states.suite_root(home) / "apps"
+            for app in self.apps:
+                current = apps_root / app.name / "current-version"
+                selected = current.read_text(encoding="utf-8").strip() if current.is_file() else None
+                if selected != app.version:
+                    problems.append({"reason": "app-not-activated", "app": app.name,
+                                     "expected": app.version, "selected": selected})
+                problems += [
+                    {"reason": "launcher-missing", "app": app.name, "command": command}
+                    for command in app.commands if services.launcher(home, command) is None
+                ]
+            return problems
+        applied = states.latest_applied(home)
+        record = None if applied is None else services.read_snapshot(
+            self._snapshot_dir(home, str(applied["migrationId"])),
+        )
+        if record is None:
+            return [{"reason": "launcher-snapshot-missing"}]
+        return [
+            {"reason": "launcher-not-restored", "name": name}
+            for name in services.differences(home, record)
+        ]

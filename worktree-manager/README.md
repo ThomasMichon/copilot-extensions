@@ -234,11 +234,11 @@ application installation or its configuration to the legacy installer/root.
 
 ## Footprint migration
 
-`worktree-manager footprint migrate --plan|--apply|--rollback` moves a user's
+`worktree-manager footprint migrate --plan|--apply|--rollback|--status` moves a user's
 durable state between the legacy per-app roots (`~/.<app>`) and the app
 footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
-0 = planned, applied or rolled back; 2 = refused; 3 = stopped before copying;
-1 = failed.
+0 = planned, applied, rolled back, detached or status read; 2 = refused;
+3 = stopped before copying; 1 = failed.
 
 - `--plan` is read-only. It assesses the next move (apply from the legacy
   selector, rollback otherwise) and reports the state map, the current
@@ -271,10 +271,46 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
 - The SSH carriers `agent-ssh` and `agent-ssh-service` are never stopped,
   copied or switched.
 
-The command refuses rather than skipping any step it cannot perform reliably.
-That currently includes app service stop/restart, staging from a source tree,
-and source-form setup. The refusal names the step. The procedure and its
-remaining gaps are in the
+The steps around the copy run through the Manager's own entry points:
+
+- **Stage** (apply only) installs every legacy-installed application into
+  `apps/` as a staged version. By default it acquires the Manager's configured
+  source and ref (`--source`/`--ref` override them) and prepares the footprint
+  under the migration journal. `--footprint <dir>` stages from an already
+  prepared footprint instead. The plan refuses when the footprint does not
+  publish an installed application (`stage-apps-missing`) or would stage an
+  SSH carrier.
+- **Quiesce** stops each running service through its global launcher's
+  lifecycle verb (`agent-vault stop`, `agent-index stop`,
+  `agent-dispatch _stop-coordinator`), in reverse start order, and never
+  force-kills. Every other holder is an operator step that the drain waits
+  for; the plan and the receipt name each one (`hosted-session`, `picker`,
+  `picker-streamer`, `status-monitor`, `bridge-daemon`, `bridge-carrier`,
+  `dispatch-supervisor`) with what ends it.
+- **Switch** snapshots the global launchers into the journal, activates the
+  staged applications (their setup rewrites the launchers, and Manager
+  activation retires the outgoing Manager daemon), then starts the stopped
+  services through the new launchers. Rollback restores the launchers the
+  applied migration recorded, ensures the legacy Manager daemon through
+  `worktree-manager mux-daemon ensure`, retires the app-footprint one and
+  starts the services. Lifecycle verbs and setup run without the roots the
+  hosting session pinned. Their output goes to the journal's `services.log`.
+- A failure before the switch commits restarts what quiesce stopped through
+  the outgoing launchers. A failed activation first restores the launchers
+  and the outgoing Manager daemon.
+
+Because quiesce and the drain end processes the invoking session depends on,
+run `--apply` and `--rollback` with `--detach`: the plan's checks run in the
+invoking process, then a durable detached runner (the Windows WMI launch,
+`setsid` on POSIX) waits for the invoker to exit and migrates. The runner
+writes `progress.log`, `state.json` and a `receipt.json` under
+`~/.copilot-extensions/footprint-migration/runner/`. The receipt names what
+was stopped and started, the operator steps the drain waited for, and how to
+go back. `--status` reads them (read-only). A second `--detach` refuses while a
+runner is active.
+
+The procedure (plan, detached apply, verify, rollback drill, re-apply, soak,
+then the fleet one machine at a time) and the remaining gaps are in the
 `source-managed-runtime-installs` effort's *Real-machine migration* section.
 
 ## Explicit Sync progress

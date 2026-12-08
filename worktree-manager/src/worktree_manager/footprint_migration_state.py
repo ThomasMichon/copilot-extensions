@@ -72,6 +72,18 @@ _EXCLUDED_NAMES = frozenset({
     "cache", "list-cache", "token-cache", "review-cache", "managed-mux-cache.json",
     "plugin-reconcile-cache.json", "worktree-status-cache.sqlite3",
 })
+# Installer-owned application-root scaffolding: activation regenerates it with
+# its own root's paths, so carrying it across would point one footprint at the
+# other. Only excluded directly under a root; nested names are ordinary state.
+_ROOT_SCAFFOLDING = frozenset({
+    "snapshots", "payload-dir", "payload-origin", "stamped-version", "running-version.json",
+    "resolve-runtime.ps1", "resolve-runtime.sh", "versioned_runtime.py",
+    "versioned_runtime_leases.py", "versioned_runtime_construction.py",
+    "versioned_runtime_source.py", "versioned_runtime_publication.py",
+    "installation-context.ps1", "installation-context.sh", "guest-environment.ps1",
+    "guest-environment.sh", "json-query.awk", "serve-service.ps1", "supervise-service.ps1",
+    "supervise-service.sh", "service.ps1", "service.sh", "start-agent-bridge.ps1",
+})
 _EXCLUDED_SUFFIXES = (
     ".log", ".lock", ".pid", ".token", ".tmp", ".bak", "-wal", "-shm", "-journal",
     "-locks", "-routing", "-leases", ".migrating",
@@ -356,7 +368,9 @@ def walk(
             continue
         for entry in entries:
             rel = (*prefix, entry.name)
-            if excluded(entry.name) or not accept(rel):
+            if excluded(entry.name) or not accept(rel) or (
+                not prefix and entry.name.casefold() in _ROOT_SCAFFOLDING
+            ):
                 continue
             path = Path(entry.path)
             if indirect(path):
