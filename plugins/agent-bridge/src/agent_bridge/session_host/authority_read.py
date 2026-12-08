@@ -5,15 +5,21 @@ the readiness poll after a launch, the host-owned stop and the read-only
 probe -- classifies it through :data:`LOAD_SNIPPET`, so they cannot disagree
 about what "absent" means:
 
-* **absent** only when opening the entry itself reports that no such file
-  exists;
+* **absent** only when the entry provably does not exist: the parent
+  directory is opened first and the entry is then opened relative to that
+  directory, so only the entry's own lookup can report it missing. A parent
+  that does not resolve is absent only when its first unresolved component is
+  itself a missing entry of an existing directory (a fresh or rebuilt home
+  that never held the directory);
 * **unreadable** when the entry is a symlink (even a dangling one: the entry
-  is never followed), a FIFO, a device or any other non-regular file, or when
-  it cannot be opened or read. The open never blocks, so a FIFO cannot stall
+  is never followed), a FIFO, a device or any other non-regular file, when it
+  cannot be opened or read, or when the parent cannot be opened for any other
+  reason -- a dangling symlink on the way to it, a component that is not a
+  directory, a permission error. The open never blocks, so a FIFO cannot stall
   the reader;
 * **malformed** when it is larger than :data:`MAX_AUTHORITY_BYTES`, not UTF-8,
-  not JSON (including nesting deep enough to exhaust the parser) or not a JSON
-  object;
+  not strict JSON (a repeated object name, a non-finite number, nesting deep
+  enough to exhaust the parser) or not a JSON object;
 * **present** otherwise.
 
 Bridge-side, :func:`parse_authority_read` accepts exactly one reply shape;
@@ -30,6 +36,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .ssh_destination import checked_remote_path
+from .strict_json import StrictJsonError, strict_loads
 
 READ_MARKER = "__AGENT_BRIDGE_SESSION_HOST_AUTHORITY__"
 
@@ -39,18 +46,79 @@ MAX_AUTHORITY_BYTES = 65536
 AuthorityStatus = Literal["absent", "present", "unreadable", "malformed"]
 
 #: Far-side Python defining ``load(name) -> (record, problem, text)``. The
-#: embedding script must import ``json``, ``os`` and ``stat``. ``record`` is
-#: the parsed object (``None`` on any problem), ``problem`` one of ``""``,
+#: embedding script must import ``json``, ``os`` and ``stat``; ``name`` is a
+#: :func:`~.ssh_destination.checked_remote_path`. ``record`` is the parsed
+#: object (``None`` on any problem), ``problem`` one of ``""``,
 #: ``"authority absent"``, ``"authority unreadable"`` or
 #: ``"authority malformed"``, and ``text`` the file's decoded text when present.
+#: ``strict_json(text)`` is the far-side twin of
+#: :func:`~.strict_json.strict_loads`: any record the far side acts on rejects
+#: a repeated name and a non-finite number exactly as the bridge does.
 LOAD_SNIPPET = f"""
+def _strict_pairs(pairs):
+    value = {{}}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON object name")
+        value[key] = item
+    return value
+
+
+def _strict_constant(_value):
+    raise ValueError("non-finite JSON number")
+
+
+def _strict_float(text):
+    number = float(text)
+    if number - number != 0:
+        raise ValueError("non-finite JSON number")
+    return number
+
+
+def strict_json(text):
+    return json.loads(
+        text, object_pairs_hook=_strict_pairs,
+        parse_constant=_strict_constant, parse_float=_strict_float)
+
+
+def _never_existed(path):
+    prefix = ""
+    for part in path.split("/")[1:]:
+        prefix += "/" + part
+        try:
+            os.stat(prefix)
+        except FileNotFoundError:
+            try:
+                os.lstat(prefix)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            return False
+        except OSError:
+            return False
+    return False
+
+
 def load(name):
+    parent, _sep, leaf = name.rpartition("/")
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        parent_fd = os.open(parent or "/", os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        if _never_existed(parent):
+            return None, "authority absent", ""
+        return None, "authority unreadable", ""
+    except OSError:
+        return None, "authority unreadable", ""
+    try:
+        fd = os.open(
+            leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
     except FileNotFoundError:
         return None, "authority absent", ""
     except OSError:
         return None, "authority unreadable", ""
+    finally:
+        os.close(parent_fd)
     try:
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
@@ -62,7 +130,7 @@ def load(name):
         return None, "authority malformed", ""
     try:
         text = raw.decode("utf-8")
-        record = json.loads(text)
+        record = strict_json(text)
     except (ValueError, RecursionError):
         return None, "authority malformed", ""
     if not isinstance(record, dict):
@@ -131,8 +199,8 @@ def _json_object(text: object) -> dict[str, Any] | None:
     if not isinstance(text, str):
         return None
     try:
-        value = json.loads(text)
-    except (ValueError, RecursionError):
+        value = strict_loads(text)
+    except StrictJsonError:
         return None
     return value if isinstance(value, dict) else None
 

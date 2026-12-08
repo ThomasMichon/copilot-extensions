@@ -20,6 +20,7 @@ import json
 import os
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -487,13 +488,67 @@ def test_authority_contents_gate_the_stop(
 
 
 @linux_only
-@pytest.mark.parametrize("content", ["[]", _DEEP], ids=["not-an-object", "deeply-nested"])
+@pytest.mark.parametrize("content", [
+    "[]", _DEEP, '{"session_id": "s2", "session_id": "s1"}', '{"session_id": "s1", "port": NaN}',
+], ids=["not-an-object", "deeply-nested", "repeated-name", "non-finite"])
 def test_a_malformed_authority_is_pending(host_factory: Any, content: str) -> None:
     launch = host_factory()
     launch.state.write_text(content, encoding="utf-8")
 
     assert launch.stop() == StopVerdict(False, "authority malformed", "kept")
     assert launch.noted() == []
+
+
+@linux_only
+@pytest.mark.parametrize("retire", [False, True])
+def test_an_unreachable_authority_directory_is_never_absent(
+    host_factory: Any, tmp_path: Path, retire: bool,
+) -> None:
+    # A dangling link on the way to the authority is not a missing file: the
+    # stop stays pending and never retires or confirms the launch gone.
+    launch = host_factory()
+    launch.kill()
+    hosts = tmp_path / "hosts"
+    hosts.symlink_to(tmp_path / "unmounted")
+
+    verdict = launch.stop(path=str(hosts / "host-s1.json"), retire=retire)
+
+    assert verdict == StopVerdict(False, "authority unreadable", "kept")
+    assert launch.noted() == []
+
+
+@linux_only
+@pytest.mark.parametrize(("layout", "expected"), [
+    ("missing-entry", "absent"),
+    ("missing-directory", "absent"),
+    ("dangling-directory", "failed"),
+])
+def test_retirement_reads_a_vanished_authority_through_the_shared_reader(
+    tmp_path: Path, layout: str, expected: str,
+) -> None:
+    # The record was read, then the rename found nothing: only the shared
+    # reader may call that absent, so a parent that stopped resolving fails.
+    from agent_bridge.session_host import remote_stop
+    from agent_bridge.session_host.authority_read import LOAD_SNIPPET
+
+    hosts = tmp_path / "hosts"
+    if layout == "missing-entry":
+        hosts.mkdir()
+    elif layout == "dangling-directory":
+        hosts.symlink_to(tmp_path / "unmounted")
+    tree = ast.parse(remote_stop._SCRIPT)
+    source = next(
+        ast.get_source_segment(remote_stop._SCRIPT, node)
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "retire_authority"
+    )
+    namespace: dict[str, Any] = {
+        "os": os, "stat": stat, "json": json,
+        "path": str(hosts / "host-s1.json"), "names_launch": lambda _record: True,
+    }
+    exec(LOAD_SNIPPET + (source or ""), namespace)
+
+    assert namespace["retire_authority"]() == expected
 
 
 @linux_only
@@ -1055,6 +1110,13 @@ def _output(state: str = "gone", reason: str = "host exited", authority: str = "
      StopVerdict(False, "stop output malformed")),
     (0, STOP_MARKER + json.dumps({"state": ["gone"], "reason": "host exited", "authority": "kept"}),
      StopVerdict(False, "stop output malformed")),
+    # A repeated name is never resolved to whichever value came last.
+    (0, STOP_MARKER + '{"state": "pending", "reason": "host exited", "authority": "kept", '
+     '"state": "gone"}', StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept", '
+     '"extra": {"a": 1, "a": 2}}', StopVerdict(False, "stop output malformed")),
+    (0, STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept", '
+     '"n": NaN}', StopVerdict(False, "stop output malformed")),
 ])
 def test_only_a_well_formed_gone_verdict_confirms(
     returncode: int | None, output: str | None, expected: StopVerdict,

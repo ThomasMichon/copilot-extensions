@@ -1012,6 +1012,9 @@ async def test_codespace_spawner_fails_fast_on_bundle_preflight(monkeypatch: pyt
     json.dumps({**_HOST_SUPPORT, "modes": []}),
     json.dumps({**_HOST_SUPPORT, "transports": "tcp-frame"}),
     pytest.param("[" * 32000 + "]" * 32000, id="deeply-nested"),
+    # Strict JSON: the repeated name is refused, not read as its last value.
+    pytest.param('{"contract": "unrelated", ' + json.dumps(_HOST_SUPPORT)[1:], id="repeated-name"),
+    pytest.param(json.dumps(_HOST_SUPPORT)[:-1] + ', "extra": Infinity}', id="non-finite"),
 ])
 async def test_remote_support_refusal_precedes_provision_and_launch(monkeypatch: pytest.MonkeyPatch, support: Any) -> None:
     _patch_common(monkeypatch)

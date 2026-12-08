@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import re
 import secrets
@@ -47,6 +46,7 @@ from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
 from .remote_stop import parse_stop_verdict, remote_stop_command
 from .ssh_destination import checked_remote_path, remote_child_path
+from .strict_json import StrictJsonError, strict_loads
 
 if TYPE_CHECKING:
     from .host_index import HostRecord
@@ -440,8 +440,8 @@ class CodeSpaceSpawner:
                 f"(rc={preflight_rc}): {preflight_err or preflight_out}"
             )
         try:
-            support = json.loads(preflight_out)
-        except (ValueError, TypeError, RecursionError):
+            support = strict_loads(preflight_out)
+        except (StrictJsonError, TypeError):
             support = None
         if not (
             isinstance(support, dict)
@@ -722,8 +722,10 @@ class CodeSpaceSpawner:
 
         state_remote = await self._authority_path(session_id)
         # The shared reader classifies a symlink (even a dangling one), FIFO
-        # or other non-regular entry as unreadable, never absent; only a
-        # well-formed absent reply lets recovery give up the session.
+        # or other non-regular entry, a parent directory it cannot reach and
+        # a record with repeated names as unreadable or malformed, never
+        # absent; only a well-formed absent reply lets recovery give up the
+        # session.
         read = await self._read_authority(state_remote)
         if read.status == "absent":
             log.info(

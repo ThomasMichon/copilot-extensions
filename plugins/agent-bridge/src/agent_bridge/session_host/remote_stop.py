@@ -59,6 +59,7 @@ from dataclasses import dataclass
 
 from .authority_read import LOAD_SNIPPET, final_verdict
 from .ssh_destination import checked_remote_path
+from .strict_json import StrictJsonError, strict_loads
 
 STOP_MARKER = "__AGENT_BRIDGE_SESSION_HOST_STOP__"
 
@@ -523,7 +524,9 @@ def retire_authority():
     try:
         os.rename(path, tomb)
     except FileNotFoundError:
-        return "absent"
+        # A rename cannot tell a missing file from a parent that no longer
+        # resolves; only the shared reader may call the authority absent.
+        return "absent" if load(path)[1] == "authority absent" else "failed"
     except OSError:
         return "failed"
     captured, _problem, _text = load(tomb)
@@ -653,7 +656,9 @@ def parse_stop_verdict(
     """Classify a stop command's result; anything unexpected is pending.
 
     The verdict is read only from the reply's one standalone final line
-    (see :func:`~.authority_read.final_verdict`). ``retire`` is whether the
+    (see :func:`~.authority_read.final_verdict`) and decoded as strict JSON
+    (:func:`~.strict_json.strict_loads`), so a repeated name is malformed,
+    never whichever value came last. ``retire`` is whether the
     request asked for authority retirement; its ``(state, authority, reason)``
     triple must be one that request can produce (:data:`STOP_TRIPLES`). Only
     a positive exit reason confirms a launch gone, a request that kept the
@@ -666,8 +671,8 @@ def parse_stop_verdict(
         return StopVerdict(False, "stop output missing")
     body = final_verdict(output, STOP_MARKER)
     try:
-        data = json.loads(body) if body is not None else None
-    except (ValueError, RecursionError):
+        data = strict_loads(body) if body is not None else None
+    except StrictJsonError:
         data = None
     if not isinstance(data, dict):
         return StopVerdict(False, "stop output malformed")

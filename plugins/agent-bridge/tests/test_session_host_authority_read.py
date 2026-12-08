@@ -3,8 +3,11 @@
 Startup recovery, the readiness poll, the host-owned stop and the read-only
 probe classify the authority file the same way: only a well-formed absent
 reply is absent. A symlink (even a dangling one), a FIFO or any other
-non-regular entry is unreadable, so recovery keeps ownership instead of
-reading it as a completed stop. The far side runs for real where it can.
+non-regular entry is unreadable, and so is a parent directory that cannot be
+reached -- a dangling link on the way is not a missing file -- so recovery
+keeps ownership instead of reading it as a completed stop. A repeated name or
+a non-finite number makes a record or reply unusable. The far side runs for
+real where it can.
 """
 
 from __future__ import annotations
@@ -75,6 +78,14 @@ def _reply(status: object, record: object = None, **extra: object) -> str:
     (0, _reply("present", "{bad"), _MALFORMED),
     (0, _reply("present", "[" * 100_000), _MALFORMED),
     (0, _reply("present", json.dumps({"a": "x" * MAX_AUTHORITY_BYTES})), _MALFORMED),
+    # Strict JSON: a repeated name or a non-finite number is never resolved.
+    (0, _reply("present", '{"pid": 7, "pid": 8}'), _MALFORMED),
+    (0, _reply("present", '{"a": {"b": 1, "b": 2}}'), _MALFORMED),
+    (0, _reply("present", '{"pid": NaN}'), _MALFORMED),
+    (0, _reply("present", '{"pid": 1e999}'), _MALFORMED),
+    (0, READ_MARKER + '{"authority": "present", "authority": "absent", "record": null}',
+     _UNREADABLE),
+    (0, READ_MARKER + '{"authority": "absent", "record": null, "record": null}', _UNREADABLE),
 ])
 def test_only_one_exact_reply_is_absent_or_present(
     returncode: object, output: str, expected: AuthorityRead,
@@ -116,7 +127,37 @@ def _entry(root: Path, kind: str) -> Path:
         path.write_text("[1]")
     elif kind == "binary":
         path.write_bytes(b"\xff\xfe{}")
+    elif kind == "duplicate":
+        path.write_text('{"session_id": "s2", "nonce": "x", "session_id": "s1"}')
+    elif kind == "nonfinite":
+        path.write_text('{"session_id": "s1", "port": Infinity}')
     return path
+
+
+def _under_parent(root: Path, kind: str) -> Path:
+    """An authority path whose parent directory has shape ``kind``."""
+    record = json.dumps({"session_id": "s1", "nonce": NONCE})
+    hosts = root / "hosts"
+    if kind == "missing":
+        # A fresh or rebuilt home where no launch ever made the directory.
+        return hosts / "host-s1.json"
+    if kind == "missing-ancestor":
+        return root / "state" / "hosts" / "host-s1.json"
+    if kind == "dangling":
+        hosts.symlink_to(root / "unmounted")
+    elif kind == "dangling-ancestor":
+        (root / "state").symlink_to(root / "unmounted")
+        return root / "state" / "hosts" / "host-s1.json"
+    elif kind == "loop":
+        hosts.symlink_to(hosts)
+    elif kind == "file":
+        hosts.write_text(record)
+    elif kind == "linked":
+        # A link that resolves is followed, as the launch's own mkdir followed it.
+        (root / "real").mkdir()
+        (root / "real" / "host-s1.json").write_text(record)
+        hosts.symlink_to(root / "real")
+    return hosts / "host-s1.json"
 
 
 @linux_only
@@ -132,6 +173,8 @@ def _entry(root: Path, kind: str) -> Path:
     ("deep", "malformed"),
     ("list", "malformed"),
     ("binary", "malformed"),
+    ("duplicate", "malformed"),
+    ("nonfinite", "malformed"),
 ])
 async def test_the_far_side_reader_never_follows_or_blocks(
     tmp_path: Path, kind: str, status: str,
@@ -140,6 +183,25 @@ async def test_the_far_side_reader_never_follows_or_blocks(
 
     assert read.status == status
     assert (read.record is not None) is (status == "present")
+
+
+@linux_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "status"), [
+    ("missing", "absent"),
+    ("missing-ancestor", "absent"),
+    ("dangling", "unreadable"),
+    ("dangling-ancestor", "unreadable"),
+    ("loop", "unreadable"),
+    ("file", "unreadable"),
+    ("linked", "present"),
+])
+async def test_only_the_entrys_own_lookup_can_report_it_absent(
+    tmp_path: Path, kind: str, status: str,
+) -> None:
+    read = await asyncio.wait_for(_read(_under_parent(tmp_path, kind)), timeout=60)
+
+    assert read.status == status
 
 
 @linux_only
@@ -161,8 +223,33 @@ async def test_recovery_keeps_ownership_unless_the_authority_is_absent(
 
 @linux_only
 @pytest.mark.asyncio
-async def test_recovery_gives_up_only_on_an_absent_authority(tmp_path: Path) -> None:
-    (tmp_path / "hosts").mkdir()
+@pytest.mark.parametrize("kind", ["dangling", "dangling-ancestor", "loop", "file"])
+async def test_recovery_keeps_ownership_when_the_parent_is_unreachable(
+    tmp_path: Path, kind: str,
+) -> None:
+    # The spawner's authority lives under ``<remote_dir>/hosts``.
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    if kind == "dangling-ancestor":
+        remote_dir.rmdir()
+        remote_dir.symlink_to(tmp_path / "unmounted")
+    else:
+        _under_parent(remote_dir, kind)
+    transport = _LocalFarSide()
+
+    with pytest.raises(ConnectionError, match="authority unreadable"):
+        await asyncio.wait_for(_spawner(transport, remote_dir).recover_record("s1"), timeout=60)
+
+    assert transport.reads == 1
+    assert transport.retire_requests == []
+
+
+@linux_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hosts", [True, False], ids=["empty-directory", "never-made"])
+async def test_recovery_gives_up_only_on_an_absent_authority(tmp_path: Path, hosts: bool) -> None:
+    if hosts:
+        (tmp_path / "hosts").mkdir()
     transport = _LocalFarSide()
 
     assert await _spawner(transport, tmp_path).recover_record("s1") is None
@@ -292,6 +379,8 @@ async def test_each_cleanup_phase_accepts_only_its_own_verdicts(
     ("dangling", "unreadable"),
     ("fifo", "unreadable"),
     ("deep", "malformed"),
+    ("duplicate", "malformed"),
+    ("dangling-parent", "unreadable"),
 ])
 async def test_the_probe_shares_the_reader(tmp_path: Path, kind: str, status: str) -> None:
     class Local:
@@ -299,7 +388,10 @@ async def test_the_probe_shares_the_reader(tmp_path: Path, kind: str, status: st
             rc, out, err = await _LocalFarSide().run(command, raw_stdout=True)
             return rc, out, err
 
-    path = _entry(tmp_path, kind)
+    if kind == "dangling-parent":
+        path = _under_parent(tmp_path, "dangling")
+    else:
+        path = _entry(tmp_path, kind)
     probe = await asyncio.wait_for(probe_host(Local(), str(path), []), timeout=60)
 
     assert probe.authority == status

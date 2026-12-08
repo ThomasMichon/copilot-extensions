@@ -311,6 +311,19 @@ async def test_non_text_probe_output_is_inconclusive(output: Any) -> None:
         parse_probe_output(output)
 
 
+@pytest.mark.parametrize("output", [
+    # A repeated name would otherwise read as its last value: present -> absent.
+    _raw_probe(authority="present", record={"pid": 7})[:-1]
+    + ', "authority": "absent", "record": null}',
+    _raw_probe(procs={"100": {"status": "live", "ticks": "1"}}).replace(
+        '"status": "live"', '"status": "live", "status": "absent"'),
+    _raw_probe()[:-1] + ', "extra": NaN}',
+])
+def test_a_probe_reply_must_be_strict_json(output: str) -> None:
+    with pytest.raises(ConnectionError, match="unreadable"):
+        parse_probe_output(output)
+
+
 def test_parse_authority_accepts_a_record_naming_only_pid() -> None:
     record = {key: value for key, value in _authority().items() if key != "host_pid"}
 

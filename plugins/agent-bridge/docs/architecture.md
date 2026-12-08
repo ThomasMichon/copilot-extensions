@@ -1751,10 +1751,21 @@ are still inspected and stopped as described above.
 - **One no-follow authority reader.** The stop, startup recovery, the
   readiness poll and the read-only probe share one reader
   (`authority_read.py`): it opens the authority file without following links
-  or blocking and requires a regular file. Only a missing entry is absent; a
+  or blocking and requires a regular file. It opens the directory first and
+  then the entry relative to it, so only a missing entry is absent; a
   symlinked, dangling, FIFO or directory authority is unreadable, so recovery
-  keeps the reservation instead of treating it as a completed stop. An
-  authority too deeply nested to parse is unusable, never a crash.
+  keeps the reservation instead of treating it as a completed stop. A
+  directory that fails to open is absent only when no component of its path
+  exists, even as a link (a state directory never created); a dangling link,
+  loop or non-directory on the way is unreadable. The directory itself is
+  resolved the way the launch's `mkdir -p` created it, so a linked home
+  still reads. An authority too deeply nested to parse is unusable, never a
+  crash.
+- **Strict far-side JSON.** The authority record and its read reply, the stop
+  verdict, the probe reply and the bundle's `--support-json` all decode
+  through one strict loader (`strict_json.py`): a repeated object name at any
+  depth or a non-finite number is unusable, never read as its last or
+  nearest value. The far side's own reader applies the same rules.
 - **Phase-exact stop verdicts.** Each stop reply must be one of the
   `(state, authority, reason)` triples allowed for its request: the first
   request of a failed launch accepts only `kept`, and the retiring request

@@ -31,6 +31,7 @@ from .deferred_cleanup import DeferredCleanup
 from .ssh_destination import SshDestinationError, safe_token
 from .ssh_destination import checked_remote_path as checked_remote_path
 from .ssh_destination import remote_failure as remote_failure
+from .strict_json import StrictJsonError, strict_loads
 
 PROBE_MARKER = "__AGENT_BRIDGE_SSH_HOST_PROBE__"
 
@@ -227,9 +228,10 @@ def parse_probe_output(output: object) -> AuthorityProbe:
     The probe's verdicts decide whether a Host is dead, so output that does
     not have exactly the probe's shape -- a missing field, a value of the
     wrong JSON type, a non-decimal PID key, an unknown status, a non-numeric
-    start time -- is never coerced into a reading: it is inconclusive, like
-    an unreachable machine. Every value is type-checked before it is compared
-    or looked up, so no shape can escape as another exception type.
+    start time, a repeated object name or a non-finite number -- is never
+    coerced into a reading: it is inconclusive, like an unreachable machine.
+    Every value is type-checked before it is compared or looked up, so no
+    shape can escape as another exception type.
 
     ``output`` is parsed as received: JSON already tolerates surrounding
     whitespace, so nothing is stripped first. Errors name the failed field,
@@ -238,8 +240,8 @@ def parse_probe_output(output: object) -> AuthorityProbe:
     data: object = None
     if isinstance(output, str):
         try:
-            data = json.loads(output)
-        except (ValueError, RecursionError):
+            data = strict_loads(output)
+        except StrictJsonError:
             data = None
     if data is None:
         raise ConnectionError("far-side Session Host probe output is unreadable")
