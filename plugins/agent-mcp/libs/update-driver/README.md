@@ -244,6 +244,9 @@ creation, not an implicit permission migration or a read-only status side effect
 The adapter-only `current_authority` and `change_authority` APIs select either
 the standalone suite updater or a named project controller. With no explicit
 selection, the existing project-controller and standalone routing is unchanged.
+Read-only inspection uses one snapshot while a first writer publishes a new
+queue. An empty version-zero database remains unconfigured without schema writes;
+guarded, foreign or nonempty state still requires normal validation.
 An explicit selection is per marketplace cell; receipt paths for different
 plugins in the same cell share it. The legacy installation has a separate
 per-user selection. The installation owner still validates its own receipts.

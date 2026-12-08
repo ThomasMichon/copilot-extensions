@@ -314,7 +314,7 @@ def _assert_database_identity(path: Path, expected: os.stat_result) -> None:
 @contextmanager
 def _database(
     root: Path, *, create: bool = False, writable: bool = False,
-    expected_identity: os.stat_result | None = None,
+    expected_identity: os.stat_result | None = None, allow_pristine: bool = False,
 ) -> Iterator[sqlite3.Connection]:
     db = None
     try:
@@ -354,7 +354,16 @@ def _database(
             _validate_db(db)
             db.commit()
         else:
-            _validate_db(db)
+            if allow_pristine:
+                # Observe first-writer initialization in one read-only snapshot.
+                db.execute("BEGIN")
+            pristine = (
+                allow_pristine
+                and db.execute("PRAGMA user_version").fetchone()[0] == 0
+                and not db.execute("SELECT name FROM sqlite_master").fetchall()
+            )
+            if not pristine:
+                _validate_db(db)
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)
         yield db
