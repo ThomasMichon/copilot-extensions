@@ -4,8 +4,9 @@ Parent: [Worktree Manager](../README.md).
 
 The `automatic_updates_*` modules are a default-off implementation library.
 The existing update receiver uses their admission and telemetry boundary for
-explicit automatic intent. The setup flow and existing schedulers do not enroll
-the worker or emit that new intent yet. The public `worktree-manager automatic-updates`
+explicit automatic intent. The existing fleet sweep negotiates that receiver
+before emitting its automatic origin; setup and schedulers do not enroll the
+worker. The public `worktree-manager automatic-updates`
 command exposes only read-only capability and ownership observations.
 Enrollment/startup command wiring and native lifetime qualification remain
 separate integration work.
@@ -127,8 +128,10 @@ installation identity is reported as unknown rather than attributed to the
 default installation; this does not change update execution or its override.
 
 Existing consumers must continue their supported baseline until they negotiate
-the selected executing generation's receiver capability. That consumer
-migration, its rollback controls and native execution remain integration work.
+the selected executing generation's receiver capability. The
+[fleet compatibility caller](../../plugins/agent-machines/docs/architecture.md#compatible-manager-update-executor)
+does so within its existing command budget; other consumer migration, actual
+updates and native installed acceptance remain separate work.
 Receiver discovery does not establish enrollment support.
 Package version equality is not capability evidence.
 

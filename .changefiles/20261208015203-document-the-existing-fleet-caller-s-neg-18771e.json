@@ -1,0 +1,9 @@
+{
+  "comment": "Document the existing fleet caller's negotiated automatic-update receiver integration.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
