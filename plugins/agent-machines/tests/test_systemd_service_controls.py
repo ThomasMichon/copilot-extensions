@@ -10,7 +10,7 @@ from typing import cast
 import pytest
 
 from agent_machines import fleet_update_tasks, self_update_tasks
-from agent_machines.legacy_fleet_definitions import historical_manager_parts
+from agent_machines.legacy_fleet_definitions import historical_manager_commands
 from agent_machines.scheduler_retirement import owned_linux_service_bodies
 from agent_machines.systemd_referenced_reader import FrozenValue, FrozenVariant
 from agent_machines.systemd_service_controls import (
@@ -130,8 +130,8 @@ def test_current_and_every_historical_command_helper(
         candidates = [current]
         if kind == "fleet":
             candidates.extend(
-                tuple(historical_manager_parts(tasks, home=cast(Path, HOME), marked=marked))
-                for marked in (False, True)
+                tuple(command)
+                for _, command in historical_manager_commands(tasks, home=cast(Path, HOME))
             )
         for body in owned_linux_service_bodies(
             kind, tasks, tier, home=cast(Path, HOME), machine=machine,

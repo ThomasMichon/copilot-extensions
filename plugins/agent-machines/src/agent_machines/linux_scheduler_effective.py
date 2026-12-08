@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .legacy_fleet_definitions import historical_manager_parts
+from .legacy_fleet_definitions import historical_manager_commands
 from .scheduler_retirement import RetirementRefused, definition_machine
 from .systemd_cgroup_definition import CGROUP_PROPERTIES, cgroup_properties_match
 from .systemd_execution_context import EXECUTION_CONTEXT_PROPERTIES, execution_context_properties_match
@@ -26,12 +26,11 @@ def _execution(
     candidates = [parts]
     if kind == "fleet":
         candidates.extend(
-            tuple(historical_manager_parts(tasks, home=home, marked=marked))
-            for marked in (False, True)
+            tuple(command) for _, command in historical_manager_commands(tasks, home=home)
         )
     commands = [line for line in body.splitlines() if line.startswith("ExecStart=")]
     selected = [
-        candidate for candidate in candidates
+        candidate for candidate in set(candidates)
         if commands == ["ExecStart=" + " ".join(tasks._systemd_quote(part) for part in candidate)]
     ]
     directories = [line.removeprefix("WorkingDirectory=") for line in body.splitlines()

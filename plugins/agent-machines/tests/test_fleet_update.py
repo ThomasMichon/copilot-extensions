@@ -2,8 +2,7 @@
 ``test_self_update.py``'s scheduling-engine coverage (manifest validation,
 resource selection, locking, register/reconcile/status, CLI, and the Linux
 systemd --user path), scoped to fleet-update's single ``sweep`` tier and its
-much simpler business logic (one subprocess call to ``worktree-manager
-update`` instead of self-update's dtssh/repo-sweep steps).
+compatible Manager dispatch instead of self-update's dtssh/repo-sweep steps.
 """
 
 from __future__ import annotations
@@ -13,8 +12,8 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Callable, NoReturn
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, NoReturn, cast
 
 import pytest
 
@@ -500,21 +499,21 @@ def test_register_scheduled_task_daily_has_no_repetition_parameters() -> None:
 
 
 @pytest.mark.parametrize("platform", ["win32", "linux"])
-def test_task_action_arguments_uses_worktree_manager_binstub(
+def test_task_action_arguments_preserves_windows_and_routes_linux_through_fleet(
     monkeypatch: pytest.MonkeyPatch, platform: str,
 ) -> None:
     monkeypatch.setattr(sys, "platform", platform)
-    home = Path(r"C:\Users\operator" if platform == "win32" else "/home/operator")
+    home = Path(r"C:\Users\operator") if platform == "win32" else cast(Path, PurePosixPath("/home/operator"))
     args = fleet_update_tasks.task_action_arguments("sweep", home=home)
     if platform == "win32":
         assert args.startswith("--headless cmd.exe /c ")
         assert r"C:\Users\operator\.local\bin\worktree-manager.cmd" in args
+        assert args.endswith(" update --auto")
+        assert "agent-machines" not in args
     else:
-        assert args.startswith("--headless ")
-        assert fleet_update_tasks._linux_exec_start("sweep", home=home).endswith(" update --auto")
-    assert args.endswith(" update --auto")
+        assert args == "--headless /home/operator/.local/bin/agent-machines fleet-update run --tier sweep"
+        assert fleet_update_tasks._linux_exec_start("sweep", home=home).endswith(" run --tier sweep")
     assert "self-update" not in args
-    assert "agent-machines" not in args
 
 
 @pytest.mark.parametrize("home", [r"C:\Users\operator", r"C:\Users\operator name"])
@@ -738,13 +737,14 @@ def test_render_linux_service_unit_includes_workdir(tmp_path: Path) -> None:
     unit = fleet_update_tasks.render_linux_service_unit("sweep", home=tmp_path)
     assert "Type=oneshot" in unit
     assert str(tmp_path / ".agent-machines") in unit
-    assert "worktree-manager" in unit
+    assert "fleet-update run --tier sweep" in unit
+    assert f"ExecStart={tmp_path}/.local/bin/worktree-manager" not in unit
 
 
 def test_render_linux_service_unit_sets_path_environment_for_local_bin(tmp_path: Path) -> None:
     """Regression: see the identical test/comment in test_self_update.py --
     the same systemd --user minimal-PATH gap affects this sibling sweep too
-    (its `worktree-manager` binstub, and anything it shells out to, also
+    (its `agent-machines` binstub, and anything it shells out to, also
     lives only in `~/.local/bin`)."""
     if sys.platform == "win32":
         pytest.skip("Linux systemd unit rendering assumes a POSIX host")
