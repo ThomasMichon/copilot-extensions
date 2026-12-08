@@ -38,7 +38,8 @@ from .authority import (
     effective_authority,
     sort_decisions,
 )
-from .discover import USER_SCOPE_NAME, current_platform, user_package_root
+from .discover import current_platform
+from .maintenance_sources import is_user_source
 from .manifest import RequirementPackage, resolve_for_machine
 from .surfaces import apply_surfaces, collect_contributions
 from .surfaces._common import SurfaceResult, merge_enforce
@@ -682,10 +683,7 @@ def restore(
                     home=home_path, plat=plat, dry_run=dry_run,
                     project=next((
                         name for name in sorted(ctx.repo_paths)
-                        if name and not (
-                            name == USER_SCOPE_NAME
-                            and ctx.repo_paths[name] == user_package_root(home_path).resolve()
-                        )
+                        if name and not is_user_source(name, ctx.repo_paths[name], home_path)
                     ), None),
                 )
             )

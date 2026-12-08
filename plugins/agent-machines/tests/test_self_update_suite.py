@@ -21,6 +21,7 @@ from agent_machines import reconcile, resources
 from agent_machines.manifest import RequirementPackage
 from agent_machines.discover import USER_SCOPE_NAME, user_package_root
 from agent_machines.self_update_types import CommandResult, StepResult
+from agent_machines.self_update import sweep_repo_paths as real_sweep_repo_paths
 
 
 @pytest.fixture(autouse=True)
@@ -481,3 +482,36 @@ def test_real_repository_named_user_is_not_synthetic(
         discovered_repos=[SimpleNamespace(name=USER_SCOPE_NAME, path=anchor)],
     ).ok
     assert calls[0][:3] == ["agent-worktrees", "-p", USER_SCOPE_NAME]
+
+
+@pytest.mark.parametrize("with_repository", [False, True])
+def test_synthetic_source_is_removed_before_actual_synchronization_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_repository: bool,
+) -> None:
+    user = user_package_root(tmp_path)
+    user.mkdir(parents=True)
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    synchronized: list[Path] = []
+    monkeypatch.setattr(self_update, "sweep_repo_paths", real_sweep_repo_paths)
+
+    def synchronize(path: Path, **kwargs: Any) -> StepResult:
+        assert path != user, "the user configuration directory is not a Git repository"
+        synchronized.append(path)
+        return StepResult("git-pull", "ok", path=str(path))
+
+    monkeypatch.setattr(self_update, "fast_forward_repo", synchronize)
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(argv, 0)
+
+    selected = [SimpleNamespace(name=USER_SCOPE_NAME, path=user)]
+    if with_repository:
+        selected.append(SimpleNamespace(name="example", path=repository))
+    result = self_update.run_tier(
+        "sweep", opted_in=True, home=tmp_path, runner=runner, discovered_repos=selected,
+    )
+    assert result.ok and synchronized == ([repository] if with_repository else [])
+    assert calls[-1][:2] == ["agent-machines", "restore"]

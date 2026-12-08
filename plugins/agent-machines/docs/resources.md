@@ -572,7 +572,9 @@ neutral scheduled-task working directory. Maintenance restore supplies a
 resolved repository project to its runtime checks when available. The synthetic
 home-scoped user source is not an update project; a real repository with the
 same name remains valid. A user-only selection preserves independent restore
-without inventing a repository target.
+without inventing a repository target. The same source classification excludes
+the user configuration directory before Git synchronization, not merely before
+update dispatch.
 
 An unaddressed legacy Manager policy does not inhibit a cell-scoped suite
 update. An explicit Manager-root binding still applies, matching the Engine's

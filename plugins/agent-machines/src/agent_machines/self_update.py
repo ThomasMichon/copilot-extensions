@@ -31,7 +31,7 @@ from agent_procutil.owned_process import OwnedCleanupError
 
 from . import runtime_repair
 from . import self_update_tasks as _tasks
-from .discover import USER_SCOPE_NAME, user_package_root
+from .maintenance_sources import is_user_source
 from .self_update_dtssh import (
     DtsshConfig,
     ensure_dtssh_host_healthy,
@@ -551,7 +551,11 @@ def run_tier(
                     steps=steps,
                 )
         else:
-            steps = list(sweep_repo_paths(discovered_repos or [], runner=runner))
+            repositories = [
+                repo for repo in discovered_repos or []
+                if not is_user_source(getattr(repo, "name", ""), getattr(repo, "path", None), home)
+            ]
+            steps = list(sweep_repo_paths(repositories, runner=runner))
             pull_errors = [step for step in steps if step.status == "error"]
             if pull_errors:
                 return RunResult(
@@ -564,15 +568,9 @@ def run_tier(
                     steps=steps,
                 )
             repo_names: list[str] = []
-            only_synthetic = bool(discovered_repos)
-            for repo in discovered_repos or []:
-                name, path = getattr(repo, "name", ""), getattr(repo, "path", None)
-                if (
-                    name == USER_SCOPE_NAME and isinstance(path, Path)
-                    and path.resolve() == user_package_root(home).resolve()
-                ):
-                    continue
-                only_synthetic = False
+            only_synthetic = bool(discovered_repos) and not repositories
+            for repo in repositories:
+                name = getattr(repo, "name", "")
                 if isinstance(name, str) and name:
                     repo_names.append(name)
             if not repo_names and not only_synthetic:
