@@ -39,7 +39,9 @@ def cancel(config: cfg.Config, admission: ReceivingAllocation) -> None:
                 )
             else:
                 connection.execute(
-                    "INSERT INTO creations VALUES (?, ?, ?, 'terminal', ?)",
+                    "INSERT INTO creations "
+                    "(key_digest, version, facts, status, worktree) "
+                    "VALUES (?, ?, ?, 'terminal', ?)",
                     (
                         digest, creation_requests.SCHEMA_VERSION,
                         producer.canonical_json({"receiving_allocation": admission.to_fields()}),

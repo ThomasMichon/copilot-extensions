@@ -297,7 +297,9 @@ def create(
                 )
             else:
                 connection.execute(
-                    "INSERT INTO creations VALUES (?, ?, ?, 'pending', NULL)",
+                    "INSERT INTO creations "
+                    "(key_digest, version, facts, status, worktree) "
+                    "VALUES (?, ?, ?, 'pending', NULL)",
                     (digest, SCHEMA_VERSION, encoded_facts),
                 )
 
