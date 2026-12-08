@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
+from typing import Any
 
 
-def _core():
+def _core() -> Any:
     """Lazy reference to ``__main__`` so a test's
     ``monkeypatch.setattr(entrypoint, "_is_windows", ...)`` (``entrypoint``
     being the ``__main__`` module) is observed here too -- a plain
@@ -21,7 +23,7 @@ def _core():
     return core
 
 
-def _relocated_launch_script():
+def _relocated_launch_script() -> Path | None:
     """Locate the Manager-owned launch-session script, this package's own
     canonical muxed-launch implementation (Phase 3b Sub-slice 2a).
 
@@ -29,8 +31,8 @@ def _relocated_launch_script():
     Source and legacy src-layout invocations keep their existing payload root.
     Missing optional assets retain the graceful non-muxed fallback.
     """
-    from pathlib import Path
     import worktree_manager
+
     from .self_install import running_payload_dir
 
     name = "launch-session.ps1" if _core()._is_windows() else "launch-session.sh"
@@ -42,7 +44,7 @@ def _relocated_launch_script():
     return script if script.exists() else None
 
 
-def _run_relocated_mux_launch(req, plan, script) -> int:
+def _run_relocated_mux_launch(req: Any, plan: Any, script: Path | str) -> int:
     """Delegate an ordinary local launch to the relocated launch-session
     script -- the ONE canonical muxed-launch implementation. The script
     performs its own resolve/launch/attach/post-exit; this passes the
@@ -95,6 +97,23 @@ def _run_relocated_mux_launch(req, plan, script) -> int:
         require_attempt_plan(getattr(plan, "raw", None) or {}, attempt_id)
         args += ["--require-launch-attempt", "--launch-attempt-id", attempt_id]
 
+    from . import model_slots
+
+    try:
+        resolved_copilot_args = model_slots.validate_passthrough_args(
+            getattr(req, "copilot_args", None),
+        )
+        slot_id = getattr(req, "model_slot", None)
+        if not resolved_copilot_args and slot_id:
+            slot = model_slots.resolve_slot(slot_id)
+            if slot is not None:
+                resolved_copilot_args = slot.copilot_args()
+    except ValueError as error:
+        print(f"error: invalid launch model options: {error}")
+        return 1
+    if resolved_copilot_args:
+        args += ["--", *resolved_copilot_args]
+
     is_windows = _core()._is_windows()
     no_mux = bool(getattr(req, "no_mux", False))
 
@@ -130,7 +149,7 @@ def _run_relocated_mux_launch(req, plan, script) -> int:
         if not no_mux and os.environ.get("WORKTREE_NO_MUX") != "1":
             from .terminal_launch import prepare
 
-            if prepare(script, args, attempt_id):
+            if prepare(Path(script), args, attempt_id):
                 return 0
         argv = ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(script), *args]
         proc = subprocess.Popen(argv)

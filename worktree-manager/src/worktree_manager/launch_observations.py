@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 from .launch_attempts import LaunchAttemptError, LaunchAttempts
 
@@ -54,8 +55,8 @@ def returned(attempt_id: str | None, result: int) -> int:
 
 
 def embody(
-    attempt_id: str | None, work: Callable[[], tuple[bool, dict | str]],
-) -> tuple[bool, dict | str]:
+    attempt_id: str | None, work: Callable[[], tuple[bool, dict[str, Any] | str]],
+) -> tuple[bool, dict[str, Any] | str]:
     try:
         observe(attempt_id, "embodiment-requested")
     except LaunchAttemptError:
@@ -75,7 +76,7 @@ def embody(
     return ok, payload
 
 
-def resolve_for(req, *, defer_projections: bool = False) -> tuple[object | None, int]:
+def resolve_for(req: Any, *, defer_projections: bool = False) -> tuple[object | None, int]:
     from . import engine_client
     from .seed_launch import require_supported_seed
 
@@ -98,20 +99,22 @@ def resolve_for(req, *, defer_projections: bool = False) -> tuple[object | None,
                 target_environment=getattr(req, "environment", None),
                 target_no_mux=getattr(req, "no_mux", False),
                 seed=getattr(req, "seed_prompt", None),
-                **({"launch_attempt_id": attempt_id} if attempt_id is not None else {}),
-                **({"defer_projections": True} if defer_projections else {}),
+                model_slot=getattr(req, "model_slot", None),
+                copilot_args=getattr(req, "copilot_args", ()) or None,
+                launch_attempt_id=attempt_id,
+                defer_projections=defer_projections,
             )
         except engine_client.EngineError:
             observe(attempt_id, "unknown", required=False, code="engine-error")
             raise
-        details = {}
+        details: dict[str, str | int] = {}
         if getattr(plan, "worktree_id", None) is not None:
-            details["worktree_id"] = plan.worktree_id
+            details["worktree_id"] = str(plan.worktree_id)
         raw = getattr(plan, "raw", {})
         for source, target in (("launch_request_id", "request_id"), ("seed_id", "seed_id")):
             if source in raw and raw[source] is not None:
-                details[target] = raw[source]
-        observe(attempt_id, "resolved", **details)
+                details[target] = str(raw[source])
+        observe(attempt_id, "resolved", required=True, **details)
         return plan, 0
     except LaunchAttemptError:
         print("error: could not retain launch resolution; inspect the saved attempt before retrying.")
