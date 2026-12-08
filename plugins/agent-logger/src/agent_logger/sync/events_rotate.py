@@ -19,11 +19,14 @@ writer, or a recent write.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
 import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -48,7 +51,7 @@ _INUSE_RE = re.compile(r"^inuse\.(\d+)\.(lock|hold)$")
 _ROTATED_RE = re.compile(r"^events\.\d+\.jsonl$")
 _DEFERRAL_RE = re.compile(r'Session journal rotation did not complete \{"error":"(.*?)"\}')
 
-AcpRunner = Callable[[str, str, int, float], "str | None"]
+AcpRunner = Callable[[str, str, int, float, Path], "str | None"]
 
 
 @dataclass
@@ -108,19 +111,19 @@ class RotateSummary:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
             # Access denied still means the process exists.
-            return ctypes.get_last_error() == 5
+            return bool(ctypes.get_last_error() == 5)
         try:
             code = ctypes.c_ulong()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return True
-            return code.value == 259
+            return bool(code.value == 259)
         finally:
             kernel32.CloseHandle(handle)
     try:
@@ -134,7 +137,7 @@ def _pid_alive(pid: int) -> bool:
 
 def _hold_in_use(path: Path) -> bool:
     """Return ``True`` when another process holds ``path`` open or locked."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
 
@@ -143,7 +146,7 @@ def _hold_in_use(path: Path) -> bool:
         handle = kernel32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
         if handle == wintypes.HANDLE(-1).value:
             # 2/3: the file vanished, so nothing holds it.
-            return ctypes.get_last_error() not in (2, 3)
+            return bool(ctypes.get_last_error() not in (2, 3))
         kernel32.CloseHandle(handle)
         return False
     import fcntl
@@ -207,9 +210,11 @@ def resolve_copilot() -> str | None:
     return shutil.which("copilot")
 
 
-def _acp_environment(threshold_bytes: int) -> dict[str, str]:
+def _acp_environment(threshold_bytes: int, copilot_home: Path) -> dict[str, str]:
     env = dict(os.environ)
     env[ROTATION_ENV] = str(threshold_bytes)
+    # Load the session from the scanned store, not an ambient COPILOT_HOME.
+    env["COPILOT_HOME"] = str(copilot_home)
     # Plugins would otherwise run their session hooks against the loaded session.
     env["COPILOT_PLUGIN_DIR_ONLY"] = "true"
     env["COPILOT_AUTO_UPDATE"] = "false"
@@ -218,6 +223,121 @@ def _acp_environment(threshold_bytes: int) -> dict[str, str]:
 
 class AcpError(RuntimeError):
     pass
+
+
+_CREATE_SUSPENDED = 0x00000004
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _ProcessTree:
+    """Start a process whose descendants are terminated with it.
+
+    Windows starts the process suspended inside a kill-on-close Job so no
+    descendant escapes before assignment; POSIX starts a new process group.
+    """
+
+    def __init__(self) -> None:
+        self._job: int | None = None
+
+    def popen(self, args: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        if sys.platform == "win32":
+            flags = int(kwargs.pop("creationflags", 0)) | _CREATE_SUSPENDED
+            proc = subprocess.Popen(args, creationflags=flags, **kwargs)
+            try:
+                self._job = _win_job_for(proc)
+            except OSError:
+                proc.kill()
+                proc.wait()
+                raise
+            return proc
+        return subprocess.Popen(args, start_new_session=True, **kwargs)
+
+    def kill(self, proc: subprocess.Popen[bytes]) -> None:
+        """Terminate ``proc`` and every remaining descendant."""
+        if sys.platform == "win32":
+            job, self._job = self._job, None
+            if job is not None:
+                _win_close_job(job)
+            with contextlib.suppress(OSError):
+                proc.kill()
+        else:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=10)
+
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+        )]
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _ntdll.NtResumeProcess.restype = ctypes.c_long
+    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+    def _win_close_job(job: int) -> None:
+        _kernel32.CloseHandle(job)
+
+    def _win_job_for(proc: subprocess.Popen[bytes]) -> int:
+        """Assign suspended ``proc`` to a kill-on-close Job, then resume it."""
+        job = _kernel32.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            limits = _ExtendedLimits()
+            limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            handle = int(getattr(proc, "_handle"))
+            if not _kernel32.SetInformationJobObject(
+                job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(limits), ctypes.sizeof(limits),
+            ) or not _kernel32.AssignProcessToJobObject(job, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if _ntdll.NtResumeProcess(handle) < 0:
+                raise OSError("could not resume the copilot process")
+        except BaseException:
+            _kernel32.CloseHandle(job)
+            raise
+        return int(job)
 
 
 class _AcpClient:
@@ -307,7 +427,7 @@ def _deferral_reason(log_dir: Path) -> str | None:
 
 
 def run_acp_rotation(
-    session_id: str, cwd: str, threshold_bytes: int, timeout: float
+    session_id: str, cwd: str, threshold_bytes: int, timeout: float, copilot_home: Path
 ) -> str | None:
     """Load ``session_id`` in a headless ACP server and re-select its model.
 
@@ -317,7 +437,7 @@ def run_acp_rotation(
     if copilot is None:
         raise AcpError("copilot executable not found on PATH")
     with tempfile.TemporaryDirectory(prefix="agent-logger-rotate-") as log_dir:
-        _drive_acp(copilot, session_id, cwd, threshold_bytes, timeout, log_dir)
+        _drive_acp(copilot, session_id, cwd, threshold_bytes, timeout, log_dir, copilot_home)
         return _deferral_reason(Path(log_dir))
 
 
@@ -328,9 +448,11 @@ def _drive_acp(
     threshold_bytes: int,
     timeout: float,
     log_dir: str,
+    copilot_home: Path,
 ) -> None:
     deadline = time.monotonic() + timeout
-    proc = subprocess.Popen(
+    tree = _ProcessTree()
+    proc = tree.popen(
         [
             copilot,
             "--acp",
@@ -344,7 +466,7 @@ def _drive_acp(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=cwd,
-        env=_acp_environment(threshold_bytes),
+        env=_acp_environment(threshold_bytes, copilot_home),
         **_peer_launch.no_window_kwargs(),
     )
     try:
@@ -377,11 +499,9 @@ def _drive_acp(
                 proc.stdin.close()
         except OSError:
             pass
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=max(5.0, min(30.0, deadline - time.monotonic())))
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=10)
+        tree.kill(proc)
 
 
 def _wait_for_rotation(session_dir: Path, before: set[str], wait: float) -> set[str]:
@@ -425,12 +545,17 @@ def rotate_session(
         result.status = "would-rotate"
         return result
 
+    if session_dir.parent.name != "session-state":
+        result.status = "failed"
+        result.reason = "session is not inside a session-state directory"
+        return result
+    copilot_home = session_dir.parent.parent
     cwd = session_cwd(session_dir)
     if cwd is None or not Path(cwd).is_dir():
         cwd = str(Path.home())
     before = rotated_files(session_dir)
     try:
-        deferral = runner(session_id, cwd, threshold_bytes, timeout)
+        deferral = runner(session_id, cwd, threshold_bytes, timeout, copilot_home)
     except (AcpError, OSError) as exc:
         result.status = "failed"
         result.reason = str(exc)

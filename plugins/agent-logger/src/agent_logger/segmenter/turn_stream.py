@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from agent_logger.journal_chain import iter_session_history
 from agent_logger.secret_patterns import redact
 
 # Event types to skip entirely — no useful log content
@@ -95,117 +96,116 @@ class TurnStream:
         max_tool_output = self.max_tool_output
         current_turn: dict[str, Any] | None = None
 
-        with open(self.events_file, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
+        for line in iter_session_history(self.events_file.parent):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            evt_type = evt.get("type", "")
+            data = evt.get("data", {})
+            timestamp = evt.get("timestamp", "")
+
+            # Time window checks
+            if since and timestamp and timestamp < since:
+                # Still parse session.start for metadata even if before window
+                if evt_type != "session.start":
                     continue
-                try:
-                    evt = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+            if cutoff and timestamp and timestamp > cutoff:
+                break
 
-                evt_type = evt.get("type", "")
-                data = evt.get("data", {})
-                timestamp = evt.get("timestamp", "")
+            if evt_type in SKIP_EVENT_TYPES:
+                continue
 
-                # Time window checks
-                if since and timestamp and timestamp < since:
-                    # Still parse session.start for metadata even if before window
-                    if evt_type != "session.start":
-                        continue
-                if cutoff and timestamp and timestamp > cutoff:
-                    break
+            if evt_type == "session.start":
+                self.session_start.clear()
+                self.session_start.update({
+                    "session_id": data.get("sessionId", ""),
+                    "version": data.get("copilotVersion", ""),
+                    "start_time": data.get("startTime", ""),
+                    "cwd": data.get("context", {}).get("cwd", ""),
+                    "git_root": data.get("context", {}).get("gitRoot", ""),
+                    "branch": data.get("context", {}).get("branch", ""),
+                    "head_commit": data.get("context", {}).get("headCommit", ""),
+                })
 
-                if evt_type in SKIP_EVENT_TYPES:
-                    continue
+            elif evt_type == "user.message":
+                # A new turn starts; the previous one can no longer change.
+                if current_turn is not None:
+                    yield current_turn
+                content = data.get("content", "")
+                content = strip_system_tags(content)
+                current_turn = {
+                    "user_message": redact(content),
+                    "timestamp": timestamp,
+                    "assistant_messages": [],
+                    "tool_calls": [],
+                }
 
-                if evt_type == "session.start":
-                    self.session_start.clear()
-                    self.session_start.update({
-                        "session_id": data.get("sessionId", ""),
-                        "version": data.get("copilotVersion", ""),
-                        "start_time": data.get("startTime", ""),
-                        "cwd": data.get("context", {}).get("cwd", ""),
-                        "git_root": data.get("context", {}).get("gitRoot", ""),
-                        "branch": data.get("context", {}).get("branch", ""),
-                        "head_commit": data.get("context", {}).get("headCommit", ""),
-                    })
-
-                elif evt_type == "user.message":
-                    # A new turn starts; the previous one can no longer change.
-                    if current_turn is not None:
-                        yield current_turn
-                    content = data.get("content", "")
-                    content = strip_system_tags(content)
+            elif evt_type == "assistant.turn_start":
+                if current_turn is None:
                     current_turn = {
-                        "user_message": redact(content),
+                        "user_message": "",
                         "timestamp": timestamp,
                         "assistant_messages": [],
                         "tool_calls": [],
                     }
 
-                elif evt_type == "assistant.turn_start":
-                    if current_turn is None:
-                        current_turn = {
-                            "user_message": "",
-                            "timestamp": timestamp,
-                            "assistant_messages": [],
-                            "tool_calls": [],
-                        }
+            elif evt_type == "assistant.message":
+                if current_turn is None:
+                    continue
 
-                elif evt_type == "assistant.message":
-                    if current_turn is None:
-                        continue
-
-                    # Extract reasoning/chain-of-thought (when available in plaintext)
-                    reasoning = data.get("reasoningText", "")
-                    if reasoning and reasoning.strip():
-                        current_turn["assistant_messages"].append(
-                            f"*[Reasoning]:* {redact(reasoning)}"
-                        )
-
-                    # Extract prose content (non-tool-call text)
-                    content = data.get("content", "")
-                    if content and content.strip():
-                        current_turn["assistant_messages"].append(redact(content))
-
-                    # Extract tool requests (names + key args)
-                    for tr in data.get("toolRequests", []):
-                        tool_name = tr.get("name", "")
-                        if tool_name in SKIP_TOOL_NAMES:
-                            continue
-                        args = tr.get("arguments", {})
-                        tool_call_id = tr.get("toolCallId", "")
-                        # Summarize args — keep small ones, truncate large
-                        args_summary = _summarize_tool_args(tool_name, args)
-                        current_turn["tool_calls"].append({
-                            "id": tool_call_id,
-                            "tool": tool_name,
-                            "args": args_summary,
-                            "result": None,  # filled by execution_complete
-                            "success": None,
-                        })
-
-                elif evt_type == "tool.execution_complete":
-                    if current_turn is None:
-                        continue
-                    call_id = data.get("toolCallId", "")
-                    success = data.get("success", True)
-                    result = data.get("result", {})
-                    result_content = (
-                        result.get("content", "") if isinstance(result, dict) else str(result)
+                # Extract reasoning/chain-of-thought (when available in plaintext)
+                reasoning = data.get("reasoningText", "")
+                if reasoning and reasoning.strip():
+                    current_turn["assistant_messages"].append(
+                        f"*[Reasoning]:* {redact(reasoning)}"
                     )
 
-                    # Find matching tool call and attach result
-                    for tc in current_turn["tool_calls"]:
-                        if tc["id"] == call_id:
-                            tc["success"] = success
-                            tc["result"] = truncate(
-                                redact(str(result_content)),
-                                max_tool_output,
-                            )
-                            break
+                # Extract prose content (non-tool-call text)
+                content = data.get("content", "")
+                if content and content.strip():
+                    current_turn["assistant_messages"].append(redact(content))
+
+                # Extract tool requests (names + key args)
+                for tr in data.get("toolRequests", []):
+                    tool_name = tr.get("name", "")
+                    if tool_name in SKIP_TOOL_NAMES:
+                        continue
+                    args = tr.get("arguments", {})
+                    tool_call_id = tr.get("toolCallId", "")
+                    # Summarize args — keep small ones, truncate large
+                    args_summary = _summarize_tool_args(tool_name, args)
+                    current_turn["tool_calls"].append({
+                        "id": tool_call_id,
+                        "tool": tool_name,
+                        "args": args_summary,
+                        "result": None,  # filled by execution_complete
+                        "success": None,
+                    })
+
+            elif evt_type == "tool.execution_complete":
+                if current_turn is None:
+                    continue
+                call_id = data.get("toolCallId", "")
+                success = data.get("success", True)
+                result = data.get("result", {})
+                result_content = (
+                    result.get("content", "") if isinstance(result, dict) else str(result)
+                )
+
+                # Find matching tool call and attach result
+                for tc in current_turn["tool_calls"]:
+                    if tc["id"] == call_id:
+                        tc["success"] = success
+                        tc["result"] = truncate(
+                            redact(str(result_content)),
+                            max_tool_output,
+                        )
+                        break
 
         if current_turn is not None:
             yield current_turn
@@ -253,7 +253,7 @@ def _summarize_tool_args(tool_name: str, args: dict[str, Any]) -> str:
         if tool_name == "edit":
             old = args.get("old_str", "")
             return f"{path} (edit: {truncate(old, 80)})"
-        return path
+        return str(path)
 
     # For grep/glob, show the pattern
     if tool_name in ("grep", "glob"):
@@ -269,15 +269,15 @@ def _summarize_tool_args(tool_name: str, args: dict[str, Any]) -> str:
 
     # For session_store_sql / sql
     if tool_name in ("session_store_sql", "sql"):
-        return args.get("description", "") or truncate(args.get("query", ""), 120)
+        return str(args.get("description", "") or truncate(args.get("query", ""), 120))
 
     # For web_fetch / web_search
     if tool_name in ("web_fetch", "web_search"):
-        return args.get("url", "") or args.get("query", "")
+        return str(args.get("url", "") or args.get("query", ""))
 
     # For skill invocation
     if tool_name == "skill":
-        return args.get("skill", "")
+        return str(args.get("skill", ""))
 
     # For ask_user
     if tool_name == "ask_user":
