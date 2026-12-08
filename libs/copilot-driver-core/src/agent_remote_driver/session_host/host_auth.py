@@ -12,9 +12,19 @@ bounded frames before anything else:
 Both MACs are HMAC-SHA256 keyed with the launch secret over canonical
 length-prefixed fields with distinct domain labels, so a captured frame cannot
 be replayed on a new connection or reflected as the other side's proof.
-``mac_h`` binds the Host's own port, PID, start ticks and boot id, so the
-bridge can tell the expected process from a relay or a recycled PID. The
+
+What a completed handshake proves: the peer holds the launch key; its proof
+is bound to this launch id, the Host's port, PID, start ticks and boot id, and
+both fresh nonces, so a recycled PID or another launch's Host fails. The
 session id is bound into both MACs but never sent.
+
+What it does not prove: that nothing sits between the two parties. An on-path
+relay can pass ``C``, ``R`` and ``V`` through unchanged, and the frames after
+the handshake are not authenticated, so such a relay could observe or alter
+inspection results and attachment traffic. Integrity of the stream after the
+handshake relies on the transport protecting the whole path to the Host: an
+ssh forward to the far side's loopback, plus the Linux peer-uid filter that
+closes connections from other far-side users.
 """
 
 from __future__ import annotations
