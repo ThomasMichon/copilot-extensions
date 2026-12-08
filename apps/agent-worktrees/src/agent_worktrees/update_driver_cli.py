@@ -45,6 +45,41 @@ TOOLCHAIN_REQUEST_CONTEXT = {
     "schema": "copilot-extensions.toolchain-request-context", "version": 1,
 }
 RUNTIME_BACKEND_INTENT_CAPABILITY = update_options.RUNTIME_BACKEND_INTENT_CAPABILITY
+BORROWED_AUTOMATIC_OWNERSHIP_CAPABILITY = "borrowed-engine-automatic-ownership/v1"
+
+
+def automatic_update_capabilities() -> list[str]:
+    """Project only the executing installed adapter and its selected policy owner."""
+    try:
+        import update_driver
+        from update_driver import automatic_updates
+        from .project_update_controller import delegation_capability, _module_is_in_prefix
+
+        prefix = Path(sys.prefix).resolve()
+        if (
+            delegation_capability() is None
+            or not Path(__file__).resolve().is_relative_to(prefix)
+            or not _module_is_in_prefix(automatic_updates, prefix)
+            or getattr(update_driver, "QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY", None)
+            != "queued-automatic-ownership/v1"
+            or not callable(getattr(automatic_updates, "automatic_update_refusal", None))
+        ):
+            return []
+        return [
+            "queued-automatic-ownership/v1", BORROWED_AUTOMATIC_OWNERSHIP_CAPABILITY,
+        ]
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+        return []
+
+
+def _borrowed_automatic_refusal(request: Request) -> str | None:
+    if request.spec.backend != "engine" or "--auto" not in request.spec.argv:
+        return None
+    try:
+        from update_driver.automatic_updates import automatic_update_refusal
+    except ImportError:
+        return "selected engine lacks automatic ownership admission; nothing ran"
+    return automatic_update_refusal(request.spec)
 
 
 def _context() -> tuple[tuple[str, str], ...]:
@@ -271,6 +306,10 @@ def cmd_update_request(args: argparse.Namespace) -> int:
                     ):
                         raise driver.StateError("engine installation changed after submission")
                     custody.assert_owned()
+                    refusal = _borrowed_automatic_refusal(request)
+                    if refusal is not None:
+                        print(refusal, file=sys.stderr)
+                        return 3
                     selected = _current_authority(
                         driver,
                         root=custody.root,

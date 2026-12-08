@@ -8,6 +8,8 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from update_driver import QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY
+
 from .automatic_updates_policy import PolicyError, load_policy
 from .self_install import default_root
 
@@ -20,6 +22,7 @@ def capabilities() -> dict[str, object]:
         "version": 1,
         "capabilities": [
             "ownership-v1", "automatic-trigger-receiver-v1", "unattended-receiver-v1",
+            QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY,
         ],
         "automatic_triggers": ["manager", "external", "legacy-agent-machines"],
     }
