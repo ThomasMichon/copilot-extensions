@@ -39,6 +39,10 @@ coverage checks. Detailed searches propagate FTS, vector and content-hydration
 backend errors rather than reporting empty matches. The existing list-returning `search()`
 keeps its legacy behavior.
 
+For reopened legacy stores, detailed reads can discover an existing FTS index
+from durable table metadata without rebuilding it. Hybrid fusion reuses the
+hydrated lexical results rather than hydrating them a second time.
+
 This is an in-process interface: hosted query version 1 does not advertise or
 accept mode selection or execution-quality metadata.
 

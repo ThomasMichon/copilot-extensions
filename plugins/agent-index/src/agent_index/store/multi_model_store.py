@@ -643,6 +643,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         vector_weight: float = _DEFAULT_VECTOR_WEIGHT,
         fts_weight: float = _DEFAULT_FTS_WEIGHT,
         fts_hits: list[tuple[str, float]] | None = None,
+        fts_results: list[SearchResult] | None = None,
         strict_vector: bool = False,
     ) -> list[SearchResult]:
         """Cross-model search: fan out to all models, fuse with RRF.
@@ -654,7 +655,7 @@ class MultiModelStore(_ItemRepresentationMixin):
         An explicitly empty ``fts_hits`` selects vector-only fusion. Other
         calls retain the source-aware FTS coverage gate.
         """
-        if fts_hits != [] and self._source_domain is not None:
+        if (fts_hits != [] or fts_results) and self._source_domain is not None:
             self._source_domain.require_fts(self._content)
         candidate_limit = max(limit * 5, 50)
         if source or repo or labels or camera or voice:
@@ -680,7 +681,13 @@ class MultiModelStore(_ItemRepresentationMixin):
             weights.append(vector_weight)
 
         # FTS if available
-        if self.fts_available:
+        if fts_results is not None:
+            if fts_results:
+                result_lists.append(_apply_filters(
+                    fts_results, source=source, language=language, file_path_glob=file_path_glob,
+                    repo=repo, labels=labels, camera=camera, voice=voice, repo_matcher=self._repo_matcher))
+                weights.append(fts_weight)
+        elif fts_hits or (fts_hits is None and self.fts_available):
             if fts_hits is None:
                 fts_hits = self._content.fts_search(
                     query_text, limit=candidate_limit,
