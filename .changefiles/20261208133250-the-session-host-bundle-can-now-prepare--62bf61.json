@@ -1,0 +1,25 @@
+{
+  "comment": "The Session Host bundle can now prepare a private per-session registration directory, list per-launch registration hints, and exclusively fence a launch on the far side; nothing uses these yet.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
