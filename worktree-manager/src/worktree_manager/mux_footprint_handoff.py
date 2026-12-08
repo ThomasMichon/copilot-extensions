@@ -170,7 +170,7 @@ def _me() -> dict[str, Any]:
 
 def _is_me(process: dict[str, Any]) -> bool:
     me = _me()
-    return process.get("pid") == me["pid"] and process.get("birth") == me["birth"]
+    return bool(process.get("pid") == me["pid"] and process.get("birth") == me["birth"])
 
 
 def _alive(process: dict[str, Any]) -> bool:
@@ -396,7 +396,11 @@ def _root_spellings(root: Path) -> list[Path]:
 
 
 def _force_stop(target: dict[str, Any], root: Path) -> bool:
-    """Stop exactly the recorded mux-daemon process; never a session host or a reused pid."""
+    """Stop exactly the recorded mux-daemon process; never a session host or a reused pid.
+
+    Unlike the legacy-lock cutover, this reaches the identity-bound kill for a
+    protocol-aware daemon, but only after its one drain and shutdown request failed.
+    """
     for spelling in _root_spellings(root):
         try:
             if mux_daemon_cutover._terminate_mux_daemon_pid(
@@ -476,7 +480,7 @@ def retire_outgoing(root: Path, *, deadline_s: float = RETIRE_DEADLINE_S) -> dic
     if selected_footprint() != footprint:
         return {"outcome": "not-selected"}
     endpoint = _other_endpoint(other_root)
-    birth = None if endpoint is None else process_start_time(endpoint.pid)
+    birth = None if endpoint is None or endpoint.pid is None else process_start_time(endpoint.pid)
     if endpoint is None or birth is None:
         return {"outcome": "no-other"}
     other = LEGACY if footprint == NEW else NEW

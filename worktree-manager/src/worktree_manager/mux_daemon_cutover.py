@@ -460,16 +460,15 @@ def _terminate_mux_daemon_pid(
 ) -> bool:
     """Terminate ``pid`` after verifying it is a mux-daemon bound to ``root``.
 
-    This is the identity-bound PID-kill fallback: the
+    This is the ONE legitimate PID-kill fallback this module uses: the
     ``_legacy_lock_cutover`` caller only ever reaches here for a resident
     that predates the cutover protocol entirely (no routing-table entry,
     so there is no IPC endpoint to ask it to drain/self-retire -- see the
     cross-version isolation invariant in
     ``docs/patterns/graceful-daemon-cutover.md``). Every protocol-aware
-    resident is first asked to retire itself over IPC
-    (``ControlClient.drain``/``shutdown``); only the bounded cross-footprint
-    cutoff in ``mux_footprint_handoff`` reaches here for one, after its one
-    drain attempt and shutdown request did not end the daemon.
+    resident is instead asked to retire itself over IPC
+    (``ControlClient.drain``/``shutdown``); this function is never called
+    for one.
 
     Routed entirely through ``zdd.diagnostics.terminate_pid_if_identity``
     -- the shared, identity-bound termination primitive -- rather than a
