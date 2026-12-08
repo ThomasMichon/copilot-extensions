@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -529,6 +530,43 @@ def prepare_resident() -> None:
         refresh()
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"[guarded-anchors] initial preparation failed (fail-open): {exc}", file=sys.stderr)
+
+
+def start_resident_preparation() -> threading.Thread:
+    """Run the fail-open initial preparation without delaying resident startup.
+
+    Preparing every caller's map can take minutes on a host with many
+    registered callers; the resident must answer its control health check
+    within the update health gate, so the preparation runs in the background.
+    """
+    thread = threading.Thread(
+        target=prepare_resident, name="guarded-anchors-prepare", daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+RESIDENT_PREPARATION_SETTLE_SECONDS = 30.0
+
+
+def settle_resident_preparation(
+    thread: threading.Thread, timeout: float = RESIDENT_PREPARATION_SETTLE_SECONDS,
+) -> bool:
+    """Give in-flight initial preparation a bounded chance to republish at retirement.
+
+    Refresh withdraws prepared views before republishing them, so a resident
+    that exits mid-preparation leaves callers fail-open until the next
+    preparation. Returns whether the preparation finished.
+    """
+    thread.join(timeout)
+    if thread.is_alive():
+        print(
+            "[guarded-anchors] initial preparation unfinished at retirement; "
+            "guard views remain withdrawn (fail-open) until the next preparation",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def main(argv: list[str]) -> int:
