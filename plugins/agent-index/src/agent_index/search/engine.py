@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_FILTER_CANDIDATE_BOOST = 4
+
 
 @dataclass(frozen=True)
 class SearchExecution:
@@ -66,6 +68,21 @@ class SearchEngine:
         # if a store exposes FTS retrieval but no availability property, it is
         # safe to attempt FTS and let backend errors propagate.
         return callable(getattr(self._store, "fts_search", None))
+
+    @staticmethod
+    def _fts_candidate_limit(
+        limit: int,
+        *,
+        source: str | None,
+        repo: str | None,
+        labels: list[str] | None,
+        camera: list[str] | None,
+        voice: list[str] | None,
+    ) -> int:
+        candidate_limit = max(limit * 5, 50)
+        if source or repo or labels or camera or voice:
+            candidate_limit *= _FILTER_CANDIDATE_BOOST
+        return candidate_limit
 
     @source_read
     def search_detailed(
@@ -196,7 +213,14 @@ class SearchEngine:
 
         if fts_available:
             if len(vectors) == 1:
-                candidate_limit = max(limit * 5, 50)
+                candidate_limit = self._fts_candidate_limit(
+                    limit,
+                    source=source,
+                    repo=repo,
+                    labels=labels,
+                    camera=camera,
+                    voice=voice,
+                )
                 fts_hits = self._store.fts_search(
                     query,
                     limit=candidate_limit,
