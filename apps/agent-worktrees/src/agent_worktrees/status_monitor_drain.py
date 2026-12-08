@@ -22,7 +22,7 @@ _PROGRESS_INTERVAL_S = 5.0
 IDLE_CHECKS = (
     "active-route", "admission", "picker", "list", "worktree-mux",
     "worktree-status", "managed-mux", "worktrees-roster", "repositories",
-    "in-flight", "allocation", "retirement", "recent-tool-hook",
+    "in-flight", "allocation", "retirement", "guard-preparation", "recent-tool-hook",
 )
 EXIT_REASONS = (
     "idle-no-demand", "shutdown-requested", "superseded-runtime",
