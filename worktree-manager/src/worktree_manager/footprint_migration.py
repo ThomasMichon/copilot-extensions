@@ -280,12 +280,17 @@ def _process_record(process: processes.ProcessInfo) -> dict[str, Any]:
     return {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
 
 
+def _expected_selector(direction: str) -> str:
+    """The footprint a migration in ``direction`` starts from."""
+    return "legacy" if direction == FORWARD else "new"
+
+
 def _assess(context: Context, steps: Steps) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Read-only assessment shared by plan, apply and rollback."""
     home = context.home
     refusals = [dict(refusal, step="plan") for refusal in context.state.refusals]
     selector = read_selector(home)
-    expected = "legacy" if context.direction == FORWARD else "new"
+    expected = _expected_selector(context.direction)
     if selector != expected:
         refusals.append({
             "step": "plan", "reason": f"selector-not-{expected}", "selector": selector,
@@ -386,7 +391,14 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
             refusals.append({"step": "maintenance", "reason": "maintenance-enter-failed",
                              "detail": str(error)})
             return {**base, "outcome": "refused", "refusals": refusals}
-        result = body(maintenance)
+        selector = read_selector(context.home)
+        if selector != _expected_selector(context.direction):
+            # Another migration finished between assessment and maintenance.
+            refusals.append({"step": "maintenance", "reason": "selector-changed",
+                             "selector": selector})
+            result = {"outcome": "refused", "refusals": refusals}
+        else:
+            result = body(maintenance)
     except Exception as error:  # noqa: BLE001 - reported with the failing step
         result = {"outcome": "failed", "error": f"{type(error).__name__}: {error}"}
     finally:

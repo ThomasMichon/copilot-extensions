@@ -127,6 +127,39 @@ def test_failed_maintenance_enrichment_releases_the_acquired_token(
     assert tree(home, skip=(".copilot-extensions/maintenance.json",)) == before
 
 
+def test_a_migration_finished_while_waiting_for_maintenance_is_not_repeated(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    enter = migration.Maintenance.enter
+    soak = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml"
+    entered: list[migration.Maintenance] = []
+    raced: dict[str, Any] = {}
+
+    def another_apply_finishes_first(self: migration.Maintenance, expected_seconds: int) -> None:
+        entered.append(self)
+        if len(entered) == 1:
+            # Both applies assessed "legacy"; the other one completes and its soak begins.
+            raced.update(run(migration.apply, home, FakeSteps(home), owner="session-2"))
+            soak.write_text("mode: soak\n", encoding="utf-8")
+        enter(self, expected_seconds)
+
+    monkeypatch.setattr(migration.Maintenance, "enter", another_apply_finishes_first)
+    steps = FakeSteps(home)
+    result = run(migration.apply, home, steps)
+
+    assert raced["outcome"] == "applied", raced
+    assert result["outcome"] == "refused", result
+    assert result["refusals"] == [
+        {"step": "maintenance", "reason": "selector-changed", "selector": "new"},
+    ]
+    assert steps.calls == ["preflight"]
+    assert soak.read_text(encoding="utf-8") == "mode: soak\n"
+    assert selector(home) == "new\n"
+    assert result["maintenance"]["released"] is True
+    assert not (home / ".copilot-extensions" / "maintenance").exists()
+
+
 def test_failure_after_committed_switch_does_not_resume_outgoing_services(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
