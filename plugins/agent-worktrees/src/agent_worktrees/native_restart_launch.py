@@ -217,9 +217,13 @@ def cmd_embody(args: argparse.Namespace) -> int:
             preflight = cli._preflight_launch(config, args, expected["worktree_path"])
             if preflight.error:
                 raise ValueError(preflight.error)
+            from . import session_model_state
+
+            persisted_model = session_model_state.record_selection(record, expected["native_session_id"])
             command = cli._build_launch_cmd(
                 config, args, expected["worktree_path"], profile=None, preflight=preflight,
                 resume_session=expected["native_session_id"],
+                **({"session_model": persisted_model} if persisted_model is not None else {}),
             )
             command = embody_resume.with_seed(
                 embody_resume.with_resume(command, expected["native_session_id"]), _seed(request),

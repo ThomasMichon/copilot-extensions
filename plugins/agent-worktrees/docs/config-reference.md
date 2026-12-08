@@ -989,10 +989,15 @@ dropping every preference on a strict-JSON parse failure.
 The launcher passes the configured Fusion tier through unchanged. It does not choose a tier or verify the CLI's orchestration behavior. Set `fusionTier` only for a Copilot CLI that accepts `--fusion-tier`; the flag is not present in every CLI's help. Removing the setting disables its injection without changing the other preferences.
 
 Resume, including recovery, embodiment and restart of an existing conversation,
-does not inject ambient `model`, `effortLevel`, or `fusionTier` defaults. Copilot retains the
-conversation's own model selection, including Fusion routing/tier or named-model
-reasoning effort. Fusion tier is not reasoning effort. Context remains an
-independent launch preference and still uses `contextTier` when not overridden.
+does not inject ambient `model`, `effortLevel`, or `fusionTier` defaults. Instead,
+the launcher reads the resumed session's last-known model, reasoning effort,
+Fusion tier, and context tier (observed incrementally from the session's
+`events.jsonl` while ignoring subagent model events, and persisted on the
+worktree/session record on creation and session end) and re-expresses those
+values as explicit CLI flags so Copilot CLI retains mid-session `/model`
+switches across Resume. When no session selection is recorded, model, reasoning
+effort, and Fusion tier are left to Copilot and context still falls back to
+`contextTier`. Fusion tier is not reasoning effort.
 The resume target is selected before preference injection. Embodiment refuses a
 fresh/resume transition during preparation rather than launching a command with
 the wrong preference policy.
