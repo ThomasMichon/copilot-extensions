@@ -729,9 +729,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     from . import guarded_anchors
 
     control_server.start()
-    # Guard-map preparation is fail-open and can take minutes; serving health
-    # first keeps an incoming resident inside its update health gate.
-    guarded_anchors.start_resident_preparation()
+    # Slow fail-open guard preparation must not delay the update health gate.
+    guard_prep = guarded_anchors.start_resident_preparation()
     if not passive_mode:
         status_monitor_cutover.publish_route(control_server.port, pid=os.getpid(), version=None)
     published_lock = _start_request_surfaces()
@@ -756,6 +755,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             and exit_trace.check("allocation", not allocation_linker.has_demand())
             and exit_trace.check("dehydration", not dehydration.has_demand())
             and exit_trace.check("retirement", not retirements.pending)
+            and exit_trace.check("guard-preparation", not guard_prep.is_alive())
             # A completed handler publishes demand before its busy count drops.
             and exit_trace.check("recent-tool-hook", hook_server is None or not hook_server.has_recent_hook_demand())
         )
@@ -973,7 +973,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             _wake_interruptible_wait(wake_event, interval)
     finally:
         from .status_monitor_retirement import retire_monitor
-
         def _close_monitor_admission() -> None:
             if core.git_ops._windows_observation():
                 segment_cache.close_observation_admission()
@@ -983,6 +982,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 worktrees_runtime.close_admission("shutdown")
                 repositories_runtime.close_admission("shutdown")
             dehydration.shutdown_or_raise()  # an unsettled pass keeps ownership; retirement retries
+            guarded_anchors.settle_resident_preparation(guard_prep)  # bounded; outside state_lock
 
         with exit_trace.retiring(exit_reason, sys.exc_info()[1]):
             retire_monitor(

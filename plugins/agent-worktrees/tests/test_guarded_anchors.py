@@ -1564,6 +1564,28 @@ def test_resident_preparation_runs_in_background_without_blocking_startup(
     assert finished.is_set() and not thread.is_alive()
 
 
+def test_settle_resident_preparation_waits_bounded_and_reports_unfinished(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import threading
+
+    from agent_worktrees import guarded_anchors
+
+    release = threading.Event()
+
+    def slow_refresh(*_a: Any, **_k: Any) -> dict[str, Any]:
+        assert release.wait(10)
+        return {"published": 0, "generation": "g"}
+
+    monkeypatch.setattr(guarded_anchors, "refresh", slow_refresh)
+    thread = guarded_anchors.start_resident_preparation()
+    assert guarded_anchors.settle_resident_preparation(thread, timeout=0.05) is False
+    assert "unfinished at retirement" in capsys.readouterr().err
+    release.set()
+    assert guarded_anchors.settle_resident_preparation(thread, timeout=10) is True
+    assert capsys.readouterr().err == ""
+
+
 @pytest.mark.parametrize("refuse", [False, True])
 def test_managed_validation_precedes_withdrawal_and_preserves_views_on_refusal(producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, refuse: bool) -> None:
     p = producer
