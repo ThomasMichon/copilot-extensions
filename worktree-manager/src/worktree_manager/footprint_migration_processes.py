@@ -155,6 +155,19 @@ def enumerate_processes() -> list[ProcessInfo]:
     return _ps_processes()
 
 
+def start_ticks(pid: int) -> int | None:
+    """``pid``'s start time in the census's units, or ``None`` when unknowable."""
+    if os.name == "nt":
+        return _windows_started(pid)
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return int(text[text.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def _normalize(text: str) -> str:
     if text.startswith("\\\\?\\UNC\\"):
         text = "\\\\" + text[8:]
@@ -355,11 +368,14 @@ class Census:
 def census(
     roots: Iterable[Path], *, protected: Iterable[Path] = (), session_hosts: Iterable[Path] = (),
     manager_daemon_roots: Iterable[Path] = (), enumerator: Enumerator = enumerate_processes,
-    self_pid: int | None = None,
+    self_pid: int | None = None, writers: Callable[[ProcessInfo], bool] | None = None,
 ) -> Census:
     """Processes whose image or command line is under ``roots``.
 
-    This process and its descendants are excluded, and so are ancestors that
+    ``writers`` names further state writers whose image and command line do not
+    mention a root (a daemon launched from a shared interpreter, say); they are
+    judged by the same exclusions. This process and its descendants are
+    excluded, and so are ancestors that
     only launch the migrate command. Other ancestors under a root, such as
     ``agent-worktrees run`` (which writes its owner record when its child
     exits), are holders reported in ``hosting``. Protected SSH carriers,
@@ -380,7 +396,10 @@ def census(
     hosting: list[ProcessInfo] = []
     excluded: list[tuple[str, ProcessInfo]] = []
     for process in processes:
-        if not (_under(process.exe, patterns) or _under(process.cmdline, patterns)):
+        if not (
+            _under(process.exe, patterns) or _under(process.cmdline, patterns)
+            or (writers is not None and writers(process))
+        ):
             continue
         launch = _launch(process)
         program = _identities(process, launch)
@@ -408,6 +427,7 @@ def drain(
     session_hosts: Iterable[Path] = (), manager_daemon_roots: Iterable[Path] = (),
     enumerator: Enumerator = enumerate_processes, interval: float = 0.5,
     sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
+    writers: Callable[[ProcessInfo], bool] | None = None,
 ) -> Census:
     """Wait up to ``timeout`` seconds for every holder of ``roots`` to exit."""
     roots, protected = tuple(roots), tuple(protected)
@@ -416,7 +436,7 @@ def drain(
     while True:
         result = census(
             roots, protected=protected, session_hosts=session_hosts,
-            manager_daemon_roots=manager_daemon_roots, enumerator=enumerator,
+            manager_daemon_roots=manager_daemon_roots, enumerator=enumerator, writers=writers,
         )
         # An ancestor never exits while this process waits on it.
         if not result.holders or result.hosting or monotonic() >= deadline:

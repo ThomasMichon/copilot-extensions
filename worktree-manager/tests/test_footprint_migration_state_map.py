@@ -379,6 +379,35 @@ def test_project_registered_during_rollback_quiesce_is_carried_back(home: Path) 
     assert (home / ".late" / "config.yaml").read_text(encoding="utf-8") == "project: late\n"
 
 
+def test_project_root_snapshots_round_trip_while_application_scaffolding_stays(
+    home: Path,
+) -> None:
+    legacy_profile(home)
+    write(home / ".demo" / "snapshots" / "keep.json", '{"keep": 1}\n')
+    write(home / ".demo" / "resolve-runtime.ps1", "# project data\n")
+    write(home / ".agent-dispatch" / "snapshots" / "slot.json", "{}\n")
+    suite = home / ".copilot-extensions"
+
+    applied = run(migration.apply, home, FakeSteps(home))
+
+    assert applied["outcome"] == "applied", applied
+    project = suite / "repos" / "demo"
+    assert (project / "snapshots" / "keep.json").read_text(encoding="utf-8") == '{"keep": 1}\n'
+    assert (project / "resolve-runtime.ps1").is_file()
+    targets = {Path(entry["target"]) for entry in journal(applied)["entries"]}
+    assert project / "snapshots" / "keep.json" in targets
+    assert not (_apps(home) / "agent-dispatch" / "snapshots").exists()
+    write(project / "snapshots" / "fresh.json", '{"fresh": 1}\n')
+
+    rolled = run(migration.rollback, home, FakeSteps(home))
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert (home / ".demo" / "snapshots" / "fresh.json").read_text(encoding="utf-8") == (
+        '{"fresh": 1}\n'
+    )
+    assert (home / ".demo" / "snapshots" / "keep.json").is_file()
+
+
 def test_project_registered_at_an_application_root_refuses(home: Path) -> None:
     legacy_profile(home)
     write(home / ".agent-worktrees" / "projects.yaml", (
