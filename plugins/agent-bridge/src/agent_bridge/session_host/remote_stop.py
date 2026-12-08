@@ -96,16 +96,48 @@ REASONS = frozenset({
     "stop output missing",
     "stop output malformed",
 })
-#: Every ``(state, authority)`` pair a stop can report, by whether it was asked
-#: to retire the authority. A non-retiring stop always keeps the file. A
+#: The only reasons that confirm a launch gone: each is positive evidence the
+#: launch's processes ended. Every other script reason can only be pending.
+GONE_REASONS = frozenset({"host exited", "host pid was reused", "far side rebooted"})
+#: Pending reasons reported with no authority file to act on.
+_ABSENT_PENDING = frozenset({
+    "authority absent", "boot id unreadable", "process view filtered",
+    "process evidence unreadable", "a recorded pid is present without an authority",
+    "session members outlived the host", "session census unsettled",
+})
+#: Pending reasons reported while an authority file is present (and kept).
+_PRESENT_PENDING = frozenset({
+    "authority unreadable", "authority malformed", "authority names a different launch",
+    "authority version unsupported", "authority lacks process identity",
+    "host lifetime is not acp", "boot id unreadable", "process evidence unreadable",
+    "process view filtered", "host identity is ambiguous", "child outlived its host",
+    "session members outlived the host", "session census unsettled",
+    "host port unreachable", "host refused the stop request", "host did not exit",
+})
+
+
+def _triples(
+    state: str, authorities: tuple[str, ...], reasons: frozenset[str],
+) -> frozenset[tuple[str, str, str]]:
+    return frozenset((state, authority, reason) for authority in authorities for reason in reasons)
+
+
+#: Every ``(state, authority, reason)`` triple a stop can report, by whether it
+#: was asked to retire the authority. ``gone`` always carries a positive exit
+#: reason (:data:`GONE_REASONS`). A non-retiring stop always keeps the file. A
 #: retiring stop reports gone only once the file was retired, was already
 #: absent or now names a newer launch; a kept or failed retirement is pending.
-STOP_PAIRS: dict[bool, frozenset[tuple[str, str]]] = {
-    False: frozenset({("gone", "kept"), ("pending", "kept")}),
-    True: frozenset({
-        ("gone", "retired"), ("gone", "absent"), ("gone", "superseded"),
-        ("pending", "kept"), ("pending", "absent"), ("pending", "failed"),
-    }),
+STOP_TRIPLES: dict[bool, frozenset[tuple[str, str, str]]] = {
+    False: (
+        _triples("gone", ("kept",), GONE_REASONS)
+        | _triples("pending", ("kept",), _ABSENT_PENDING | _PRESENT_PENDING)
+    ),
+    True: (
+        _triples("gone", ("retired", "absent", "superseded"), GONE_REASONS)
+        | _triples("pending", ("kept",), _PRESENT_PENDING)
+        | _triples("pending", ("absent",), _ABSENT_PENDING)
+        | _triples("pending", ("failed",), frozenset({"authority retirement failed"}))
+    ),
 }
 
 
@@ -622,10 +654,11 @@ def parse_stop_verdict(
 
     The verdict is read only from the reply's one standalone final line
     (see :func:`~.authority_read.final_verdict`). ``retire`` is whether the
-    request asked for authority retirement; its ``(state, authority)`` pair
-    must be one that request can produce (:data:`STOP_PAIRS`). A request that
-    kept the authority never confirms a retirement, and a retiring request
-    whose authority was kept never confirms a gone launch.
+    request asked for authority retirement; its ``(state, authority, reason)``
+    triple must be one that request can produce (:data:`STOP_TRIPLES`). Only
+    a positive exit reason confirms a launch gone, a request that kept the
+    authority never confirms a retirement, and a retiring request whose
+    authority was kept never confirms a gone launch.
     """
     if returncode != 0:
         return StopVerdict(False, "stop command failed")
@@ -644,8 +677,7 @@ def parse_stop_verdict(
     if (
         not isinstance(state, str) or not isinstance(reason, str)
         or not isinstance(authority, str)
-        or reason not in REASONS
-        or (state, authority) not in STOP_PAIRS[bool(retire)]
+        or (state, authority, reason) not in STOP_TRIPLES[bool(retire)]
     ):
         return StopVerdict(False, "stop output malformed")
     return StopVerdict(state == "gone", reason, authority)

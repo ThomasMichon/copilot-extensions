@@ -1744,7 +1744,9 @@ are still inspected and stopped as described above.
 - **Final-line verdicts.** The stop reads the command's untrimmed output
   (`exec_command(raw_stdout=True)`) and trusts only one standalone verdict on
   its final line: a verdict embedded in a diagnostic line, repeated, or
-  followed by more output, a blank line included, is unusable. A raw read that
+  followed by more output, a blank line included, is unusable. Only these
+  framing lines are checked for the marker; the single-line JSON verdict body
+  may carry it (a record whose working directory names it). A raw read that
   times out returns no stdout, so a partial reply cannot confirm a stop.
 - **One no-follow authority reader.** The stop, startup recovery, the
   readiness poll and the read-only probe share one reader
@@ -1754,10 +1756,17 @@ are still inspected and stopped as described above.
   keeps the reservation instead of treating it as a completed stop. An
   authority too deeply nested to parse is unusable, never a crash.
 - **Phase-exact stop verdicts.** Each stop reply must be one of the
-  `(state, authority)` pairs allowed for its request: the first request of a
-  failed launch accepts only `gone`/`kept` or `pending`/`kept`, and the
-  retiring request accepts `gone` only with `retired`, `absent` or
-  `superseded`. Any other pair is unusable.
+  `(state, authority, reason)` triples allowed for its request: the first
+  request of a failed launch accepts only `kept`, and the retiring request
+  accepts `gone` only with `retired`, `absent` or `superseded`. `gone` must
+  carry a positive exit reason (host exited, host pid was reused, far side
+  rebooted); a pending-only reason never confirms. Any other triple is
+  unusable.
+- **Checked far-side paths.** The bundle, log and authority paths are built
+  by one helper that drops trailing slashes from the directory or home and
+  refuses an empty, relative or root-only one, then applies the validator
+  the reader and the stop use. A path they would refuse is refused before
+  anything is sent, so no Host starts at an unreachable authority.
 
 ## Ordinary native startup admission receipts
 

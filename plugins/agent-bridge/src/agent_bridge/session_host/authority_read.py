@@ -109,20 +109,22 @@ def authority_read_command(path: str) -> str:
 def final_verdict(output: str | None, marker: str) -> str | None:
     """The text after ``marker`` on the reply's final line, else ``None``.
 
-    The verdict must be the reply's one standalone final line: ``marker``
-    occurs exactly once in the whole reply (a diagnostic line that embeds it,
-    or a second verdict, makes the reply unusable) and starts the final line
-    (one trailing newline aside). Anything after the verdict -- or a marker
-    inside another line -- is never read as one. Callers pass the far side's
-    stdout untrimmed.
+    The verdict must be the reply's one standalone final line: it starts with
+    ``marker`` (one trailing newline aside), and no earlier line contains
+    ``marker`` -- a diagnostic line that embeds it, or a second verdict,
+    makes the reply unusable. Only these framing lines are checked: the
+    verdict body is single-line JSON, so text it carries (a record whose
+    ``cwd`` names the marker) is never mistaken for framing. Anything after
+    the verdict is never read as one. Callers pass the far side's stdout
+    untrimmed.
     """
     text = output or ""
     if text.endswith("\n"):
         text = text[:-1]
-    if text.count(marker) != 1:
+    earlier, _sep, final = text.rpartition("\n")
+    if not final.startswith(marker) or marker in earlier:
         return None
-    final = text.rsplit("\n", 1)[-1]
-    return final[len(marker):] if final.startswith(marker) else None
+    return final[len(marker):]
 
 
 def _json_object(text: object) -> dict[str, Any] | None:

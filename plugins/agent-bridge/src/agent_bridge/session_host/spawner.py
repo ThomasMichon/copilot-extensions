@@ -46,6 +46,7 @@ from .launch_stage import raise_launch_unsupported
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
 from .remote_stop import parse_stop_verdict, remote_stop_command
+from .ssh_destination import checked_remote_path, remote_child_path
 
 if TYPE_CHECKING:
     from .host_index import HostRecord
@@ -257,10 +258,14 @@ def build_remote_launch(
     command line). Fresh hosts use ACP lifetime: disconnect is not a stop
     request, and unqualified idle evidence cannot expire the child. The reap
     options remain accepted by the core but apply only to legacy lifetime.
-    Paths are POSIX (the far side is Linux).
+    Paths are POSIX (the far side is Linux) and must each pass
+    :func:`~.ssh_destination.checked_remote_path`, as every reader and stop
+    requires; anything else raises ``ValueError`` before a command is built.
     """
     import posixpath
 
+    for path in (bundle_remote, state_remote, log_remote):
+        checked_remote_path(path)
     state_dir = posixpath.dirname(state_remote)
     dirs = sorted({
         posixpath.dirname(p)
@@ -411,7 +416,14 @@ class CodeSpaceSpawner:
         policy_context = await asyncio.to_thread(selected_context)
         nonce = new_nonce()
         bundle_path, _sha = await asyncio.to_thread(build_session_host_bundle)
-        remote_bundle = f"{self._remote_dir}/{bundle_path.name}"
+        # Every far-side path is derived and checked before anything is sent,
+        # with the validator the readers and the stop apply.
+        remote_bundle = remote_child_path(self._remote_dir, bundle_path.name)
+        safe_sid = _safe_session_id(session_id)
+        state_remote = await self._authority_path(session_id)
+        log_remote = remote_child_path(
+            self._remote_dir, f"host-{safe_sid}-{int(time.time() * 1000)}.log",
+        )
         # Cache by content hash: only ship when the far side lacks this bundle.
         if not await self._transport.path_exists(remote_bundle):
             await self._transport.push_file(str(bundle_path), remote_bundle)
@@ -458,10 +470,6 @@ class CodeSpaceSpawner:
                 _resolve_provision_command, name, "hooks",
             )
 
-        safe_sid = _safe_session_id(session_id)
-        ts = int(time.time() * 1000)
-        state_remote = await self._authority_path(session_id)
-        log_remote = f"{self._remote_dir}/host-{safe_sid}-{ts}.log"
         reverse = list(self._reverse_forwards)
         get_reverse = getattr(self._transport, "reverse_forwards", None)
         if callable(get_reverse):
@@ -688,17 +696,12 @@ class CodeSpaceSpawner:
         )
 
     async def _authority_path(self, session_id: str) -> str:
+        """The launch's checked authority path (see :func:`remote_child_path`)."""
+        name = f"host-{_safe_session_id(session_id)}.json"
         get_home = getattr(self._transport, "home_dir", None)
         if callable(get_home):
-            home = await get_home()
-            return (
-                f"{home}/.agent-bridge/session-hosts/"
-                f"host-{_safe_session_id(session_id)}.json"
-            )
-        return (
-            f"{self._remote_dir}/hosts/"
-            f"host-{_safe_session_id(session_id)}.json"
-        )
+            return remote_child_path(await get_home(), f".agent-bridge/session-hosts/{name}")
+        return remote_child_path(self._remote_dir, f"hosts/{name}")
 
     async def can_inspect_without_wake(self) -> bool:
         is_running = getattr(self._transport, "is_running", None)

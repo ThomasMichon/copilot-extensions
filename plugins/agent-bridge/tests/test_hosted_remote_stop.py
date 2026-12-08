@@ -1065,30 +1065,86 @@ def test_only_a_well_formed_gone_verdict_confirms(
     assert verdict.reason in REASONS
 
 
-# The (state, authority) pairs each request can produce: a stop that keeps the
-# authority confirms only a gone launch whose file it kept; a retiring stop
-# confirms only once the file was retired, was already absent or names a newer
-# launch, and never confirms when the file was kept or could not be removed.
-_KEEP_ACCEPTED = {("gone", "kept"), ("pending", "kept")}
-_RETIRE_ACCEPTED = {
-    ("gone", "retired"), ("gone", "absent"), ("gone", "superseded"),
-    ("pending", "kept"), ("pending", "absent"), ("pending", "failed"),
-}
+# What the far-side script can report, written out independently of the
+# parser's table. Only these reasons are positive evidence of exit.
+_POSITIVE = ("host exited", "host pid was reused", "far side rebooted")
+# Pending reasons the script reports with no authority file to act on ...
+_WITHOUT_AUTHORITY = (
+    "authority absent", "boot id unreadable", "process view filtered",
+    "process evidence unreadable", "a recorded pid is present without an authority",
+    "session members outlived the host", "session census unsettled",
+)
+# ... and with the launch's authority file present.
+_WITH_AUTHORITY = (
+    "authority unreadable", "authority malformed", "authority names a different launch",
+    "authority version unsupported", "authority lacks process identity",
+    "host lifetime is not acp", "host identity is ambiguous", "child outlived its host",
+    "host port unreachable", "host refused the stop request", "host did not exit",
+    "boot id unreadable", "process evidence unreadable", "process view filtered",
+    "session members outlived the host", "session census unsettled",
+)
+_AUTHORITIES = ("kept", "retired", "absent", "superseded", "failed")
+
+
+def _expected(retire: bool, state: str, authority: str, reason: str) -> bool:
+    """Whether a request of this phase can produce ``(state, authority, reason)``."""
+    if state == "gone":
+        # A gone launch always carries a positive exit reason; a retiring
+        # stop reports gone only once the authority no longer names it.
+        allowed = ("retired", "absent", "superseded") if retire else ("kept",)
+        return reason in _POSITIVE and authority in allowed
+    if state != "pending":
+        return False
+    if not retire:
+        return authority == "kept" and reason in _WITHOUT_AUTHORITY + _WITH_AUTHORITY
+    if authority == "kept":
+        return reason in _WITH_AUTHORITY
+    if authority == "absent":
+        return reason in _WITHOUT_AUTHORITY
+    return authority == "failed" and reason == "authority retirement failed"
+
+
+def test_each_phase_accepts_only_its_own_verdict_triples() -> None:
+    mismatches: list[tuple[bool, str, str, str]] = []
+    for retire in (False, True):
+        for state in ("gone", "pending", "live"):
+            for authority in _AUTHORITIES:
+                for reason in sorted(REASONS):
+                    verdict = parse_stop_verdict(
+                        0, _output(state, reason, authority), retire=retire,
+                    )
+                    accepted = verdict != StopVerdict(False, "stop output malformed")
+                    if accepted != _expected(retire, state, authority, reason):
+                        mismatches.append((retire, state, authority, reason))
+                    elif accepted:
+                        assert verdict == StopVerdict(state == "gone", reason, authority)
+
+    assert mismatches == []
+    assert set(_POSITIVE + _WITHOUT_AUTHORITY + _WITH_AUTHORITY) <= REASONS
 
 
 @pytest.mark.parametrize("retire", [False, True])
-@pytest.mark.parametrize("state", ["gone", "pending"])
-@pytest.mark.parametrize("authority", ["kept", "retired", "absent", "superseded", "failed"])
-def test_each_phase_accepts_only_its_own_verdict_pairs(
-    retire: bool, state: str, authority: str,
-) -> None:
-    verdict = parse_stop_verdict(0, _output(state, "host exited", authority), retire=retire)
+@pytest.mark.parametrize("reason", [
+    "host did not exit", "host port unreachable", "host refused the stop request",
+    "authority absent", "session census unsettled", "process view filtered",
+    "authority retirement failed", "stop command failed", "stop output malformed",
+])
+def test_gone_without_a_positive_exit_reason_never_confirms(retire: bool, reason: str) -> None:
+    authority = "retired" if retire else "kept"
 
-    accepted = (_RETIRE_ACCEPTED if retire else _KEEP_ACCEPTED)
-    if (state, authority) in accepted:
-        assert verdict == StopVerdict(state == "gone", "host exited", authority)
-    else:
-        assert verdict == StopVerdict(False, "stop output malformed")
+    verdict = parse_stop_verdict(0, _output("gone", reason, authority), retire=retire)
+
+    assert verdict == StopVerdict(False, "stop output malformed")
+
+
+@pytest.mark.parametrize("retire", [False, True])
+@pytest.mark.parametrize("reason", _POSITIVE)
+def test_each_positive_exit_reason_confirms_gone(retire: bool, reason: str) -> None:
+    authority = "absent" if retire else "kept"
+
+    verdict = parse_stop_verdict(0, _output("gone", reason, authority), retire=retire)
+
+    assert verdict == StopVerdict(True, reason, authority)
 
 
 # ---------------------------------------------------------------------------

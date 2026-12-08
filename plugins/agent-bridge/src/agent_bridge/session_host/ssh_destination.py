@@ -202,6 +202,22 @@ def checked_remote_path(path: object) -> str:
     return path
 
 
+def remote_child_path(base: object, relative: str) -> str:
+    """``relative`` below the far-side directory ``base``, checked.
+
+    The one builder of far-side paths: trailing slashes on ``base`` (a home
+    reported as ``/home/u/``) are dropped, an empty, relative or root-only
+    ``base`` is refused, and the joined path must pass
+    :func:`checked_remote_path` -- the validator every reader and stop
+    applies -- so nothing is launched at a path they would refuse. Raises
+    ``ValueError`` naming no value.
+    """
+    stripped = base.rstrip("/") if isinstance(base, str) else ""
+    if not stripped.startswith("/"):
+        raise ValueError("a far-side Session Host directory must be absolute and below /")
+    return checked_remote_path(f"{stripped}/{relative}")
+
+
 def remote_failure(rc: int, err: str | None) -> str:
     """``rc=N, stderr present|empty``: how a far-side command failed.
 

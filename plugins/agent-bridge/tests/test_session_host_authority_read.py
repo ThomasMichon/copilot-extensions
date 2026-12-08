@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import shlex
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -56,6 +57,12 @@ def _reply(status: object, record: object = None, **extra: object) -> str:
     (0, _reply("absent") + "\n\n", _UNREADABLE),
     (0, _reply("absent") + "\n" + _reply("absent"), _UNREADABLE),
     (0, "note " + _reply("absent"), _UNREADABLE),
+    (0, "note " + READ_MARKER + "\n" + _reply("absent"), _UNREADABLE),
+    # Only framing lines are checked: a record may carry the marker as text.
+    (0, _reply("present", json.dumps({"cwd": "/w/" + READ_MARKER})),
+     AuthorityRead("present", {"cwd": "/w/" + READ_MARKER})),
+    (0, "banner\n" + _reply("present", json.dumps({"cwd": READ_MARKER})) + "\n",
+     AuthorityRead("present", {"cwd": READ_MARKER})),
     (0, _reply("absent", extra=1), _UNREADABLE),
     (0, _reply("gone"), _UNREADABLE),
     (0, _reply(["absent"]), _UNREADABLE),
@@ -96,6 +103,8 @@ def _entry(root: Path, kind: str) -> Path:
     elif kind == "dangling":
         path.symlink_to(root / "never-written.json")
     elif kind == "fifo":
+        if sys.platform == "win32":
+            pytest.skip("POSIX FIFO required")
         os.mkfifo(path)
     elif kind == "directory":
         path.mkdir()
@@ -180,6 +189,31 @@ async def test_the_ready_poll_waits_through_an_unusable_authority(
             timeout=60,
         )
     assert transport.reads >= 2
+
+
+@linux_only
+@pytest.mark.asyncio
+async def test_a_record_naming_the_marker_is_read_and_ready(tmp_path: Path) -> None:
+    # The marker inside the record's own text is not a framing line: the far
+    # side reads it as present and the ready poll accepts it.
+    record = {
+        "session_id": "s1", "nonce": NONCE, "port": 51000, "pid": 7, "child_pid": 8,
+        "cwd": f"/w/{READ_MARKER}\n{READ_MARKER}",
+    }
+    path = tmp_path / "host-s1.json"
+    path.write_text(json.dumps(record))
+    spawner = sp.CodeSpaceSpawner(
+        cast(sp.RemoteTransport, _LocalFarSide()), remote_dir=str(tmp_path), ready_timeout=5,
+    )
+
+    read = await asyncio.wait_for(_read(path), timeout=60)
+    ready = await asyncio.wait_for(
+        spawner._poll_state(str(path), str(tmp_path / "host.log"), session_id="s1", nonce=NONCE),
+        timeout=60,
+    )
+
+    assert read == AuthorityRead("present", record)
+    assert ready == record
 
 
 @pytest.mark.asyncio
