@@ -310,7 +310,7 @@ function Ensure-Uv {
         [Parameter(Mandatory)][string]$InstallRoot,
         [string]$ToolDirectory = 'tool',
         [bool]$AcquireIfMissing = $true,
-        [string]$BootstrapVersion = '0.12.6'
+        [string]$BootstrapVersion = '0.13.8'
     )
 
     $existing = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
@@ -345,10 +345,10 @@ function Ensure-Uv {
     }
     if ($arch -eq 'AMD64') {
         $asset = 'uv-x86_64-pc-windows-msvc.zip'
-        $expectedSha256 = 'df7cb9f243eae1621400d4fcf5b1b3d90f20e264ece91b64deb3b0078abca6ef'
+        $expectedSha256 = '529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8'
     } elseif ($arch -eq 'ARM64') {
         $asset = 'uv-aarch64-pc-windows-msvc.zip'
-        $expectedSha256 = '6dda514fbbe3152d980758e0f6347116060114d7d24932fc0ea5d8063f8b253a'
+        $expectedSha256 = '59e6d919bed1f72035e622a7c930058f08a8931c4c78ceaf9f56e7fb74dd2c48'
     } else {
         Write-Fail "uv bootstrap does not support Windows architecture: $arch"
         return $null
@@ -449,26 +449,60 @@ function Get-InstallerManagedSignedBasePython {
 function Get-SignedBasePython {
     param([version]$MinimumVersion = [version]'3.10')
     if ($env:OS -ne 'Windows_NT') { return $null }
+    $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITEW6432')
+    if (-not $hostArch) { $hostArch = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE') }
+    $isArm64 = ($hostArch -eq 'ARM64')
+    $getPeArch = {
+        param([string]$Path)
+        $fs = $null
+        try {
+            $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            $hdr = New-Object byte[] 64
+            if ($fs.Read($hdr, 0, 64) -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { return '' }
+            $peOffset = [BitConverter]::ToInt32($hdr, 0x3C)
+            if ($peOffset -lt 0 -or $peOffset -gt ($fs.Length - 6)) { return '' }
+            [void]$fs.Seek($peOffset, [IO.SeekOrigin]::Begin)
+            $sig = New-Object byte[] 6
+            if ($fs.Read($sig, 0, 6) -lt 6 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0 -or $sig[3] -ne 0) { return '' }
+            switch ([BitConverter]::ToUInt16($sig, 4)) {
+                0xAA64 { return 'ARM64' }
+                0x8664 { return 'AMD64' }
+                0x014C { return 'X86' }
+                default { return '' }
+            }
+        } catch { return '' } finally { if ($null -ne $fs) { $fs.Dispose() } }
+    }
     $cands = @()
     if (Get-Command py -ErrorAction SilentlyContinue) {
         foreach ($v in '3.13', '3.12', '3.11', '3.10') {
             if ([version]$v -lt $MinimumVersion) { continue }
-            $result = Invoke-NativeCapture { & py "-$v" -c 'import sys;print(sys.executable)' }
-            if ($result.ExitCode -eq 0 -and $result.Output) {
-                $cands += $result.Output
+            $selectors = if ($isArm64) { @("-$v-arm64", "-$v") } else { @("-$v") }
+            foreach ($sel in $selectors) {
+                $result = Invoke-NativeCapture { & py $sel -c 'import sys;print(sys.executable)' }
+                if ($result.ExitCode -eq 0 -and $result.Output) {
+                    $cands += $result.Output
+                }
             }
         }
     }
+    $emulatedFallback = $null
     foreach ($c in ($cands | Select-Object -Unique)) {
         if (Test-Path $c) {
             try {
                 if ((Get-AuthenticodeSignature $c).Status -eq 'Valid') {
+                    if ($isArm64) {
+                        $peArch = & $getPeArch $c
+                        if ($peArch -eq 'AMD64' -or $peArch -eq 'X86') {
+                            if (-not $emulatedFallback) { $emulatedFallback = $c }
+                            continue
+                        }
+                    }
                     return $c
                 }
             } catch {}
         }
     }
-    return $null
+    return $emulatedFallback
 }
 
 function New-SignedVenv {

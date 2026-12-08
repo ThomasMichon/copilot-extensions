@@ -1,0 +1,11 @@
+{
+  "comment": "Prefer native ARM64 signed Python over emulated x64/x86 Python in Get-SignedBasePython on Windows ARM64 hosts",
+  "changes": [
+    { "plugin": "agent-bridge", "type": "patch" },
+    { "plugin": "agent-containers", "type": "patch" },
+    { "plugin": "agent-machines", "type": "patch" },
+    { "plugin": "agent-mcp", "type": "patch" },
+    { "plugin": "agent-worktrees", "type": "patch" },
+    { "plugin": "budget-guidance", "type": "patch" }
+  ]
+}
