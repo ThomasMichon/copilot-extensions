@@ -35,6 +35,7 @@ SCHEMA = "copilot-extensions.footprint-migration-runner"
 RECEIPT_SCHEMA = "copilot-extensions.footprint-migration-runner-receipt"
 RUNNER_SERVICE = "worktree-manager-footprint-migrate"
 INVOKER_WAIT_S = 60.0
+BIND_WAIT_S = 30.0
 _TAIL = 20
 
 Progress = Callable[[str], None]
@@ -87,10 +88,17 @@ def alive(pid: int, started: int | None, enumerator: processes.Enumerator) -> bo
 
 
 def active(home: Path, enumerator: processes.Enumerator) -> dict[str, Any] | None:
-    """The recorded runner while it may still be running."""
+    """The recorded runner while it may still be running.
+
+    An uncertain launch that never learned its runner's PID stays active until
+    that runner binds its own identity or the launch is settled: the invoker's
+    exit is no evidence the runner is gone.
+    """
     state = read_state(home)
     if state is None or state.get("status") == "finished":
         return None
+    if state.get("status") == "launch-uncertain" and not isinstance(state.get("pid"), int):
+        return state
     pid = state.get("pid") or state.get("invokerPid")
     if not isinstance(pid, int):
         return None
@@ -177,14 +185,20 @@ def _archive(home: Path) -> None:
 
 
 @contextlib.contextmanager
-def _launch_lock(home: Path) -> Iterator[bool]:
-    """Hold ``runner/launch.lock`` without waiting; yields whether this caller holds it."""
+def _launch_lock(
+    home: Path, *, wait: float = 0.0, sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> Iterator[bool]:
+    """Hold ``runner/launch.lock``, trying for up to ``wait`` seconds; yields whether held."""
     folder = runner_dir(home)
     folder.mkdir(parents=True, exist_ok=True)
+    deadline = monotonic() + wait
     with (folder / "launch.lock").open("a+b") as handle:
-        if not _try_lock_file_once(handle):
-            yield False
-            return
+        while not _try_lock_file_once(handle):
+            if monotonic() >= deadline:
+                yield False
+                return
+            sleep(0.25)
         try:
             yield True
         finally:
@@ -216,8 +230,14 @@ def _launch_held(
 ) -> dict[str, Any]:
     running = active(home, enumerator)
     if running is not None:
-        refusals = [*refusals, {"step": "detach", "reason": "runner-active",
-                                "pid": running.get("pid") or running.get("invokerPid")}]
+        unidentified = _unidentified(running)
+        refusal: dict[str, Any] = {
+            "step": "detach", "reason": "runner-active",
+            "pid": None if unidentified else running.get("pid") or running.get("invokerPid"),
+        }
+        if unidentified:
+            refusal["advice"] = _SETTLE_ADVICE
+        refusals = [*refusals, refusal]
     if refusals:
         return {**base, "outcome": "refused", "refusals": refusals}
     folder = runner_dir(home)
@@ -287,17 +307,76 @@ def _launch_uncertain(
     pid: int | None, started: int | None,
 ) -> dict[str, Any]:
     """Keep the run reserved for a runner whose launch neither succeeded nor ended."""
-    _update(home, status="launch-uncertain", pid=pid, pidStarted=started, error=detail)
+    state = _update(home, status="launch-uncertain", pid=pid, pidStarted=started, error=detail)
+    advice = [
+        "the launch failed but its runner may still be running and may still "
+        "migrate once this command exits: check "
+        "'worktree-manager footprint migrate --status' before retrying",
+    ]
+    if _unidentified(state):
+        advice.append(_SETTLE_ADVICE)
     return {
         **base, "outcome": "launch-uncertain", "pid": pid, "runId": run_id,
         "runnerDir": str(runner_dir(home)), "error": detail,
-        "status": "worktree-manager footprint migrate --status",
-        "advice": [
-            "the launch failed but its runner may still be running and may still "
-            "migrate once this command exits: check "
-            "'worktree-manager footprint migrate --status' before retrying",
-        ],
+        "status": "worktree-manager footprint migrate --status", "advice": advice,
     }
+
+
+_SETTLE_ADVICE = (
+    "the runner's PID is unknown, so the launch stays reserved until it records itself; "
+    "once no runner for it is running, clear it with "
+    "'worktree-manager footprint migrate --settle-launch'"
+)
+
+
+def _unidentified(state: dict[str, Any]) -> bool:
+    return state.get("status") == "launch-uncertain" and not isinstance(state.get("pid"), int)
+
+
+def settle(
+    home: Path, enumerator: processes.Enumerator | None = None,
+) -> dict[str, Any]:
+    """Release an uncertain launch's reservation once nothing shows its runner running.
+
+    Refuses while the recorded PID is alive or any process carries the run's ID.
+    The run ID is withdrawn under the launch lock, so a runner that starts later
+    finds itself superseded when it binds and migrates nothing.
+    """
+    enumerate_now = enumerator or processes.enumerate_processes
+    base = {"action": "footprint-migrate", "mode": "settle-launch", "runnerDir": str(runner_dir(home))}
+    with _launch_lock(home) as held:
+        if not held:
+            return {**base, "outcome": "refused",
+                    "refusals": [{"step": "detach", "reason": "runner-launching"}]}
+        state = read_state(home) or {}
+        if state.get("status") != "launch-uncertain":
+            return {**base, "outcome": "refused", "refusals": [
+                {"step": "detach", "reason": "nothing-to-settle", "status": state.get("status")},
+            ]}
+        run_id = state.get("runId")
+        pid, started = state.get("pid"), state.get("pidStarted")
+        try:
+            listed = enumerate_now()
+        except OSError as error:
+            return {**base, "outcome": "refused", "refusals": [
+                {"step": "detach", "reason": "census-unavailable", "detail": str(error)},
+            ]}
+        live = {
+            process.pid for process in listed
+            if isinstance(run_id, str) and run_id in (process.cmdline or "")
+        }
+        if isinstance(pid, int) and alive(
+            pid, started if isinstance(started, int) else None, lambda: listed,
+        ):
+            live.add(pid)
+        if live:
+            return {**base, "outcome": "refused", "refusals": [
+                {"step": "detach", "reason": "runner-may-be-running", "pids": sorted(live)},
+            ]}
+        settled_at = states.utc_now()
+        _update(home, status="finished", outcome="launch-settled", runId=None,
+                settledRunId=run_id, settledAt=settled_at, finishedAt=settled_at)
+    return {**base, "outcome": "launch-settled", "runId": run_id}
 
 
 def _wait_for(
@@ -436,12 +515,36 @@ def _owns(home: Path, run_id: str | None) -> bool:
     return run_id is None or (read_state(home) or {}).get("runId") == run_id
 
 
+def _bind(
+    home: Path, run_id: str | None, enumerator: processes.Enumerator, wait: float,
+    sleep: Callable[[float], None], monotonic: Callable[[], float],
+) -> str | None:
+    """Record this runner's identity while its run is still the recorded one.
+
+    Serialized with launches and ``settle`` by the launch lock, so a run settled or
+    superseded before this point never starts migrating. ``None`` once bound, else
+    the refusal reason.
+    """
+    with _launch_lock(home, wait=wait, sleep=sleep, monotonic=monotonic) as held:
+        if not held:
+            return "runner-unbound"
+        if not _owns(home, run_id):
+            return "runner-superseded"
+        me = os.getpid()
+        try:
+            mine = identity(me, enumerator)
+        except OSError:
+            mine = None
+        _update(home, status="running", pid=me, pidStarted=mine, runningAt=states.utc_now())
+    return None
+
+
 def run(
     home: Path, invoker: int, migrate: Callable[[Progress], dict[str, Any]], *,
     run_id: str | None = None,
     enumerator: processes.Enumerator = processes.enumerate_processes,
     wait: float = INVOKER_WAIT_S, sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
+    monotonic: Callable[[], float] = time.monotonic, bind_wait: float = BIND_WAIT_S,
 ) -> dict[str, Any]:
     """The runner: wait for the invoker, migrate, then write the receipt.
 
@@ -458,16 +561,12 @@ def run(
     if not _wait_for(invoker, started if isinstance(started, int) else None, enumerator, wait,
                      sleep, monotonic):
         progress(f"invoker {invoker} still running after {wait:.0f}s; the drain waits for it")
-    if not _owns(home, run_id):
+    refused = _bind(home, run_id, enumerator, bind_wait, sleep, monotonic)
+    if refused is not None:
         return {"action": "footprint-migrate", "outcome": "refused", "refusals": [
-            {"step": "detach", "reason": "runner-superseded", "runId": run_id},
+            {"step": "detach", "reason": refused, "runId": run_id},
         ]}
     me = os.getpid()
-    try:
-        mine = identity(me, enumerator)
-    except OSError:
-        mine = None
-    _update(home, status="running", pid=me, pidStarted=mine, runningAt=states.utc_now())
     progress(f"runner {me} started")
     try:
         result = migrate(progress)
@@ -512,6 +611,8 @@ def status(
         return report
     if state.get("status") != "finished":
         report["running"] = active(home, enumerator) is not None
+        if _unidentified(state):
+            report["settle"] = _SETTLE_ADVICE
     receipt = _read(folder / "receipt.json")
     if receipt is not None:
         recorded = receipt.get("result")

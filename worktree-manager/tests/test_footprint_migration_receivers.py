@@ -6,6 +6,7 @@ process is touched.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
@@ -115,6 +116,10 @@ class World:
         self.failures: dict[tuple[str, str], int] = {}
         # Failures that act on nothing the first time only.
         self.once: dict[tuple[str, str], int] = {}
+        # (app, launcher side) whose stop succeeds while the process outlives it for
+        # this many process scans, as a server that acknowledges shutdown before exiting.
+        self.lingering: dict[tuple[str, str], int] = {}
+        self._exiting: dict[str, int] = {}
         self.environments: list[Mapping[str, str]] = []
         self.retired: list[Path] = []
         self.outcomes: list[str] = []
@@ -153,7 +158,13 @@ class World:
         return "new" if ".copilot-extensions" in (process.cmdline or "") else "legacy"
 
     def enumerate(self) -> list[ProcessInfo]:
-        return list(self.running.values())
+        found = list(self.running.values())
+        for app in list(self._exiting):
+            self._exiting[app] -= 1
+            if self._exiting[app] <= 0:
+                del self._exiting[app]
+                self.running.pop(app, None)
+        return found
 
     def runner(
         self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path,
@@ -173,7 +184,10 @@ class World:
             return self.failures[key]
         if app in [service.app for service in services.SERVICES]:
             if verb == services.service(app).stop:
-                self.running.pop(app, None)
+                if (app, side) in self.lingering:
+                    self._exiting[app] = self.lingering[(app, side)]
+                else:
+                    self.running.pop(app, None)
             elif verb == services.service(app).start:
                 self.start(app, side)
         return self.codes.get(key, 0)
@@ -601,6 +615,132 @@ def test_a_failed_activation_restores_launchers_and_the_outgoing_manager(home: P
     assert journal(result)["state"] == "failed"
     resumed = next(step["result"] for step in result["steps"] if step["step"] == "resume")
     assert resumed["started"] == ["agent-dispatch"]
+
+
+def test_an_incoming_writer_outliving_its_stop_keeps_the_incoming_footprint(
+    home: Path,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    # The incoming coordinator acknowledges its stop but never exits.
+    world.lingering[("agent-dispatch", "new")] = 10**6
+    footprints = FakeFootprints(
+        home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
+        unactivated=("worktree-manager",),
+    )
+
+    result = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert result["outcome"] == "failed", result
+    recorded = journal(result)
+    assert recorded["state"] == "switched"
+    assert "still running after their stop" in recorded["compensationError"]
+    unswitch = next(step for step in result["steps"] if step["step"] == "unswitch")
+    assert unswitch["result"]["stopped"] == ["agent-dispatch"]
+    assert [holder["class"] for holder in unswitch["result"]["waitingFor"]] == ["service"]
+    # Nothing was handed back while it can still write the incoming state.
+    assert selector(home) == "new\n"
+    assert (services.bin_dir(home) / launcher_name("agent-dispatch")).read_text(
+        encoding="utf-8",
+    ) == "new agent-dispatch\n"
+    assert world.retired == []
+
+
+def test_compensation_waits_for_incoming_writers_to_exit_before_restoring(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".worktree-manager" / "current-version", "1.0\n")
+    install_launcher(home, "worktree-manager", "legacy worktree-manager\n")
+    legacy_bin = tree(services.bin_dir(home))
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+    # The incoming coordinator exits two process scans after acknowledging its stop.
+    world.lingering[("agent-dispatch", "new")] = 2
+    footprints = FakeFootprints(
+        home, {**DISPATCH, "worktree-manager": ("2.0", ("worktree-manager",))},
+        unactivated=("worktree-manager",),
+    )
+    restore = services.restore
+    running_at_restore: list[str | None] = []
+
+    def recording_restore(target: Path, record: dict[str, Any], directory: Path) -> Any:
+        running_at_restore.append(world.side("agent-dispatch"))
+        return restore(target, record, directory)
+
+    monkeypatch.setattr(services, "restore", recording_restore)
+
+    result = migration.apply(
+        home, world.steps(footprints), owner_session="session-1", drain_timeout=30,
+        drain_interval=0, enumerator=world.enumerate,
+    )
+
+    assert result["outcome"] == "failed", result
+    assert journal(result)["state"] == "failed"
+    # The outgoing launchers came back only once the incoming coordinator had exited.
+    assert running_at_restore == [None]
+    assert selector(home) == "legacy\n"
+    assert tree(services.bin_dir(home)) == legacy_bin
+    assert world.side("agent-dispatch") == "legacy"
+
+
+def test_rollback_keeps_services_an_earlier_kept_failure_left_down(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatch_profile(home)
+    write(home / ".agent-vault" / "current-version", "0.2.0\n")
+    write(home / ".agent-vault" / "config.json", "{}\n")
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    world.start("agent-dispatch", "legacy")
+    footprints = FakeFootprints(home, {**DISPATCH, "agent-vault": ("0.2.0", ("agent-vault",))})
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    # As a kept failure leaves it: the coordinator is down and the journal owes it a start.
+    path = states.migration_dir(home, applied["migrationId"]) / "journal.json"
+    recorded = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({
+        **recorded, "state": "switched", "keepError": "StepFailed: services left stopped",
+        "restart": ["agent-dispatch"],
+    }), encoding="utf-8")
+    world.running.pop("agent-dispatch")
+    # On the way back the vault cannot start once the coordinator has written legacy state.
+    world.failures[("agent-vault", "start")] = 5
+    start = world.start
+
+    def writing_start(app: str, side: str) -> None:
+        start(app, side)
+        if app == "agent-dispatch" and side == "legacy":
+            write(home / ".agent-dispatch" / "data" / "late.json", "{}\n")
+
+    monkeypatch.setattr(world, "start", writing_start)
+
+    rolled = run(migration.rollback, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert rolled["outcome"] == "failed", rolled
+    assert "incoming services wrote state" in rolled["error"]
+    assert selector(home) == "legacy\n"
+    keep = next(step for step in rolled["steps"] if step["step"] == "keep")
+    assert keep["result"]["started"] == ["agent-dispatch"]
+    assert world.side("agent-dispatch") == "legacy"
+    # The next recovery still owes both services a start.
+    assert journal(rolled)["restart"] == ["agent-dispatch", "agent-vault"]
+    advice = " | ".join(detaching.summarize(rolled, "legacy")["advice"])
+    assert "migrate --apply --detach" in advice
+
+    # The advised re-apply starts the vault that the kept rollback left down.
+    del world.failures[("agent-vault", "start")]
+    reapplied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert reapplied["outcome"] == "applied", reapplied
+    switched = next(step["result"] for step in reapplied["steps"] if step["step"] == "switch")
+    assert switched["restart"] == ["agent-vault"]
+    assert sorted(switched["started"]) == ["agent-dispatch", "agent-vault"]
+    assert world.side("agent-vault") == "new" and world.side("agent-dispatch") == "new"
 
 
 def reasons(report: dict[str, Any]) -> set[str]:

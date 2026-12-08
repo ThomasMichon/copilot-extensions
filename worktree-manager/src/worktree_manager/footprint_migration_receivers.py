@@ -244,6 +244,9 @@ class ReceiverSteps:
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
         self.stopped: list[str] = []
+        # Services an earlier kept failure left down; a rollback's switch, and a keep
+        # after it, start them beside the ones quiesce stopped.
+        self.owed: list[str] = []
         self.started: list[str] = []
         self.activated = False
         self.incoming_snapshot: Path | None = None
@@ -368,13 +371,11 @@ class ReceiverSteps:
         return done, failures
 
     def _running(self, context: Context, roots: list[Path]) -> list[str]:
-        found = processes.census(roots, **context.census_options())
+        found = processes.census(roots, **context.census_options(incoming=True))
         return list(services.services(found.holders))
 
     def _incoming_roots(self, context: Context) -> list[Path]:
-        if context.direction == FORWARD:
-            return context.state.new_roots()
-        return context.state.legacy_roots()
+        return context.census_roots(incoming=True)
 
     def _notes(self, apps: Sequence[str]) -> list[str]:
         return [note for app in apps if (note := services.service(app).note)]
@@ -426,7 +427,17 @@ class ReceiverSteps:
     def switch(self, context: Context) -> dict[str, Any]:
         home = context.home
         folder = self._snapshot_dir(home, context.migration_id)
-        starting = list(self.stopped)
+        # An earlier kept failure may have left services down; its journal names them,
+        # and this switch (or a keep after it) owes them a start too.
+        known = {service.app for service in services.SERVICES}
+        self.owed = [
+            app for app in states.owed_starts(
+                home, forward=context.direction == FORWARD, current=context.migration_id,
+            )
+            if app in known and app not in self.stopped
+        ]
+        context.restart = list(self.owed)
+        starting = [*self.stopped, *self.owed]
         if context.direction == FORWARD:
             commands = sorted({command for app in self.apps for command in app.commands})
             services.snapshot(home, commands, folder)
@@ -451,9 +462,8 @@ class ReceiverSteps:
             self.activated = True
             result = {"launchers": services.restore(home, record, source),
                       "manager": self._hand_off(context, home / ".worktree-manager")}
-            # A kept failure may have left services it stopped down; its journal names them.
-            known = {service.app for service in services.SERVICES}
-            starting += [app for app in applied.get("restart", ()) if app in known]
+        if self.owed:
+            result["restart"] = list(self.owed)
         result["started"], failures = self._attempt_start(context, starting)
         result["notes"] = self._notes(result["started"])
         if failures:
@@ -488,10 +498,11 @@ class ReceiverSteps:
     def unswitch(self, context: Context) -> dict[str, Any]:
         """Put the outgoing launchers back before the selector returns to it.
 
-        Stops the incoming services, then restores the outgoing launchers. Any failure
-        raises while the incoming side is still selected, so the caller keeps it rather
-        than pairing the outgoing selector with incoming launchers. The Manager daemon
-        is handed back by :meth:`restored`, once the selector names the outgoing side.
+        Stops the incoming services and waits for every incoming writer to exit,
+        then restores the outgoing launchers. Any failure raises while the incoming
+        side is still selected, so the caller keeps it rather than pairing the
+        outgoing selector with incoming launchers. The Manager daemon is handed
+        back by :meth:`restored`, once the selector names the outgoing side.
         """
         if not self.activated:
             return {"status": "nothing-switched"}
@@ -499,6 +510,16 @@ class ReceiverSteps:
         # Activation may itself start services, so stop every incoming one found running.
         running = set(self.started) | set(self._running(context, self._incoming_roots(context)))
         result: dict[str, Any] = {"stopped": self._stop(context, sorted(running))}
+        # A stop is acknowledged before its server exits: nothing moves back to the
+        # outgoing side, nor is its state compared, while an incoming writer remains.
+        found = processes.drain(
+            self._incoming_roots(context), timeout=context.drain_timeout,
+            interval=context.drain_interval, **context.census_options(incoming=True),
+        )
+        if found.holders:
+            result["waitingFor"] = [services.classify(process) for process in found.holders]
+            pids = ", ".join(str(process.pid) for process in found.holders)
+            raise StepFailed([f"incoming writers still running after their stop: {pids}"], result)
         folder = self._snapshot_dir(home, context.migration_id)
         record = services.read_snapshot(folder)
         if record is None:
@@ -585,7 +606,9 @@ class ReceiverSteps:
                 )
             except Exception as error:  # noqa: BLE001 - the services still start
                 failures.append(f"manager hand-off failed: {_failure(error)}")
-        result["started"], started_failures = self._attempt_start(context, self.stopped)
+        result["started"], started_failures = self._attempt_start(
+            context, [*self.stopped, *self.owed],
+        )
         failures += started_failures
         if failures:
             raise StepFailed(failures, result)

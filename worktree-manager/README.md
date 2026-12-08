@@ -234,11 +234,11 @@ application installation or its configuration to the legacy installer/root.
 
 ## Footprint migration
 
-`worktree-manager footprint migrate --plan|--apply|--rollback|--status` moves a user's
+`worktree-manager footprint migrate --plan|--apply|--rollback|--status|--settle-launch` moves a user's
 durable state between the legacy per-app roots (`~/.<app>`) and the app
 footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
-0 = planned, applied, rolled back, detached or status read; 2 = refused;
-3 = stopped before copying; 1 = failed.
+0 = planned, applied, rolled back, detached, status read or launch settled;
+2 = refused; 3 = stopped before copying; 1 = failed.
 
 - `--plan` is read-only. It assesses the next move (apply from the legacy
   selector, rollback otherwise) and reports the state map, the current
@@ -263,6 +263,9 @@ footprint (`~/.copilot-extensions/apps/<app>`). It prints JSON. Exit codes:
   `~/.copilot-extensions/footprint-migration/<migration-id>/`. Rollback uses
   it to copy back only files that changed or were created on the new side. A
   re-apply quarantines new-side files that legacy deleted since the rollback.
+- Runtime scaffolding (`snapshots/`, launch scripts and other installer-owned
+  files) is left out of application roots only; registered project roots are
+  copied, journaled and verified whole.
 - Destination roots reached through a symlink or junction, linked legacy
   roots and unreadable state directories refuse rather than being skipped.
 - The copy is verified before the selector changes. Once the incoming
@@ -297,14 +300,20 @@ The steps around the copy run through the Manager's own entry points:
   hosting session pinned. Their output goes to the journal's `services.log`.
 - A failure before the switch commits restarts what quiesce stopped through
   the outgoing launchers. A failed activation first stops the incoming
-  services and restores the outgoing launchers while the incoming footprint
+  services and waits (up to `--drain-timeout`) for every process running from
+  the incoming roots to exit, since a stop acknowledgement does not prove the
+  writer has exited; a writer still running keeps the incoming footprint
+  selected. It then restores the outgoing launchers while the incoming footprint
   is still selected; only then does the selector switch back, after which the
   Manager daemon is handed back under the outgoing selection (a failed
   hand-back is journaled as `handoffError` and named in the receipt). If that
   restore or the switch back fails, the incoming footprint stays selected with
   its own launchers and its services are started again; services it leaves
   stopped are recorded in its journal (`restart`) and the rollback starts
-  them. Each start is attempted for every service, and the failures are
+  them. If the rollback itself has to keep the legacy footprint, that roster
+  stays in what it restarts and in its own journal, and the advised re-apply
+  starts what it still owes. Each start is
+  attempted for every service, and the failures are
   reported together rather than stopping at the first. A stop that fails
   still reports the stops it confirmed.
 
@@ -322,7 +331,12 @@ be released or services a timed-out drain could not restart. `--status` reads
 them (read-only). The runner's PID is recorded with its start time at spawn,
 so a reused PID is never taken for it. A second `--detach` refuses while a
 runner is active, including after a `launch-uncertain` launch whose child may
-have survived a failed spawn cleanup.
+have survived a failed spawn cleanup. When that launch never learned the
+child's PID, the reservation outlives the invoker until the child records its
+own identity (under the launch lock) or the operator runs
+`footprint migrate --settle-launch`, which refuses while any process carrying
+the run ID, or the recorded runner, is still running; a child that starts
+after settlement finds its run superseded and migrates nothing.
 
 The procedure (plan, detached apply, verify, rollback drill, re-apply, soak,
 then the fleet one machine at a time) and the remaining gaps are in the

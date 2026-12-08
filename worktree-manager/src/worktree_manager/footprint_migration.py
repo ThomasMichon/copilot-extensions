@@ -57,6 +57,9 @@ class Context:
     manager_daemons: tuple[processes.ProcessInfo, ...] = ()
     steps: list[dict[str, Any]] = field(default_factory=list)
     quiesced: bool = False
+    # Services an earlier kept failure left down that this migration's switch starts;
+    # a failed keep owes them a start just like the services quiesce stopped.
+    restart: list[str] = field(default_factory=list)
     # Set once the selector may point at the incoming footprint; cleared only after
     # a completed compensating switch. While set, the outgoing side is never resumed.
     switch_committed: bool = False
@@ -75,15 +78,17 @@ class Context:
         self.steps.append({"step": name, "result": result})
         self.emit(f"{name}: done")
 
-    def census_roots(self) -> list[Path]:
-        roots = self.state.legacy_roots() if self.direction == FORWARD else self.state.new_roots()
+    def census_roots(self, *, incoming: bool = False) -> list[Path]:
+        """The outgoing (or, with ``incoming``, the incoming) footprint's state roots."""
+        legacy = (self.direction == FORWARD) != incoming
+        roots = self.state.legacy_roots() if legacy else self.state.new_roots()
         # The suite root also holds this migration's journal and maintenance record;
         # its legacy project state is written only by agent-worktrees processes.
         suite = os.path.normcase(str(self.suite))
         return [root for root in roots if os.path.normcase(str(root)) != suite]
 
-    def census_options(self) -> dict[str, Any]:
-        roots = self.census_roots()
+    def census_options(self, *, incoming: bool = False) -> dict[str, Any]:
+        roots = self.census_roots(incoming=incoming)
         return {
             "protected": [self.home / f".{app}" for app in states.SSH_CARRIERS],
             "session_hosts": [root / "psmux" for root in roots],
@@ -428,19 +433,21 @@ def _settle(context: Context) -> dict[str, Any] | None:
 
 
 def _quiesced(context: Context) -> list[str]:
-    """The services this migration's quiesce step reported stopping."""
+    """The services owed a start: those quiesce reported stopping, and those the
+    switch adopted from an earlier kept failure."""
     return sorted({
         app for step in context.steps
         if step.get("step") == "quiesce" and isinstance(step.get("result"), dict)
         for app in step["result"].get("stopped", ()) if isinstance(app, str)
-    })
+    } | set(context.restart))
 
 
 def _keep(context: Context, steps: Steps, journal: dict[str, Any]) -> None:
     """The incoming side stays selected: start its services, recording any failure.
 
-    A failed keep can leave services quiesce stopped down; ``restart`` names them,
-    so a rollback of this migration starts them on the outgoing side.
+    A failed keep can leave owed services down; ``restart`` names them, so the
+    opposite migration (the rollback of a kept apply, or the re-apply after a kept
+    rollback) starts them too.
     """
     try:
         _run(context, "keep", lambda: steps.keep(context))
@@ -586,7 +593,9 @@ def _receipt(context: Context, journal: dict[str, Any], outcome: str) -> dict[st
 
 def _exit_code(result: dict[str, Any]) -> int:
     outcome = result.get("outcome")
-    if result.get("mode") in ("plan", "status") or outcome in ("applied", "rolled-back", "detached"):
+    if result.get("mode") in ("plan", "status") or outcome in (
+        "applied", "rolled-back", "detached", "launch-settled",
+    ):
         return 0
     return {"refused": _REFUSED, "stopped-before-copy": _STOPPED}.get(str(outcome), _FAILED)
 
@@ -606,6 +615,9 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument("--rollback", action="store_true", help="return to the legacy footprint")
     mode.add_argument("--status", action="store_true", help=(
         "the detached runner's state, receipt and recent progress (read-only)"
+    ))
+    mode.add_argument("--settle-launch", action="store_true", help=(
+        "release an uncertain detached launch once no runner for it is running"
     ))
     migrate.add_argument("--owner-session", help=(
         "session that owns the maintenance record (default: COPILOT_AGENT_SESSION_ID)"
@@ -679,8 +691,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.footprint is not None and (args.source or args.ref):
         parser.error("--footprint is already prepared; --source and --ref prepare one")
     home = Path.home()
-    if args.status:
-        result = detaching.status(home)
+    if args.status or args.settle_launch:
+        result = detaching.status(home) if args.status else detaching.settle(home)
         print(json.dumps(result, indent=2))
         return _exit_code(result)
     footprint = None if args.footprint is None else args.footprint.absolute()

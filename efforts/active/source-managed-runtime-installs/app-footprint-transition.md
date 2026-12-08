@@ -724,6 +724,8 @@ Sequence, as a Manager-owned `footprint migrate` with `--plan`, `--apply` and
      the generated per-session registries (`status-monitor*.d`). Other
      drop-in directories, such as agent-bridge's `providers.d` and
      agent-worktrees' `config.d`, are durable configuration and move.
+     Installer-owned runtime scaffolding (`snapshots/`, launch scripts) is
+     excluded from application roots only; project roots move whole.
    - Mappings cover every app and every project named by either footprint's
      registry or present under `<suite>/repos`, even when the legacy
      destination does not exist yet, so state first created on the new side
@@ -833,7 +835,11 @@ the Manager's own entry points.
   machine. Verbs and setup run with the hosting session's pinned roots and
   interpreter removed, and log to the journal's `services.log`.
 - **Unswitch** stops what the switch started, plus any incoming service found
-  running, since activation can start services itself. When activation had
+  running, since activation can start services itself. A stop
+  acknowledgement does not prove the writer exited (Dispatch acknowledges
+  before its server exits), so unswitch then drains the incoming roots with
+  the drain timeout; a writer still running fails compensation and **Keep**
+  takes over. When activation had
   begun, it then restores the outgoing launchers while the incoming footprint
   is still selected, so a failed restore lands in the compensation-failure
   path (the incoming selection is kept, its launchers are put back and
@@ -847,8 +853,10 @@ the Manager's own entry points.
   start is attempted for every service; the failures are reported together.
   A failed selector switch back also keeps the incoming selection. When keep
   leaves services stopped, its journal records them (`restart`) and the
-  advised rollback starts them too. A stop that fails or raises keeps the
-  stops already confirmed in the receipt.
+  advised rollback starts them too; if that rollback must keep the legacy
+  footprint in turn, the roster stays in its keep start list and its own
+  journal, and the advised re-apply starts what it still owes. A stop that
+  fails or raises keeps the stops already confirmed in the receipt.
 - **Detached runner.** Quiesce and the drain end processes the invoking
   session depends on, and a hosting session's own host holds migrated state.
   `--apply --detach` (or `--rollback --detach`) runs the plan's checks in
@@ -871,7 +879,11 @@ the Manager's own entry points.
   reads as a live runner. A second `--detach` refuses while a runner is alive.
   A launch whose child may survive a failed spawn cleanup is reported as
   `launch-uncertain`, keeping its run ID and PID, and blocks another launch
-  until that runner is gone.
+  until that runner is gone. When the failed spawn never learned the child's
+  PID, the reservation outlives the invoker: the child records its own
+  identity under the launch lock, or the operator runs `--settle-launch`,
+  which refuses while a process carrying the run ID or the recorded runner
+  still runs and withdraws the run ID, so a late child migrates nothing.
 
 Runbook _(agent-recommended)_, one machine at a time:
 
@@ -914,6 +926,8 @@ Known gaps _(agent-recommended)_:
 - The service and operator-step classifications match command lines; they
   are inferred from the dogfood machine's process census.
 - The runner's interpreter lives in the Manager slot it started from.
+- `--settle-launch` identifies a surviving child by the run ID on its command
+  line, so it assumes same-user command lines are readable.
 
 - [x] Fix #15681: activation retires a running legacy Manager daemon (#15732).
 - [ ] Legacy global and payload launchers honor the selector.

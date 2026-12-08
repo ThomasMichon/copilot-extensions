@@ -184,6 +184,7 @@ def test_a_runner_that_dies_starting_never_lends_its_pid_to_a_later_process(home
 
 def uncertain_spawner(
     table: Table, *, cleanup_confirmed: bool = False, survives: bool = True,
+    identified: bool = True,
 ) -> detaching.Spawner:
     import agent_procutil
 
@@ -195,7 +196,8 @@ def uncertain_spawner(
                                                started=61))
         raise agent_procutil.DaemonSpawnError(
             "daemon instance commit failed", cleanup_confirmed=cleanup_confirmed,
-            process_created=True, process_identity=(6001, "windows:1"),
+            process_created=True if identified else None,
+            process_identity=(6001, "windows:1") if identified else None,
         )
 
     return spawn
@@ -244,6 +246,140 @@ def test_a_spawn_failure_whose_child_is_gone_is_a_plain_refusal(
     assert result["refusals"][0]["reason"] == "detach-refused"
     state = detaching.read_state(home)
     assert state is not None and (state["status"], state["outcome"]) == ("finished", "refused")
+
+
+def uncertain_without_a_pid(home: Path, table: Table) -> dict[str, Any]:
+    result = detaching.launch(
+        home, mode="apply", arguments=["--apply"], refusals=[], report={},
+        spawner=uncertain_spawner(table, survives=False, identified=False),
+        enumerator=table.enumerate,
+    )
+    assert result["outcome"] == "launch-uncertain", result
+    assert result["pid"] is None
+    return result
+
+
+def test_an_unidentified_uncertain_launch_stays_reserved_after_its_invoker_exits(
+    home: Path,
+) -> None:
+    table = Table()
+    result = uncertain_without_a_pid(home, table)
+    assert "--settle-launch" in " ".join(result["advice"])
+
+    # The invoker's normal exit is no evidence the unidentified child is gone.
+    table.exit(os.getpid())
+
+    report = detaching.status(home, table.enumerate)
+    assert report["running"] is True and "--settle-launch" in report["settle"]
+    refused = launch(home, table)
+    assert refused["outcome"] == "refused"
+    [refusal] = refused["refusals"]
+    assert (refusal["reason"], refusal["pid"]) == ("runner-active", None)
+    assert "--settle-launch" in refusal["advice"]
+    assert detaching._owns(home, result["runId"])
+
+
+def test_binding_the_child_settles_an_unidentified_uncertain_launch(home: Path) -> None:
+    table = Table()
+    result = uncertain_without_a_pid(home, table)
+    table.exit(os.getpid())
+
+    def migrate(progress: detaching.Progress) -> dict[str, Any]:
+        state = detaching.read_state(home)
+        assert state is not None and state["pid"] == os.getpid()
+        return APPLIED
+
+    # The child binds its own identity, then runs: its liveness is tracked from then on.
+    assert detaching.run(home, os.getpid(), migrate, run_id=result["runId"],
+                         enumerator=table.enumerate, wait=0) is APPLIED
+    assert launch(home, table)["outcome"] == "detached"
+
+
+def test_settling_an_uncertain_launch_needs_evidence_its_runner_is_not_running(
+    home: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    table = Table()
+    monkeypatch.setattr(process_census, "enumerate_processes", table.enumerate)
+    assert detaching.settle(home, table.enumerate)["refusals"] == [
+        {"step": "detach", "reason": "nothing-to-settle", "status": None},
+    ]
+    result = uncertain_without_a_pid(home, table)
+    table.exit(os.getpid())
+    late = ProcessInfo(7001, None, "python.exe", f"python -m worktree_manager footprint migrate "
+                       f"--apply --run-id {result['runId']}", started=71)
+    table.processes.append(late)
+
+    refused = detaching.settle(home, table.enumerate)
+
+    assert refused["outcome"] == "refused"
+    assert refused["refusals"] == [
+        {"step": "detach", "reason": "runner-may-be-running", "pids": [7001]},
+    ]
+    assert detaching._owns(home, result["runId"])
+
+    table.exit(7001)
+    assert migration.main(["migrate", "--settle-launch"]) == 0
+    settled = json.loads(capsys.readouterr().out)
+    assert settled["outcome"] == "launch-settled" and settled["runId"] == result["runId"]
+    state = detaching.read_state(home)
+    assert state is not None and (state["status"], state["outcome"]) == (
+        "finished", "launch-settled",
+    )
+    # A child that starts only now is superseded: it migrates and records nothing.
+    migrated: list[str] = []
+
+    def migrate(progress: detaching.Progress) -> dict[str, Any]:
+        migrated.append("ran")
+        return APPLIED
+
+    late_run = detaching.run(home, os.getpid(), migrate, run_id=result["runId"],
+                             enumerator=table.enumerate, wait=0)
+    assert late_run["refusals"][0]["reason"] == "runner-superseded" and migrated == []
+
+    launched = launch(home, table)
+    assert launched["outcome"] == "detached"
+    assert detaching.settle(home, table.enumerate)["refusals"] == [
+        {"step": "detach", "reason": "nothing-to-settle", "status": "starting"},
+    ]
+
+
+def test_settling_refuses_while_an_identified_uncertain_runner_lives(home: Path) -> None:
+    table = Table()
+    detaching.launch(
+        home, mode="apply", arguments=["--apply"], refusals=[], report={},
+        spawner=uncertain_spawner(table), enumerator=table.enumerate,
+    )
+
+    assert detaching.settle(home, table.enumerate)["refusals"] == [
+        {"step": "detach", "reason": "runner-may-be-running", "pids": [6001]},
+    ]
+
+
+def test_a_child_that_cannot_bind_under_the_launch_lock_migrates_nothing(home: Path) -> None:
+    table = Table()
+    result = uncertain_without_a_pid(home, table)
+    before = detaching.read_state(home)
+    folder = detaching.runner_dir(home)
+    migrated: list[str] = []
+
+    def migrate(progress: detaching.Progress) -> dict[str, Any]:
+        migrated.append("ran")
+        return APPLIED
+
+    with (folder / "launch.lock").open("a+b") as held:
+        assert _try_lock_file_once(held)
+        try:
+            refused = detaching.run(
+                home, os.getpid(), migrate, run_id=result["runId"],
+                enumerator=table.enumerate, wait=0, bind_wait=0,
+            )
+        finally:
+            _unlock_file(held)
+
+    assert refused["refusals"] == [
+        {"step": "detach", "reason": "runner-unbound", "runId": result["runId"]},
+    ]
+    assert migrated == [] and detaching.read_state(home) == before
 
 
 def test_a_launch_in_progress_refuses_a_concurrent_one_without_spawning(home: Path) -> None:
