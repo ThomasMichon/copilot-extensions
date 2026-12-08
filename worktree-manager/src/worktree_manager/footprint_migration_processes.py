@@ -226,7 +226,11 @@ _LAUNCHER = "worktree-manager"
 _SUBCOMMAND = "footprint"
 _LAUNCHER_MODULES = ("worktree_manager", "worktree_manager.__main__")
 _MIGRATION_MODULE = "worktree_manager.footprint_migration"
+_MANAGER_MODULE = "worktree_manager"
 _TOKEN = re.compile(r'"[^"]*"|\S+')
+_INTERPRETER = re.compile(r"(?:pythonw?|pyw?)(?:\d+(?:\.\d+)*)?")
+# Retained runtimes run ``<python> <slot>/.runtime-bootstrap/runtime_launcher.py -m <module> ...``.
+_BOOTSTRAP = "/.runtime-bootstrap/runtime_launcher.py"
 
 
 def _stem(token: str) -> str:
@@ -237,6 +241,81 @@ def _stem(token: str) -> str:
     return name
 
 
+@dataclass(frozen=True)
+class _Launch:
+    """The program a command line runs: a native image, a script or a module.
+
+    Its arguments are data: ``agent-worktrees run -- <carrier>`` runs the wrapper,
+    not the carrier it names.
+    """
+
+    argv0: str
+    script: str | None = None
+    module: str | None = None
+    args: tuple[str, ...] = ()
+    inline: bool = False
+
+
+def _interpreted(argv0: str, tokens: Iterable[str]) -> _Launch:
+    rest = iter(tokens)
+    bootstrap: str | None = None
+    for token in rest:
+        if token == "-m":
+            return _Launch(argv0, bootstrap, next(rest, ""), tuple(rest))
+        if token in ("-X", "-W"):
+            next(rest, "")
+            continue
+        if token == "-c":
+            return _Launch(argv0, bootstrap, inline=True)
+        if token.startswith("-"):
+            continue
+        if bootstrap is None and _normalize(token).endswith(_BOOTSTRAP):
+            bootstrap = token
+            continue
+        if bootstrap is not None:
+            return _Launch(argv0, bootstrap, args=(token, *rest))
+        return _Launch(argv0, token, args=tuple(rest))
+    return _Launch(argv0, bootstrap)
+
+
+def _launch(process: ProcessInfo) -> _Launch | None:
+    tokens = [token.strip("\"'") for token in _TOKEN.findall(process.cmdline or "")]
+    if not tokens:
+        return None
+    if _INTERPRETER.fullmatch(_stem(tokens[0])):
+        return _interpreted(tokens[0], tokens[1:])
+    return _Launch(tokens[0], args=tuple(tokens[1:]))
+
+
+def _identities(process: ProcessInfo, launch: _Launch | None) -> tuple[str | None, ...]:
+    """Paths naming the program this process runs; none for inline ``-c`` code.
+
+    A script launch is its script (the bootstrap for retained runtimes); anything
+    else is its image or invoked path, since a Linux venv interpreter resolves to
+    its base image.
+    """
+    if launch is None:
+        return (process.exe,)
+    if launch.inline:
+        return ()
+    if launch.script is not None:
+        return (launch.script,)
+    return (process.exe, launch.argv0)
+
+
+def _at(values: Iterable[str | None], patterns: Iterable[re.Pattern[str]]) -> bool:
+    """Whether any of ``values`` is a path at or under one of the roots."""
+    texts = [_normalize(value) for value in values if value]
+    return any(pattern.match(text) for pattern in patterns for text in texts)
+
+
+def _manager_daemon(launch: _Launch | None) -> bool:
+    return (
+        launch is not None and launch.module == _MANAGER_MODULE
+        and launch.args[:1] == ("mux-daemon",) and "run" in launch.args[1:]
+    )
+
+
 def launches_migration(process: ProcessInfo) -> bool:
     """Whether the program this process runs is the migrate command itself.
 
@@ -245,30 +324,17 @@ def launches_migration(process: ProcessInfo) -> bool:
     ``agent-worktrees run -- worktree-manager footprint`` names the command only as an
     argument while being a state writer itself.
     """
-    tokens = [token.strip("\"'") for token in _TOKEN.findall(process.cmdline or "")]
-    if not tokens:
+    launch = _launch(process)
+    if launch is None or launch.inline:
         return False
-    if _stem(tokens[0]) == _LAUNCHER:
-        return tokens[1:2] == [_SUBCOMMAND]
-    rest = iter(tokens[1:])
-    for token in rest:
-        if token == "-m":
-            module = next(rest, "")
-            if module == _MIGRATION_MODULE:
-                return True
-            return module in _LAUNCHER_MODULES and next(rest, "") == _SUBCOMMAND
-        if token in ("-X", "-W"):
-            next(rest, "")
-            continue
-        if token == "-c":
-            return False
-        if token.startswith("-"):
-            continue
-        stem = _stem(token)
-        if stem == "footprint_migration":
+    if launch.module is not None:
+        if launch.module == _MIGRATION_MODULE:
             return True
-        return stem == _LAUNCHER and next(rest, "") == _SUBCOMMAND
-    return False
+        return launch.module in _LAUNCHER_MODULES and launch.args[:1] == (_SUBCOMMAND,)
+    program = _stem(launch.script or launch.argv0)
+    if launch.script is not None and program == "footprint_migration":
+        return True
+    return program == _LAUNCHER and launch.args[:1] == (_SUBCOMMAND,)
 
 
 @dataclass(frozen=True)
@@ -299,10 +365,9 @@ def census(
     exits), are holders reported in ``hosting``. Protected SSH carriers,
     terminal-multiplexer session hosts (they host sessions and write no
     migrated state) and the Manager's own mux daemon, which the switch step
-    retires, are excluded too. Each exclusion is reported.
+    retires, are excluded too, judged by the program each process runs rather
+    than paths its arguments mention. Each exclusion is reported.
     """
-    from .mux_daemon_cutover import _is_mux_daemon_cmdline
-
     patterns = [_root_pattern(root) for root in roots]
     carrier = [_root_pattern(root) for root in protected]
     hosts = [_root_pattern(root) for root in session_hosts]
@@ -317,17 +382,17 @@ def census(
     for process in processes:
         if not (_under(process.exe, patterns) or _under(process.cmdline, patterns)):
             continue
+        launch = _launch(process)
+        program = _identities(process, launch)
         if process.pid in descendants:
             reason = "migration"
         elif process.pid in ancestors and launches_migration(process):
             reason = "migration-launcher"
-        elif _under(process.exe, carrier) or _under(process.cmdline, carrier):
+        elif _at(program, carrier):
             reason = "protected-ssh-carrier"
-        elif _under(process.exe, hosts):
+        elif _at((process.exe,), hosts):
             reason = "session-host"
-        elif _is_mux_daemon_cmdline(process.cmdline or "") and (
-            _under(process.exe, managers) or _under(process.cmdline, managers)
-        ):
+        elif _manager_daemon(launch) and _at(program, managers):
             reason = "manager-daemon"
         else:
             holders.append(process)

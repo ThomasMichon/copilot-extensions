@@ -27,6 +27,7 @@ from _footprint_migration_fixtures import (
 
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_copy as copying
+from worktree_manager import footprint_migration_state as states
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 
@@ -348,3 +349,56 @@ def test_project_registered_during_rollback_quiesce_is_carried_back(home: Path) 
 
     assert result["outcome"] == "rolled-back", result
     assert (home / ".late" / "config.yaml").read_text(encoding="utf-8") == "project: late\n"
+
+
+def test_project_registered_at_an_application_root_refuses(home: Path) -> None:
+    legacy_profile(home)
+    write(home / ".agent-worktrees" / "projects.yaml", (
+        "projects:\n  demo:\n    config_dir: ~/.demo\n"
+        "  agent-index:\n    config_dir: ~/.agent-index\n"
+    ))
+    write(home / ".agent-index" / "config.yaml", "project: agent-index\n")
+    write(home / ".agent-index" / "worktrees" / "w.json", '{"id": "w"}\n')
+    before = tree(home)
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "refused", result
+    refused = [r for r in result["refusals"] if r["reason"] == "project-root-is-application-root"]
+    assert [r["project"] for r in refused] == ["agent-index"]
+    assert steps.calls == ["preflight"]
+    assert tree(home) == before
+
+
+def test_retry_after_a_failed_copy_refuses_foreign_state_at_an_unwritten_target(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy_profile(home)
+    real = copying.copy_file
+    copies: list[Path] = []
+
+    def failing_after_one(source: Path, target: Path, **options: Any) -> dict[str, Any]:
+        if copies:
+            raise OSError(5, "Input/output error", str(source))
+        copies.append(target)
+        return real(source, target, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(states, "copy_file", failing_after_one)
+        failed = run(migration.apply, home, FakeSteps(home))
+
+    assert failed["outcome"] == "failed", failed
+    entries = journal(failed)["entries"]
+    written, planned = Path(entries[0]["target"]), Path(entries[1]["target"])
+    assert written.is_file() and not planned.exists()
+    write(planned, "foreign\n")
+    steps = FakeSteps(home)
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "refused", result
+    foreign = [r for r in result["refusals"] if r["reason"] == "target-has-foreign-state"]
+    assert foreign[0]["paths"] == [str(planned)]
+    assert steps.calls == ["preflight"]
+    assert planned.read_text(encoding="utf-8") == "foreign\n"

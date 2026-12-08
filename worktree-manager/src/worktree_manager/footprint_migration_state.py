@@ -256,7 +256,13 @@ def _project_roots(home: Path, state: StateMap, claimed: set[str]) -> None:
             state.refusals.append({"reason": "project-root-unsupported", **detail})
             continue
         if os.path.normcase(str(legacy)) in claimed:
-            state.notes.append({"reason": "project-root-is-application-root", "project": name})
+            # The app footprint reads project state from repos/<name>, not apps/<app>.
+            if new_kind == "directory" or (old_kind == "directory" and any(
+                (legacy / marker).exists() for marker in _PROJECT_MARKERS
+            )):
+                state.refusals.append({"reason": "project-root-is-application-root", **detail})
+            else:
+                state.notes.append({"reason": "project-root-is-application-root", "project": name})
             continue
         if old_kind == "directory" and not any(
             (legacy / marker).exists() for marker in _PROJECT_MARKERS
@@ -416,11 +422,66 @@ def forward_pairs(
 
 
 def _known(home: Path) -> set[str]:
-    return {
-        _key(entry[side]) for journal in read_journals(home)
-        for entry in journal.get("entries", []) for side in ("source", "target")
-        if isinstance(entry, dict) and isinstance(entry.get(side), str)
-    }
+    """Paths an earlier journal owns: every source, and targets whose copy completed.
+
+    A planned target is owned only once its copy finished, so a foreign file that
+    later appears where a failed copy never wrote is not mistaken for migrated state.
+    """
+    known: set[str] = set()
+    for journal in read_journals(home):
+        migration_id = journal.get("migrationId")
+        done = _completed(migration_dir(home, migration_id)) if isinstance(
+            migration_id, str
+        ) else set()
+        for entry in journal.get("entries", []):
+            if not isinstance(entry, dict):
+                continue
+            source, target = entry.get("source"), entry.get("target")
+            if isinstance(source, str):
+                known.add(_key(source))
+            if isinstance(target, str) and ("sha256After" in entry or _key(target) in done):
+                known.add(_key(target))
+    return known
+
+
+_PROGRESS = "progress.jsonl"
+
+
+def _completed(folder: Path) -> set[str]:
+    """Targets the copy loop recorded as written; a torn final line is an unfinished record."""
+    try:
+        lines = (folder / _PROGRESS).read_text(encoding="utf-8").split("\n")
+    except FileNotFoundError:
+        return set()
+    done: set[str] = set()
+    for number, line in enumerate(lines):
+        if not line:
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            if number == len(lines) - 1:
+                break
+            raise ValueError(
+                f"unreadable footprint migration progress: {folder / _PROGRESS}"
+            ) from None
+        if isinstance(value, dict) and isinstance(value.get("target"), str):
+            done.add(_key(value["target"]))
+    return done
+
+
+def _record_copied(folder: Path, index: int, entry: dict[str, Any]) -> None:
+    """Durably record one finished copy before the journal is next rewritten."""
+    line = json.dumps({
+        "index": index, "target": entry["target"], "sha256After": entry.get("sha256After"),
+    }) + "\n"
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(folder / _PROGRESS, flags, 0o600)
+    try:
+        os.write(descriptor, line.encode("utf-8"))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _new_side(
@@ -479,6 +540,7 @@ def copy_forward(home: Path, state: StateMap, journal: dict[str, Any]) -> dict[s
             source, target, source_root=root.legacy, target_root=root.new,
             aside=folder / "displaced" / str(index),
         ))
+        _record_copied(folder, index, entry)
     journal["state"] = "copied"
     write_journal(home, journal)
     return journal
@@ -551,6 +613,7 @@ def copy_back(
             source, target, source_root=source_root, target_root=target_root,
             aside=folder / "displaced" / str(index), displace_target=moved,
         ))
+        _record_copied(folder, index, entry)
     journal["unchanged"] = len(applied.get("entries", [])) - len(deleted) - linked - sum(
         1 for pair in pairs if pair[0] == "changed"
     )

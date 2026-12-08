@@ -278,3 +278,48 @@ def test_reused_pid_never_hides_a_live_writer(home: Path, relation: str) -> None
     assert [holder["pid"] for holder in result["holders"]] == [777]
     assert steps.calls == ["preflight", "stage", "quiesce", "resume"]
     assert tree(home, skip=(".copilot-extensions/maintenance.json",)) == before
+
+
+def test_census_judges_the_program_a_process_runs_not_paths_its_arguments_name(
+    tmp_path: Path,
+) -> None:
+    ssh, manager = tmp_path / ".agent-ssh", tmp_path / ".worktree-manager"
+    wrapper = str(tmp_path / ".agent-worktrees" / "bin" / "agent-worktrees.exe")
+    carrier = str(ssh / "bin" / "agent-ssh-carrier.exe")
+    python = str(tmp_path / "python" / "python.exe")
+    bootstrap = str(manager / "versions" / "0.7.0" / ".runtime-bootstrap" / "runtime_launcher.py")
+    daemon = f'"{python}" -I -S -B -X utf8 "{bootstrap}" -m worktree_manager mux-daemon run'
+    found = _fake(
+        processes.ProcessInfo(11, None, carrier, f'"{carrier}" serve'),
+        processes.ProcessInfo(12, None, python, daemon),
+        processes.ProcessInfo(21, None, wrapper, f'"{wrapper}" run -- "{carrier}" serve'),
+        processes.ProcessInfo(22, None, wrapper, f'"{wrapper}" run -- {daemon}'),
+        processes.ProcessInfo(23, None, python, f'"{python}" -c "import time" "{carrier}"'),
+    )
+
+    result = processes.census(
+        [tmp_path / ".agent-worktrees", ssh, manager], protected=[ssh],
+        manager_daemon_roots=[manager], enumerator=found, self_pid=1,
+    )
+
+    assert [(reason, process.pid) for reason, process in result.excluded] == [
+        ("protected-ssh-carrier", 11), ("manager-daemon", 12),
+    ]
+    assert [process.pid for process in result.holders] == [21, 22, 23]
+
+
+@pytest.mark.parametrize(("cmdline", "expected"), [
+    ('"{python}" -I "{bootstrap}" -m worktree_manager footprint migrate --apply', True),
+    ('"{python}" -I "{bootstrap}" -m worktree_manager mux-daemon run', False),
+    ("agent-worktrees run -- python -m worktree_manager footprint migrate", False),
+])
+def test_migrate_launcher_is_recognized_through_the_runtime_bootstrap(
+    tmp_path: Path, cmdline: str, expected: bool,
+) -> None:
+    python = str(tmp_path / "python" / "python.exe")
+    bootstrap = str(tmp_path / "v" / ".runtime-bootstrap" / "runtime_launcher.py")
+    process = processes.ProcessInfo(
+        7, None, python, cmdline.format(python=python, bootstrap=bootstrap),
+    )
+
+    assert processes.launches_migration(process) is expected
