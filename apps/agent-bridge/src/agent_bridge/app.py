@@ -62,6 +62,11 @@ def _count_active_sessions(mgr: SessionManager, db: LiveSessionSource | None = N
     deliberately ignored; the live-session reaper reconciles those separately.
     """
     n = 0
+    from .launch_activity import in_flight
+
+    # Creates/resumes still preparing (worktree resolve, slow Copilot start)
+    # are not registered sessions yet but must keep the daemon alive.
+    n += in_flight(mgr)
     for s in mgr.list_sessions():
         st = getattr(s, "status", None)
         st = getattr(st, "value", st)

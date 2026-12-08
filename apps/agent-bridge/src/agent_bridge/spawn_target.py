@@ -102,6 +102,23 @@ class SpawnTarget:
     # is never persisted, so each start/resume re-derives the posture.
     bridge_preapproved: bool = field(default=False, compare=False)
 
+    @property
+    def uses_worktree_owner(self) -> bool:
+        """Whether launch goes through the ``agent-worktrees`` resolver.
+
+        A project target without an explicit cwd always does. An explicit-cwd
+        target launches directly in that directory, except a native resume of
+        an already-bound worktree, which the owner must fence. A native resume
+        of an explicit-cwd session that never had a worktree reuses the
+        recorded cwd: sending it to the resolver would run ``resolve --new``
+        and create an unrelated worktree.
+        """
+        if not self.project:
+            return False
+        if not self.explicit_cwd:
+            return True
+        return bool(self.native_resume_id and (self.worktree_id or not self.cwd))
+
     def to_json(self) -> str:
         """Persist preparation provenance inside prior readers' extensible metadata."""
         data = {
