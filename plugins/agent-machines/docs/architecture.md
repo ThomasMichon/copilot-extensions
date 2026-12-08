@@ -713,6 +713,12 @@ tolerated; malformed required fields or an unsupported version are not.
 The older unversioned root/policy shape does not establish receiver support.
 The [Manager observation contract](../../../worktree-manager/docs/automatic-update-provider.md#public-read-only-observation)
 owns the provider's JSON and exit semantics.
+The result's optional `queued_automatic_ownership` flag is true only when this
+same selected receiver declares `queued-automatic-ownership/v1`. Absence,
+including a supported legacy or guarded provider rollback, leaves it false
+without changing the negotiated update protocol. This is not support evidence
+for an independently selected engine, an older running queue worker or another
+enrollment writer, and does not change dispatch or remove an existing guard.
 Any explicit local policy
 supersedes standalone observation. Failed, malformed, oversized or ambiguous
 replies are refusals, never evidence to retry an older command form.

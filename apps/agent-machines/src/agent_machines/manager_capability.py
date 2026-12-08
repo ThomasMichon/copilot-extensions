@@ -51,6 +51,7 @@ class ManagerCapability:
 
     selection: ManagerSelection
     mode: ManagerProtocol
+    queued_automatic_ownership: bool = False
 
 
 def _require_standalone(home: Path | None) -> None:
@@ -207,4 +208,7 @@ def negotiate_manager_capability(
             raise ValueError("ownership reply disagrees with the absent local policy")
     except (ValueError, TypeError, OSError) as exc:
         raise ManagerCapabilityRefused(f"Manager ownership reply refused: {exc}") from exc
-    return ManagerCapability(selection, mode)
+    return ManagerCapability(
+        selection, mode,
+        queued_automatic_ownership="queued-automatic-ownership/v1" in supported,
+    )
