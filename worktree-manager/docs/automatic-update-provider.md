@@ -5,10 +5,10 @@ Parent: [Worktree Manager](../README.md).
 The `automatic_updates_*` modules are a default-off implementation library.
 The existing update receiver uses their admission and telemetry boundary for
 explicit automatic intent. The setup flow and existing schedulers do not enroll
-the worker or emit that new intent yet. Their presence does not change an
-existing controller or make `worktree-manager automatic-updates` an available
-command. Enrollment/startup command wiring and native lifetime qualification
-remain separate integration work.
+the worker or emit that new intent yet. The public `worktree-manager automatic-updates`
+command exposes only read-only capability and ownership observations.
+Enrollment/startup command wiring and native lifetime qualification remain
+separate integration work.
 
 ## Boundaries
 
@@ -17,6 +17,7 @@ remain separate integration work.
 | `automatic_updates_policy` | Installation-local consent, strict version-1 policy validation and serialized owner transitions. Missing policy means disabled; malformed policy is an error. |
 | `automatic_updates_legacy` | Read-only observation of the existing fleet/self update paths before enrollment. Incomplete or unavailable evidence refuses handover. |
 | `automatic_updates_cli` | Callable enrollment/admission adapter for later dispatcher integration. Previews and ownership reads do not write state; mutations require explicit apply intent. |
+| `automatic_updates_observation_cli` | Public, strict read-only capability and policy projection; does not dispatch the enrollment adapter. |
 | `automatic_updates_startup` | Standard-library bootstrap that selects a completed installed Manager slot without importing its mutable source checkout. |
 | `automatic_updates_autostart` | Explicit current-user Windows Run or Linux/WSL user-unit registration and observation. Registration is not worker readiness; active-unit removal is refused. |
 | `automatic_updates_process` | Selected-generation commands, unattended child environment and challenge/response worker liveness. |
@@ -42,6 +43,40 @@ The existing update event adapter accepts optional trigger/origin arguments whil
 retaining its manual defaults. Integration must establish receiver capability
 before routing scheduler invocations to the new adapter; see the
 [contract-evolution pattern](../../docs/patterns/service-contract-evolution.md).
+
+## Public read-only observation
+
+```text
+worktree-manager automatic-updates capabilities --json
+worktree-manager automatic-updates ownership [--root PATH] --json
+```
+
+Both responses declare `copilot-extensions.automatic-update-observation`,
+version 1, independently of the package version. `capabilities` describes the
+executing Manager without resolving an installation root or reading policy.
+`ownership` adds `root` and the complete existing version-1 `policy`, using
+`WORKTREE_MANAGER_ROOT` or the normal default unless `--root` is supplied.
+An absent policy reports the default disabled preference; invalid or unreadable
+policy returns exit 1 with `state: blocked` and a reason, never a default.
+Successful observations return exit 0. Unknown verbs/options return syntax
+exit 2 before policy observation. Without `--json`, successful output is the
+same object formatted for reading.
+
+The capabilities are `ownership-v1`, `automatic-trigger-receiver-v1` and
+`unattended-receiver-v1`; `automatic_triggers` lists the three supported origins.
+These declare the installed update receiver's syntax and admission behavior,
+not policy consent, worker readiness, enrollment, fresh-bootstrap support or
+native lifetime qualification. Observations do not acquire locks, register
+startup, start workers, submit updates or change policy. Mutation and lifecycle
+verbs (including `enable`, `enroll`, `disable`, `ensure` and `run`) are not public.
+
+Consumers must query the exact immutable Manager generation they would execute,
+not an ambient command or newer payload. Version-1 JSON readers may ignore
+additive properties and unknown capability names, but must require their needed
+capability explicitly. A missing command, malformed declaration or unsupported
+version is unknown support: keep a documented equivalent legacy baseline or
+refuse before effects. This provider-only expansion changes no existing caller,
+removes no legacy form and introduces no effectful probe/fallback retry.
 
 ## Update receiver contract
 
@@ -91,10 +126,11 @@ per historical request. A saved engine command override without a retained
 installation identity is reported as unknown rather than attributed to the
 default installation; this does not change update execution or its override.
 
-Existing consumers must continue their supported baseline until the selected
-executing generation can positively establish the later enrollment/ownership
-capability. That consumer migration, its rollback controls and native execution
-remain integration work. Package version equality is not capability evidence.
+Existing consumers must continue their supported baseline until they negotiate
+the selected executing generation's receiver capability. That consumer
+migration, its rollback controls and native execution remain integration work.
+Receiver discovery does not establish enrollment support.
+Package version equality is not capability evidence.
 
 ## Worker lifecycle
 
@@ -165,6 +201,9 @@ The focused Manager packet is `test_automatic_updates.py`,
 The receiver integration adds `test_automatic_updates_telemetry.py` and
 `test_automatic_update_python_path.py` alongside the existing update,
 durable-request, targeted-inventory and Python completion suites.
+`test_automatic_updates_observation_cli.py` exercises the real public dispatcher,
+default-off and invalid policy observations, strict refusal of effectful verbs,
+and subprocess execution without creating an installation root.
 Run it with the [repository test runner](../../docs/testing/the-turn-key-runner.md).
 It exercises actual policy files, lock contention, private liveness sockets and
 startup/handover control flow. Native service, registry and launcher effects use
