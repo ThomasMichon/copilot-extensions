@@ -355,8 +355,19 @@ def _defect_receipt(**changes: Any) -> dict[str, Any]:
     return receipt
 
 
+SAMPLE_DEFECT = 12345
+
+
+@pytest.fixture
+def sample_defect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(transition, "KNOWN_DEFECTS", {
+        ("legacy", "worktree-manager"): (SAMPLE_DEFECT, "legacy-to-new", "(duplicate daemon)", "legacy -> new"),
+    })
+
+
+@pytest.mark.usefixtures("sample_defect")
 @pytest.mark.parametrize(("changes", "expected"), [
-    ({}, 15681),
+    ({}, SAMPLE_DEFECT),
     ({"case": "update"}, None),
     ({"apps": ["budget-guidance"]}, None),
     ({"verdict": "incomplete"}, None),
@@ -379,8 +390,9 @@ def test_only_the_exact_open_defect_shape_is_reported_against_its_issue(
     assert capsys.readouterr().out.strip() == (str(expected) if expected else "")
 
 
+@pytest.mark.usefixtures("sample_defect")
 @pytest.mark.parametrize(("census", "expected"), [
-    ({22: "new", 11: "legacy"}, 15681),
+    ({22: "new", 11: "legacy"}, SAMPLE_DEFECT),
     # Losing service is not the duplicate-daemon defect, nor is a daemon other than the outgoing one.
     ({}, None),
     ({11: "legacy"}, None),

@@ -60,7 +60,7 @@ LEGACY_SELECTOR = b"legacy\n"
 NEW_SELECTOR = b"new\n"
 # Open product defects a case reproduces, matched exactly: (case, app) -> (issue, failing step, detail marker,
 # daemon census). Remove an entry once its issue is fixed; the case must then pass.
-KNOWN_DEFECTS = {("legacy", "worktree-manager"): (15681, "legacy-to-new", "(duplicate daemon)", "legacy -> new")}
+KNOWN_DEFECTS: dict[tuple[str, str], tuple[int, str, str, str]] = {}
 
 
 def known_defect(receipt: dict[str, Any]) -> int | None:
