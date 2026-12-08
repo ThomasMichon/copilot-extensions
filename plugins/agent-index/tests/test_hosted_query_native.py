@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_index.chunking.base import Chunk
-from agent_index.engine.client import EngineClient
+from agent_index.engine.client import EngineClient, EngineUnavailableError
 from agent_index.index_config import IndexConfig, ModelProfile
 from agent_index.query_surface import hit_to_dict
 from agent_index.search.engine import SearchEngine
@@ -255,6 +255,42 @@ def test_detailed_fts_preserves_backend_errors_but_legacy_remains_compatible(
     assert store.fts_search("needle") == []
     with pytest.raises(RuntimeError, match="FTS backend failed"):
         SearchEngine({}, store).search_detailed("needle", mode="fts")
+
+
+@pytest.mark.parametrize("mode", ["fts", "hybrid"])
+@pytest.mark.parametrize("facet", ["labels", "camera", "voice"])
+def test_detailed_lexical_filters_before_final_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, facet: str,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    store.register_model(ModelProfile("first", "fixture", table_name="vectors_first", dim=2))
+    decoy = _chunk("decoy", metadata={facet: ["other"]})
+    selected = _chunk("selected", metadata={facet: ["wanted"]})
+    store.upsert(
+        "first", [decoy, selected], np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+    )
+    content = store.content_store
+    content._fts_available = True
+    limits: list[int] = []
+
+    def lexical(query: str, *, limit: int, **kwargs: Any) -> list[tuple[str, float]]:
+        limits.append(limit)
+        return [(decoy.chunk_id, 2.0), (selected.chunk_id, 1.0)][:limit]
+
+    def unavailable(self: EngineClient, query: str) -> np.ndarray[Any, Any]:
+        raise EngineUnavailableError("fixture unavailable")
+
+    monkeypatch.setattr(content, "fts_search", lexical)
+    monkeypatch.setattr(EngineClient, "embed_query", unavailable)
+    engine = SearchEngine(
+        {"first": EngineClient(base_url="http://fixture.invalid", model_id="first")},
+        store,
+    )
+    filters: dict[str, Any] = {facet: ["wanted"]}
+    result = engine.search_detailed("searchable", mode=mode, limit=1, **filters)
+    assert [hit.chunk_id for hit in result.hits] == [selected.chunk_id]
+    assert limits == [200]
 
 
 @pytest.mark.parametrize("model_count", [1, 2])

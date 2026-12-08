@@ -172,15 +172,20 @@ class SearchEngine:
     ) -> SearchExecution:
         from agent_index.engine.client import EngineUnavailableError
 
+        lexical_limit = (
+            self._fts_candidate_limit(
+                limit, source=source, repo=repo, labels=labels, camera=camera, voice=voice,
+            ) if labels or camera or voice else limit
+        )
         if mode == "fts":
             if not self._fts_available():
                 raise RuntimeError("FTS index is not available")
             hits = self._store.fts_search(
-                query, limit=limit, source=source, language=language,
+                query, limit=lexical_limit, source=source, language=language,
                 file_path_glob=file_path_glob, repo=repo, labels=labels,
                 camera=camera, voice=voice, strict=True,
             )
-            return SearchExecution(hits=hits, mode="fts", score_type="bm25")
+            return SearchExecution(hits=hits[:limit], mode="fts", score_type="bm25")
 
         fts_available = self._fts_available() if mode == "hybrid" else False
         used = list(vectors)
@@ -248,7 +253,7 @@ class SearchEngine:
             if fts_available and (unavailable or not target_models):
                 lexical = self._store.fts_search(
                     query,
-                    limit=limit,
+                    limit=lexical_limit,
                     source=source,
                     language=language,
                     file_path_glob=file_path_glob,
@@ -259,7 +264,7 @@ class SearchEngine:
                     strict=True,
                 )
                 return SearchExecution(
-                    hits=lexical,
+                    hits=lexical[:limit],
                     mode="fts_fallback",
                     score_type="bm25",
                     degraded=True,
