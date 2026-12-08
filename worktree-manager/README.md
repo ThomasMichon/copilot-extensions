@@ -22,8 +22,9 @@ plugins. It is the one piece that must work *before* the plugins do.
 ## Bare entry and first-run diagnostics
 
 The [automatic-update provider primitives](docs/automatic-update-provider.md)
-are default-off library code for later integration; the public dispatcher and
-existing setup/update paths do not enroll or invoke them.
+remain default-off. The existing update receiver carries explicit automatic
+intent through its durable request and execution boundaries, but enrollment,
+startup command exposure and scheduler migration remain separate integration.
 
 For organization-neutral package-index and acquisition-mirror defaults before
 Python/uv exists, see [adopter toolchain configuration](docs/toolchain-configuration.md).

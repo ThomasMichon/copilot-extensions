@@ -404,6 +404,7 @@ copy	libs/update-driver/tests/fixtures/dispatch-scheduled-tasks.psm1	libs/update
 copy	libs/update-driver/tests/fixtures/dispatch-systemctl.sh	libs/update-driver/tests/fixtures/dispatch-systemctl.sh
 copy	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1
 copy	libs/update-driver/tests/test_authority.py	libs/update-driver/tests/test_authority.py
+copy	libs/update-driver/tests/test_authority_initialization.py	libs/update-driver/tests/test_authority_initialization.py
 copy	libs/update-driver/tests/test_core.py	libs/update-driver/tests/test_core.py
 copy	libs/update-driver/tests/test_directory.py	libs/update-driver/tests/test_directory.py
 copy	libs/update-driver/tests/test_dispatch_prerequisites.py	libs/update-driver/tests/test_dispatch_prerequisites.py
