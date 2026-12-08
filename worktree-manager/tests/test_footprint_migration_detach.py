@@ -16,6 +16,7 @@ from _footprint_migration_fixtures import FakeSteps, isolate_home, legacy_profil
 
 from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_detach as detaching
+from worktree_manager import footprint_migration_processes as process_census
 from worktree_manager import runtime_identity
 from worktree_manager.footprint_migration_processes import ProcessInfo
 from worktree_manager.mux_file_lock import _try_lock_file_once, _unlock_file
@@ -414,7 +415,7 @@ def test_the_runner_is_a_resident_durable_launch(
     # Neither recorder launches anything.
     monkeypatch.setattr(agent_procutil, "spawn_daemon", recorder("spawn_daemon"))
     monkeypatch.setattr(daemon_instances, "spawn_finite_worker", recorder("spawn_finite_worker"))
-    monkeypatch.setattr(detaching.processes, "start_ticks", lambda pid: 77 if pid == 4321 else None)
+    monkeypatch.setattr(process_census, "start_ticks", lambda pid: 77 if pid == 4321 else None)
 
     spawned = detaching.spawn_runner(
         ["python", "-c", "pass"], {}, tmp_path, tmp_path / "runner.log",
