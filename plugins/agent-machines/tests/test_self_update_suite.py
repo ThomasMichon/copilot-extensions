@@ -19,6 +19,7 @@ from agent_machines import runtime_repair, self_update, self_update_state, self_
 from agent_machines import self_update_types
 from agent_machines import reconcile, resources
 from agent_machines.manifest import RequirementPackage
+from agent_machines.discover import USER_SCOPE_NAME, user_package_root
 from agent_machines.self_update_types import CommandResult, StepResult
 
 
@@ -325,13 +326,20 @@ def test_qualification_carries_project_from_neutral_working_directory(
     assert result.returncode == 0 and len(calls) == 2
 
 
-def test_restore_passes_declared_repository_project_to_runtime_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("names,expected", [
+    (["example"], "example"), ([USER_SCOPE_NAME, "zzz"], "zzz"), ([USER_SCOPE_NAME], None),
+])
+def test_restore_passes_repository_not_synthetic_user_project_to_runtime_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: list[str], expected: str | None,
 ) -> None:
     projects: list[str | None] = []
-    package = RequirementPackage(
-        "example/maintenance", 1, {}, source_repo="example", source_anchor=tmp_path,
-    )
+    packages = [
+        RequirementPackage(
+            f"{name}/maintenance", 1, {}, source_repo=name,
+            source_anchor=user_package_root(tmp_path) if name == USER_SCOPE_NAME else tmp_path / name,
+        )
+        for name in names
+    ]
 
     def checks(**kwargs: Any) -> list[resources.ResourceResult]:
         projects.append(kwargs["project"])
@@ -339,9 +347,9 @@ def test_restore_passes_declared_repository_project_to_runtime_checks(
 
     monkeypatch.setattr(reconcile, "runtime_spot_check_results", checks)
     result = reconcile.restore(
-        [package], "box-1", plat="linux", home=tmp_path, dry_run=True, maintenance_safe=True,
+        packages, "box-1", plat="linux", home=tmp_path, dry_run=True, maintenance_safe=True,
     )
-    assert result.ok and projects == ["example"]
+    assert result.ok and projects == [expected]
 
 
 @pytest.mark.parametrize("binary", [False, True])
@@ -395,3 +403,81 @@ def test_real_posix_dispatch_timeout_preserves_inner_process_streams(
     assert result.stdout == "request-42 accepted\n"
     assert "progress: fixture.log" in result.stderr
     assert "outcome unconfirmed" in result.stderr
+
+
+@pytest.mark.parametrize("names,expected", [
+    ([USER_SCOPE_NAME], []), ([USER_SCOPE_NAME, "example"], ["example"]),
+])
+def test_sweep_never_updates_synthetic_user_source_as_project(
+    tmp_path: Path, names: list[str], expected: list[str],
+) -> None:
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(argv, 0)
+
+    result = self_update.run_tier(
+        "sweep", opted_in=True, home=tmp_path, runner=runner,
+        discovered_repos=[SimpleNamespace(
+            name=name, path=user_package_root(tmp_path) if name == USER_SCOPE_NAME else tmp_path / name,
+        ) for name in names],
+    )
+    assert result.ok
+    assert [argv[2] for argv in calls if argv[0] == "agent-worktrees"] == expected
+    assert calls[-1][:2] == ["agent-machines", "restore"]
+    if not expected:
+        assert any(
+            step.name == "suite-update" and step.status == "skipped" for step in result.steps
+        )
+
+
+@pytest.mark.parametrize("owner", ["manager", "refused"])
+@pytest.mark.parametrize("addressed", [False, True])
+def test_cell_suite_does_not_consult_unaddressed_legacy_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, addressed: bool,
+) -> None:
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "fixture-cell")
+    if not addressed:
+        monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    _write_policy(tmp_path, owner)
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(argv, 0)
+
+    result = self_update_suite.run_suite_updates(["example"], home=tmp_path, runner=runner)
+    assert bool(calls) is (not addressed)
+    assert result.status == ("error" if addressed and owner == "refused" else "ok")
+
+
+def test_real_repository_named_user_is_not_synthetic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    anchor = tmp_path / "user-repository"
+    package = RequirementPackage(
+        "example/maintenance", 1, {}, source_repo=USER_SCOPE_NAME, source_anchor=anchor,
+    )
+    projects: list[str | None] = []
+
+    def checks(**kwargs: Any) -> list[resources.ResourceResult]:
+        projects.append(kwargs["project"])
+        return []
+
+    monkeypatch.setattr(reconcile, "runtime_spot_check_results", checks)
+    assert reconcile.restore(
+        [package], "box-1", plat="linux", home=tmp_path, dry_run=True, maintenance_safe=True,
+    ).ok
+    assert projects == [USER_SCOPE_NAME]
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(argv, 0)
+
+    assert self_update.run_tier(
+        "sweep", opted_in=True, home=tmp_path, runner=runner,
+        discovered_repos=[SimpleNamespace(name=USER_SCOPE_NAME, path=anchor)],
+    ).ok
+    assert calls[0][:3] == ["agent-worktrees", "-p", USER_SCOPE_NAME]

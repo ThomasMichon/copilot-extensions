@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -85,8 +86,12 @@ def run_suite_updates(
     attempted = False
     steps: list[StepResult] = []
     try:
-        ownership = read_update_ownership(home)
-        if ownership.state == "refused" or ownership.hands_off_suite:
+        cell = bool(os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
+        ownership = (
+            read_update_ownership(home)
+            if not cell or os.environ.get("WORKTREE_MANAGER_ROOT") else None
+        )
+        if ownership is not None and (ownership.state == "refused" or ownership.hands_off_suite):
             refused = ownership.state == "refused"
             return SuiteUpdateResult(
                 status="error" if refused else "ok", detail=ownership.detail,
@@ -96,6 +101,11 @@ def run_suite_updates(
                     path=str(ownership.path),
                 )],
             )
+        if not repo_names:
+            return SuiteUpdateResult(steps=[StepResult(
+                "suite-update", "skipped",
+                "no repository update target in this maintenance selection",
+            )])
         for repo_name in sorted(set(repo_names)):
             attempted = True
             result = runner(

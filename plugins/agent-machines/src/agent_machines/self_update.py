@@ -31,6 +31,7 @@ from agent_procutil.owned_process import OwnedCleanupError
 
 from . import runtime_repair
 from . import self_update_tasks as _tasks
+from .discover import USER_SCOPE_NAME, user_package_root
 from .self_update_dtssh import (
     DtsshConfig,
     ensure_dtssh_host_healthy,
@@ -562,12 +563,19 @@ def run_tier(
                     attempted_at=attempted_at,
                     steps=steps,
                 )
-            repo_names = [
-                getattr(repo, "name", "")
-                for repo in (discovered_repos or [])
-                if getattr(repo, "name", "")
-            ]
-            if not repo_names:
+            repo_names: list[str] = []
+            only_synthetic = bool(discovered_repos)
+            for repo in discovered_repos or []:
+                name, path = getattr(repo, "name", ""), getattr(repo, "path", None)
+                if (
+                    name == USER_SCOPE_NAME and isinstance(path, Path)
+                    and path.resolve() == user_package_root(home).resolve()
+                ):
+                    continue
+                only_synthetic = False
+                if isinstance(name, str) and name:
+                    repo_names.append(name)
+            if not repo_names and not only_synthetic:
                 repo_names = ["copilot-extensions"]
             suite = run_suite_updates(repo_names, runner=runner, home=home)
             steps.extend(suite.steps)
