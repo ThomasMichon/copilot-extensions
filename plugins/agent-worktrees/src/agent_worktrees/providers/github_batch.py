@@ -96,7 +96,7 @@ def snapshots(
                 raise ValueError("stale batch quota reset")
             for index, member in enumerate(active):
                 if index in failed:
-                    member.reason = "provider-member-error"
+                    member.reason = failed[index]
                     continue
                 try:
                     member.append(selected[f"p{index}"])

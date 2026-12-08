@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve privacy-safe error kind and query area for unavailable GraphQL snapshot batch members.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
