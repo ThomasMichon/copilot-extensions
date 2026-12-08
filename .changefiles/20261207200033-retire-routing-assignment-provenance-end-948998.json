@@ -1,0 +1,9 @@
+{
+  "comment": "Retire routing-assignment provenance: remove the client methods and fresh-database tables, and keep the coordinator routes as deprecated no-ops (Deprecation and Sunset headers, sunset 2027-03-08) for older clients; existing tables stay unchanged for rollback.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

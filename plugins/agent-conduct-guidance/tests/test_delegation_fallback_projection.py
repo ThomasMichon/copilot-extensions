@@ -32,7 +32,6 @@ def test_ambient_rules_keep_scoped_modules_without_delegation_policy(tmp_path: P
     for rule_id in rule_ids:
         body = read_rule_body(rule_id)
         assert "delegating-work" not in body
-        assert "resolve-model-routing" not in body
 
 
 def test_assignment_discovery_is_explicit_not_generic_research_or_model_choice() -> None:

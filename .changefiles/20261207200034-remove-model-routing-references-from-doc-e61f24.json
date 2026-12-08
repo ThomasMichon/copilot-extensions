@@ -1,0 +1,9 @@
+{
+  "comment": "Remove model-routing references from documentation and docstrings.",
+  "changes": [
+    {
+      "plugin": "budget-guidance",
+      "type": "patch"
+    }
+  ]
+}

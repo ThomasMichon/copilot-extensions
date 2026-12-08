@@ -1,18 +1,49 @@
-"""Current monthly economy advice without execution or model routing."""
+"""Current monthly economy advice without execution or model selection."""
 
 from __future__ import annotations
 
 from datetime import timedelta
 from decimal import Decimal
 import json
+from typing import Any
 
 import pytest
 
+from budget_guidance.models import BudgetConfig, parse_config
 from budget_guidance.posture import build_posture, unavailable_posture
-from test_posture import NOW, _adapter, _config, _reading
+from test_posture import NOW
 
 
-def _posture(*, capture: str = "2026-09-05T19:00:00Z", **fields: object) -> dict:
+def _reading(source: str, captured: str, **fields: object) -> dict[str, Any]:
+    return {
+        "schema": "copilot-extensions.budget-reading",
+        "version": Decimal(1),
+        "source": source,
+        "captured_at": captured,
+        "freshness_seconds": Decimal(7200),
+        "availability": "available",
+        **fields,
+    }
+
+
+def _adapter(adapter_id: str, authority: int, reading: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "static",
+        "id": adapter_id,
+        "authority": Decimal(authority),
+        "reading": reading,
+    }
+
+
+def _config(*adapters: dict[str, Any]) -> BudgetConfig:
+    return parse_config({
+        "schema": "copilot-extensions.budget-guidance-config",
+        "version": Decimal(1),
+        "adapters": list(adapters),
+    })
+
+
+def _posture(*, capture: str = "2026-09-05T19:00:00Z", **fields: object) -> dict[str, Any]:
     return build_posture(_config(_adapter(
         "manual", 1, _reading(
             "manual", capture, allowance=Decimal(100), consumption=Decimal(20),

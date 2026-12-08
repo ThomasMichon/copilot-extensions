@@ -82,8 +82,8 @@ does not merge cells, registries, credentials, worktrees or service instances.
 
 The four tiers compose eligible preferences, not authority. Repository hosting
 and publication vetoes, contribution and review gates, credential custody,
-installation admission, current resource ownership and model eligibility retain
-their existing owners and checks. A higher preference cannot turn a protected
+installation admission and current resource ownership retain their existing
+owners and checks. A higher preference cannot turn a protected
 refusal into permission.
 
 Keep tokens, private keys and generated runtime descriptors out of committed
@@ -120,7 +120,6 @@ application boundary.
 | [agent-pull-requests](../plugins/agent-pull-requests/docs/configuration.md) | Worktrees-owned PR configuration, through its native target resolver | No second PR configuration file or independent precedence engine. |
 | [agent-logger](../plugins/agent-logger/docs/config-reference.md) | Logging configuration through the selected origin's reader | Source/sink access, logging opt-in and scheduled-process ownership remain separate. |
 | [agent-index](../plugins/agent-index/docs/configuration.md) | Repository corpus and ordinary index configuration | Installation role, ready runtime selection and authorized corpus access remain separate. |
-| [agent-conduct-guidance](../plugins/agent-conduct-guidance/docs/configuration.md) | Model-routing preferences | Repository trust and demonstrated model eligibility remain separate. |
 | [agent-machines](../plugins/agent-machines/docs/configuration.md) | Eligible scalar `ensure-present` Copilot model/effort defaults | Live values win; collection rules, `enforce` constraints and resource authority retain their native semantics. |
 | [agent-ssh](../plugins/agent-ssh/docs/configuration.md) | Mesh configuration through the existing topology reader | Transport admission, logical execution identity and credential access remain separate. |
 | [agent-bridge](../plugins/agent-bridge/docs/configuration.md) | Ordinary machine/target configuration | Explicit configuration selection, adopted profiles, execution targets and live service custody retain their own rules. |

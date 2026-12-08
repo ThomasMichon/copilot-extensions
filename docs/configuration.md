@@ -70,7 +70,7 @@ installation receipts or live registrations.
 | agent-pull-requests | [Configuration and delegated policy](../plugins/agent-pull-requests/docs/configuration.md) | Worktrees owns target/provider policy; watch/review records are state |
 | agent-logger | [Configuration reference](../plugins/agent-logger/docs/config-reference.md) | Logging/sync opt-in, private sources/sinks and scheduled-process ownership |
 | agent-index | [Configuration reference](../plugins/agent-index/docs/configuration.md) | Installation role, index readiness and authorized corpus access |
-| agent-conduct-guidance | [Configuration and model-routing schema](../plugins/agent-conduct-guidance/docs/configuration.md) | Repository trust and demonstrated model eligibility |
+| agent-conduct-guidance | [Payload configuration and operational state](../plugins/agent-conduct-guidance/docs/configuration.md) | No preference schema; the maintenance notice is operational state |
 | agent-machines | [Requirement package configuration](../plugins/agent-machines/docs/configuration.md) | Resource authority, installation admission and explicit application |
 | agent-ssh | [Mesh and transport configuration](../plugins/agent-ssh/docs/configuration.md) | Logical execution identity, transport admission and credentials |
 | agent-bridge | [Configuration reference](../plugins/agent-bridge/docs/configuration.md), [machine profiles](../plugins/agent-bridge/docs/machine-config.md) | Adopted profile, selected execution target and service/resource custody |

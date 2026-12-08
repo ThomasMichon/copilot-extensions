@@ -30,8 +30,8 @@ portable, attributable, and intentionally budgeted.
 - **Delegated assignments** retain scoped authority, ownership, integration and
   result verification when work is delegated. Generic guidance does not dictate
   whether arbitrary work must or must not be delegated.
-- **Optional model configuration** offers inert, explicitly invoked mechanical
-  lookups without prescribing a driver/delegate hierarchy or requiring a model
+- **Model selection** stays with the host. Harness guidance does not ship
+  model-routing data, prescribe a driver/delegate hierarchy or require a model
   chooser before work.
 - **Budget posture** combines finite allowance, consumption, reset horizon,
   recent pace, and projection into a sourced, freshness-bearing input that can
@@ -338,11 +338,13 @@ Domain-specific service catalogs and verbose tool payloads should remain with
 the delegate that owns that domain; compact shared research and orchestration
 signals may remain with the coordinator.
 
-### optional-model-configuration
+### host-owned-model-selection
 
-Inert model APIs may expose configured capability and execution-surface facts
-when explicitly invoked. Their availability should not inject a model chooser,
-discovery hook or delegation policy into unrelated work.
+The host and its own settings select models. Harness guidance should not carry
+purpose-to-model tables, preferred-model lists or model-routing configuration,
+because provider models, costs and capabilities change faster than reviewed
+guidance. It should not inject a model chooser, discovery hook or delegation
+policy into unrelated work.
 
 ### advisory-monthly-economy
 
@@ -366,21 +368,6 @@ The current posture should reach an applicable decision-maker as a concise,
 attributable cue and through equivalent machine-readable status. Detailed
 history and accounting remain external; the harness carries only enough current
 state to understand current usage and monthly pace.
-
-### purpose-to-model-grounding
-
-Optional model eligibility lookups should use attributable, configurable
-grounding that distinguishes demonstrated choices from candidates, holds, and
-known failures. The optional mechanical contract should remain stable while repositories
-and operators can update the models that satisfy it as providers, costs,
-capabilities, and execution surfaces change.
-
-### guarded-real-work-evidence
-
-Model-routing evidence should come from bounded real work whose authority grows
-through explicit stages: read-only investigation, reviewed documentation,
-contained implementation, and ordinary publication gates. Trial workers should
-be isolated from credentials and authority their assigned role does not need.
 
 ### consuming-harness-guidance-trials
 
@@ -470,8 +457,8 @@ earlier. A restart is sufficient to let that running session load the update.
 Ambient delivery plumbing should fail open and never block session startup when
 a contributor is inapplicable, unavailable, or malformed. That delivery
 failure must remain attributable and diagnosable rather than being mistaken for
-successful policy application. Fail-closed behavior belongs at authorization,
-trust, and model-eligibility boundaries, not in the mechanism that lets an
+successful policy application. Fail-closed behavior belongs at authorization
+and trust boundaries, not in the mechanism that lets an
 otherwise-usable session start. A session-scoped dynamic guidance file that has
 not yet been written (or whose owning hook could not run, e.g. an untrusted
 repository-level hook path) is an explicit no-op for the reader, never a
@@ -616,24 +603,17 @@ prices. Retries, abandoned output, repair, review findings and follow-up work
 remain visible; generic guidance does not turn these facts into a model or
 delegation hierarchy.
 
-### independent-promotion
-
-The agents and pairs being evaluated should not validate themselves. Promotion
-into ordinary routing should derive from durable trial evidence and a separate
-reviewed decision with explicit uncertainty and applicability boundaries.
-
 ### product-gates-remain-independent
 
-Economy advice and optional model APIs must not lower correctness, safety,
-review or publication requirements. A cheap result that fails ordinary
-acceptance is not an optimization.
+Economy advice must not lower correctness, safety, review or publication
+requirements. A cheap result that fails ordinary acceptance is not an
+optimization.
 
 ### configuration-is-inert-data
 
-Repository, plugin, and operator configuration used to compose guidance or
-resolve model eligibility should be parsed and validated as inert declarative
-data. A harness must not source or execute configuration merely to discover
-policy, availability, or routing choices.
+Repository, plugin, and operator configuration used to compose guidance should
+be parsed and validated as inert declarative data. A harness must not source or
+execute configuration merely to discover policy or availability.
 
 ## Non-Goals / Boundaries
 
@@ -658,12 +638,8 @@ not recreate a second composition runtime beside the host.
   type, or organization-specific usage service.
 - It does not become a longitudinal billing ledger, cost-attribution warehouse,
   or financial dashboard.
-- It does not treat the cheapest available model as qualified merely because it
-  can be launched.
-- It does not let a model, coordinator, worker, or pair promote itself into the
-  accepted routing policy.
-- It does not replace product review, safety, deployment, or publication gates
-  with a routing score.
+- It does not ship model-routing configuration, preferred-model lists, or
+  purpose-to-model lookups.
 - It does not authorize recursive self-delegation or overlapping edit ownership.
 - It does not move repository-specific identity or invariants into plugins.
 - It does not make skills an always-on policy channel.
@@ -684,6 +660,9 @@ not recreate a second composition runtime beside the host.
 
 ## Provenance
 
+- **2026-12-07** - Retired model-routing intent. Model selection stays with the
+  host; harness guidance no longer carries purpose-to-model grounding, routing
+  trials or routing promotion.
 - **2026-10-09** - Restored the canonical placement of existing behaviors and
   boundaries after a duplicate boundary heading split the behavior section.
   All existing guidance, delegation, routing, and safety intent was retained.

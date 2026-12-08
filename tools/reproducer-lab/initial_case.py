@@ -24,14 +24,18 @@ DIAGNOSTICS = Path("/lab/evidence/diagnostics")
 CASE = "offline-dispatch-bridge-v1"
 LANE = "github.com/example/reproducer-lab"
 MAX_OBSERVATION_SECONDS = 5.0
-OPTIONAL_DISPATCH_HISTORY = ("cleanup_recoveries",)
+OPTIONAL_DISPATCH_HISTORY = (
+    "cleanup_recoveries",
+    # Retired routing-assignment tables may remain in older databases.
+    "routing_assignments", "routing_assignment_events",
+)
 
 # Include retained history, not only currently active or highest-attempt rows.
 DISPATCH_HISTORY = (
     "tasks", "spawn_reservations", "task_events", "task_attachments",
     "wake_outbox", "run_waiter_wakes", "execution_send_custody",
     "task_progress", "task_steer", "run_waiters", "verification_requests",
-    "routing_assignments", "routing_assignment_events", "resource_reservations",
+    "resource_reservations",
     "schedule_leases", "acquisition_markers", "acquisition_receipts",
     "producer_create_requests", "producer_claim_rejections", "handoff_fallback_attempts",
     "execution_admission_closures",

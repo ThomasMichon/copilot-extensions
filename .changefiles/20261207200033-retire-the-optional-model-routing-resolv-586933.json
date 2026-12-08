@@ -1,0 +1,9 @@
+{
+  "comment": "Retire the optional model-routing resolver, schema, example and vendored configuration readers; an existing model-routing.json is now ignored.",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}
