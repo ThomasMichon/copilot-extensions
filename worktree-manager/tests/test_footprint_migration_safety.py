@@ -180,6 +180,30 @@ def test_failed_compensation_keeps_the_switch_and_skips_resume(home: Path) -> No
     assert "service would not stop" in recorded["compensationError"]
 
 
+def test_incoming_writes_during_a_failed_switch_keep_the_incoming_selection(home: Path) -> None:
+    legacy_profile(home)
+    target = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "tasks.sqlite3"
+    steps = FakeSteps(
+        home, on_switch=lambda: database(target, "started"),
+        problems=({"reason": "launcher-missing"},),
+    )
+
+    result = run(migration.apply, home, steps)
+
+    assert result["outcome"] == "failed", result
+    assert result["resumeSkipped"] == "switch-committed"
+    assert steps.calls == ["preflight", "stage", "quiesce", "switch", "verify", "unswitch"]
+    assert selector(home) == "new\n"
+    recorded = journal(result)
+    assert recorded["state"] == "switched"
+    assert str(target) in recorded["incomingWrites"]
+
+    rolled = run(migration.rollback, home, FakeSteps(home))
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert rows(home / ".agent-dispatch" / "tasks.sqlite3") == ["first", "started"]
+
+
 def test_services_writing_during_switch_do_not_fail_the_copy_check(home: Path) -> None:
     legacy_profile(home)
     target = home / ".copilot-extensions" / "apps" / "agent-dispatch" / "tasks.sqlite3"

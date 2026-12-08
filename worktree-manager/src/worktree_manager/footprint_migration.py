@@ -467,6 +467,8 @@ def _switch_and_verify(
         journal.update(state="failed", problems=changed)
         states.write_journal(home, journal)
         raise RuntimeError(f"copy verification failed: {json.dumps(changed)}")
+    incoming = context.direction == FORWARD
+    before = states.fingerprint(context.state, new_side=incoming)
     context.switch_committed = True
     try:
         write_selector(home, selector)
@@ -488,6 +490,19 @@ def _switch_and_verify(
                            compensationError=f"{type(compensation).__name__}: {compensation}")
             states.write_journal(home, journal)
             raise
+        written = states.changed_paths(
+            before, states.fingerprint(context.state, new_side=incoming),
+        )
+        if written:
+            # Incoming services already wrote state the outgoing side lacks: reselecting
+            # the outgoing footprint would strand those writes, so the switch stands.
+            journal.update(state="switched", error=f"{type(error).__name__}: {error}",
+                           incomingWrites=written[:50])
+            states.write_journal(home, journal)
+            raise RuntimeError(
+                "incoming services wrote state during the failed switch; the incoming "
+                f"footprint stays selected: {len(written)} files"
+            ) from error
         # The copy left the outgoing side intact, so it stays authoritative.
         write_selector(home, previous)
         context.switch_committed = False

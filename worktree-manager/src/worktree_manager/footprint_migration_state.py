@@ -586,7 +586,11 @@ def copy_back(
             deleted.append(str(target))
         elif _changed(entry):
             # A legacy file changed since apply is kept in the journal, not overwritten.
-            moved = legacy.is_file() and sha256(legacy) != entry.get("sha256Before")
+            # A commit still in a legacy database's log leaves the main file's hash unchanged.
+            moved = legacy.is_file() and (
+                sha256(legacy) != entry.get("sha256Before")
+                or (entry.get("kind") == "sqlite" and _pending_log(legacy))
+            )
             pairs.append((
                 "changed", target, legacy, _root_of(entry, "target"), _root_of(entry, "source"),
                 moved,
@@ -631,12 +635,37 @@ def _changed(entry: dict[str, Any]) -> bool:
     target = Path(entry["target"])
     if not target.is_file():
         return True
-    if entry.get("kind") == "sqlite":
-        wal = target.with_name(target.name + "-wal")
-        # Committed pages still in a write-ahead log are changes the main file does not show.
-        if wal.is_file() and wal.stat().st_size > 0:
-            return True
+    # Committed pages still in a database log are changes the main file does not show.
+    if entry.get("kind") == "sqlite" and _pending_log(target):
+        return True
     return sha256(target) != entry.get("sha256After")
+
+
+def _pending_log(path: Path) -> bool:
+    return any(
+        log.is_file() and log.stat().st_size > 0
+        for log in (path.with_name(path.name + "-wal"), path.with_name(path.name + "-journal"))
+    )
+
+
+def fingerprint(state: StateMap, *, new_side: bool) -> dict[str, str]:
+    """Digest of every state file on one side, database logs included."""
+    result: dict[str, str] = {}
+    for root in state.roots:
+        top, accept = (root.new, root.reverse) if new_side else (root.legacy, root.forward)
+        for _rel, path in walk(top, accept, []):
+            value = sha256(path)
+            for suffix in ("-wal", "-journal"):
+                log = path.with_name(path.name + suffix)
+                if log.is_file() and log.stat().st_size > 0:
+                    value += f"|{suffix}:{sha256(log)}"
+            result[str(path)] = value
+    return result
+
+
+def changed_paths(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    """Files added, removed or rewritten between two fingerprints."""
+    return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
 def summary(state: StateMap) -> dict[str, Any]:

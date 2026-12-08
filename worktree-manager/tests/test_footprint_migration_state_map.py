@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -194,6 +195,32 @@ def test_crash_left_wal_survives_apply_soak_rollback_and_reapply(home: Path) -> 
 
     assert again["outcome"] == "applied", again
     assert rows(new) == ["first", "crash", "soak", "late"]
+
+
+def test_rollback_keeps_a_legacy_commit_left_only_in_its_wal(home: Path) -> None:
+    legacy_profile(home)
+    legacy = home / ".agent-dispatch" / "tasks.sqlite3"
+    connection = sqlite3.connect(legacy)
+    connection.execute("pragma journal_mode=wal")
+    connection.close()
+    assert not Path(f"{legacy}-wal").exists()
+
+    applied = run(migration.apply, home, FakeSteps(home))
+
+    assert applied["outcome"] == "applied", applied
+    database(_apps(home) / "agent-dispatch" / "tasks.sqlite3", "soak")
+    legacy_main = copying.sha256(legacy)
+    crash_leave_wal(legacy, "legacy-only")
+    assert copying.sha256(legacy) == legacy_main
+
+    rolled = run(migration.rollback, home, FakeSteps(home))
+
+    assert rolled["outcome"] == "rolled-back", rolled
+    assert rows(legacy) == ["first", "soak"]
+    [entry] = [item for item in journal(rolled)["entries"] if item["target"] == str(legacy)]
+    displaced = {Path(item["movedTo"]).name: Path(item["movedTo"]) for item in entry["displaced"]}
+    assert {"tasks.sqlite3", "tasks.sqlite3-wal"} <= set(displaced)
+    assert rows(displaced["tasks.sqlite3"]) == ["first", "legacy-only"]
 
 
 def test_destination_through_a_link_refuses_before_anything_moves(
