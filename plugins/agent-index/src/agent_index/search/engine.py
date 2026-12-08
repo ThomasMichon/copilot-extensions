@@ -311,7 +311,8 @@ class SearchEngine:
                 "multi_vector" if len(vectors) > 1 else "vector"
             )
             score_type = (
-                "rrf_normalized" if fts_hits or len(vectors) > 1 else "vector_normalized"
+                "rrf_normalized" if fts_hits or len(vectors) > 1
+                else self._vector_score_type(hits)
             )
             degraded = bool(unavailable)
             degradation_reason = "partial_engine_failure" if unavailable else None
@@ -330,7 +331,7 @@ class SearchEngine:
                 fts_hits=[],
                 strict_vector=True,
             )
-            score_type = "rrf_normalized" if len(vectors) > 1 else "vector_normalized"
+            score_type = "rrf_normalized" if len(vectors) > 1 else self._vector_score_type(hits)
             actual_mode = "multi_vector" if len(vectors) > 1 else "vector"
             degraded = True
             degradation_reason = (
@@ -348,6 +349,10 @@ class SearchEngine:
             used_engines=used,
             unavailable_engines=unavailable,
         )
+
+    @staticmethod
+    def _vector_score_type(hits: list[SearchResult]) -> str:
+        return "cosine" if hits and hits[0].score <= 0 else "vector_normalized"
 
     @staticmethod
     def _merge_vector_results(

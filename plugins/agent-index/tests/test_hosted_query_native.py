@@ -407,6 +407,28 @@ def test_hybrid_without_fts_reuses_bounded_cross_model_fusion(
     assert actual.degradation_reason == "fts_unavailable"
 
 
+@pytest.mark.parametrize("with_fts", [False, True])
+def test_hybrid_nonpositive_native_cosine_is_labeled_correctly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_fts: bool,
+) -> None:
+    monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
+    store = MultiModelStore(tmp_path / "lance")
+    store.register_model(ModelProfile("first", "fixture", table_name="vectors_first", dim=2))
+    store.upsert("first", [_chunk("first")], np.array([[-1.0, 0.0]], dtype=np.float32))
+    if with_fts:
+        assert store.ensure_fts_index()
+    monkeypatch.setattr(
+        EngineClient, "embed_query", lambda self, query: np.array([1.0, 0.0], dtype=np.float32),
+    )
+    engine = SearchEngine(
+        {"first": EngineClient(base_url="http://fixture.invalid", model_id="first")},
+        store,
+    )
+    result = engine.search_detailed("absent-lexical-term", mode="hybrid")
+    assert result.hits and result.hits[0].score < 0
+    assert result.score_type == "cosine"
+
+
 def test_strict_vector_deduplicates_before_the_final_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
