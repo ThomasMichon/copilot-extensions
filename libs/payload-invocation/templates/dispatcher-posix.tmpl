@@ -84,7 +84,7 @@ fi
         ;;
 esac
 
-export COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN="$_plugin"
+@@APP_ROUTE_POSIX@@export COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN="$_plugin"
 export COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS="$_boot_trace_shim_start_ms"
 _boot_trace dispatch
 @@PAYLOAD_DISPATCH_POSIX@@

@@ -2134,7 +2134,8 @@ def application(
             "        (root / 'started.json').write_text('started')\n"
             "    if '--unicode-output' in sys.argv:\n"
             "        print('\\u2192\\u03b1')\n"
-            "    print(json.dumps({'args': sys.argv[1:], 'cwd': os.getcwd(), 'prefix': sys.prefix}))\n"
+            "    print(json.dumps({'args': sys.argv[1:], 'cwd': os.getcwd(), 'prefix': sys.prefix,\n"
+            "                      'home': os.environ.get('FIXTURE_APP_HOME')}))\n"
             "    return 17 if '--fail' in sys.argv else 0\n"
             "if __name__ == '__main__':\n"
             "    raise SystemExit(cli())\n"
@@ -3224,7 +3225,9 @@ def test_global_uses_nested_home_relative_root(application: tuple[Path, Path, Pa
     environment["UV_PYTHON"] = sys.executable
     result = invoke(globals_root / ("fixture-app" + extension), ["--fail"], caller, environment)
     assert result.returncode == 17, result.stderr
-    assert Path(json.loads(result.stdout)["prefix"]).samefile(copied / ".venv")
+    facts = json.loads(result.stdout)
+    assert Path(facts["prefix"]).samefile(copied / ".venv")
+    assert facts["home"] and Path(facts["home"]).samefile(nested)
 
 
 @pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
@@ -3266,6 +3269,99 @@ def test_global_refuses_invalid_marker_without_invocation(application: tuple[Pat
     result = invoke(binary, [], caller, environment)
     assert result.returncode != 0
     assert not result.stdout.strip()
+
+
+@pytest.mark.parametrize("host_name", ["powershell.exe", "pwsh"])
+def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_name: str) -> None:
+    host = shutil.which(host_name)
+    if host is None:
+        pytest.skip(f"{host_name} is unavailable")
+    app_root = tmp_path / "root" / "apps" / "fixture-app"
+    slot = app_root / "versions" / "1.0.0"
+    (slot / ".venv" / "Scripts").mkdir(parents=True)
+    for name in ("uv.lock", ".venv/pyvenv.cfg", ".venv/Scripts/python.exe"):
+        (slot / name).write_text("", encoding="utf-8")
+    (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    launcher = slot / "fixture-app.ps1"
+    launcher.write_text(slot_binstubs("fixture-app", "fixture_app")["fixture-app.ps1"], encoding="utf-8", newline="")
+    removal = tmp_path / "removal" / "fixture-app.ps1"
+    removal.parent.mkdir()
+    removal.write_text(
+        slot_binstubs("fixture-app", "fixture_app", removal=True)["fixture-app.ps1"],
+        encoding="utf-8", newline="",
+    )
+    public = tmp_path / "global" / "fixture-app.ps1"
+    public.parent.mkdir()
+    public.write_text(
+        global_binstubs("fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=app_root)["fixture-app.ps1"],
+        encoding="utf-8", newline="",
+    )
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "fake_uv.py").write_text(
+        "import json, sys\n"
+        "sys.stderr.write('routed child diagnostic\\n')\n"
+        "sys.stderr.flush()\n"
+        "stdin = sys.stdin.buffer.read().decode('utf-8').splitlines()\n"
+        "print(json.dumps({'args': sys.argv[1:], 'stdin': stdin}))\n"
+        "raise SystemExit(37)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (fake / "uv.cmd").write_text(f'@"{sys.executable}" "%~dp0fake_uv.py" %*\r\n', encoding="utf-8", newline="")
+    else:
+        (fake / "uv").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/fake_uv.py" "$@"\n', encoding="utf-8")
+        (fake / "uv").chmod(0o700)
+    environment = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""))
+    environment.pop("FIXTURE_APP_HOME", None)
+
+    def quote(path: Path) -> str:
+        return "'" + str(path).replace("'", "''") + "'"
+
+    def run(script: str, env: dict[str, str] = environment) -> tuple[int, list[str], str]:
+        result = subprocess.run(
+            [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             base64.b64encode(script.encode("utf-16-le")).decode("ascii")],
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60,
+            creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+        )
+        lines = [line for line in result.stdout.splitlines() if line.startswith("{")]
+        return result.returncode, lines, result.stdout + result.stderr
+
+    def record(script: str) -> tuple[int, dict[str, Any]]:
+        code, lines, output = run(script)
+        assert len(lines) == 1, output
+        return code, json.loads(lines[0])
+
+    # Legacy argument passing must keep literal quotes, trailing backslashes and a
+    # literal stop-parsing marker, the pipeline must stay UTF-8 through both the
+    # global and slot launchers, and redirected native stderr must not end the call.
+    arguments = ["status", "x y", "--%", 'say "hi there"', '{"k": "v w"}', "dir name\\", ""]
+    quoted_arguments = " ".join("'" + argument.replace("'", "''") + "'" for argument in arguments)
+    for entry in (launcher, public):
+        code, facts = record(
+            f"'a', 'b c', '\u03b1\u2192\u03b2' | & {quote(entry)} {quoted_arguments} 2>$null; exit $LASTEXITCODE"
+        )
+        assert code == 37
+        assert facts["stdin"] == ["a", "b c", "\u03b1\u2192\u03b2"]
+        assert facts["args"][-len(arguments):] == arguments
+        code, facts = record(f"& {quote(entry)} status 2>$null; exit $LASTEXITCODE")
+        assert code == 37
+        assert facts["stdin"] == []
+        assert facts["args"][-1] == "status"
+
+    # Without uv the launcher must fail explicitly rather than report the caller's
+    # prior success, for both the application and its removal branch.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    missing = dict(environment, PATH=str(empty))
+    for entry, argument in ((launcher, "status"), (removal, "uninstall")):
+        code, lines, output = run(
+            f"$global:LASTEXITCODE = 0; & {quote(entry)} {argument} 2>$null; exit $LASTEXITCODE", missing,
+        )
+        assert code == 127, output
+        assert not lines, output
 
 
 def test_existing_launcher_is_not_partially_overwritten(tmp_path: Path) -> None:

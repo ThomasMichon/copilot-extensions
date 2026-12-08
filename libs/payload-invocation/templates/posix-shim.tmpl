@@ -150,7 +150,7 @@ case "$PWD/" in
         ;;
 esac
 
-_resolver="$_payload_root/scripts/resolve-runtime.sh"
+@@APP_ROUTE_POSIX@@_resolver="$_payload_root/scripts/resolve-runtime.sh"
 _resolve_runtime() {
     AGENT_RT_PY=""
     export COPILOT_EXTENSIONS_BOOT_TRACE_PLUGIN="$_plugin"
