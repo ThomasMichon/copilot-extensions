@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve historical fleet update --auto recognition independently of current schedule renderers",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

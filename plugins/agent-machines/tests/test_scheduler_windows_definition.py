@@ -362,13 +362,32 @@ def test_current_complete_definition(kind: str, tier: str) -> None:
     assert owned(kind, tier, evidence)
 
 
-@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("index", [0, 1, 2])
 def test_supported_historical_fleet_definitions(index: int) -> None:
     evidence = payload("fleet", "sweep")
     evidence["arguments"] = historical_windows_arguments(fleet_update_tasks, home=HOME)[index]
     assert owned("fleet", "sweep", evidence)
     with pytest.raises(retirement.RetirementRefused, match="task name"):
         owned("self", "sweep", evidence)
+
+
+def test_direct_auto_ownership_survives_a_changed_renderer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = payload("fleet", "sweep")
+    evidence["arguments"] = (
+        r'--headless cmd.exe /c "C:\Users\Example User\.local\bin\worktree-manager.cmd" update --auto'
+    )
+    monkeypatch.setattr(
+        fleet_update_tasks, "task_action_arguments",
+        lambda tier, *, home: (
+            r'--headless cmd.exe /c "C:\Users\Example User\.local\bin\agent-machines.cmd" '
+            "fleet-update run --tier sweep"
+        ),
+    )
+    assert owned("fleet", "sweep", evidence)
+    evidence["user_id"] = r"EXAMPLE\AnotherUser"
+    assert not owned("fleet", "sweep", evidence)
 
 
 @pytest.mark.parametrize(

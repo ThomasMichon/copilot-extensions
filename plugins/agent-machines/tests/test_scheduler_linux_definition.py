@@ -178,11 +178,23 @@ def test_absent_definition_creates_nothing(tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("index", range(4))
+@pytest.mark.parametrize("index", range(6))
 def test_all_historical_fleet_bodies(tmp_path: Path, index: int) -> None:
     body = sorted(historical_linux_bodies(Tasks, home=tmp_path))[index]
     put_units(tmp_path, body)
     assert retirement.inspect_linux_definition("fleet", Tasks, "sweep", home=tmp_path)[2] == body
+
+
+def test_direct_auto_still_requires_a_complete_owned_service(tmp_path: Path) -> None:
+    body = next(
+        body for body in historical_linux_bodies(Tasks, home=tmp_path)
+        if body.endswith('"update" "--auto"\n')
+    )
+    service, _ = put_units(tmp_path, body + "ExecStartPost=/foreign\n")
+    before = service.read_bytes()
+    with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
+        retirement.inspect_linux_definition("fleet", Tasks, "sweep", home=tmp_path)
+    assert service.read_bytes() == before
 
 
 def test_self_without_environment_and_inferred_machine(tmp_path: Path) -> None:
