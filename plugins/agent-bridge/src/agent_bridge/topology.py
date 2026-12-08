@@ -195,13 +195,34 @@ def parse_machines_yaml(
     return machines
 
 
+def retired_machines_yaml_hint(path: str | Path, profile: str | None = None) -> str:
+    """Explain how to replace a saved path to a retired ``.github/machines.yaml``.
+
+    Returns an empty string for any other path. Bridge profiles store the absolute
+    path chosen at adoption, so moving the file leaves the saved path dangling.
+    """
+    p = Path(path).expanduser()
+    if p.name != "machines.yaml" or p.parent.name != ".github":
+        return ""
+    repo = p.parent.parent
+    target = repo / ".agent-worktrees" / "machines.yaml"  # marketplace-isolation: allow registry
+    return (
+        f"; .github/machines.yaml is no longer supported. Move the file to "
+        f"{target.as_posix()}, then re-adopt the profile with `agent-bridge config adopt "
+        f"--repo {repo.as_posix()} --profile {profile or '<profile>'}` (re-adoption "
+        "replaces the profile, so re-apply any default_copilot_args, default_env or "
+        "agents_config it set) or change the profile's machines_yaml in the agent-bridge "
+        "config.yaml to the new path"
+    )
+
+
 def load_machines_yaml(
     path: str | Path, *, strict: bool = False,
 ) -> dict[str, MachineConfig]:
     """Load and parse a machines.yaml file."""
     p = Path(path).expanduser()
     if not p.exists():
-        message = f"machines.yaml not found at {p}"
+        message = f"machines.yaml not found at {p}{retired_machines_yaml_hint(p)}"
         if strict:
             raise TopologyLoadError(message)
         log.warning(message)

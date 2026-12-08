@@ -608,7 +608,12 @@ def validate_config() -> list[str]:
 
     for name, profile in cfg.topologies.items():
         if profile.machines_yaml and not Path(profile.machines_yaml).expanduser().is_file():
-            issues.append(f"topologies.{name}.machines_yaml: file not found: {profile.machines_yaml}")
+            from .topology import retired_machines_yaml_hint
+
+            issues.append(
+                f"topologies.{name}.machines_yaml: file not found: {profile.machines_yaml}"
+                f"{retired_machines_yaml_hint(profile.machines_yaml, name)}"
+            )
         if profile.agents_config and not Path(profile.agents_config).expanduser().is_file():
             issues.append(f"topologies.{name}.agents_config: file not found: {profile.agents_config}")
         if not profile.machines_yaml and not profile.agents_config:
