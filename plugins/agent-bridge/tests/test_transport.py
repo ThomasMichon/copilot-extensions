@@ -1447,6 +1447,26 @@ class TestLocalResolveBridgeFallback:
         assert cwd == "/tmp/wt-review"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("inherited", "expected"), [(None, "104857600"), ("0", "0")])
+    async def test_local_launch_defaults_event_log_rotation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        inherited: str | None, expected: str,
+    ) -> None:
+        if inherited is None:
+            monkeypatch.delenv("COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES", raising=False)
+        else:
+            monkeypatch.setenv("COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES", inherited)
+        executable = tmp_path / "copilot.exe"
+        executable.touch()
+        target = SpawnTarget(
+            type="local", cwd=str(tmp_path), explicit_cwd=True, copilot_path=str(executable),
+        )
+
+        _args, _cwd, env = await resolve_local_launch(target)
+
+        assert env["COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"] == expected
+
+    @pytest.mark.asyncio
     async def test_local_new_sends_bridge(self) -> None:
         plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
         target = SpawnTarget(type="local", cwd="/c", project="proj")

@@ -6,6 +6,10 @@ import json
 import os
 from . import config as cfg
 
+# Copilot keeps events.jsonl unbounded unless this opt-in threshold is set.
+EVENT_LOG_ROTATION_ENV = "COPILOT_SESSION_EVENT_LOG_ROTATION_BYTES"
+DEFAULT_EVENT_LOG_ROTATION_BYTES = str(100 * 1024 * 1024)
+
 
 def _build_env(
     profile: cfg.CopilotProfile | None,
@@ -18,10 +22,14 @@ def _build_env(
 
     Path-list profile values append to automatic values. PR hooks use the
     selected config when available; ownership is resolved from CWD or argv.
+    The event-log rotation default yields to an inherited, repository or
+    profile value.
     """
     env: dict[str, str] = {}
     launch_config = config
     env["COPILOT_CUSTOM_INSTRUCTIONS_DIRS"] = str(cfg.project_dir())
+    if EVENT_LOG_ROTATION_ENV not in os.environ:
+        env[EVENT_LOG_ROTATION_ENV] = DEFAULT_EVENT_LOG_ROTATION_BYTES
     try:
         launch_config = config if config is not None else cfg.load_config()
         if launch_config.default_repo.pr.enabled:
