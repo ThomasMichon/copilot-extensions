@@ -14,17 +14,20 @@ migration status.
 
 Everything goes through the global ``agent-worktrees`` launcher with the
 footprint's pinned roots scrubbed, so the calls before the switch reach the
-outgoing footprint and the relaunch reaches the selected one.
+outgoing footprint and the relaunch reaches the selected one. A list or stop
+runs as an owned process tree, so its timeout also ends the engine the launcher
+wrapped; a relaunch starts a multiplexer session that must outlive it, so its
+timeout leaves the launch uncertain instead.
 """
 
 from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from . import footprint_migration_services as services
 from .footprint_migration_copy import write_json_private
@@ -35,12 +38,24 @@ SETTLE_TIMEOUT_S = 60
 STOP_TIMEOUT_S = SETTLE_TIMEOUT_S + 60.0
 VERIFY_TIMEOUT_S = 30
 RELAUNCH_TIMEOUT_S = VERIFY_TIMEOUT_S + 150.0
-_TIMED_OUT, _UNLAUNCHABLE = 124, 127
+_TIMED_OUT, _UNSETTLED, _UNLAUNCHABLE = 124, 125, 127
+_MAX_OUTPUT = 16 * 1024 * 1024
 # A relaunched session must not inherit the invoking session's identity or its
 # permission to write a footprint that is no longer selected.
 _SESSION_VARIABLES = ("COPILOT_AGENT_SESSION_ID", "COPILOT_EXTENSIONS_ALLOW_STALE_FOOTPRINT")
 
-Capture = Callable[[Sequence[str], Mapping[str, str], float, Path], tuple[int, str]]
+
+
+class Capture(Protocol):
+    """Runs one ``agent-worktrees`` call: its exit code and standard output.
+
+    ``durable`` marks a call that starts processes which must outlive it.
+    """
+
+    def __call__(
+        self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
+        durable: bool = False,
+    ) -> tuple[int, str]: ...
 
 
 @dataclass(frozen=True)
@@ -91,30 +106,65 @@ class HostedSession:
 
 
 def run_captured(
-    argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path,
+    argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
+    durable: bool = False,
 ) -> tuple[int, str]:
     """Run one ``agent-worktrees`` call headless: its exit code and standard output.
 
-    The command line and its standard error are appended to ``log``.
+    The command line and its standard error are appended to ``log``. Unless
+    ``durable``, the call runs as an owned process tree that a timeout ends whole.
     """
-    import agent_procutil
-
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("ab") as stream:
         stream.write(f"$ {' '.join(argv)}\n".encode())
         stream.flush()
-        try:
-            completed = subprocess.run(
-                list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=stream, timeout=timeout, check=False,
-                **agent_procutil.no_window_kwargs(),
-            )
-        except subprocess.TimeoutExpired:
-            stream.write(f"timed out after {timeout:.0f}s\n".encode())
-            return _TIMED_OUT, ""
-        except OSError as error:
-            stream.write(f"{type(error).__name__}: {error}\n".encode())
-            return _UNLAUNCHABLE, ""
+        if durable:
+            return _run_durable(argv, env, timeout, stream)
+        return _run_owned(argv, env, timeout, stream)
+
+
+def _run_owned(
+    argv: Sequence[str], env: Mapping[str, str], timeout: float, stream: Any,
+) -> tuple[int, str]:
+    from agent_procutil.owned_process import OwnedCleanupError, run_installation_owned
+
+    try:
+        completed = run_installation_owned(
+            list(argv), timeout=timeout, max_stdout_bytes=_MAX_OUTPUT,
+            max_stderr_bytes=_MAX_OUTPUT, env=dict(env),
+        )
+    except OwnedCleanupError as error:
+        stream.write(f"its process tree could not be confirmed ended: {error}\n".encode())
+        return _UNSETTLED, ""
+    except subprocess.TimeoutExpired:
+        stream.write(f"timed out after {timeout:.0f}s; its process tree was ended\n".encode())
+        return _TIMED_OUT, ""
+    except (OSError, RuntimeError) as error:
+        stream.write(f"{type(error).__name__}: {error}\n".encode())
+        return _UNLAUNCHABLE, ""
+    except (subprocess.SubprocessError, ValueError) as error:
+        stream.write(f"{type(error).__name__}: {error}\n".encode())
+        return 1, ""
+    stream.write(str(completed.stderr or "").encode())
+    return completed.returncode, str(completed.stdout or "")
+
+
+def _run_durable(
+    argv: Sequence[str], env: Mapping[str, str], timeout: float, stream: Any,
+) -> tuple[int, str]:
+    import agent_procutil
+
+    try:
+        completed = subprocess.run(
+            list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=stream, timeout=timeout, check=False, **agent_procutil.no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        stream.write(f"timed out after {timeout:.0f}s; the launch may still complete\n".encode())
+        return _TIMED_OUT, ""
+    except OSError as error:
+        stream.write(f"{type(error).__name__}: {error}\n".encode())
+        return _UNLAUNCHABLE, ""
     return completed.returncode, completed.stdout.decode("utf-8", errors="replace")
 
 
@@ -126,13 +176,16 @@ def _environment() -> dict[str, str]:
 
 
 def _call(
-    home: Path, arguments: Sequence[str], capture: Capture, timeout: float, log: Path,
+    home: Path, arguments: Sequence[str], capture: Capture, timeout: float, log: Path, *,
+    durable: bool = False,
 ) -> tuple[int, Any]:
     """One launcher call; the parsed JSON it printed, or ``None``."""
     path = services.launcher(home, "agent-worktrees")
     if path is None:
         raise RuntimeError("no global agent-worktrees launcher")
-    code, output = capture(services.launcher_argv(path, arguments), _environment(), timeout, log)
+    code, output = capture(
+        services.launcher_argv(path, arguments), _environment(), timeout, log, durable=durable,
+    )
     try:
         return code, json.loads(output)
     except ValueError:
@@ -204,7 +257,10 @@ def stop(
     """Stop each session gracefully: per-session results and the failures.
 
     A session that does not stop is left for the drain, which stops the
-    migration before anything is copied while it still runs.
+    migration before anything is copied while it still runs. A stop is
+    ``confirmed`` only when restart found the session and ended it; one that
+    found nothing to stop is not a failure, but the recorded conversation may
+    still run elsewhere, so it is not resumed by id.
     """
     results: list[dict[str, Any]] = []
     failures: list[str] = []
@@ -221,6 +277,7 @@ def stop(
         payload = value if isinstance(value, dict) else {}
         entry.update({"ok": code == 0 and bool(payload.get("ok")),
                       "method": payload.get("method"), "hadSession": payload.get("had_session")})
+        entry["confirmed"] = entry["ok"] and payload.get("had_session") is True
         if not entry["ok"]:
             entry["error"] = str(payload.get("error") or f"restart exited {code}")
             failures.append(f"{session.worktree_id}: {entry['error']}")
@@ -263,7 +320,7 @@ def relaunch(
         entry: dict[str, Any] = {"worktreeId": session.worktree_id, "sessionId": session.session_id,
                                  "resumed": "session" if target is session else "head"}
         try:
-            code, value = _call(home, arguments, capture, RELAUNCH_TIMEOUT_S, log)
+            code, value = _call(home, arguments, capture, RELAUNCH_TIMEOUT_S, log, durable=True)
         except RuntimeError as error:
             code, value = _UNLAUNCHABLE, {"error": str(error)}
         payload = value if isinstance(value, dict) else {}
@@ -271,8 +328,16 @@ def relaunch(
             entry.update({"created": payload.get("created"), "session": payload.get("session")})
             relaunched.append(entry)
             continue
-        entry.update({"error": str(payload.get("error") or f"embody exited {code}"),
-                      "manual": target.manual()})
+        reason = str(payload.get("error") or f"embody exited {code}")
+        if code == _TIMED_OUT:
+            # The launch runs on past the launcher, so it may yet bring the session up.
+            entry.update(uncertain=True, project=session.project)
+            reason = (
+                f"embody did not answer within {RELAUNCH_TIMEOUT_S:.0f}s and may still "
+                f"complete: check 'agent-worktrees --project {session.project} list' "
+                "before resuming by hand"
+            )
+        entry.update({"error": reason, "manual": target.manual()})
         failed.append(entry)
     return relaunched, failed
 

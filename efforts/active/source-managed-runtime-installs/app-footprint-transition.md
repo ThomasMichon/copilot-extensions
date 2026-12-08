@@ -886,13 +886,20 @@ the Manager's own entry points.
   `agent-worktrees restart <worktree>`, the Picker's own Stop (a graceful
   quit, then the multiplexer session ends). The session that started the
   migration is stopped last. A failed stop is reported, not fatal: the drain
-  still waits for its processes. Once maintenance is released (after apply,
+  still waits for its processes. A stop counts as confirmed only when restart
+  found the session and ended it; a stop that found none resumes the
+  worktree's head rather than the recorded conversation, which may still run
+  elsewhere. List and stop calls run as owned process trees, so a timeout also
+  ends the engine behind the launcher. Once maintenance is released (after apply,
   rollback, or a run that stopped before copying), each recorded session is
   launched again through `agent-worktrees embody` resuming the same Copilot
   session (`--copilot-arg=--resume=<id>`; `--resume-head` when its stop was
   not confirmed), so the global launcher, now routed to the selected
   footprint, refreshes its environment. The invoking session also receives a
-  prompt to read `migrate --status`. These calls go through the global
+  prompt to read `migrate --status`. An `embody` that times out is reported
+  as uncertain, since its multiplexer launch may still complete; the advice
+  is to check `agent-worktrees --project <project> list` before resuming by
+  hand. These calls go through the global
   launcher with the hosting session's pinned roots and session identity
   removed. Sessions stay stopped while maintenance could not be released,
   when the kept incoming footprint's services did not start, or when handing
@@ -912,7 +919,10 @@ the Manager's own entry points.
   small JSON read; it never refuses while the maintenance marker exists, for
   a source run, for the Manager's own `footprint` and `doctor` commands, or
   with `COPILOT_EXTENSIONS_ALLOW_STALE_FOOTPRINT=1`. The SSH carriers are
-  separate applications and are never checked.
+  separate applications and are never checked. When the marker cannot be
+  written the switch still stands, and the result, receipt and journal carry
+  `selectionMarkerError` with advice to restart every session or process
+  started before the migration.
 - **Detached runner.** Quiesce and the drain end processes the invoking
   session depends on, and a hosting session's own host holds migrated state.
   `--apply --detach` (or `--rollback --detach`) runs the plan's checks in

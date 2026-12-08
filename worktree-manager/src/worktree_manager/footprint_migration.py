@@ -73,6 +73,8 @@ class Context:
     keep_error: str | None = None
     # Why handing the Manager daemon back to the outgoing footprint failed.
     handoff_error: str | None = None
+    # Why the selection marker the stale-footprint guard reads could not be written.
+    selection_error: str | None = None
     # Receives one line per step event; the detached runner appends them to its log.
     progress: Callable[[str], None] | None = None
     # The first failure of ``progress``; the sink is then dropped, never a lifecycle action.
@@ -425,6 +427,9 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
             except Exception as error:  # noqa: BLE001 - the marker stays; never fake a notice
                 result["maintenance"] = {"released": False, "error": str(error)}
                 result["outcome"] = "failed"
+        if context.selection_error is not None:
+            # The switch stands, but writers started before it are not refused.
+            result["selectionMarkerError"] = context.selection_error
         if context.quiesced:
             _relaunch(context, steps, result)
         if context.progress_error is not None:
@@ -572,7 +577,12 @@ def _mark_selected(context: Context, journal: dict[str, Any]) -> None:
             "at": states.utc_now(),
         })
     except (OSError, ValueError) as error:
-        journal["selectionMarkerError"] = f"{type(error).__name__}: {error}"
+        journal["selectionMarkerError"] = context.selection_error = (
+            f"{type(error).__name__}: {error}"
+        )
+    else:
+        journal.pop("selectionMarkerError", None)
+        context.selection_error = None
 
 
 def _switch_and_verify(
@@ -731,16 +741,21 @@ def rollback(home: Path, steps: Steps, **options: Any) -> dict[str, Any]:
 
 def _receipt(context: Context, journal: dict[str, Any], outcome: str) -> dict[str, Any]:
     _mark_selected(context, journal)
-    receipt = {
+    receipt: dict[str, Any] = {
         "schema": "copilot-extensions.footprint-migration-receipt", "version": 1,
         "migrationId": context.migration_id, "direction": context.direction,
         "outcome": outcome, "completedAt": states.utc_now(),
         "files": len(journal["entries"]), "selector": read_selector(context.home),
     }
+    marker: dict[str, Any] = {}
+    if context.selection_error is not None:
+        marker["selectionMarkerError"] = context.selection_error
+        states.write_journal(context.home, journal)
+    receipt.update(marker)
     path = states.journal_root(context.home) / context.migration_id / "receipt.json"
     _atomic_json(path, receipt)
     return {"outcome": outcome, "journal": str(path.with_name("journal.json")),
-            "receipt": str(path)}
+            "receipt": str(path), **marker}
 
 
 def _exit_code(result: dict[str, Any]) -> int:

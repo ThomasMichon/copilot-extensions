@@ -434,7 +434,10 @@ class ReceiverSteps:
         self.sessions = found
         sessions.write_record(folder, found, errors=errors)
         results, failures = sessions.stop(home, found, self.capture, log)
-        self.sessions_stopped = [str(entry["worktreeId"]) for entry in results if entry["ok"]]
+        # Only a session restart found and ended is resumed by id; the others resume their head.
+        self.sessions_stopped = [
+            str(entry["worktreeId"]) for entry in results if entry.get("confirmed")
+        ]
         sessions.write_record(folder, found, errors=errors, stopped=results)
         return {
             "found": [session.record() for session in found], "stopped": self.sessions_stopped,

@@ -341,14 +341,19 @@ leaving it on the footprint it moves away from:
   `agent-worktrees restart <worktree>`, the Picker's Stop: a graceful quit,
   then the multiplexer session ends. The invoking session is stopped last. A
   stop that fails is reported, not fatal: the drain still waits for its
-  processes.
+  processes. A stop is confirmed only when restart found the session and ended
+  it; one that found nothing to stop is not a failure. Each list and stop call
+  runs as an owned process tree, so a timeout ends the engine the launcher
+  started too.
 - Once maintenance is released, after an apply, a rollback, or a run that
   stopped before copying, each recorded session is launched again through
   `agent-worktrees embody --worktree-id <id> --copilot-arg=--resume=<session>`
   (`--resume-head` when its stop was not confirmed). The global launcher then
   resolves the selected footprint, so the relaunched session's environment
   names it. The invoking session also receives a prompt to read
-  `migrate --status`.
+  `migrate --status`. An `embody` that does not answer in time is reported as
+  `uncertain`, because its launch may still complete: check
+  `agent-worktrees --project <project> list` before resuming it by hand.
 - Sessions stay stopped when maintenance could not be released, the kept
   incoming footprint's services did not start, or handing the Manager daemon
   back after a reverted switch failed (`relaunchSkipped`). The receipt
@@ -366,7 +371,9 @@ The check reads the selector and that one small file. It is skipped while a
 maintenance record is held, for `worktree-manager footprint` and `doctor`, for a
 source checkout, and when `COPILOT_EXTENSIONS_ALLOW_STALE_FOOTPRINT=1` is set.
 Only installations that include the guard refuse, so update the legacy
-installation before migrating.
+installation before migrating. When that file cannot be written, the switch
+still stands; the result, receipt and journal carry `selectionMarkerError`, and
+the advice is to restart every session or process started before the migration.
 
 Because quiesce and the drain end processes the invoking session depends on,
 run `--apply` and `--rollback` with `--detach`: the plan's checks run in the

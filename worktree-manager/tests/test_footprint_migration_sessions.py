@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -38,13 +40,16 @@ class Host:
         self.environments: list[dict[str, str]] = []
         self.codes: dict[tuple[str, str], int] = {}
         self.replies: dict[tuple[str, str], Any] = {}
+        self.durable: list[bool] = []
 
     def capture(
-        self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path,
+        self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
+        durable: bool = False,
     ) -> tuple[int, str]:
         index = next(i for i, arg in enumerate(argv) if Path(arg).stem == "agent-worktrees")
         arguments = list(argv[index + 1:])
         self.calls.append(arguments)
+        self.durable.append(durable)
         self.environments.append(dict(env))
         project, verb = arguments[1], arguments[2]
         if verb == "list":
@@ -128,6 +133,23 @@ def test_stop_uses_the_pickers_graceful_stop_and_reports_failures(home: Path) ->
     assert failures == ["b2: pane would not quit"]
 
 
+def test_a_stop_that_found_no_session_is_not_confirmed(home: Path) -> None:
+    install_worktrees_launcher(home)
+    host = Host()
+    # restart answers ok when there was nothing to stop, as when the multiplexer is gone.
+    host.replies[("restart", "a1")] = {"ok": True, "method": "none", "had_session": False}
+    found = [HostedSession("demo", "a1", "/w/a1", "s1"), HostedSession("demo", "b2", "/w/b2", "s2")]
+
+    results, failures = sessions.stop(home, found, host.capture, home / "log")
+
+    assert failures == []
+    assert [(entry["worktreeId"], entry["ok"], entry["confirmed"]) for entry in results] == [
+        ("a1", True, False), ("b2", True, True),
+    ]
+    # A stop is run as an owned process tree, never as a durable launch.
+    assert host.durable == [False, False]
+
+
 def test_relaunch_resumes_confirmed_sessions_and_seeds_the_invoker(home: Path) -> None:
     install_worktrees_launcher(home)
     host = Host()
@@ -150,6 +172,8 @@ def test_relaunch_resumes_confirmed_sessions_and_seeds_the_invoker(home: Path) -
          "--seed", "read status"],
     ]
     assert [entry["resumed"] for entry in relaunched] == ["session", "head", "session"]
+    # The relaunches start multiplexer sessions that must outlive the call.
+    assert host.durable == [True, True, True]
 
 
 def test_a_failed_relaunch_names_the_manual_resume(home: Path) -> None:
@@ -168,6 +192,59 @@ def test_a_failed_relaunch_names_the_manual_resume(home: Path) -> None:
         "agent-worktrees --project demo embody --worktree-id a1 --copilot-arg=--resume=s1",
         "agent-worktrees --project demo embody --worktree-id b2 --resume-head",
     ]
+
+
+def test_a_relaunch_that_times_out_is_reported_as_uncertain(home: Path) -> None:
+    install_worktrees_launcher(home)
+    host = Host()
+    host.codes[("embody", "a1")] = 124
+    found = [HostedSession("demo", "a1", "/w/a1", "s1")]
+
+    relaunched, failed = sessions.relaunch(
+        home, found, host.capture, home / "log", stopped=["a1"], prompt=None,
+    )
+
+    assert relaunched == []
+    assert failed[0]["uncertain"] is True
+    assert "may still complete" in failed[0]["error"]
+    assert "agent-worktrees --project demo list" in failed[0]["error"]
+
+
+def test_a_timed_out_call_ends_its_whole_process_tree(tmp_path: Path) -> None:
+    started, late = tmp_path / "started", tmp_path / "late"
+    grandchild = (
+        f"import pathlib, time; pathlib.Path({str(started)!r}).write_text('x'); "
+        f"time.sleep(4); pathlib.Path({str(late)!r}).write_text('x')"
+    )
+    wrapper = (
+        f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
+        "time.sleep(60)"
+    )
+    log = tmp_path / "calls.log"
+    began = time.monotonic()
+
+    code, output = sessions.run_captured([sys.executable, "-c", wrapper], dict(os.environ), 2.0, log)
+
+    assert (code, output) == (124, "")
+    assert "timed out" in log.read_text(encoding="utf-8")
+    time.sleep(max(0.0, began + 7.0 - time.monotonic()))
+    # The engine the launcher wrapped stopped with it, not just the wrapper.
+    assert started.exists()
+    assert not late.exists()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_a_call_returns_its_output_and_logs_its_errors(tmp_path: Path, durable: bool) -> None:
+    log = tmp_path / "calls.log"
+    script = "import sys; print('{\"ok\": true}'); sys.stderr.write('warned\\n'); sys.exit(3)"
+
+    code, output = sessions.run_captured(
+        [sys.executable, "-c", script], dict(os.environ), 60.0, log, durable=durable,
+    )
+
+    assert code == 3
+    assert json.loads(output) == {"ok": True}
+    assert "warned" in log.read_text(encoding="utf-8")
 
 
 def test_the_record_round_trips(tmp_path: Path) -> None:

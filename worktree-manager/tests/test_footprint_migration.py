@@ -216,6 +216,35 @@ def test_a_failed_relaunch_is_reported_without_failing_the_migration(home: Path)
     assert_completion_notice(home, result, "session-1")
 
 
+def test_an_unwritten_selection_marker_is_reported_and_journaled(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import footprint_migration_detach as detaching
+
+    legacy_profile(home)
+    write_json = migration._atomic_json
+
+    def refuse_marker(path: Path, value: dict[str, Any]) -> None:
+        if path.name == "selected.json":
+            raise PermissionError(13, "Permission denied")
+        write_json(path, value)
+
+    monkeypatch.setattr(migration, "_atomic_json", refuse_marker)
+
+    applied = run(migration.apply, home, FakeSteps(home))
+
+    # The switch is committed; only the stale-footprint guard is missing.
+    assert applied["outcome"] == "applied", applied
+    error = "PermissionError: [Errno 13] Permission denied"
+    assert applied["selectionMarkerError"] == error
+    receipt = json.loads(Path(applied["receipt"]).read_text(encoding="utf-8"))
+    assert receipt["selectionMarkerError"] == error
+    recorded = json.loads(Path(applied["journal"]).read_text(encoding="utf-8"))
+    assert recorded["selectionMarkerError"] == error
+    advice = " | ".join(detaching.summarize(applied, "new")["advice"])
+    assert "selected.json could not be written" in advice
+
+
 def test_sessions_stay_stopped_while_maintenance_is_held(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

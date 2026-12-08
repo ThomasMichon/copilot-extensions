@@ -130,6 +130,9 @@ class World:
         self.hosted: list[dict[str, Any]] = []
         # Whether maintenance was held, per ``agent-worktrees`` call.
         self.held: list[bool] = []
+        # ``agent-worktrees`` replies by "<verb> <worktree>", and whether each call was durable.
+        self.replies: dict[str, Any] = {}
+        self.durable: list[bool] = []
 
     def root(self, app: str, side: str) -> Path:
         if side == "new":
@@ -198,7 +201,8 @@ class World:
         return self.codes.get(key, 0)
 
     def capture(
-        self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path,
+        self, argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path, *,
+        durable: bool = False,
     ) -> tuple[int, str]:
         """An ``agent-worktrees`` call: list, stop or relaunch a hosted session."""
         bin_dir = services.bin_dir(self.home)
@@ -207,6 +211,7 @@ class World:
         side = Path(argv[index]).read_text(encoding="utf-8").split()[0]
         self.verbs.append(("agent-worktrees", arguments, side))
         self.held.append((self.home / ".copilot-extensions" / "maintenance").exists())
+        self.durable.append(durable)
         verb = arguments[2]
         worktree = arguments[4] if verb == "embody" else arguments[3]
         code = self.failures.get(("agent-worktrees", f"{verb} {worktree}"), 0)
@@ -216,7 +221,7 @@ class World:
             reply = {"ok": code == 0, "method": "graceful", "had_session": True}
         else:
             reply = {"ok": code == 0, "created": True, "session": f"wt-{worktree}"}
-        return code, json.dumps(reply)
+        return code, json.dumps(self.replies.get(f"{verb} {worktree}", reply))
 
     def retire(self, root: Path) -> dict[str, Any]:
         # The real guard: in this isolated profile no daemon routes, so a hand-off made
@@ -414,6 +419,26 @@ def test_a_session_that_does_not_stop_or_relaunch_is_reported_with_its_resume(
     step = next(step for step in applied["steps"] if step["step"] == "relaunch")
     assert step["result"]["failed"][0]["manual"] == manual
     assert [entry["worktreeId"] for entry in step["result"]["relaunched"]] == ["def"]
+
+
+def test_a_stop_that_found_no_session_resumes_the_head_not_the_recorded_one(
+    home: Path,
+) -> None:
+    world = hosted_world(home)
+    # restart answers ok when it found nothing to stop, as when the multiplexer is
+    # gone; that is not a confirmed stop, so the recorded conversation may still run.
+    world.replies["restart def"] = {"ok": True, "method": "none", "had_session": False}
+    footprints = FakeFootprints(home, {**DISPATCH, **WORKTREES})
+
+    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+
+    assert applied["outcome"] == "applied", applied
+    quiesced = next(step["result"] for step in applied["steps"] if step["step"] == "quiesce")
+    assert quiesced["sessions"]["stopped"] == ["abc"]
+    assert ("agent-worktrees", embody("def", "--resume-head"), "new") in world.verbs
+    assert ("agent-worktrees", embody("def", "--copilot-arg=--resume=other"), "new") not in world.verbs
+    # Only the relaunches launch processes that must outlive the call.
+    assert world.durable == [False, False, False, True, True]
 
 
 def test_a_failed_service_stop_keeps_the_stopped_sessions_and_resumes_them(home: Path) -> None:

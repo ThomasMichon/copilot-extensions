@@ -496,6 +496,13 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
             f"maintenance was not released ({maintenance.get('error')}); "
             "~/.copilot-extensions/maintenance.json still holds agent work"
         )
+    if result.get("selectionMarkerError"):
+        advice.append(
+            "the selection marker ~/.copilot-extensions/footprint-migration/selected.json "
+            f"could not be written ({result['selectionMarkerError']}): writers still running "
+            "the other footprint are not refused; restart every session or process started "
+            "before the migration"
+        )
     advice += _relaunch_advice(result, relaunch_failed)
     if outcome == "applied":
         advice.append(f"to return to the legacy footprint: {_ROLLBACK}")
@@ -555,8 +562,15 @@ def _relaunch_advice(result: dict[str, Any], failed: list[dict[str, Any]]) -> li
         return [f"stopped sessions were not relaunched {why}; once resolved, resume each: "
                 + "; ".join(commands)]
     if failed:
-        return ["resume each session that did not relaunch: "
-                + "; ".join(str(entry.get("manual")) for entry in failed)]
+        lines = ["resume each session that did not relaunch: "
+                 + "; ".join(str(entry.get("manual")) for entry in failed)]
+        uncertain = sorted({str(entry.get("project")) for entry in failed if entry.get("uncertain")})
+        if uncertain:
+            # A timed-out embody may still bring its session up; a second launch would race it.
+            lines.append("some relaunches timed out and may still complete: first check "
+                         + "; ".join(f"agent-worktrees --project {project} list"
+                                     for project in uncertain))
+        return lines
     if result.get("relaunchError"):
         commands = _manual_resumes(result)
         if commands:
