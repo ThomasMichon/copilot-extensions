@@ -898,7 +898,7 @@ class _SessionResumeMixin:
             require_unassociated_session(self, session, operation="resync")
             core = _core()
             # A reattached Host's own turn is live too, though no local task owns it.
-            if await self._adopted_turn_running(session) or (
+            if await self._hosted_turn_live(session) or (
                 session.status == SessionStatus.RUNNING
                 and session._prompt_task is not None and not session._prompt_task.done()
             ):

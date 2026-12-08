@@ -8,6 +8,8 @@ import time
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, cast
 
+from .adopted_turn import hosted_turn_state as _hosted_turn_state
+from .adopted_turn import record_turn_state, turn_live
 from .session_host_recovery_outcomes import capture_launch_handles
 from .session_launch_lock import deadline_scope, end_lock_scope
 from .session_status import SessionStatus
@@ -36,22 +38,6 @@ def _core() -> Any:
 # detaching anyway (non-reapable: the turn did not confirm it ended).
 _STOP_SETTLE_SECONDS = 10.0
 _STOP_SETTLE_POLL_SECONDS = 0.2
-
-
-async def _hosted_turn_state(hc: Any) -> bool | None:
-    """The Host's protocol-observed turn state, or None when it cannot say."""
-    from agent_remote_driver.session_host.client import SessionHostClient
-
-    if not isinstance(hc, SessionHostClient):
-        return None
-    try:
-        observed = await hc.inspect(timeout=1.0)
-    except Exception:
-        return None
-    if observed.get("state") != "responsive":
-        return None
-    value = (observed.get("snapshot") or {}).get("turn_in_flight")
-    return value if isinstance(value, bool) else None
 
 
 class _SessionLifecycleMixin:
@@ -309,32 +295,13 @@ class _SessionLifecycleMixin:
         """Whether an adopted Host may still run a turn this bridge did not start.
 
         ``_reattach_one`` marks its client adopted: after a restart the Host's
-        turn has no local prompt task. Only such a client consults the Host,
-        and the mark clears once the Host confirms no turn is in flight.
+        turn has no local prompt task. Only such a client consults the Host;
+        one that cannot answer counts as live, and the mark clears once the
+        Host confirms no turn is in flight (:func:`adopted_turn.turn_live`).
+        Every caller -- admission, queued delivery, resync, stop and the
+        heartbeat -- shares this one view.
         """
-        self = cast("SessionManager", self)
-        client = session.client
-        if client is None or getattr(client, "adopted_hosted_turn", False) is not True:
-            return False
-        if await _hosted_turn_state(self._session_host_client(session)) is False:
-            setattr(client, "adopted_hosted_turn", False)
-            return False
-        return True
-
-    async def _adopted_turn_running(self, session: Session) -> bool:
-        """Whether the Host confirms an adopted turn is still in flight.
-
-        Prompt admission's view: such a turn makes the session busy. Unlike
-        reap custody, a Host that cannot report its turn admits as before.
-        """
-        self = cast("SessionManager", self)
-        client = session.client
-        if client is None or getattr(client, "adopted_hosted_turn", False) is not True:
-            return False
-        state = await _hosted_turn_state(self._session_host_client(session))
-        if state is False:
-            setattr(client, "adopted_hosted_turn", False)
-        return state is True
+        return await turn_live(cast("SessionManager", self), session)
 
     async def _cancel_adopted_turn(self, session: Session, *, checked: bool = False) -> None:
         """Cancel an adopted Host turn and wait (bounded) for the Host to confirm it.
@@ -354,8 +321,8 @@ class _SessionLifecycleMixin:
         deadline = loop.time() + _STOP_SETTLE_SECONDS
         while True:
             state = await _hosted_turn_state(hc)
+            record_turn_state(client, state)
             if state is False:
-                setattr(client, "adopted_hosted_turn", False)
                 return
             if state is None or loop.time() >= deadline:
                 log.warning(

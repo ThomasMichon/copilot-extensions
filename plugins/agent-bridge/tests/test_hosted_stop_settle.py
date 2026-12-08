@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from agent_remote_driver.session_host.client import SessionHostClient
 
+import agent_bridge.adopted_turn as adopted_turn
 import agent_bridge.session_lifecycle as lifecycle
 import agent_bridge.session_manager as sm
 from agent_bridge.db import Database
@@ -206,11 +207,17 @@ _HOST_PID, _CHILD_PID = 999_970, 999_971
 class _Host(SessionHostClient):
     """A reattached Host whose protocol-observed turn state the test scripts."""
 
-    def __init__(self, order: list[str], *, turn: bool | None, settles: bool = True) -> None:
+    def __init__(
+        self, order: list[str], *, turn: bool | None, settles: bool = True, delay: float = 0.0,
+    ) -> None:
         super().__init__(MagicMock(), MagicMock())
-        self.order, self.turn, self.settles = order, turn, settles
+        self.order, self.turn, self.settles, self.delay = order, turn, settles, delay
+        self.inspected = 0
 
     async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+        self.inspected += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.turn is None:
             return {"state": "unsupported", "reason": "no-inspection-response"}
         return {"state": "responsive", "snapshot": {"turn_in_flight": self.turn}}
@@ -412,12 +419,13 @@ async def test_a_prompt_waits_behind_an_adopted_turn_and_the_heartbeat_delivers_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turn", [True, None], ids=["turn in flight", "uninspectable Host"])
 async def test_resync_refuses_an_adopted_turn_the_host_still_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turn: bool | None,
 ) -> None:
     from agent_bridge import hosting_policy
 
-    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=True)
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=turn)
     monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
 
     with pytest.raises(ValueError, match="running a live turn"):
@@ -426,3 +434,149 @@ async def test_resync_refuses_an_adopted_turn_the_host_still_runs(
     assert host.order == [] and session.client is client and client.adopted_hosted_turn is True
     assert mgr._host_index is not None and mgr._host_index.get("s1") is not None
     mgr._db.close()
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    now = [1_000.0]
+    monkeypatch.setattr(adopted_turn, "_now", lambda: now[0])
+    return now
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_to_an_unattached_session_queues_behind_the_turn_its_resume_adopts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import hosting_policy
+
+    mgr, session, first, host = await _adopted(tmp_path, monkeypatch, turn=True)
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
+    # A restarted bridge: nothing is attached, so admission sees no turn yet.
+    session.client, session.status = None, SessionStatus.STOPPED
+    session._stop_requested = True
+    ran: list[str] = []
+
+    async def run_prompt(_session: Session, _turn: int, prompt: str, **_kw: Any) -> None:
+        ran.append(prompt)
+
+    monkeypatch.setattr(mgr, "_run_prompt", run_prompt)
+
+    queued = await mgr.submit_or_queue_prompt("s1", "follow-up")
+
+    # The implicit resume reattached the Host mid-turn: the prompt waits behind it.
+    resumed: Any = session.client
+    assert resumed is not None and resumed is not first and resumed.adopted_hosted_turn is True
+    assert queued["queued"] is True and ran == [] and session._prompt_task is None
+    assert mgr._db.count_pending_prompts("s1") == 1 and session._stop_requested is True
+    with pytest.raises(ValueError, match="running, not idle"):
+        await mgr.submit_prompt("s1", "direct")
+    monkeypatch.setattr(type(resumed), "is_running", property(lambda _self: True))
+    host.turn = False
+    await mgr.refresh_host_reapable()
+    assert session._prompt_task is not None
+    await session._prompt_task
+    assert ran == ["follow-up"] and mgr._db.count_pending_prompts("s1") == 0
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_direct_prompt_to_an_unattached_session_refuses_the_turn_its_resume_adopts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import hosting_policy
+
+    mgr, session, _first, _host = await _adopted(tmp_path, monkeypatch, turn=True)
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
+    session.client, session.status = None, SessionStatus.STOPPED
+    monkeypatch.setattr(mgr, "_run_prompt", AsyncMock())
+
+    with pytest.raises(ValueError, match="running, not idle"):
+        await mgr.submit_prompt("s1", "direct")
+
+    assert session.client is not None and session._prompt_task is None
+    mgr._db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_uninspectable_adopted_host_holds_queued_prompts_and_backs_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: list[float],
+) -> None:
+    mgr, session, client, host = await _adopted(tmp_path, monkeypatch, turn=None)
+    monkeypatch.setattr(type(client), "is_running", property(lambda _self: True))
+    ran: list[str] = []
+
+    async def run_prompt(_session: Session, _turn: int, prompt: str, **_kw: Any) -> None:
+        ran.append(prompt)
+
+    monkeypatch.setattr(mgr, "_run_prompt", run_prompt)
+    asked = host.inspected
+
+    # Unknown is live: admission queues, a direct prompt refuses, delivery waits.
+    assert await mgr._hosted_turn_live(session) is True
+    queued = await mgr.submit_or_queue_prompt("s1", "follow-up")
+    with pytest.raises(ValueError, match="running, not idle"):
+        await mgr.submit_prompt("s1", "direct")
+    await mgr._drain_pending_prompts(session)
+    host.turn = False
+    await mgr.refresh_host_reapable()
+
+    # One unanswered inspection backs the Host off: nothing asks it again yet.
+    assert queued["queued"] is True and ran == [] and session._prompt_task is None
+    assert host.inspected == asked + 1 and client.adopted_hosted_turn is True
+    assert not mgr._host_reapable(session)
+    clock[0] += adopted_turn.BACKOFF_BASE_S + 1
+    await mgr.refresh_host_reapable()
+    assert session._prompt_task is not None
+    await session._prompt_task
+    assert ran == ["follow-up"] and client.adopted_hosted_turn is False
+    mgr._db.close()
+
+
+def _probe(host: _Host) -> tuple[Any, _Host]:
+    client = SimpleNamespace(adopted_hosted_turn=True)
+    return SimpleNamespace(client=client, _lifecycle_lock=asyncio.Lock()), host
+
+
+@pytest.mark.asyncio
+async def test_the_heartbeat_inspects_unanswering_hosts_at_once_within_one_budget(
+    monkeypatch: pytest.MonkeyPatch, clock: list[float],
+) -> None:
+    monkeypatch.setattr(adopted_turn, "INSPECT_BUDGET_S", 0.2)
+    probes = [_probe(_Host([], turn=True, delay=30.0)) for _ in range(10)]
+    sessions = [session for session, _ in probes]
+    hosts = {id(session): host for session, host in probes}
+    manager: Any = SimpleNamespace(_session_host_client=lambda session: hosts[id(session)])
+
+    started = time.monotonic()
+    assert await adopted_turn.inspect_due(manager, sessions) == []
+    # Ten hung Hosts asked one after another would hold the heartbeat for minutes.
+    assert time.monotonic() - started < 2.0
+    assert [host.inspected for _, host in probes] == [1] * 10
+    assert all(session.client.adopted_hosted_turn is True for session in sessions)
+
+    # Backing off: the next ticks ask none of them.
+    assert await adopted_turn.inspect_due(manager, sessions) == []
+    assert [host.inspected for _, host in probes] == [1] * 10
+
+    clock[0] += adopted_turn.BACKOFF_BASE_S + 1
+    first, second = probes[0][1], probes[1][1]
+    first.delay = second.delay = 0.0
+    first.turn = False
+    assert await adopted_turn.inspect_due(manager, sessions) == [sessions[0]]
+    assert sessions[0].client.adopted_hosted_turn is False
+    assert not adopted_turn.backed_off(sessions[1].client)  # an answer resets it
+    third = sessions[2].client.adopted_turn_backoff
+    assert third.failures == 2 and third.until == clock[0] + 2 * adopted_turn.BACKOFF_BASE_S
+
+
+@pytest.mark.asyncio
+async def test_the_heartbeat_skips_an_adopted_host_inside_a_lifecycle_operation(
+    clock: list[float],
+) -> None:
+    session, host = _probe(_Host([], turn=False))
+    manager: Any = SimpleNamespace(_session_host_client=lambda _session: host)
+
+    async with session._lifecycle_lock:
+        assert await adopted_turn.inspect_due(manager, [session]) == []
+
+    assert host.inspected == 0 and session.client.adopted_hosted_turn is True

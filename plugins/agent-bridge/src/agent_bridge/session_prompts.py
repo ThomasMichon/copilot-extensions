@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .runtime_custody import RuntimeAdmission, RuntimeInstallation
     from .turn_custody import NativeTurnConsumer
 
+from .adopted_turn import AdoptedTurnBusyError, inspect_due
 from .db_events import PendingPromptRemovedError
 from .session_status import SessionStatus
 from .session_manager import DaemonDrainingError, Session, log
@@ -131,8 +132,8 @@ class _SessionPromptMixin:
         if session.status not in (SessionStatus.IDLE, SessionStatus.STOPPED) or session._stop_settling:
             state = "stopping" if session._stop_settling else session.status.value
             raise ValueError(f"Session {session_id} is {state}, not idle")
-        if await self._adopted_turn_running(session):  # a reattached Host's own turn
-            raise ValueError(f"Session {session_id} is running, not idle")
+        if await self._hosted_turn_live(session):  # a reattached Host's own turn
+            raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
         if no_resume and session.status == SessionStatus.STOPPED:
             raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
         native_owner = session._native_turn_transport
@@ -170,7 +171,10 @@ class _SessionPromptMixin:
             await self.resume_session(
                 session_id, drain=False, allow_recreate=session.target.type != "remote-acp"
             )
-            # resume_session sets status to IDLE and attaches a new client
+            # resume_session sets status to IDLE and attaches a new client --
+            # possibly a reattached Host still running the turn it had.
+            if await self._hosted_turn_live(session):
+                raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
 
         from .remote_relationships import assert_admission
         await assert_admission(self, session)
@@ -368,7 +372,7 @@ class _SessionPromptMixin:
             session._stop_requested, session._handoff_pending = True, False
             session._stop_notices += 1
         # A turn a reattached Host still runs is live, though no local task owns it.
-        adopted_live = await self._adopted_turn_running(session)
+        adopted_live = await self._hosted_turn_live(session)
         if (not no_resume and not session._stop_settling and not adopted_live
                 and session.status in (SessionStatus.IDLE, SessionStatus.STOPPED)
                 and self._is_over_critical(session)
@@ -395,20 +399,31 @@ class _SessionPromptMixin:
         must_queue = turn_live or queue_nonempty or self._draining
 
         if not must_queue:
+            stop_requested = session._stop_requested
             if not no_resume:
                 # An ordinary prompt starting a turn (nothing queued ahead of it,
                 # so the notice already ran) means the stop was abandoned. One
                 # merely queued behind the notice says nothing, so it's left set.
                 session._stop_requested = False
-            turn_index = await self._submit_prompt_locked(session_id, prompt, no_resume=no_resume)
-            return (
-                {
-                    "queued": False,
-                    "turn_index": turn_index,
-                    "status": session.status.value,
-                },
-                None,
-            )
+            try:
+                turn_index = await self._submit_prompt_locked(
+                    session_id, prompt, no_resume=no_resume,
+                )
+            except AdoptedTurnBusyError:
+                # The implicit resume reattached a Host still running its own
+                # turn: this prompt queues behind it, and the heartbeat
+                # delivers it once the Host confirms that turn ended.
+                session._stop_requested = stop_requested
+                turn_live = True
+            else:
+                return (
+                    {
+                        "queued": False,
+                        "turn_index": turn_index,
+                        "status": session.status.value,
+                    },
+                    None,
+                )
 
         now = time.time()
         queue_id = self._db.enqueue_prompt(
@@ -504,7 +519,7 @@ class _SessionPromptMixin:
             return
         if not (session.client and session.client.is_running):
             return
-        if await self._adopted_turn_running(session):
+        if await self._hosted_turn_live(session):
             return  # the heartbeat kicks the drain once the Host's turn ends
         while True:
             row = self._db.peek_pending_prompt(session.session_id)
@@ -840,14 +855,14 @@ class _SessionPromptMixin:
         enough to reap a session that is actually busy, or to miss reaping a
         genuinely idle one (#51)."""
         self = cast("SessionManager", self)
-        for session in list(self._sessions.values()):
-            adopted = getattr(session.client, "adopted_hosted_turn", False) is True
-            # Clears an adopted turn the Host now reports ended, then delivers
-            # what was queued behind it.
-            if (adopted and not session._lifecycle_lock.locked()
-                    and not await self._hosted_turn_live(session)
+        sessions = list(self._sessions.values())
+        # Every due adopted Host is asked at once under one deadline; one now
+        # reporting its turn ended delivers what was queued behind it.
+        for session in await inspect_due(self, sessions):
+            if (not session._lifecycle_lock.locked()
                     and self._db.count_pending_prompts(session.session_id) > 0):
                 await self._kick_pending_drain(session, allow_resume=False)
+        for session in sessions:
             await self._notify_host_reapable(session)
         from .managed_messages import drain_ready
 
